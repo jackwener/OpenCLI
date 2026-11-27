@@ -345,8 +345,10 @@ function evalJsExpr(expr: string, ctx: RenderContext): unknown {
     // Update mutable sandbox properties — sanitizeContext severs prototype chains.
     sandbox.args = sanitizeContext(ctx.args ?? {});
     sandbox.item = sanitizeContext(ctx.item ?? {});
-    sandbox.data = sanitizeContext(ctx.data);
-    sandbox.root = sanitizeContext(ctx.root);
+    // data and root can be the whole source array, so copy them only when the expression uses them.
+    const readsGlobal = /\bthis\b/.test(expr);
+    sandbox.data = readsGlobal || /\bdata\b/.test(expr) ? sanitizeContext(ctx.data) : null;
+    sandbox.root = readsGlobal || /\broot\b/.test(expr) ? sanitizeContext(ctx.root) : null;
     sandbox.index = ctx.index ?? 0;
     return script.runInContext(context, { timeout: 50 });
   } catch {
