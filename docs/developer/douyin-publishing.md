@@ -58,6 +58,11 @@ The creator UI observed on November 8, 2026 supports:
 
 Article input is a UTF-8 plain-text file, at most 100 KB. The limit follows the
 editor's counter; supplementary Unicode characters can count as two code units.
+Multiline image captions require a visible destination (`--window foreground`):
+the image editor collapses empty paragraphs in a bulk `insertText`. The adapter
+therefore uses native-only Enter events and checks visibility before upload or
+text writes. Unsupported or failed native input aborts without a synthetic
+fallback or resend. Article input still uses its single rich-editor insertion.
 The article homepage advertises a smaller text limit in some layouts; the active
 editor is authoritative, and readback failure prevents submission.
 

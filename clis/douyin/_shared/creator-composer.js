@@ -132,7 +132,7 @@ export async function waitState(page, kind, predicate, message, attempts = 60) {
     throw new CommandExecutionError(message);
 }
 
-async function fill(page, selector, value) {
+async function fill(page, selector, value, kind) {
     if (selector === BODY && typeof page.insertText === 'function') {
         // Douyin's image editor appends a zero-width leaf. The generic fillText
         // verifier can mistake it for a mismatch and run a destructive DOM
@@ -149,7 +149,23 @@ async function fill(page, selector, value) {
           return true;
         })()`);
         if (selected !== true) throw new CommandExecutionError('抖音正文编辑器不唯一；未提交');
-        await page.insertText(value);
+        if (kind === 'image' && value.includes('\n')) {
+            if (typeof page.nativeKeyPress !== 'function') {
+                throw new CommandExecutionError('图文多段正文需要原生 Enter 输入；未提交');
+            }
+            // Image captions collapse empty paragraphs when a single native
+            // insertText carries "\n\n". Actual Enter events preserve them.
+            const lines = value.split('\n');
+            if (lines[0]) await page.insertText(lines[0]);
+            for (const line of lines.slice(1)) {
+                // Do not use pressKey(): its synthetic fallback can replay a
+                // partially dispatched Enter or silently omit a paragraph.
+                await page.nativeKeyPress('Enter');
+                if (line) await page.insertText(line);
+            }
+        } else {
+            await page.insertText(value);
+        }
         return;
     }
     const result = await page.fillText(selector, value);
@@ -241,6 +257,10 @@ export async function runComposer(page, options) {
     if (typeof page.setFileInput !== 'function' || typeof page.fillText !== 'function') {
         throw new CommandExecutionError('需要支持文件上传与文本回读的 Browser Bridge');
     }
+    const multilineImage = options.kind === 'image' && options.body.includes('\n');
+    if (multilineImage && typeof page.nativeKeyPress !== 'function') {
+        throw new CommandExecutionError('图文多段正文需要原生 Enter 输入；未上传');
+    }
     // Do not replace an in-progress user/previous preparation in this leased tab.
     const initial = await readState(page, options.kind);
     if (initial.anyComposer && (
@@ -250,6 +270,9 @@ export async function runComposer(page, options) {
         throw new CommandExecutionError('当前标签有未提交编辑；请先人工处理，或为本次操作使用独立会话');
     }
     await page.goto(options.kind === 'image' ? IMAGE_UPLOAD_URL : ARTICLE_URL);
+    if (multilineImage && await page.evaluate('document.visibilityState') !== 'visible') {
+        throw new CommandExecutionError('图文多段正文需要可见编辑器；请使用 --window foreground。本次未上传或填写');
+    }
     if (options.kind === 'image') {
         await waitState(page, options.kind, s => s.uploadReady, '等待抖音图片上传入口超时');
         await page.setFileInput(options.images, 'input[type="file"][multiple]');
@@ -258,7 +281,7 @@ export async function runComposer(page, options) {
         s => s.composer && s.editorCount === 1 && (options.kind !== 'image' || s.imageCount === options.images.length),
         '等待抖音图文/文章编辑器和图片上传超时');
     await fill(page, TITLE[options.kind], options.title);
-    await fill(page, BODY, options.body);
+    await fill(page, BODY, options.body, options.kind);
     if (options.kind === 'article') {
         await fill(page, 'input[placeholder*="添加内容摘要"]', options.summary);
         if (options.cover) await uploadCover(page, options.cover);

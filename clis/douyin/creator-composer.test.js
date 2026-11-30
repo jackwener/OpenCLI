@@ -28,6 +28,7 @@ function fixture(kind = 'image', { receipt = 'none', guard = '' } = {}) {
     const dom = new JSDOM('<body></body>', { url: 'https://creator.douyin.com/creator-micro/home', runScripts: 'outside-only' });
     const { window } = dom;
     const { document } = window;
+    Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true });
     Object.defineProperty(window.HTMLElement.prototype, 'innerText', {
         get() { return this.textContent; }, set(v) { this.textContent = v; }, configurable: true,
     });
@@ -197,6 +198,41 @@ describe('Douyin creator production paths', () => {
         expect(result[0].status).toBe('prepared');
         expect(page.insertText).toHaveBeenCalledExactlyOnceWith(options.body);
         expect((await readState(page, 'article')).body).toBe(options.body);
+        page.dom.window.close();
+    });
+    it('preserves empty image-caption paragraphs using native Enter events', async () => {
+        const page = fixture('image');
+        const lines = [''];
+        const sync = () => { page.dom.window.document.querySelector('[contenteditable="true"]').textContent = lines.join('\n'); };
+        page.insertText = vi.fn(async text => { lines[lines.length - 1] += text.replace(/\n{2,}/g, '\n'); sync(); });
+        page.nativeKeyPress = vi.fn(async key => { expect(key).toBe('Enter'); lines.push(''); sync(); });
+        const options = validateOptions('image', args('image', { caption: '第一段\n\n第二段' }));
+        const result = await runComposer(page, options);
+        expect(result[0].status).toBe('prepared');
+        expect((await readState(page, 'image')).body).toBe(options.body);
+        expect(page.nativeKeyPress).toHaveBeenCalledTimes(2);
+        expect(page.submits()).toBe(0);
+        page.dom.window.close();
+    });
+    it('does not fall back or repeat Enter after a native dispatch failure', async () => {
+        const page = fixture('image');
+        page.insertText = vi.fn(async text => { page.dom.window.document.querySelector('[contenteditable="true"]').textContent = text; });
+        page.nativeKeyPress = vi.fn(async () => { throw new Error('native dispatch outcome unknown'); });
+        page.pressKey = vi.fn();
+        await expect(runComposer(page, validateOptions('image', args('image', { caption: 'A\n\nB' })))).rejects.toThrow('native dispatch outcome unknown');
+        expect(page.nativeKeyPress).toHaveBeenCalledTimes(1);
+        expect(page.pressKey).not.toHaveBeenCalled();
+        expect(page.submits()).toBe(0);
+        page.dom.window.close();
+    });
+    it('rejects a hidden multiline image page before upload or filling', async () => {
+        const page = fixture('image');
+        page.nativeKeyPress = vi.fn();
+        Object.defineProperty(page.dom.window.document, 'visibilityState', { value: 'hidden', configurable: true });
+        await expect(runComposer(page, validateOptions('image', args('image', { caption: 'A\n\nB' })))).rejects.toThrow('--window foreground');
+        expect(page.setFileInput).not.toHaveBeenCalled();
+        expect(page.fillText).not.toHaveBeenCalled();
+        expect(page.submits()).toBe(0);
         page.dom.window.close();
     });
     it('does not accept the crop dialog preview as a committed cover', async () => {
