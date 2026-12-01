@@ -2199,54 +2199,81 @@ async function handleNavigate(cmd, leaseKey) {
   const cmdTabId = await resolveCommandTabId(cmd);
   const resolved = await resolveTab(cmdTabId, leaseKey);
   const tabId = resolved.tabId;
+  const forceReload = cmd.forceReload === true;
+  if (forceReload && cmdTabId !== void 0 && tabId !== cmdTabId) {
+    return { id: cmd.id, ok: false, error: "The leased tab changed before forced navigation." };
+  }
   const beforeTab = resolved.tab ?? await chrome.tabs.get(tabId);
   const beforeNormalized = normalizeUrlForComparison(beforeTab.url);
   const targetUrl = cmd.url;
-  if (beforeTab.status === "complete" && isTargetUrl(beforeTab.url, targetUrl)) {
+  const sameUrl = isTargetUrl(beforeTab.url, targetUrl);
+  if (!forceReload && beforeTab.status === "complete" && sameUrl) {
     return pageScopedResult(cmd.id, tabId, { title: beforeTab.title, url: beforeTab.url, timedOut: false });
   }
   if (!hasActiveNetworkCapture(tabId)) {
     await detach(tabId);
   }
-  await chrome.tabs.update(tabId, { url: targetUrl });
+  const reload = forceReload && isTargetUrl(beforeTab.url?.split("#")[0], targetUrl.split("#")[0]);
+  if (!forceReload || reload && !sameUrl) {
+    await chrome.tabs.update(tabId, { url: targetUrl });
+  }
   let timedOut = false;
-  await new Promise((resolve) => {
+  await new Promise((resolve, reject) => {
     let settled = false;
+    let sawLoading = false;
+    let completed = false;
+    let accepted = !forceReload;
     let checkTimer = null;
     let timeoutTimer = null;
-    const finish = () => {
+    const finish = (onFinished = resolve) => {
       if (settled) return;
       settled = true;
       chrome.tabs.onUpdated.removeListener(listener);
       if (checkTimer) clearTimeout(checkTimer);
       if (timeoutTimer) clearTimeout(timeoutTimer);
-      resolve();
+      onFinished();
     };
     const isNavigationDone = (url) => {
       return isTargetUrl(url, targetUrl) || normalizeUrlForComparison(url) !== beforeNormalized;
     };
     const listener = (id, info, tab2) => {
       if (id !== tabId) return;
-      if (info.status === "complete" && isNavigationDone(tab2.url ?? info.url)) {
-        finish();
+      if (info.status === "loading") {
+        sawLoading = true;
+        completed = false;
+      }
+      if (info.status === "complete" && (!forceReload || sawLoading) && isNavigationDone(tab2.url ?? info.url)) {
+        completed = true;
+        if (accepted) finish();
       }
     };
     chrome.tabs.onUpdated.addListener(listener);
-    checkTimer = setTimeout(async () => {
-      try {
-        const currentTab = await chrome.tabs.get(tabId);
-        if (currentTab.status === "complete" && isNavigationDone(currentTab.url)) {
-          finish();
+    if (!forceReload) {
+      checkTimer = setTimeout(async () => {
+        try {
+          const currentTab = await chrome.tabs.get(tabId);
+          if (currentTab.status === "complete" && isNavigationDone(currentTab.url)) finish();
+        } catch {
         }
-      } catch {
-      }
-    }, 100);
+      }, 100);
+    }
     timeoutTimer = setTimeout(() => {
       timedOut = true;
       console.warn(`[opencli] Navigate to ${targetUrl} timed out after 15s`);
       finish();
     }, 15e3);
+    if (forceReload) {
+      void Promise.resolve().then(async () => {
+        await (reload ? chrome.tabs.reload(tabId, { bypassCache: true }) : chrome.tabs.update(tabId, { url: targetUrl }));
+      }).then(() => {
+        accepted = true;
+        if (completed) finish();
+      }, (err) => finish(() => reject(err)));
+    }
   });
+  if (forceReload && timedOut) {
+    return { id: cmd.id, ok: false, error: "Forced navigation timed out before the tab finished loading." };
+  }
   let tab = await chrome.tabs.get(tabId);
   const postNavigationSession = automationSessions.get(leaseKey);
   if (postNavigationSession && tab.windowId !== postNavigationSession.windowId) {
@@ -2258,7 +2285,10 @@ async function handleNavigate(cmd, leaseKey) {
       console.warn(`[opencli] Failed to recover drifted tab: ${moveErr}`);
     }
   }
-  return pageScopedResult(cmd.id, tabId, { title: tab.title, url: tab.url, timedOut });
+  if (forceReload && (tab.status !== "complete" || tab.pendingUrl || !isSafeNavigationUrl(tab.url ?? ""))) {
+    return { id: cmd.id, ok: false, error: "The tab did not finish loading a web page after forced navigation." };
+  }
+  return pageScopedResult(cmd.id, tabId, { title: tab.title, url: tab.url, timedOut, ...forceReload && { forceReload } });
 }
 async function handleTabs(cmd, leaseKey) {
   const session = automationSessions.get(leaseKey);
