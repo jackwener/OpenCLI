@@ -9,7 +9,7 @@
  * page-scoped operations target the correct page without guessing.
  */
 
-import type { BrowserCookie, BrowserDownloadWaitResult, BrowserEvaluateFunction, ScreenshotOptions } from '../types.js';
+import type { BrowserCookie, BrowserDownloadWaitResult, BrowserEvaluateFunction, NavigateOptions, ScreenshotOptions } from '../types.js';
 import { sendCommand, sendCommandFull } from './daemon-client.js';
 import { buildEvaluateExpression } from './utils.js';
 import { saveBase64ToFile } from '../utils.js';
@@ -89,11 +89,13 @@ export class Page extends CDPBasePage {
     };
   }
 
-  async goto(url: string, options?: { waitUntil?: 'load' | 'none'; settleMs?: number }): Promise<void> {
+  async goto(url: string, options?: NavigateOptions): Promise<void> {
+    const activePage = this._page;
     let result: { data: unknown; page?: string };
     try {
       result = await sendCommandFull('navigate', {
         url,
+        ...(options?.forceReload && { forceReload: true }),
         ...this._cmdOpts(),
       });
     } catch (err) {
@@ -104,10 +106,20 @@ export class Page extends CDPBasePage {
       // cascades into "Page not found:" failures across concurrent calls.
       if (!isStalePageIdentityError(err) || this._page === undefined) throw err;
       this._page = undefined;
+      if (options?.forceReload) throw err;
       result = await sendCommandFull('navigate', {
         url,
         ...this._cmdOpts(),
       });
+    }
+    if (options?.forceReload) {
+      if (!result.page || (activePage !== undefined && result.page !== activePage)) {
+        throw new CommandExecutionError('Forced navigation did not return the leased browser page.');
+      }
+      const data = result.data as { timedOut?: boolean; forceReload?: boolean } | undefined;
+      if (data?.timedOut !== false || data.forceReload !== true) {
+        throw new CommandExecutionError('Browser Bridge did not confirm forced navigation.', 'Use a Browser Bridge extension that supports forced navigation.');
+      }
     }
     // Remember the page identity (targetId) for subsequent calls
     if (result.page) {

@@ -368,6 +368,44 @@ describe('Page active target tracking', () => {
     expect(sendCommandFullMock).toHaveBeenCalledTimes(1);
   });
 
+  it('forwards forced navigation on the leased page and settles only after confirmation', async () => {
+    const url = 'https://example.com/conversation';
+    sendCommandFullMock.mockResolvedValue({ page: 'leased', data: { url, timedOut: false, forceReload: true } });
+    const page = new Page('site:chatgpt', undefined, undefined, undefined, 'adapter', 'persistent');
+    page.setActivePage('leased');
+
+    await page.goto(url, { forceReload: true });
+
+    expect(sendCommandFullMock).toHaveBeenCalledExactlyOnceWith('navigate', {
+      url, forceReload: true, page: 'leased', session: 'site:chatgpt', surface: 'adapter', siteSession: 'persistent',
+    });
+    expect(sendCommandMock).toHaveBeenCalledWith('exec', expect.objectContaining({ page: 'leased' }));
+    expect(sendCommandFullMock.mock.invocationCallOrder[0]).toBeLessThan(sendCommandMock.mock.invocationCallOrder[0]);
+  });
+
+  it.each([
+    { page: 'leased', data: { timedOut: false } },
+    { page: 'leased', data: { timedOut: true, forceReload: true } },
+    { page: 'other', data: { timedOut: false, forceReload: true } },
+  ])('fails closed without confirmation for the same leased page (%j)', async (result) => {
+    sendCommandFullMock.mockResolvedValue(result);
+    const page = new Page('site:chatgpt');
+    page.setActivePage('leased');
+
+    await expect(page.goto('https://example.com/conversation', { forceReload: true })).rejects.toThrow(/forced navigation/i);
+    expect(sendCommandMock).not.toHaveBeenCalled();
+  });
+
+  it('does not replace a stale leased page during forced navigation', async () => {
+    sendCommandFullMock.mockRejectedValue(new Error('Page not found: leased — stale page identity'));
+    const page = new Page('site:chatgpt');
+    page.setActivePage('leased');
+
+    await expect(page.goto('https://example.com/conversation', { forceReload: true })).rejects.toThrow('stale page identity');
+    expect(sendCommandFullMock).toHaveBeenCalledTimes(1);
+    expect(sendCommandMock).not.toHaveBeenCalled();
+  });
+
   it('propagates non-stale navigate errors unchanged', async () => {
     sendCommandFullMock
       .mockResolvedValueOnce({ data: { url: 'https://example.com/first' }, page: 'page-1' })

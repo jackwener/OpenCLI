@@ -118,6 +118,7 @@ function createChromeMock() {
       query,
       create,
       update,
+      reload: vi.fn(async (_tabId: number, _options?: chrome.tabs.ReloadProperties) => {}),
       remove: vi.fn(async (_tabId: number) => {}),
       get: vi.fn(async (tabId: number) => {
         const tab = tabs.find((entry) => entry.id === tabId);
@@ -1100,6 +1101,77 @@ describe('background tab isolation', () => {
       },
     });
     expect(update).not.toHaveBeenCalled();
+    expect(chrome.tabs.reload).not.toHaveBeenCalled();
+  });
+
+  it.each(['reload', 'navigate', 'fragment reload'] as const)('waits for a fresh load in the leased tab on forced %s', async (mode) => {
+    vi.useFakeTimers();
+    const { chrome, tabs, create } = createChromeMock();
+    const target = mode === 'navigate' ? 'https://other.example/target' : tabs[0].url! + (mode === 'fragment reload' ? '#target' : '');
+    const listeners = new Set<(id: number, info: chrome.tabs.TabChangeInfo, tab: chrome.tabs.Tab) => void>();
+    chrome.tabs.onUpdated.addListener = vi.fn(listener => { listeners.add(listener); });
+    chrome.tabs.onUpdated.removeListener = vi.fn(listener => { listeners.delete(listener); });
+    const emit = (status: 'loading' | 'complete', tab = tabs[0]) => {
+      for (const listener of listeners) listener(tab.id, { status }, tab as chrome.tabs.Tab);
+    };
+    vi.stubGlobal('chrome', chrome);
+    const mod = await import('./background');
+    const initialListeners = listeners.size;
+    const key = adapterKey('force');
+    mod.__test__.setSession(key, { windowId: 1, owned: true, preferredTabId: 1 });
+
+    let finished = false;
+    const result = mod.__test__.handleCommand({
+      id: 'force', action: 'navigate', session: 'force', surface: 'adapter',
+      page: 'target-1', url: target, forceReload: true,
+    }).finally(() => { finished = true; });
+    await vi.advanceTimersByTimeAsync(150);
+    if (mode !== 'navigate') {
+      expect(chrome.tabs.reload).toHaveBeenCalledExactlyOnceWith(1, { bypassCache: true });
+    } else {
+      expect(chrome.tabs.reload).not.toHaveBeenCalled();
+    }
+    if (mode === 'reload') {
+      expect(chrome.tabs.update).not.toHaveBeenCalled();
+    } else {
+      expect(chrome.tabs.update).toHaveBeenCalledExactlyOnceWith(1, { url: target });
+    }
+
+    emit('complete');
+    emit('loading', tabs[1]);
+    emit('complete', tabs[1]);
+    await vi.advanceTimersByTimeAsync(200);
+    expect(finished).toBe(false);
+    emit('loading');
+    expect(finished).toBe(false);
+    tabs[0].url = target;
+    emit('complete');
+
+    expect(await result).toMatchObject({ ok: true, page: 'target-1', data: { url: target, timedOut: false, forceReload: true } });
+    expect(create).not.toHaveBeenCalled();
+    expect(listeners.size).toBe(initialListeners);
+  });
+
+  it.each(['timeout', 'reload rejection'] as const)('fails and removes its listener on forced navigation %s', async (failure) => {
+    vi.useFakeTimers();
+    const { chrome, tabs } = createChromeMock();
+    const listeners = new Set();
+    chrome.tabs.onUpdated.addListener = vi.fn(listener => { listeners.add(listener); });
+    chrome.tabs.onUpdated.removeListener = vi.fn(listener => { listeners.delete(listener); });
+    if (failure === 'reload rejection') chrome.tabs.reload.mockRejectedValueOnce(new Error('Reload rejected'));
+    vi.stubGlobal('chrome', chrome);
+    const mod = await import('./background');
+    const initialListeners = listeners.size;
+    mod.__test__.setSession(adapterKey('force'), { windowId: 1, owned: true, preferredTabId: 1 });
+
+    const result = mod.__test__.handleCommand({
+      id: 'force', action: 'navigate', session: 'force', surface: 'adapter',
+      url: tabs[0].url, forceReload: true,
+    });
+    await vi.advanceTimersByTimeAsync(failure === 'timeout' ? 15_000 : 0);
+
+    expect(await result).toMatchObject({ ok: false, error: expect.stringMatching(/timed out|Reload rejected/) });
+    expect(listeners.size).toBe(initialListeners);
   });
 
   it('keeps the debugger attached during navigation when network capture is active', async () => {

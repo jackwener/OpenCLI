@@ -4,13 +4,10 @@ import {
     CHATGPT_DOMAIN,
     CHATGPT_URL,
     ensureChatGPTComposer,
-    ensureOnChatGPT,
     normalizeBooleanFlag,
-    openChatGPTConversation,
+    prepareChatGPTPromptTarget,
     requireNonEmptyPrompt,
     sendChatGPTMessage,
-    startNewChat,
-    navigateToProject,
 } from './utils.js';
 
 export const sendCommand = cli({
@@ -46,22 +43,12 @@ export const sendCommand = cli({
             );
         }
 
-        if (kwargs.conversation) {
-            await openChatGPTConversation(page, kwargs.conversation);
-        } else if (kwargs.project) {
-            await navigateToProject(page, kwargs.project);
-        } else if (normalizeBooleanFlag(kwargs.new)) {
-            await startNewChat(page);
-        } else {
-            await ensureOnChatGPT(page);
-        }
-        // startNewChat / ensureOnChatGPT now wait for the composer selector
-        // after navigating, so the previous standalone 2 s settle is redundant.
+        const conversation = await prepareChatGPTPromptTarget(page, kwargs);
         await ensureChatGPTComposer(page, 'ChatGPT send requires a logged-in ChatGPT session with a visible composer.');
 
-        const sent = await sendChatGPTMessage(page, prompt);
+        const sent = await sendChatGPTMessage(page, prompt, { conversation });
         if (!sent) {
-            throw new CommandExecutionError('Failed to send message to ChatGPT', `Open ${CHATGPT_URL} and verify the composer is ready.`);
+            throw new CommandExecutionError('Could not confirm a new outgoing message in ChatGPT.', `Check ${CHATGPT_URL} before retrying; the message may already have been submitted.`);
         }
         return [{ Status: 'Success', InjectedText: prompt }];
     },

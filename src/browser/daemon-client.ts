@@ -237,6 +237,7 @@ export interface DaemonCommand extends Partial<SlotPolicy> {
   /** Adapter site session lifecycle. Persistent site sessions do not idle-expire. */
   siteSession?: 'ephemeral' | 'persistent';
   url?: string;
+  forceReload?: boolean;
   op?: string;
   index?: number;
   domain?: string;

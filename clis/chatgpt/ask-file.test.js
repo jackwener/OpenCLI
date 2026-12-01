@@ -5,20 +5,18 @@ import * as path from 'node:path';
 
 const {
     mockEnsureChatGPTComposer,
-    mockEnsureOnChatGPT,
+    mockPrepareChatGPTPromptTarget,
     mockGetVisibleMessages,
     mockSendChatGPTMessage,
-    mockStartNewChat,
     mockUploadChatGPTFiles,
     mockWaitForChatGPTResponse,
     mockCurrentChatGPTUrl,
     mockParseChatGPTConversationId,
 } = vi.hoisted(() => ({
     mockEnsureChatGPTComposer: vi.fn(),
-    mockEnsureOnChatGPT: vi.fn(),
+    mockPrepareChatGPTPromptTarget: vi.fn(),
     mockGetVisibleMessages: vi.fn(),
     mockSendChatGPTMessage: vi.fn(),
-    mockStartNewChat: vi.fn(),
     mockUploadChatGPTFiles: vi.fn(),
     mockWaitForChatGPTResponse: vi.fn(),
     mockCurrentChatGPTUrl: vi.fn(),
@@ -28,17 +26,14 @@ const {
 vi.mock('./utils.js', () => ({
     CHATGPT_DOMAIN: 'chatgpt.com',
     ensureChatGPTComposer: mockEnsureChatGPTComposer,
-    ensureOnChatGPT: mockEnsureOnChatGPT,
+    prepareChatGPTPromptTarget: mockPrepareChatGPTPromptTarget,
     getVisibleMessages: mockGetVisibleMessages,
     sendChatGPTMessage: mockSendChatGPTMessage,
-    startNewChat: mockStartNewChat,
     uploadChatGPTFiles: mockUploadChatGPTFiles,
     waitForChatGPTResponse: mockWaitForChatGPTResponse,
     currentChatGPTUrl: mockCurrentChatGPTUrl,
     parseChatGPTConversationId: mockParseChatGPTConversationId,
     normalizeBooleanFlag: (v, f = false) => (v === true || v === 'true' ? true : (v === false || v === 'false' ? false : f)),
-    openChatGPTConversation: vi.fn(),
-    navigateToProject: vi.fn(),
     getChatGPTResponsePairCounts: vi.fn(() => new Map()),
 }));
 
@@ -52,7 +47,7 @@ describe('chatgpt/ask-file command', () => {
         vi.clearAllMocks();
         tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'chatgpt-ask-file-test-'));
         mockEnsureChatGPTComposer.mockResolvedValue(true);
-        mockEnsureOnChatGPT.mockResolvedValue(undefined);
+        mockPrepareChatGPTPromptTarget.mockResolvedValue(undefined);
         mockUploadChatGPTFiles.mockResolvedValue({ ok: true, files: ['test.png'] });
         mockGetVisibleMessages.mockResolvedValue([]);
         mockSendChatGPTMessage.mockResolvedValue(true);
@@ -95,7 +90,7 @@ describe('chatgpt/ask-file command', () => {
 
         const result = await askFileCommand.func(page, { prompt: 'summarize', file: filePath });
         expect(mockUploadChatGPTFiles).toHaveBeenCalledWith(page, [filePath]);
-        expect(mockSendChatGPTMessage).toHaveBeenCalledWith(page, 'summarize');
+        expect(mockSendChatGPTMessage).toHaveBeenCalledWith(page, 'summarize', { conversation: undefined });
         expect(result).toEqual([{
             conversation_id: 'test-conv',
             conversation_url: 'https://chatgpt.com/c/test-conv',

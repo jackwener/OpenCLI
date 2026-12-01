@@ -8,6 +8,7 @@ import {
   isUnknownOutcomeError,
   requestDaemonShutdown,
   sendCommand,
+  sendCommandFull,
   setDaemonCommandTimeoutSeconds,
   setDaemonRunContext,
 } from './daemon-client.js';
@@ -55,6 +56,19 @@ describe('daemon-client', () => {
     vi.mocked(fetch).mockRejectedValue(new Error('ECONNREFUSED'));
 
     await expect(fetchDaemonStatus()).resolves.toBeNull();
+  });
+
+  it('sends forced navigation and the leased page in the daemon request', async () => {
+    const data = { timedOut: false, forceReload: true };
+    const fetchMock = vi.mocked(fetch);
+    fetchMock.mockResolvedValue({
+      json: async () => ({ ok: true, page: 'target-1', data }),
+    } as Response);
+
+    const params = { url: 'https://example.com/conversation', page: 'target-1', forceReload: true };
+    await expect(sendCommandFull('navigate', params)).resolves.toEqual({ page: 'target-1', data });
+    const [, options] = fetchMock.mock.calls[0];
+    expect(JSON.parse(String(options?.body))).toMatchObject({ action: 'navigate', ...params });
   });
 
   it('requestDaemonShutdown POSTs to the shared shutdown endpoint', async () => {

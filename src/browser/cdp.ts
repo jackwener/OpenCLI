@@ -12,7 +12,7 @@ import { WebSocket, type RawData } from 'ws';
 import { request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { readFileSync, statSync } from 'node:fs';
-import type { BrowserCookie, BrowserEvaluateFunction, IPage, ScreenshotOptions } from '../types.js';
+import type { BrowserCookie, BrowserEvaluateFunction, IPage, NavigateOptions, ScreenshotOptions } from '../types.js';
 import type { IBrowserFactory } from '../runtime.js';
 import { buildEvaluateExpression } from './utils.js';
 import { generateStealthJs } from './stealth.js';
@@ -225,18 +225,67 @@ class CDPPage extends CDPBasePage {
     super();
   }
 
-  async goto(url: string, options?: { waitUntil?: 'load' | 'none'; settleMs?: number; allowBoundNavigation?: boolean }): Promise<void> {
+  async goto(url: string, options?: NavigateOptions): Promise<void> {
     if (!this._pageEnabled) {
       await this.bridge.send('Page.enable');
       this._pageEnabled = true;
     }
-    const loadPromise = this.bridge.waitForEvent('Page.loadEventFired', 30_000).catch(() => {});
-    await this.bridge.send('Page.navigate', { url });
-    await loadPromise;
+    if (options?.forceReload) {
+      await this.forceNavigate(url);
+    } else {
+      const loadPromise = this.bridge.waitForEvent('Page.loadEventFired', 30_000).catch(() => {});
+      await this.bridge.send('Page.navigate', { url });
+      await loadPromise;
+    }
     this._lastUrl = url;
     if (options?.waitUntil !== 'none') {
       const maxMs = options?.settleMs ?? 1000;
       await this.evaluate(waitForDomStableJs(maxMs, Math.min(500, maxMs)));
+    }
+  }
+
+  private async navigationFrame() {
+    const result = await this.bridge.send('Page.getFrameTree');
+    const tree = isRecord(result) ? result.frameTree : null;
+    const frame = isRecord(tree) ? tree.frame : null;
+    if (!isRecord(frame) || typeof frame.loaderId !== 'string' || typeof frame.url !== 'string') {
+      throw new CommandExecutionError('CDP did not return the main document for forced navigation.');
+    }
+    const fragment = typeof frame.urlFragment === 'string' ? frame.urlFragment : '';
+    return { loaderId: frame.loaderId, url: frame.url + fragment, unreachable: Boolean(frame.unreachableUrl) };
+  }
+
+  private async forceNavigate(url: string): Promise<void> {
+    const before = await this.navigationFrame();
+    const target = new URL(url, before.url);
+    const reload = before.url.split('#')[0] === target.href.split('#')[0];
+    const navigate = async () => {
+      const result = await this.bridge.send('Page.navigate', { url: target.href });
+      if (isRecord(result) && (result.errorText || result.isDownload)) {
+        throw new CommandExecutionError('CDP could not open the requested page.');
+      }
+    };
+    if (reload && before.url !== target.href) await navigate();
+
+    let onLoad!: () => void;
+    let timer!: ReturnType<typeof setTimeout>;
+    const loaded = new Promise<boolean>((resolve) => {
+      onLoad = () => resolve(true);
+      timer = setTimeout(() => resolve(false), 30_000);
+    });
+    this.bridge.on('Page.loadEventFired', onLoad);
+    try {
+      if (reload) await this.bridge.send('Page.reload', { ignoreCache: true });
+      else await navigate();
+      if (!await loaded) throw new CommandExecutionError('Forced navigation timed out before the tab finished loading.');
+
+      const after = await this.navigationFrame();
+      if (after.loaderId === before.loaderId || after.unreachable || await this.evaluate('document.readyState') !== 'complete') {
+        throw new CommandExecutionError('CDP did not confirm a newly loaded document.');
+      }
+    } finally {
+      this.bridge.off('Page.loadEventFired', onLoad);
+      clearTimeout(timer);
     }
   }
 

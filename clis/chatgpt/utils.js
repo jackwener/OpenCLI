@@ -283,8 +283,10 @@ export async function currentChatGPTUrl(page) {
 }
 
 export async function isOnChatGPT(page) {
-    const url = await currentChatGPTUrl(page);
-    if (!url) return false;
+    return isChatGPTUrl(await currentChatGPTUrl(page));
+}
+
+function isChatGPTUrl(url) {
     try {
         const host = new URL(url).hostname;
         return host === CHATGPT_DOMAIN || host.endsWith(`.${CHATGPT_DOMAIN}`);
@@ -320,16 +322,38 @@ async function activateChatGPTSessionTab(page) {
     }
 }
 
-export async function ensureOnChatGPT(page) {
+async function enterChatGPT(page) {
     await activateChatGPTSessionTab(page);
-    if (await isOnChatGPT(page)) return false;
+    const url = await currentChatGPTUrl(page);
+    if (isChatGPTUrl(url)) return url;
     await page.goto(CHATGPT_URL, { settleMs: 2000 });
     try {
         await page.wait({ selector: COMPOSER_WAIT_SELECTOR, timeout: 8 });
     } catch {
         // Composer didn't mount; downstream ensureChatGPTLogin / ensureChatGPTComposer surfaces a typed error.
     }
-    return true;
+    return '';
+}
+
+export async function ensureOnChatGPT(page) {
+    return !await enterChatGPT(page);
+}
+
+/** Prepare the prompt destination and return the expected route for an existing conversation. */
+export async function prepareChatGPTPromptTarget(page, { conversation, project, new: newChat }) {
+    if (project) {
+        await navigateToProject(page, project);
+        return;
+    }
+    if (normalizeBooleanFlag(newChat)) {
+        await startNewChat(page);
+        return;
+    }
+    const target = conversation || await enterChatGPT(page);
+    if (conversation || conversationTarget(target)) {
+        await openChatGPTConversation(page, target);
+        return target;
+    }
 }
 
 export async function startNewChat(page) {
@@ -343,14 +367,50 @@ export async function startNewChat(page) {
 }
 
 export async function openChatGPTConversation(page, value) {
-    const id = parseChatGPTConversationId(value);
-    await page.goto(`${CHATGPT_URL}/c/${id}`, { settleMs: 2000 });
+    const url = requestedConversationUrl(value);
+    const target = conversationTarget(url.href);
+    const current = conversationTarget(await currentChatGPTUrl(page));
+    if (current?.id === target.id && await isGenerating(page)) {
+        throw new CommandExecutionError('ChatGPT conversation is still generating; wait for it to finish before sending another message.');
+    }
+    await page.goto(url.href, { settleMs: 2000, forceReload: true });
     try {
         await page.wait({ selector: COMPOSER_WAIT_SELECTOR, timeout: 8 });
     } catch {
         // Composer didn't mount; downstream ensureChatGPTLogin / ensureChatGPTComposer surfaces a typed error.
     }
-    return id;
+    if (!matchesConversationTarget(conversationTarget(await currentChatGPTUrl(page)), target)) {
+        throw new CommandExecutionError('ChatGPT did not open the requested conversation.');
+    }
+    // Let the existing transcript mount before the submission baseline is read.
+    await page.wait({ selector: CONVERSATION_MESSAGE_SELECTOR, timeout: 8 });
+    if (!matchesConversationTarget(conversationTarget(await currentChatGPTUrl(page)), target)) {
+        throw new CommandExecutionError('ChatGPT did not stay on the requested conversation.');
+    }
+    return target.id;
+}
+
+function requestedConversationUrl(value) {
+    const id = parseChatGPTConversationId(value);
+    const raw = String(value).trim();
+    return new URL(raw === id ? `/c/${id}` : raw, CHATGPT_URL);
+}
+
+function conversationTarget(value) {
+    try {
+        const url = new URL(value);
+        const id = parseChatGPTConversationId(url.href);
+        const project = url.pathname.startsWith('/g/')
+            ? projectIdFromPathname(url.pathname) || url.pathname.split('/')[2]
+            : '';
+        return { id, project };
+    } catch {
+        return null;
+    }
+}
+
+function matchesConversationTarget(actual, expected) {
+    return actual?.id === expected.id && (!expected.project || actual.project === expected.project);
 }
 
 export async function getPageState(page) {
@@ -1114,7 +1174,7 @@ async function closeChatGPTSidebar(page) {
  * Clear and fill the ChatGPT composer without submitting it.
  * Returns true if the composer was ready and the text was inserted.
  */
-async function fillChatGPTMessage(page, text) {
+async function fillChatGPTMessage(page, text, route) {
     await closeChatGPTSidebar(page);
     // The previous 0.5 s + 1.5 s pre-composer settles are dropped: the next
     // page.evaluate roundtrip flushes the close-sidebar React update and
@@ -1123,6 +1183,7 @@ async function fillChatGPTMessage(page, text) {
 
     const typeResult = requireObjectEvaluateResult(unwrapEvaluateResult(await page.evaluate(`
         (() => {
+            if (location.origin + location.pathname !== ${JSON.stringify(route)}) return { ready: false };
             ${buildComposerLocatorScript()}
             const composer = findComposer();
             if (!composer) return { ready: false };
@@ -1209,108 +1270,107 @@ async function fillChatGPTMessage(page, text) {
     return true;
 }
 
-/**
- * Submit the current ChatGPT composer contents.
- * Returns true if the message was sent successfully.
- */
-async function submitChatGPTMessage(page) {
-    let sent = null;
+function buildSendButtonScript(route, click) {
+    return `
+        (() => {
+            if (location.origin + location.pathname !== ${JSON.stringify(route)}) return { sendBtnFound: false };
+            ${buildComposerLocatorScript()}
+            const composer = findComposer();
+            if (!composer) return { sendBtnFound: false };
+            const root = composer.closest('form') || document.body;
+            const controls = Array.from(root.querySelectorAll('button'));
+            const isBusy = (button) => button.matches('[data-testid="stop-button"]')
+                || /stop generating|停止生成/i.test(button.getAttribute('aria-label') || '');
+            if (controls.some(button => isVisible(button) && isBusy(button))) return { sendBtnFound: false };
+            const isUsable = (button) => button && isVisible(button)
+                && !button.matches(':disabled') && button.getAttribute('aria-disabled') !== 'true'
+                && !/stop|voice|停止|语音/i.test(button.getAttribute('aria-label') || '');
+            const selectors = ${JSON.stringify([SEND_BUTTON_SELECTOR, ...SEND_BUTTON_FALLBACK_SELECTORS])};
+            const labels = ${JSON.stringify(SEND_BUTTON_LABELS)};
+            const sendBtn = selectors.map(selector => root.querySelector(selector)).find(isUsable)
+                || controls.find(button => isUsable(button) && (
+                    labels.includes(button.getAttribute('aria-label') || '')
+                    || labels.includes((button.innerText || button.textContent || '').trim())
+                ));
+            if (!sendBtn) return { sendBtnFound: false };
+            ${click ? `
+                const baseline = ${buildVisibleMessagesScript({ textOnly: true, outgoingOnly: true })};
+                sendBtn.click();
+                return { sendBtnFound: true, baseline };
+            ` : 'return { sendBtnFound: true };'}
+        })()
+    `;
+}
+
+async function submitChatGPTMessage(page, text, route, continuing) {
     for (let attempt = 0; attempt < 20; attempt += 1) {
         await page.wait(0.5);
-        sent = requireObjectEvaluateResult(unwrapEvaluateResult(await page.evaluate(`
-            (() => {
-                const isVisible = (el) => {
-                    if (!(el instanceof HTMLElement)) return false;
-                    const style = window.getComputedStyle(el);
-                    if (style.display === 'none' || style.visibility === 'hidden') return false;
-                    const rect = el.getBoundingClientRect();
-                    return rect.width > 0 && rect.height > 0;
-                };
-                const isUsable = (button) => button
-                    && isVisible(button)
-                    && !button.disabled
-                    && button.getAttribute('aria-disabled') !== 'true';
-                const composer = (() => {
-                    ${buildComposerLocatorScript()}
-                    return findComposer();
-                })();
-                if (!composer) return { sendBtnFound: false };
-                const root = composer.closest('form') || document.body;
-                const primary = root.querySelector(${JSON.stringify(SEND_BUTTON_SELECTOR)})
-                    || ${JSON.stringify(SEND_BUTTON_FALLBACK_SELECTORS)}.map(selector => root.querySelector(selector)).find(Boolean);
-                const btns = Array.from(root.querySelectorAll('button'));
-                const labels = ${JSON.stringify(SEND_BUTTON_LABELS)};
-                const looksLikeSend = (button) => {
-                    const label = button.getAttribute('aria-label') || '';
-                    const text = (button.innerText || button.textContent || '').replace(/\\s+/g, ' ').trim();
-                    return labels.includes(label) || labels.includes(text) || /send|发送/i.test(label) || /send|发送/i.test(text);
-                };
-                const sendBtn = isUsable(primary)
-                    ? primary
-                    : btns.find(b => looksLikeSend(b) && isUsable(b));
-                return { sendBtnFound: !!sendBtn };
-            })()
-        `)), 'chatgpt send button readiness');
-        if (sent?.sendBtnFound) break;
-    }
+        const readiness = requireObjectEvaluateResult(
+            unwrapEvaluateResult(await page.evaluate(buildSendButtonScript(route, false))),
+            'chatgpt send button readiness',
+        );
+        if (!readiness.sendBtnFound) continue;
 
-    if (!sent?.sendBtnFound) {
-        return false;
+        const evaluateOnce = page.evaluateOnce ?? page.evaluate;
+        const submission = requireObjectEvaluateResult(
+            unwrapEvaluateResult(await evaluateOnce.call(page, buildSendButtonScript(route, true))),
+            'chatgpt message submission',
+        );
+        if (!submission.sendBtnFound) return false;
+        const baseline = requireArrayEvaluateResult(submission.baseline, 'chatgpt outgoing message baseline');
+        return waitForOutgoingMessage(page, text, baseline, continuing ? route : null);
     }
-
-    await page.evaluate(`
-        (() => {
-            const isVisible = (el) => {
-                if (!(el instanceof HTMLElement)) return false;
-                const style = window.getComputedStyle(el);
-                if (style.display === 'none' || style.visibility === 'hidden') return false;
-                const rect = el.getBoundingClientRect();
-                return rect.width > 0 && rect.height > 0;
-            };
-            const isUsable = (button) => button
-                && isVisible(button)
-                && !button.disabled
-                && button.getAttribute('aria-disabled') !== 'true';
-            const composer = (() => {
-                ${buildComposerLocatorScript()}
-                return findComposer();
-            })();
-            if (!composer) return { ready: false };
-            const root = composer.closest('form') || document.body;
-            const primary = root.querySelector(${JSON.stringify(SEND_BUTTON_SELECTOR)})
-                || ${JSON.stringify(SEND_BUTTON_FALLBACK_SELECTORS)}.map(selector => root.querySelector(selector)).find(Boolean);
-            const labels = ${JSON.stringify(SEND_BUTTON_LABELS)};
-            const looksLikeSend = (button) => {
-                const label = button.getAttribute('aria-label') || '';
-                const text = (button.innerText || button.textContent || '').replace(/\\s+/g, ' ').trim();
-                return labels.includes(label) || labels.includes(text) || /send|发送/i.test(label) || /send|发送/i.test(text);
-            };
-            const sendBtn = isUsable(primary)
-                ? primary
-                : Array.from(root.querySelectorAll('button')).find(b => looksLikeSend(b) && isUsable(b));
-            if (sendBtn) sendBtn.click();
-        })()
-    `);
-    return true;
+    return false;
 }
 
-/**
- * Send a message to the ChatGPT composer and submit it.
- * Returns true if the message was sent successfully.
- */
-export async function sendChatGPTMessage(page, text) {
-    const filled = await fillChatGPTMessage(page, text);
-    if (!filled) return false;
-    return submitChatGPTMessage(page);
+async function waitForOutgoingMessage(page, text, baseline, route) {
+    const expected = cleanPromptText(text);
+    const previousIds = new Set(baseline.map(message => message.id).filter(Boolean));
+    const readMessages = buildVisibleMessagesScript({ textOnly: true, outgoingOnly: true });
+    const readEcho = route
+        ? `location.origin + location.pathname === ${JSON.stringify(route)} ? ${readMessages} : []`
+        : readMessages;
+    for (let attempt = 0; attempt < 20; attempt += 1) {
+        const messages = requireArrayEvaluateResult(unwrapEvaluateResult(await page.evaluate(readEcho)), 'chatgpt outgoing messages');
+        const latest = messages.at(-1);
+        // Keep the old transcript prefix intact, and exclude previously seen IDs
+        // even if the UI rerenders or duplicates one of those turns.
+        if (messages.length > baseline.length && latest.visible && cleanPromptText(latest.text) === expected
+            && !previousIds.has(latest.id) && baseline.every((message, index) => {
+                const current = messages[index];
+                return message.text === current.text && (!message.id || message.id === current.id);
+            })) return true;
+        await page.wait(0.5);
+    }
+    return false;
 }
 
-export async function getVisibleMessages(page, { textOnly = false } = {}) {
+/** Submit once and confirm a newly rendered outgoing user message. */
+export async function sendChatGPTMessage(page, text, { conversation } = {}) {
+    const currentUrl = await currentChatGPTUrl(page);
+    const target = conversationTarget(currentUrl);
+    if (!currentUrl.startsWith('https://') || !isChatGPTUrl(currentUrl) || (conversation
+        && !matchesConversationTarget(target, conversationTarget(requestedConversationUrl(conversation).href)))) {
+        throw new CommandExecutionError('ChatGPT is not on the expected page for sending.');
+    }
+    if (await isGenerating(page)) {
+        throw new CommandExecutionError('ChatGPT conversation is still generating; wait for it to finish before sending another message.');
+    }
+
+    const { origin, pathname } = new URL(currentUrl);
+    const route = origin + pathname;
+    if (!await fillChatGPTMessage(page, text, route)) return false;
+    return submitChatGPTMessage(page, text, route, Boolean(target));
+}
+
+function buildVisibleMessagesScript({ textOnly = false, outgoingOnly = false } = {}) {
     // textOnly skips the per-turn innerHTML read (used only for --markdown
     // rendering) so poll loops that need only role + text don't allocate a
     // second conversation-sized string on every tick.
     const includeHtml = textOnly ? 'false' : 'true';
-    const result = requireArrayEvaluateResult(unwrapEvaluateResult(await page.evaluate(`(() => {
+    return `(() => {
         const includeHtml = ${includeHtml};
+        const outgoingOnly = ${outgoingOnly};
         const isVisible = (el) => {
             if (!(el instanceof HTMLElement)) return false;
             const style = window.getComputedStyle(el);
@@ -1335,8 +1395,9 @@ export async function getVisibleMessages(page, { textOnly = false } = {}) {
             return '';
         };
 
-        let nodes = Array.from(document.querySelectorAll('[data-message-author-role], article[data-testid*="conversation-turn"], [data-chatgpt-search-unit-key]'));
-        nodes = nodes.filter((node) => node instanceof HTMLElement && isVisible(node));
+        const userSelector = '[data-message-author-role="user"], [data-author="user"], [data-chatgpt-search-unit-key$=":user"]';
+        const nodes = Array.from(document.querySelectorAll(outgoingOnly ? userSelector : ${JSON.stringify(CONVERSATION_MESSAGE_SELECTOR)}))
+            .filter(node => node instanceof HTMLElement && (outgoingOnly || isVisible(node)));
 
         const rows = [];
         const seen = new Set();
@@ -1344,7 +1405,7 @@ export async function getVisibleMessages(page, { textOnly = false } = {}) {
             let role = roleOf(node);
             const roleNode = node.querySelector('[data-message-author-role], [data-author]');
             if (!role && roleNode) role = roleOf(roleNode);
-            if (!role) continue;
+            if (!role || (outgoingOnly && (role !== 'User' || node.parentElement?.closest(userSelector)))) continue;
 
             let contentNode = node.querySelector('[data-markdown-copy="contents"], [data-markdown-text-style="assistant-message"], [data-user-message-bubble] [data-search-result-target]')
                 || node.querySelector('[data-message-author-role] .markdown')
@@ -1354,6 +1415,8 @@ export async function getVisibleMessages(page, { textOnly = false } = {}) {
             // Deduplicate overlapping markup by node identity, preserving repeated turns.
             if (seen.has(contentNode)) continue;
             seen.add(contentNode);
+            const visible = outgoingOnly && isVisible(contentNode)
+                && !contentNode.closest('[hidden], [inert], [aria-hidden="true"]');
             // Tool chips ("Web search", "Deep research") render inside the user prompt; drop them so it matches the sent text.
             if (role === 'User' && contentNode.querySelector('[data-prompt-link-href]')) {
                 contentNode = contentNode.cloneNode(true);
@@ -1361,14 +1424,27 @@ export async function getVisibleMessages(page, { textOnly = false } = {}) {
             }
             const html = includeHtml && contentNode instanceof HTMLElement ? (contentNode.innerHTML || '') : '';
             const rawText = contentNode instanceof HTMLElement
-                ? (includeHtml ? (contentNode.innerText || contentNode.textContent || '') : (contentNode.textContent || ''))
+                ? (includeHtml || outgoingOnly ? (contentNode.innerText || contentNode.textContent || '') : (contentNode.textContent || ''))
                 : '';
             const text = normalize(rawText);
-            if (!text) continue;
-            rows.push({ role, text, html });
+            if (!text && !outgoingOnly) continue;
+            if (outgoingOnly) {
+                const id = (roleNode || node).closest('[data-message-id]')?.getAttribute('data-message-id')
+                    || node.closest('[data-chatgpt-search-unit-key]')?.getAttribute('data-chatgpt-search-unit-key') || '';
+                rows.push({ id, text, visible });
+            } else {
+                rows.push({ role, text, html });
+            }
         }
         return rows;
-    })()`)), 'chatgpt visible messages');
+    })()`;
+}
+
+export async function getVisibleMessages(page, { textOnly = false } = {}) {
+    const result = requireArrayEvaluateResult(
+        unwrapEvaluateResult(await page.evaluate(buildVisibleMessagesScript({ textOnly }))),
+        'chatgpt visible messages',
+    );
     return result.map((item, index) => ({
         Index: index + 1,
         Role: item?.role === 'Assistant' ? 'Assistant' : 'User',

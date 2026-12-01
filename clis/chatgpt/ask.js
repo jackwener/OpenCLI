@@ -5,19 +5,16 @@ import {
     CHATGPT_URL,
     currentChatGPTUrl,
     ensureChatGPTComposer,
-    ensureOnChatGPT,
     getChatGPTResponsePairCounts,
     getVisibleMessages,
     normalizeBooleanFlag,
-    openChatGPTConversation,
+    prepareChatGPTPromptTarget,
     requireNonEmptyPrompt,
     requirePositiveInt,
     parseChatGPTConversationId,
     sendChatGPTMessage,
     selectChatGPTTool,
     isGenerating,
-    startNewChat,
-    navigateToProject,
     waitForChatGPTResponse,
 } from './utils.js';
 
@@ -86,17 +83,7 @@ export const askCommand = cli({
         }
         const tool = useDeepResearch ? 'deep-research' : (useWebSearch ? 'web-search' : null);
 
-        if (kwargs.conversation) {
-            await openChatGPTConversation(page, kwargs.conversation);
-        } else if (kwargs.project) {
-            await navigateToProject(page, kwargs.project);
-        } else if (normalizeBooleanFlag(kwargs.new)) {
-            await startNewChat(page);
-        } else {
-            await ensureOnChatGPT(page);
-        }
-        // startNewChat / ensureOnChatGPT now wait for the composer selector
-        // after navigating, so the previous standalone 2 s settle is redundant.
+        const conversation = await prepareChatGPTPromptTarget(page, kwargs);
         await ensureChatGPTComposer(page, 'ChatGPT ask requires a logged-in ChatGPT session with a visible composer.');
         const selectedTool = tool ? await selectChatGPTTool(page, tool) : null;
 
@@ -111,9 +98,9 @@ export const askCommand = cli({
         const baselineMessages = await getVisibleMessages(page);
         const baseline = baselineMessages.length;
         const baselinePairCounts = getChatGPTResponsePairCounts(baselineMessages, prompt);
-        const sent = await sendChatGPTMessage(page, prompt);
+        const sent = await sendChatGPTMessage(page, prompt, { conversation });
         if (!sent) {
-            throw new CommandExecutionError('Failed to send message to ChatGPT', `Open ${CHATGPT_URL} and verify the composer is ready.`);
+            throw new CommandExecutionError('Could not confirm a new outgoing message in ChatGPT.', `Check ${CHATGPT_URL} before retrying; the message may already have been submitted.`);
         }
 
         const { conversationId, conversationUrl } = await waitForConversationUrl(page);

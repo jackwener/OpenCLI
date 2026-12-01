@@ -69,8 +69,16 @@ export interface FetchJsonOptions {
 
 export type BrowserEvaluateFunction<Args extends unknown[] = unknown[], Result = unknown> = (...args: Args) => Result | Promise<Result>;
 
+export interface NavigateOptions {
+  waitUntil?: 'load' | 'none';
+  settleMs?: number;
+  allowBoundNavigation?: boolean;
+  /** Require a completed navigation, reloading the leased tab if it is already at the target. */
+  forceReload?: boolean;
+}
+
 export interface IPage {
-  goto(url: string, options?: { waitUntil?: 'load' | 'none'; settleMs?: number }): Promise<void>;
+  goto(url: string, options?: NavigateOptions): Promise<void>;
   evaluate<T = any>(js: string): Promise<T>;
   evaluate<Args extends unknown[], T>(fn: BrowserEvaluateFunction<Args, T>, ...args: Args): Promise<Awaited<T>>;
   /** Execute a write without replaying page code after navigation; throws on an unknown outcome. */

@@ -45,6 +45,8 @@ export interface Command {
   siteSession?: 'ephemeral' | 'persistent';
   /** URL to navigate to (navigate action) */
   url?: string;
+  /** Require a completed navigation, reloading a same-URL tab (navigate action). */
+  forceReload?: boolean;
   /** Sub-operation for tabs: list, new, close, select */
   op?: 'list' | 'new' | 'close' | 'select';
   /** Tab index for tabs select/close */
