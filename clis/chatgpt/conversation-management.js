@@ -12,6 +12,12 @@ const CONVERSATION_PATH = new RegExp(`^/(?:g/g-p-[A-Za-z0-9_-]+/)?c/(${ID})$`);
 const ID_OR_URL = 'Conversation ID or full https://chatgpt.com conversation URL, including project URLs';
 const ARCHIVED_CHATS_PATH = '/settings/archived-chats';
 
+// Project URLs can include an optional human-readable slug. The UI links
+// to the same project by its canonical ID without that slug.
+function conversationRouteKey(path) {
+    return path.replace(/^\/g\/(g-p-[0-9a-f]{32})(?:-[A-Za-z0-9_-]+)?\/c\//, '/g/$1/c/');
+}
+
 export const conversationTargetArg = { name: 'id', positional: true, required: true, help: ID_OR_URL };
 
 function parseTarget(value) {
@@ -31,7 +37,11 @@ function parseTarget(value) {
 // Runs in the browser. Each action resolves the current control again and
 // verifies its scope in the same evaluation that activates it.
 function conversationUI({ step, origin, pathPattern, path, title, archivePath }) {
+    const readiness = step === 'rename-ready' || step === 'archive-ready' || step === 'sidebar-ready';
+    if (readiness) step = step.slice(0, -6);
     const conversationPath = new RegExp(pathPattern);
+    const routeKey = value => value.replace(/^\/g\/(g-p-[0-9a-f]{32})(?:-[A-Za-z0-9_-]+)?\/c\//, '/g/$1/c/');
+    const sameRoute = (left, right) => routeKey(left) === routeKey(right);
     const controls = 'button, [role="button"], [role="menuitem"]';
     const visible = (el) => {
         if (el.closest('[hidden], [inert], [aria-hidden="true"]')) return false;
@@ -43,17 +53,18 @@ function conversationUI({ step, origin, pathPattern, path, title, archivePath })
         Array.from(scope.querySelectorAll(selector)).filter(el => visible(el) && predicate(el));
     const label = el => (el.getAttribute('aria-label') || el.innerText || el.textContent || el.title || '').trim();
     const named = (scope, selector, name) => matches(scope, selector, el => name.test(label(el)));
-    const unavailable = name => ({ error: `${name} is missing, disabled, or ambiguous.` });
+    const unavailable = name => readiness ? { matched: false } : { error: `${name} is missing, disabled, or ambiguous.` };
     const enabled = el => el instanceof HTMLElement && !el.closest(':disabled, [aria-disabled="true"], [data-disabled]');
     const click = (nodes, name) => {
         if (nodes.length !== 1 || !enabled(nodes[0])) return unavailable(name);
+        if (readiness) return { matched: true };
         nodes[0].click();
         return { ok: true };
     };
     const isConversationLink = (link, targetPath) => link.matches('a[href]') && link.origin === origin
         && !link.username && !link.password
         && !link.hash
-        && (targetPath ? link.pathname === targetPath : conversationPath.test(link.pathname));
+        && (targetPath ? sameRoute(link.pathname, targetPath) : conversationPath.test(link.pathname));
     const links = (scope, targetPath) => matches(scope, 'a[href]', link => isConversationLink(link, targetPath));
     const belongsTo = (menu, trigger) => {
         const controlledId = trigger.getAttribute('aria-controls');
@@ -79,9 +90,20 @@ function conversationUI({ step, origin, pathPattern, path, title, archivePath })
     // missing sidebar row. Never interact with controls in this list.
     if (step === 'verify-archive' && location.pathname === archivePath) {
         const panel = matches(document, '[data-settings-panel-slug="archived-chats"]');
-        const archived = links(document, path).filter(link => link.closest('section')
+        // Archived project chats may be listed with their globally unique
+        // conversation ID in a standalone /c/<id> URL.
+        const archived = links(document).filter(link => (sameRoute(link.pathname, path)
+            || link.pathname === `/c/${path.match(conversationPath)?.[1]}`) && link.closest('section')
             && !link.closest('nav, [role="navigation"], [data-sidebar-chatgpt-conversation-key]'));
-        return { matched: panel.length === 1 && archived.length === 1 };
+        if (panel.length !== 1 || archived.length !== 1) return { matched: false };
+        // Require an Unarchive control on the exact archived row. Do not
+        // count a link to the current chat in some other settings content.
+        for (let row = archived[0].parentElement; row && row !== document.body; row = row.parentElement) {
+            if (links(row).length !== 1) break;
+            const unarchive = matches(row, 'button[data-archived-chat-unarchive="true"]');
+            if (unarchive.length) return { matched: unarchive.length === 1 && enabled(unarchive[0]) };
+        }
+        return { matched: false };
     }
 
     if (step === 'profile' || step === 'settings') {
@@ -117,15 +139,22 @@ function conversationUI({ step, origin, pathPattern, path, title, archivePath })
         return { matched: unarchive.length === 1 && enabled(unarchive[0]) };
     }
 
-    if (location.pathname !== path) return { error: 'The browser left the verified conversation.' };
+    if (!sameRoute(location.pathname, path)) return { error: 'The browser left the verified conversation.' };
     if (dialogs().length) return unavailable('Conversation controls');
 
     const conversationId = path.match(conversationPath)?.[1];
     const rowKey = `chatgpt:conversation:${conversationId}`;
     const keyedRows = matches(document, '[data-sidebar-chatgpt-conversation-key]',
         row => row.getAttribute('data-sidebar-chatgpt-conversation-key') === rowKey);
-    const candidates = links(document, path).filter(link => link.closest('nav, [role="navigation"], [data-sidebar-item="true"], [data-sidebar-chatgpt-conversation-key]'));
+    if (keyedRows.length > 1) return unavailable('Exact conversation row');
+    // The same chat may also appear in a pinned/recents section. Prefer its
+    // unique keyed row, but still require a matching conversation route.
+    const candidates = keyedRows.length === 1 ? links(keyedRows[0], path)
+        : links(document, path).filter(link => link.closest('nav, [role="navigation"], [data-sidebar-item="true"]'));
     if (step === 'sidebar' && candidates.length === 0) {
+        if (readiness) return { matched: false };
+        const toggle = matches(document, 'button[aria-controls="app-shell-sidebar"][aria-expanded="false"]');
+        if (toggle.length) return click(toggle, 'Sidebar opener');
         const open = named(document, 'button', /^(?:open|show) sidebar$|^(?:打开|展开)(?:侧边栏|边栏)$/i);
         return click(open, 'Sidebar opener (the exact conversation link is not visible)');
     }
@@ -135,7 +164,6 @@ function conversationUI({ step, origin, pathPattern, path, title, archivePath })
     const editingKeyedRow = step === 'save-title' && candidates.length === 0 && keyedRows.length === 1
         && keyedRows[0].querySelector('[data-inline-rename-input="true"]');
     if (candidates.length !== 1 && !editingKeyedRow) return unavailable('Exact conversation link');
-    if (keyedRows.length > 1) return unavailable('Exact conversation row');
     const link = candidates[0];
     const row = editingKeyedRow ? keyedRows[0] : link.closest('[data-sidebar-chatgpt-conversation-key], [data-sidebar-item="true"], li, [role="listitem"]') || link;
     if (keyedRows.length === 1 && row !== keyedRows[0]) return unavailable('Exact conversation row');
@@ -143,7 +171,7 @@ function conversationUI({ step, origin, pathPattern, path, title, archivePath })
     if (row === link) rowLinks.push(link);
     if (rowLinks.length !== (editingKeyedRow ? 0 : 1)) return unavailable('Exact conversation row');
 
-    if (step === 'sidebar') return { ok: true };
+    if (step === 'sidebar') return readiness ? { matched: true } : { ok: true };
     if (step === 'verify-title') return { matched: editors(row).length === 0 && chatTitle(link) === title };
     if (step === 'save-title') {
         const fields = editingKeyedRow ? matches(row, 'input[data-inline-rename-input="true"]') : editors(row);
@@ -156,8 +184,8 @@ function conversationUI({ step, origin, pathPattern, path, title, archivePath })
         input.dispatchEvent(new Event('input', { bubbles: true }));
         const identityPreserved = editingKeyedRow
             ? row.getAttribute('data-sidebar-chatgpt-conversation-key') === rowKey
-            : link.isConnected && link.pathname === path;
-        if (input.value !== title || !input.isConnected || location.pathname !== path
+            : link.isConnected && sameRoute(link.pathname, path);
+        if (input.value !== title || !input.isConnected || !sameRoute(location.pathname, path)
             || !identityPreserved || !row.contains(input)) {
             return { error: 'The title editor changed while entering the new title.' };
         }
@@ -221,7 +249,7 @@ async function openTarget(page, target) {
         throw new AuthRequiredError(CHATGPT_DOMAIN, 'ChatGPT redirected to sign-in.');
     }
     if (current.origin !== CHATGPT_URL || current.pathname.match(CONVERSATION_PATH)?.[1] !== target.id
-        || (target.path && current.pathname !== target.path)) {
+        || (target.path && conversationRouteKey(current.pathname) !== conversationRouteKey(target.path))) {
         throw new CommandExecutionError('ChatGPT did not open the exact requested conversation.',
             'Open the chat in the browser and copy its complete URL.');
     }
@@ -236,6 +264,16 @@ async function waitForState(page, step, path, title) {
     throw new CommandExecutionError('The expected conversation state did not appear.');
 }
 
+async function prepareSidebar(page, path, title, action) {
+    // Login readiness does not imply the project/sidebar data is mounted.
+    try { await waitForState(page, 'sidebar-ready', path, title); }
+    catch (error) {
+        if (!(error instanceof CommandExecutionError) || error.message !== 'The expected conversation state did not appear.') throw error;
+    }
+    await action('sidebar');
+    await waitForState(page, 'sidebar-ready', path, title);
+}
+
 export async function manageConversation(page, command, args) {
     const target = parseTarget(args.id);
     const title = typeof args.title === 'string' ? args.title.trim() : '';
@@ -248,10 +286,13 @@ export async function manageConversation(page, command, args) {
 
     const path = await openTarget(page, target);
     const action = step => runUI(page, step, path, title, { action: true });
-    await action('sidebar');
+    await prepareSidebar(page, path, title, action);
     await action('conversation-menu');
 
     try {
+        // Native popover contents can mount after the trigger acknowledges
+        // the click. Observe readiness without replaying either write action.
+        await waitForState(page, `${command}-ready`, path, title);
         const result = await action(command);
         if (command === 'rename') {
             await action('save-title');
@@ -260,7 +301,7 @@ export async function manageConversation(page, command, args) {
             // first so the next observation comes from a fresh page.
             await page.goto(CHATGPT_URL, { settleMs: 2000 });
             await openTarget(page, { ...target, path });
-            await action('sidebar');
+            await prepareSidebar(page, path, title, action);
             await waitForState(page, 'verify-title', path, title);
         } else if (result.shortcut === true) {
             await page.goto(CHATGPT_URL + ARCHIVED_CHATS_PATH, { settleMs: 2000 });

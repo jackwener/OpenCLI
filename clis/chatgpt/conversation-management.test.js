@@ -99,8 +99,11 @@ function fixture({ path = normalPath, renameResult = 'persisted', archiveResult 
 }
 
 describe('ChatGPT conversation management', () => {
-    it.each(['zh', 'de', 'fr'])('uses declared shortcuts and keyed rows on modern %s UI', async locale => {
+    it.each(['zh', 'de', 'fr'].flatMap(locale => [false, true].map(project => [locale, project])))('uses declared shortcuts and keyed rows on modern %s UI (project=%s)', async (locale, project) => {
         const labels = { zh: ['置顶', '重命名', '归档', '移至项目'], de: ['Anheften', 'Umbenennen', 'Archivieren', 'In Projekt verschieben'], fr: ['Épingler', 'Renommer', 'Archiver', 'Déplacer vers un projet'] }[locale];
+        const path = project ? `/g/g-p-${'1'.repeat(32)}-fixture/c/${id}` : normalPath;
+        const linkPath = project ? `/g/g-p-${'1'.repeat(32)}/c/${id}` : normalPath;
+        const target = project ? origin + path : id;
         const dom = new JSDOM('', { url: origin, runScripts: 'outside-only' });
         const { document, HTMLElement } = dom.window;
         HTMLElement.prototype.getBoundingClientRect = () => ({ width: 120, height: 36 });
@@ -112,10 +115,11 @@ describe('ChatGPT conversation management', () => {
         const render = () => {
             document.body.innerHTML = '<div id="prompt-textarea"></div>';
             if (dom.window.location.pathname === '/settings/archived-chats') {
-                document.body.innerHTML += `<button data-settings-panel-slug="archived-chats">${labels[2]}</button><section>${archived ? `<a href="${normalPath}">${savedTitle}</a>` : ''}</section>`;
+                document.body.innerHTML += `<button data-settings-panel-slug="archived-chats">${labels[2]}</button><section>${archived ? `<div><a href="${normalPath}">${savedTitle}</a><button data-archived-chat-unarchive="true">Unarchive</button></div>` : ''}</section>`;
                 return;
             }
-            document.body.innerHTML += `<a href="#content">Skip</a><nav>${archived ? '' : `<div role="listitem" data-sidebar-chatgpt-conversation-key="chatgpt:conversation:${id}"><a href="${normalPath}">${savedTitle}</a><button aria-haspopup="menu" aria-controls="target-menu">Options</button></div>`}</nav>`;
+            document.body.innerHTML += `<a href="#content">Skip</a><nav>${archived ? '' : `<div role="listitem" data-sidebar-chatgpt-conversation-key="chatgpt:conversation:${id}"><a href="${linkPath}">${savedTitle}</a><button aria-haspopup="menu" aria-controls="target-menu">Options</button></div>${project ? `<div data-sidebar-item="true"><a href="${linkPath}">${savedTitle}</a><button id="decoy" aria-haspopup="menu">Options</button></div>` : ''}`}</nav>`;
+            document.querySelector('#decoy')?.addEventListener('click', deleteChat);
             const row = document.querySelector('[data-sidebar-chatgpt-conversation-key]');
             row?.querySelector('button').addEventListener('click', () => {
                 row.insertAdjacentHTML('beforeend', `<div role="menu" id="target-menu"><button role="menuitem" aria-keyshortcuts="P">${labels[0]} P</button><button role="menuitem" aria-keyshortcuts="R">${labels[1]} R</button><button role="menuitem" aria-haspopup="menu">${labels[3]}</button><button role="menuitem" aria-keyshortcuts="A">${labels[2]} A</button><button role="menuitem">Delete</button></div>`);
@@ -135,8 +139,8 @@ describe('ChatGPT conversation management', () => {
         };
         const evaluate = async script => dom.window.eval(script);
         const page = { evaluate, evaluateOnce: evaluate, sleep: vi.fn(), goto: async url => { dom.reconfigure({ url }); render(); } };
-        await expect(renameCommand.func(page, { id, title: 'Modern title' })).resolves.toEqual([{ Id: id, Url: origin + normalPath, Title: 'Modern title' }]);
-        await expect(archiveCommand.func(page, { id })).resolves.toEqual([{ Id: id, Url: origin + normalPath, Archived: true }]);
+        await expect(renameCommand.func(page, { id: target, title: 'Modern title' })).resolves.toEqual([{ Id: id, Url: origin + path, Title: 'Modern title' }]);
+        await expect(archiveCommand.func(page, { id: target })).resolves.toEqual([{ Id: id, Url: origin + path, Archived: true }]);
         expect(persist.mock.calls).toEqual([['Modern title']]);
         expect(archive).toHaveBeenCalledTimes(1);
         expect(deleteChat).not.toHaveBeenCalled();
