@@ -4671,6 +4671,66 @@
   },
   {
     "site": "boss",
+    "name": "chatmsg-dom",
+    "description": "Read the currently loaded BOSS job-seeker conversation by contact, company, and job",
+    "access": "read",
+    "domain": "www.zhipin.com",
+    "strategy": "ui",
+    "browser": true,
+    "args": [
+      {
+        "name": "contact",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "Exact contact name from the inbox"
+      },
+      {
+        "name": "company",
+        "type": "str",
+        "required": true,
+        "help": "Exact company name from the inbox"
+      },
+      {
+        "name": "job",
+        "type": "str",
+        "required": true,
+        "help": "Exact job title shown in the conversation header"
+      },
+      {
+        "name": "account",
+        "type": "str",
+        "required": false,
+        "help": "Optional exact name shown for the signed-in job seeker"
+      },
+      {
+        "name": "limit",
+        "type": "int",
+        "default": 20,
+        "required": false,
+        "help": "Maximum number of currently loaded messages"
+      }
+    ],
+    "columns": [
+      "account",
+      "company",
+      "contact",
+      "job",
+      "message_id",
+      "direction",
+      "type",
+      "time",
+      "text",
+      "status"
+    ],
+    "type": "js",
+    "modulePath": "boss/chatmsg-dom.js",
+    "sourceFile": "boss/chatmsg-dom.js",
+    "navigateBefore": false,
+    "defaultWindowMode": "background"
+  },
+  {
+    "site": "boss",
     "name": "detail",
     "description": "BOSS直聘查看职位详情",
     "access": "read",

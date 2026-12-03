@@ -9,7 +9,7 @@ const inboxUrl = 'https://www.zhipin.com/web/geek/chat';
 const inboxHeader = '<div class="nav-figure">示例用户</div><li class="selected"><span class="label-name">全部</span></li>';
 const contacts = `<div class="user-list-content">
   <div class="friend-content">
-    <div class="title-box"><span class="name-text">示例招聘者</span></div>
+    <div class="title-box"><span class="name-box"><span class="name-text">示例招聘者</span><span>示例公司</span><i class="vline"></i><span>招聘经理</span></span></div>
     <span class="last-msg-text">示例消息</span><span class="time">10:30</span>
   </div>
   <div class="friend-content">
@@ -25,9 +25,9 @@ function browserPage(html, url = inboxUrl) {
         wait: vi.fn(),
         // Execute the real browser extractor. The mock only accepts DOM functions,
         // so sending an API script through the browser would fail the test.
-        evaluate: vi.fn((fn, limit) => {
+        evaluate: vi.fn((fn, ...args) => {
             expect(typeof fn).toBe('function');
-            return window.eval(`(${fn.toString()})(${limit})`);
+            return window.eval(`(${fn.toString()})(...${JSON.stringify(args)})`);
         }),
     };
 }
@@ -37,7 +37,7 @@ describe('boss chatlist rendered job-seeker inbox', () => {
         const page = browserPage(inboxHeader + contacts);
         const rows = await command.func(page, { side: 'geek', source: 'dom', limit: 1 });
         expect(rows).toEqual([{
-            name: '示例招聘者', company: '', job: '', title: '', last_msg: '示例消息',
+            name: '示例招聘者', company: '示例公司', job: '', title: '招聘经理', last_msg: '示例消息',
             last_time: '10:30', uid: '', security_id: '',
         }]);
         expect(page.goto).toHaveBeenCalledExactlyOnceWith(inboxUrl);

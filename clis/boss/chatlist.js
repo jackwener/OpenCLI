@@ -1,5 +1,6 @@
 import { cli, Strategy } from '@jackwener/opencli/registry';
-import { ArgumentError, AuthRequiredError, CommandExecutionError, EmptyResultError } from '@jackwener/opencli/errors';
+import { ArgumentError, CommandExecutionError, EmptyResultError } from '@jackwener/opencli/errors';
+import { buildRenderedGeekRows } from './geek-inbox-dom.js';
 import {
     requirePage, navigateToChat, navigateToGeekChat,
     fetchFriendList, fetchGeekFriendLabelList, fetchGeekFriendInfoList,
@@ -48,69 +49,6 @@ async function buildGeekRows(page, limit) {
             security_id: e.securityId || '',
         };
     });
-}
-
-function readRenderedGeekChats(limit) {
-    const { origin, pathname } = window.location;
-    if (origin !== 'https://www.zhipin.com') return { state: 'unexpected-page' };
-    if (/^\/web\/user(?:\/|$)/.test(pathname)) return { state: 'login' };
-    if (/^\/web\/passport(?:\/|$)/.test(pathname) || pathname === '/web/common/security/blocktip.html') {
-        return { state: 'verification' };
-    }
-    if (pathname !== '/web/geek/chat') return { state: 'unexpected-page' };
-
-    const text = (root, selector) => {
-        const element = root.querySelector(selector);
-        return (element?.innerText ?? element?.textContent ?? '').trim();
-    };
-    if (!text(document, '.nav-figure') || !text(document, 'li.selected .label-name').startsWith('全部')) {
-        return { state: 'pending' };
-    }
-    const rows = [];
-    for (const row of document.querySelectorAll('.user-list-content .friend-content')) {
-        const name = text(row, '.title-box .name-text');
-        if (!name) continue;
-        rows.push({
-            name,
-            company: '',
-            job: '',
-            title: '',
-            last_msg: text(row, '.last-msg-text'),
-            last_time: text(row, '.time'),
-            uid: '',
-            security_id: '',
-        });
-        if (rows.length === limit) break;
-    }
-    if (rows.length) return { state: 'ready', rows };
-    if (text(document, '.no-data .no-setting-text') === '30天内暂无联系人') {
-        return { state: 'empty' };
-    }
-    return { state: 'pending' };
-}
-
-async function buildRenderedGeekRows(page, limit) {
-    await navigateToGeekChat(page);
-    for (let attempt = 0; attempt < 5; attempt++) {
-        const result = await page.evaluate(readRenderedGeekChats, limit);
-        switch (result?.state) {
-        case 'ready':
-            return result.rows;
-        case 'login':
-            throw new AuthRequiredError('www.zhipin.com', 'BOSS redirected the inbox to its sign-in page');
-        case 'verification':
-            throw new AuthRequiredError('www.zhipin.com', 'BOSS requires security verification',
-                'Complete verification on the official BOSS site or app before retrying');
-        case 'empty':
-            throw new EmptyResultError('boss chatlist', 'The rendered inbox shows no contacts in the last 30 days');
-        case 'pending':
-            if (attempt < 4) await page.wait({ time: 1 });
-            break;
-        default:
-            throw new CommandExecutionError('BOSS did not open the expected job-seeker inbox');
-        }
-    }
-    throw new CommandExecutionError('BOSS inbox did not render the All conversations list');
 }
 
 cli({
