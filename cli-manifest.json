@@ -4594,6 +4594,17 @@
           "boss",
           "geek"
         ]
+      },
+      {
+        "name": "source",
+        "type": "str",
+        "default": "api",
+        "required": false,
+        "help": "Read from the API or the rendered job-seeker inbox (DOM requires --side geek)",
+        "choices": [
+          "api",
+          "dom"
+        ]
       }
     ],
     "columns": [
