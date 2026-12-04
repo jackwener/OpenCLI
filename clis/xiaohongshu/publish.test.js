@@ -688,6 +688,8 @@ describe('xiaohongshu publish', () => {
                 markerChecks += 1;
                 return markerChecks % 2 === 1 ? 0 : 1;
             }
+            if (code.includes('__opencli_xhs_topic_line_count'))
+                return 1;
             if (code.includes('__opencli_xhs_fill_phase') && code.includes('"locate"')) {
                 return code.includes('[contenteditable="true"][placeholder*="标题"]')
                     ? { ok: true, sel: '[contenteditable="true"][placeholder*="标题"]', kind: 'contenteditable' }
@@ -727,9 +729,12 @@ describe('xiaohongshu publish', () => {
         expect(insertText).toHaveBeenCalledWith('#效率提升');
         // Body editor was focused once per topic before typing.
         expect(focusCalls.length).toBe(2);
-        // pressKey was called at least twice per topic (separator + accept).
+        // Enter starts the topic line once, then accepts each suggestion;
+        // later topics are separated by a space so they stay on one line.
         const enterCount = pressKey.mock.calls.filter(args => args[0] === 'Enter').length;
-        expect(enterCount).toBeGreaterThanOrEqual(4);
+        expect(enterCount).toBe(3);
+        const typed = insertText.mock.calls.map(args => args[0]);
+        expect(typed.slice(typed.indexOf('#AI'))).toEqual(['#AI', ' ', '#效率提升']);
         // Chip-marker postcondition checked before and after each topic.
         expect(markerChecks).toBe(4);
         expect(result).toEqual([
@@ -738,6 +743,86 @@ describe('xiaohongshu publish', () => {
                 detail: '"带话题的标题" · 1张图片 · 话题: AI 效率提升 · 发布成功',
             },
         ]);
+    });
+    it('fails typed when attached topics end up on more than one line', async () => {
+        const cmd = getRegistry().get('xiaohongshu/publish');
+        expect(cmd?.func).toBeTypeOf('function');
+        const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-xhs-publish-'));
+        const imagePath = path.join(tempDir, 'demo.jpg');
+        fs.writeFileSync(imagePath, Buffer.from([0xff, 0xd8, 0xff, 0xd9]));
+        const insertText = vi.fn().mockResolvedValue(undefined);
+        const pressKey = vi.fn().mockResolvedValue(undefined);
+        const focusCalls = [];
+        // Track per-topic chip-marker evaluate calls: before selection, then
+        // after Enter accepts the highlighted suggestion.
+        let markerChecks = 0;
+        // Skip the upload path entirely: page.setFileInput is a no-op for
+        // these tests because the topic flow is what we care about.
+        const setFileInput = vi.fn().mockResolvedValue(undefined);
+        const page = createConditionalPageMock((code) => {
+            if (code.includes('location.href'))
+                return 'https://creator.xiaohongshu.com/publish/publish?from=menu_left';
+            if (code.includes("const targets = ['上传图文', '图文', '图片']"))
+                return { ok: true, target: '上传图文', text: '上传图文' };
+            if (code.includes('hasTitleInput') && code.includes('hasVideoSurface'))
+                return { state: 'editor_ready', hasTitleInput: true, hasImageInput: true, hasVideoSurface: false };
+            // CDP setFileInput selector probe.
+            if (code.includes('document.querySelector(sels)')) {
+                return 'input[type="file"][accept*="image"]';
+            }
+            if (code.includes('const images =') && code.includes('dt.items.add(new File)'))
+                return { ok: true, count: 1 };
+            if (code.includes('[class*="upload"][class*="progress"]'))
+                return false;
+            if (code.includes('const sels =') && code.includes('for (const sel of sels)'))
+                return true;
+            // Body-editor focus helper.
+            if (code.includes('node.isContentEditable') && code.includes('selectNodeContents')) {
+                focusCalls.push(true);
+                return true;
+            }
+            // Body-scoped chip-marker postcondition. Each topic checks count
+            // before and after Enter; simulate one new marker after selection.
+            if (code.includes('__opencli_xhs_topic_marker_count')) {
+                markerChecks += 1;
+                return markerChecks % 2 === 1 ? 0 : 1;
+            }
+            if (code.includes('__opencli_xhs_topic_line_count'))
+                return 2;
+            if (code.includes('__opencli_xhs_fill_phase') && code.includes('"locate"')) {
+                return code.includes('[contenteditable="true"][placeholder*="标题"]')
+                    ? { ok: true, sel: '[contenteditable="true"][placeholder*="标题"]', kind: 'contenteditable' }
+                    : { ok: true, sel: '[contenteditable="true"][class*="content"]', kind: 'contenteditable' };
+            }
+            if (code.includes('__opencli_xhs_fill_phase') && code.includes('"prepare"'))
+                return { ok: true };
+            if (code.includes('__opencli_xhs_fill_phase') && code.includes('"verify"')) {
+                return code.includes('[contenteditable="true"][placeholder*="标题"]')
+                    ? { ok: true, actual: '带话题的标题' }
+                    : { ok: true, actual: '带话题的正文' };
+            }
+            if (code.includes('(function(selectors, text)')) {
+                return code.includes('[contenteditable="true"][placeholder*="标题"]')
+                    ? { ok: true, sel: '[contenteditable="true"][placeholder*="标题"]', kind: 'contenteditable', actual: '带话题的标题' }
+                    : { ok: true, sel: '[contenteditable="true"][class*="content"]', kind: 'contenteditable', actual: '带话题的正文' };
+            }
+            if (code.includes('labels.some'))
+                return { ok: true, via: 'click', text: '发布' };
+            if (code.includes('for (const el of document.querySelectorAll'))
+                return '发布成功';
+            throw new Error(`Unhandled evaluate call: ${code.slice(0, 120)}`);
+        }, {
+            insertText,
+            pressKey,
+            setFileInput,
+        });
+        await expect(cmd.func(page, {
+            title: '带话题的标题',
+            content: '带话题的正文',
+            images: imagePath,
+            topics: 'AI,效率提升',
+            draft: false,
+        })).rejects.toThrow('not on a single line (found on 2 lines)');
     });
     it('fails typed when XHS does not render the topic chip marker after Enter', async () => {
         const cmd = getRegistry().get('xiaohongshu/publish');
