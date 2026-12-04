@@ -85,7 +85,8 @@ opencli chatgpt image "a tiny watercolor fox" --sd true
 ## Behavior
 
 - ChatGPT web commands use persistent site sessions by default, so consecutive `ask` / `send` / `read` / `detail` commands continue in the same ChatGPT tab. Use `--site-session ephemeral` for one-shot isolated tabs.
-- `ask` waits for the first stable assistant response after sending. `send` submits only and returns immediately.
+- `ask` waits for the first stable assistant response after sending. `send` returns once a new outgoing user message matches the prompt.
+- `send`, `ask`, and `ask-file` refresh an existing conversation in the same tab before sending. If you use Browser Bridge, this requires an extension build with forced navigation support. Use `--conversation` with a conversation ID or a full URL, including project conversation URLs.
 - `ask-file` targets the active composer, selects a compatible document input, and waits for new, visible attachment chips with exact filenames or standard numeric deduplication suffixes. Historical filename text, existing attachments, unrelated media, pending uploads, and error chips do not confirm this upload. The prompt is not sent if readiness cannot be confirmed. Older Browser Bridge versions use the same pinned file input through a compatibility path that transfers bounded chunks before a single file assignment, limited to 25 MB per file; larger files require current native file-input support.
 - `history` reads visible `/c/<id>` links from the ChatGPT sidebar; it does not use private backend APIs.
 - `deep-research-result` opens the requested conversation and extracts completed Deep Research output from that conversation's `/backend-api/conversation/<id>` payload, especially `metadata.chatgpt_sdk.widget_state.report_message`. It does not return a success row when no completed report is present.

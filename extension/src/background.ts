@@ -1769,13 +1769,18 @@ async function handleNavigate(cmd: Command, leaseKey: string): Promise<Result> {
   const cmdTabId = await resolveCommandTabId(cmd);
   const resolved = await resolveTab(cmdTabId, leaseKey);
   const tabId = resolved.tabId;
+  const forceReload = cmd.forceReload === true;
+  if (forceReload && cmdTabId !== undefined && tabId !== cmdTabId) {
+    return { id: cmd.id, ok: false, error: 'The leased tab changed before forced navigation.' };
+  }
 
   const beforeTab = resolved.tab ?? await chrome.tabs.get(tabId);
   const beforeNormalized = normalizeUrlForComparison(beforeTab.url);
   const targetUrl = cmd.url;
+  const sameUrl = isTargetUrl(beforeTab.url, targetUrl);
 
   // Fast-path: tab is already at the target URL and fully loaded.
-  if (beforeTab.status === 'complete' && isTargetUrl(beforeTab.url, targetUrl)) {
+  if (!forceReload && beforeTab.status === 'complete' && sameUrl) {
     return pageScopedResult(cmd.id, tabId, { title: beforeTab.title, url: beforeTab.url, timedOut: false });
   }
 
@@ -1791,24 +1796,31 @@ async function handleNavigate(cmd: Command, leaseKey: string): Promise<Result> {
     await executor.detach(tabId);
   }
 
-  await chrome.tabs.update(tabId, { url: targetUrl });
+  const reload = forceReload && isTargetUrl(beforeTab.url?.split('#')[0], targetUrl.split('#')[0]);
+  // A fragment-only update does not load a new document.
+  if (!forceReload || (reload && !sameUrl)) {
+    await chrome.tabs.update(tabId, { url: targetUrl });
+  }
 
   // Wait until navigation completes. Resolve when status is 'complete' AND either:
   // - the URL matches the target (handles same-URL / canonicalized navigations), OR
   // - the URL differs from the pre-navigation URL (handles redirects).
   let timedOut = false;
-  await new Promise<void>((resolve) => {
+  await new Promise<void>((resolve, reject) => {
     let settled = false;
+    let sawLoading = false;
+    let completed = false;
+    let accepted = !forceReload;
     let checkTimer: ReturnType<typeof setTimeout> | null = null;
     let timeoutTimer: ReturnType<typeof setTimeout> | null = null;
 
-    const finish = () => {
+    const finish = (onFinished = resolve) => {
       if (settled) return;
       settled = true;
       chrome.tabs.onUpdated.removeListener(listener);
       if (checkTimer) clearTimeout(checkTimer);
       if (timeoutTimer) clearTimeout(timeoutTimer);
-      resolve();
+      onFinished();
     };
 
     const isNavigationDone = (url: string | undefined): boolean => {
@@ -1817,21 +1829,26 @@ async function handleNavigate(cmd: Command, leaseKey: string): Promise<Result> {
 
     const listener = (id: number, info: chrome.tabs.TabChangeInfo, tab: chrome.tabs.Tab) => {
       if (id !== tabId) return;
-      if (info.status === 'complete' && isNavigationDone(tab.url ?? info.url)) {
-        finish();
+      if (info.status === 'loading') {
+        sawLoading = true;
+        completed = false;
+      }
+      if (info.status === 'complete' && (!forceReload || sawLoading) && isNavigationDone(tab.url ?? info.url)) {
+        completed = true;
+        if (accepted) finish();
       }
     };
     chrome.tabs.onUpdated.addListener(listener);
 
-    // Also check if the tab already navigated (e.g. instant cache hit)
-    checkTimer = setTimeout(async () => {
-      try {
-        const currentTab = await chrome.tabs.get(tabId);
-        if (currentTab.status === 'complete' && isNavigationDone(currentTab.url)) {
-          finish();
-        }
-      } catch { /* tab gone */ }
-    }, 100);
+    if (!forceReload) {
+      // An instant cache hit might have completed before the listener was attached.
+      checkTimer = setTimeout(async () => {
+        try {
+          const currentTab = await chrome.tabs.get(tabId);
+          if (currentTab.status === 'complete' && isNavigationDone(currentTab.url)) finish();
+        } catch { /* tab gone */ }
+      }, 100);
+    }
 
     // Timeout fallback with warning
     timeoutTimer = setTimeout(() => {
@@ -1839,8 +1856,24 @@ async function handleNavigate(cmd: Command, leaseKey: string): Promise<Result> {
       console.warn(`[opencli] Navigate to ${targetUrl} timed out after 15s`);
       finish();
     }, 15000);
+
+    if (forceReload) {
+      // Register first, and require a fresh loading/complete cycle. The old
+      // document may still be reported as complete after Chrome accepts reload.
+      void Promise.resolve().then(async () => {
+        await (reload
+          ? chrome.tabs.reload(tabId, { bypassCache: true })
+          : chrome.tabs.update(tabId, { url: targetUrl }));
+      }).then(() => {
+        accepted = true;
+        if (completed) finish();
+      }, (err) => finish(() => reject(err)));
+    }
   });
 
+  if (forceReload && timedOut) {
+    return { id: cmd.id, ok: false, error: 'Forced navigation timed out before the tab finished loading.' };
+  }
   let tab = await chrome.tabs.get(tabId);
 
   // Post-navigation drift detection: if the tab moved to another window
@@ -1857,7 +1890,10 @@ async function handleNavigate(cmd: Command, leaseKey: string): Promise<Result> {
     }
   }
 
-  return pageScopedResult(cmd.id, tabId, { title: tab.title, url: tab.url, timedOut });
+  if (forceReload && (tab.status !== 'complete' || tab.pendingUrl || !isSafeNavigationUrl(tab.url ?? ''))) {
+    return { id: cmd.id, ok: false, error: 'The tab did not finish loading a web page after forced navigation.' };
+  }
+  return pageScopedResult(cmd.id, tabId, { title: tab.title, url: tab.url, timedOut, ...(forceReload && { forceReload }) });
 }
 
 async function handleTabs(cmd: Command, leaseKey: string): Promise<Result> {

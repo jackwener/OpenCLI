@@ -234,6 +234,34 @@ describe('site slot pool — real Chrome', () => {
     expect(urls).toEqual(expect.arrayContaining([`${base}/?run=a`, `${base}/?run=b`]));
   }, 60_000);
 
+  it('reloads a reused tab only when explicitly requested', async (ctx) => {
+    if (skipReason) ctx.skip(skipReason);
+    const url = `${base}/?refresh-fixture`;
+    const command = cli({
+      site: 'refresh-e2e', name: 'probe', access: 'read', description: 'same-tab reload probe',
+      browser: true, strategy: Strategy.PUBLIC, navigateBefore: false, siteSession: 'persistent',
+      func: async (page: IPage) => {
+        await page.goto(url);
+        const first = await page.evaluate('performance.timeOrigin');
+        await page.evaluate('window.__reloadFixture = 42');
+        await page.goto(url);
+        const reused = await page.evaluate('({ timeOrigin: performance.timeOrigin, marker: window.__reloadFixture })');
+        await page.goto(url, { forceReload: true });
+        const reloaded = await page.evaluate('({ timeOrigin: performance.timeOrigin, marker: window.__reloadFixture ?? null, ready: document.readyState })');
+        return [{ first, reused, reloaded }];
+      },
+    });
+    const [result] = await executeCommand(command, {}, false, { profile: contextId }) as Array<{
+      first: number; reused: {timeOrigin: number; marker: number}; reloaded: {timeOrigin: number; marker: null; ready: string};
+    }>;
+    expect(result.reused).toEqual({ timeOrigin: result.first, marker: 42 });
+    expect(result.reloaded.timeOrigin).toBeGreaterThan(result.first);
+    expect(result.reloaded.marker).toBeNull();
+    expect(result.reloaded.ready).toBe('complete');
+    const urls = await launchedPageUrls(userDataDir);
+    expect(urls.filter(u => u === url)).toHaveLength(1);
+  }, 60_000);
+
   it('brings a warm slot tab back to the front after another session took it', async (ctx) => {
     if (skipReason) ctx.skip(skipReason);
     const slotTabActive = async () => {

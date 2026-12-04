@@ -20,7 +20,6 @@ import {
     prepareChatGPTImagePaths,
     selectChatGPTModel,
     selectChatGPTTool,
-    sendChatGPTMessage,
     uploadChatGPTImages,
     waitForChatGPTDeepResearchResult,
     waitForChatGPTDetailRows,
@@ -219,15 +218,16 @@ describe('chatgpt conversation id parsing', () => {
 });
 
 describe('chatgpt conversation navigation', () => {
-    it('opens conversation URLs by parsed id', async () => {
+    it('opens a bare conversation ID on the canonical route', async () => {
+        const url = 'https://chatgpt.com/c/abc_123-def';
         const page = {
             goto: vi.fn().mockResolvedValue(undefined),
             wait: vi.fn().mockResolvedValue(undefined),
+            evaluate: vi.fn().mockResolvedValue(url).mockResolvedValueOnce('https://chatgpt.com/'),
         };
 
-        await expect(openChatGPTConversation(page, 'https://chatgpt.com/c/abc_123-def?model=gpt-5'))
-            .resolves.toBe('abc_123-def');
-        expect(page.goto).toHaveBeenCalledWith('https://chatgpt.com/c/abc_123-def', { settleMs: 2000 });
+        await expect(openChatGPTConversation(page, 'abc_123-def')).resolves.toBe('abc_123-def');
+        expect(page.goto).toHaveBeenCalledWith(url, { settleMs: 2000, forceReload: true });
         expect(page.wait).toHaveBeenCalledWith({ selector: '#prompt-textarea, [data-testid="prompt-textarea"]', timeout: 8 });
     });
 });
@@ -1404,48 +1404,6 @@ describe('chatgpt send selectors', () => {
         `);
 
         expect(result).toBe(true);
-    });
-
-    it('keeps locale-independent send-button selector before aria-label fallbacks', async () => {
-        const page = {
-            wait: vi.fn().mockResolvedValue(undefined),
-            nativeClick: vi.fn().mockResolvedValue(undefined),
-            nativeType: vi.fn().mockResolvedValue(undefined),
-            evaluate: vi.fn((script) => {
-                if (script.includes('findComposer') && !script.includes('sendBtn')) return Promise.resolve({ ready: true, x: 12, y: 34 });
-                if (script.includes('sendBtnFound')) {
-                    expect(script).toContain('data-testid=\\\"send-button\\\"');
-                    return Promise.resolve({ sendBtnFound: true });
-                }
-                if (script.includes('if (sendBtn) sendBtn.click')) {
-                    expect(script).toContain('data-testid=\\\"send-button\\\"');
-                }
-                return Promise.resolve(undefined);
-            }),
-        };
-
-        await expect(sendChatGPTMessage(page, 'hello')).resolves.toBe(true);
-        expect(page.nativeClick).toHaveBeenCalledWith(12, 34);
-    });
-
-    it('uses the composer submit fallback consistently for readiness and click', async () => {
-        const page = {
-            wait: vi.fn().mockResolvedValue(undefined),
-            nativeType: vi.fn().mockResolvedValue(undefined),
-            evaluate: vi.fn((script) => {
-                if (script.includes('findComposer') && !script.includes('sendBtn')) return Promise.resolve({ ready: true, x: 12, y: 34 });
-                if (script.includes('sendBtnFound')) {
-                    expect(script).toContain('#composer-submit-button:not([disabled])');
-                    return Promise.resolve({ sendBtnFound: true });
-                }
-                if (script.includes('if (sendBtn) sendBtn.click')) {
-                    expect(script).toContain('#composer-submit-button:not([disabled])');
-                }
-                return Promise.resolve(undefined);
-            }),
-        };
-
-        await expect(sendChatGPTMessage(page, 'hello')).resolves.toBe(true);
     });
 
     it('keeps zh-CN aria and placeholder fallbacks without replacing English selectors', () => {

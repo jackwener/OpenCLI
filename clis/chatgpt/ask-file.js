@@ -4,15 +4,12 @@ import {
     CHATGPT_DOMAIN,
     currentChatGPTUrl,
     ensureChatGPTComposer,
-    ensureOnChatGPT,
     getChatGPTResponsePairCounts,
     getVisibleMessages,
     normalizeBooleanFlag,
-    openChatGPTConversation,
-    navigateToProject,
+    prepareChatGPTPromptTarget,
     parseChatGPTConversationId,
     sendChatGPTMessage,
-    startNewChat,
     uploadChatGPTFiles,
     waitForChatGPTResponse,
 } from './utils.js';
@@ -73,16 +70,7 @@ export const askFileCommand = cli({
             throw new ArgumentError('chatgpt ask-file cannot use --project and --conversation together');
         }
 
-        if (kwargs.conversation) {
-            await openChatGPTConversation(page, kwargs.conversation);
-        } else if (kwargs.project) {
-            await navigateToProject(page, kwargs.project);
-        } else if (normalizeBooleanFlag(kwargs.new)) {
-            await startNewChat(page);
-        } else {
-            await ensureOnChatGPT(page);
-        }
-
+        const conversation = await prepareChatGPTPromptTarget(page, kwargs);
         await ensureChatGPTComposer(page, 'ChatGPT ask-file requires an authenticated session with an active composer.');
 
         // 1. Upload files into composer
@@ -104,9 +92,12 @@ export const askFileCommand = cli({
         const baselinePairCounts = getChatGPTResponsePairCounts(baselineMessages, prompt);
 
         // 2. Send prompt
-        const sent = await sendChatGPTMessage(page, prompt);
+        const sent = await sendChatGPTMessage(page, prompt, { conversation });
         if (!sent) {
-            throw new CommandExecutionError('Failed to send message to ChatGPT');
+            throw new CommandExecutionError(
+                'Could not confirm a new outgoing message in ChatGPT.',
+                'Check the conversation before retrying; the message may already have been submitted.',
+            );
         }
 
         // 3. Wait for response with proactive UI error interception
