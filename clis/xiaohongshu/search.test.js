@@ -88,6 +88,42 @@ function noteCard({ id, title = '', likes = '0', signed = false, host = 'www.xia
     `;
 }
 
+function createCollapsedAiSearchPage() {
+    const ids = Array.from({ length: 5 }, (_, index) => `68e90be80000000004022e6${index}`);
+    const entry = (index, displayTitle = `Note ${index + 1}`) => ({
+        id: ids[index],
+        xsecToken: 'fixture-note-token',
+        noteCard: { displayTitle, user: { nickname: 'Author', userId: '68e90be80000000004022e99' } },
+    });
+    const dom = new JSDOM(`<div id="app"><div class="feeds-container">
+      ${noteCard({ id: ids[0], title: 'Note 1', signed: true })}
+      ${noteCard({ id: ids[1], title: 'Note 2', signed: true })}
+    </div></div>`, { url: 'https://www.xiaohongshu.com/search_result_ai?keyword=%25E6%25B5%258B%25E8%25AF%2595' });
+    const { document } = dom.window;
+    document.querySelectorAll('section').forEach(markVisible);
+    dom.window.scrollBy = vi.fn();
+    const store = {
+        searchValue: '测试',
+        state: 'success',
+        feeds: [entry(0), entry(1)],
+        hasMore: true,
+        loadMore: vi.fn(),
+    };
+    document.querySelector('#app').__vue_app__ = {
+        config: { globalProperties: { $pinia: { _s: new Map([['search', store]]) } } },
+    };
+
+    const page = createPageMock(['content']);
+    const defaultEvaluate = page.evaluate.getMockImplementation();
+    page.evaluate.mockImplementation((script) => {
+        if (!script.includes('const targetCount =')) return defaultEvaluate(script);
+        return Function('document', 'window', 'location', 'getComputedStyle', `return (${script})`)(
+            document, dom.window, dom.window.location, dom.window.getComputedStyle.bind(dom.window),
+        );
+    });
+    return { dom, page, store, entry };
+}
+
 const FILTER_FIXTURE = [
     ['排序依据', ['综合', '最新', '最多点赞', '最多评论', '最多收藏']],
     ['笔记类型', ['不限', '视频', '图文']],
@@ -873,6 +909,46 @@ describe('xiaohongshu search', () => {
         await expect(cmd.func(page, { query: '加载超时', limit: 5 })).rejects.toMatchObject({ code: 'TIMEOUT' });
         expect(page.evaluate).toHaveBeenCalledTimes(2);
         expect(page.newTab).not.toHaveBeenCalled();
+    });
+    it('keeps complete results when the AI search layout collapses', async () => {
+        const { dom, page, store } = createCollapsedAiSearchPage();
+        try {
+            const cmd = getRegistry().get('xiaohongshu/search');
+            await expect(cmd.func(page, { query: '测试', limit: 2 })).resolves.toHaveLength(2);
+            expect(store.loadMore).not.toHaveBeenCalled();
+            expect(page.newTab).not.toHaveBeenCalled();
+        } finally {
+            dom.window.close();
+        }
+    });
+    it('waits for delayed pages and keeps distinct titled results from a collapsed AI search', async () => {
+        vi.useFakeTimers();
+        const { dom, page, store, entry } = createCollapsedAiSearchPage();
+        store.loadMore.mockImplementationOnce(() => {
+            setTimeout(() => store.feeds.push(entry(1), entry(2, ''), entry(3)), 450);
+        }).mockImplementationOnce(() => {
+            setTimeout(() => {
+                store.feeds.push(entry(4));
+                store.hasMore = false;
+            }, 450);
+        });
+        try {
+            const cmd = getRegistry().get('xiaohongshu/search');
+            const result = cmd.func(page, { query: '测试', limit: 5 });
+            const check = expect(result).resolves.toEqual([
+                expect.objectContaining({ rank: 1, title: 'Note 1' }),
+                expect.objectContaining({ rank: 2, title: 'Note 2' }),
+                expect.objectContaining({ rank: 3, title: 'Note 4', url: expect.stringContaining('xsec_token=fixture-note-token') }),
+                expect.objectContaining({ rank: 4, title: 'Note 5', url: expect.stringContaining('xsec_token=fixture-note-token') }),
+            ]);
+            await vi.runAllTimersAsync();
+            await check;
+            expect(store.loadMore).toHaveBeenCalledTimes(2);
+            expect(page.newTab).not.toHaveBeenCalled();
+        } finally {
+            dom.window.close();
+            vi.useRealTimers();
+        }
     });
     it('replaces one proven-collapsed target and closes the old target after rebinding', async () => {
         const cmd = getRegistry().get('xiaohongshu/search');
