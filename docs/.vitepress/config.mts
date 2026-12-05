@@ -67,6 +67,7 @@ export default defineConfig({
                 { text: 'V2EX', link: '/adapters/browser/v2ex' },
                 { text: 'Bloomberg', link: '/adapters/browser/bloomberg' },
                 { text: 'LinkedIn', link: '/adapters/browser/linkedin' },
+                { text: 'Maimai (脉脉)', link: '/adapters/browser/maimai' },
                 { text: 'Coupang', link: '/adapters/browser/coupang' },
                 { text: 'BOSS Zhipin', link: '/adapters/browser/boss' },
                 { text: '51job', link: '/adapters/browser/51job' },
