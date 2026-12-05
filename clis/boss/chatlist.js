@@ -1,5 +1,6 @@
 import { cli, Strategy } from '@jackwener/opencli/registry';
-import { CommandExecutionError, EmptyResultError } from '@jackwener/opencli/errors';
+import { ArgumentError, CommandExecutionError, EmptyResultError } from '@jackwener/opencli/errors';
+import { buildRenderedGeekRows } from './geek-inbox-dom.js';
 import {
     requirePage, navigateToChat, navigateToGeekChat,
     fetchFriendList, fetchGeekFriendLabelList, fetchGeekFriendInfoList,
@@ -64,6 +65,7 @@ cli({
         { name: 'limit', type: 'int', default: 20, help: 'Number of results' },
         { name: 'job-id', default: '0', help: 'Filter by job ID (0=all, boss side only)' },
         { name: 'side', default: 'auto', choices: ['auto', 'boss', 'geek'], help: 'Identity side: auto (default), boss (recruiter), or geek (job-seeker)' },
+        { name: 'source', default: 'api', choices: ['api', 'dom'], help: 'Read from the API or the rendered job-seeker inbox (DOM requires --side geek)' },
     ],
     columns: ['name', 'company', 'job', 'title', 'last_msg', 'last_time', 'uid', 'security_id'],
     func: async (page, kwargs) => {
@@ -71,6 +73,13 @@ cli({
         const limit = readPositiveInteger(kwargs.limit, 'chatlist --limit', 20, 100);
         const pageNum = readPositiveInteger(kwargs.page, 'chatlist --page', 1);
         const side = kwargs.side || 'auto';
+
+        if (kwargs.source === 'dom') {
+            if (side !== 'geek' || pageNum !== 1 || String(kwargs['job-id'] ?? '0') !== '0') {
+                throw new ArgumentError('boss chatlist --source dom requires --side geek, --page 1, and no job filter');
+            }
+            return buildRenderedGeekRows(page, limit);
+        }
 
         if (side === 'boss') {
             await navigateToChat(page);
