@@ -1142,6 +1142,130 @@ describe('background tab isolation', () => {
     expect(detachMock).not.toHaveBeenCalled();
   });
 
+  it('accepts a beforeunload leave dialog raised by navigation, then releases the debugger', async () => {
+    const { chrome, tabs } = createChromeMock();
+    tabs[0] = { ...tabs[0], url: 'https://creator.example/draft', title: 'draft', status: 'complete' };
+    const dialogListeners: Array<(source: { tabId?: number }, method: string, params: unknown) => unknown> = [];
+    chrome.debugger.onEvent = { addListener: vi.fn((fn) => { dialogListeners.push(fn); }) };
+    chrome.debugger.sendCommand = vi.fn(async () => ({}));
+    const order: string[] = [];
+    const navigationListeners: Array<(id: number, info: chrome.tabs.TabChangeInfo, tab: chrome.tabs.Tab) => void> = [];
+    chrome.tabs.onUpdated.addListener = vi.fn((fn) => { navigationListeners.push(fn); });
+    chrome.tabs.onUpdated.removeListener = vi.fn((fn) => {
+      const idx = navigationListeners.indexOf(fn);
+      if (idx >= 0) navigationListeners.splice(idx, 1);
+    });
+    chrome.tabs.update = vi.fn(async (tabId: number, updates: { url?: string }) => {
+      const tab = tabs.find((entry) => entry.id === tabId)!;
+      order.push('navigate');
+      // Chrome raises the outgoing document's leave-confirmation dialog while
+      // the navigation starts. Only a still-attached CDP session can accept it.
+      for (const listener of [...dialogListeners]) {
+        await listener({ tabId }, 'Page.javascriptDialogOpening', { type: 'beforeunload' });
+      }
+      if (updates.url !== undefined) tab.url = updates.url;
+      tab.status = 'complete';
+      for (const listener of [...navigationListeners]) {
+        listener(tabId, { status: 'complete', url: tab.url }, tab as chrome.tabs.Tab);
+      }
+      return tab;
+    });
+    chrome.debugger.detach = vi.fn(async () => { order.push('detach'); });
+    vi.stubGlobal('chrome', chrome);
+
+    const mod = await import('./background');
+    // Registered by background's initialize(); attaching through the same
+    // module instance is what arms Page.enable for dialog auto-accept.
+    const cdp = await import('./cdp');
+    await cdp.ensureAttached(1);
+    // The forced detach inside ensureAttached is attach plumbing, not part of
+    // the navigation lifecycle under test.
+    order.length = 0;
+    mod.__test__.setSession(adapterKey('twitter'), { windowId: 1, owned: true, preferredTabId: 1 });
+
+    const result = await mod.__test__.handleNavigate(
+      { id: 'leave-dialog', action: 'navigate', url: 'https://creator.example/published', session: adapterKey('twitter') },
+      adapterKey('twitter'),
+    );
+
+    expect(result).toEqual(expect.objectContaining({ ok: true, data: expect.objectContaining({ timedOut: false }) }));
+    expect(chrome.debugger.sendCommand).toHaveBeenCalledWith(
+      { tabId: 1 },
+      'Page.handleJavaScriptDialog',
+      { accept: true },
+    );
+    // The session must outlive the dialog and be released only once the load settles.
+    expect(order).toEqual(['navigate', 'detach']);
+  });
+
+  it('does not release the debugger after navigation when capture was armed mid-load', async () => {
+    const { chrome, tabs } = createChromeMock();
+    let captureArmed = false;
+    const onUpdatedListeners: Array<(id: number, info: chrome.tabs.TabChangeInfo, tab: chrome.tabs.Tab) => void> = [];
+    chrome.tabs.onUpdated.addListener = vi.fn((fn) => { onUpdatedListeners.push(fn); });
+    chrome.tabs.onUpdated.removeListener = vi.fn((fn) => {
+      const idx = onUpdatedListeners.indexOf(fn);
+      if (idx >= 0) onUpdatedListeners.splice(idx, 1);
+    });
+    chrome.tabs.update = vi.fn(async (tabId: number, updates: { url?: string }) => {
+      const tab = tabs.find((entry) => entry.id === tabId)!;
+      // Another command arms network capture while this load is in flight.
+      captureArmed = true;
+      if (updates.url !== undefined) tab.url = updates.url;
+      tab.status = 'complete';
+      for (const listener of [...onUpdatedListeners]) {
+        listener(tabId, { status: 'complete', url: tab.url }, tab as chrome.tabs.Tab);
+      }
+      return tab;
+    });
+    vi.stubGlobal('chrome', chrome);
+
+    const detachMock = vi.fn(async () => {});
+    vi.doMock('./cdp', () => ({
+      registerListeners: vi.fn(),
+      hasActiveNetworkCapture: vi.fn(() => captureArmed),
+      detach: detachMock,
+    }));
+
+    const mod = await import('./background');
+    mod.__test__.setSession(adapterKey('twitter'), { windowId: 1, owned: true, preferredTabId: 1 });
+
+    const result = await mod.__test__.handleNavigate(
+      { id: 'capture-mid-load', action: 'navigate', url: 'https://eos.douyin.com/livesite/live/current', session: adapterKey('twitter') },
+      adapterKey('twitter'),
+    );
+
+    expect(result.ok).toBe(true);
+    expect(detachMock).not.toHaveBeenCalled();
+  });
+
+  it('still releases the debugger when the navigation request is rejected', async () => {
+    const { chrome } = createChromeMock();
+    const order: string[] = [];
+    chrome.tabs.update = vi.fn(async () => {
+      order.push('navigate');
+      throw new Error('Navigation rejected.');
+    });
+    vi.stubGlobal('chrome', chrome);
+
+    const detachMock = vi.fn(async () => { order.push('detach'); });
+    vi.doMock('./cdp', () => ({
+      registerListeners: vi.fn(),
+      hasActiveNetworkCapture: vi.fn(() => false),
+      detach: detachMock,
+    }));
+
+    const mod = await import('./background');
+    mod.__test__.setSession(adapterKey('twitter'), { windowId: 1, owned: true, preferredTabId: 1 });
+
+    await expect(mod.__test__.handleNavigate(
+      { id: 'rejected-nav', action: 'navigate', url: 'https://rejected.example/', session: adapterKey('twitter') },
+      adapterKey('twitter'),
+    )).rejects.toThrow('Navigation rejected.');
+
+    expect(order).toEqual(['navigate', 'detach']);
+  });
+
   it('keeps hash routes distinct when comparing target URLs', async () => {
     const { chrome } = createChromeMock();
     vi.stubGlobal('chrome', chrome);
