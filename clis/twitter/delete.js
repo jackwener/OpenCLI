@@ -60,13 +60,21 @@ function buildDeleteScript(tweetId) {
           moreMenu.click();
 
           // Wait for the action itself; unrelated rows can render much earlier.
+          // Prefer X's unique trash-can SVG icon path (locale-independent; Block/Report/Mute/Pin/List
+          // use distinct icons) and fall back to multilingual Delete labels while excluding List items.
+          const DELETE_LABEL_RE = /(?:^|\b)(?:delete|удалить|видалити|löschen|supprimer|eliminar|elimina|cancella|borrar|excluir|apagar|sil|verwijderen|usuń|ta bort|slett|slet|poista|smazat|törlés|șterge|διαγραφή|xóa|hapus|padam)(?:\b|$)|删除|刪除|削除|삭제|حذف|מחק|हटाएं|ลบ/i;
+          const LIST_EXCLUSION_RE = /(?:^|\b)(?:lists?|liste|lista|lijst|lister|listat|seznam|listák|danh sách|daftar|senarai)(?:\b|$)|列表|清單|リスト|리스트|списк|λίστ|قائم|רשימ|सूच|รายชื่อ/i;
+          const isDeleteMenuItem = (item) => {
+              if (item.querySelector && item.querySelector('svg path[d^="M16 6V4.5"]')) {
+                  return true;
+              }
+              const text = (item.textContent || '').trim();
+              return DELETE_LABEL_RE.test(text) && !LIST_EXCLUSION_RE.test(text);
+          };
           const findDeleteButton = () => {
               const items = Array.from(document.querySelectorAll('[role="menuitem"]'))
                   .filter((item) => !beforeMenuItems.has(item))
-                  .filter((item) => {
-                      const text = (item.textContent || '').trim();
-                      return (text.includes('Delete') || text.includes('删除')) && !text.includes('List') && !text.includes('列表');
-                  });
+                  .filter(isDeleteMenuItem);
               return items.find(visible) || items[0] || null;
           };
           let deleteBtn = findDeleteButton();

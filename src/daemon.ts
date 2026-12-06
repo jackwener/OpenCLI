@@ -43,6 +43,7 @@ import {
   buildSessionBusyFailure,
   getSessionLeaseKey,
   isSessionLeaseCommand,
+  parsePidFromCommandId,
 } from './session-lease.js';
 import { SLOT_WAIT_DEFAULT_MS, SiteSlotScheduler, SlotAdmission, parseSlotPolicy, validSlotWaitMs } from './site-slots.js';
 
@@ -86,6 +87,7 @@ type PendingEntry = {
    */
   leaseKey?: string;
   runId?: string;
+  activityKey?: string;
 };
 const pending = new Map<string, PendingEntry>();
 
@@ -94,6 +96,40 @@ const pending = new Map<string, PendingEntry>();
 // Chrome tab as a still-running command. Stale leases self-expire (see
 // session-lease.ts).
 const sessionLeases = new SessionLeaseRegistry();
+type TrackedSessionClient = {
+  pid: number | null;
+  command: string;
+  lastActivityAt: number;
+};
+const SESSION_ACTIVITY_TTL_MS = 24 * 60 * 60 * 1000;
+const MAX_SESSION_ACTIVITY_ENTRIES = 500;
+const sessionActivity = new Map<string, TrackedSessionClient>();
+
+function recordSessionActivity(key: string, entry: TrackedSessionClient): void {
+  // Refresh insertion order so eviction always drops the oldest idle entries.
+  sessionActivity.delete(key);
+  sessionActivity.set(key, entry);
+  if (sessionActivity.size <= MAX_SESSION_ACTIVITY_ENTRIES) return;
+  for (const [k, tracked] of sessionActivity) {
+    if (entry.lastActivityAt - tracked.lastActivityAt > SESSION_ACTIVITY_TTL_MS || sessionActivity.size > MAX_SESSION_ACTIVITY_ENTRIES) {
+      sessionActivity.delete(k);
+    }
+    if (sessionActivity.size <= MAX_SESSION_ACTIVITY_ENTRIES) break;
+  }
+}
+
+function listSessionActivity(now: number) {
+  const out: Array<{ key: string; pid: number | null; command: string; lastActivityAt: number; inFlight: boolean }> = [];
+  for (const [key, tracked] of sessionActivity) {
+    if (now - tracked.lastActivityAt > SESSION_ACTIVITY_TTL_MS) {
+      sessionActivity.delete(key);
+      continue;
+    }
+    const inFlight = [...pending.values()].some((entry) => entry.activityKey === key);
+    out.push({ key, ...tracked, inFlight });
+  }
+  return out;
+}
 
 // Per-(contextId, site) slot pools with a cancellable admission queue
 // (site-slots.ts). A queued slot-acquire is an open HTTP request.
@@ -334,6 +370,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       profiles,
       pending: pending.size,
       sessionLeases: sessionLeases.list(Date.now(), runHasPendingWork),
+      sessionActivity: listSessionActivity(Date.now()),
       siteSlots: slotAdmission.list(),
       commandResultUnknown: commandResultUnknownCount,
       memoryMB: Math.round(mem.rss / 1024 / 1024 * 10) / 10,
@@ -490,6 +527,32 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
         return;
       }
 
+      let activityKey: string | undefined;
+      if (
+        body.action !== 'sessions' &&
+        typeof body.session === 'string' &&
+        body.session.trim().length > 0
+      ) {
+        const surface = body.surface === 'adapter' ? 'adapter' : 'browser';
+        activityKey = getSessionLeaseKey(route.connection!.contextId, surface, body.session.trim());
+        if (body.action === 'close-window' || body.action === 'close-owned-tab') {
+          sessionActivity.delete(activityKey);
+          activityKey = undefined;
+        } else {
+          const clientId = typeof body.runId === 'string' && body.runId
+            ? body.runId
+            : (typeof body.id === 'string' ? body.id : '');
+          const commandLabel = typeof body.command === 'string' && body.command
+            ? body.command
+            : (typeof body.action === 'string' ? body.action : 'unknown');
+          recordSessionActivity(activityKey, {
+            pid: clientId ? parsePidFromCommandId(clientId) : null,
+            command: commandLabel,
+            lastActivityAt: Date.now(),
+          });
+        }
+      }
+
       const result = await new Promise<unknown>((resolve, reject) => {
         const timer = setTimeout(() => {
           const entry = pending.get(body.id);
@@ -510,6 +573,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
           ...(leaseKey && leaseRunId ? { leaseKey, runId: leaseRunId } : {}),
           // Slot holders (reads included) stay alive while an exec is in flight.
           ...(!leaseKey && typeof body.runId === 'string' && body.runId ? { runId: body.runId } : {}),
+          ...(activityKey ? { activityKey } : {}),
         };
         pending.set(body.id, entry);
         const failBeforeDispatch = (err: unknown) => {

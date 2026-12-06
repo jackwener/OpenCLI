@@ -10,6 +10,7 @@
 | `opencli weixin download` | 下载微信公众号文章为 Markdown 格式 |
 | `opencli weixin drafts` | 列出公众号后台草稿箱中的图文草稿 |
 | `opencli weixin create-draft` | 在公众号后台创建新的图文草稿 |
+| `opencli weixin create-sticker` | 在公众号后台创建新的贴图草稿（支持多图，描述按换行分段） |
 
 ## Usage Examples
 
@@ -37,6 +38,9 @@ opencli weixin create-draft --title "周报" --author "OpenCLI" --summary "本�
 
 # Create a draft with a cover image sourced from local disk
 opencli weixin create-draft --title "封面示例" --cover-image ./cover.png "正文会先插入图片，再设为封面"
+
+# Create a sticker (贴图) draft with several images, uploaded in order
+opencli weixin create-sticker --images ./1.png,./2.png,./3.png --title "贴图标题" $'第一段\n\n第二段'
 ```
 
 ## Output

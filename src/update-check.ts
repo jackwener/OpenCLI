@@ -17,10 +17,16 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
+import { getOpenCliConfigDir } from './config-paths.js';
 import { PKG_VERSION } from './version.js';
 
-const CACHE_DIR = path.join(os.homedir(), '.opencli');
-const CACHE_FILE = path.join(CACHE_DIR, 'update-check.json');
+function getCacheDir(): string {
+  return getOpenCliConfigDir(os.homedir());
+}
+
+function getCacheFile(): string {
+  return path.join(getCacheDir(), 'update-check.json');
+}
 const CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000; // 24h
 const RETRY_INTERVAL_MS = 5 * 60 * 1000; // Back off failed requests without consuming the success window.
 const EXTENSION_STALE_MS = 7 * 24 * 60 * 60 * 1000; // 7d
@@ -52,7 +58,7 @@ interface GitHubRelease {
 
 function readCacheSync(): UpdateCache | null {
   try {
-    return JSON.parse(fs.readFileSync(CACHE_FILE, 'utf-8')) as UpdateCache;
+    return JSON.parse(fs.readFileSync(getCacheFile(), 'utf-8')) as UpdateCache;
   } catch {
     return null;
   }
@@ -63,10 +69,11 @@ const _cache: UpdateCache | null = readCacheSync();
 
 function writeCacheMerge(updates: Partial<UpdateCache>): void {
   try {
-    fs.mkdirSync(CACHE_DIR, { recursive: true });
+    const cacheDir = getCacheDir();
+    fs.mkdirSync(cacheDir, { recursive: true });
     const existing = readCacheSync() ?? {};
     const merged = { ...existing, ...updates } as UpdateCache;
-    fs.writeFileSync(CACHE_FILE, JSON.stringify(merged), 'utf-8');
+    fs.writeFileSync(path.join(cacheDir, 'update-check.json'), JSON.stringify(merged), 'utf-8');
   } catch {
     // Best-effort; never fail
   }

@@ -10,12 +10,15 @@ import { BrowserCommandError } from './browser/daemon-client.js';
 import type { IPage } from './types.js';
 import { TargetError } from './browser/target-errors.js';
 import { PKG_VERSION } from './version.js';
+import { getSessionLeaseKey } from './session-lease.js';
 
 const {
   mockBrowserConnect,
   mockBrowserClose,
   mockBindTab,
   mockSendCommand,
+  mockFetchDaemonStatus,
+  actualFetchDaemonStatus,
   mockExecFileSync,
   browserState,
 } = vi.hoisted(() => ({
@@ -23,6 +26,8 @@ const {
   mockBrowserClose: vi.fn(),
   mockBindTab: vi.fn(),
   mockSendCommand: vi.fn(),
+  mockFetchDaemonStatus: vi.fn(),
+  actualFetchDaemonStatus: { fn: null as null | ((...args: any[]) => Promise<any>) },
   mockExecFileSync: vi.fn(),
   browserState: { page: null as IPage | null },
 }));
@@ -43,6 +48,16 @@ vi.mock('./browser/daemon-client.js', async () => {
     ...actual,
     bindTab: mockBindTab,
     sendCommand: mockSendCommand,
+  };
+});
+
+vi.mock('./browser/daemon-transport.js', async () => {
+  const actual = await vi.importActual<typeof import('./browser/daemon-transport.js')>('./browser/daemon-transport.js');
+  actualFetchDaemonStatus.fn = actual.fetchDaemonStatus;
+  mockFetchDaemonStatus.mockImplementation(actual.fetchDaemonStatus);
+  return {
+    ...actual,
+    fetchDaemonStatus: mockFetchDaemonStatus,
   };
 });
 
@@ -915,6 +930,104 @@ describe('adapter eject', () => {
   });
 });
 
+describe('adapter status and reset with linked site directories', () => {
+  beforeEach(() => {
+    process.exitCode = undefined;
+  });
+
+  it('lists junction/symlink user sites in adapter status and resets them without deleting target files', async () => {
+    const originalHome = process.env.HOME;
+    const originalUserProfile = process.env.USERPROFILE;
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-adapter-link-'));
+    const fakeHome = path.join(tempRoot, 'home');
+    const builtinClis = path.join(tempRoot, 'builtin-clis');
+    const userClis = path.join(fakeHome, '.opencli', 'clis');
+    const externalCustom = path.join(tempRoot, 'external', 'demo');
+    const externalOverride = path.join(tempRoot, 'external', 'twitter');
+    const dirLinkType: fs.symlink.Type = process.platform === 'win32' ? 'junction' : 'dir';
+    const stdoutSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    process.env.HOME = fakeHome;
+    process.env.USERPROFILE = fakeHome;
+
+    try {
+      fs.mkdirSync(path.join(builtinClis, 'twitter'), { recursive: true });
+      fs.writeFileSync(path.join(builtinClis, 'twitter', 'search.js'), 'export const builtin = 1;\n', 'utf-8');
+      fs.mkdirSync(userClis, { recursive: true });
+      fs.writeFileSync(path.join(userClis, 'notes.txt'), 'keep regular file\n', 'utf-8');
+      fs.mkdirSync(externalCustom, { recursive: true });
+      fs.mkdirSync(externalOverride, { recursive: true });
+      fs.writeFileSync(path.join(externalCustom, 'hello.js'), 'export const keep = 1;\n', 'utf-8');
+      fs.writeFileSync(path.join(externalOverride, 'search.js'), 'export const keep = 2;\n', 'utf-8');
+
+      fs.symlinkSync(externalCustom, path.join(userClis, 'demo'), dirLinkType);
+      fs.symlinkSync(externalOverride, path.join(userClis, 'twitter'), dirLinkType);
+      fs.symlinkSync(path.join(tempRoot, 'missing-target'), path.join(userClis, 'broken'), dirLinkType);
+
+      stdoutSpy.mockClear();
+      await createProgram(builtinClis, userClis).parseAsync(['node', 'opencli', 'adapter', 'status']);
+      const statusOut = JSON.parse(stdoutSpy.mock.calls.flat().join('\n'));
+      expect(process.exitCode).toBeUndefined();
+      expect(statusOut).toEqual({
+        ok: true,
+        data: {
+          overrides: [
+            { site: 'demo', kind: 'custom' },
+            { site: 'twitter', kind: 'override' },
+          ],
+          builtinSites: 1,
+        },
+      });
+
+      // Eject refuses to overwrite an existing junction override.
+      stdoutSpy.mockClear();
+      await createProgram(builtinClis, userClis).parseAsync(['node', 'opencli', 'adapter', 'eject', 'twitter']);
+      const ejectOut = JSON.parse(stdoutSpy.mock.calls.flat().join('\n'));
+      expect(ejectOut.ok).toBe(false);
+      expect(process.exitCode).toBe(2);
+      process.exitCode = undefined;
+
+      // reset --all unlinks valid and dangling site links without touching target files or regular files.
+      stdoutSpy.mockClear();
+      await createProgram(builtinClis, userClis).parseAsync(['node', 'opencli', 'adapter', 'reset', '--all']);
+      const resetOut = JSON.parse(stdoutSpy.mock.calls.flat().join('\n'));
+      expect(process.exitCode).toBeUndefined();
+      expect(resetOut).toEqual({
+        ok: true,
+        data: {
+          reset: ['broken', 'demo', 'twitter'],
+        },
+      });
+      expect(fs.lstatSync(path.join(userClis, 'demo'), { throwIfNoEntry: false })).toBeUndefined();
+      expect(fs.lstatSync(path.join(userClis, 'twitter'), { throwIfNoEntry: false })).toBeUndefined();
+      expect(fs.lstatSync(path.join(userClis, 'broken'), { throwIfNoEntry: false })).toBeUndefined();
+      expect(fs.readFileSync(path.join(userClis, 'notes.txt'), 'utf-8')).toBe('keep regular file\n');
+      // Unlinking junctions/symlinks must never delete files in the target directories.
+      expect(fs.readFileSync(path.join(externalCustom, 'hello.js'), 'utf-8')).toBe('export const keep = 1;\n');
+      expect(fs.readFileSync(path.join(externalOverride, 'search.js'), 'utf-8')).toBe('export const keep = 2;\n');
+
+      // Single-site reset also handles dangling/broken junctions without error.
+      fs.symlinkSync(path.join(tempRoot, 'missing-target'), path.join(userClis, 'dangling'), dirLinkType);
+      stdoutSpy.mockClear();
+      await createProgram(builtinClis, userClis).parseAsync(['node', 'opencli', 'adapter', 'reset', 'dangling']);
+      const singleResetOut = JSON.parse(stdoutSpy.mock.calls.flat().join('\n'));
+      expect(process.exitCode).toBeUndefined();
+      expect(singleResetOut).toEqual({
+        ok: true,
+        data: { site: 'dangling', reset: true, official: false },
+      });
+      expect(fs.lstatSync(path.join(userClis, 'dangling'), { throwIfNoEntry: false })).toBeUndefined();
+    } finally {
+      process.exitCode = undefined;
+      stdoutSpy.mockClear();
+      if (originalHome === undefined) delete process.env.HOME;
+      else process.env.HOME = originalHome;
+      if (originalUserProfile === undefined) delete process.env.USERPROFILE;
+      else process.env.USERPROFILE = originalUserProfile;
+      fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+});
+
 describe('profile list', () => {
   const stdoutSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
 
@@ -997,6 +1110,10 @@ describe('browser tab targeting commands', () => {
       title: 'Inbox',
     });
     mockSendCommand.mockReset().mockResolvedValue({ closed: true });
+    mockFetchDaemonStatus.mockReset();
+    if (actualFetchDaemonStatus.fn) {
+      mockFetchDaemonStatus.mockImplementation(actualFetchDaemonStatus.fn);
+    }
 
     browserState.page = {
       goto: vi.fn().mockResolvedValue(undefined),
@@ -1202,6 +1319,184 @@ describe('browser tab targeting commands', () => {
     const out = lastJsonLog();
     expect(out.error.code).toBe('bound_session_missing');
     expect(process.exitCode).toBeDefined();
+  });
+
+  it('lists zero sessions cleanly when daemon is stopped without spawning it', async () => {
+    mockFetchDaemonStatus.mockResolvedValueOnce(null);
+    const program = createProgram('', '');
+
+    await program.parseAsync(['node', 'opencli', 'browser', 'session', 'list']);
+
+    expect(mockFetchDaemonStatus).toHaveBeenCalledTimes(1);
+    expect(mockSendCommand).not.toHaveBeenCalled();
+    expect(mockBrowserConnect).not.toHaveBeenCalled();
+    expect(lastJsonLog()).toEqual({
+      daemonRunning: false,
+      extensionConnected: false,
+      sessions: [],
+    });
+  });
+
+  it('merges extension sessions with daemon leases and respects --surface filtering', async () => {
+    mockFetchDaemonStatus.mockResolvedValueOnce({
+      ok: true,
+      pid: 4242,
+      uptime: 120,
+      extensionConnected: true,
+      contextId: 'ctx-1',
+      pending: 0,
+      sessionLeases: [
+        {
+          key: 'ctx-1␟adapter␟site%3Achatgpt',
+          runId: 'run_777_10_a',
+          command: 'chatgpt ask',
+          pid: 777,
+          startedAt: 1_700_000_000_000,
+          lastSeenAt: 1_700_000_005_000,
+        },
+      ],
+      sessionActivity: [
+        {
+          key: 'ctx-1␟adapter␟site%3Achatgpt',
+          pid: 777,
+          command: 'chatgpt ask',
+          lastActivityAt: 1_700_000_010_000,
+          inFlight: true,
+        },
+        {
+          key: 'ctx-1␟browser␟work',
+          pid: 888,
+          command: 'browser open',
+          lastActivityAt: 1_700_000_002_000,
+          inFlight: false,
+        },
+      ],
+    });
+    mockSendCommand.mockResolvedValueOnce({
+      sessions: [
+        {
+          session: 'site:chatgpt',
+          surface: 'adapter',
+          kind: 'owned',
+          ownership: 'owned',
+          lifecycle: 'persistent',
+          windowRole: 'automation',
+          contextId: 'ctx-1',
+          windowId: 10,
+          tabs: [{ page: 'tab-a', url: 'https://chatgpt.com', title: 'ChatGPT', active: true }],
+          lastActivityAt: 1_700_000_003_000,
+          idleDeadlineAt: 1_700_000_600_000,
+        },
+        {
+          session: 'work',
+          surface: 'browser',
+          kind: 'bound',
+          ownership: 'borrowed',
+          lifecycle: 'pinned',
+          windowRole: 'borrowed-user',
+          contextId: 'ctx-1',
+          windowId: 20,
+          tabs: [{ page: 'tab-b', url: 'https://example.com', title: 'Example', active: false }],
+          lastActivityAt: 1_700_000_009_000,
+          idleDeadlineAt: null,
+        },
+      ],
+    });
+
+    const program = createProgram('', '');
+    await program.parseAsync(['node', 'opencli', 'browser', 'session', 'list']);
+
+    expect(mockSendCommand).toHaveBeenCalledWith('sessions', {});
+    const allOut = lastJsonLog();
+    expect(allOut.daemonRunning).toBe(true);
+    expect(allOut.extensionConnected).toBe(true);
+    expect(allOut.sessions).toHaveLength(2);
+    expect(allOut.sessions[0]).toMatchObject({
+      session: 'site:chatgpt',
+      surface: 'adapter',
+      pid: 777,
+      inFlight: true,
+      lastCommand: 'chatgpt ask',
+      lastActivityAt: '2023-11-14T22:13:30.000Z',
+      activeLease: expect.objectContaining({ pid: 777, command: 'chatgpt ask' }),
+    });
+    expect(allOut.sessions[1]).toMatchObject({
+      session: 'work',
+      surface: 'browser',
+      ownership: 'borrowed',
+      pid: 888,
+      inFlight: false,
+      lastCommand: 'browser open',
+      activeLease: null,
+    });
+
+    consoleLogSpy.mockClear();
+    mockFetchDaemonStatus.mockResolvedValueOnce({
+      ok: true,
+      pid: 4242,
+      uptime: 125,
+      extensionConnected: true,
+      contextId: 'ctx-1',
+      pending: 0,
+      sessionLeases: [],
+      sessionActivity: [],
+    });
+    mockSendCommand.mockResolvedValueOnce({ sessions: allOut.sessions.map((s: any) => ({ ...s, lastActivityAt: 1_700_000_003_000, idleDeadlineAt: null })) });
+    await program.parseAsync(['node', 'opencli', 'browser', 'session', 'list', '--surface', 'browser']);
+    const filteredOut = lastJsonLog();
+    expect(filteredOut.surface).toBe('browser');
+    expect(filteredOut.sessions.map((s: any) => s.session)).toEqual(['work']);
+  });
+
+  it('degrades gracefully when an older extension rejects the sessions action and isolates leases by profile', async () => {
+    mockFetchDaemonStatus.mockResolvedValueOnce({
+      ok: true,
+      pid: 4242,
+      uptime: 125,
+      extensionConnected: true,
+      contextId: 'ctx-1',
+      pending: 1,
+      sessionLeases: [
+        {
+          key: getSessionLeaseKey('ctx-1', 'adapter', 'site:chatgpt'),
+          runId: 'cmd-1700000000000-777-1',
+          command: 'chatgpt ask',
+          pid: 777,
+          startedAt: 1_700_000_000_000,
+          lastSeenAt: 1_700_000_010_000,
+        },
+        {
+          key: getSessionLeaseKey('ctx-other', 'adapter', 'site:twitter'),
+          runId: 'cmd-1700000000000-999-2',
+          command: 'twitter post',
+          pid: 999,
+          startedAt: 1_700_000_000_000,
+          lastSeenAt: 1_700_000_010_000,
+        },
+      ],
+      sessionActivity: [],
+    });
+    mockSendCommand.mockRejectedValueOnce(new Error('Browser session is required.'));
+
+    const program = createProgram('', '');
+    await program.parseAsync(['node', 'opencli', 'browser', 'session', 'list']);
+
+    const out = lastJsonLog();
+    expect(out.daemonRunning).toBe(true);
+    expect(out.extensionConnected).toBe(true);
+    expect(out.extensionSessionsSupported).toBe(false);
+    expect(out.hint).toMatch(/Update the extension/i);
+    expect(out.sessions.map((s: any) => s.session)).toEqual(['site:chatgpt']);
+  });
+
+  it('rejects invalid --surface values on browser session list', async () => {
+    const program = createProgram('', '');
+
+    await program.parseAsync(['node', 'opencli', 'browser', 'session', 'list', '--surface', 'invalid']);
+
+    expect(mockFetchDaemonStatus).not.toHaveBeenCalled();
+    expect(lastJsonLog().error.code).toBe('invalid_surface');
+    expect(process.exitCode).toBe(2);
   });
 
   it('accepts JavaScript dialogs through the browser dialog command', async () => {
