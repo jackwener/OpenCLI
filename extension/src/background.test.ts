@@ -735,12 +735,50 @@ describe('background tab isolation', () => {
     mod.__test__.setSession(browserKey('owned'), { windowId: 7, owned: true, preferredTabId: 70 });
     await mod.__test__.handleCommand({ id: 'close', action: 'close-window', session: 'owned', surface: 'browser' });
     expect(tabs.find(tab => tab.id === 70)?.url).toMatch(/^chrome-extension:\/\/opencli\/idle.html#/);
+    expect(tabs.find(tab => tab.id === 70)?.groupId).toBe(-1);
+    expect(groups).toHaveLength(0);
+    expect(chrome.tabs.ungroup).toHaveBeenCalledWith(70);
     await chrome.storage.session.set({ opencli_target_lease_registry_v2: undefined });
     vi.resetModules();
     mod = await import('./background');
     await mod.__test__.reconcileTargetLeaseRegistry();
+    expect(mod.__test__.getInteractiveContainer()).toEqual({ windowId: 7, groupId: null, groupIds: [] });
+    expect(groups).toHaveLength(0);
     expect(await mod.__test__.resolveTabId(undefined, browserKey('again'), 'https://target.example')).toBe(70);
     expect(chrome.windows.create).not.toHaveBeenCalled();
+    expect(tabs.find(tab => tab.id === 70)?.groupId).not.toBe(-1);
+    expect(groups.some(group => group.windowId === 7 && group.title === 'OpenCLI Browser')).toBe(true);
+  });
+
+  it('dissolves the OpenCLI Browser group on interactive releaseLease and re-groups on reuse', async () => {
+    const { chrome, tabs, groups } = createChromeMock();
+    tabs.splice(0, tabs.length, { id: 2, windowId: 2, url: 'https://user.example', title: 'user', active: true, status: 'complete', groupId: -1 });
+    chrome.windows.create.mockImplementationOnce(async ({ url, focused, width, height, type }: any) => {
+      tabs.push({ id: 70, windowId: 7, url: url ?? 'about:blank', title: 'New Tab', active: true, status: 'complete', groupId: -1 });
+      return { id: 7, url, focused, width, height, type };
+    });
+    vi.stubGlobal('chrome', chrome);
+    const mod = await import('./background');
+    const firstTabId = await mod.__test__.resolveTabId(undefined, browserKey('interactive-one'), 'https://example.com');
+    expect(firstTabId).toBe(70);
+    const activeGroupId = tabs.find(tab => tab.id === firstTabId)?.groupId;
+    expect(activeGroupId).toBeDefined();
+    expect(activeGroupId).not.toBe(-1);
+    expect(groups.some(g => g.id === activeGroupId && g.title === 'OpenCLI Browser')).toBe(true);
+
+    await mod.__test__.handleCommand({ id: 'close', action: 'close-window', session: 'interactive-one', surface: 'browser' });
+    expect(chrome.tabs.ungroup).toHaveBeenCalledWith(firstTabId);
+    expect(tabs.find(tab => tab.id === firstTabId)?.url).toMatch(/^chrome-extension:\/\/opencli\/idle\.html#/);
+    expect(tabs.find(tab => tab.id === firstTabId)?.groupId).toBe(-1);
+    expect(groups).toHaveLength(0);
+    expect(mod.__test__.getInteractiveContainer()).toEqual({ windowId: 7, groupId: null, groupIds: [] });
+
+    chrome.windows.create.mockClear();
+    const reusedTabId = await mod.__test__.resolveTabId(undefined, browserKey('interactive-two'), 'https://reused.example');
+    expect(reusedTabId).toBe(firstTabId);
+    expect(chrome.windows.create).not.toHaveBeenCalled();
+    expect(tabs.find(tab => tab.id === firstTabId)?.groupId).not.toBe(-1);
+    expect(groups.some(g => g.windowId === 7 && g.title === 'OpenCLI Browser')).toBe(true);
   });
 
   it('propagates owned group recovery errors instead of creating a replacement window', async () => {
