@@ -303,8 +303,9 @@ cli({
         const product = resolveSearchProduct(kwargs);
         const results = [];
         const seen = new Set();
+        const seenCursors = new Set();
         let cursor = null;
-        // Runaway guard only; --limit and cursor exhaustion control normal pagination.
+        // Runaway guard only; --limit, empty pages, and cursor exhaustion control normal pagination.
         for (let i = 0; i < MAX_PAGINATION_PAGES && results.length < kwargs.limit; i++) {
             const fetchCount = Number(kwargs.limit) - results.length + 10;
             const [requestUrl, requestPayload] = buildSearchTimelineRequest(operation, finalQuery, product, fetchCount, cursor);
@@ -327,7 +328,8 @@ cli({
             }
             const { rows, nextCursor } = parseSearchTimeline(data, seen);
             results.push(...rows);
-            if (!nextCursor || nextCursor === cursor) break;
+            if (rows.length === 0 || !nextCursor || nextCursor === cursor || seenCursors.has(nextCursor)) break;
+            seenCursors.add(nextCursor);
             cursor = nextCursor;
         }
         const trimmed = results.slice(0, kwargs.limit);
