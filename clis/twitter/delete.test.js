@@ -360,4 +360,58 @@ describe('twitter delete command', () => {
             url: 'https://x.com/alice/status/2040254679301718161',
         })).rejects.toThrow(CommandExecutionError);
     });
+    it('deletes a tweet on a Russian X UI ("Удалить") while ignoring Russian List menu items (#2819)', async () => {
+        const { dom } = createDeleteDom(`
+            <body>
+              <article>
+                <a href="https://x.com/alice/status/2040254679301718161">target tweet</a>
+                <button data-testid="caret" aria-label="Ещё" data-target-caret></button>
+              </article>
+            </body>
+        `);
+        stubLayoutMetrics(dom);
+        let confirmed = false;
+        dom.window.document.querySelector('[data-target-caret]').addEventListener('click', () => {
+            appendMenuItem(dom, 'Удалить из списков');
+            const deleteItem = appendMenuItem(dom, 'Удалить');
+            deleteItem.addEventListener('click', () => {
+                const confirm = dom.window.document.createElement('button');
+                confirm.setAttribute('data-testid', 'confirmationSheetConfirm');
+                confirm.addEventListener('click', () => { confirmed = true; });
+                dom.window.document.body.appendChild(confirm);
+            });
+        });
+        const result = await dom.window.eval(__test__.buildDeleteScript('2040254679301718161'));
+        expect(result).toEqual({ ok: true, message: 'Tweet successfully deleted.' });
+        expect(confirmed).toBe(true);
+    });
+    it('matches the Delete menu item via X trash-can SVG icon regardless of UI language (#2819)', async () => {
+        const { dom } = createDeleteDom(`
+            <body>
+              <article>
+                <a href="https://x.com/alice/status/2040254679301718161">target tweet</a>
+                <button data-testid="caret" aria-label="OtherLocaleMore" data-target-caret></button>
+              </article>
+            </body>
+        `);
+        stubLayoutMetrics(dom);
+        let confirmed = false;
+        dom.window.document.querySelector('[data-target-caret]').addEventListener('click', () => {
+            appendMenuItem(dom, 'SomeOtherRedAction');
+            const item = dom.window.document.createElement('div');
+            item.setAttribute('role', 'menuitem');
+            item.innerHTML = '<svg viewBox="0 0 24 24"><path d="M16 6V4.5C16 3.12 14.88 2 13.5 2h-3C9.11 2 8 3.12 8 4.5V6H3v2h1.06l.81 11.21"></path></svg><span>UnknownLocaleLabel</span>';
+            Object.defineProperty(item, 'offsetParent', { configurable: true, value: dom.window.document.body });
+            item.addEventListener('click', () => {
+                const confirm = dom.window.document.createElement('button');
+                confirm.setAttribute('data-testid', 'confirmationSheetConfirm');
+                confirm.addEventListener('click', () => { confirmed = true; });
+                dom.window.document.body.appendChild(confirm);
+            });
+            dom.window.document.body.appendChild(item);
+        });
+        const result = await dom.window.eval(__test__.buildDeleteScript('2040254679301718161'));
+        expect(result).toEqual({ ok: true, message: 'Tweet successfully deleted.' });
+        expect(confirmed).toBe(true);
+    });
 });

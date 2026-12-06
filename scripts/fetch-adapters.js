@@ -19,7 +19,7 @@
  * This is an ESM script (package.json type: module). No TypeScript, no src/ imports.
  */
 
-import { existsSync, mkdirSync, rmSync, readFileSync, writeFileSync, readdirSync, statSync, unlinkSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, rmSync, readFileSync, writeFileSync, readdirSync, statSync, unlinkSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { join, resolve, dirname, relative } from 'node:path';
 import { homedir } from 'node:os';
@@ -62,16 +62,30 @@ function readManifest() {
 
 /**
  * Collect all relative file paths under a directory.
+ * When `followSymlinks` is false, symlinks and Windows junctions are skipped so
+ * stale-file cleanup never mutates external linked adapter directories.
  */
-function walkFiles(dir, prefix = '') {
+function walkFiles(dir, prefix = '', { followSymlinks = true } = {}) {
   const results = [];
   if (!existsSync(dir)) return results;
   for (const entry of readdirSync(dir)) {
     const full = join(dir, entry);
     const rel = prefix ? `${prefix}/${entry}` : entry;
-    if (statSync(full).isDirectory()) {
-      results.push(...walkFiles(full, rel));
-    } else {
+    let stat;
+    try {
+      const lstat = lstatSync(full);
+      if (lstat.isSymbolicLink()) {
+        if (!followSymlinks) continue;
+        stat = statSync(full);
+      } else {
+        stat = lstat;
+      }
+    } catch {
+      continue;
+    }
+    if (stat.isDirectory()) {
+      results.push(...walkFiles(full, rel, { followSymlinks }));
+    } else if (stat.isFile()) {
       results.push(rel);
     }
   }
@@ -163,8 +177,13 @@ export function fetchAdapters() {
   let cleared = 0;
   for (const site of changedSites) {
     const siteDir = join(USER_CLIS_DIR, site);
-    if (existsSync(siteDir)) {
-      rmSync(siteDir, { recursive: true, force: true });
+    const stat = lstatSync(siteDir, { throwIfNoEntry: false });
+    if (stat) {
+      if (stat.isSymbolicLink()) {
+        unlinkSync(siteDir);
+      } else {
+        rmSync(siteDir, { recursive: true, force: true });
+      }
       cleared++;
     }
   }
@@ -172,7 +191,7 @@ export function fetchAdapters() {
   // 3. Clean up stale .ts adapter files left by older versions (pre-1.7.1)
   // Older versions shipped adapters as .ts; current versions use .js only.
   let tsCleaned = 0;
-  for (const relPath of walkFiles(USER_CLIS_DIR)) {
+  for (const relPath of walkFiles(USER_CLIS_DIR, '', { followSymlinks: false })) {
     if (relPath.endsWith('.ts') && !relPath.endsWith('.d.ts')) {
       const jsCounterpart = relPath.replace(/\.ts$/, '.js');
       if (newOfficialFiles.has(jsCounterpart)) {
@@ -190,7 +209,7 @@ export function fetchAdapters() {
   // Older versions shipped adapters as YAML; current versions use .js only.
   // These are no longer discoverable and can shadow the current .js adapter layout.
   let yamlCleaned = 0;
-  for (const relPath of walkFiles(USER_CLIS_DIR)) {
+  for (const relPath of walkFiles(USER_CLIS_DIR, '', { followSymlinks: false })) {
     if (relPath.endsWith('.yaml') || relPath.endsWith('.yml')) {
       const jsCounterpart = relPath.replace(/\.ya?ml$/, '.js');
       if (newOfficialFiles.has(jsCounterpart)) {

@@ -28,19 +28,29 @@ export async function consumeIdlePlaceholder(tab: chrome.tabs.Tab): Promise<void
   }
 }
 
-export async function findIdleInteractiveGroup(reservedTabs: Set<number>): Promise<chrome.tabGroups.TabGroup | null> {
+export interface IdleInteractiveWindow {
+  windowId: number;
+  tabId: number;
+  groupId: number | null;
+}
+
+export async function findIdleInteractiveWindow(reservedTabs: Set<number>): Promise<IdleInteractiveWindow | null> {
   const url = await idlePlaceholderUrl();
   if (!url) return null;
   const tabs = (await chrome.tabs.query({})).filter(tab => tab.url === url && !tab.pendingUrl);
   // Duplicate restored markers are ambiguous. Never pick a window by numeric ID.
   if (tabs.length !== 1) return null;
   const tab = tabs[0];
-  if (tab.id === undefined || reservedTabs.has(tab.id) || tab.incognito ||
-      tab.groupId === undefined || tab.groupId === chrome.tabGroups.TAB_GROUP_ID_NONE) return null;
+  if (tab.id === undefined || reservedTabs.has(tab.id) || tab.incognito) return null;
   const window = await chrome.windows.get(tab.windowId);
   if (window.incognito || window.type !== 'normal') return null;
   const windowTabs = await chrome.tabs.query({ windowId: tab.windowId });
   if (windowTabs.length !== 1 || windowTabs[0].id !== tab.id || windowTabs[0].url !== url || windowTabs[0].pendingUrl) return null;
-  const group = await chrome.tabGroups.get(tab.groupId);
-  return group.windowId === tab.windowId ? group : null;
+  let groupId: number | null = null;
+  if (tab.groupId !== undefined && tab.groupId !== chrome.tabGroups.TAB_GROUP_ID_NONE) {
+    const group = await chrome.tabGroups.get(tab.groupId);
+    if (group.windowId !== tab.windowId) return null;
+    groupId = group.id;
+  }
+  return { windowId: tab.windowId, tabId: tab.id, groupId };
 }

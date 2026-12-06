@@ -111,19 +111,24 @@ async function consumeIdlePlaceholder(tab) {
     await chrome.storage.local.remove(KEY);
   }
 }
-async function findIdleInteractiveGroup(reservedTabs) {
+async function findIdleInteractiveWindow(reservedTabs) {
   const url = await idlePlaceholderUrl();
   if (!url) return null;
   const tabs = (await chrome.tabs.query({})).filter((tab2) => tab2.url === url && !tab2.pendingUrl);
   if (tabs.length !== 1) return null;
   const tab = tabs[0];
-  if (tab.id === void 0 || reservedTabs.has(tab.id) || tab.incognito || tab.groupId === void 0 || tab.groupId === chrome.tabGroups.TAB_GROUP_ID_NONE) return null;
+  if (tab.id === void 0 || reservedTabs.has(tab.id) || tab.incognito) return null;
   const window = await chrome.windows.get(tab.windowId);
   if (window.incognito || window.type !== "normal") return null;
   const windowTabs = await chrome.tabs.query({ windowId: tab.windowId });
   if (windowTabs.length !== 1 || windowTabs[0].id !== tab.id || windowTabs[0].url !== url || windowTabs[0].pendingUrl) return null;
-  const group = await chrome.tabGroups.get(tab.groupId);
-  return group.windowId === tab.windowId ? group : null;
+  let groupId = null;
+  if (tab.groupId !== void 0 && tab.groupId !== chrome.tabGroups.TAB_GROUP_ID_NONE) {
+    const group = await chrome.tabGroups.get(tab.groupId);
+    if (group.windowId !== tab.windowId) return null;
+    groupId = group.id;
+  }
+  return { windowId: tab.windowId, tabId: tab.id, groupId };
 }
 
 const attached = /* @__PURE__ */ new Set();
@@ -1290,6 +1295,7 @@ async function persistRuntimeState() {
       lifecycle: session.lifecycle,
       windowRole: session.windowRole,
       idleDeadlineAt: session.idleDeadlineAt,
+      ...session.lastActivityAt !== void 0 ? { lastActivityAt: session.lastActivityAt } : {},
       updatedAt: Date.now()
     };
   }
@@ -1336,6 +1342,7 @@ function resetWindowIdleTimer(leaseKey, remainingMs) {
   const session = automationSessions.get(leaseKey);
   if (!session) return;
   if (session.idleTimer) clearTimeout(session.idleTimer);
+  if (remainingMs === void 0) session.lastActivityAt = Date.now();
   const timeout = getIdleTimeout(leaseKey);
   if (timeout <= 0) {
     scheduleIdleAlarm(leaseKey, timeout);
@@ -1386,6 +1393,9 @@ function selectOwnedContainerGroupCandidate(candidates) {
     if (a.windowId !== b.windowId) return a.windowId - b.windowId;
     return a.id - b.id;
   })[0];
+}
+function getReservedIdleTabs() {
+  return new Set([...automationSessions.values()].flatMap((session) => session.preferredTabId === null ? [] : [session.preferredTabId]));
 }
 function isMissingTabGroupError(err) {
   return err instanceof Error && /No group with id|group no longer exists/i.test(err.message);
@@ -1451,9 +1461,15 @@ async function collectOwnedGroupCandidates(role) {
     }
   }
   if (groupsById.size === 0) {
-    const reservedTabs = new Set([...automationSessions.values()].flatMap((session) => session.preferredTabId === null ? [] : [session.preferredTabId]));
-    const idleGroup = await findIdleInteractiveGroup(reservedTabs);
-    if (idleGroup) groupsById.set(idleGroup.id, idleGroup);
+    const idleWindow = await findIdleInteractiveWindow(getReservedIdleTabs());
+    if (idleWindow && idleWindow.groupId !== null) {
+      try {
+        const idleGroup = await chrome.tabGroups.get(idleWindow.groupId);
+        if (idleGroup.windowId === idleWindow.windowId) groupsById.set(idleGroup.id, idleGroup);
+      } catch (err) {
+        if (!isMissingTabGroupError(err)) throw err;
+      }
+    }
   }
   const candidates = await Promise.all([...groupsById.values()].map(toOwnedContainerGroupCandidate));
   return candidates.filter((candidate) => candidate !== null);
@@ -1568,7 +1584,10 @@ async function ensureOwnedContainerGroupUnlocked(role, fallbackWindowId, ids) {
       }
     } else {
       ownedContainers[role].groupId = null;
-      if (fallbackWindowId === null) ownedContainers[role].windowId = null;
+      if (fallbackWindowId === null) {
+        const idleWindow = role === "interactive" && ids.length === 0 ? await findIdleInteractiveWindow(getReservedIdleTabs()) : null;
+        ownedContainers[role].windowId = idleWindow ? idleWindow.windowId : null;
+      }
     }
     return canonical;
   } catch (err) {
@@ -1607,6 +1626,14 @@ async function ensureOwnedContainerWindowUnlocked(role, initialUrl, mode = "back
         };
       }
       if (role === "interactive") {
+        const idleWindow = await findIdleInteractiveWindow(getReservedIdleTabs());
+        if (idleWindow && idleWindow.windowId === windowId) {
+          await focusOwnedWindowIfRequested(idleWindow.windowId, mode);
+          return {
+            windowId: idleWindow.windowId,
+            initialTabId: idleWindow.tabId
+          };
+        }
         container.windowId = null;
         container.groupId = null;
       } else {
@@ -1628,6 +1655,19 @@ async function ensureOwnedContainerWindowUnlocked(role, initialUrl, mode = "back
       windowId: existingGroup.windowId,
       initialTabId: initialTabId2
     };
+  }
+  if (role === "interactive") {
+    const idleWindow = await findIdleInteractiveWindow(getReservedIdleTabs());
+    if (idleWindow) {
+      container.windowId = idleWindow.windowId;
+      container.groupId = idleWindow.groupId;
+      await focusOwnedWindowIfRequested(idleWindow.windowId, mode);
+      await persistRuntimeState();
+      return {
+        windowId: idleWindow.windowId,
+        initialTabId: idleWindow.tabId
+      };
+    }
   }
   const startUrl = initialUrl && isSafeNavigationUrl(initialUrl) ? initialUrl : BLANK_PAGE;
   const win = await chrome.windows.create({
@@ -1865,6 +1905,13 @@ async function handleCommand(cmd) {
       return errorResult(cmd.id, error);
     }
   }
+  if (cmd.action === "sessions") {
+    try {
+      return await handleListSessions(cmd);
+    } catch (error) {
+      return errorResult(cmd.id, error);
+    }
+  }
   const session = getSessionName(cmd.session);
   const surface = getCommandSurface(cmd);
   const leaseKey = getLeaseKey(session, surface);
@@ -1991,7 +2038,8 @@ function setLeaseSession(leaseKey, session) {
   automationSessions.set(leaseKey, {
     ...makeSession(leaseKey, session),
     idleTimer: null,
-    idleDeadlineAt: timeout <= 0 ? 0 : Date.now() + timeout
+    idleDeadlineAt: timeout <= 0 ? 0 : Date.now() + timeout,
+    lastActivityAt: Date.now()
   });
   void persistRuntimeState();
 }
@@ -2487,6 +2535,54 @@ function stripOpenCliFrameRoutingParams(params, stripFrameId) {
   if (!stripFrameId && frameId !== void 0) return { ...rest, frameId };
   return rest;
 }
+async function handleListSessions(cmd) {
+  await workerReady;
+  const entries = await Promise.all([...automationSessions.values()].map(async (lease) => {
+    const rawTabs = [];
+    if (lease.preferredTabId !== null) {
+      try {
+        rawTabs.push(await chrome.tabs.get(lease.preferredTabId));
+      } catch {
+      }
+    } else {
+      try {
+        const winTabs = await chrome.tabs.query({ windowId: lease.windowId });
+        rawTabs.push(...winTabs.filter((t) => isDebuggableUrl(t.url)));
+      } catch {
+      }
+    }
+    const tabs = await Promise.all(rawTabs.map(async (tab) => {
+      let page;
+      if (tab.id !== void 0) {
+        try {
+          page = await resolveTargetId(tab.id);
+        } catch {
+        }
+      }
+      return {
+        ...page ? { page } : {},
+        ...tab.url !== void 0 ? { url: tab.url } : {},
+        ...tab.title !== void 0 ? { title: tab.title } : {},
+        active: !!tab.active
+      };
+    }));
+    return {
+      session: lease.session,
+      surface: lease.surface,
+      kind: lease.kind,
+      ownership: lease.ownership,
+      lifecycle: lease.lifecycle,
+      windowRole: lease.windowRole,
+      contextId: lease.contextId,
+      windowId: lease.windowId,
+      tabs,
+      lastActivityAt: lease.lastActivityAt ?? null,
+      idleDeadlineAt: lease.idleDeadlineAt > 0 ? lease.idleDeadlineAt : null
+    };
+  }));
+  entries.sort((a, b) => a.surface.localeCompare(b.surface) || a.session.localeCompare(b.session));
+  return { id: cmd.id, ok: true, data: { sessions: entries } };
+}
 async function handleCloseWindow(cmd, leaseKey) {
   if (cmd.action === "close-owned-tab") {
     return withLeaseMutation(async () => {
@@ -2610,8 +2706,21 @@ async function releaseLease(leaseKey, reason = "released") {
           const role = getOwnedWindowRole(leaseKey);
           const idleUrl = role === "interactive" ? await parkIdleInteractiveTab(tabId, session.windowId) : null;
           const tab = await chrome.tabs.update(tabId, { url: idleUrl ?? BLANK_PAGE, active: true });
-          const group = await ensureOwnedContainerGroup(getOwnedWindowRole(leaseKey), session.windowId, [tab.id ?? tabId]);
-          if (group) session.windowId = group.windowId;
+          const parkedTabId = tab.id ?? tabId;
+          if (idleUrl !== null) {
+            const currentTab = tab.groupId !== void 0 ? tab : await chrome.tabs.get(parkedTabId);
+            const activeGroupId = currentTab.groupId !== void 0 && currentTab.groupId !== chrome.tabGroups.TAB_GROUP_ID_NONE ? currentTab.groupId : null;
+            const dissolvedGroupId = activeGroupId ?? ownedContainers.interactive.groupId;
+            if (activeGroupId !== null) {
+              await chrome.tabs.ungroup(parkedTabId);
+            }
+            if (dissolvedGroupId !== null) interactiveGroupLedger.delete(dissolvedGroupId);
+            ownedContainers.interactive.groupId = null;
+            ownedContainers.interactive.windowId = currentTab.windowId ?? session.windowId;
+          } else {
+            const group = await ensureOwnedContainerGroup(role, session.windowId, [parkedTabId]);
+            if (group) session.windowId = group.windowId;
+          }
           console.log(`[opencli] Released owned tab lease ${tabId} as reusable placeholder (session=${session.session}, surface=${session.surface}, ${reason})`);
         } catch {
           await chrome.tabs.remove(tabId).catch(() => {
@@ -2667,7 +2776,8 @@ async function reconcileTargetLeaseRegistry() {
       automationSessions.set(leaseKey, {
         ...session,
         idleTimer: null,
-        idleDeadlineAt: stored.idleDeadlineAt
+        idleDeadlineAt: stored.idleDeadlineAt,
+        lastActivityAt: typeof stored.lastActivityAt === "number" ? stored.lastActivityAt : typeof stored.updatedAt === "number" ? stored.updatedAt : void 0
       });
       if (session.owned) {
         const role = getOwnedWindowRole(leaseKey);

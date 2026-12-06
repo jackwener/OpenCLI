@@ -1,12 +1,12 @@
 /**
  * Xiaohongshu search — in-site navigation and DOM-based result extraction.
- * The previous Pinia store + XHR interception approach broke because
- * the API now returns empty items. Search results are read from rendered DOM elements.
+ * Read rendered notes first and fall back to the active AI search store if the feed collapses.
  * Ref: https://github.com/jackwener/opencli/issues/10
  */
 import { cli, Strategy } from '@jackwener/opencli/registry';
 import { ArgumentError, AuthRequiredError, CliError, CommandExecutionError, EmptyResultError, TimeoutError } from '@jackwener/opencli/errors';
 import { log } from '@jackwener/opencli/logger';
+import { PINIA_ACCESS_JS } from './pinia-helpers.js';
 import { unwrapEvaluateResult } from './shared.js';
 const CONTENT_WAIT_SECONDS = 20;
 const XHS_SEARCH_SITE = {
@@ -112,6 +112,10 @@ function isCollapsedRender(diag) {
     return diag.cardCount > 1 &&
         diag.feedClientHeight === 0 &&
         diag.distinctCardTops === 1;
+}
+
+function needsFreshTab({ rows, diag }, limit) {
+    return isCollapsedRender(diag) && diag.stopReason !== 'site-exhausted' && usableRowCount(rows) < limit;
 }
 
 function harvestOptionsForLimit(limit) {
@@ -789,6 +793,69 @@ export function buildSearchExtractJs(webHost) {
     `;
 }
 
+// Continue the current filtered search even when the page cannot lay out its cards.
+const RECOVER_AI_SEARCH_JS = `
+      async (query, webHost, targetCount, deadline, rows) => {
+        ${buildSearchEntryHelpersJs()}
+        ${PINIA_ACCESS_JS}
+        const keyword = new URLSearchParams(location.search).get('keyword');
+        if (location.pathname !== '/search_result_ai' ||
+            (keyword !== query && keyword !== encodeURIComponent(query))) return;
+
+        const store = __xhsStore('search');
+        const clean = value => typeof value === 'string' ? value.trim() : '';
+        const isId = value => typeof value === 'string' && /^[0-9a-f]{24}$/i.test(value);
+        let lastSize = -1;
+        let request = 'idle';
+        let pageDeadline = deadline;
+        for (;;) {
+          const wall = blocked();
+          if (wall) return wall.status;
+          if (location.pathname !== '/search_result_ai' || store?.searchValue !== query ||
+              !Array.isArray(store.feeds) || request === 'failed') return;
+
+          const entries = store.feeds;
+          if (request === 'pending' || store.state !== 'success' ||
+              (entries.length <= lastSize && store.hasMore === true)) {
+            if (Date.now() >= pageDeadline) return;
+            await sleep(100);
+            continue;
+          }
+
+          for (const entry of entries) {
+            const { id, noteCard, xsecToken } = entry ?? {};
+            const title = clean(noteCard?.displayTitle);
+            const token = clean(xsecToken);
+            if (!isId(id) || !title || !token) continue;
+            const url = new URL('/search_result/' + id, 'https://' + webHost);
+            url.searchParams.set('xsec_token', token);
+            url.searchParams.set('xsec_source', '');
+            const user = noteCard.user;
+            mergeHarvestedRow(rows, {
+              title,
+              author: clean(user?.nickname) || clean(user?.nickName),
+              likes: clean(noteCard.interactInfo?.likedCount) || '0',
+              url: url.href,
+              author_url: isId(user?.userId) ? 'https://' + webHost + '/user/profile/' + user.userId : '',
+            }, webHost);
+          }
+
+          if (usableRowCount(rows) >= targetCount) return 'target';
+          if (store.hasMore === false) return 'site-exhausted';
+          if (store.hasMore !== true || typeof store.loadMore !== 'function' || Date.now() >= deadline) return;
+
+          // loadMore can return before the scheduled request appends results.
+          lastSize = entries.length;
+          pageDeadline = Math.min(deadline, Date.now() + ${SEARCH_NAVIGATION_SECONDS * 1000});
+          request = 'pending';
+          Promise.resolve().then(() => store.loadMore()).then(
+            () => { request = 'idle'; },
+            () => { request = 'failed'; },
+          );
+        }
+      }
+`;
+
 export function buildScrollHarvestJs(webHost, targetCount, options = {}) {
     const maxRounds = options.maxRounds ?? 30;
     const budgetMs = options.budgetMs ?? 30_000;
@@ -812,12 +879,15 @@ export function buildScrollHarvestJs(webHost, targetCount, options = {}) {
         const budgetMs = ${budgetMs};
         const configuredStep = ${step};
         const webHost = ${JSON.stringify(webHost)};
+        const query = ${JSON.stringify(options.query ?? null)};
         const noteUrlInfo = ${noteUrlInfo.toString()};
         const mergeHarvestedRow = ${mergeHarvestedRow.toString()};
         const stripXhsAuthorDateSuffix = ${stripXhsAuthorDateSuffix.toString()};
         const extractSearchRows = ${extractSearchRows.toString()};
         const usableRowCount = ${usableRowCount.toString()};
         const shouldStopScrolling = ${shouldStopScrolling.toString()};
+        const isCollapsedRender = ${isCollapsedRender.toString()};
+        const recoverAiSearch = ${RECOVER_AI_SEARCH_JS};
         const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
         const rootScroller = document.scrollingElement || document.documentElement || document.body;
         const rootScrollHeight = () => Math.max(
@@ -939,7 +1009,6 @@ export function buildScrollHarvestJs(webHost, targetCount, options = {}) {
           // idle round. Mid-page frames need only a short render settle.
           await wait(atBottom ? 1000 : 500);
         }
-        const elapsedMs = Date.now() - startedAt;
         const classMatches = document.querySelectorAll('section.note-item');
         let diagnosticCards = classMatches;
         if (classMatches.length === 0) {
@@ -956,6 +1025,16 @@ export function buildScrollHarvestJs(webHost, targetCount, options = {}) {
           distinctCardTops.add(Math.round(card.getBoundingClientRect().top));
         }
         const feedContainer = document.querySelector('.feeds-container');
+        const layout = {
+          cardCount,
+          feedClientHeight: feedContainer ? feedContainer.clientHeight : null,
+          distinctCardTops: distinctCardTops.size,
+        };
+        if (query !== null && !securityBlock && usableRowCount(acc) < targetCount && isCollapsedRender(layout)) {
+          const recovered = await recoverAiSearch(query, webHost, targetCount, startedAt + budgetMs, acc);
+          if (recovered) stopReason = recovered;
+          securityBlock = recovered === 'security_block';
+        }
         return {
           rows: Array.from(acc.values()),
           collected: acc.size,
@@ -964,12 +1043,10 @@ export function buildScrollHarvestJs(webHost, targetCount, options = {}) {
             scrollTop: metrics.scrollTop,
             scrollHeight: metrics.scrollHeight,
             clientHeight: metrics.clientHeight,
-            cardCount,
-            feedClientHeight: feedContainer ? feedContainer.clientHeight : null,
-            distinctCardTops: distinctCardTops.size,
+            ...layout,
             rounds: round,
             stopReason,
-            elapsedMs,
+            elapsedMs: Date.now() - startedAt,
             securityBlock,
           },
         };
@@ -977,7 +1054,7 @@ export function buildScrollHarvestJs(webHost, targetCount, options = {}) {
     `;
 }
 
-async function collectSearchHarvest(page, limit, requestedFilters, siteConfig = XHS_SEARCH_SITE) {
+async function collectSearchHarvest(page, query, limit, requestedFilters, siteConfig = XHS_SEARCH_SITE) {
     const { site, displayName, webHost, includeLoginModal } = siteConfig;
     const waitJs = includeLoginModal ? buildWaitForContentJs({ includeLoginModal: true }) : WAIT_FOR_CONTENT_JS;
     const waitResult = unwrapEvaluateResult(await page.evaluate(waitJs));
@@ -996,8 +1073,11 @@ async function collectSearchHarvest(page, limit, requestedFilters, siteConfig = 
     if (requestedFilters.length > 0) {
         requireFilterApplication(await page.evaluate(buildApplySearchFiltersJs(requestedFilters)));
     }
-    const harvestOptions = harvestOptionsForLimit(limit);
+    const harvestOptions = { ...harvestOptionsForLimit(limit), query };
     const harvest = requireHarvestPayload(await page.evaluate(buildScrollHarvestJs(webHost, limit, harvestOptions)), webHost);
+    if (harvest.diag.stopReason === 'auth') {
+        throw new AuthRequiredError(webHost, `${displayName} search results are blocked behind a login wall`);
+    }
     if (harvest.diag.securityBlock) {
         throw new CliError('SECURITY_BLOCK', `${displayName} search was blocked by request-frequency or security controls.`, 'Wait before retrying or use a different logged-in browser session.');
     }
@@ -1120,12 +1200,12 @@ export async function runSearch(page, kwargs, siteConfig = XHS_SEARCH_SITE) {
         const limit = parseLimit(kwargs.limit);
         const requestedFilters = applyFilters ? resolveSearchFilters(kwargs) : [];
         await openSearchResults(page, kwargs.query, resolvedSite);
-        let harvest = await collectSearchHarvest(page, limit, requestedFilters, resolvedSite);
-        if (isCollapsedRender(harvest.diag)) {
+        let harvest = await collectSearchHarvest(page, kwargs.query, limit, requestedFilters, resolvedSite);
+        if (needsFreshTab(harvest, limit)) {
             await replaceCollapsedTab(page, exploreUrl, resolvedSite);
             await openSearchResults(page, kwargs.query, resolvedSite);
-            harvest = await collectSearchHarvest(page, limit, requestedFilters, resolvedSite);
-            if (isCollapsedRender(harvest.diag)) {
+            harvest = await collectSearchHarvest(page, kwargs.query, limit, requestedFilters, resolvedSite);
+            if (needsFreshTab(harvest, limit)) {
                 throw new CommandExecutionError(
                     `${displayName} search masonry remained collapsed after one fresh-tab recovery.`,
                     'Keep the browser automation window visible (not minimized or covered) and retry later.',
