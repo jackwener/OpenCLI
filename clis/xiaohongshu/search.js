@@ -77,13 +77,13 @@ const SEARCH_FILTERS = [
     },
 ];
 
-function isCollapsedRender(diag) {
+export function isCollapsedRender(diag) {
     return diag.cardCount > 1 &&
         diag.feedClientHeight === 0 &&
         diag.distinctCardTops === 1;
 }
 
-function harvestOptionsForLimit(limit) {
+export function harvestOptionsForLimit(limit) {
     return {
         maxRounds: 12 + Math.ceil((limit - 1) * 48 / 99),
         // Browser Bridge/CDP evaluates time out at 60s. Keep enough headroom
@@ -274,10 +274,12 @@ function extractSearchRows(webHost) {
             const captionSpan = detailLinkEl?.querySelector('span');
             title = cleanText(captionSpan?.textContent || '');
         }
+        const rawLikes = cleanText(likesEl?.textContent || '0');
+        const likes = /^like$/i.test(rawLikes) ? '0' : rawLikes;
         results.push({
             title,
             author,
-            likes: cleanText(likesEl?.textContent || '0'),
+            likes,
             url,
             author_url: normalizeUrl(authorLinkEl?.getAttribute('href') || ''),
         });
@@ -298,24 +300,24 @@ function isTrustedAuthorUrl(url, webHost) {
         return false;
     }
 }
-function requireTrustedHarvestRow(row, index, webHost) {
+function requireTrustedHarvestRow(row, index, webHost, siteLabel = 'Xiaohongshu') {
     if (!row || typeof row !== 'object' || Array.isArray(row)) {
-        throw new CommandExecutionError(`Unexpected Xiaohongshu search harvest row ${index + 1} shape; expected an object.`);
+        throw new CommandExecutionError(`Unexpected ${siteLabel} search harvest row ${index + 1} shape; expected an object.`);
     }
     for (const field of ['title', 'author', 'likes', 'url', 'author_url']) {
         if (typeof row[field] !== 'string') {
-            throw new CommandExecutionError(`Unexpected Xiaohongshu search harvest row ${index + 1} shape; expected string ${field}.`);
+            throw new CommandExecutionError(`Unexpected ${siteLabel} search harvest row ${index + 1} shape; expected string ${field}.`);
         }
     }
     if (!noteUrlInfo(row.url, webHost).key) {
-        throw new CommandExecutionError(`Unexpected Xiaohongshu search harvest row ${index + 1} URL; expected a trusted note URL.`);
+        throw new CommandExecutionError(`Unexpected ${siteLabel} search harvest row ${index + 1} URL; expected a trusted note URL.`);
     }
     if (!isTrustedAuthorUrl(row.author_url, webHost)) {
-        throw new CommandExecutionError(`Unexpected Xiaohongshu search harvest row ${index + 1} author URL; expected a trusted profile URL.`);
+        throw new CommandExecutionError(`Unexpected ${siteLabel} search harvest row ${index + 1} author URL; expected a trusted profile URL.`);
     }
     return row;
 }
-function requireHarvestPayload(payload, webHost) {
+export function requireHarvestPayload(payload, webHost, siteLabel = 'Xiaohongshu') {
     const result = unwrapEvaluateResult(payload);
     const diag = result?.diag;
     if (!result || typeof result !== 'object' || Array.isArray(result) || !Array.isArray(result.rows) ||
@@ -326,9 +328,9 @@ function requireHarvestPayload(payload, webHost) {
         !Number.isSafeInteger(diag.cardCount) || diag.cardCount < 0 ||
         !(diag.feedClientHeight === null || (Number.isFinite(diag.feedClientHeight) && diag.feedClientHeight >= 0)) ||
         !Number.isSafeInteger(diag.distinctCardTops) || diag.distinctCardTops < 0) {
-        throw new CommandExecutionError('Unexpected Xiaohongshu search harvest payload shape; expected rows plus typed diagnostics.');
+        throw new CommandExecutionError(`Unexpected ${siteLabel} search harvest payload shape; expected rows plus typed diagnostics.`);
     }
-    result.rows = result.rows.map((row, index) => requireTrustedHarvestRow(row, index, webHost));
+    result.rows = result.rows.map((row, index) => requireTrustedHarvestRow(row, index, webHost, siteLabel));
     return result;
 }
 export function parseLimit(raw) {
@@ -1004,18 +1006,18 @@ async function openSearchResults(page, query) {
     );
 }
 
-async function replaceCollapsedTab(page, url) {
+export async function replaceCollapsedTab(page, url, siteLabel = 'Xiaohongshu') {
     if (typeof page.getActivePage !== 'function' || typeof page.newTab !== 'function' ||
         typeof page.setActivePage !== 'function' || typeof page.selectTab !== 'function' ||
         typeof page.closeTab !== 'function') {
         throw new CommandExecutionError(
-            'Xiaohongshu search rendered in a collapsed tab, but this browser session cannot replace the failed target.',
+            `${siteLabel} search rendered in a collapsed tab, but this browser session cannot replace the failed target.`,
             'Retry the command in a Browser Bridge session that supports tab replacement.',
         );
     }
     const previousPage = page.getActivePage();
     if (!previousPage) {
-        throw new CommandExecutionError('Xiaohongshu search cannot identify the collapsed browser target for safe replacement.');
+        throw new CommandExecutionError(`${siteLabel} search cannot identify the collapsed browser target for safe replacement.`);
     }
     let freshPage;
     try {
@@ -1055,7 +1057,7 @@ async function replaceCollapsedTab(page, url) {
             ? ` Cleanup also failed: ${cleanupErrors.join('; ')}.`
             : '';
         throw new CommandExecutionError(
-            `Failed to replace collapsed Xiaohongshu search tab: ${error?.message ?? String(error)}.${cleanupContext}`,
+            `Failed to replace collapsed ${siteLabel} search tab: ${error?.message ?? String(error)}.${cleanupContext}`,
         );
     }
 }

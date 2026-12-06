@@ -1,14 +1,23 @@
 /**
  * Rednote search — international mirror of xiaohongshu/search.
  *
- * Reuses the DOM-extraction IIFE from `../xiaohongshu/search.js`; only the
- * web host and the login-gate detection differ. See issue #1136 for the
- * 1:1 comparison between the two frontends.
+ * Reuses the incremental scroll-harvest and collapsed-tab recovery helpers
+ * from `../xiaohongshu/search.js`; only the web host and login-gate
+ * detection differ. See issue #1136 and #2901.
  */
 import { cli, Strategy } from '@jackwener/opencli/registry';
-import { ArgumentError, AuthRequiredError, CommandExecutionError } from '@jackwener/opencli/errors';
-import { buildScrollUntilJs, buildSearchExtractJs, noteIdToDate } from '../xiaohongshu/search.js';
+import { ArgumentError, AuthRequiredError, CliError, CommandExecutionError } from '@jackwener/opencli/errors';
+import {
+    buildScrollHarvestJs,
+    harvestOptionsForLimit,
+    isCollapsedRender,
+    noteIdToDate,
+    replaceCollapsedTab,
+    requireHarvestPayload,
+} from '../xiaohongshu/search.js';
 import { unwrapEvaluateResult } from '../xiaohongshu/shared.js';
+
+const WEB_HOST = 'www.rednote.com';
 
 function parseLimit(raw) {
     const parsed = Number(raw);
@@ -19,13 +28,6 @@ function parseLimit(raw) {
         throw new ArgumentError(`--limit must be between 1 and 100, got ${parsed}`);
     }
     return parsed;
-}
-function requireSearchRows(payload) {
-    const rows = unwrapEvaluateResult(payload);
-    if (!Array.isArray(rows)) {
-        throw new CommandExecutionError('Unexpected Rednote search extraction payload shape; expected an array of rows.');
-    }
-    return rows;
 }
 
 /**
@@ -69,12 +71,33 @@ const WAIT_FOR_CONTENT_JS = `
   })
 `;
 
-cli({
+async function collectRednoteHarvest(page, limit) {
+    const waitResult = unwrapEvaluateResult(await page.evaluate(WAIT_FOR_CONTENT_JS));
+    if (waitResult === 'login_wall') {
+        throw new AuthRequiredError(WEB_HOST, 'Rednote search results are blocked behind a login wall');
+    }
+    const harvestOptions = harvestOptionsForLimit(limit);
+    const harvest = requireHarvestPayload(
+        await page.evaluate(buildScrollHarvestJs(WEB_HOST, limit, harvestOptions)),
+        WEB_HOST,
+        'Rednote',
+    );
+    if (harvest.diag.securityBlock) {
+        throw new CliError(
+            'SECURITY_BLOCK',
+            'Rednote search was blocked by request-frequency or security controls.',
+            'Wait before retrying or use a different logged-in browser session.',
+        );
+    }
+    return harvest;
+}
+
+export const command = cli({
     site: 'rednote',
     name: 'search',
     access: 'read',
     description: 'Search rednote notes',
-    domain: 'www.rednote.com',
+    domain: WEB_HOST,
     strategy: Strategy.COOKIE,
     navigateBefore: false,
     args: [
@@ -85,24 +108,37 @@ cli({
     func: async (page, kwargs) => {
         const limit = parseLimit(kwargs.limit ?? 20);
         const keyword = encodeURIComponent(kwargs.query);
-        await page.goto(`https://www.rednote.com/search_result?keyword=${keyword}&source=web_search_result_notes`);
-        const waitResult = unwrapEvaluateResult(await page.evaluate(WAIT_FOR_CONTENT_JS));
-        if (waitResult === 'login_wall') {
-            throw new AuthRequiredError('www.rednote.com', 'Rednote search results are blocked behind a login wall');
+        const searchUrl = `https://${WEB_HOST}/search_result?keyword=${keyword}&source=web_search_result_notes`;
+        await page.goto(searchUrl);
+        let harvest = await collectRednoteHarvest(page, limit);
+        if (isCollapsedRender(harvest.diag)) {
+            await replaceCollapsedTab(page, `https://${WEB_HOST}`, 'Rednote');
+            await page.goto(searchUrl);
+            harvest = await collectRednoteHarvest(page, limit);
+            if (isCollapsedRender(harvest.diag)) {
+                throw new CommandExecutionError(
+                    'Rednote search masonry remained collapsed after one fresh-tab recovery.',
+                    'Ensure the browser window is visible rather than minimized, or retry later.',
+                );
+            }
         }
-        // Scroll until enough rows are rendered or the lazy-load plateaus.
-        // Same fix as xiaohongshu/search (#1471): the previous fixed
-        // `autoScroll({ times: 2 })` capped extraction at ~13 notes regardless
-        // of `--limit`.
-        await page.evaluate(buildScrollUntilJs(limit));
-        const data = requireSearchRows(await page.evaluate(buildSearchExtractJs('www.rednote.com')));
-        return data
+        const rows = harvest.rows
             .filter((item) => item.title)
-            .slice(0, limit)
-            .map((item, i) => ({
+            .slice(0, limit);
+        if (rows.length < limit) {
+            console.warn(
+                `[opencli:rednote] Requested ${limit} result(s) for search, collected ${rows.length} (stopReason=${harvest.diag.stopReason}).`,
+            );
+        }
+        return rows.map((item, i) => ({
             rank: i + 1,
             ...item,
             published_at: noteIdToDate(item.url),
         }));
     },
 });
+
+export const __test__ = {
+    WAIT_FOR_CONTENT_JS,
+    collectRednoteHarvest,
+};
