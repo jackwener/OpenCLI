@@ -17629,7 +17629,7 @@
         "type": "int",
         "default": 10,
         "required": false,
-        "help": "Number of results"
+        "help": "Number of results (the search box returns about 5)"
       }
     ],
     "columns": [

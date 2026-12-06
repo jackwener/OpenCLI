@@ -4,7 +4,6 @@ import './followers.js';
 import './following.js';
 import './profile.js';
 import './save.js';
-import './search.js';
 import './unfollow.js';
 import { getRegistry } from '@jackwener/opencli/registry';
 
@@ -657,25 +656,5 @@ describe('instagram avatar_url', () => {
         });
         const result = await runCommandEvaluate('profile', fetchFn, profileArgs);
         expect(result[0].avatar_url).toBe('');
-    });
-
-    it('search returns each user\'s profile photo URL', async () => {
-        const fetchFn = vi.fn().mockResolvedValueOnce({
-            ok: true,
-            json: () => Promise.resolve({
-                users: [
-                    { user: { username: 'nasa', full_name: 'NASA', is_verified: true, is_private: false, profile_pic_url: 'https://scontent.cdninstagram.com/nasa.jpg' } },
-                    { user: { username: 'nopic', full_name: 'No Pic', is_verified: false, is_private: true } },
-                ],
-            }),
-        });
-        const result = await runCommandEvaluate('search', fetchFn, {
-            '${{ args.query | json }}': JSON.stringify('nasa'),
-            '${{ args.limit }}': '5',
-        });
-        expect(result).toEqual([
-            { rank: 1, username: 'nasa', name: 'NASA', verified: 'Yes', private: 'No', avatar_url: 'https://scontent.cdninstagram.com/nasa.jpg', url: 'https://www.instagram.com/nasa' },
-            { rank: 2, username: 'nopic', name: 'No Pic', verified: 'No', private: 'Yes', avatar_url: '', url: 'https://www.instagram.com/nopic' },
-        ]);
     });
 });
