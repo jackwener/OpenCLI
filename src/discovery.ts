@@ -15,6 +15,8 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import yaml from 'js-yaml';
 import { type InternalCliCommand, Strategy, registerCommand } from './registry.js';
 import { getErrorMessage } from './errors.js';
+import { filterDirectoryEntries, isDirectoryEntry, isFileEntry } from './fs-dirent.js';
+import { isSymbolicLinkPath, registerLinkedAdapterRoot } from './linked-adapter-hooks.js';
 import { log } from './logger.js';
 import type { ManifestEntry } from './manifest-types.js';
 import { findPackageRoot, getCliManifestPath } from './package-paths.js';
@@ -166,31 +168,64 @@ async function loadFromManifest(manifestPath: string, clisDir: string): Promise<
 async function discoverClisFromFs(dir: string): Promise<void> {
   try { await fs.promises.access(dir); } catch { return; }
   const entries = await fs.promises.readdir(dir, { withFileTypes: true });
+  const siteEntries = await filterDirectoryEntries(dir, entries, (entryPath, err) => {
+    log.warn(`Failed to inspect adapter link ${entryPath}: ${getErrorMessage(err)}`);
+  });
+
+  if (await isSymbolicLinkPath(dir)) {
+    await registerLinkedAdapterRoot(dir);
+  }
+  for (const entry of siteEntries) {
+    if (entry.isSymbolicLink()) {
+      await registerLinkedAdapterRoot(path.join(dir, entry.name));
+    }
+  }
+
   await warnIgnoredYamlAdaptersInCliRoot(dir);
-  
-  const sitePromises = entries
-    .filter(entry => entry.isDirectory())
-    .map(async (entry) => {
-      const site = entry.name;
-      const siteDir = path.join(dir, site);
-      const files = await fs.promises.readdir(siteDir);
-      await Promise.all(files.map(async (file) => {
-        const filePath = path.join(siteDir, file);
-        if (isYamlAdapterFile(file)) {
-          return;
-        }
-        if (file.endsWith('.ts') && !file.endsWith('.d.ts') && !file.endsWith('.test.ts')) {
-          log.warn(`Ignoring TypeScript adapter ${filePath} — .ts adapters are no longer loaded. Rename to .js or convert to JavaScript.`);
-          return;
-        }
-        if (file.endsWith('.js') && !file.endsWith('.d.js') && !file.endsWith('.test.js')) {
-          if (!(await isCliModule(filePath))) return;
-          await import(pathToFileURL(filePath).href).catch((err) => {
-            log.warn(`Failed to load module ${filePath}: ${getErrorMessage(err)}`);
-          });
-        }
-      }));
-    });
+
+  const sitePromises = siteEntries.map(async (entry) => {
+    const site = entry.name;
+    const siteDir = path.join(dir, site);
+    const files = await fs.promises.readdir(siteDir, { withFileTypes: true });
+    const jsEntries: Array<{ fileEntry: fs.Dirent; filePath: string }> = [];
+
+    for (const fileEntry of files) {
+      const file = fileEntry.name;
+      const filePath = path.join(siteDir, file);
+      if (isYamlAdapterFile(file)) {
+        continue;
+      }
+      if (file.endsWith('.ts') && !file.endsWith('.d.ts') && !file.endsWith('.test.ts')) {
+        log.warn(`Ignoring TypeScript adapter ${filePath} — .ts adapters are no longer loaded. Rename to .js or convert to JavaScript.`);
+        continue;
+      }
+      if (file.endsWith('.js') && !file.endsWith('.d.js') && !file.endsWith('.test.js')) {
+        jsEntries.push({ fileEntry, filePath });
+      }
+    }
+
+    // Pre-register symlinked JS file roots before importing any module in the site
+    // so relative imports into a symlinked helper resolve host package exports cleanly.
+    const loadableJsPaths: string[] = [];
+    await Promise.all(jsEntries.map(async ({ fileEntry, filePath }) => {
+      if (!(await isFileEntry(fileEntry, filePath, (err) => {
+        log.warn(`Failed to inspect adapter link ${filePath}: ${getErrorMessage(err)}`);
+      }))) {
+        return;
+      }
+      if (fileEntry.isSymbolicLink()) {
+        await registerLinkedAdapterRoot(filePath);
+      }
+      loadableJsPaths.push(filePath);
+    }));
+
+    await Promise.all(loadableJsPaths.map(async (filePath) => {
+      if (!(await isCliModule(filePath))) return;
+      await import(pathToFileURL(filePath).href).catch((err) => {
+        log.warn(`Failed to load module ${filePath}: ${getErrorMessage(err)}`);
+      });
+    }));
+  });
   await Promise.all(sitePromises);
 }
 
@@ -263,7 +298,9 @@ async function warnIgnoredYamlAdaptersInCliRoot(dir: string, manifestFiles?: Set
     return;
   }
 
-  for (const entry of entries.filter((candidate) => candidate.isDirectory()).sort((a, b) => a.name.localeCompare(b.name))) {
+  const siteEntries = (await filterDirectoryEntries(dir, entries))
+    .sort((a, b) => a.name.localeCompare(b.name));
+  for (const entry of siteEntries) {
     const siteDir = path.join(dir, entry.name);
     await warnIgnoredYamlAdaptersInFlatDir(siteDir, { owner: `site ${entry.name}`, manifestFiles });
   }
@@ -369,6 +406,9 @@ async function loadCliModule(filePath: string): Promise<boolean> {
   if (!result) {
     result = (async () => {
       if (!(await isCliModule(filePath))) return false;
+      if (await isSymbolicLinkPath(filePath)) {
+        await registerLinkedAdapterRoot(filePath);
+      }
       try {
         await import(pathToFileURL(filePath).href);
         return true;
@@ -393,16 +433,7 @@ async function isCliModule(filePath: string): Promise<boolean> {
 }
 
 async function isDiscoverablePluginDir(entry: fs.Dirent, pluginDir: string): Promise<boolean> {
-  if (entry.isDirectory()) return true;
-  if (!entry.isSymbolicLink()) return false;
-
-  try {
-    return (await fs.promises.stat(pluginDir)).isDirectory();
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException).code;
-    if (code !== 'ENOENT' && code !== 'ENOTDIR') {
-      log.warn(`Failed to inspect plugin link ${pluginDir}: ${getErrorMessage(err)}`);
-    }
-    return false;
-  }
+  return isDirectoryEntry(entry, pluginDir, (err) => {
+    log.warn(`Failed to inspect plugin link ${pluginDir}: ${getErrorMessage(err)}`);
+  });
 }

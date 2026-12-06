@@ -4,6 +4,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { EXIT_CODES } from '../errors.js';
+import { filterDirectoryEntries, isDirectoryEntrySync, isDirectoryOrDanglingLinkEntry, isFileEntrySync } from '../fs-dirent.js';
 import { installCommanderNamespaceStructuredHelp } from '../help.js';
 import { findPackageRoot, getBuiltEntryCandidates } from '../package-paths.js';
 import { getRegistry } from '../registry.js';
@@ -16,21 +17,41 @@ const DYNAMIC_IMPORT_SPECIFIER_RE = /(?:^|[^\w$])import\s*\(\s*['"]([^'"]+)['"]\
 
 function isPathInside(child: string, parent: string): boolean {
   const relative = path.relative(parent, child);
-  return relative === '' || (!!relative && !relative.startsWith('..') && !path.isAbsolute(relative));
+  return relative === '' || (relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
 }
 
-function listJsFiles(dir: string): string[] {
+function listJsFiles(dir: string, visited = new Set<string>()): string[] {
+  let realDir: string;
+  try {
+    realDir = fs.realpathSync(dir);
+  } catch {
+    return [];
+  }
+  if (visited.has(realDir)) return [];
+  visited.add(realDir);
+
   const entries = fs.readdirSync(dir, { withFileTypes: true });
   const files: string[] = [];
   for (const entry of entries) {
     const fullPath = path.join(dir, entry.name);
-    if (entry.isDirectory()) {
-      files.push(...listJsFiles(fullPath));
-    } else if (entry.isFile() && entry.name.endsWith('.js')) {
+    if (isDirectoryEntrySync(entry, fullPath)) {
+      files.push(...listJsFiles(fullPath, visited));
+    } else if (entry.name.endsWith('.js') && isFileEntrySync(entry, fullPath)) {
       files.push(fullPath);
     }
   }
   return files;
+}
+
+/** Remove a user site override without following a symlink or Windows junction into its target directory. */
+function removeSiteOverride(targetPath: string): void {
+  const stat = fs.lstatSync(targetPath, { throwIfNoEntry: false });
+  if (!stat) return;
+  if (stat.isSymbolicLink()) {
+    fs.unlinkSync(targetPath);
+    return;
+  }
+  fs.rmSync(targetPath, { recursive: true, force: true });
 }
 
 function extractImportSpecifiers(source: string): string[] {
@@ -117,11 +138,11 @@ export function registerAdapterCommands(program: Command, BUILTIN_CLIS: string, 
       const builtinClisDir = BUILTIN_CLIS;
       try {
         const userEntries = await fs.promises.readdir(userClisDir, { withFileTypes: true });
-        const userSites = userEntries.filter(e => e.isDirectory()).map(e => e.name).sort();
+        const userSites = (await filterDirectoryEntries(userClisDir, userEntries)).map(e => e.name).sort();
         let builtinSites: string[] = [];
         try {
           const builtinEntries = await fs.promises.readdir(builtinClisDir, { withFileTypes: true });
-          builtinSites = builtinEntries.filter(e => e.isDirectory()).map(e => e.name).sort();
+          builtinSites = (await filterDirectoryEntries(builtinClisDir, builtinEntries)).map(e => e.name).sort();
         } catch { /* no builtin dir */ }
 
         emitResult({ overrides: userSites.map(site => ({ site, kind: builtinSites.includes(site) ? 'override' : 'custom' })), builtinSites: builtinSites.length });
@@ -151,7 +172,7 @@ export function registerAdapterCommands(program: Command, BUILTIN_CLIS: string, 
       }
 
       try {
-        await fs.promises.access(userSiteDir);
+        await fs.promises.lstat(userSiteDir);
         emitFailure(`Site "${site}" already exists in ~/.opencli/clis/. Use "opencli adapter reset ${site}" first to restore official version.`, EXIT_CODES.USAGE_ERROR);
         return;
       } catch { /* good, doesn't exist yet */ }
@@ -174,13 +195,20 @@ export function registerAdapterCommands(program: Command, BUILTIN_CLIS: string, 
       if (opts.all) {
         try {
           const userEntries = await fs.promises.readdir(userClisDir, { withFileTypes: true });
-          const dirs = userEntries.filter(e => e.isDirectory());
+          const matched = await Promise.all(
+            userEntries.map(async (entry) => (
+              await isDirectoryOrDanglingLinkEntry(entry, path.join(userClisDir, entry.name)) ? entry : null
+            )),
+          );
+          const dirs = matched
+            .filter((entry): entry is fs.Dirent => entry !== null)
+            .sort((a, b) => a.name.localeCompare(b.name));
           if (dirs.length === 0) {
             emitResult({ reset: [] });
             return;
           }
           for (const dir of dirs) {
-            fs.rmSync(path.join(userClisDir, dir.name), { recursive: true, force: true });
+            removeSiteOverride(path.join(userClisDir, dir.name));
           }
           emitResult({ reset: dirs.map(dir => dir.name) });
         } catch (error) {
@@ -197,14 +225,14 @@ export function registerAdapterCommands(program: Command, BUILTIN_CLIS: string, 
 
       const userSiteDir = path.join(userClisDir, site);
       try {
-        await fs.promises.access(userSiteDir);
+        await fs.promises.lstat(userSiteDir);
       } catch {
         emitFailure(`Site "${site}" has no local override.`);
         return;
       }
 
       const isOfficial = fs.existsSync(path.join(BUILTIN_CLIS, site));
-      fs.rmSync(userSiteDir, { recursive: true, force: true });
+      removeSiteOverride(userSiteDir);
       emitResult({ site, reset: true, official: isOfficial });
     });
 
