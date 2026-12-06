@@ -13,7 +13,7 @@
 // Nothing is sent that the client would not send when someone types the query.
 // The route and the input are found without reading UI labels, so the read does
 // not depend on the interface language.
-import { ArgumentError, AuthRequiredError, CommandExecutionError, TimeoutError } from '@jackwener/opencli/errors';
+import { ArgumentError, AuthRequiredError, CliError, CommandExecutionError, TimeoutError } from '@jackwener/opencli/errors';
 import { gotoInstagramHome } from './navigation.js';
 
 export const INSTAGRAM_SEARCH_QUERY = 'PolarisSearchBoxRefetchableQuery';
@@ -33,9 +33,9 @@ export async function captureInstagramSearchInPage(query, timeoutMs) {
         } catch { /* not a form body */ }
         return null;
     };
-    const keep = (form, text) => {
+    const keep = (form, text, status) => {
         if (form && form.get('fb_api_req_friendly_name') === 'PolarisSearchBoxRefetchableQuery') {
-            responses.push({ variables: form.get('variables') || '', text });
+            responses.push({ variables: form.get('variables') || '', text, status: typeof status === 'number' ? status : 0 });
         }
     };
     const proto = window.XMLHttpRequest.prototype;
@@ -45,14 +45,20 @@ export async function captureInstagramSearchInPage(query, timeoutMs) {
     proto.open = function (method, url) { this.__opencliUrl = String(url); return originalOpen.apply(this, arguments); };
     proto.send = function (body) {
         const form = /graphql/.test(this.__opencliUrl || '') ? formOf(body) : null;
-        if (form) this.addEventListener('load', () => keep(form, String(this.responseText || '')));
+        if (form) {
+            this.addEventListener('load', () => {
+                let text = '';
+                try { text = String(this.responseText || ''); } catch { /* non-text responseType */ }
+                keep(form, text, this.status);
+            });
+        }
         return originalSend.apply(this, arguments);
     };
     if (typeof originalFetch === 'function') {
         window.fetch = async function (input, init) {
             const response = await originalFetch.apply(this, arguments);
             const form = formOf(init && init.body);
-            if (form) response.clone().text().then((text) => keep(form, text), () => {});
+            if (form) response.clone().text().then((text) => keep(form, text, response.status), () => {});
             return response;
         };
     }
@@ -62,12 +68,21 @@ export async function captureInstagramSearchInPage(query, timeoutMs) {
         }
         return null;
     };
+    const isVisibleInput = (el) => {
+        if (!el || el.hidden || el.disabled) return false;
+        if (typeof el.closest === 'function' && el.closest('[hidden], [aria-hidden="true"], [inert]')) return false;
+        if (typeof window.getComputedStyle === 'function') {
+            const style = window.getComputedStyle(el);
+            if (style.display === 'none' || style.visibility === 'hidden') return false;
+        }
+        return true;
+    };
     const findInput = () => {
-        const inputs = [...document.querySelectorAll('input[type="text"], input[type="search"], input:not([type])')];
+        const inputs = [...document.querySelectorAll('input[type="text"], input[type="search"], input:not([type])')].filter(isVisibleInput);
         return inputs.find((el) => /search/i.test(el.getAttribute('aria-label') || '')) || (inputs.length === 1 ? inputs[0] : null);
     };
     try {
-        if (!/(?:^|;\s*)ds_user_id=/.test(document.cookie)) return { kind: 'auth' };
+        if (!/(?:^|;\s*)ds_user_id=[^;]+/.test(document.cookie)) return { kind: 'auth' };
         const deadline = Date.now() + timeoutMs;
         history.pushState({}, '', '/explore/search/');
         window.dispatchEvent(new PopStateEvent('popstate', { state: {} }));
@@ -81,26 +96,32 @@ export async function captureInstagramSearchInPage(query, timeoutMs) {
         // React tracks the value through the prototype setter.
         Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set.call(input, query);
         input.dispatchEvent(new Event('input', { bubbles: true }));
-        let error = '';
         while (Date.now() < deadline) {
             await sleep(200);
             while (responses.length) {
-                const { variables, text } = responses.shift();
+                const { variables, text, status } = responses.shift();
                 let typed = null;
                 try { typed = JSON.parse(variables).data.query; } catch { /* unknown variables shape */ }
                 if (typed !== null && typed !== query) continue;
+                if (status === 401 || status === 403) return { kind: 'auth', status };
+                if (status === 429) return { kind: 'rate-limited', status };
                 const json = parse(text);
-                if (json && Array.isArray(json.errors) && json.errors.length && !error) {
-                    error = String(json.errors[0].message || json.errors[0].summary || 'error');
-                }
                 const connection = json && json.data && json.data[FIELD];
                 if (connection && typeof connection === 'object') {
                     if (!Array.isArray(connection.users)) return { kind: 'malformed' };
                     return { kind: 'ok', users: connection.users.map((item) => (item && item.user) || item) };
                 }
+                if (json && Array.isArray(json.errors) && json.errors.length) {
+                    const error = String(json.errors[0].message || json.errors[0].summary || 'error');
+                    if (/wait a few minutes|rate.?limit|too many/i.test(error)) {
+                        return { kind: 'rate-limited', status, error };
+                    }
+                    return { kind: 'graphql-error', status, error };
+                }
+                if (status >= 400) return { kind: 'http-error', status };
             }
         }
-        return { kind: 'timeout', error };
+        return { kind: 'timeout', error: '' };
     } catch (error) {
         return { kind: 'exception', detail: String((error && error.message) || error) };
     } finally {
@@ -132,7 +153,30 @@ export async function searchInstagramUsers(page, rawQuery, { timeoutMs = 20000 }
         case 'ok':
             return result.users;
         case 'auth':
-            throw new AuthRequiredError('www.instagram.com', 'Not logged in to Instagram (no ds_user_id cookie in this browser session)');
+            throw new AuthRequiredError(
+                'www.instagram.com',
+                result.status
+                    ? `Instagram search rejected session (HTTP ${result.status}); re-login to instagram.com and retry.`
+                    : 'Not logged in to Instagram (no ds_user_id cookie in this browser session)',
+            );
+        case 'rate-limited':
+            throw new CliError(
+                'RATE_LIMITED',
+                result.error
+                    ? `Instagram rate-limited search: ${result.error}`
+                    : `Instagram rate-limited search (HTTP ${result.status || 429})`,
+                'Wait before retrying; no automatic retry was attempted.',
+            );
+        case 'graphql-error':
+            throw new CommandExecutionError(
+                `Instagram search returned an error: ${result.error}`,
+                'Wait before retrying; no automatic retry was attempted.',
+            );
+        case 'http-error':
+            throw new CommandExecutionError(
+                `Instagram search failed with HTTP ${result.status}`,
+                'Check the Instagram page and retry after any temporary restriction clears.',
+            );
         case 'no-input':
             throw new CommandExecutionError('Instagram did not show a search input on /explore/search/');
         case 'malformed':

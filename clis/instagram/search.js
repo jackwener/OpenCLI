@@ -1,4 +1,4 @@
-import { EmptyResultError } from '@jackwener/opencli/errors';
+import { CommandExecutionError, EmptyResultError } from '@jackwener/opencli/errors';
 import { cli } from '@jackwener/opencli/registry';
 import { mapInstagramSearchRow, searchInstagramUsers } from './_shared/search-web-client.js';
 cli({
@@ -15,9 +15,10 @@ cli({
     browser: true,
     navigateBefore: false,
     func: async (page, kwargs) => {
-        const users = (await searchInstagramUsers(page, kwargs.query))
-            .filter((user) => typeof user?.username === 'string' && user.username);
-        if (!users.length) throw new EmptyResultError('instagram search', `Instagram found no accounts for "${kwargs.query}".`);
+        const rawUsers = await searchInstagramUsers(page, kwargs.query);
+        if (!rawUsers.length) throw new EmptyResultError('instagram search', `Instagram found no accounts for "${kwargs.query}".`);
+        const users = rawUsers.filter((user) => typeof user?.username === 'string' && user.username);
+        if (!users.length) throw new CommandExecutionError('Instagram search returned malformed user rows (missing username)');
         return users.slice(0, Math.max(1, Number(kwargs.limit) || 10)).map(mapInstagramSearchRow);
     },
 });

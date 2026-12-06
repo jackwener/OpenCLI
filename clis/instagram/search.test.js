@@ -20,19 +20,23 @@ const connection = users => JSON.stringify({ data: { xdt_api__v1__fbsearch__tops
  * XHR, like the Polaris web client does. `reply(query)` returns the requests to
  * send: [{ name, query, response }].
  */
-function fixture({ reply = () => [], cookie = 'ds_user_id=1; csrftoken=t', label = 'Search input', renderInput = true } = {}) {
-    const dom = new JSDOM('<body></body>', { url: 'https://www.instagram.com/', runScripts: 'outside-only' });
+function fixture({ reply = () => [], cookie = 'ds_user_id=1; csrftoken=t', label = 'Search input', renderInput = true, extraHtml = '' } = {}) {
+    const dom = new JSDOM(`<body>${extraHtml}</body>`, { url: 'https://www.instagram.com/', runScripts: 'outside-only' });
     doms.push(dom);
     const { window } = dom;
     Object.defineProperty(window.document, 'cookie', { get: () => cookie, configurable: true });
     const sent = [];
     class FakeXHR {
-        constructor() { this.listeners = {}; this.responseText = ''; }
+        constructor() { this.listeners = {}; this.responseText = ''; this.status = 200; }
         open(method, url) { this.url = url; }
         addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); }
         send(body) {
             sent.push({ url: this.url, body });
-            setTimeout(() => { this.responseText = this.reply ?? ''; for (const fn of this.listeners.load || []) fn(); }, 10);
+            setTimeout(() => {
+                this.status = this.replyStatus ?? 200;
+                this.responseText = this.reply ?? '';
+                for (const fn of this.listeners.load || []) fn();
+            }, 10);
         }
     }
     window.XMLHttpRequest = FakeXHR;
@@ -45,6 +49,7 @@ function fixture({ reply = () => [], cookie = 'ds_user_id=1; csrftoken=t', label
             for (const request of reply(input.value)) {
                 const xhr = new window.XMLHttpRequest();
                 xhr.reply = request.response;
+                xhr.replyStatus = request.status;
                 xhr.open('POST', '/api/graphql');
                 xhr.send(form(request.name || 'PolarisSearchBoxRefetchableQuery', request.query ?? input.value));
             }
@@ -73,8 +78,12 @@ describe('instagram search via the web client', () => {
         expect(f.window.document.querySelector('input').value).toBe('nasa');
     });
 
-    it('finds the input without an English label', async () => {
-        const f = fixture({ label: '搜索输入', reply: () => [{ response: connection([{ user: nasa }]) }] });
+    it('finds the input without an English label even when hidden inputs exist', async () => {
+        const f = fixture({
+            label: '搜索输入',
+            extraHtml: '<input type="text" hidden /><div aria-hidden="true"><input type="text" /></div>',
+            reply: () => [{ response: connection([{ user: nasa }]) }],
+        });
         await expect(f.run('nasa')).resolves.toMatchObject([{ username: 'nasa' }]);
     });
 
@@ -104,8 +113,19 @@ describe('instagram search via the web client', () => {
         expect(f.sent).toHaveLength(0);
     });
 
+    it('requires a non-empty ds_user_id cookie', async () => {
+        const f = fixture({ cookie: 'ds_user_id=; csrftoken=t', reply: () => [{ response: connection([{ user: nasa }]) }] });
+        await expect(f.run()).rejects.toMatchObject({ code: 'AUTH_REQUIRED' });
+        expect(f.sent).toHaveLength(0);
+    });
+
     it('reports malformed users instead of empty success', async () => {
         const f = fixture({ reply: () => [{ response: JSON.stringify({ data: { xdt_api__v1__fbsearch__topsearch_connection: {} } }) }] });
+        await expect(f.run()).rejects.toMatchObject({ code: 'COMMAND_EXEC', message: expect.stringContaining('malformed') });
+    });
+
+    it('reports malformed user entries without usernames as COMMAND_EXEC instead of EMPTY_RESULT', async () => {
+        const f = fixture({ reply: () => [{ response: connection([{ user: { full_name: 'No Username' } }]) }] });
         await expect(f.run()).rejects.toMatchObject({ code: 'COMMAND_EXEC', message: expect.stringContaining('malformed') });
     });
 
@@ -114,10 +134,24 @@ describe('instagram search via the web client', () => {
         await expect(searchInstagramUsers(f.page, 'nasa', { timeoutMs: 600 })).rejects.toMatchObject({ code: 'COMMAND_EXEC' });
     });
 
-    it('times out with Instagram\'s GraphQL error', async () => {
-        const f = fixture({ reply: () => [{ response: JSON.stringify({ errors: [{ message: 'Please wait a few minutes' }] }) }] });
-        await expect(searchInstagramUsers(f.page, 'nasa', { timeoutMs: 600 }))
-            .rejects.toMatchObject({ code: 'TIMEOUT', hint: expect.stringContaining('Please wait a few minutes') });
+    it('fails fast as RATE_LIMITED on Instagram rate-limit GraphQL error or HTTP 429', async () => {
+        const gqlRateLimit = fixture({ reply: () => [{ response: JSON.stringify({ errors: [{ message: 'Please wait a few minutes' }] }) }] });
+        await expect(searchInstagramUsers(gqlRateLimit.page, 'nasa', { timeoutMs: 5000 }))
+            .rejects.toMatchObject({ code: 'RATE_LIMITED', message: expect.stringContaining('Please wait a few minutes') });
+
+        const http429 = fixture({ reply: () => [{ status: 429, response: '' }] });
+        await expect(searchInstagramUsers(http429.page, 'nasa', { timeoutMs: 5000 }))
+            .rejects.toMatchObject({ code: 'RATE_LIMITED' });
+    });
+
+    it('fails fast as AUTH_REQUIRED on HTTP 401/403 and COMMAND_EXEC on generic GraphQL errors', async () => {
+        const http401 = fixture({ reply: () => [{ status: 401, response: '' }] });
+        await expect(searchInstagramUsers(http401.page, 'nasa', { timeoutMs: 5000 }))
+            .rejects.toMatchObject({ code: 'AUTH_REQUIRED' });
+
+        const gqlErr = fixture({ reply: () => [{ response: JSON.stringify({ errors: [{ message: 'Query failed' }] }) }] });
+        await expect(searchInstagramUsers(gqlErr.page, 'nasa', { timeoutMs: 5000 }))
+            .rejects.toMatchObject({ code: 'COMMAND_EXEC', message: expect.stringContaining('Query failed') });
     });
 
     it('converts a lost browser context to a typed error', async () => {
