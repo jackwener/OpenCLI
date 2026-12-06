@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { EXIT_CODES } from '../errors.js';
 import { installCommanderNamespaceStructuredHelp } from '../help.js';
 import { findPackageRoot, getBuiltEntryCandidates } from '../package-paths.js';
+import { getUserClisDir } from '../config-paths.js';
 import { getRegistry } from '../registry.js';
 
 
@@ -112,8 +113,7 @@ export function registerAdapterCommands(program: Command, BUILTIN_CLIS: string, 
     .command('status')
     .description('Show which sites have local overrides vs using official baseline')
     .action(async () => {
-      const os = await import('node:os');
-      const userClisDir = path.join(os.homedir(), '.opencli', 'clis');
+      const userClisDir = USER_CLIS || getUserClisDir();
       const builtinClisDir = BUILTIN_CLIS;
       try {
         const userEntries = await fs.promises.readdir(userClisDir, { withFileTypes: true });
@@ -137,8 +137,7 @@ export function registerAdapterCommands(program: Command, BUILTIN_CLIS: string, 
     .argument('<site>', 'Site name (e.g. twitter, bilibili)')
     .action(async (site: string) => {
       if (!/^[a-zA-Z0-9_-]+$/.test(site)) { emitFailure({ code: 'usage_error', message: 'Invalid site name.' }); return; }
-      const os = await import('node:os');
-      const userClisDir = path.join(os.homedir(), '.opencli', 'clis');
+      const userClisDir = USER_CLIS || getUserClisDir();
       const builtinSiteDir = path.join(BUILTIN_CLIS, site);
       const builtinSharedDir = path.join(BUILTIN_CLIS, '_shared');
       const userSiteDir = path.join(userClisDir, site);
@@ -168,8 +167,7 @@ export function registerAdapterCommands(program: Command, BUILTIN_CLIS: string, 
     .option('--all', 'Reset all local overrides')
     .action(async (site: string | undefined, opts: { all?: boolean }) => {
       if ((site && !/^[a-zA-Z0-9_-]+$/.test(site)) || (site && opts.all)) { emitFailure({ code: 'usage_error', message: 'Use a site name or --all.' }); return; }
-      const os = await import('node:os');
-      const userClisDir = path.join(os.homedir(), '.opencli', 'clis');
+      const userClisDir = USER_CLIS || getUserClisDir();
 
       if (opts.all) {
         try {
@@ -226,10 +224,9 @@ export function registerAdapterCommands(program: Command, BUILTIN_CLIS: string, 
           return;
         }
 
-        const os = await import('node:os');
         const fs = await import('node:fs');
         const path = await import('node:path');
-        const dir = path.join(os.homedir(), '.opencli', 'clis', site);
+        const dir = path.join(USER_CLIS || getUserClisDir(), site);
         const filePath = path.join(dir, `${command}.js`);
 
         if (fs.existsSync(filePath)) {
@@ -301,7 +298,7 @@ cli({
         if (!name || !/^[a-zA-Z0-9_-]+\/[a-zA-Z0-9_-]+$/.test(name)) throw Object.assign(new Error('Specify site/command or --smoke.'), { code: 'usage_error' });
         const [site, commandName] = name.split('/');
         const registered = getRegistry().get(name);
-        const userFile = path.join(USER_CLIS || path.join(os.homedir(), '.opencli', 'clis'), site, `${commandName}.js`);
+        const userFile = path.join(USER_CLIS || getUserClisDir(), site, `${commandName}.js`);
         if (!registered && !fs.existsSync(userFile)) throw new Error(`Adapter not found: ${name}`);
         const { execFileSync } = await import('node:child_process');
         const { loadFixture, writeFixture, deriveFixture, validateRows, fixturePath, expandFixtureArgs, parseSeedArgs } = await import('../browser/verify-fixture.js');
