@@ -5,6 +5,7 @@ import { ArgumentError, AuthRequiredError, CommandExecutionError } from '@jackwe
 
 const WEIXIN_DOMAIN = 'mp.weixin.qq.com';
 const WEIXIN_HOME = 'https://mp.weixin.qq.com/';
+const UPLOAD_CHUNK_BYTES = 192 * 1024;
 const MIME_TYPES = {
     '.bmp': 'image/bmp',
     '.gif': 'image/gif',
@@ -121,78 +122,120 @@ async function fillDescription(page, text) {
     })()`);
 }
 
-function readStickerImage(imagePath) {
+function resolveStickerImage(imagePath) {
     const absPath = path.resolve(imagePath);
-    if (!fs.existsSync(absPath)) {
-        throw new CommandExecutionError(`Image not found: ${absPath}`);
+    let stat;
+    try {
+        stat = fs.statSync(absPath);
+    } catch {
+        throw new ArgumentError(`Sticker image not found: ${absPath}`);
+    }
+    if (!stat.isFile()) {
+        throw new ArgumentError(`Sticker image path is not a file: ${absPath}`);
+    }
+    if (stat.size === 0) {
+        throw new ArgumentError(`Sticker image is empty: ${absPath}`);
     }
     const ext = path.extname(absPath).toLowerCase();
     const mime = MIME_TYPES[ext];
     if (!mime) {
-        throw new CommandExecutionError(`Unsupported sticker image format "${ext}". Supported: ${Object.keys(MIME_TYPES).join(', ')}`);
+        throw new ArgumentError(`Unsupported sticker image format "${ext}". Supported: ${Object.keys(MIME_TYPES).join(', ')}`);
     }
 
     return {
+        absPath,
         name: path.basename(absPath),
         mime,
-        base64: fs.readFileSync(absPath).toString('base64'),
     };
 }
 
+function buildUploadTransferScript(sourceExpr, meta) {
+    return `
+        (async () => {
+            try {
+                const data = (window.wx && window.wx.commonData && window.wx.commonData.data)
+                    || (window.wx && window.wx.data)
+                    || {};
+                const selector = document.querySelector('.image-selector');
+                const vm = selector && selector.__vue__;
+                const query = (vm && vm.uploadQuery) || { scene: 5, writetype: 'doublewrite', groupid: 1 };
+                if (!data.user_name || !data.ticket || !data.time) {
+                    return { ok: false, error: 'WeChat upload ticket is unavailable' };
+                }
+
+                const params = new URLSearchParams({
+                    ticket_id: data.user_name,
+                    ticket: data.ticket,
+                    svr_time: data.time,
+                });
+                Object.keys(query).forEach(key => params.set(key, query[key]));
+                const url = new URL('/cgi-bin/filetransfer?action=upload_material&f=json&' + params.toString(), location.origin).toString();
+
+                const chunks = ${sourceExpr};
+                if (!Array.isArray(chunks) || !chunks.length || chunks.some(chunk => typeof chunk !== 'string')) {
+                    return { ok: false, error: 'incomplete staged image chunks' };
+                }
+                const parts = chunks.map(chunk => {
+                    const binary = atob(chunk);
+                    const bytes = new Uint8Array(binary.length);
+                    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+                    return bytes;
+                });
+                const file = new File([new Blob(parts, { type: ${JSON.stringify(meta.mime)} })], ${JSON.stringify(meta.name)}, { type: ${JSON.stringify(meta.mime)} });
+                const form = new FormData();
+                form.append('file', file);
+
+                const response = await fetch(url, { method: 'POST', body: form, credentials: 'include' });
+                const text = await response.text();
+                let json = null;
+                try { json = JSON.parse(text); } catch (_) {}
+                if (!response.ok) {
+                    return { ok: false, error: 'HTTP ' + response.status, body: text.slice(0, 500) };
+                }
+                if (!json || !json.base_resp || json.base_resp.ret !== 0) {
+                    return {
+                        ok: false,
+                        error: (json && json.base_resp && (json.base_resp.err_msg || json.base_resp.ret)) || 'unknown upload error',
+                        response: json,
+                    };
+                }
+                if (!json.content || !json.cdn_url) {
+                    return { ok: false, error: 'upload response missing file id or cdn url', response: json };
+                }
+
+                if (window.wx && typeof window.wx.getSeq === 'function') {
+                    fetch('/cgi-bin/modifyfile?oper=updaterecent&fileid=' + encodeURIComponent(json.content) + '&seq=' + encodeURIComponent(window.wx.getSeq()), {
+                        credentials: 'include',
+                    }).catch(() => {});
+                }
+                return { ok: true, fileId: Number(json.content), cdnUrl: json.cdn_url };
+            } finally {
+                delete window.__opencliStickerUpload;
+            }
+        })()
+    `;
+}
+
 async function uploadStickerImageFile(page, image) {
-    return evaluate(page, `
-        (async img => {
-            const data = (window.wx && window.wx.commonData && window.wx.commonData.data)
-                || (window.wx && window.wx.data)
-                || {};
-            const selector = document.querySelector('.image-selector');
-            const vm = selector && selector.__vue__;
-            const query = (vm && vm.uploadQuery) || { scene: 5, writetype: 'doublewrite', groupid: 1 };
-            if (!data.user_name || !data.ticket || !data.time) {
-                return { ok: false, error: 'WeChat upload ticket is unavailable' };
-            }
+    const bytes = fs.readFileSync(image.absPath);
+    if (bytes.length <= UPLOAD_CHUNK_BYTES) {
+        return evaluate(page, buildUploadTransferScript(JSON.stringify([bytes.toString('base64')]), image));
+    }
 
-            const params = new URLSearchParams({
-                ticket_id: data.user_name,
-                ticket: data.ticket,
-                svr_time: data.time,
-            });
-            Object.keys(query).forEach(key => params.set(key, query[key]));
-            const url = new URL('/cgi-bin/filetransfer?action=upload_material&f=json&' + params.toString(), location.origin).toString();
-
-            const binary = atob(img.base64);
-            const bytes = new Uint8Array(binary.length);
-            for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-            const file = new File([new Blob([bytes], { type: img.mime })], img.name, { type: img.mime });
-            const form = new FormData();
-            form.append('file', file);
-
-            const response = await fetch(url, { method: 'POST', body: form, credentials: 'include' });
-            const text = await response.text();
-            let json = null;
-            try { json = JSON.parse(text); } catch (_) {}
-            if (!response.ok) {
-                return { ok: false, error: 'HTTP ' + response.status, body: text.slice(0, 500) };
-            }
-            if (!json || !json.base_resp || json.base_resp.ret !== 0) {
-                return {
-                    ok: false,
-                    error: (json && json.base_resp && (json.base_resp.err_msg || json.base_resp.ret)) || 'unknown upload error',
-                    response: json,
-                };
-            }
-            if (!json.content || !json.cdn_url) {
-                return { ok: false, error: 'upload response missing file id or cdn url', response: json };
-            }
-
-            if (window.wx && typeof window.wx.getSeq === 'function') {
-                fetch('/cgi-bin/modifyfile?oper=updaterecent&fileid=' + encodeURIComponent(json.content) + '&seq=' + encodeURIComponent(window.wx.getSeq()), {
-                    credentials: 'include',
-                }).catch(() => {});
-            }
-            return { ok: true, fileId: Number(json.content), cdnUrl: json.cdn_url };
-        })(${JSON.stringify(image)})
-    `);
+    // Stage larger images in bounded chunks so each Browser Bridge evaluate stays
+    // well below the daemon's 1 MB HTTP body limit.
+    const count = Math.ceil(bytes.length / UPLOAD_CHUNK_BYTES);
+    try {
+        await evaluate(page, `(() => { window.__opencliStickerUpload = new Array(${count}); return true; })()`);
+        for (let index = 0; index < count; index += 1) {
+            const chunk = bytes.subarray(index * UPLOAD_CHUNK_BYTES, (index + 1) * UPLOAD_CHUNK_BYTES).toString('base64');
+            await evaluate(page, `(() => { window.__opencliStickerUpload[${index}] = ${JSON.stringify(chunk)}; return true; })()`);
+        }
+        return await evaluate(page, buildUploadTransferScript('window.__opencliStickerUpload', image));
+    } catch (error) {
+        await evaluate(page, `(() => { delete window.__opencliStickerUpload; return true; })()`).catch(() => {});
+        throw error;
+    }
 }
 
 async function attachStickerImages(page, uploadedList) {
@@ -223,12 +266,12 @@ async function attachStickerImages(page, uploadedList) {
     `);
 }
 
-async function uploadStickerImages(page, imagePaths) {
+async function uploadStickerImages(page, images) {
     const uploadedList = [];
-    for (const imagePath of imagePaths) {
-        const uploaded = await uploadStickerImageFile(page, readStickerImage(imagePath));
+    for (const image of images) {
+        const uploaded = await uploadStickerImageFile(page, image);
         if (!uploaded?.ok) {
-            throw new CommandExecutionError(`Sticker image upload failed (${path.basename(imagePath)}): ${uploaded?.error || 'unknown'}`);
+            throw new CommandExecutionError(`Sticker image upload failed (${image.name}): ${uploaded?.error || 'unknown'}`);
         }
         uploadedList.push(uploaded);
     }
@@ -239,7 +282,20 @@ async function uploadStickerImages(page, imagePaths) {
     }
 }
 
+async function readSaveState(page) {
+    return evaluate(page, `(() => {
+        var elements = Array.from(document.querySelectorAll('#js_save_success, .weui-desktop-toast, .weui-desktop-tips'));
+        var text = elements.filter(function(el) {
+            return !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length);
+        }).map(function(el) {
+            return (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
+        }).find(function(value) { return /已保存|保存成功/.test(value); }) || '';
+        return { visible: !!text, text: text };
+    })()`);
+}
+
 async function clickSaveDraft(page) {
+    const before = await readSaveState(page);
     const result = await evaluate(page, `(() => {
         var btn = document.querySelector('#js_submit button') || document.querySelector('#js_submit');
         if (btn) { btn.click(); return { ok: true }; }
@@ -253,13 +309,10 @@ async function clickSaveDraft(page) {
 
     for (let attempt = 0; attempt < 5; attempt++) {
         await page.wait(2);
-        const saved = await evaluate(page, `(() => {
-            var text = document.body.innerText || '';
-            return text.includes('已保存') || text.includes('保存成功') || !!document.querySelector('#js_save_success');
-        })()`);
-        if (saved) return true;
+        const state = await readSaveState(page);
+        if (state?.visible && (!before?.visible || state.text !== before.text)) return;
     }
-    return false;
+    throw new CommandExecutionError('WeChat sticker draft save was not confirmed by a fresh success status.');
 }
 
 export const createStickerCommand = cli({
@@ -287,16 +340,17 @@ export const createStickerCommand = cli({
         if (!imagePaths.length) throw new ArgumentError('--images is required');
         if (title.length > 20) throw new ArgumentError('Sticker title must be ≤ 20 chars');
         if (content.length > 1000) throw new ArgumentError('Sticker description must be ≤ 1000 chars');
+        const images = imagePaths.map(resolveStickerImage);
 
         await navigateToStickerEditor(page);
-        await uploadStickerImages(page, imagePaths);
+        await uploadStickerImages(page, images);
         if (!(await fillTitle(page, title))) throw new CommandExecutionError('Failed to fill sticker title');
         if (!(await fillDescription(page, content))) throw new CommandExecutionError('Failed to fill sticker description');
-        const success = await clickSaveDraft(page);
+        await clickSaveDraft(page);
 
         return [{
-            status: success ? 'sticker draft saved' : 'save attempted, check browser to confirm',
-            detail: `"${title || path.basename(imagePaths[0])}" (sticker, ${imagePaths.length} images)`,
+            status: 'sticker draft saved',
+            detail: `"${title || images[0].name}" (sticker, ${images.length} images)`,
         }];
     },
 });
