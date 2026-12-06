@@ -64,22 +64,127 @@ export const NOTE_EXTRACT_JS = `
         return { pageUrl: location.href, securityBlock, loginWall, notFound, title, desc, author, likes, likesPresent, collects, comments, tags }
       })()
     `;
-// A loaded bar renders a zero collect/comment count as its label, but a zero
-// like count as either '赞' or an empty string. So an empty like count only
-// means 0 once the other two counts have loaded; anything else unrecognised is
-// unknown, never 0 — the body can render before the bar.
-const ZERO_LABELS = { likes: '赞', collects: '收藏', comments: '评论' };
-const COUNT_FIELDS = Object.keys(ZERO_LABELS);
+// A loaded bar renders a zero collect/comment count as its localized label,
+// and a zero like count as either its label ('赞' / 'Like') or an empty string.
+// So an empty like count only means 0 once the other two counts have loaded;
+// anything else unrecognised is unknown, never 0 — the body can render before the bar.
+const ZERO_LABEL_PATTERNS = {
+    likes: /^(?:赞|like|likes)$/i,
+    collects: /^(?:收藏|collect|collects|favorite|favorites|save|saves|star|stars)$/i,
+    comments: /^(?:评论|comment|comments)$/i,
+};
+const COUNT_FIELDS = Object.keys(ZERO_LABEL_PATTERNS);
 const COUNT_POLL_ATTEMPTS = 10;
 const COUNT_POLL_INTERVAL_S = 1;
+const XHS_NOTE_SITE = {
+    site: 'xiaohongshu',
+    displayName: 'Xiaohongshu',
+    webHost: 'www.xiaohongshu.com',
+    cookieRoot: 'xiaohongshu.com',
+    allowedHosts: ['xiaohongshu.com', 'www.xiaohongshu.com'],
+};
 function unloadedCounts(d) {
-    const recognised = (field) => /^\d/.test(d[field] || '') || d[field] === ZERO_LABELS[field];
+    const recognised = (field) => {
+        const val = String(d[field] || '').trim();
+        return /^\d/.test(val) || ZERO_LABEL_PATTERNS[field].test(val);
+    };
     const missing = ['collects', 'comments'].filter((field) => !recognised(field));
     if (!recognised('likes') && (missing.length || d.likes || !d.likesPresent))
         missing.unshift('likes');
     return missing;
 }
 const countValue = (v) => /^\d/.test(v) ? v : '0';
+
+export async function runNote(page, kwargs, siteConfig = XHS_NOTE_SITE) {
+    const {
+        site = 'xiaohongshu',
+        displayName = 'Xiaohongshu',
+        webHost = 'www.xiaohongshu.com',
+        cookieRoot = 'xiaohongshu.com',
+        allowedHosts = [cookieRoot, webHost],
+        signedUrlHint,
+    } = siteConfig;
+    const commandId = `${site}/note`;
+    const commandLabel = `${site} note`;
+    const raw = String(kwargs['note-id']);
+    const noteId = parseNoteId(raw);
+    const url = buildNoteUrl(raw, {
+        commandName: commandLabel,
+        cookieRoot,
+        ...(signedUrlHint ? { signedUrlHint } : {}),
+    });
+    // readXhsDetailPage paces the navigation and retries once through a
+    // cooldown if risk control soft-blocks the page (throws SECURITY_BLOCK
+    // when still blocked after the retry).
+    const data = await readXhsDetailPage(page, {
+        url,
+        extractJs: NOTE_EXTRACT_JS,
+        siteName: displayName,
+        securityHelp: /^https?:\/\//.test(raw)
+            ? 'The page may be temporarily restricted. Try again later or from a different session.'
+            : 'Try using a full URL from search results (with xsec_token) instead of a bare note ID.',
+    });
+    if (!data || typeof data !== 'object') {
+        throw new EmptyResultError(commandId, 'Unexpected evaluate response');
+    }
+    if (data.loginWall) {
+        throw new AuthRequiredError(webHost, 'Note content requires login');
+    }
+    if (data.notFound) {
+        throw new EmptyResultError(commandId, `Note ${noteId} not found or unavailable — it may have been deleted or restricted`);
+    }
+    const d = data;
+    // A note may legitimately have no title, but a real note page always
+    // renders an author. If both are missing, the page failed to load.
+    if (!d.title && !d.author) {
+        throw new EmptyResultError(commandId, 'The note page loaded without visible content. The note may be deleted or restricted.');
+    }
+    for (let i = 0; i < COUNT_POLL_ATTEMPTS && unloadedCounts(d).length; i++) {
+        await page.wait({ time: COUNT_POLL_INTERVAL_S });
+        const fresh = await page.evaluate(NOTE_EXTRACT_JS);
+        if (!fresh || typeof fresh !== 'object' || Array.isArray(fresh)) {
+            throw new CommandExecutionError('Unexpected note response while waiting for interaction counts');
+        }
+        if (fresh.securityBlock) {
+            throw new CliError('SECURITY_BLOCK', `${displayName} blocked the note while interaction counts were loading.`);
+        }
+        if (fresh.loginWall) {
+            throw new AuthRequiredError(webHost, 'Note content requires login');
+        }
+        if (fresh.notFound) {
+            throw new EmptyResultError(commandId, `Note ${noteId} is no longer available`);
+        }
+        let currentUrl;
+        try { currentUrl = new URL(fresh.pageUrl); } catch { /* rejected below */ }
+        if (!currentUrl || !allowedHosts.includes(currentUrl.hostname)
+            || parseNoteId(currentUrl.href) !== noteId) {
+            throw new CommandExecutionError('The note page changed while interaction counts were loading');
+        }
+        for (const field of [...COUNT_FIELDS, 'likesPresent'])
+            d[field] = fresh[field];
+    }
+    const missing = unloadedCounts(d);
+    if (missing.length) {
+        throw new CliError(
+            'COUNTS_NOT_LOADED',
+            `${commandLabel}: the interaction bar did not load ${missing.join(', ')}`,
+            'Keep the browser automation window visible (not minimized or covered) and retry later.',
+        );
+    }
+    const rows = [
+        { field: 'title', value: d.title || '' },
+        { field: 'author', value: d.author || '' },
+        { field: 'content', value: d.desc || '' },
+        { field: 'likes', value: countValue(d.likes || '') },
+        { field: 'collects', value: countValue(d.collects || '') },
+        { field: 'comments', value: countValue(d.comments || '') },
+    ];
+    if (d.tags?.length) {
+        rows.push({ field: 'tags', value: d.tags.join(', ') });
+    }
+    return rows;
+}
+
 export const command = cli({
     site: 'xiaohongshu',
     name: 'note',
@@ -92,78 +197,5 @@ export const command = cli({
         { name: 'note-id', required: true, positional: true, help: 'Full Xiaohongshu note URL with xsec_token' },
     ],
     columns: ['field', 'value'],
-    func: async (page, kwargs) => {
-        const raw = String(kwargs['note-id']);
-        const noteId = parseNoteId(raw);
-        const url = buildNoteUrl(raw, { commandName: 'xiaohongshu note' });
-        // readXhsDetailPage paces the navigation and retries once through a
-        // cooldown if risk control soft-blocks the page (throws SECURITY_BLOCK
-        // when still blocked after the retry).
-        const data = await readXhsDetailPage(page, {
-            url,
-            extractJs: NOTE_EXTRACT_JS,
-            securityHelp: /^https?:\/\//.test(raw)
-                ? 'The page may be temporarily restricted. Try again later or from a different session.'
-                : 'Try using a full URL from search results (with xsec_token) instead of a bare note ID.',
-        });
-        if (!data || typeof data !== 'object') {
-            throw new EmptyResultError('xiaohongshu/note', 'Unexpected evaluate response');
-        }
-        if (data.loginWall) {
-            throw new AuthRequiredError('www.xiaohongshu.com', 'Note content requires login');
-        }
-        if (data.notFound) {
-            throw new EmptyResultError('xiaohongshu/note', `Note ${noteId} not found or unavailable — it may have been deleted or restricted`);
-        }
-        const d = data;
-        // A note may legitimately have no title, but a real note page always
-        // renders an author. If both are missing, the page failed to load.
-        if (!d.title && !d.author) {
-            throw new EmptyResultError('xiaohongshu/note', 'The note page loaded without visible content. The note may be deleted or restricted.');
-        }
-        for (let i = 0; i < COUNT_POLL_ATTEMPTS && unloadedCounts(d).length; i++) {
-            await page.wait({ time: COUNT_POLL_INTERVAL_S });
-            const fresh = await page.evaluate(NOTE_EXTRACT_JS);
-            if (!fresh || typeof fresh !== 'object' || Array.isArray(fresh)) {
-                throw new CommandExecutionError('Unexpected note response while waiting for interaction counts');
-            }
-            if (fresh.securityBlock) {
-                throw new CliError('SECURITY_BLOCK', 'Xiaohongshu blocked the note while interaction counts were loading.');
-            }
-            if (fresh.loginWall) {
-                throw new AuthRequiredError('www.xiaohongshu.com', 'Note content requires login');
-            }
-            if (fresh.notFound) {
-                throw new EmptyResultError('xiaohongshu/note', `Note ${noteId} is no longer available`);
-            }
-            let currentUrl;
-            try { currentUrl = new URL(fresh.pageUrl); } catch { /* rejected below */ }
-            if (!currentUrl || !['xiaohongshu.com', 'www.xiaohongshu.com'].includes(currentUrl.hostname)
-                || parseNoteId(currentUrl.href) !== noteId) {
-                throw new CommandExecutionError('The note page changed while interaction counts were loading');
-            }
-            for (const field of [...COUNT_FIELDS, 'likesPresent'])
-                d[field] = fresh[field];
-        }
-        const missing = unloadedCounts(d);
-        if (missing.length) {
-            throw new CliError(
-                'COUNTS_NOT_LOADED',
-                `xiaohongshu note: the interaction bar did not load ${missing.join(', ')}`,
-                'Keep the browser automation window visible (not minimized or covered) and retry later.',
-            );
-        }
-        const rows = [
-            { field: 'title', value: d.title || '' },
-            { field: 'author', value: d.author || '' },
-            { field: 'content', value: d.desc || '' },
-            { field: 'likes', value: countValue(d.likes || '') },
-            { field: 'collects', value: countValue(d.collects || '') },
-            { field: 'comments', value: countValue(d.comments || '') },
-        ];
-        if (d.tags?.length) {
-            rows.push({ field: 'tags', value: d.tags.join(', ') });
-        }
-        return rows;
-    },
+    func: async (page, kwargs) => runNote(page, kwargs, XHS_NOTE_SITE),
 });
