@@ -180,8 +180,10 @@ cli({
         // Paginate — fetch in browser, parse in TypeScript
         const allTweets = [];
         const seen = new Set();
+        const seenCursors = new Set();
         let cursor = null;
-        // Runaway guard only; --limit and cursor exhaustion control normal pagination.
+        let consecutiveEmptyPages = 0;
+        // Runaway guard only; --limit, empty pages, and cursor exhaustion control normal pagination.
         for (let i = 0; i < MAX_PAGINATION_PAGES && allTweets.length < limit; i++) {
             const fetchCount = Math.min(40, limit - allTweets.length + 5); // over-fetch slightly for promoted filtering
             const variables = buildTimelineVariables(timelineType, fetchCount, cursor);
@@ -197,8 +199,11 @@ cli({
             }
             const { tweets, nextCursor } = parseHomeTimeline(data, seen);
             allTweets.push(...tweets);
-            if (!nextCursor || nextCursor === cursor)
+            consecutiveEmptyPages = tweets.length === 0 ? consecutiveEmptyPages + 1 : 0;
+            // Allow at most one empty page (e.g. promoted-only slice) before treating the stream as exhausted.
+            if (consecutiveEmptyPages >= 2 || !nextCursor || nextCursor === cursor || seenCursors.has(nextCursor))
                 break;
+            seenCursors.add(nextCursor);
             cursor = nextCursor;
         }
         const trimmed = allTweets.slice(0, limit);
