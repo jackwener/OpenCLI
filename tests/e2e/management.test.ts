@@ -4,7 +4,7 @@
  */
 
 import { afterAll, beforeAll, describe, it, expect } from 'vitest';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -165,4 +165,79 @@ describe('removed integrations E2E', () => {
       expect(JSON.parse(result.stdout).ok).toBe(false);
     },
   );
+});
+
+describe('linked user adapters E2E', () => {
+  it('discovers, runs, lists in adapter status, and safely resets junction/symlinked site directories', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'opencli-linked-e2e-'));
+    const home = join(root, 'home');
+    const userClis = join(home, '.opencli', 'clis');
+    const externalSite = join(root, 'external-drive', 'linked-demo');
+    const linkType = process.platform === 'win32' ? 'junction' : 'dir';
+    const env = { HOME: home, USERPROFILE: home, CI: '1' };
+
+    try {
+      mkdirSync(userClis, { recursive: true });
+      mkdirSync(externalSite, { recursive: true });
+      const cjsPkgDir = join(externalSite, 'node_modules', 'linked-cjs-dep');
+      mkdirSync(cjsPkgDir, { recursive: true });
+      writeFileSync(join(cjsPkgDir, 'package.json'), JSON.stringify({ name: 'linked-cjs-dep', main: 'index.js' }));
+      writeFileSync(join(cjsPkgDir, 'index.js'), 'module.exports = { depValue: 99 };\n');
+      writeFileSync(join(externalSite, 'cjs-helper.js'), 'module.exports = { localCjs: 7 };\n');
+      writeFileSync(
+        join(externalSite, 'helper.js'),
+        "import { CommandExecutionError } from '@jackwener/opencli/errors';\nexport const errName = new CommandExecutionError('linked').name;\n",
+      );
+      writeFileSync(
+        join(externalSite, 'hello.js'),
+        "import { cli, Strategy } from '@jackwener/opencli/registry';\n"
+        + "import { errName } from './helper.js';\n"
+        + "import cjsHelper from './cjs-helper.js';\n"
+        + "import cjsDep from 'linked-cjs-dep';\n"
+        + "cli({ site: 'linked-demo', name: 'hello', access: 'read', description: 'linked demo command', strategy: Strategy.PUBLIC, browser: false, func: async () => [{ ok: true, errName, localCjs: cjsHelper.localCjs, depValue: cjsDep.depValue }] });\n",
+      );
+      symlinkSync(externalSite, join(userClis, 'linked-demo'), linkType);
+      symlinkSync(join(root, 'missing-target'), join(userClis, 'broken-demo'), linkType);
+
+      const listed = await runCli(['list', '--site', 'linked-demo'], { env });
+      expect(listed.code).toBe(0);
+      expect(parseJsonOutput(listed.stdout).commands).toEqual([
+        { command: 'linked-demo hello', description: 'linked demo command', access: 'read' },
+      ]);
+
+      const executed = await runCli(['linked-demo', 'hello'], { env });
+      expect(executed.code).toBe(0);
+      expect(parseJsonOutput(executed.stdout)).toEqual([
+        { ok: true, errName: 'CommandExecutionError', localCjs: 7, depValue: 99 },
+      ]);
+
+      const status = await runCli(['adapter', 'status'], { env });
+      expect(status.code).toBe(0);
+      expect(parseJsonOutput(status.stdout).overrides).toEqual([
+        { site: 'linked-demo', kind: 'custom' },
+      ]);
+
+      // Must not inject @jackwener/opencli into the external target's node_modules.
+      expect(existsSync(join(externalSite, 'node_modules', '@jackwener'))).toBe(false);
+      expect(readdirSync(externalSite).sort()).toEqual(['cjs-helper.js', 'hello.js', 'helper.js', 'node_modules']);
+
+      // fetch-adapters upgrade sync must not crash on broken links or delete files inside linked sites.
+      writeFileSync(join(home, '.opencli', 'adapter-manifest.json'), JSON.stringify({
+        version: '0.0.0', files: [], hashes: {},
+      }));
+      execFileSync(process.execPath, [fileURLToPath(new URL('../../scripts/fetch-adapters.js', import.meta.url))], {
+        env: { ...process.env, ...env, CI: '', CONTINUOUS_INTEGRATION: '', OPENCLI_FETCH: '1' },
+      });
+      expect(readdirSync(externalSite).sort()).toEqual(['cjs-helper.js', 'hello.js', 'helper.js', 'node_modules']);
+
+      const reset = await runCli(['adapter', 'reset', 'linked-demo'], { env });
+      expect(reset.code).toBe(0);
+      expect(parseJsonOutput(reset.stdout)).toMatchObject({ site: 'linked-demo', reset: true, official: false });
+      expect(lstatSync(join(userClis, 'linked-demo'), { throwIfNoEntry: false })).toBeUndefined();
+      // Removing the link must preserve files in the external target directory.
+      expect(readdirSync(externalSite).sort()).toEqual(['cjs-helper.js', 'hello.js', 'helper.js', 'node_modules']);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });

@@ -10,7 +10,7 @@ import { BrowserConnectError, SessionBusyError } from '../errors.js';
 import { COMMAND_RESULT_UNKNOWN_CODE, COMMAND_RESULT_UNKNOWN_HINT } from '../daemon-utils.js';
 import { classifyBrowserError } from './errors.js';
 import { profileRouteParams, resolveProfileSelection } from './profile.js';
-import { DEFAULT_BROWSER_CONNECT_TIMEOUT } from './config.js';
+import { DEFAULT_BROWSER_CONNECT_TIMEOUT, getConfiguredBrowserCommandTimeout } from './config.js';
 import { ensureBrowserBridgeReady } from './daemon-lifecycle.js';
 import { isPreDispatchError } from './bridge-readiness.js';
 import {
@@ -134,7 +134,8 @@ export function setDaemonCommandTimeoutSeconds(seconds: number | null): void {
 }
 
 function effectiveCommandTimeoutSeconds(params: Omit<DaemonCommand, 'id' | 'action'>): number {
-  const base = _userCommandTimeoutSeconds ?? DEFAULT_COMMAND_TIMEOUT_SECONDS;
+  const envTimeout = getConfiguredBrowserCommandTimeout();
+  const base = _userCommandTimeoutSeconds ?? envTimeout ?? DEFAULT_COMMAND_TIMEOUT_SECONDS;
   if (typeof params.timeoutMs === 'number' && params.timeoutMs > 0) {
     return Math.max(base, Math.ceil((params.timeoutMs + EXTENSION_OP_TIMEOUT_MARGIN_MS) / 1000));
   }

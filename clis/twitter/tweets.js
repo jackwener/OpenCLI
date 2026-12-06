@@ -124,9 +124,10 @@ cli({
         const context = await resolveUserTimelineContext(page, kwargs.username, { allowLoggedInDefault: true });
         const { username } = context;
         const seen = new Set();
+        const seenCursors = new Set();
         const all = [];
         let cursor = null;
-        // Runaway guard only; --limit and cursor exhaustion control normal pagination.
+        // Runaway guard only; --limit, empty pages, and cursor exhaustion control normal pagination.
         for (let i = 0; i < MAX_USER_TWEETS_PAGES && all.length < limit; i++) {
             if (i > 0 && pageDelaySeconds > 0) {
                 await page.wait(pageDelaySeconds);
@@ -139,7 +140,8 @@ cli({
             }
             const { tweets, nextCursor } = parseUserTweets(data, seen);
             all.push(...tweets);
-            if (!nextCursor || nextCursor === cursor) break;
+            if (tweets.length === 0 || !nextCursor || nextCursor === cursor || seenCursors.has(nextCursor)) break;
+            seenCursors.add(nextCursor);
             cursor = nextCursor;
         }
         if (all.length === 0) throw new EmptyResultError(`@${username} has no recent tweets`, 'Account may be private or suspended');

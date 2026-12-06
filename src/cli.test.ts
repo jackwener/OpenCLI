@@ -930,6 +930,104 @@ describe('adapter eject', () => {
   });
 });
 
+describe('adapter status and reset with linked site directories', () => {
+  beforeEach(() => {
+    process.exitCode = undefined;
+  });
+
+  it('lists junction/symlink user sites in adapter status and resets them without deleting target files', async () => {
+    const originalHome = process.env.HOME;
+    const originalUserProfile = process.env.USERPROFILE;
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-adapter-link-'));
+    const fakeHome = path.join(tempRoot, 'home');
+    const builtinClis = path.join(tempRoot, 'builtin-clis');
+    const userClis = path.join(fakeHome, '.opencli', 'clis');
+    const externalCustom = path.join(tempRoot, 'external', 'demo');
+    const externalOverride = path.join(tempRoot, 'external', 'twitter');
+    const dirLinkType: fs.symlink.Type = process.platform === 'win32' ? 'junction' : 'dir';
+    const stdoutSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    process.env.HOME = fakeHome;
+    process.env.USERPROFILE = fakeHome;
+
+    try {
+      fs.mkdirSync(path.join(builtinClis, 'twitter'), { recursive: true });
+      fs.writeFileSync(path.join(builtinClis, 'twitter', 'search.js'), 'export const builtin = 1;\n', 'utf-8');
+      fs.mkdirSync(userClis, { recursive: true });
+      fs.writeFileSync(path.join(userClis, 'notes.txt'), 'keep regular file\n', 'utf-8');
+      fs.mkdirSync(externalCustom, { recursive: true });
+      fs.mkdirSync(externalOverride, { recursive: true });
+      fs.writeFileSync(path.join(externalCustom, 'hello.js'), 'export const keep = 1;\n', 'utf-8');
+      fs.writeFileSync(path.join(externalOverride, 'search.js'), 'export const keep = 2;\n', 'utf-8');
+
+      fs.symlinkSync(externalCustom, path.join(userClis, 'demo'), dirLinkType);
+      fs.symlinkSync(externalOverride, path.join(userClis, 'twitter'), dirLinkType);
+      fs.symlinkSync(path.join(tempRoot, 'missing-target'), path.join(userClis, 'broken'), dirLinkType);
+
+      stdoutSpy.mockClear();
+      await createProgram(builtinClis, userClis).parseAsync(['node', 'opencli', 'adapter', 'status']);
+      const statusOut = JSON.parse(stdoutSpy.mock.calls.flat().join('\n'));
+      expect(process.exitCode).toBeUndefined();
+      expect(statusOut).toEqual({
+        ok: true,
+        data: {
+          overrides: [
+            { site: 'demo', kind: 'custom' },
+            { site: 'twitter', kind: 'override' },
+          ],
+          builtinSites: 1,
+        },
+      });
+
+      // Eject refuses to overwrite an existing junction override.
+      stdoutSpy.mockClear();
+      await createProgram(builtinClis, userClis).parseAsync(['node', 'opencli', 'adapter', 'eject', 'twitter']);
+      const ejectOut = JSON.parse(stdoutSpy.mock.calls.flat().join('\n'));
+      expect(ejectOut.ok).toBe(false);
+      expect(process.exitCode).toBe(2);
+      process.exitCode = undefined;
+
+      // reset --all unlinks valid and dangling site links without touching target files or regular files.
+      stdoutSpy.mockClear();
+      await createProgram(builtinClis, userClis).parseAsync(['node', 'opencli', 'adapter', 'reset', '--all']);
+      const resetOut = JSON.parse(stdoutSpy.mock.calls.flat().join('\n'));
+      expect(process.exitCode).toBeUndefined();
+      expect(resetOut).toEqual({
+        ok: true,
+        data: {
+          reset: ['broken', 'demo', 'twitter'],
+        },
+      });
+      expect(fs.lstatSync(path.join(userClis, 'demo'), { throwIfNoEntry: false })).toBeUndefined();
+      expect(fs.lstatSync(path.join(userClis, 'twitter'), { throwIfNoEntry: false })).toBeUndefined();
+      expect(fs.lstatSync(path.join(userClis, 'broken'), { throwIfNoEntry: false })).toBeUndefined();
+      expect(fs.readFileSync(path.join(userClis, 'notes.txt'), 'utf-8')).toBe('keep regular file\n');
+      // Unlinking junctions/symlinks must never delete files in the target directories.
+      expect(fs.readFileSync(path.join(externalCustom, 'hello.js'), 'utf-8')).toBe('export const keep = 1;\n');
+      expect(fs.readFileSync(path.join(externalOverride, 'search.js'), 'utf-8')).toBe('export const keep = 2;\n');
+
+      // Single-site reset also handles dangling/broken junctions without error.
+      fs.symlinkSync(path.join(tempRoot, 'missing-target'), path.join(userClis, 'dangling'), dirLinkType);
+      stdoutSpy.mockClear();
+      await createProgram(builtinClis, userClis).parseAsync(['node', 'opencli', 'adapter', 'reset', 'dangling']);
+      const singleResetOut = JSON.parse(stdoutSpy.mock.calls.flat().join('\n'));
+      expect(process.exitCode).toBeUndefined();
+      expect(singleResetOut).toEqual({
+        ok: true,
+        data: { site: 'dangling', reset: true, official: false },
+      });
+      expect(fs.lstatSync(path.join(userClis, 'dangling'), { throwIfNoEntry: false })).toBeUndefined();
+    } finally {
+      process.exitCode = undefined;
+      stdoutSpy.mockClear();
+      if (originalHome === undefined) delete process.env.HOME;
+      else process.env.HOME = originalHome;
+      if (originalUserProfile === undefined) delete process.env.USERPROFILE;
+      else process.env.USERPROFILE = originalUserProfile;
+      fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+});
+
 describe('profile list', () => {
   const stdoutSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
 
