@@ -10,6 +10,7 @@ import { BrowserCommandError } from './browser/daemon-client.js';
 import type { IPage } from './types.js';
 import { TargetError } from './browser/target-errors.js';
 import { PKG_VERSION } from './version.js';
+import { getSessionLeaseKey } from './session-lease.js';
 
 const {
   mockBrowserConnect,
@@ -1280,8 +1281,8 @@ describe('browser tab targeting commands', () => {
           surface: 'adapter',
           kind: 'owned',
           ownership: 'owned',
-          lifecycle: 'active',
-          windowRole: 'adapter',
+          lifecycle: 'persistent',
+          windowRole: 'automation',
           contextId: 'ctx-1',
           windowId: 10,
           tabs: [{ page: 'tab-a', url: 'https://chatgpt.com', title: 'ChatGPT', active: true }],
@@ -1292,9 +1293,9 @@ describe('browser tab targeting commands', () => {
           session: 'work',
           surface: 'browser',
           kind: 'bound',
-          ownership: 'bound',
-          lifecycle: 'active',
-          windowRole: null,
+          ownership: 'borrowed',
+          lifecycle: 'pinned',
+          windowRole: 'borrowed-user',
           contextId: 'ctx-1',
           windowId: 20,
           tabs: [{ page: 'tab-b', url: 'https://example.com', title: 'Example', active: false }],
@@ -1324,7 +1325,7 @@ describe('browser tab targeting commands', () => {
     expect(allOut.sessions[1]).toMatchObject({
       session: 'work',
       surface: 'browser',
-      ownership: 'bound',
+      ownership: 'borrowed',
       pid: 888,
       inFlight: false,
       lastCommand: 'browser open',
@@ -1347,6 +1348,47 @@ describe('browser tab targeting commands', () => {
     const filteredOut = lastJsonLog();
     expect(filteredOut.surface).toBe('browser');
     expect(filteredOut.sessions.map((s: any) => s.session)).toEqual(['work']);
+  });
+
+  it('degrades gracefully when an older extension rejects the sessions action and isolates leases by profile', async () => {
+    mockFetchDaemonStatus.mockResolvedValueOnce({
+      ok: true,
+      pid: 4242,
+      uptime: 125,
+      extensionConnected: true,
+      contextId: 'ctx-1',
+      pending: 1,
+      sessionLeases: [
+        {
+          key: getSessionLeaseKey('ctx-1', 'adapter', 'site:chatgpt'),
+          runId: 'cmd-1700000000000-777-1',
+          command: 'chatgpt ask',
+          pid: 777,
+          startedAt: 1_700_000_000_000,
+          lastSeenAt: 1_700_000_010_000,
+        },
+        {
+          key: getSessionLeaseKey('ctx-other', 'adapter', 'site:twitter'),
+          runId: 'cmd-1700000000000-999-2',
+          command: 'twitter post',
+          pid: 999,
+          startedAt: 1_700_000_000_000,
+          lastSeenAt: 1_700_000_010_000,
+        },
+      ],
+      sessionActivity: [],
+    });
+    mockSendCommand.mockRejectedValueOnce(new Error('Browser session is required.'));
+
+    const program = createProgram('', '');
+    await program.parseAsync(['node', 'opencli', 'browser', 'session', 'list']);
+
+    const out = lastJsonLog();
+    expect(out.daemonRunning).toBe(true);
+    expect(out.extensionConnected).toBe(true);
+    expect(out.extensionSessionsSupported).toBe(false);
+    expect(out.hint).toMatch(/Update the extension/i);
+    expect(out.sessions.map((s: any) => s.session)).toEqual(['site:chatgpt']);
   });
 
   it('rejects invalid --surface values on browser session list', async () => {

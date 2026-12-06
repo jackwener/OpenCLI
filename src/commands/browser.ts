@@ -733,9 +733,22 @@ export function registerBrowserCommands(program: Command): Command {
         }
 
         let extensionSessions: ExtensionSessionEntry[] = [];
+        let extensionSessionsSupported = true;
+        let extensionHint: string | undefined;
         if (status.extensionConnected && !status.profileRequired && !status.profileDisconnected) {
-          const data = await sendCommand('sessions', route) as { sessions?: ExtensionSessionEntry[] } | undefined;
-          if (Array.isArray(data?.sessions)) extensionSessions = data.sessions;
+          try {
+            const data = await sendCommand('sessions', route) as { sessions?: ExtensionSessionEntry[] } | undefined;
+            if (Array.isArray(data?.sessions)) extensionSessions = data.sessions;
+          } catch (err) {
+            const code = err instanceof BrowserCommandError ? err.code : undefined;
+            const message = err instanceof Error ? err.message : String(err);
+            if (code === 'session_required' || /session is required|unknown action/i.test(message)) {
+              extensionSessionsSupported = false;
+              extensionHint = 'Browser Bridge extension does not support live session listing yet; showing daemon-tracked leases only. Update the extension for tab-level session details.';
+            } else {
+              throw err;
+            }
+          }
         }
 
         const sessions = buildSessionList({
@@ -743,13 +756,14 @@ export function registerBrowserCommands(program: Command): Command {
           sessionLeases: status.sessionLeases,
           sessionActivity: status.sessionActivity,
           fallbackContextId: status.contextId,
-          contextFilter: route.contextId,
+          contextFilter: route.contextId ?? status.contextId,
           surfaceFilter,
         });
 
         emitResult({
           daemonRunning: true,
           extensionConnected: status.extensionConnected,
+          ...(!extensionSessionsSupported ? { extensionSessionsSupported: false, hint: extensionHint } : {}),
           ...(status.contextId ?? profileSelection?.contextId ? { contextId: status.contextId ?? profileSelection?.contextId } : {}),
           ...(status.profileRequired ? { profileRequired: true } : {}),
           ...(status.profileDisconnected ? { profileDisconnected: true } : {}),

@@ -101,12 +101,27 @@ type TrackedSessionClient = {
   command: string;
   lastActivityAt: number;
 };
+const SESSION_ACTIVITY_TTL_MS = 24 * 60 * 60 * 1000;
+const MAX_SESSION_ACTIVITY_ENTRIES = 500;
 const sessionActivity = new Map<string, TrackedSessionClient>();
+
+function recordSessionActivity(key: string, entry: TrackedSessionClient): void {
+  // Refresh insertion order so eviction always drops the oldest idle entries.
+  sessionActivity.delete(key);
+  sessionActivity.set(key, entry);
+  if (sessionActivity.size <= MAX_SESSION_ACTIVITY_ENTRIES) return;
+  for (const [k, tracked] of sessionActivity) {
+    if (entry.lastActivityAt - tracked.lastActivityAt > SESSION_ACTIVITY_TTL_MS || sessionActivity.size > MAX_SESSION_ACTIVITY_ENTRIES) {
+      sessionActivity.delete(k);
+    }
+    if (sessionActivity.size <= MAX_SESSION_ACTIVITY_ENTRIES) break;
+  }
+}
 
 function listSessionActivity(now: number) {
   const out: Array<{ key: string; pid: number | null; command: string; lastActivityAt: number; inFlight: boolean }> = [];
   for (const [key, tracked] of sessionActivity) {
-    if (now - tracked.lastActivityAt > 24 * 60 * 60 * 1000) {
+    if (now - tracked.lastActivityAt > SESSION_ACTIVITY_TTL_MS) {
       sessionActivity.delete(key);
       continue;
     }
@@ -530,7 +545,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
           const commandLabel = typeof body.command === 'string' && body.command
             ? body.command
             : (typeof body.action === 'string' ? body.action : 'unknown');
-          sessionActivity.set(activityKey, {
+          recordSessionActivity(activityKey, {
             pid: clientId ? parsePidFromCommandId(clientId) : null,
             command: commandLabel,
             lastActivityAt: Date.now(),
