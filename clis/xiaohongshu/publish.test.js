@@ -5,7 +5,7 @@ import { JSDOM } from 'jsdom';
 import { describe, expect, it, vi } from 'vitest';
 import { CommandExecutionError, ArgumentError } from '@jackwener/opencli/errors';
 import { getRegistry } from '@jackwener/opencli/registry';
-import './publish.js';
+import { topicLineCountScript } from './publish.js';
 const IMAGE_INPUT_SELECTOR_RESULT = 'input[type="file"][accept*="image"]';
 function createPageMock(evaluateResults, overrides = {}) {
     const evaluate = vi.fn();
@@ -645,20 +645,14 @@ describe('xiaohongshu publish', () => {
             draft: false,
         })).rejects.toThrow(CommandExecutionError);
     });
-    it('attaches topics via Enter to accept the inline suggestion (shadow-DOM dropdown)', async () => {
-        const cmd = getRegistry().get('xiaohongshu/publish');
-        expect(cmd?.func).toBeTypeOf('function');
+    function createTopicsPublishFixture({ topicLineCount = 1 } = {}) {
         const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-xhs-publish-'));
         const imagePath = path.join(tempDir, 'demo.jpg');
         fs.writeFileSync(imagePath, Buffer.from([0xff, 0xd8, 0xff, 0xd9]));
         const insertText = vi.fn().mockResolvedValue(undefined);
         const pressKey = vi.fn().mockResolvedValue(undefined);
         const focusCalls = [];
-        // Track per-topic chip-marker evaluate calls: before selection, then
-        // after Enter accepts the highlighted suggestion.
         let markerChecks = 0;
-        // Skip the upload path entirely: page.setFileInput is a no-op for
-        // these tests because the topic flow is what we care about.
         const setFileInput = vi.fn().mockResolvedValue(undefined);
         const page = createConditionalPageMock((code) => {
             if (code.includes('location.href'))
@@ -667,7 +661,6 @@ describe('xiaohongshu publish', () => {
                 return { ok: true, target: '上传图文', text: '上传图文' };
             if (code.includes('hasTitleInput') && code.includes('hasVideoSurface'))
                 return { state: 'editor_ready', hasTitleInput: true, hasImageInput: true, hasVideoSurface: false };
-            // CDP setFileInput selector probe.
             if (code.includes('document.querySelector(sels)')) {
                 return 'input[type="file"][accept*="image"]';
             }
@@ -677,17 +670,16 @@ describe('xiaohongshu publish', () => {
                 return false;
             if (code.includes('const sels =') && code.includes('for (const sel of sels)'))
                 return true;
-            // Body-editor focus helper.
             if (code.includes('node.isContentEditable') && code.includes('selectNodeContents')) {
                 focusCalls.push(true);
                 return true;
             }
-            // Body-scoped chip-marker postcondition. Each topic checks count
-            // before and after Enter; simulate one new marker after selection.
             if (code.includes('__opencli_xhs_topic_marker_count')) {
                 markerChecks += 1;
                 return markerChecks % 2 === 1 ? 0 : 1;
             }
+            if (code.includes('__opencli_xhs_topic_line_count'))
+                return topicLineCount;
             if (code.includes('__opencli_xhs_fill_phase') && code.includes('"locate"')) {
                 return code.includes('[contenteditable="true"][placeholder*="标题"]')
                     ? { ok: true, sel: '[contenteditable="true"][placeholder*="标题"]', kind: 'contenteditable' }
@@ -715,29 +707,87 @@ describe('xiaohongshu publish', () => {
             pressKey,
             setFileInput,
         });
-        const result = await cmd.func(page, {
-            title: '带话题的标题',
-            content: '带话题的正文',
-            images: imagePath,
-            topics: 'AI,效率提升',
-            draft: false,
-        });
-        // Each topic is typed as "#<topic>" via page.insertText.
-        expect(insertText).toHaveBeenCalledWith('#AI');
-        expect(insertText).toHaveBeenCalledWith('#效率提升');
-        // Body editor was focused once per topic before typing.
-        expect(focusCalls.length).toBe(2);
-        // pressKey was called at least twice per topic (separator + accept).
-        const enterCount = pressKey.mock.calls.filter(args => args[0] === 'Enter').length;
-        expect(enterCount).toBeGreaterThanOrEqual(4);
-        // Chip-marker postcondition checked before and after each topic.
-        expect(markerChecks).toBe(4);
-        expect(result).toEqual([
-            {
-                status: '✅ 发布成功',
-                detail: '"带话题的标题" · 1张图片 · 话题: AI 效率提升 · 发布成功',
-            },
-        ]);
+        return {
+            page,
+            imagePath,
+            insertText,
+            pressKey,
+            focusCalls,
+            getMarkerChecks: () => markerChecks,
+            cleanup: () => fs.rmSync(tempDir, { recursive: true, force: true }),
+        };
+    }
+    it('attaches topics via Enter to accept the inline suggestion (shadow-DOM dropdown)', async () => {
+        const cmd = getRegistry().get('xiaohongshu/publish');
+        expect(cmd?.func).toBeTypeOf('function');
+        const fixture = createTopicsPublishFixture({ topicLineCount: 1 });
+        try {
+            const result = await cmd.func(fixture.page, {
+                title: '带话题的标题',
+                content: '带话题的正文',
+                images: fixture.imagePath,
+                topics: 'AI,效率提升',
+                draft: false,
+            });
+            // Each topic is typed as "#<topic>" via page.insertText.
+            expect(fixture.insertText).toHaveBeenCalledWith('#AI');
+            expect(fixture.insertText).toHaveBeenCalledWith('#效率提升');
+            // Body editor was focused once per topic before typing.
+            expect(fixture.focusCalls.length).toBe(2);
+            // Enter starts the topic line once, then accepts each suggestion;
+            // later topics are separated by a space so they stay on one line.
+            const enterCount = fixture.pressKey.mock.calls.filter(args => args[0] === 'Enter').length;
+            expect(enterCount).toBe(3);
+            const typed = fixture.insertText.mock.calls.map(args => args[0]);
+            expect(typed.slice(typed.indexOf('#AI'))).toEqual(['#AI', ' ', '#效率提升']);
+            // Chip-marker postcondition checked before and after each topic.
+            expect(fixture.getMarkerChecks()).toBe(4);
+            expect(result).toEqual([
+                {
+                    status: '✅ 发布成功',
+                    detail: '"带话题的标题" · 1张图片 · 话题: AI 效率提升 · 发布成功',
+                },
+            ]);
+        }
+        finally {
+            fixture.cleanup();
+        }
+    });
+    it('fails typed when attached topics end up on more than one line', async () => {
+        const cmd = getRegistry().get('xiaohongshu/publish');
+        expect(cmd?.func).toBeTypeOf('function');
+        const fixture = createTopicsPublishFixture({ topicLineCount: 2 });
+        try {
+            await expect(cmd.func(fixture.page, {
+                title: '带话题的标题',
+                content: '带话题的正文',
+                images: fixture.imagePath,
+                topics: 'AI,效率提升',
+                draft: false,
+            })).rejects.toThrow('not on a single line (found on 2 lines)');
+        }
+        finally {
+            fixture.cleanup();
+        }
+    });
+    it('validates topicLineCountScript against real DOM text including body mentions', () => {
+        const evalLineCount = (editorText, topics) => {
+            const dom = new JSDOM(`<div class="ql-editor" contenteditable="true"></div>`);
+            try {
+                const editor = dom.window.document.querySelector('.ql-editor');
+                Object.defineProperty(editor, 'offsetParent', { value: dom.window.document.body });
+                Object.defineProperty(editor, 'isContentEditable', { value: true });
+                editor.innerText = editorText;
+                const script = topicLineCountScript(topics, ['.ql-editor']);
+                return new Function('document', `return (${script})`)(dom.window.document);
+            }
+            finally {
+                dom.window.close();
+            }
+        };
+        expect(evalLineCount('正文第一段\n#AI[话题] #效率提升[话题]\n', ['AI', '效率提升'])).toBe(1);
+        expect(evalLineCount('正文里提到了 #AI[话题] 的玩法\n#AI[话题] #效率提升[话题]', ['AI', '效率提升'])).toBe(1);
+        expect(evalLineCount('正文第一段\n#AI[话题]\n#效率提升[话题]', ['AI', '效率提升'])).toBe(2);
     });
     it('fails typed when XHS does not render the topic chip marker after Enter', async () => {
         const cmd = getRegistry().get('xiaohongshu/publish');
