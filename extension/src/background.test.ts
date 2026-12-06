@@ -781,6 +781,53 @@ describe('background tab isolation', () => {
     expect(groups.some(g => g.windowId === 7 && g.title === 'OpenCLI Browser')).toBe(true);
   });
 
+  it('lists active owned and bound sessions without spawning tabs or refreshing idle timers', async () => {
+    const { chrome, tabs } = createChromeMock();
+    tabs.push(
+      { id: 101, windowId: 11, url: 'https://chatgpt.com', title: 'ChatGPT', active: true, status: 'complete' },
+      { id: 202, windowId: 22, url: 'https://example.com/inbox', title: 'Inbox', active: false, status: 'complete' },
+    );
+    vi.stubGlobal('chrome', chrome);
+    const mod = await import('./background');
+    await mod.__test__.reconcileTargetLeaseRegistry();
+
+    const emptyRes = await mod.__test__.handleCommand({ id: 'sessions-empty', action: 'sessions' });
+    expect(emptyRes).toEqual({ id: 'sessions-empty', ok: true, data: { sessions: [] } });
+    expect(chrome.windows.create).not.toHaveBeenCalled();
+    expect(chrome.tabs.create).not.toHaveBeenCalled();
+
+    mod.__test__.setSession(adapterKey('site:chatgpt'), { windowId: 11, owned: true, preferredTabId: 101 });
+    mod.__test__.resetWindowIdleTimer(adapterKey('site:chatgpt'));
+    mod.__test__.setSession(browserKey('work'), { windowId: 22, owned: false, preferredTabId: 202 });
+
+    const beforeDeadline = mod.__test__.getSession(adapterKey('site:chatgpt'))?.idleDeadlineAt;
+    const listRes = await mod.__test__.handleCommand({ id: 'sessions-list', action: 'sessions' });
+    const afterDeadline = mod.__test__.getSession(adapterKey('site:chatgpt'))?.idleDeadlineAt;
+
+    expect(afterDeadline).toBe(beforeDeadline);
+    expect(listRes.ok).toBe(true);
+    const data = listRes.data as { sessions: Array<Record<string, unknown>> };
+    expect(data.sessions).toHaveLength(2);
+    expect(data.sessions[0]).toMatchObject({
+      session: 'site:chatgpt',
+      surface: 'adapter',
+      ownership: 'owned',
+      windowId: 11,
+      tabs: [{ url: 'https://chatgpt.com', title: 'ChatGPT', active: true }],
+    });
+    expect(typeof data.sessions[0].lastActivityAt).toBe('number');
+    expect(data.sessions[0].idleDeadlineAt).toBe(beforeDeadline);
+    expect(data.sessions[1]).toMatchObject({
+      session: 'work',
+      surface: 'browser',
+      ownership: 'borrowed',
+      windowId: 22,
+      tabs: [{ url: 'https://example.com/inbox', title: 'Inbox', active: false }],
+    });
+    expect(chrome.windows.create).not.toHaveBeenCalled();
+    expect(chrome.tabs.create).not.toHaveBeenCalled();
+  });
+
   it('propagates owned group recovery errors instead of creating a replacement window', async () => {
     const { chrome, groups } = createChromeMock();
     groups.push({ id: 400, windowId: 7, title: 'OpenCLI Browser', color: 'orange', collapsed: false });
