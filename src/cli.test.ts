@@ -16,6 +16,8 @@ const {
   mockBrowserClose,
   mockBindTab,
   mockSendCommand,
+  mockFetchDaemonStatus,
+  actualFetchDaemonStatus,
   mockExecFileSync,
   browserState,
 } = vi.hoisted(() => ({
@@ -23,6 +25,8 @@ const {
   mockBrowserClose: vi.fn(),
   mockBindTab: vi.fn(),
   mockSendCommand: vi.fn(),
+  mockFetchDaemonStatus: vi.fn(),
+  actualFetchDaemonStatus: { fn: null as null | ((...args: any[]) => Promise<any>) },
   mockExecFileSync: vi.fn(),
   browserState: { page: null as IPage | null },
 }));
@@ -43,6 +47,16 @@ vi.mock('./browser/daemon-client.js', async () => {
     ...actual,
     bindTab: mockBindTab,
     sendCommand: mockSendCommand,
+  };
+});
+
+vi.mock('./browser/daemon-transport.js', async () => {
+  const actual = await vi.importActual<typeof import('./browser/daemon-transport.js')>('./browser/daemon-transport.js');
+  actualFetchDaemonStatus.fn = actual.fetchDaemonStatus;
+  mockFetchDaemonStatus.mockImplementation(actual.fetchDaemonStatus);
+  return {
+    ...actual,
+    fetchDaemonStatus: mockFetchDaemonStatus,
   };
 });
 
@@ -997,6 +1011,10 @@ describe('browser tab targeting commands', () => {
       title: 'Inbox',
     });
     mockSendCommand.mockReset().mockResolvedValue({ closed: true });
+    mockFetchDaemonStatus.mockReset();
+    if (actualFetchDaemonStatus.fn) {
+      mockFetchDaemonStatus.mockImplementation(actualFetchDaemonStatus.fn);
+    }
 
     browserState.page = {
       goto: vi.fn().mockResolvedValue(undefined),
@@ -1202,6 +1220,143 @@ describe('browser tab targeting commands', () => {
     const out = lastJsonLog();
     expect(out.error.code).toBe('bound_session_missing');
     expect(process.exitCode).toBeDefined();
+  });
+
+  it('lists zero sessions cleanly when daemon is stopped without spawning it', async () => {
+    mockFetchDaemonStatus.mockResolvedValueOnce(null);
+    const program = createProgram('', '');
+
+    await program.parseAsync(['node', 'opencli', 'browser', 'session', 'list']);
+
+    expect(mockFetchDaemonStatus).toHaveBeenCalledTimes(1);
+    expect(mockSendCommand).not.toHaveBeenCalled();
+    expect(mockBrowserConnect).not.toHaveBeenCalled();
+    expect(lastJsonLog()).toEqual({
+      daemonRunning: false,
+      extensionConnected: false,
+      sessions: [],
+    });
+  });
+
+  it('merges extension sessions with daemon leases and respects --surface filtering', async () => {
+    mockFetchDaemonStatus.mockResolvedValueOnce({
+      ok: true,
+      pid: 4242,
+      uptime: 120,
+      extensionConnected: true,
+      contextId: 'ctx-1',
+      pending: 0,
+      sessionLeases: [
+        {
+          key: 'ctx-1␟adapter␟site%3Achatgpt',
+          runId: 'run_777_10_a',
+          command: 'chatgpt ask',
+          pid: 777,
+          startedAt: 1_700_000_000_000,
+          lastSeenAt: 1_700_000_005_000,
+        },
+      ],
+      sessionActivity: [
+        {
+          key: 'ctx-1␟adapter␟site%3Achatgpt',
+          pid: 777,
+          command: 'chatgpt ask',
+          lastActivityAt: 1_700_000_010_000,
+          inFlight: true,
+        },
+        {
+          key: 'ctx-1␟browser␟work',
+          pid: 888,
+          command: 'browser open',
+          lastActivityAt: 1_700_000_002_000,
+          inFlight: false,
+        },
+      ],
+    });
+    mockSendCommand.mockResolvedValueOnce({
+      sessions: [
+        {
+          session: 'site:chatgpt',
+          surface: 'adapter',
+          kind: 'owned',
+          ownership: 'owned',
+          lifecycle: 'active',
+          windowRole: 'adapter',
+          contextId: 'ctx-1',
+          windowId: 10,
+          tabs: [{ page: 'tab-a', url: 'https://chatgpt.com', title: 'ChatGPT', active: true }],
+          lastActivityAt: 1_700_000_003_000,
+          idleDeadlineAt: 1_700_000_600_000,
+        },
+        {
+          session: 'work',
+          surface: 'browser',
+          kind: 'bound',
+          ownership: 'bound',
+          lifecycle: 'active',
+          windowRole: null,
+          contextId: 'ctx-1',
+          windowId: 20,
+          tabs: [{ page: 'tab-b', url: 'https://example.com', title: 'Example', active: false }],
+          lastActivityAt: 1_700_000_009_000,
+          idleDeadlineAt: null,
+        },
+      ],
+    });
+
+    const program = createProgram('', '');
+    await program.parseAsync(['node', 'opencli', 'browser', 'session', 'list']);
+
+    expect(mockSendCommand).toHaveBeenCalledWith('sessions', {});
+    const allOut = lastJsonLog();
+    expect(allOut.daemonRunning).toBe(true);
+    expect(allOut.extensionConnected).toBe(true);
+    expect(allOut.sessions).toHaveLength(2);
+    expect(allOut.sessions[0]).toMatchObject({
+      session: 'site:chatgpt',
+      surface: 'adapter',
+      pid: 777,
+      inFlight: true,
+      lastCommand: 'chatgpt ask',
+      lastActivityAt: '2023-11-14T22:13:30.000Z',
+      activeLease: expect.objectContaining({ pid: 777, command: 'chatgpt ask' }),
+    });
+    expect(allOut.sessions[1]).toMatchObject({
+      session: 'work',
+      surface: 'browser',
+      ownership: 'bound',
+      pid: 888,
+      inFlight: false,
+      lastCommand: 'browser open',
+      activeLease: null,
+    });
+
+    consoleLogSpy.mockClear();
+    mockFetchDaemonStatus.mockResolvedValueOnce({
+      ok: true,
+      pid: 4242,
+      uptime: 125,
+      extensionConnected: true,
+      contextId: 'ctx-1',
+      pending: 0,
+      sessionLeases: [],
+      sessionActivity: [],
+    });
+    mockSendCommand.mockResolvedValueOnce({ sessions: allOut.sessions.map((s: any) => ({ ...s, lastActivityAt: 1_700_000_003_000, idleDeadlineAt: null })) });
+    await program.parseAsync(['node', 'opencli', 'browser', 'session', 'list', '--surface', 'browser']);
+    const filteredOut = lastJsonLog();
+    expect(filteredOut.surface).toBe('browser');
+    expect(filteredOut.sessions.map((s: any) => s.session)).toEqual(['work']);
+  });
+
+  it('rejects invalid --surface values on browser session list', async () => {
+    const program = createProgram('', '');
+
+    await program.parseAsync(['node', 'opencli', 'browser', 'session', 'list', '--surface', 'invalid']);
+
+    expect(mockFetchDaemonStatus).not.toHaveBeenCalled();
+    expect(lastJsonLog().error.code).toBe('invalid_surface');
+    expect(process.exitCode).toBe(2);
   });
 
   it('accepts JavaScript dialogs through the browser dialog command', async () => {
