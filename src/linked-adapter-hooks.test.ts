@@ -6,6 +6,7 @@ import { execFileSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import {
   createLinkedAdapterRegistrar,
+  hasTopLevelEsmSyntax,
   isPathInsideDir,
   isSymbolicLinkPath,
   normalizeFsPath,
@@ -160,6 +161,13 @@ describe('createLinkedAdapterRegistrar', () => {
     }
   });
 
+  it('classifies top-level ESM syntax accurately via AST without regex false positives', () => {
+    expect(hasTopLevelEsmSyntax("import { cli } from '@jackwener/opencli/registry';\n// require('x') module.exports\nconst pageScript = `window.require('chunk'); module.exports = 1;`;\n")).toBe(true);
+    expect(hasTopLevelEsmSyntax("export const ok = 1;\n")).toBe(true);
+    expect(hasTopLevelEsmSyntax("module.exports = { note: \"import x from 'y'\" };\n")).toBe(false);
+    expect(hasTopLevelEsmSyntax("const a = require('node:fs');\nexports.a = a;\n")).toBe(false);
+  });
+
   it('loads linked ESM adapters with CJS helpers and node_modules CJS deps via both sync and async Node hooks', () => {
     const builtHooksPath = path.join(process.cwd(), 'dist', 'src', 'linked-adapter-hooks.js');
     if (!fs.existsSync(builtHooksPath)) return;
@@ -180,7 +188,9 @@ describe('createLinkedAdapterRegistrar', () => {
       "import cjsHelper from './cjs-helper.js';",
       "import cjsDep from 'demo-cjs-dep';",
       "import { errName } from './..dotdot.js';",
-      'export const result = { strategy: Strategy.PUBLIC, helper: cjsHelper.helperValue, pkg: cjsDep.pkgValue, errName };',
+      "// Browser evaluation strings frequently mention require() or module.exports.",
+      "const evalSnippet = \"window.require('chunk'); module.exports = 1;\";",
+      'export const result = { strategy: Strategy.PUBLIC, helper: cjsHelper.helperValue, pkg: cjsDep.pkgValue, errName, hasSnippet: evalSnippet.includes("require") };',
     ].join('\n'));
     fs.writeFileSync(path.join(ext2, 'second.js'), [
       "import { CommandExecutionError } from '@jackwener/opencli/errors';",
@@ -210,7 +220,7 @@ describe('createLinkedAdapterRegistrar', () => {
       expect(parsed).toEqual({
         mode: parsed.expectedMode,
         expectedMode: forceAsync ? 'async' : parsed.expectedMode,
-        r1: { strategy: 'public', helper: 7, pkg: 42, errName: 'CommandExecutionError' },
+        r1: { strategy: 'public', helper: 7, pkg: 42, errName: 'CommandExecutionError', hasSnippet: true },
         r2: 'CommandExecutionError',
       });
     }

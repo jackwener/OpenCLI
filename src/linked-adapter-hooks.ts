@@ -13,6 +13,7 @@ import * as fs from 'node:fs';
 import * as nodeModule from 'node:module';
 import * as path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { parse as parseAcorn } from 'acorn';
 import { findPackageRoot } from './package-paths.js';
 
 const PACKAGE_ROOT = findPackageRoot(fileURLToPath(import.meta.url));
@@ -68,21 +69,66 @@ export interface LinkedAdapterRegistrar {
   dispose(): void;
 }
 
+/**
+ * Detect genuine top-level ESM import/export declarations using Acorn AST
+ * parsing, avoiding false positives/negatives from comments, string literals,
+ * or browser snippets mentioning `require(` / `module.exports`.
+ */
+export function hasTopLevelEsmSyntax(source: string): boolean {
+  try {
+    const ast = parseAcorn(source, { ecmaVersion: 'latest', sourceType: 'module', allowHashBang: true });
+    return ast.body.some((node) => (
+      node.type === 'ImportDeclaration' ||
+      node.type === 'ExportNamedDeclaration' ||
+      node.type === 'ExportDefaultDeclaration' ||
+      node.type === 'ExportAllDeclaration'
+    ));
+  } catch {
+    return false;
+  }
+}
+
 const ASYNC_LINKED_ADAPTER_HOOK_SOURCE = `
 import * as fs from 'node:fs';
+import { createRequire } from 'node:module';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 let hostPkgUrl = '';
+let acornParse = null;
 const roots = new Set();
 const NODE_MODULES_RE = /(?:^|[\\\\/])node_modules(?:[\\\\/]|$)/i;
-const ESM_SYNTAX_RE = /^\\s*(?:import\\s+(?:[\\s\\S]*?\\s+from\\s+)?['"]|export\\s+(?:default\\b|const\\b|let\\b|var\\b|function\\b|async\\s+function\\b|class\\b|\\{|\\*))/m;
-const CJS_SYNTAX_RE = /\\b(?:module\\.exports|exports\\s*\\[|exports\\.[A-Za-z_$]|require\\s*\\()/;
 
 const normalize = (p) => {
   const resolved = path.resolve(p);
   return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
 };
+
+function getAcornParse() {
+  if (acornParse !== null) return acornParse;
+  try {
+    acornParse = createRequire(hostPkgUrl)('acorn').parse;
+  } catch {
+    acornParse = undefined;
+  }
+  return acornParse;
+}
+
+function hasTopLevelEsmSyntax(source) {
+  const parse = getAcornParse();
+  if (typeof parse !== 'function') return false;
+  try {
+    const ast = parse(source, { ecmaVersion: 'latest', sourceType: 'module', allowHashBang: true });
+    return ast.body.some((node) => (
+      node.type === 'ImportDeclaration' ||
+      node.type === 'ExportNamedDeclaration' ||
+      node.type === 'ExportDefaultDeclaration' ||
+      node.type === 'ExportAllDeclaration'
+    ));
+  } catch {
+    return false;
+  }
+}
 
 export function initialize(data) {
   hostPkgUrl = data.hostPkgUrl;
@@ -152,7 +198,7 @@ export async function load(url, context, nextLoad) {
       return loaded;
     }
     const source = fs.readFileSync(filePath, 'utf-8');
-    if (ESM_SYNTAX_RE.test(source) && !CJS_SYNTAX_RE.test(source)) {
+    if (hasTopLevelEsmSyntax(source)) {
       return nextLoad(url, { ...context, format: 'module' });
     }
   } catch {}
