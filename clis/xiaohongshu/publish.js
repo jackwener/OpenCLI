@@ -549,7 +549,7 @@ function topicMarkerCountScript(topic, bodySelectors) {
     })(${JSON.stringify(topic)}, ${JSON.stringify(bodySelectors)})
   `;
 }
-function topicLineCountScript(topics, bodySelectors) {
+export function topicLineCountScript(topics, bodySelectors) {
     return `
     ((topicNames, selectors) => {
       const __opencli_xhs_topic_line_count = true;
@@ -558,8 +558,13 @@ function topicLineCountScript(topics, bodySelectors) {
         .flat()
         .find(node => node && node.offsetParent !== null && node.isContentEditable);
       if (!editor) return 0;
-      const lines = (editor.innerText || editor.textContent || '').split('\\n');
+      const lines = (editor.innerText || editor.textContent || '')
+        .split('\\n')
+        .map(line => line.trim())
+        .filter(Boolean);
       const markers = topicNames.map(name => '#' + name + '[话题]');
+      const lastLine = lines[lines.length - 1] || '';
+      if (markers.every(marker => lastLine.includes(marker))) return 1;
       return lines.filter(line => markers.some(marker => line.includes(marker))).length;
     })(${JSON.stringify(topics)}, ${JSON.stringify(bodySelectors)})
   `;
@@ -610,7 +615,9 @@ async function addTopics(page, bodySelectors, topics) {
             try {
                 await page.insertText(' ');
             }
-            catch { /* non-fatal: the line check below catches a missing separator */ }
+            catch {
+                throw new CommandExecutionError(`Could not attach topic "${topic}": failed to insert separator space`);
+            }
         }
         // Type the inline "#<topic>" query so XHS pops the inline suggestion
         // dropdown. We must use `page.insertText` (CDP) rather than the legacy
