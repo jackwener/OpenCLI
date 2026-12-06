@@ -12,7 +12,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { execSync, execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { PLUGINS_DIR } from './discovery.js';
+import { getMonoreposDir as resolveMonoreposDir, getPluginLockFilePath, getPluginsDir } from './config-paths.js';
 import { managedPluginPath } from './plugin-path.js';
 import { getErrorMessage, PluginError } from './errors.js';
 import { log } from './logger.js';
@@ -30,23 +30,23 @@ const isWindows = process.platform === 'win32';
 const LOCAL_PLUGIN_SOURCE_PREFIX = 'local:';
 
 /** Get home directory, respecting HOME environment variable for test isolation. */
+/** Resolve home directory, preferring HOME / USERPROFILE over os.homedir() so test overrides work on Windows too. */
 function getHomeDir(): string {
   return process.env.HOME || process.env.USERPROFILE || os.homedir();
 }
 
-/** Config directory, respecting OPENCLI_CONFIG_DIR before falling back to ~/.opencli. */
-function getConfigDir(): string {
-  return process.env.OPENCLI_CONFIG_DIR || path.join(getHomeDir(), '.opencli');
+function pluginsDir(): string {
+  return getPluginsDir(getHomeDir());
 }
 
 /** Path to the lock file that tracks installed plugin versions. */
 export function getLockFilePath(): string {
-  return path.join(getConfigDir(), 'plugins.lock.json');
+  return getPluginLockFilePath(getHomeDir());
 }
 
 /** Monorepo clones directory: $OPENCLI_CONFIG_DIR/monorepos or ~/.opencli/monorepos/ */
 export function getMonoreposDir(): string {
-  return path.join(getConfigDir(), 'monorepos');
+  return resolveMonoreposDir(getHomeDir());
 }
 
 export type PluginSourceRecord =
@@ -724,7 +724,7 @@ export function installPlugin(source: string): string | string[] {
 
   const { name: repoName, subPlugin } = parsed;
   managedPluginPath(getMonoreposDir(), repoName);
-  if (subPlugin !== undefined) managedPluginPath(PLUGINS_DIR, subPlugin);
+  if (subPlugin !== undefined) managedPluginPath(pluginsDir(), subPlugin);
 
   if (parsed.type === 'local') {
     return installLocalPlugin(parsed.localPath!, repoName);
@@ -757,7 +757,7 @@ function installSinglePlugin(
   manifest: PluginManifest | null,
 ): string {
   const pluginName = manifest?.name ?? name;
-  const targetDir = managedPluginPath(PLUGINS_DIR, pluginName);
+  const targetDir = managedPluginPath(pluginsDir(), pluginName);
 
   if (fs.existsSync(targetDir)) {
     throw new PluginError(`Plugin "${pluginName}" is already installed at ${targetDir}`, 'Use "opencli plugin uninstall" first, or pick a different name.');
@@ -803,7 +803,7 @@ function installLocalPlugin(localPath: string, name: string): string {
   }
 
   const pluginName = manifest?.name ?? name;
-  const targetDir = managedPluginPath(PLUGINS_DIR, pluginName);
+  const targetDir = managedPluginPath(pluginsDir(), pluginName);
 
   if (fs.existsSync(targetDir)) {
     throw new PluginError(`Plugin "${pluginName}" is already installed at ${targetDir}`, 'Use "opencli plugin uninstall" first, or pick a different name.');
@@ -814,7 +814,7 @@ function installLocalPlugin(localPath: string, name: string): string {
     throw new PluginError(`Invalid plugin structure:\n- ${validation.errors.join('\n- ')}`);
   }
 
-  fs.mkdirSync(PLUGINS_DIR, { recursive: true });
+  fs.mkdirSync(pluginsDir(), { recursive: true });
 
   const resolvedPath = path.resolve(localPath);
   const linkType = isWindows ? 'junction' : 'dir';
@@ -877,7 +877,7 @@ function installMonorepo(
   }
 
   let pluginsToInstall = getEnabledPlugins(effectiveManifest);
-  for (const plugin of pluginsToInstall) managedPluginPath(PLUGINS_DIR, plugin.name);
+  for (const plugin of pluginsToInstall) managedPluginPath(pluginsDir(), plugin.name);
 
   // If a specific sub-plugin was requested, filter to just that one
   if (subPlugin) {
@@ -898,7 +898,7 @@ function installMonorepo(
   const lock = readLockFile();
   const eligiblePlugins: Array<{ name: string; entry: typeof pluginsToInstall[number]['entry'] }> = [];
 
-  fs.mkdirSync(PLUGINS_DIR, { recursive: true });
+  fs.mkdirSync(pluginsDir(), { recursive: true });
 
   for (const { name, entry } of pluginsToInstall) {
     // Check sub-plugin level compatibility (overrides top-level)
@@ -925,7 +925,7 @@ function installMonorepo(
       continue;
     }
 
-    const linkPath = managedPluginPath(PLUGINS_DIR, name);
+    const linkPath = managedPluginPath(pluginsDir(), name);
     if (fs.existsSync(linkPath)) {
       log.warn(`Skipping "${name}": already installed at ${linkPath}`);
       continue;
@@ -954,7 +954,7 @@ function installMonorepo(
 
   publishMonorepoPlugins(
     repoDir,
-    PLUGINS_DIR,
+    pluginsDir(),
     publishPlugins,
     repoAlreadyInstalled ? undefined : { stagingDir: cloneDir, parentDir: monoreposDir },
     (commitHash) => {
@@ -998,7 +998,7 @@ function collectUpdatedMonorepoPlugins(
 
   for (const [pluginName, entry] of Object.entries(lock)) {
     if (entry.source.kind !== 'monorepo' || entry.source.repoName !== monoName) continue;
-    managedPluginPath(PLUGINS_DIR, pluginName);
+    managedPluginPath(pluginsDir(), pluginName);
     const manifestEntry = manifest.plugins?.[pluginName];
     if (!manifestEntry || manifestEntry.disabled) {
       throw new Error(`Installed sub-plugin "${pluginName}" no longer exists in ${cloneUrl}`);
@@ -1068,7 +1068,7 @@ function updateStandaloneLockEntry(
  * directory when no more sub-plugins reference it.
  */
 export function uninstallPlugin(name: string): void {
-  const targetDir = managedPluginPath(PLUGINS_DIR, name);
+  const targetDir = managedPluginPath(pluginsDir(), name);
   if (!fs.existsSync(targetDir)) {
     throw new Error(`Plugin "${name}" is not installed.`);
   }
@@ -1122,7 +1122,7 @@ function isSymlinkSync(p: string): boolean {
  * for all sub-plugins from the same monorepo.
  */
 export function updatePlugin(name: string): void {
-  const targetDir = managedPluginPath(PLUGINS_DIR, name);
+  const targetDir = managedPluginPath(pluginsDir(), name);
   if (!fs.existsSync(targetDir)) {
     throw new Error(`Plugin "${name}" is not installed.`);
   }
@@ -1169,7 +1169,7 @@ export function updatePlugin(name: string): void {
 
       publishMonorepoPlugins(
         monoDir,
-        PLUGINS_DIR,
+        pluginsDir(),
         updatedPlugins.map((plugin) => ({ name: plugin.name, subPath: plugin.manifestEntry.path })),
         { stagingDir: tmpCloneDir, parentDir: path.dirname(monoDir) },
         (commitHash) => {
@@ -1234,15 +1234,15 @@ export function updateAllPlugins(): UpdateResult[] {
  * Reads opencli-plugin.json for description/version when available.
  */
 export function listPlugins(): PluginInfo[] {
-  if (!fs.existsSync(PLUGINS_DIR)) return [];
+  if (!fs.existsSync(pluginsDir())) return [];
 
-  const entries = fs.readdirSync(PLUGINS_DIR, { withFileTypes: true });
+  const entries = fs.readdirSync(pluginsDir(), { withFileTypes: true });
   const lock = readLockFile();
   const plugins: PluginInfo[] = [];
 
   for (const entry of entries) {
     // Accept both real directories and symlinks (monorepo sub-plugins)
-    const pluginDir = path.join(PLUGINS_DIR, entry.name);
+    const pluginDir = path.join(pluginsDir(), entry.name);
     const isDir = entry.isDirectory() || isSymlinkSync(pluginDir);
     if (!isDir) continue;
 

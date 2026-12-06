@@ -17,15 +17,16 @@ import { type InternalCliCommand, Strategy, registerCommand } from './registry.j
 import { getErrorMessage } from './errors.js';
 import { log } from './logger.js';
 import type { ManifestEntry } from './manifest-types.js';
+import { getOpenCliConfigDir, getPluginsDir, getUserClisDir } from './config-paths.js';
 import { findPackageRoot, getCliManifestPath } from './package-paths.js';
 import { linkHostOpencli } from './plugin-runtime.js';
 
 /** User runtime directory: $OPENCLI_CONFIG_DIR or ~/.opencli */
-export const USER_OPENCLI_DIR = process.env.OPENCLI_CONFIG_DIR || path.join(os.homedir(), '.opencli');
-/** User CLIs directory: ~/.opencli/clis */
-export const USER_CLIS_DIR = path.join(USER_OPENCLI_DIR, 'clis');
-/** Plugins directory: ~/.opencli/plugins/ */
-export const PLUGINS_DIR = path.join(USER_OPENCLI_DIR, 'plugins');
+export const USER_OPENCLI_DIR = getOpenCliConfigDir();
+/** User CLIs directory: $OPENCLI_CONFIG_DIR/clis or ~/.opencli/clis */
+export const USER_CLIS_DIR = getUserClisDir();
+/** Plugins directory: $OPENCLI_CONFIG_DIR/plugins or ~/.opencli/plugins/ */
+export const PLUGINS_DIR = getPluginsDir();
 /** Matches files that register commands via cli() or lifecycle hooks */
 const PLUGIN_MODULE_PATTERN = /\b(?:cli|registerSiteAuthCommands|onStartup|onBeforeExecute|onAfterExecute)\s*\(/;
 const YAML_ADAPTER_EXT_RE = /\.ya?ml$/i;
@@ -48,7 +49,7 @@ const PACKAGE_ROOT = findPackageRoot(fileURLToPath(import.meta.url));
  * (e.g. `@jackwener/opencli/registry`, `@jackwener/opencli/errors`) and
  * Node.js resolves them through this symlink.
  */
-export async function ensureUserCliCompatShims(baseDir: string = USER_OPENCLI_DIR): Promise<void> {
+export async function ensureUserCliCompatShims(baseDir: string = getOpenCliConfigDir()): Promise<void> {
   await fs.promises.mkdir(baseDir, { recursive: true });
 
   // package.json for ESM resolution in ~/.opencli/
@@ -90,7 +91,7 @@ export async function ensureUserCliCompatShims(baseDir: string = USER_OPENCLI_DI
  * Built-in adapters are loaded directly from the installed package.
  */
 export async function ensureUserAdapters(): Promise<void> {
-  await fs.promises.mkdir(USER_CLIS_DIR, { recursive: true });
+  await fs.promises.mkdir(getUserClisDir(), { recursive: true });
 }
 
 /**
@@ -199,7 +200,7 @@ async function discoverClisFromFs(dir: string): Promise<void> {
  * Each subdirectory is treated as a plugin (site = directory name).
  * Files inside are scanned flat (no nested site subdirs).
  */
-export async function discoverPlugins(pluginRoot: string = PLUGINS_DIR): Promise<void> {
+export async function discoverPlugins(pluginRoot: string = getPluginsDir()): Promise<void> {
   try { await fs.promises.access(pluginRoot); } catch { return; }
   const entries = (await fs.promises.readdir(pluginRoot, { withFileTypes: true }))
     .sort((a, b) => a.name.localeCompare(b.name));
