@@ -55,16 +55,19 @@ navigation but block tab creation, selection and closure. `unbind` releases the
 binding without closing the user tab. Owned sessions keep leased tabs until
 `close` or idle expiry. `--window foreground|background` controls owned windows.
 
-A plain `close` only releases the lease: the leased tab stays as an OpenCLI idle
-placeholder, so its `OpenCLI Browser` group and the owned automation window are
-left behind for reuse. To remove them, close owned sessions with
-`OPENCLI_CLOSE_OWNED_TAB=1` — the extension ungroups and closes the tab, and Chrome
-drops the window when its last tab goes. Do that at the end of every ad-hoc browsing
-task unless the user asked to keep the page open:
+A plain `opencli browser close --session <name>` releases the lease and parks an
+idle placeholder tab so the owned container window stays warm for reuse (the default
+behavior). When the user explicitly asks to remove the owned tab/window rather than
+keeping the reusable container open, opt in with `OPENCLI_CLOSE_OWNED_TAB=1` —
+bound user tabs are never closed, only released:
 
 ```sh
 OPENCLI_CLOSE_OWNED_TAB=1 opencli browser close --session research
 ```
+
+Older Browser Bridge extensions that predate `close-owned-tab` reject this request
+without releasing the lease; if that occurs, fall back to plain
+`opencli browser close --session <name>`.
 
 ## Network and scripts
 
