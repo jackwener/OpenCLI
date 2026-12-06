@@ -253,10 +253,10 @@ function readCollectionStoreJs(userId, profileTab, offset) {
     const index = liked ? user.activeTab.index : user.activeSubTab.index;
     const offset = ${JSON.stringify(offset)};
     if (!Array.isArray(user.notes?.[index]) || typeof user.noteQueries?.[index]?.hasMore !== 'boolean') return null;
+    if (user.userNoteFetchingStatus?.[index] === 'pending') return { pending: true };
 
     let error;
     if (offset !== null && user.noteQueries[index].hasMore && user.notes[index].length >= offset) {
-      if (user.userNoteFetchingStatus?.[index] === 'pending') return { pending: true };
       try {
         await user.fetchNotes(index);
       } catch (err) {
@@ -292,7 +292,11 @@ async function fetchCollectionFromStore(page, userId, profileTab, limit) {
     if (state === null) return null;
 
     const rows = new Map();
+    const maxPages = Math.min(100, Math.max(15, Math.ceil(limit / 5) + 5));
+    const maxConsecutiveZeroGrowth = 2;
     let previous;
+    let pages = 0;
+    let consecutiveZeroGrowth = 0;
     while (state !== null) {
         if (state.error === 'login') {
             throw new AuthRequiredError('www.xiaohongshu.com', 'Xiaohongshu collection page requires login; re-login to xiaohongshu.com and retry.');
@@ -300,10 +304,14 @@ async function fetchCollectionFromStore(page, userId, profileTab, limit) {
         if (state.error === 'profile') {
             throw new CommandExecutionError('Xiaohongshu left the requested collection profile while paginating.');
         }
+        const beforeCount = rows.size;
         if ('notes' in state) {
             for (const row of extractNotesFromResponses([{ data: { notes: state.notes } }], userId)) {
                 if (!rows.has(row.id)) rows.set(row.id, row);
             }
+        }
+        if (previous) {
+            consecutiveZeroGrowth = rows.size > beforeCount ? 0 : consecutiveZeroGrowth + 1;
         }
         if (state.error === 'security') {
             if (rows.size > 0) break;
@@ -312,10 +320,18 @@ async function fetchCollectionFromStore(page, userId, profileTab, limit) {
         if (state.error === 'request') {
             throw new CommandExecutionError('Xiaohongshu collection page failed to load more notes.');
         }
-        if (rows.size >= limit || !state.hasMore || (previous && (state.count < previous.count ||
-            (state.cursor === previous.cursor && state.page === previous.page)))) break;
+        if (
+            rows.size >= limit ||
+            !state.hasMore ||
+            pages >= maxPages ||
+            consecutiveZeroGrowth >= maxConsecutiveZeroGrowth ||
+            (previous && (state.count < previous.count || (state.cursor === previous.cursor && state.page === previous.page)))
+        ) {
+            break;
+        }
 
         previous = state;
+        pages += 1;
         await page.wait(0.65);
         state = await readStore(previous.count);
     }
@@ -350,7 +366,8 @@ async function fetchCollectionFromPage(page, userId, apiPattern, limit) {
         if (notes.size > 0) break;
         await page.wait(0.5);
     }
-    for (let i = 0; notes.size < limit && i < 4; i += 1) {
+    const maxScrolls = Math.min(30, Math.max(4, Math.ceil(limit / 10)));
+    for (let i = 0; notes.size < limit && i < maxScrolls; i += 1) {
         const previousCount = notes.size;
         if (unwrapBrowserResult(await page.evaluate(SCROLL_COLLECTION_JS))) {
             await page.wait({ time: 1.5 });

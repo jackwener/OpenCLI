@@ -268,4 +268,41 @@ describe('xiaohongshu collection pagination', () => {
         expect(container.scrollTop).toBe(container.scrollHeight);
         expect(page.autoScroll).not.toHaveBeenCalled();
     });
+
+    it('waits for an in-flight initial page fetch before deciding whether to paginate', async () => {
+        const store = makeStore(SAVED_PROFILE_TAB, [], () => {});
+        const index = store.activeSubTab.index;
+        store.userNoteFetchingStatus = { [index]: 'pending' };
+        let polls = 0;
+        const page = makePage(SAVED_PROFILE_TAB, { store });
+        const origEvaluate = page.evaluate;
+        page.evaluate = vi.fn(async (script) => {
+            if (script.includes('userNoteFetchingStatus')) {
+                polls += 1;
+                if (polls === 2) {
+                    store.notes[index].push(makeNote(1), makeNote(2));
+                    store.userNoteFetchingStatus[index] = 'resolved';
+                }
+            }
+            return origEvaluate(script);
+        });
+
+        const rows = await fetchNotes(page, SAVED_PROFILE_TAB, 2);
+        expect(rows.map((row) => row.id)).toEqual(['note-1', 'note-2']);
+        expect(store.fetchNotes).not.toHaveBeenCalled();
+    });
+
+    it('stops when pagination advances cursor/page without adding new unique notes', async () => {
+        const store = makeStore(SAVED_PROFILE_TAB, [makeNote(1)], (notes, query) => {
+            // Simulate duplicate/empty pages where cursor and page keep changing.
+            notes.push(makeNote(1));
+            query.page += 1;
+            query.cursor = `cursor-${query.page}`;
+        });
+        const page = makePage(SAVED_PROFILE_TAB, { store });
+
+        const rows = await fetchNotes(page, SAVED_PROFILE_TAB, 10);
+        expect(rows.map((row) => row.id)).toEqual(['note-1']);
+        expect(store.fetchNotes).toHaveBeenCalledTimes(2);
+    });
 });
