@@ -1,5 +1,6 @@
 import { cli, Strategy } from '@jackwener/opencli/registry';
-import { extractRedditMedia, fetchRedditListing, unwrapEvaluateResult } from './api.js';
+import { AuthRequiredError } from '@jackwener/opencli/errors';
+import { extractRedditMedia, fetchRedditListing, throwRedditFetchFailure, unwrapEvaluateResult } from './api.js';
 
 // Runs in the page after navigating to /r/<sub>/<sort>/; must stay self-contained
 // (embedded with `.toString()`). Reads Reddit's server-rendered <shreddit-post>
@@ -9,25 +10,42 @@ export async function readSubredditPagePosts(limit) {
     const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
     const count = () => document.querySelectorAll('shreddit-post').length;
     for (let i = 0; i < 40 && !count(); i++) {
+        const pathname = (typeof location !== 'undefined' && location.pathname) || '';
         const bodyText = (document.body && document.body.innerText) || (document.body && document.body.textContent) || '';
         if (/blocked by network security/i.test(bodyText)) return { kind: 'blocked' };
         if (/too many requests|HTTP ERROR 429/i.test(bodyText)) return { kind: 'rate-limited' };
+        if (/^\/login\b/i.test(pathname) || /you must be logged in|this is a private community|is a private community/i.test(bodyText)) {
+            return { kind: 'auth', detail: 'Subreddit page requires login or community membership.' };
+        }
+        if (/doesn['’]t have any posts yet|there are no posts in this subreddit/i.test(bodyText)) {
+            return { kind: 'empty', posts: [] };
+        }
         await sleep(250);
     }
+    const deadline = Date.now() + 25_000;
     let last = -1;
-    for (let i = 0; i < 15; i++) {
+    let stagnant = 0;
+    for (let i = 0; i < 15 && Date.now() < deadline; i++) {
         const n = count();
-        if (n >= limit || n === last) break;
-        last = n;
+        if (n >= limit) break;
+        if (n === last) {
+            stagnant += 1;
+            if (stagnant >= 2) break;
+        } else {
+            stagnant = 0;
+            last = n;
+        }
         window.scrollTo(0, document.body.scrollHeight);
         await sleep(1500);
     }
     const posts = [];
+    const seen = new Set();
     for (const el of document.querySelectorAll('shreddit-post')) {
         const attr = name => el.getAttribute(name) || '';
         const id = attr('id').replace(/^t3_/, '');
         const permalink = attr('permalink');
-        if (!id || !permalink) continue;
+        if (!id || !permalink || seen.has(id)) continue;
+        seen.add(id);
         const ts = Date.parse(attr('created-timestamp'));
         const contentHref = attr('content-href');
         const body = el.querySelector('[slot="text-body"]');
@@ -67,6 +85,13 @@ async function readSubredditPage(page, sub, sort, time, limit) {
         return { kind: 'exception', detail: String(error && error.message || error) };
       }
     })()`));
+    if (result?.kind === 'rate-limited') {
+        throwRedditFetchFailure({ reason: 'rate-limited', status: 429, url }, url);
+    }
+    if (result?.kind === 'auth') {
+        throw new AuthRequiredError('reddit.com', result.detail || `Reddit ${url} requires login.`);
+    }
+    if (result?.kind === 'empty') return [];
     if (result?.kind !== 'ok' || !Array.isArray(result.posts) || !result.posts.length) return null;
     return result.posts;
 }

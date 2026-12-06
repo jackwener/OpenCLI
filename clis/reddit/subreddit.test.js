@@ -85,4 +85,61 @@ describe('reddit/subreddit page fallback on SECURITY_BLOCK', () => {
     expect(rows.map(r => r.id)).toEqual(['x']);
     expect(page.goto).not.toHaveBeenCalled();
   });
+
+  it('propagates RATE_LIMITED when the fallback page is rate-limited', async () => {
+    const fetch = vi.fn().mockResolvedValue(response(NETWORK_SECURITY_PAGE, { status: 403, type: 'text/html' }));
+    const page = browserPage(fetch, '<body><p>Too Many Requests</p></body>');
+    await expect(command().func(page, { name: 'pics', limit: 2 })).rejects.toMatchObject({ code: 'RATE_LIMITED' });
+  });
+
+  it('surfaces AUTH_REQUIRED when the fallback page requires login or membership', async () => {
+    const fetch = vi.fn().mockResolvedValue(response(NETWORK_SECURITY_PAGE, { status: 403, type: 'text/html' }));
+    const page = browserPage(fetch, '<body><p>This is a private community.</p></body>');
+    await expect(command().func(page, { name: 'pics', limit: 2 })).rejects.toMatchObject({ code: 'AUTH_REQUIRED' });
+  });
+
+  it('deduplicates posts and tolerates a slow scroll tick before stopping', async () => {
+    vi.useFakeTimers();
+    try {
+      const fetch = vi.fn().mockResolvedValue(response(NETWORK_SECURITY_PAGE, { status: 403, type: 'text/html' }));
+      const dom = new JSDOM(`<body>
+        <shreddit-post id="t3_abc" permalink="/r/pics/comments/abc/one/" post-title="One" author="Alice" subreddit-prefixed-name="r/pics" score="10" comment-count="1"></shreddit-post>
+        <shreddit-post id="t3_abc" permalink="/r/pics/comments/abc/one/" post-title="One Dup" author="Alice" subreddit-prefixed-name="r/pics" score="10" comment-count="1"></shreddit-post>
+      </body>`);
+      let scrolls = 0;
+      dom.window.scrollTo = vi.fn(() => {
+        scrolls += 1;
+        // First scroll returns slowly (no new DOM yet); second scroll reveals the second post.
+        if (scrolls === 2) {
+          const post2 = dom.window.document.createElement('shreddit-post');
+          post2.setAttribute('id', 't3_def');
+          post2.setAttribute('permalink', '/r/pics/comments/def/two/');
+          post2.setAttribute('post-title', 'Two');
+          post2.setAttribute('author', 'Bob');
+          post2.setAttribute('subreddit-prefixed-name', 'r/pics');
+          post2.setAttribute('score', '20');
+          post2.setAttribute('comment-count', '2');
+          dom.window.document.body.appendChild(post2);
+        }
+      });
+      const page = {
+        goto: vi.fn(),
+        evaluate: async code => runInContext(code, createContext({
+          fetch,
+          document: dom.window.document,
+          window: dom.window,
+          location: dom.window.location,
+          setTimeout,
+        })),
+      };
+      const promise = command().func(page, { name: 'pics', limit: 5 });
+      await vi.runAllTimersAsync();
+      const rows = await promise;
+      expect(rows.map(r => r.id)).toEqual(['abc', 'def']);
+      expect(scrolls).toBeGreaterThanOrEqual(3);
+      dom.window.close();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
