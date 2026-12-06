@@ -2,6 +2,7 @@ import { Command, InvalidArgumentError } from 'commander';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { getOpenCliCacheDir } from '../config-paths.js';
 import { DEFAULT_BROWSER_CONNECT_TIMEOUT } from '../browser/config.js';
 import { bindTab, BrowserCommandError, sendCommand } from '../browser/daemon-client.js';
 import { buildExtractHtmlJs, runExtractFromHtml } from '../browser/extract.js';
@@ -171,7 +172,7 @@ type BrowserTabSummary = {
 };
 
 function getBrowserCacheDir(): string {
-  return process.env.OPENCLI_CACHE_DIR || path.join(os.homedir(), '.opencli', 'cache');
+  return getOpenCliCacheDir();
 }
 
 function getBrowserTargetStatePath(scope: string): string {

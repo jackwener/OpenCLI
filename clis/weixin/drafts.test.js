@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ArgumentError, AuthRequiredError, CommandExecutionError, EmptyResultError } from '@jackwener/opencli/errors';
 import { getRegistry } from '@jackwener/opencli/registry';
 import './create-draft.js';
+import './create-sticker.js';
 import './drafts.js';
 import './search.js';
 
@@ -60,6 +61,125 @@ function createTempImage() {
 
 afterEach(() => {
     while (tempDirs.length) fs.rmSync(tempDirs.pop(), { recursive: true, force: true });
+});
+
+describe('weixin create-sticker command', () => {
+    function stickerEvaluate({ token = '123456', attachOk = true, saveStates } = {}) {
+        let uploads = 0;
+        let saveChecks = 0;
+        const states = saveStates ?? [
+            { visible: false, text: '' },
+            { visible: true, text: '已保存' },
+        ];
+        return vi.fn().mockImplementation(async (script) => {
+            if (script.includes('window.location.href.match')) return envelope(token);
+            if (script.includes('window.__opencliStickerUpload = new Array') || script.includes('window.__opencliStickerUpload[') || script.includes('delete window.__opencliStickerUpload; return true;')) {
+                return envelope(true);
+            }
+            if (script.includes('filetransfer?action=upload_material')) {
+                uploads += 1;
+                return envelope({ ok: true, fileId: 400 + uploads, cdnUrl: `https://mmbiz.qpic.cn/${uploads}.png` });
+            }
+            if (script.includes('vm.innerList')) return envelope({ ok: attachOk, count: attachOk ? 2 : 1 });
+            if (script.includes('!!document.querySelector') && script.includes('.image-selector')) return envelope(true);
+            if (script.includes('textarea#title')) return envelope({ ok: true });
+            if (script.includes('.share-text__input .ProseMirror')) return envelope(true);
+            if (script.includes('#js_submit')) return envelope({ ok: true });
+            if (script.includes('.weui-desktop-toast')) {
+                const state = states[Math.min(saveChecks, states.length - 1)];
+                saveChecks += 1;
+                return envelope(state);
+            }
+            return envelope(undefined);
+        });
+    }
+
+    it('uploads every image in order and saves a multi-image sticker draft', async () => {
+        const command = getRegistry().get('weixin/create-sticker');
+        const imagePath = createTempImage();
+        const evaluate = stickerEvaluate();
+        const page = createPageMock({ evaluate });
+
+        const result = await command.func(page, {
+            images: `${imagePath}, ${imagePath}`,
+            title: '贴图标题',
+            content: '第一段\n\n第二段',
+        });
+
+        expect(page.goto).toHaveBeenCalledWith(expect.stringContaining('createType=8'));
+        const scripts = evaluate.mock.calls.map(([script]) => script);
+        expect(scripts.filter(script => script.includes('filetransfer?action=upload_material'))).toHaveLength(2);
+        const attachScript = scripts.find(script => script.includes('vm.innerList'));
+        expect(attachScript).toContain('"fileId":401');
+        expect(attachScript).toContain('"fileId":402');
+        const descriptionScript = scripts.find(script => script.includes('.share-text__input .ProseMirror'));
+        expect(descriptionScript).toContain('"第一段\\n\\n第二段"');
+        expect(descriptionScript).toContain("new ClipboardEvent('paste'");
+        expect(descriptionScript).toContain("key: 'Enter'");
+        expect(page.setFileInput).not.toHaveBeenCalled();
+        expect(result).toEqual([{ status: 'sticker draft saved', detail: '"贴图标题" (sticker, 2 images)' }]);
+    });
+
+    it('stages images larger than the chunk threshold across bounded evaluate calls', async () => {
+        const command = getRegistry().get('weixin/create-sticker');
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-weixin-sticker-large-'));
+        tempDirs.push(dir);
+        const largePath = path.join(dir, 'large.png');
+        fs.writeFileSync(largePath, Buffer.alloc(420 * 1024, 0x61));
+        const evaluate = stickerEvaluate({ attachOk: true });
+        const page = createPageMock({ evaluate });
+
+        const result = await command.func(page, { images: largePath, title: '大图贴图' });
+        const scripts = evaluate.mock.calls.map(([script]) => script);
+        expect(scripts.filter(script => script.includes('window.__opencliStickerUpload['))).toHaveLength(3);
+        expect(scripts.some(script => script.includes('filetransfer?action=upload_material'))).toBe(true);
+        expect(result).toEqual([{ status: 'sticker draft saved', detail: '"大图贴图" (sticker, 1 images)' }]);
+    });
+
+    it('throws AuthRequiredError when no session token is available', async () => {
+        const command = getRegistry().get('weixin/create-sticker');
+        const imagePath = createTempImage();
+        const page = createPageMock({ evaluate: stickerEvaluate({ token: null }) });
+
+        await expect(command.func(page, { images: imagePath })).rejects.toBeInstanceOf(AuthRequiredError);
+    });
+
+    it('validates missing, directory, unsupported images and over-long titles before opening the editor', async () => {
+        const command = getRegistry().get('weixin/create-sticker');
+        const imagePath = createTempImage();
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-weixin-sticker-dir-'));
+        tempDirs.push(dir);
+        const badExtPath = path.join(dir, 'notes.txt');
+        fs.writeFileSync(badExtPath, 'not an image');
+        const page = createPageMock();
+
+        await expect(command.func(page, { images: ' , ' })).rejects.toBeInstanceOf(ArgumentError);
+        await expect(command.func(page, { images: `${imagePath},${path.join(dir, 'missing.png')}` })).rejects.toBeInstanceOf(ArgumentError);
+        await expect(command.func(page, { images: dir })).rejects.toBeInstanceOf(ArgumentError);
+        await expect(command.func(page, { images: badExtPath })).rejects.toBeInstanceOf(ArgumentError);
+        await expect(command.func(page, { images: imagePath, title: '标'.repeat(21) })).rejects.toBeInstanceOf(ArgumentError);
+        expect(page.goto).not.toHaveBeenCalled();
+    });
+
+    it('fails when not every uploaded image attaches to the editor', async () => {
+        const command = getRegistry().get('weixin/create-sticker');
+        const imagePath = createTempImage();
+        const page = createPageMock({ evaluate: stickerEvaluate({ attachOk: false }) });
+
+        await expect(command.func(page, { images: `${imagePath},${imagePath}` })).rejects.toBeInstanceOf(CommandExecutionError);
+    });
+
+    it('fails loud when draft save is not confirmed by a fresh status change', async () => {
+        const command = getRegistry().get('weixin/create-sticker');
+        const imagePath = createTempImage();
+        const page = createPageMock({
+            evaluate: stickerEvaluate({
+                saveStates: [{ visible: true, text: '已保存' }],
+            }),
+        });
+
+        await expect(command.func(page, { images: imagePath })).rejects.toThrow(/not confirmed/);
+    });
 });
 
 describe('weixin drafts command', () => {
