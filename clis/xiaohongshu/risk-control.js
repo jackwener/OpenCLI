@@ -52,6 +52,7 @@ export async function readXhsDetailPage(page, {
     url,
     extractJs,
     securityHelp,
+    siteName = 'Xiaohongshu',
     settleMinS = 2,
     settleMaxS = 5,
     retryOnBlock = true,
@@ -78,7 +79,7 @@ export async function readXhsDetailPage(page, {
     if (isSecurityBlock(data)) {
         throw new CliError(
             'SECURITY_BLOCK',
-            'Xiaohongshu security block: the note detail page was blocked by risk control.',
+            `${siteName} security block: the note detail page was blocked by risk control.`,
             securityHelp,
         );
     }

@@ -5,12 +5,38 @@
  */
 import { cli, Strategy } from '@jackwener/opencli/registry';
 import { ArgumentError, AuthRequiredError, CliError, CommandExecutionError, EmptyResultError, TimeoutError } from '@jackwener/opencli/errors';
+import { log } from '@jackwener/opencli/logger';
 import { PINIA_ACCESS_JS } from './pinia-helpers.js';
 import { unwrapEvaluateResult } from './shared.js';
 const CONTENT_WAIT_SECONDS = 20;
-const EXPLORE_URL = 'https://www.xiaohongshu.com/explore';
-const SEARCH_RESULT_URL = 'https://www.xiaohongshu.com/search_result';
+const XHS_SEARCH_SITE = {
+    site: 'xiaohongshu',
+    displayName: 'Xiaohongshu',
+    webHost: 'www.xiaohongshu.com',
+    applyFilters: true,
+    includeLoginModal: false,
+};
+const EXPLORE_URL = `https://${XHS_SEARCH_SITE.webHost}/explore`;
+const SEARCH_RESULT_URL = `https://${XHS_SEARCH_SITE.webHost}/search_result`;
 const SEARCH_NAVIGATION_SECONDS = 10;
+
+const VISIBLE_LOGIN_MODAL_HELPER_JS = `
+    const hasVisibleLoginModal = () => {
+      const candidates = document.querySelectorAll(
+        '[class*="login-modal"], [class*="LoginModal"], [class*="login-container"], [class*="LoginContainer"], dialog[role="dialog"]'
+      );
+      for (const el of candidates) {
+        if (!(el instanceof HTMLElement)) continue;
+        const rect = el.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) continue;
+        const style = getComputedStyle(el);
+        if (style.display === 'none' || style.visibility === 'hidden') continue;
+        return true;
+      }
+      return false;
+    };
+`;
+
 /**
  * Wait for search results or login wall using MutationObserver (max 20s).
  * Returns 'content' if note items appeared, a typed wall state when login or
@@ -21,17 +47,20 @@ const SEARCH_NAVIGATION_SECONDS = 10;
  * a `<section>` element containing a `/search_result/` or `/explore/`
  * link. Issue #1506 reports the class being dropped on some xhs renders.
  */
-const WAIT_FOR_CONTENT_JS = `
+function buildWaitForContentJs({ includeLoginModal = false } = {}) {
+    return `
   new Promise((resolve) => {
+    ${includeLoginModal ? VISIBLE_LOGIN_MODAL_HELPER_JS : ''}
     const findNoteCard = () => document.querySelector(
       'section.note-item, section:has(a[href*="/search_result/"]), section:has(a[href*="/explore/"])'
     );
     const detect = () => {
       const bodyText = document.body?.innerText || '';
-      if (/登录后查看搜索结果/.test(bodyText) || document.querySelector('#login-btn')) return 'login_wall';
+      if (/${includeLoginModal ? '登录后查看搜索结果|请登录' : '登录后查看搜索结果'}/.test(bodyText) || document.querySelector('#login-btn')) return 'login_wall';
       if (/请求太频繁|访问频次异常|安全限制|Requests too frequent|Scan with logged-in/i.test(bodyText) ||
           location.pathname.startsWith('/website-login/captcha')) return 'security_block';
       if (findNoteCard()) return 'content';
+      ${includeLoginModal ? "if (hasVisibleLoginModal()) return 'login_wall';" : ''}
       return null;
     };
     const found = detect();
@@ -51,6 +80,8 @@ const WAIT_FOR_CONTENT_JS = `
     timer = setTimeout(() => finish('timeout'), ${CONTENT_WAIT_SECONDS * 1000});
   })
 `;
+}
+const WAIT_FOR_CONTENT_JS = buildWaitForContentJs();
 const DEFAULT_HARVEST_STEP = 900;
 const FILTER_SETTLE_SECONDS = 8;
 
@@ -278,10 +309,12 @@ function extractSearchRows(webHost) {
             const captionSpan = detailLinkEl?.querySelector('span');
             title = cleanText(captionSpan?.textContent || '');
         }
+        const rawLikes = cleanText(likesEl?.textContent || '');
+        const likes = (!rawLikes || /^(?:赞|like|likes)$/i.test(rawLikes)) ? '0' : rawLikes;
         results.push({
             title,
             author,
-            likes: cleanText(likesEl?.textContent || '0'),
+            likes,
             url,
             author_url: normalizeUrl(authorLinkEl?.getAttribute('href') || ''),
         });
@@ -371,7 +404,8 @@ function resolveSearchFilters(kwargs) {
 
 // In-page helpers shared by the in-site search script and the direct-URL
 // landing check: visibility filter, and login / risk-control wall detection.
-const SEARCH_ENTRY_HELPERS_JS = `
+function buildSearchEntryHelpersJs({ includeLoginModal = false } = {}) {
+    return `
         const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
         const visible = (element) => {
           if (!element || element.closest('[aria-hidden="true"], [hidden], [inert]')) return false;
@@ -385,16 +419,18 @@ const SEARCH_ENTRY_HELPERS_JS = `
           return true;
         };
         const matches = (selector) => Array.from(document.querySelectorAll(selector)).filter(visible);
+        ${includeLoginModal ? `const hasLoginModal = () => matches('[class*="login-modal"], [class*="LoginModal"], [class*="login-container"], [class*="LoginContainer"], dialog[role="dialog"]').length > 0;` : ''}
         const blocked = () => {
           const text = document.body?.innerText || document.body?.textContent || '';
           if (location.pathname.startsWith('/website-login/captcha') ||
               /请求太频繁|访问频次异常|安全限制|Requests too frequent|Scan with logged-in/i.test(text))
             return { status: 'security_block', detail: location.pathname };
-          if (/登录后查看搜索结果/.test(text) || matches('#login-btn').length)
+          if (/${includeLoginModal ? '登录后查看搜索结果|请登录' : '登录后查看搜索结果'}/.test(text) || matches('#login-btn').length${includeLoginModal ? ' || hasLoginModal()' : ''})
             return { status: 'auth', detail: 'login_wall' };
           return null;
         };
 `;
+}
 
 // Waits until the tab shows the result page for exactly this query. Both the
 // classic /search_result and the AI /search_result_ai routes are accepted; any
@@ -424,11 +460,11 @@ const AWAIT_SEARCH_RESULTS_JS = `
  * status is returned before anything is submitted, so the caller may safely
  * try another entry path for it.
  */
-function buildInSiteSearchJs(query) {
+function buildInSiteSearchJs(query, options = {}) {
     return `
       (async () => {
         const query = ${JSON.stringify(query)};
-        ${SEARCH_ENTRY_HELPERS_JS}
+        ${buildSearchEntryHelpersJs(options)}
         let input = null;
         for (let attempt = 0; attempt < 50 && !input; attempt++) {
           const wall = blocked();
@@ -471,18 +507,19 @@ function buildInSiteSearchJs(query) {
     `;
 }
 
-function buildAwaitDirectSearchJs(query) {
+function buildAwaitDirectSearchJs(query, options = {}) {
     return `
       (async () => {
         const query = ${JSON.stringify(query)};
-        ${SEARCH_ENTRY_HELPERS_JS}
+        ${buildSearchEntryHelpersJs(options)}
         ${AWAIT_SEARCH_RESULTS_JS}
       })()
     `;
 }
 
-function buildDirectSearchUrl(query) {
-    return `${SEARCH_RESULT_URL}?keyword=${encodeURIComponent(query)}&source=web_search_result_notes`;
+function buildDirectSearchUrl(query, webHost = XHS_SEARCH_SITE.webHost) {
+    const base = webHost === XHS_SEARCH_SITE.webHost ? SEARCH_RESULT_URL : `https://${webHost}/search_result`;
+    return `${base}?keyword=${encodeURIComponent(query)}&source=web_search_result_notes`;
 }
 
 function buildApplySearchFiltersJs(requestedFilters) {
@@ -759,7 +796,7 @@ export function buildSearchExtractJs(webHost) {
 // Continue the current filtered search even when the page cannot lay out its cards.
 const RECOVER_AI_SEARCH_JS = `
       async (query, webHost, targetCount, deadline, rows) => {
-        ${SEARCH_ENTRY_HELPERS_JS}
+        ${buildSearchEntryHelpersJs()}
         ${PINIA_ACCESS_JS}
         const keyword = new URLSearchParams(location.search).get('keyword');
         if (location.pathname !== '/search_result_ai' ||
@@ -1017,45 +1054,50 @@ export function buildScrollHarvestJs(webHost, targetCount, options = {}) {
     `;
 }
 
-async function collectSearchHarvest(page, query, limit, requestedFilters) {
-    const waitResult = unwrapEvaluateResult(await page.evaluate(WAIT_FOR_CONTENT_JS));
+async function collectSearchHarvest(page, query, limit, requestedFilters, siteConfig = XHS_SEARCH_SITE) {
+    const { site, displayName, webHost, includeLoginModal } = siteConfig;
+    const waitJs = includeLoginModal ? buildWaitForContentJs({ includeLoginModal: true }) : WAIT_FOR_CONTENT_JS;
+    const waitResult = unwrapEvaluateResult(await page.evaluate(waitJs));
     if (waitResult === 'login_wall') {
-        throw new AuthRequiredError('www.xiaohongshu.com', 'Xiaohongshu search results are blocked behind a login wall');
+        throw new AuthRequiredError(webHost, `${displayName} search results are blocked behind a login wall`);
     }
     if (waitResult === 'security_block') {
-        throw new CliError('SECURITY_BLOCK', 'Xiaohongshu search was blocked by request-frequency or security controls.', 'Wait before retrying or use a different logged-in browser session.');
+        throw new CliError('SECURITY_BLOCK', `${displayName} search was blocked by request-frequency or security controls.`, 'Wait before retrying or use a different logged-in browser session.');
     }
     if (waitResult === 'timeout') {
-        throw new TimeoutError('xiaohongshu search content', CONTENT_WAIT_SECONDS);
+        throw new TimeoutError(`${site} search content`, CONTENT_WAIT_SECONDS);
     }
     if (waitResult !== 'content') {
-        throw new CommandExecutionError('Unexpected Xiaohongshu search wait payload shape.');
+        throw new CommandExecutionError(`Unexpected ${displayName} search wait payload shape.`);
     }
-    requireFilterApplication(await page.evaluate(buildApplySearchFiltersJs(requestedFilters)));
+    if (requestedFilters.length > 0) {
+        requireFilterApplication(await page.evaluate(buildApplySearchFiltersJs(requestedFilters)));
+    }
     const harvestOptions = { ...harvestOptionsForLimit(limit), query };
-    const harvest = requireHarvestPayload(await page.evaluate(buildScrollHarvestJs('www.xiaohongshu.com', limit, harvestOptions)), 'www.xiaohongshu.com');
+    const harvest = requireHarvestPayload(await page.evaluate(buildScrollHarvestJs(webHost, limit, harvestOptions)), webHost);
     if (harvest.diag.stopReason === 'auth') {
-        throw new AuthRequiredError('www.xiaohongshu.com', 'Xiaohongshu search results are blocked behind a login wall');
+        throw new AuthRequiredError(webHost, `${displayName} search results are blocked behind a login wall`);
     }
     if (harvest.diag.securityBlock) {
-        throw new CliError('SECURITY_BLOCK', 'Xiaohongshu search was blocked by request-frequency or security controls.', 'Wait before retrying or use a different logged-in browser session.');
+        throw new CliError('SECURITY_BLOCK', `${displayName} search was blocked by request-frequency or security controls.`, 'Wait before retrying or use a different logged-in browser session.');
     }
     return harvest;
 }
 
-function requireSearchEntry(payload, stage) {
+function requireSearchEntry(payload, stage, siteConfig = XHS_SEARCH_SITE) {
+    const { site, displayName, webHost } = siteConfig;
     const result = unwrapEvaluateResult(payload);
     if (!result || typeof result !== 'object' || Array.isArray(result) || typeof result.status !== 'string') {
-        throw new CommandExecutionError(`Unexpected Xiaohongshu ${stage} payload shape.`);
+        throw new CommandExecutionError(`Unexpected ${displayName} ${stage} payload shape.`);
     }
     if (result.status === 'auth') {
-        throw new AuthRequiredError('www.xiaohongshu.com', 'Xiaohongshu search results are blocked behind a login wall');
+        throw new AuthRequiredError(webHost, `${displayName} search results are blocked behind a login wall`);
     }
     if (result.status === 'security_block') {
-        throw new CliError('SECURITY_BLOCK', 'Xiaohongshu search was blocked by request-frequency or security controls.', 'Wait before retrying or use a different logged-in browser session.');
+        throw new CliError('SECURITY_BLOCK', `${displayName} search was blocked by request-frequency or security controls.`, 'Wait before retrying or use a different logged-in browser session.');
     }
     if (result.status === 'timeout') {
-        throw new TimeoutError(`xiaohongshu ${stage} navigation`, SEARCH_NAVIGATION_SECONDS);
+        throw new TimeoutError(`${site} ${stage} navigation`, SEARCH_NAVIGATION_SECONDS);
     }
     return result;
 }
@@ -1068,34 +1110,38 @@ function requireSearchEntry(payload, stage) {
  * before anything is submitted) does this load the result URL directly, and
  * that landing is held to the same route, keyword, and wall checks.
  */
-async function openSearchResults(page, query) {
-    await page.goto(EXPLORE_URL);
-    const result = requireSearchEntry(await page.evaluate(buildInSiteSearchJs(query)), 'in-site search');
+async function openSearchResults(page, query, siteConfig = XHS_SEARCH_SITE) {
+    const { displayName, webHost, includeLoginModal } = siteConfig;
+    const exploreUrl = webHost === XHS_SEARCH_SITE.webHost ? EXPLORE_URL : `https://${webHost}/explore`;
+    const entryOpts = { includeLoginModal };
+    await page.goto(exploreUrl);
+    const result = requireSearchEntry(await page.evaluate(buildInSiteSearchJs(query, entryOpts)), 'in-site search', siteConfig);
     if (result.status === 'ok') return;
     if (result.status !== 'layout') {
-        throw new CommandExecutionError(`Xiaohongshu in-site search failed: ${result.detail || 'unknown'}`);
+        throw new CommandExecutionError(`${displayName} in-site search failed: ${result.detail || 'unknown'}`);
     }
     const layoutDetail = result.detail;
-    await page.goto(buildDirectSearchUrl(query));
-    const landing = requireSearchEntry(await page.evaluate(buildAwaitDirectSearchJs(query)), 'direct result page');
+    await page.goto(buildDirectSearchUrl(query, webHost));
+    const landing = requireSearchEntry(await page.evaluate(buildAwaitDirectSearchJs(query, entryOpts)), 'direct result page', siteConfig);
     if (landing.status === 'ok') return;
     throw new CommandExecutionError(
-        `Xiaohongshu search failed: homepage search unavailable (${layoutDetail}) and the direct result page did not load (${landing.detail}).`,
+        `${displayName} search failed: homepage search unavailable (${layoutDetail}) and the direct result page did not load (${landing.detail}).`,
     );
 }
 
-async function replaceCollapsedTab(page, url) {
+async function replaceCollapsedTab(page, url, siteConfig = XHS_SEARCH_SITE) {
+    const { displayName } = siteConfig;
     if (typeof page.getActivePage !== 'function' || typeof page.newTab !== 'function' ||
         typeof page.setActivePage !== 'function' || typeof page.selectTab !== 'function' ||
         typeof page.closeTab !== 'function') {
         throw new CommandExecutionError(
-            'Xiaohongshu search rendered in a collapsed tab, but this browser session cannot replace the failed target.',
+            `${displayName} search rendered in a collapsed tab, but this browser session cannot replace the failed target.`,
             'Retry the command in a Browser Bridge session that supports tab replacement.',
         );
     }
     const previousPage = page.getActivePage();
     if (!previousPage) {
-        throw new CommandExecutionError('Xiaohongshu search cannot identify the collapsed browser target for safe replacement.');
+        throw new CommandExecutionError(`${displayName} search cannot identify the collapsed browser target for safe replacement.`);
     }
     let freshPage;
     try {
@@ -1135,8 +1181,57 @@ async function replaceCollapsedTab(page, url) {
             ? ` Cleanup also failed: ${cleanupErrors.join('; ')}.`
             : '';
         throw new CommandExecutionError(
-            `Failed to replace collapsed Xiaohongshu search tab: ${error?.message ?? String(error)}.${cleanupContext}`,
+            `Failed to replace collapsed ${displayName} search tab: ${error?.message ?? String(error)}.${cleanupContext}`,
         );
+    }
+}
+
+export async function runSearch(page, kwargs, siteConfig = XHS_SEARCH_SITE) {
+    const {
+        site = 'xiaohongshu',
+        displayName = 'Xiaohongshu',
+        webHost = 'www.xiaohongshu.com',
+        applyFilters = true,
+        includeLoginModal = false,
+    } = siteConfig;
+    const resolvedSite = { site, displayName, webHost, applyFilters, includeLoginModal };
+    const exploreUrl = webHost === XHS_SEARCH_SITE.webHost ? EXPLORE_URL : `https://${webHost}/explore`;
+    try {
+        const limit = parseLimit(kwargs.limit);
+        const requestedFilters = applyFilters ? resolveSearchFilters(kwargs) : [];
+        await openSearchResults(page, kwargs.query, resolvedSite);
+        let harvest = await collectSearchHarvest(page, kwargs.query, limit, requestedFilters, resolvedSite);
+        if (needsFreshTab(harvest, limit)) {
+            await replaceCollapsedTab(page, exploreUrl, resolvedSite);
+            await openSearchResults(page, kwargs.query, resolvedSite);
+            harvest = await collectSearchHarvest(page, kwargs.query, limit, requestedFilters, resolvedSite);
+            if (needsFreshTab(harvest, limit)) {
+                throw new CommandExecutionError(
+                    `${displayName} search masonry remained collapsed after one fresh-tab recovery.`,
+                    'Keep the browser automation window visible (not minimized or covered) and retry later.',
+                );
+            }
+        }
+        const rows = harvest.rows
+            .filter((item) => item.title)
+            .slice(0, limit);
+        if (rows.length === 0) {
+            throw new EmptyResultError(`${site} search`, 'No usable notes were rendered for this query.');
+        }
+        if (rows.length < limit && harvest.diag.stopReason !== 'target') {
+            log.warn(`${displayName} search returned ${rows.length} of ${limit} requested results (stopped at ${harvest.diag.stopReason}).`);
+        }
+        return rows
+            .map((item, i) => ({
+                rank: i + 1,
+                ...item,
+                published_at: noteIdToDate(item.url),
+            }));
+    }
+    catch (err) {
+        if (err instanceof CliError)
+            throw err;
+        throw new CommandExecutionError(`${displayName} search failed: ${err?.message ?? String(err)}`);
     }
 }
 
@@ -1158,42 +1253,7 @@ export const command = cli({
         { name: 'location', type: 'string', default: 'all', choices: ['all', 'same-city', 'nearby'], help: 'Location distance' },
     ],
     columns: ['rank', 'title', 'author', 'likes', 'published_at', 'url'],
-    func: async (page, kwargs) => {
-        try {
-            const limit = parseLimit(kwargs.limit);
-            const requestedFilters = resolveSearchFilters(kwargs);
-            await openSearchResults(page, kwargs.query);
-            let harvest = await collectSearchHarvest(page, kwargs.query, limit, requestedFilters);
-            if (needsFreshTab(harvest, limit)) {
-                await replaceCollapsedTab(page, EXPLORE_URL);
-                await openSearchResults(page, kwargs.query);
-                harvest = await collectSearchHarvest(page, kwargs.query, limit, requestedFilters);
-                if (needsFreshTab(harvest, limit)) {
-                    throw new CommandExecutionError(
-                        'Xiaohongshu search masonry remained collapsed after one fresh-tab recovery.',
-                        'Retry later or use a different logged-in browser session.',
-                    );
-                }
-            }
-            const rows = harvest.rows
-                .filter((item) => item.title)
-                .slice(0, limit);
-            if (rows.length === 0) {
-                throw new EmptyResultError('xiaohongshu search', 'No usable notes were rendered for this query.');
-            }
-            return rows
-                .map((item, i) => ({
-                rank: i + 1,
-                ...item,
-                published_at: noteIdToDate(item.url),
-            }));
-        }
-        catch (err) {
-            if (err instanceof CliError)
-                throw err;
-            throw new CommandExecutionError(`Xiaohongshu search failed: ${err?.message ?? String(err)}`);
-        }
-    },
+    func: async (page, kwargs) => runSearch(page, kwargs, XHS_SEARCH_SITE),
 });
 export const __test__ = {
     WAIT_FOR_CONTENT_JS,
