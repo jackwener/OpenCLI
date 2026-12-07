@@ -167,6 +167,33 @@ function buildReadComposerScript() {
   })()`;
 }
 
+// LinkedIn's composer has two send settings (the "..." options menu beside the
+// message box): "Press Enter to Send" and "Click Send". In Enter mode there is
+// no Send button, so the click-only send path below can never succeed. Check
+// for a visible Send button before typing anything.
+function buildSendModeScript() {
+  return String.raw`(() => {
+    const marker = '__OPENCLI_LINKEDIN_SEND_MODE__';
+    void marker;
+    const composer = Array.from(document.querySelectorAll('[contenteditable="true"][role="textbox"], div.msg-form__contenteditable[contenteditable="true"], [aria-label*="Write a message" i]'))
+      .find((el) => !el.closest('[aria-hidden="true"]') && el.offsetParent !== null);
+    const send = Array.from(document.querySelectorAll('button')).find((button) => {
+      const text = (button.innerText || button.textContent || button.getAttribute('aria-label') || '').trim().toLowerCase();
+      return (text === 'send' || text === 'send message') && button.offsetParent !== null;
+    });
+    return { composerFound: Boolean(composer), hasSendButton: Boolean(send) };
+  })()`;
+}
+
+const ENTER_TO_SEND_HINT = 'This LinkedIn composer is set to "Press Enter to Send", which hides the Send button. '
+  + 'Open the "..." options menu beside the message box, choose "Click Send", then run safe-send again.';
+
+function assessSendMode(result) {
+  if (!result?.composerFound) return { ok: false, blockReason: 'composer_not_found' };
+  if (!result.hasSendButton) return { ok: false, blockReason: 'enter_to_send_mode' };
+  return { ok: true, blockReason: 'click_to_send' };
+}
+
 function buildClickSendScript() {
   return String.raw`(() => {
     const marker = '__OPENCLI_LINKEDIN_CLICK_SEND__';
@@ -258,6 +285,16 @@ cli({
       );
     }
 
+    // Fail before typing (and in dry-run) rather than leaving a filled
+    // composer behind with a bare send_button_not_found.
+    const sendMode = assessSendMode(unwrapEvaluateResult(await page.evaluate(buildSendModeScript())));
+    if (!sendMode.ok) {
+      throw new CommandExecutionError(
+        `LinkedIn safe-send blocked: ${sendMode.blockReason}`,
+        sendMode.blockReason === 'enter_to_send_mode' ? ENTER_TO_SEND_HINT : undefined,
+      );
+    }
+
     let screenshot = '';
     if (args.screenshot && typeof page.screenshot === 'function') {
       screenshot = await page.screenshot({ fullPage: false });
@@ -320,4 +357,6 @@ export const __test__ = {
   normalizeName,
   hashText,
   assessThreadSafety,
+  assessSendMode,
+  buildSendModeScript,
 };
