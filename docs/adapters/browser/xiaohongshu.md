@@ -86,7 +86,9 @@ opencli xiaohongshu delete-note 6a08ba0b000000000702a893 --execute
 
 Filter options use native browser clicks after checking that the target is unobstructed. This requires a visible page in the automation window; an unsupported backend or hidden page fails explicitly. A panel that closes or remounts during filtering is reopened and reacquired before checking the selection. All requested choices are verified again before harvesting.
 
-Search interaction counts are strings. `likes` always means likes, `collects` means collections, and `comments` means comments, regardless of `--sort`. The card's generic count can change meaning under sorting, so it is not used as a like count. Named counts from successful search responses naturally requested by this page are matched to rendered notes by ID, without extra per-note requests. A recognized DOM count can provide a fallback; unavailable counts are `""`, while an observed zero is `"0"`. The direct-URL fallback can miss the initial response capture, leaving some counts unavailable until a later response supplies them. Result order is the website's order; the adapter does not enforce a numeric descending order locally.
+Search returns three count strings regardless of sort order. `likes` is the like count, `collects` is the collection count, and `comments` is the comment count. The adapter matches named counts from the page's search responses to notes by ID. Explicit counts on rendered cards and named counts from collapsed-layout recovery are fallbacks. An unavailable count is `""`, and an observed zero is `"0"`. Direct navigation can miss the initial response, so some counts may be empty. Results follow the website's order.
+
+If the AI search layout collapses, results already collected count toward `--limit`. Pagination from the page's search store requires its leading note IDs to match the rendered result order. After a filter change, recovery also requires evidence that the store moved past the previous result set. When recovery cannot verify the results, the command retries once through its existing fresh-tab path.
 
 > Note: `note` and `comments` now require a full signed note URL with `xsec_token`. `download` accepts either a signed note URL or an `xhslink` short link. Bare note IDs are no longer reliable on xiaohongshu.
 > With `comments --with-replies`, `reply_to` is the direct reply target displayed by the page. Replies without an explicit `回复 <name>` marker target the enclosing top-level comment.
@@ -105,6 +107,11 @@ Search interaction counts are strings. `likes` always means likes, `collects` me
 
 
 ### User profile pagination
+
+`saved --limit` and `liked --limit` each accept 1–500 notes (default 20).
+When the profile store is available, these commands page until they reach the
+requested count or the list ends. If Xiaohongshu blocks a later request, they
+return the notes collected so far.
 
 `user --limit` accepts 1–1000 notes and `--timeout` accepts 1–1800 seconds
 (default 300). The timeout covers navigation and hydration as well as scrolling.

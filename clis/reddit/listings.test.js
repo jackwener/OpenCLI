@@ -27,8 +27,21 @@ function response(body, { status = 200, type = 'application/json; charset=UTF-8'
 }
 
 function runtimePage(fetch) {
-  const context = createContext({ fetch });
-  return { goto: vi.fn(), evaluate: async code => runInContext(code, context) };
+  const page = { goto: vi.fn(), evaluate: null };
+  page.evaluate = async code => {
+    const context = createContext({
+      fetch,
+      location: { pathname: '/r/pics/hot/' },
+      document: {
+        querySelectorAll: () => [],
+        body: { innerText: page.goto.mock.calls.length ? 'You\'ve been blocked by network security.' : '' },
+      },
+      window: { scrollTo: vi.fn() },
+      setTimeout,
+    });
+    return runInContext(code, context);
+  };
+  return page;
 }
 
 const post = { id: 'abc', title: 'Photo', subreddit_name_prefixed: 'r/pics', author: 'Alice', score: 12,

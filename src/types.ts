@@ -150,8 +150,8 @@ export interface IPage {
   frames?(): Promise<Array<{ index: number; frameId: string; url: string; name: string }>>;
   /** Evaluate JavaScript inside a cross-origin iframe identified by its frame index. */
   evaluateInFrame?(js: string, frameIndex: number): Promise<unknown>;
-  /** Click at native coordinates via CDP Input.dispatchMouseEvent. */
-  nativeClick?(x: number, y: number): Promise<void>;
+  /** Click via CDP. A supplied guard runs after pointer movement and can abort before pressing. */
+  nativeClick?(x: number, y: number, beforePress?: () => Promise<void>): Promise<void>;
   /** Type text via CDP Input.insertText. */
   nativeType?(text: string): Promise<void>;
   /** Press a key via CDP Input.dispatchKeyEvent. */

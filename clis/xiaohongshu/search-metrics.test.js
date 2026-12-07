@@ -9,8 +9,7 @@ const otherId = '68e90be80000000004022e67';
 const otherUrl = `https://${webHost}/search_result/${otherId}`;
 
 // These are synthetic, token-free DOM fixtures. The saved trace tree drops SVG
-// names, so these tests deliberately do not invent a recognized symbol name or
-// an unobserved Vue/Pinia search-store schema.
+// names, so these tests exercise only identified metric markup.
 function extract(metrics = '', host = webHost) {
     const dom = new JSDOM(`
       <section class="note-item">
@@ -72,9 +71,13 @@ describe('search metric extraction contract', () => {
             .toMatchObject({ likes: '', collects: '', comments: '' });
     });
 
-    it('preserves the shared extractor host contract for rednote', () => {
-        const result = extract('', 'www.rednote.com');
-        expect(result).toMatchObject({ likes: '', collects: '', comments: '', url: `https://www.rednote.com/explore/${noteId}` });
+    it('preserves the shared extractor host, count semantics, and schema for rednote', () => {
+        const result = extract('<span class="count">Like</span>', 'www.rednote.com');
+        expect(result).toEqual({
+            title: '指标合同离线样本', author: '作者', likes: '0',
+            url: `https://www.rednote.com/explore/${noteId}`,
+            author_url: 'https://www.rednote.com/user/profile/offline-author',
+        });
     });
 });
 
@@ -183,7 +186,7 @@ function metricPage(rows, staleCaptures, liveCaptures) {
         }),
         evaluate: vi.fn(async (script) => {
             const source = String(script);
-            if (source.includes('const query =')) {
+            if (source.includes('search-icon')) {
                 events.push('search');
                 return { status: 'ok' };
             }
@@ -230,6 +233,17 @@ describe('command.func natural search capture integration', () => {
         expect(await command.func(page, { query: '离线无捕获测试', limit: 1 }))
             .toMatchObject([{ likes: '', collects: '0', comments: '' }]);
         expect(page.getInterceptedRequests).toHaveBeenCalledTimes(2);
+    });
+
+    it.each(['install', 'drain', 'read'])('returns known page counts after a capture %s failure', async (stage) => {
+        const { page } = metricPage([row({ likes: '0', collects: '296' })], [], []);
+        const failure = new Error('capture unavailable');
+        if (stage === 'install') page.installInterceptor.mockRejectedValueOnce(failure);
+        else if (stage === 'drain') page.getInterceptedRequests.mockRejectedValueOnce(failure);
+        else page.getInterceptedRequests.mockResolvedValueOnce([]).mockRejectedValueOnce(failure);
+        await expect(command.func(page, { query: '离线采集失败', limit: 1 }))
+            .resolves.toMatchObject([{ rank: 1, likes: '0', collects: '296', comments: '' }]);
+        expect(page.getInterceptedRequests).toHaveBeenCalledTimes({ install: 0, drain: 1, read: 2 }[stage]);
     });
 });
 

@@ -3,8 +3,57 @@ import { ArgumentError, AuthRequiredError, CommandExecutionError } from '@jackwe
 export const CLAUDE_DOMAIN = 'claude.ai';
 export const CLAUDE_URL = 'https://claude.ai/new';
 export const COMPOSER_SELECTOR = '[data-testid="chat-input"]';
-export const MESSAGE_SELECTOR = '.font-claude-response';
+export const MESSAGE_SELECTOR = '[data-testid="assistant-message"], .font-claude-response';
 export const MODEL_DROPDOWN_SELECTOR = '[data-testid="model-selector-dropdown"]';
+
+const CLAUDE_MESSAGE_DOM_HELPERS = `
+    var __claudeReadText = function(el) {
+        if (!el) return '';
+        return (typeof el.innerText === 'string' ? el.innerText : (el.textContent || '')).trim();
+    };
+    var __claudeDedupeNested = function(list) {
+        return list.filter(function(el) {
+            return !list.some(function(other) { return other !== el && other.contains(el); });
+        });
+    };
+    var __claudeExtractAssistantText = function(el) {
+        if (!el) return '';
+        var target = el;
+        if (el.getAttribute && el.getAttribute('data-testid') === 'assistant-message') {
+            var innerResponse = el.querySelector('.font-claude-response');
+            if (innerResponse && __claudeReadText(innerResponse)) {
+                target = innerResponse;
+            }
+        }
+        var raw = __claudeReadText(target);
+        if (!raw) return '';
+        if (target === el) {
+            var srNodes = Array.from(el.querySelectorAll('.sr-only'));
+            for (var i = 0; i < srNodes.length; i++) {
+                var srText = __claudeReadText(srNodes[i]);
+                if (srText && raw.indexOf(srText) === 0 && raw.length > srText.length) {
+                    var afterSr = raw.slice(srText.length).replace(/^[\\s\\u00a0]+/, '');
+                    if (afterSr) raw = afterSr;
+                }
+            }
+            var timeNodes = Array.from(el.querySelectorAll('time'));
+            if (timeNodes.length > 0) {
+                var lastTime = __claudeReadText(timeNodes[timeNodes.length - 1]);
+                if (lastTime && raw.length > lastTime.length && raw.endsWith(lastTime)) {
+                    var beforeTime = raw.slice(0, raw.length - lastTime.length);
+                    if (/[\\n\\r\\s]$/.test(beforeTime) && beforeTime.trim()) {
+                        raw = beforeTime.trim();
+                    }
+                }
+            }
+        }
+        // Adaptive thinking renders "Thought process" labels at the top of the
+        // response; attachment previews render "View uploaded image" labels.
+        var parts = raw.split(/\\n\\n+/);
+        while (parts.length > 1 && /^(Thought|View)\\b/i.test(parts[0])) parts.shift();
+        return parts.join('\\n\\n').trim();
+    };
+`;
 
 const MODEL_DISPLAY_NAMES = {
     sonnet: 'Sonnet 4.6',
@@ -97,16 +146,14 @@ export function requireConversationId(value) {
 
 export async function getVisibleMessages(page) {
     const result = await page.evaluate(`(() => {
-        var nodes = document.querySelectorAll('[data-testid="user-message"], ${MESSAGE_SELECTOR}');
+        ${CLAUDE_MESSAGE_DOM_HELPERS}
+        var nodes = __claudeDedupeNested(
+            Array.from(document.querySelectorAll('[data-testid="user-message"], ${MESSAGE_SELECTOR}'))
+        );
         var rows = [];
-        Array.from(nodes).forEach(function(el) {
+        nodes.forEach(function(el) {
             var isUser = el.getAttribute('data-testid') === 'user-message';
-            var raw = (el.innerText || '').trim();
-            if (!isUser) {
-                var parts = raw.split(/\\n\\n+/);
-                while (parts.length > 1 && /^(Thought|View)\\b/i.test(parts[0])) parts.shift();
-                raw = parts.join('\\n\\n').trim();
-            }
+            var raw = isUser ? __claudeReadText(el) : __claudeExtractAssistantText(el);
             if (raw) rows.push({ role: isUser ? 'user' : 'assistant', text: raw });
         });
         return rows;
@@ -254,29 +301,55 @@ export async function sendMessage(page, prompt) {
     await page.wait(1.2);
 
     return page.evaluate(`(() => {
-        var ariaCandidates = [
-            'button[aria-label="Send Message"]',
-            'button[aria-label="Send message"]',
-            'button[aria-label="Send"]',
-            'button[aria-label*="Send"]',
+        var isEnabled = function(btn) {
+            return !!btn && !btn.disabled && btn.getAttribute('aria-disabled') !== 'true';
+        };
+        var isNonSendControl = function(btn) {
+            var tid = (btn.getAttribute('data-testid') || '').toLowerCase();
+            if (/voice|mic|dictat|attach|upload|file|stop|cancel|model|menu/.test(tid)) return true;
+            var label = (btn.getAttribute('aria-label') || '').toLowerCase();
+            if (/voice|vocal|dictat|dicter|micro|attach|joindre|upload|stop|arrêter|cancel|annuler/.test(label)) return true;
+            return false;
+        };
+
+        // 1. Locale-independent explicit data-testid selectors first.
+        var testIdCandidates = [
+            'button[data-testid="chat-input-send"]',
+            'button[data-testid="send-button"]',
         ];
-        for (var i = 0; i < ariaCandidates.length; i++) {
-            var btn = document.querySelector(ariaCandidates[i]);
-            if (btn && !btn.disabled) { btn.click(); return { ok: true }; }
+        for (var t = 0; t < testIdCandidates.length; t++) {
+            var tidBtn = document.querySelector(testIdCandidates[t]);
+            if (isEnabled(tidBtn)) { tidBtn.click(); return { ok: true }; }
         }
-        // Fallback: rightmost enabled button with an svg in the composer container.
+
+        // 2. Structural submit button scoped to the composer's <form>.
         var box = document.querySelector('${COMPOSER_SELECTOR}');
-        if (box) {
-            var c = box.parentElement;
-            for (var hop = 0; hop < 6 && c; hop++) {
-                var btns = Array.from(c.querySelectorAll('button')).filter(function(b) { return !b.disabled && b.querySelector('svg'); });
-                if (btns.length) { btns[btns.length - 1].click(); return { ok: true, method: 'fallback' }; }
-                c = c.parentElement;
+        var form = box && typeof box.closest === 'function' ? box.closest('form') : null;
+        if (form) {
+            var submitBtns = Array.from(form.querySelectorAll('button[type="submit"]'))
+                .filter(function(b) { return isEnabled(b) && !isNonSendControl(b); });
+            if (submitBtns.length === 1) {
+                submitBtns[0].click();
+                return { ok: true, method: 'form-submit' };
             }
         }
-        var box2 = document.querySelector('${COMPOSER_SELECTOR}');
-        if (box2) {
-            box2.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true }));
+
+        // 3. Multilingual aria-label fallback (scoped to form first, then document),
+        // strictly excluding non-send controls such as voice-mode / attach buttons.
+        var sendLabelRe = /\\b(send|envoyer|senden|enviar|invia)\\b|发送|傳送|送信|전송/i;
+        var scopes = form ? [form, document] : [document];
+        for (var s = 0; s < scopes.length; s++) {
+            var ariaBtn = Array.from(scopes[s].querySelectorAll('button[aria-label]')).find(function(b) {
+                return isEnabled(b)
+                    && !isNonSendControl(b)
+                    && sendLabelRe.test(b.getAttribute('aria-label') || '');
+            });
+            if (ariaBtn) { ariaBtn.click(); return { ok: true, method: 'aria-label' }; }
+        }
+
+        // 4. Safe Enter-key fallback on the composer (never click arbitrary toolbar buttons).
+        if (box) {
+            box.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true }));
             return { ok: true, method: 'enter' };
         }
         return { ok: false, reason: 'send button not found' };
@@ -285,7 +358,10 @@ export async function sendMessage(page, prompt) {
 
 export async function getBubbleCount(page) {
     const count = await page.evaluate(`(() => {
-        return document.querySelectorAll('${MESSAGE_SELECTOR}').length;
+        ${CLAUDE_MESSAGE_DOM_HELPERS}
+        return __claudeDedupeNested(
+            Array.from(document.querySelectorAll('${MESSAGE_SELECTOR}'))
+        ).length;
     })()`);
     return count || 0;
 }
@@ -301,20 +377,11 @@ export async function waitForResponse(page, baselineCount, prompt, timeoutMs) {
         let result;
         try {
             result = await page.evaluate(`(() => {
-                var bubbles = document.querySelectorAll('${MESSAGE_SELECTOR}');
-                // Adaptive thinking renders "Thought process" labels at the top
-                // of the response (often duplicated for the expand/collapse widget).
-                // Strip them so the row value is the actual answer text.
-                var texts = Array.from(bubbles).map(function(b) {
-                    var raw = (b.innerText || '').trim();
-                    // Drop leading paragraphs that are widget labels:
-                    //   "Thought process" / "Thought for Xs" — Adaptive thinking expand widget
-                    //   "View uploaded image" / "View attachment" — file thumbnail label
-                    // These render twice (collapsed + expanded) and are followed by a blank line.
-                    var parts = raw.split(/\\n\\n+/);
-                    while (parts.length > 1 && /^(Thought|View)\\b/i.test(parts[0])) parts.shift();
-                    return parts.join('\\n\\n').trim();
-                }).filter(Boolean);
+                ${CLAUDE_MESSAGE_DOM_HELPERS}
+                var bubbles = __claudeDedupeNested(
+                    Array.from(document.querySelectorAll('${MESSAGE_SELECTOR}'))
+                );
+                var texts = bubbles.map(__claudeExtractAssistantText).filter(Boolean);
                 return {
                     count: texts.length,
                     last: texts[texts.length - 1] || '',

@@ -88,6 +88,78 @@ function noteCard({ id, title = '', likes = '0', signed = false, host = 'www.xia
     `;
 }
 
+function createCollapsedAiSearchPage({ activeSort = '综合', previousResults } = {}) {
+    const ids = Array.from({ length: 5 }, (_, index) => `68e90be80000000004022e6${index}`);
+    const entry = (index, displayTitle = `Note ${index + 1}`) => ({
+        id: ids[index],
+        xsecToken: 'fixture-note-token',
+        noteCard: {
+            displayTitle,
+            user: { nickname: 'Author', userId: '68e90be80000000004022e99' },
+            interactInfo: index === 3 ? { likedCount: '42', collectedCount: 0, commentCount: '5' } : {},
+        },
+    });
+    const filterGroups = FILTER_FIXTURE.map(([group, choices], index) =>
+        `<div class="filters"><span>${group}</span><div class="tag-container">
+          <div class="tags active">${index === 0 ? activeSort : choices[0]}</div>
+        </div></div>`,
+    ).join('');
+    const dom = new JSDOM(`<div id="app">
+      <div class="filter ai-chat-filter"><div class="filter-panel">${filterGroups}</div></div>
+      <div class="feeds-container">
+      ${noteCard({ id: ids[0], title: 'Note 1', signed: true })}
+      ${noteCard({ id: ids[1], title: 'Note 2', signed: true })}
+    </div></div>`, { url: 'https://www.xiaohongshu.com/search_result_ai?keyword=%25E6%25B5%258B%25E8%25AF%2595' });
+    const { document } = dom.window;
+    document.querySelectorAll('section, .filter-panel, .filters, .tags').forEach(markVisible);
+    dom.window.scrollBy = vi.fn();
+    const store = {
+        searchValue: '测试',
+        state: 'success',
+        feeds: [entry(0), entry(1)],
+        hasMore: true,
+        loadMore: vi.fn(),
+    };
+    if (previousResults === 'with suggestion') {
+        store.feeds.push({ id: 'suggestion' }, entry(2));
+    }
+    document.querySelector('#app').__vue_app__ = {
+        config: { globalProperties: { $pinia: { _s: new Map([['search', store]]) } } },
+    };
+
+    const page = createPageMock(['content', 'content']);
+    page.nativeClick = vi.fn(async (_x, _y, beforePress) => beforePress());
+    const defaultEvaluate = page.evaluate.getMockImplementation();
+    page.evaluate.mockImplementation(async (script) => {
+        if (previousResults && script.includes('const requestedFilters =')) {
+            if (!script.includes('const clickTarget = null')) {
+                if (previousResults === 'with suggestion') {
+                    const tag = document.querySelector('.filters .tags');
+                    tag.classList.remove('active');
+                    document.elementFromPoint = () => tag;
+                    try {
+                        return await Function('document', 'window', 'getComputedStyle', `return (${script})`)(
+                            document, dom.window, dom.window.getComputedStyle.bind(dom.window),
+                        );
+                    } finally {
+                        tag.classList.add('active');
+                    }
+                }
+                return {
+                    status: 'ok',
+                    previousFeedIds: previousResults === 'same' ? ids.slice(0, 3) : ids.slice(2, 4),
+                };
+            }
+            if (script.includes('const clickedIndex = -1')) return { status: 'click', index: 0, x: 1, y: 1 };
+        }
+        if (!script.includes('const targetCount =')) return defaultEvaluate(script);
+        return Function('document', 'window', 'location', 'getComputedStyle', `return (${script})`)(
+            document, dom.window, dom.window.location, dom.window.getComputedStyle.bind(dom.window),
+        );
+    });
+    return { dom, page, store, entry };
+}
+
 const FILTER_FIXTURE = [
     ['排序依据', ['综合', '最新', '最多点赞', '最多评论', '最多收藏']],
     ['笔记类型', ['不限', '视频', '图文']],
@@ -283,9 +355,10 @@ function createFilterBehaviorPage(options = {}) {
 
     const overlay = document.createElement('div');
     overlay.className = 'filter-overlay';
-    if (options.hitOverlay) document.body.append(overlay);
+    let hitOverlay = options.hitOverlay;
+    if (hitOverlay) document.body.append(overlay);
     document.elementFromPoint = (x, y) => {
-        if (options.hitOverlay) return overlay;
+        if (hitOverlay) return overlay;
         const option = Array.from(document.querySelectorAll('.filter-panel .tags')).find((element) => {
             if (element.closest('[aria-hidden="true"], [hidden], [inert]')) return false;
             for (let node = element; node; node = node.parentElement) {
@@ -301,7 +374,12 @@ function createFilterBehaviorPage(options = {}) {
 
     const page = createPageMock([]);
     if (options.nativeClick !== false) {
-        page.nativeClick = vi.fn(async (x, y) => {
+        page.nativeClick = vi.fn(async (x, y, beforePress) => {
+            if (options.overlayOnMove) {
+                document.body.append(overlay);
+                hitOverlay = true;
+            }
+            await beforePress();
             const target = document.elementFromPoint(x, y);
             if (!target) throw new Error(`No filter control at ${x}, ${y}`);
             target.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true, clientX: x, clientY: y }));
@@ -981,6 +1059,116 @@ describe('xiaohongshu search', () => {
         expect(page.evaluate).toHaveBeenCalledTimes(2);
         expect(page.newTab).not.toHaveBeenCalled();
     });
+    it('keeps complete results when the AI search layout collapses', async () => {
+        const { dom, page, store } = createCollapsedAiSearchPage();
+        try {
+            const cmd = getRegistry().get('xiaohongshu/search');
+            await expect(cmd.func(page, { query: '测试', limit: 2 })).resolves.toHaveLength(2);
+            expect(store.loadMore).not.toHaveBeenCalled();
+            expect(page.newTab).not.toHaveBeenCalled();
+        } finally {
+            dom.window.close();
+        }
+    });
+    it('waits for delayed pages and keeps distinct titled results from a collapsed AI search', async () => {
+        vi.useFakeTimers();
+        const { dom, page, store, entry } = createCollapsedAiSearchPage({
+            activeSort: '最新', previousResults: 'different',
+        });
+        store.loadMore.mockImplementationOnce(() => {
+            setTimeout(() => store.feeds.push(entry(1), entry(2, ''), entry(3)), 450);
+        }).mockImplementationOnce(() => {
+            setTimeout(() => {
+                store.feeds.push(entry(4));
+                store.hasMore = false;
+            }, 450);
+        });
+        try {
+            const cmd = getRegistry().get('xiaohongshu/search');
+            const result = cmd.func(page, { query: '测试', sort: 'latest', limit: 5 });
+            const check = expect(result).resolves.toEqual([
+                expect.objectContaining({ rank: 1, title: 'Note 1' }),
+                expect.objectContaining({ rank: 2, title: 'Note 2' }),
+                expect.objectContaining({
+                    rank: 3, title: 'Note 4', likes: '42', collects: '0', comments: '5',
+                    url: expect.stringContaining('xsec_token=fixture-note-token'),
+                }),
+                expect.objectContaining({
+                    rank: 4, title: 'Note 5', likes: '', collects: '', comments: '',
+                    url: expect.stringContaining('xsec_token=fixture-note-token'),
+                }),
+            ]);
+            await vi.runAllTimersAsync();
+            await check;
+            expect(store.loadMore).toHaveBeenCalledTimes(2);
+            expect(page.newTab).not.toHaveBeenCalled();
+        } finally {
+            dom.window.close();
+            vi.useRealTimers();
+        }
+    });
+    it.each([
+        ['different active filters', '综合', 'different'],
+        ['different rendered order', '最新', 'different'],
+        ['the shortened pre-click feed', '最新', 'same'],
+        ['the unchanged feed with a non-note entry', '最新', 'with suggestion'],
+        ['a preselected filter', '最新', undefined],
+    ])(
+        'does not paginate a same-keyword collapsed AI store with %s', async (scenario, activeSort, previousResults) => {
+            vi.useFakeTimers();
+            const { dom, page, store } = createCollapsedAiSearchPage({ activeSort, previousResults });
+            if (scenario === 'different rendered order') store.feeds.reverse();
+            try {
+                const cmd = getRegistry().get('xiaohongshu/search');
+                const result = cmd.func(page, { query: '测试', sort: 'latest', limit: 3 });
+                const check = expect(result).rejects.toMatchObject({
+                    code: 'COMMAND_EXEC', message: expect.stringContaining('remained collapsed'),
+                });
+                await vi.runAllTimersAsync();
+                await check;
+                expect(store.loadMore).not.toHaveBeenCalled();
+                expect(page.newTab).toHaveBeenCalledTimes(1);
+            } finally {
+                dom.window.close();
+                vi.useRealTimers();
+            }
+        },
+    );
+    it.each(['rendered order', 'store prefix'])('stops collapsed recovery when pagination changes the %s', async (scenario) => {
+        vi.useFakeTimers();
+        const { dom, page, store, entry } = createCollapsedAiSearchPage({
+            activeSort: '最新', previousResults: 'different',
+        });
+        store.loadMore.mockImplementationOnce(() => {
+            store.feeds.push(entry(2));
+        }).mockImplementationOnce(() => {
+            if (scenario === 'rendered order') {
+                const link = dom.window.document.querySelectorAll('a.cover')[1];
+                link.setAttribute('href', `/explore/${entry(4).id}`);
+            } else {
+                store.feeds[2] = entry(3);
+            }
+            store.feeds.push(entry(4));
+            store.hasMore = false;
+        });
+        page.newTab.mockImplementationOnce(async () => {
+            store.feeds = [];
+            return 'page-new';
+        });
+        try {
+            const cmd = getRegistry().get('xiaohongshu/search');
+            const result = cmd.func(page, { query: '测试', sort: 'latest', limit: 4 }).catch(error => error);
+            await vi.runAllTimersAsync();
+            expect(await result).toMatchObject({
+                code: 'COMMAND_EXEC', message: expect.stringContaining('remained collapsed'),
+            });
+            expect(store.loadMore).toHaveBeenCalledTimes(2);
+            expect(page.newTab).toHaveBeenCalledTimes(1);
+        } finally {
+            dom.window.close();
+            vi.useRealTimers();
+        }
+    });
     it('replaces one proven-collapsed target and closes the old target after rebinding', async () => {
         const cmd = getRegistry().get('xiaohongshu/search');
         const recoveredRow = {
@@ -1210,6 +1398,20 @@ describe('xiaohongshu search filter behavior', () => {
                 code: 'COMMAND_EXEC', message: expect.stringContaining('hit_target_mismatch'),
             });
             expect(page.nativeClick).not.toHaveBeenCalled();
+            expect(page.filterClicks).toEqual([]);
+            expect(page.filterHarvestStates).toEqual([]);
+        }
+        finally { vi.useRealTimers(); }
+    });
+
+    it('does not press when the native pointer movement reveals an overlay', async () => {
+        vi.useFakeTimers();
+        try {
+            const page = createFilterBehaviorPage({ overlayOnMove: true });
+            await expect(runFilterCommand(page, { sort: 'latest' })).rejects.toMatchObject({
+                code: 'COMMAND_EXEC', message: expect.stringContaining('hit_target_changed'),
+            });
+            expect(page.nativeClick).toHaveBeenCalledTimes(1);
             expect(page.filterClicks).toEqual([]);
             expect(page.filterHarvestStates).toEqual([]);
         }

@@ -6,7 +6,9 @@ import {
   buildSessionBusyFailure,
   getSessionLeaseKey,
   isSessionLeaseCommand,
+  parsePidFromCommandId,
   parsePidFromRunId,
+  parseSessionLeaseKey,
 } from './session-lease.js';
 
 const T0 = 1_000_000;
@@ -253,5 +255,25 @@ describe('buildSessionBusyFailure', () => {
     );
     expect(failure.message).not.toContain('pid');
     expect(failure.errorHint).not.toContain('kill');
+  });
+});
+
+describe('parseSessionLeaseKey and parsePidFromCommandId', () => {
+  it('round-trips contextId, surface, and URI-encoded session names', () => {
+    const encoded = getSessionLeaseKey('ctx-1', 'adapter', 'site:chatgpt/work');
+    expect(parseSessionLeaseKey(encoded)).toEqual({
+      contextId: 'ctx-1',
+      surface: 'adapter',
+      session: 'site:chatgpt/work',
+    });
+    expect(parseSessionLeaseKey('invalid-key')).toBeNull();
+    expect(parseSessionLeaseKey('ctx␟browser␟')).toBeNull();
+  });
+
+  it('recovers pids from both runId and cmd_<pid> formats', () => {
+    expect(parsePidFromCommandId('run_421_170000_ab')).toBe(421);
+    expect(parsePidFromCommandId('cmd_9876_170000_xy')).toBe(9876);
+    expect(parsePidFromCommandId('cmd_0_170000_xy')).toBeNull();
+    expect(parsePidFromCommandId('other_123_abc')).toBeNull();
   });
 });
