@@ -94,6 +94,31 @@ describe('stepDownload', () => {
     );
   });
 
+  it('falls back to a URL-derived name when a filename template sanitizes to empty', async () => {
+    const page = createMockPage(vi.fn().mockResolvedValue([]));
+    const dir = path.join(os.tmpdir(), 'opencli-download-empty-name');
+
+    await stepDownload(
+      page,
+      {
+        url: '${{ item.url }}',
+        dir,
+        filename: '${{ item.name }}',
+        progress: false,
+        concurrency: 1,
+      },
+      [{ url: 'https://a.example/file-1.txt', name: '???' }],
+      {},
+    );
+
+    // `path.join(dir, '')` is `dir`, so the empty name must not reach the writer.
+    expect(mockHttpDownload).toHaveBeenCalledWith(
+      'https://a.example/file-1.txt',
+      path.join(dir, 'file-1.txt'),
+      expect.objectContaining({}),
+    );
+  });
+
   it('builds yt-dlp cookies from all target domains instead of only the first item', async () => {
     const getCookies = vi.fn().mockImplementation(async (opts?: { domain?: string }) => {
       const domain = opts?.domain ?? 'unknown';

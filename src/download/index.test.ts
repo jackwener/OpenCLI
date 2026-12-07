@@ -3,7 +3,7 @@ import * as http from 'node:http';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { detectContentType, exportCookiesToNetscape, formatCookieHeader, httpDownload, requiresYtdlp, resolveRedirectUrl } from './index.js';
+import { detectContentType, exportCookiesToNetscape, formatCookieHeader, httpDownload, requiresYtdlp, resolveRedirectUrl, sanitizeFilename } from './index.js';
 
 const servers: http.Server[] = [];
 const tempDirs: string[] = [];
@@ -233,5 +233,60 @@ describe('video-platform host detection', () => {
 
   it('returns false for an unparseable URL instead of throwing', () => {
     expect(requiresYtdlp('not a url')).toBe(false);
+  });
+});
+
+describe('sanitizeFilename', () => {
+  it('replaces characters that are invalid in path segments', () => {
+    expect(sanitizeFilename('a<b>c:d"e/f\\g|h?i*j')).toBe('a_b_c_d_e_f_g_h_i_j');
+    expect(sanitizeFilename('tab\tand\nnewline')).toBe('tab_and_newline');
+  });
+
+  it('keeps ordinary titles readable', () => {
+    expect(sanitizeFilename('How to build a browser CLI')).toBe('How_to_build_a_browser_CLI');
+    expect(sanitizeFilename('A.B.C')).toBe('A.B.C');
+    expect(sanitizeFilename('.env')).toBe('.env');
+  });
+
+  it('never returns a segment that resolves somewhere else', () => {
+    // `..` used to survive sanitizing and made path.join(output, title) point
+    // at the parent directory.
+    for (const name of ['.', '..', '...', ' . . ', '?', '///']) {
+      const segment = sanitizeFilename(name);
+      // Either a real segment, or '' so the caller can supply its own fallback,
+      // but never '.'/'..' or a name the filesystem would reinterpret.
+      expect(segment).not.toMatch(/^\.+$/);
+      if (!segment) continue;
+      const joined = path.join('/output', segment);
+      expect(path.dirname(joined)).toBe(path.join('/output'));
+      expect(path.basename(joined)).toBe(segment);
+    }
+  });
+
+  it('returns empty when nothing survives, so callers can pick a fallback', () => {
+    expect(sanitizeFilename('???')).toBe('');
+    expect(sanitizeFilename('   ')).toBe('');
+    expect(sanitizeFilename('<>:"/\\|?*')).toBe('');
+  });
+
+  it('drops trailing dots that Windows would silently strip', () => {
+    expect(sanitizeFilename('Hello.')).toBe('Hello');
+    expect(sanitizeFilename('Hello... ')).toBe('Hello');
+  });
+
+  it('escapes Windows reserved device names, including with an extension', () => {
+    for (const name of ['CON', 'nul', 'Aux.txt', 'COM1', 'lpt9.md']) {
+      const segment = sanitizeFilename(name);
+      expect(segment.startsWith('_')).toBe(true);
+      expect(segment.slice(1).toLowerCase()).toBe(name.toLowerCase());
+    }
+    expect(sanitizeFilename('console')).toBe('console');
+    expect(sanitizeFilename('COM10')).toBe('COM10');
+  });
+
+  it('honours maxLength without splitting a surrogate pair', () => {
+    expect(sanitizeFilename('abcdefgh', 4)).toBe('abcd');
+    expect(sanitizeFilename('abcd\u{1F600}', 5)).toBe('abcd');
+    expect(sanitizeFilename('\u{1F600}\u{1F600}', 3)).toBe('\u{1F600}');
   });
 });
