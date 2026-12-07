@@ -46,6 +46,26 @@ describe('download helpers', { retry: process.platform === 'win32' ? 2 : 0 }, ()
     ])).toBe('sid=abc; ct0=def');
   });
 
+  it('preserves host-only and domain cookie scope in Netscape exports', async () => {
+    const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'opencli-dl-'));
+    tempDirs.push(tempDir);
+    const cookiesPath = path.join(tempDir, 'cookies.txt');
+
+    exportCookiesToNetscape([
+      { name: 'host', value: 'host-secret', domain: 'example.com', expirationDate: 2_000_000_000 },
+      { name: 'domain', value: 'domain-secret', domain: '.example.com', expirationDate: 2_000_000_000 },
+    ], cookiesPath);
+
+    const rows = fs.readFileSync(cookiesPath, 'utf8')
+      .split('\n')
+      .filter(line => line && !line.startsWith('#'))
+      .map(line => line.split('\t'));
+    expect(rows.map(row => row.slice(0, 2))).toEqual([
+      ['example.com', 'FALSE'],
+      ['.example.com', 'TRUE'],
+    ]);
+  });
+
   it('fails after exceeding the redirect limit', async () => {
     const baseUrl = await startServer((_req, res) => {
       res.statusCode = 302;
