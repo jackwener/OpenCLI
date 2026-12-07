@@ -2737,6 +2737,62 @@
   },
   {
     "site": "bilibili",
+    "name": "danmaku",
+    "description": "Read timestamped Bilibili video danmaku",
+    "access": "read",
+    "domain": "www.bilibili.com",
+    "strategy": "cookie",
+    "browser": true,
+    "args": [
+      {
+        "name": "bvid",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "Video BV ID or HTTPS bilibili.com video URL"
+      },
+      {
+        "name": "page",
+        "type": "int",
+        "default": 1,
+        "required": false,
+        "help": "Part number (1-based)"
+      },
+      {
+        "name": "from",
+        "type": "string",
+        "required": false,
+        "help": "Start time in seconds, inclusive"
+      },
+      {
+        "name": "to",
+        "type": "string",
+        "required": false,
+        "help": "End time in seconds, inclusive"
+      },
+      {
+        "name": "limit",
+        "type": "int",
+        "default": 100,
+        "required": false,
+        "help": "Maximum number of comments"
+      }
+    ],
+    "columns": [
+      "time",
+      "content",
+      "mode",
+      "color",
+      "sent_at",
+      "id"
+    ],
+    "type": "js",
+    "modulePath": "bilibili/danmaku.js",
+    "sourceFile": "bilibili/danmaku.js",
+    "navigateBefore": "https://www.bilibili.com"
+  },
+  {
+    "site": "bilibili",
     "name": "download",
     "description": "下载B站视频（需要 yt-dlp）",
     "access": "read",

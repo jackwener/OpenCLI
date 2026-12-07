@@ -14,6 +14,7 @@
 | `opencli bilibili feed` | Read the following feed, or a specific user's dynamics by uid/name |
 | `opencli bilibili feed-detail` | Read one dynamic in detail, including exclusive content |
 | `opencli bilibili subtitle` | |
+| `opencli bilibili danmaku` | Read timestamped bullet comments with optional part and time-range filters |
 | `opencli bilibili video` | Get one video's metadata (title, author, duration, stats) by BV / URL / b23.tv link |
 | `opencli bilibili summary` | Get the official AI video summary and timestamped outline by BV / URL / b23.tv link |
 | `opencli bilibili comments` | Read top-level comments; `--parent` reads replies under a comment, `--top` reads only pinned comments |
@@ -63,6 +64,7 @@ opencli bilibili feed-detail 1234567890123456789
 
 # Fetch subtitles
 opencli bilibili subtitle BV1xx411c7mD --lang zh-CN
+opencli bilibili danmaku BV1xx411c7mD --page 1 --from 30 --to 90 --limit 20
 
 # Inspect one video's metadata
 opencli bilibili video BV1xx411c7mD
