@@ -1,13 +1,13 @@
 /**
  * Xiaohongshu note — read full note content from a public note page.
  *
- * Extracts title, author, description text, and engagement metrics
- * (likes, collects, comment count) via DOM extraction.
+ * Extracts title, author, description text, engagement metrics, and image URLs.
  *
  * Requires a full Xiaohongshu note URL with xsec_token.
  */
 import { cli, Strategy } from '@jackwener/opencli/registry';
 import { AuthRequiredError, CliError, CommandExecutionError, EmptyResultError } from '@jackwener/opencli/errors';
+import { buildDownloadExtractJs } from './download.js';
 import { parseNoteId, buildNoteUrl } from './note-helpers.js';
 import { readXhsDetailPage } from './risk-control.js';
 /**
@@ -113,12 +113,21 @@ export async function runNote(page, kwargs, siteConfig = XHS_NOTE_SITE) {
         cookieRoot,
         ...(signedUrlHint ? { signedUrlHint } : {}),
     });
+    const extractJs = `
+        (() => {
+            const note = ${NOTE_EXTRACT_JS};
+            if (note.securityBlock || note.loginWall || note.notFound) return note;
+            const { media } = ${buildDownloadExtractJs(/^[0-9a-f]+$/i.test(noteId) ? noteId : '')};
+            const images = media.filter(item => item.type === 'image').map(item => item.url);
+            return { ...note, images };
+        })()
+    `;
     // readXhsDetailPage paces the navigation and retries once through a
     // cooldown if risk control soft-blocks the page (throws SECURITY_BLOCK
     // when still blocked after the retry).
     const data = await readXhsDetailPage(page, {
         url,
-        extractJs: NOTE_EXTRACT_JS,
+        extractJs,
         siteName: displayName,
         securityHelp: /^https?:\/\//.test(raw)
             ? 'The page may be temporarily restricted. Try again later or from a different session.'
@@ -141,7 +150,7 @@ export async function runNote(page, kwargs, siteConfig = XHS_NOTE_SITE) {
     }
     for (let i = 0; i < COUNT_POLL_ATTEMPTS && unloadedCounts(d).length; i++) {
         await page.wait({ time: COUNT_POLL_INTERVAL_S });
-        const fresh = await page.evaluate(NOTE_EXTRACT_JS);
+        const fresh = await page.evaluate(extractJs);
         if (!fresh || typeof fresh !== 'object' || Array.isArray(fresh)) {
             throw new CommandExecutionError('Unexpected note response while waiting for interaction counts');
         }
@@ -162,6 +171,7 @@ export async function runNote(page, kwargs, siteConfig = XHS_NOTE_SITE) {
         }
         for (const field of [...COUNT_FIELDS, 'likesPresent'])
             d[field] = fresh[field];
+        if (fresh.images?.length) d.images = fresh.images;
     }
     const missing = unloadedCounts(d);
     if (missing.length) {
@@ -182,6 +192,10 @@ export async function runNote(page, kwargs, siteConfig = XHS_NOTE_SITE) {
     if (d.tags?.length) {
         rows.push({ field: 'tags', value: d.tags.join(', ') });
     }
+    const imagePage = URL.canParse(d.pageUrl) ? new URL(d.pageUrl) : null;
+    if (d.images?.length && imagePage && allowedHosts.includes(imagePage.hostname) && parseNoteId(imagePage.href) === noteId) {
+        rows.push({ field: 'images', value: d.images });
+    }
     return rows;
 }
 
@@ -189,7 +203,7 @@ export const command = cli({
     site: 'xiaohongshu',
     name: 'note',
     access: 'read',
-    description: '获取小红书笔记正文和互动数据',
+    description: '获取小红书笔记正文、互动数据和图片链接',
     domain: 'www.xiaohongshu.com',
     strategy: Strategy.COOKIE,
     navigateBefore: false,

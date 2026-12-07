@@ -42242,7 +42242,7 @@
   {
     "site": "xiaohongshu",
     "name": "note",
-    "description": "获取小红书笔记正文和互动数据",
+    "description": "获取小红书笔记正文、互动数据和图片链接",
     "access": "read",
     "domain": "www.xiaohongshu.com",
     "strategy": "cookie",
