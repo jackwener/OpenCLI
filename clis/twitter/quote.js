@@ -4,6 +4,7 @@ import { cli, Strategy } from '@jackwener/opencli/registry';
 import { parseTweetUrl, buildTwitterArticleScopeSource } from './shared.js';
 import {
     COMPOSER_FILE_INPUT_SELECTOR,
+    COMPOSER_TEXTAREA_SELECTOR,
     attachComposerImage,
     buildTwitterToastClassifierSource,
     downloadRemoteImage,
@@ -27,7 +28,7 @@ async function submitQuote(page, text, tweetId) {
         try {
             ${buildTwitterArticleScopeSource(tweetId)}
             const visible = (el) => !!el && (el.offsetParent !== null || el.getClientRects().length > 0);
-            const boxes = Array.from(document.querySelectorAll('[data-testid="tweetTextarea_0"]'));
+            const boxes = Array.from(document.querySelectorAll(${JSON.stringify(COMPOSER_TEXTAREA_SELECTOR)}));
             const box = boxes.find(visible) || boxes[0];
             if (!box) {
                 return { ok: false, message: 'Could not find the quote composer text area. Are you logged in?' };
@@ -70,9 +71,9 @@ async function submitQuote(page, text, tweetId) {
             let btn = null;
             for (let i = 0; i < 30; i++) {
                 const buttons = Array.from(
-                    document.querySelectorAll('[data-testid="tweetButton"], [data-testid="tweetButtonInline"]')
+                    document.querySelectorAll('[data-testid="tweetButton"], [data-testid="tweetButtonInline"], [role="dialog"] button')
                 );
-                btn = buttons.find((el) => visible(el) && !el.disabled && el.getAttribute('aria-disabled') !== 'true');
+                btn = buttons.find((el) => visible(el) && !el.disabled && el.getAttribute('aria-disabled') !== 'true' && (el.matches('[data-testid="tweetButton"], [data-testid="tweetButtonInline"]') || (el.textContent || '').trim() === 'Post'));
                 if (btn) break;
                 await new Promise(r => setTimeout(r, 500));
             }
@@ -96,9 +97,9 @@ async function submitQuote(page, text, tweetId) {
                 if (classified?.kind === 'error') return { ok: false, message: classified.message || 'Quote tweet failed to post.' };
                 if (classified?.kind === 'success') return { ok: true, message: 'Quote tweet posted successfully.' };
 
-                const visibleBoxes = Array.from(document.querySelectorAll('[data-testid="tweetTextarea_0"]')).filter(visible);
+                const visibleBoxes = Array.from(document.querySelectorAll(${JSON.stringify(COMPOSER_TEXTAREA_SELECTOR)})).filter(visible);
                 const composerStillHasText = visibleBoxes.some((box) =>
-                    normalize(box.innerText || box.textContent || '').includes(expectedText)
+                    normalize(box.value ?? box.innerText ?? box.textContent ?? '').includes(expectedText)
                 );
                 if (!composerStillHasText) return { ok: true, message: 'Quote tweet posted successfully.' };
             }
@@ -148,7 +149,7 @@ cli({
 
             // Dedicated composer is more reliable than the inline quote-tweet button.
             await page.goto(`https://x.com/compose/post?url=${encodeURIComponent(target.url)}`, { waitUntil: 'load', settleMs: 2500 });
-            await page.wait({ selector: '[data-testid="tweetTextarea_0"]', timeout: 15 });
+            await page.wait({ selector: COMPOSER_TEXTAREA_SELECTOR, timeout: 15 });
 
             if (localImagePath) {
                 await page.wait({ selector: COMPOSER_FILE_INPUT_SELECTOR, timeout: 20 });

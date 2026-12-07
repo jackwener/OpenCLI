@@ -5,6 +5,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { ArgumentError, CommandExecutionError } from '@jackwener/opencli/errors';
 import { getRegistry } from '@jackwener/opencli/registry';
 import { __test__ } from './quote.js';
+import { COMPOSER_FILE_INPUT_SELECTOR, COMPOSER_TEXTAREA_SELECTOR } from './utils.js';
 import './quote.js';
 import { createPageMock } from '../test-utils.js';
 
@@ -41,7 +42,7 @@ describe('twitter quote command', () => {
             'https://x.com/compose/post?url=https%3A%2F%2Fx.com%2Falice%2Fstatus%2F2040254679301718161',
             { waitUntil: 'load', settleMs: 2500 },
         );
-        expect(page.wait).toHaveBeenNthCalledWith(1, { selector: '[data-testid="tweetTextarea_0"]', timeout: 15 });
+        expect(page.wait).toHaveBeenNthCalledWith(1, { selector: COMPOSER_TEXTAREA_SELECTOR, timeout: 15 });
         expect(page.wait).toHaveBeenNthCalledWith(2, 3);
         const script = page.evaluate.mock.calls[0][0];
         // Quote-attachment guard: the script must verify the quoted card rendered
@@ -87,9 +88,9 @@ describe('twitter quote command', () => {
             'https://x.com/compose/post?url=https%3A%2F%2Fx.com%2Falice%2Fstatus%2F2040254679301718161',
             { waitUntil: 'load', settleMs: 2500 },
         );
-        expect(page.wait).toHaveBeenNthCalledWith(1, { selector: '[data-testid="tweetTextarea_0"]', timeout: 15 });
-        expect(page.wait).toHaveBeenNthCalledWith(2, { selector: 'input[type="file"][data-testid="fileInput"]', timeout: 20 });
-        expect(setFileInput).toHaveBeenCalledWith([imagePath], 'input[type="file"][data-testid="fileInput"]');
+        expect(page.wait).toHaveBeenNthCalledWith(1, { selector: COMPOSER_TEXTAREA_SELECTOR, timeout: 15 });
+        expect(page.wait).toHaveBeenNthCalledWith(2, { selector: COMPOSER_FILE_INPUT_SELECTOR, timeout: 20 });
+        expect(setFileInput).toHaveBeenCalledWith([imagePath], COMPOSER_FILE_INPUT_SELECTOR);
         expect(result).toEqual([
             {
                 status: 'success',

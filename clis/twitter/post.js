@@ -3,7 +3,7 @@ import * as path from 'node:path';
 import { cli, Strategy } from '@jackwener/opencli/registry';
 import { CommandExecutionError, TimeoutError } from '@jackwener/opencli/errors';
 import { unwrapBrowserResult } from './shared.js';
-import { buildTwitterToastClassifierSource, isRecoverableFileInputError } from './utils.js';
+import { buildTwitterToastClassifierSource, COMPOSER_FILE_INPUT_SELECTOR, COMPOSER_TEXTAREA_SELECTOR, isRecoverableFileInputError } from './utils.js';
 
 const MAX_IMAGES = 4;
 const UPLOAD_POLL_MS = 500;
@@ -13,7 +13,7 @@ const COMPOSER_TIMEOUT_MS = 10_000;
 const SUBMIT_POLL_MS = 500;
 const SUBMIT_TIMEOUT_MS = 15_000;
 const COMPOSE_URL = 'https://x.com/compose/post';
-const FILE_INPUT_SELECTOR = 'input[type="file"][data-testid="fileInput"]';
+const FILE_INPUT_SELECTOR = COMPOSER_FILE_INPUT_SELECTOR;
 const SUPPORTED_EXTENSIONS = new Set(['.jpg', '.jpeg', '.png', '.gif', '.webp']);
 
 function validateImagePaths(raw) {
@@ -79,10 +79,51 @@ function validateSubmitStatusPair(result) {
     }
 }
 
+function buildCreateTweetResponseCaptureSource() {
+    return `
+        (() => {
+            if (window.__opencliTwitterCreateTweetHooked) return;
+            window.__opencliTwitterCreateTweetHooked = true;
+            const capture = (url, payload) => {
+                if (!String(url || '').includes('CreateTweet')) return;
+                const result = payload?.data?.create_tweet?.tweet_results?.result;
+                const id = result?.rest_id;
+                const screenName = result?.core?.user_results?.result?.legacy?.screen_name;
+                if (typeof id === 'string' && /^\\d+$/.test(id)) {
+                    window.__opencliTwitterCreateTweet = {
+                        id,
+                        ...(typeof screenName === 'string' && screenName ? { url: 'https://x.com/' + screenName + '/status/' + id } : {}),
+                    };
+                }
+            };
+            const originalFetch = window.fetch;
+            window.fetch = async function (...args) {
+                const response = await originalFetch.apply(this, args);
+                const url = args[0]?.url || args[0];
+                if (String(url || '').includes('CreateTweet')) {
+                    response.clone().json().then(payload => capture(url, payload)).catch(() => {});
+                }
+                return response;
+            };
+            const originalOpen = XMLHttpRequest.prototype.open;
+            XMLHttpRequest.prototype.open = function (method, url, ...args) {
+                this.__opencliTwitterRequestUrl = url;
+                return originalOpen.call(this, method, url, ...args);
+            };
+            const originalSend = XMLHttpRequest.prototype.send;
+            XMLHttpRequest.prototype.send = function (...args) {
+                this.addEventListener('load', function () {
+                    try { capture(this.__opencliTwitterRequestUrl, JSON.parse(this.responseText)); } catch { /* ignore non-JSON responses */ }
+                }, { once: true });
+                return originalSend.apply(this, args);
+            };
+        })();`;
+}
+
 async function focusComposer(page) {
     return requirePostActionResult(await page.evaluate(`(() => {
         const visible = (el) => !!el && (el.offsetParent !== null || el.getClientRects().length > 0);
-        const boxes = Array.from(document.querySelectorAll('[data-testid="tweetTextarea_0"]'));
+        const boxes = Array.from(document.querySelectorAll(${JSON.stringify(COMPOSER_TEXTAREA_SELECTOR)}));
         const box = boxes.find(visible) || boxes[0];
         if (!box) return { ok: false, message: 'Could not find the tweet composer text area. Are you logged in?' };
         box.focus();
@@ -97,16 +138,16 @@ async function verifyComposerText(page, text) {
         const normalize = s => String(s || '').replace(/\u00a0/g, ' ').replace(/\s+/g, ' ').trim();
         const normalizedExpected = normalize(expected);
         for (let i = 0; i < ${JSON.stringify(iterations)}; i++) {
-            const box = document.querySelector('[data-testid="tweetTextarea_0"]');
-            const actual = box ? (box.innerText || box.textContent || '') : '';
+            const box = document.querySelector(${JSON.stringify(COMPOSER_TEXTAREA_SELECTOR)});
+            const actual = box ? (box.value ?? box.innerText ?? box.textContent ?? '') : '';
             if (box && normalize(actual).includes(normalizedExpected)) return { ok: true };
             await new Promise(r => setTimeout(r, ${JSON.stringify(COMPOSER_POLL_MS)}));
         }
-        const box = document.querySelector('[data-testid="tweetTextarea_0"]');
+        const box = document.querySelector(${JSON.stringify(COMPOSER_TEXTAREA_SELECTOR)});
         return {
             ok: false,
             message: 'Could not verify tweet text in the composer after typing.',
-            actualText: box ? (box.innerText || box.textContent || '') : ''
+            actualText: box ? (box.value ?? box.innerText ?? box.textContent ?? '') : ''
         };
     })()`), 'Twitter composer text verification');
 }
@@ -139,7 +180,7 @@ async function insertComposerText(page, text) {
     return requirePostActionResult(await page.evaluate(`(async () => {
         try {
             const visible = (el) => !!el && (el.offsetParent !== null || el.getClientRects().length > 0);
-            const boxes = Array.from(document.querySelectorAll('[data-testid="tweetTextarea_0"]'));
+            const boxes = Array.from(document.querySelectorAll(${JSON.stringify(COMPOSER_TEXTAREA_SELECTOR)}));
             const box = boxes.find(visible) || boxes[0];
             if (!box) return { ok: false, message: 'Could not find the tweet composer text area. Are you logged in?' };
             const textToInsert = ${JSON.stringify(text)};
@@ -151,7 +192,7 @@ async function insertComposerText(page, text) {
                 box.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
             }
             await new Promise(r => setTimeout(r, 500));
-            const actual = box.innerText || box.textContent || '';
+            const actual = box.value ?? box.innerText ?? box.textContent ?? '';
             if (normalize(actual).includes(normalize(textToInsert))) return { ok: true };
             return { ok: false, message: 'Could not verify tweet text in the composer after typing.', actualText: actual };
         } catch (e) { return { ok: false, message: String(e) }; }
@@ -173,8 +214,8 @@ async function waitForImageUpload(page, expectedCount) {
                     /remove media|remove image|remove/i.test((el.getAttribute('aria-label') || '') + ' ' + (el.textContent || ''))
                 ).length
             );
-            const button = Array.from(document.querySelectorAll('[data-testid="tweetButtonInline"], [data-testid="tweetButton"]'))
-                .find((el) => visible(el));
+            const button = Array.from(document.querySelectorAll('[data-testid="tweetButtonInline"], [data-testid="tweetButton"], [role="dialog"] button'))
+                .find((el) => visible(el) && (el.matches('[data-testid="tweetButtonInline"], [data-testid="tweetButton"]') || (el.textContent || '').trim() === 'Post'));
             const buttonReady = !!button && !button.disabled && button.getAttribute('aria-disabled') !== 'true';
             if (previewCount >= expected && buttonReady) return { ok: true, previewCount };
         }
@@ -234,12 +275,13 @@ async function attachImagesViaDataTransfer(page, absPaths) {
 async function submitTweet(page, text) {
     const clickResult = requirePostActionResult(await page.evaluate(`(async () => {
         try {
+            ${buildCreateTweetResponseCaptureSource()}
             const visible = (el) => !!el && (el.offsetParent !== null || el.getClientRects().length > 0);
             for (const toast of Array.from(document.querySelectorAll('[role="alert"], [data-testid="toast"]'))) {
                 if (visible(toast)) toast.setAttribute('data-opencli-before-submit-toast', 'true');
             }
-            const buttons = Array.from(document.querySelectorAll('[data-testid="tweetButtonInline"], [data-testid="tweetButton"]'));
-            const btn = buttons.find((el) => visible(el) && !el.disabled && el.getAttribute('aria-disabled') !== 'true');
+            const buttons = Array.from(document.querySelectorAll('[data-testid="tweetButtonInline"], [data-testid="tweetButton"], [role="dialog"] button'));
+            const btn = buttons.find((el) => visible(el) && !el.disabled && el.getAttribute('aria-disabled') !== 'true' && (el.matches('[data-testid="tweetButtonInline"], [data-testid="tweetButton"]') || (el.textContent || '').trim() === 'Post'));
             if (!btn) return { ok: false, message: 'Tweet button is disabled or not found.' };
             btn.click();
             return { ok: true };
@@ -253,6 +295,17 @@ async function submitTweet(page, text) {
         ${buildTwitterToastClassifierSource(null)}
         for (let i = 0; i < ${JSON.stringify(iterations)}; i++) {
             await new Promise(r => setTimeout(r, ${JSON.stringify(SUBMIT_POLL_MS)}));
+            const created = window.__opencliTwitterCreateTweet;
+            if (created?.id) {
+                return {
+                    ok: true,
+                    message: 'Tweet posted successfully.',
+                    // Keep the existing id/url contract: a GraphQL result without
+                    // a screen name still confirms success, but cannot yield a
+                    // trustworthy permalink.
+                    ...(created.url ? { id: created.id, url: created.url } : {}),
+                };
+            }
             const toasts = Array.from(document.querySelectorAll('[role="alert"], [data-testid="toast"]'))
                 .filter((el) => visible(el) && !el.hasAttribute('data-opencli-before-submit-toast'));
             const classified = __twClassifySubmitToasts(toasts);
@@ -300,7 +353,7 @@ cli({
         // The current X standalone composer is /compose/post. It keeps a single,
         // visible composer and is the same route used by the reply command.
         await page.goto(COMPOSE_URL, { waitUntil: 'load', settleMs: 2500 });
-        await page.wait({ selector: '[data-testid="tweetTextarea_0"]', timeout: 15 });
+        await page.wait({ selector: COMPOSER_TEXTAREA_SELECTOR, timeout: 15 });
 
         // Attach media before inserting text. Uploading media after Draft.js has
         // text can re-render/reset the editor, causing image-only posts.
