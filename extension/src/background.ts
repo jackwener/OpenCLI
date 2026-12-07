@@ -618,6 +618,8 @@ async function persistRuntimeState(): Promise<void> {
       windowRole: session.windowRole,
       idleDeadlineAt: session.idleDeadlineAt,
       ...(session.lastActivityAt !== undefined ? { lastActivityAt: session.lastActivityAt } : {}),
+      ...(session.tabPlacement !== undefined ? { tabPlacement: session.tabPlacement } : {}),
+      ...(session.ownedTabIds !== undefined ? { ownedTabIds: session.ownedTabIds } : {}),
       updatedAt: Date.now(),
     };
   }
@@ -2099,7 +2101,8 @@ async function handleTabs(cmd: Command, leaseKey: string): Promise<Result> {
         } catch {
           return { id: cmd.id, ok: false, error: `Page no longer exists` };
         }
-        if (tab.windowId !== session.windowId) {
+        if (tab.windowId !== session.windowId
+          || (session.tabPlacement === 'existing-window' && session.ownedTabIds?.includes(tabId) !== true)) {
           return { id: cmd.id, ok: false, error: `Page is not in the automation container` };
         }
         const closedPage = await identity.resolveTargetId(tabId).catch(() => undefined);
@@ -2537,6 +2540,17 @@ async function reconcileTargetLeaseRegistry(): Promise<void> {
         windowId: tab.windowId,
         owned: stored.owned,
         preferredTabId: tabId,
+        // Restoring placement keeps an existing-window lease out of container
+        // grouping; without it recovery would adopt a user window and group
+        // the surviving tab.
+        ...(stored.tabPlacement === 'existing-window'
+          ? {
+              tabPlacement: 'existing-window' as const,
+              ownedTabIds: Array.isArray(stored.ownedTabIds)
+                ? stored.ownedTabIds.filter((id): id is number => typeof id === 'number')
+                : [],
+            }
+          : {}),
       });
       const timeout = getIdleTimeout(leaseKey);
       automationSessions.set(leaseKey, {
@@ -2547,7 +2561,7 @@ async function reconcileTargetLeaseRegistry(): Promise<void> {
           ? stored.lastActivityAt
           : (typeof stored.updatedAt === 'number' ? stored.updatedAt : undefined),
       });
-      if (session.owned) {
+      if (session.owned && session.tabPlacement !== 'existing-window') {
         const role = getOwnedWindowRole(leaseKey);
         if (ownedContainers[role].windowId === null) ownedContainers[role].windowId = tab.windowId;
         const group = await ensureOwnedContainerGroup(role, tab.windowId, [tabId]);
