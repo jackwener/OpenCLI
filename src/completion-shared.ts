@@ -29,13 +29,23 @@ export function bashCompletionScript(): string {
 # Add to ~/.bashrc:  eval "$(opencli completion bash)"
 _opencli_completions() {
   local cur words cword
-  _get_comp_words_by_ref -n : cur words cword
+  local colon_aware=0
+  if declare -F _get_comp_words_by_ref >/dev/null && declare -F __ltrim_colon_completions >/dev/null; then
+    _get_comp_words_by_ref -n : cur words cword
+    colon_aware=1
+  else
+    words=("\${COMP_WORDS[@]}")
+    cword=$COMP_CWORD
+    cur="\${words[cword]:-}"
+  fi
 
   local completions
   completions=$(opencli --get-completions --cursor "$cword" "\${words[@]:1}" 2>/dev/null)
 
   COMPREPLY=( $(compgen -W "$completions" -- "$cur") )
-  __ltrim_colon_completions "$cur"
+  if (( colon_aware )); then
+    __ltrim_colon_completions "$cur"
+  fi
 }
 complete -F _opencli_completions opencli
 `;
