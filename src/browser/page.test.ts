@@ -587,3 +587,54 @@ describe('daemon-backed native input visibility', () => {
     expect(sendCommandMock.mock.calls.some(([action]) => action === 'cdp')).toBe(false);
   });
 });
+
+describe('Page.newTab', () => {
+  beforeEach(() => {
+    sendCommandMock.mockReset();
+    sendCommandFullMock.mockReset();
+  });
+
+  it('uses op new-fresh when fresh is requested and op new by default', async () => {
+    sendCommandFullMock
+      .mockResolvedValueOnce({ page: 'tab-fresh', data: { url: 'about:blank' } })
+      .mockResolvedValueOnce({ page: 'tab-default', data: { url: 'https://example.com' } });
+
+    const page = new Page('work');
+    await expect(page.newTab(undefined, { fresh: true })).resolves.toBe('tab-fresh');
+    await expect(page.newTab('https://example.com')).resolves.toBe('tab-default');
+
+    expect(sendCommandFullMock).toHaveBeenNthCalledWith(1, 'tabs', expect.objectContaining({
+      op: 'new-fresh',
+      session: 'work',
+    }));
+    expect(sendCommandFullMock.mock.calls[0]?.[1]).not.toHaveProperty('url');
+    expect(sendCommandFullMock).toHaveBeenNthCalledWith(2, 'tabs', expect.objectContaining({
+      op: 'new',
+      url: 'https://example.com',
+      session: 'work',
+    }));
+  });
+
+  it('fails closed with an actionable hint when an older extension rejects new-fresh', async () => {
+    sendCommandFullMock.mockRejectedValueOnce(new Error('Unknown tabs op: new-fresh'));
+    const page = new Page('work');
+
+    await expect(page.newTab(undefined, { fresh: true })).rejects.toMatchObject({
+      code: 'COMMAND_EXEC',
+      message: expect.stringContaining('--fresh'),
+      hint: expect.stringContaining('extension'),
+    });
+  });
+
+  it('skips stale-page fallback retry in goto when allowStaleRetry is false', async () => {
+    const staleErr = new Error('Page not found: target-fresh');
+    sendCommandFullMock.mockRejectedValueOnce(staleErr);
+
+    const page = new Page('work');
+    page.setActivePage('target-fresh');
+
+    await expect(page.goto('https://example.com', { allowStaleRetry: false })).rejects.toBe(staleErr);
+    expect(sendCommandFullMock).toHaveBeenCalledTimes(1);
+    expect(page.getActivePage()).toBe('target-fresh');
+  });
+});

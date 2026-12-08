@@ -377,7 +377,7 @@ async function getBrowserPage(
   session: string,
   targetPage?: string,
   profileSelection?: ProfileSelection,
-  opts: { windowMode?: BrowserWindowMode } = {},
+  opts: { windowMode?: BrowserWindowMode; skipStoredTarget?: boolean } = {},
 ): Promise<import('../types.js').IPage> {
   const { BrowserBridge } = await import('../browser/index.js');
   const bridge = new BrowserBridge();
@@ -395,7 +395,9 @@ async function getBrowserPage(
   const targetScope = getBrowserScope(session, profileSelection?.contextId);
   const resolvedTargetPage = targetPage
     ? await resolveBrowserTargetInSession(page, targetPage, { scope: targetScope, source: 'explicit' })
-    : await resolveStoredBrowserTarget(page, targetScope);
+    : opts.skipStoredTarget
+      ? undefined
+      : await resolveStoredBrowserTarget(page, targetScope);
   if (resolvedTargetPage) {
     if (!page.setActivePage) {
       throw new Error('This browser session does not support explicit tab targeting');
@@ -647,16 +649,28 @@ export function registerBrowserCommands(program: Command): Command {
   }
 
   /** Wrap browser actions with error handling and optional --json output */
-  function browserAction<Args extends unknown[]>(fn: (page: Awaited<ReturnType<typeof getBrowserPage>>, ...args: Args) => Promise<unknown>) {
+  function browserAction<Args extends unknown[]>(
+    fn: (page: Awaited<ReturnType<typeof getBrowserPage>>, ...args: Args) => Promise<unknown>,
+    actionOpts: {
+      validate?: (command: Command | undefined) => { code: string; message: string } | null;
+      skipStoredTarget?: (command: Command | undefined) => boolean;
+    } = {},
+  ) {
     return browserLifecycle(async (...args: Args) => {
       let page: Awaited<ReturnType<typeof getBrowserPage>> | null = null;
       try {
         const command = args.at(-1) instanceof Command ? args.at(-1) as Command : undefined;
+        const validationError = actionOpts.validate?.(command);
+        if (validationError) {
+          emitFailure(validationError, EXIT_CODES.USAGE_ERROR);
+          return;
+        }
         const targetPage = getBrowserTargetId(command);
         const session = getBrowserSession(command);
         const profileSelection = getBrowserProfileSelection(command);
         const windowMode = getBrowserWindowMode(command, 'foreground');
-        page = await getBrowserPage(session, targetPage, profileSelection, { windowMode });
+        const skipStoredTarget = actionOpts.skipStoredTarget?.(command) ?? false;
+        page = await getBrowserPage(session, targetPage, profileSelection, { windowMode, skipStoredTarget });
         await fn(page, ...args);
       } catch (err) {
         if (isJavaScriptDialogMessage(getErrorMessage(err))) emitJavaScriptDialogError(getErrorMessage(err));
@@ -842,11 +856,29 @@ export function registerBrowserCommands(program: Command): Command {
 
   // ── Navigation ──
 
-  addBrowserTabOption(browser.command('open').argument('<url>').description('Open URL in the browser session'))
-    .action(browserAction(async (page, url) => {
+  addBrowserTabOption(
+    browser.command('open')
+      .argument('<url>')
+      .option('--fresh', 'Create a new automation tab instead of reusing an existing one')
+      .description('Open URL in the browser session'),
+  )
+    .action(browserAction(async (page, url, opts: { fresh?: boolean } = {}) => {
+      if (opts.fresh) {
+        if (!url.startsWith('http://') && !url.startsWith('https://')) {
+          throw new Error('Blocked URL scheme -- only http:// and https:// are allowed');
+        }
+        if (!page.newTab || !page.setActivePage) {
+          throw new Error('This browser session does not support opening a fresh tab');
+        }
+        const freshPage = await page.newTab(undefined, { fresh: true });
+        if (!freshPage) {
+          throw new Error('Browser session did not return a page ID for the new tab');
+        }
+        page.setActivePage(freshPage);
+      }
       // Start session-level capture before navigation (catches initial requests)
       const hasSessionCapture = await page.startNetworkCapture?.() ?? false;
-      await page.goto(url);
+      await (opts.fresh ? page.goto(url, { allowStaleRetry: false }) : page.goto(url));
       await page.wait(2);
       // Fallback: inject JS interceptor when session capture is unavailable
       if (!hasSessionCapture) {
@@ -857,6 +889,18 @@ export function registerBrowserCommands(program: Command): Command {
         url: currentUrl,
         ...(page.getActivePage?.() ? { page: page.getActivePage?.() } : {}),
       });
+    }, {
+      validate: (command) => {
+        const cmdOpts = command?.opts() as { fresh?: boolean; tab?: unknown } | undefined;
+        if (cmdOpts?.fresh && (getBrowserTargetId(command) !== undefined || getCommandOption(command, 'tab') !== undefined || cmdOpts.tab !== undefined)) {
+          return {
+            code: 'invalid_args',
+            message: 'Cannot combine --fresh with --tab.',
+          };
+        }
+        return null;
+      },
+      skipStoredTarget: (command) => Boolean((command?.opts() as { fresh?: boolean } | undefined)?.fresh),
     }));
 
   addBrowserTabOption(browser.command('back').description('Go back in browser history'))

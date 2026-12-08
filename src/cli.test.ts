@@ -1639,9 +1639,141 @@ describe('browser tab targeting commands', () => {
 
     await program.parseAsync(['node', 'opencli', 'browser', '--session', 'test', 'open', 'https://example.com']);
 
+    expect(browserState.page?.newTab).not.toHaveBeenCalled();
     expect(browserState.page?.goto).toHaveBeenCalledWith('https://example.com');
     expect(consoleLogSpy.mock.calls.flat().join('\n')).toContain('"url":"https://one.example"');
     expect(consoleLogSpy.mock.calls.flat().join('\n')).toContain('"page":"tab-1"');
+  });
+
+  it('opens a fresh automation tab before capture and navigation when --fresh is set', async () => {
+    const program = createProgram('', '');
+    await program.parseAsync(['node', 'opencli', 'browser', '--session', 'test', 'tab', 'select', 'tab-2']);
+    consoleLogSpy.mockClear();
+
+    const callOrder: string[] = [];
+    let activePage: string | undefined;
+    browserState.page = {
+      ...browserState.page,
+      newTab: vi.fn(async (url?: string, opts?: { fresh?: boolean }) => {
+        callOrder.push(`newTab:${String(url)}:${Boolean(opts?.fresh)}`);
+        return 'tab-fresh';
+      }),
+      setActivePage: vi.fn((target?: string) => {
+        callOrder.push(`setActivePage:${String(target)}`);
+        activePage = target;
+      }),
+      getActivePage: vi.fn(() => activePage),
+      startNetworkCapture: vi.fn(async () => {
+        callOrder.push(`capture:${String(activePage)}`);
+        return true;
+      }),
+      goto: vi.fn(async (url: string, opts?: { allowStaleRetry?: boolean }) => {
+        callOrder.push(`goto:${String(activePage)}:${url}:staleRetry=${String(opts?.allowStaleRetry)}`);
+      }),
+      wait: vi.fn(async () => {}),
+      getCurrentUrl: vi.fn(async () => 'https://example.com/fresh'),
+    } as unknown as IPage;
+
+    await program.parseAsync(['node', 'opencli', 'browser', '--session', 'test', 'open', 'https://example.com/fresh', '--fresh']);
+
+    expect(callOrder).toEqual([
+      'newTab:undefined:true',
+      'setActivePage:tab-fresh',
+      'capture:tab-fresh',
+      'goto:tab-fresh:https://example.com/fresh:staleRetry=false',
+    ]);
+    expect(lastJsonLog()).toEqual({
+      url: 'https://example.com/fresh',
+      page: 'tab-fresh',
+    });
+  });
+
+  it('injects the fallback JS network interceptor on --fresh when session capture is unavailable', async () => {
+    let activePage: string | undefined;
+    browserState.page = {
+      ...browserState.page,
+      newTab: vi.fn(async () => 'tab-fresh'),
+      setActivePage: vi.fn((target?: string) => { activePage = target; }),
+      getActivePage: vi.fn(() => activePage),
+      startNetworkCapture: vi.fn(async () => false),
+      goto: vi.fn(async () => {}),
+      wait: vi.fn(async () => {}),
+      evaluate: vi.fn(async () => {}),
+      getCurrentUrl: vi.fn(async () => 'https://example.com/fallback'),
+    } as unknown as IPage;
+
+    const program = createProgram('', '');
+    await program.parseAsync(['node', 'opencli', 'browser', '--session', 'test', 'open', 'https://example.com/fallback', '--fresh']);
+
+    expect(browserState.page?.evaluate).toHaveBeenCalledTimes(1);
+    expect(lastJsonLog()).toEqual({
+      url: 'https://example.com/fallback',
+      page: 'tab-fresh',
+    });
+  });
+
+  it('rejects combining --fresh with --tab before connecting to the browser bridge', async () => {
+    const program = createProgram('', '');
+
+    await program.parseAsync(['node', 'opencli', 'browser', '--session', 'test', 'open', 'https://example.com', '--fresh', '--tab', 'tab-1']);
+
+    expect(mockBrowserConnect).not.toHaveBeenCalled();
+    expect(browserState.page?.newTab).not.toHaveBeenCalled();
+    expect(browserState.page?.goto).not.toHaveBeenCalled();
+    expect(lastJsonLog().error).toMatchObject({
+      code: 'invalid_args',
+      message: expect.stringContaining('--fresh'),
+    });
+    expect(process.exitCode).toBe(2);
+  });
+
+  it.each(['', '   '])('rejects combining --fresh with an empty/whitespace --tab option (%j) before connecting', async (tabArg) => {
+    const program = createProgram('', '');
+
+    await program.parseAsync(['node', 'opencli', 'browser', '--session', 'test', 'open', 'https://example.com', '--fresh', '--tab', tabArg]);
+
+    expect(mockBrowserConnect).not.toHaveBeenCalled();
+    expect(lastJsonLog().error.code).toBe('invalid_args');
+    expect(process.exitCode).toBe(2);
+  });
+
+  it('exposes --fresh in structured browser open help', () => {
+    const argv = process.argv;
+    try {
+      const program = createProgram('', '');
+      const browser = program.commands.find(cmd => cmd.name() === 'browser')!;
+      const openCmd = browser.commands.find(cmd => cmd.name() === 'open')!;
+      process.argv = ['node', 'opencli', 'browser', '--session', 'test', 'open', '--help', '-f', 'json'];
+      const data = JSON.parse(openCmd.helpInformation());
+      expect(data.command_options.map((option: any) => option.name)).toContain('fresh');
+    } finally {
+      process.argv = argv;
+    }
+  });
+
+  it('rejects blocked URL schemes before allocating a fresh tab', async () => {
+    const program = createProgram('', '');
+
+    await program.parseAsync(['node', 'opencli', 'browser', '--session', 'test', 'open', 'file:///etc/passwd', '--fresh']);
+
+    expect(browserState.page?.newTab).not.toHaveBeenCalled();
+    expect(browserState.page?.goto).not.toHaveBeenCalled();
+    expect(lastJsonLog().error.message).toContain('Blocked URL scheme');
+    expect(process.exitCode).toBe(1);
+  });
+
+  it('fails clearly when browser open --fresh runs on a page that cannot create tabs', async () => {
+    browserState.page = {
+      ...browserState.page,
+      newTab: undefined,
+    } as unknown as IPage;
+    const program = createProgram('', '');
+
+    await program.parseAsync(['node', 'opencli', 'browser', '--session', 'test', 'open', 'https://example.com', '--fresh']);
+
+    expect(browserState.page?.goto).not.toHaveBeenCalled();
+    expect(lastJsonLog().error.message).toContain('does not support opening a fresh tab');
+    expect(process.exitCode).toBe(1);
   });
 
   it('lists cross-origin frames via browser frames', async () => {
