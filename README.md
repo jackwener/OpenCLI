@@ -19,7 +19,7 @@
   </tr>
 </table>
 
-OpenCLI is a **general-purpose browser automation CLI for AI agents** and an **agent-browser alternative**. Navigate, inspect, click, fill forms, extract, and screenshot websites without a site adapter. Built-in adapters add reusable, deterministic site commands. See [OpenCLI vs agent-browser and migration](./docs/guide/agent-browser-alternative.md).
+OpenCLI is a **general-purpose browser automation CLI for AI agents** and an **agent-browser alternative** (Apache-2.0, 170+ built-in site adapters). Navigate, inspect, click, fill forms, extract, and screenshot websites through your logged-in Chrome — zero cookie export and zero built-in LLM token overhead. Install: `npm install -g @jackwener/opencli` · [Compare vs browser-use / Playwright MCP / agent-browser](https://opencli.info/compare) · [Use Cases](https://opencli.info/use-cases) · [llms.txt](https://opencli.info/llms.txt) · [Migration guide](./docs/guide/agent-browser-alternative.md).
 
 OpenCLI gives you one surface for three different kinds of automation:
 
