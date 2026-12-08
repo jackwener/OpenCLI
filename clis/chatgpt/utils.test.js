@@ -1458,8 +1458,77 @@ describe('chatgpt send selectors', () => {
         ]));
         expect(__test__.SEND_BUTTON_SELECTOR).toBe('button[data-testid="send-button"]:not([disabled])');
         expect(__test__.SEND_BUTTON_FALLBACK_SELECTORS).toContain('#composer-submit-button:not([disabled])');
-        expect(__test__.SEND_BUTTON_LABELS).toEqual(expect.arrayContaining(['Send prompt', 'Send message', 'Send', '发送', '发送消息', '发送提示']));
+        expect(__test__.SEND_BUTTON_LABELS).toEqual(expect.arrayContaining(['Send prompt', 'Send message', 'Send', '发送', '发送消息', '发送提示', 'Envoyer']));
         expect(__test__.CLOSE_SIDEBAR_LABELS).toEqual(expect.arrayContaining(['Close sidebar', '关闭边栏']));
+    });
+
+    function createSendDomPage(html) {
+        const dom = new JSDOM(html, { url: 'https://chatgpt.com/', runScripts: 'outside-only' });
+        dom.window.HTMLElement.prototype.scrollIntoView = () => { };
+        dom.window.document.execCommand = () => true;
+        for (const el of dom.window.document.querySelectorAll('div, button')) {
+            el.getBoundingClientRect = () => ({ width: 40, height: 40, left: 0, top: 0, right: 40, bottom: 40 });
+        }
+        const clicked = [];
+        dom.window.document.querySelectorAll('button').forEach((btn) => {
+            btn.addEventListener('click', (e) => {
+                e.preventDefault();
+                clicked.push(btn.getAttribute('aria-label') || btn.getAttribute('data-testid'));
+            });
+        });
+        return {
+            clicked,
+            page: {
+                wait: vi.fn().mockResolvedValue(undefined),
+                nativeClick: vi.fn().mockResolvedValue(undefined),
+                nativeType: vi.fn().mockResolvedValue(undefined),
+                evaluate: vi.fn((script) => Promise.resolve(dom.window.eval(String(script)))),
+            },
+        };
+    }
+
+    it('clicks French aria-label="Envoyer" button without data-testid/id in real JSDOM', async () => {
+        const { clicked, page } = createSendDomPage(`
+            <!doctype html>
+            <form data-chatgpt-composer>
+                <div id="prompt-textarea" class="ProseMirror" contenteditable="true" role="textbox"><p>Bonjour</p></div>
+                <button type="button" aria-label="Ajouter des fichiers et plus encore">+</button>
+                <button type="button" aria-label="Sélectionner le modèle ChatGPT">GPT</button>
+                <button type="button" aria-label="Dicter">Mic</button>
+                <button type="button" aria-label="Envoyer">Up</button>
+            </form>
+        `);
+
+        await expect(sendChatGPTMessage(page, 'Bonjour')).resolves.toBe(true);
+        expect(clicked).toEqual(['Envoyer']);
+    });
+
+    it('falls back to unambiguous explicit button[type="submit"] inside composer form for any locale while excluding stop/voice controls', async () => {
+        const { clicked, page } = createSendDomPage(`
+            <!doctype html>
+            <form data-chatgpt-composer>
+                <div id="prompt-textarea" class="ProseMirror" contenteditable="true" role="textbox"><p>Привет</p></div>
+                <button type="button" aria-label="Прикрепить файл">+</button>
+                <button type="submit" data-testid="voice-button" aria-label="Voice">Mic</button>
+                <button type="submit" aria-label="Отправить">↑</button>
+            </form>
+        `);
+
+        await expect(sendChatGPTMessage(page, 'Привет')).resolves.toBe(true);
+        expect(clicked).toEqual(['Отправить']);
+    });
+
+    it('does not treat a streaming stop button as the send button', async () => {
+        const { clicked, page } = createSendDomPage(`
+            <!doctype html>
+            <form data-chatgpt-composer>
+                <div id="prompt-textarea" class="ProseMirror" contenteditable="true" role="textbox"><p>hello</p></div>
+                <button type="submit" data-testid="stop-button" aria-label="Arrêter la diffusion">Stop</button>
+            </form>
+        `);
+
+        await expect(sendChatGPTMessage(page, 'hello')).resolves.toBe(false);
+        expect(clicked).toEqual([]);
     });
 });
 

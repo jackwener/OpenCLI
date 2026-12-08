@@ -2,8 +2,10 @@ import { Command, InvalidArgumentError } from 'commander';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { getOpenCliCacheDir } from '../config-paths.js';
 import { DEFAULT_BROWSER_CONNECT_TIMEOUT } from '../browser/config.js';
 import { bindTab, BrowserCommandError, sendCommand } from '../browser/daemon-client.js';
+import { fetchDaemonStatus, type DaemonSessionActivity } from '../browser/daemon-transport.js';
 import { buildExtractHtmlJs, runExtractFromHtml } from '../browser/extract.js';
 import { buildFindJs, buildSemanticFindJs, isFindError, type FindError, type FindResult, type SemanticFindOptions } from '../browser/find.js';
 import { buildHtmlTreeJs, type HtmlTreeResult } from '../browser/html-tree.js';
@@ -24,6 +26,7 @@ import type { BrowserDownloadWaitResult, IPage, ScreenshotOptions } from '../typ
 
 
 import { emitHook, type HookContext } from '../hooks.js';
+import { getSessionLeaseKey, parseSessionLeaseKey, type SessionLeaseHolder } from '../session-lease.js';
 import { captureCommandOutput, type CommandOutputCapture, emitFailure, emitResult } from '../command-output.js';
 const BROWSER_TAB_OPTION_DESCRIPTION = 'Target tab/page identity returned by "browser open", "browser tab new", or "browser tab list"';
 const FOLLOW_POLL_MS = 1_000;
@@ -63,6 +66,118 @@ function timestampFromRaw(value: unknown): number {
 function toIsoTimestamp(timestamp: unknown): string | undefined {
   if (typeof timestamp !== 'number' || !Number.isFinite(timestamp) || timestamp <= 0) return undefined;
   return new Date(timestamp).toISOString();
+}
+
+interface ExtensionSessionEntry {
+  session: string;
+  surface: string;
+  kind: string;
+  ownership: string;
+  lifecycle: string;
+  windowRole: string | null;
+  contextId: string;
+  windowId: number;
+  tabs: Array<{ page?: string; url?: string; title?: string; active: boolean }>;
+  lastActivityAt: number | null;
+  idleDeadlineAt: number | null;
+}
+
+function formatLeaseSummary(lease: SessionLeaseHolder | undefined) {
+  if (!lease) return null;
+  return {
+    runId: lease.runId,
+    command: lease.command,
+    pid: lease.pid,
+    startedAt: toIsoTimestamp(lease.startedAt) ?? null,
+    lastSeenAt: toIsoTimestamp(lease.lastSeenAt) ?? null,
+  };
+}
+
+function buildSessionList(opts: {
+  extensionSessions: ExtensionSessionEntry[];
+  sessionLeases?: Array<{ key: string } & SessionLeaseHolder>;
+  sessionActivity?: DaemonSessionActivity[];
+  fallbackContextId?: string;
+  contextFilter?: string;
+  surfaceFilter?: 'browser' | 'adapter';
+}) {
+  const leasesByKey = new Map((opts.sessionLeases ?? []).map((entry) => [entry.key, entry]));
+  const activityByKey = new Map((opts.sessionActivity ?? []).map((entry) => [entry.key, entry]));
+  const seenKeys = new Set<string>();
+
+  const lookupByKeys = <T>(map: Map<string, T>, contextId: string, surface: string, session: string): { key: string; value?: T } => {
+    const primary = getSessionLeaseKey(contextId, surface, session);
+    if (map.has(primary)) return { key: primary, value: map.get(primary) };
+    if (opts.fallbackContextId && opts.fallbackContextId !== contextId) {
+      const secondary = getSessionLeaseKey(opts.fallbackContextId, surface, session);
+      if (map.has(secondary)) return { key: secondary, value: map.get(secondary) };
+    }
+    return { key: primary, value: undefined };
+  };
+
+  const rows = opts.extensionSessions
+    .filter((entry) => !opts.surfaceFilter || entry.surface === opts.surfaceFilter)
+    .map((entry) => {
+      const ctx = entry.contextId || opts.fallbackContextId || 'default';
+      const leaseMatch = lookupByKeys(leasesByKey, ctx, entry.surface, entry.session);
+      const activityMatch = lookupByKeys(activityByKey, ctx, entry.surface, entry.session);
+      seenKeys.add(leaseMatch.key);
+      seenKeys.add(activityMatch.key);
+      const lease = leaseMatch.value;
+      const activity = activityMatch.value;
+      const latestActivityMs = Math.max(
+        entry.lastActivityAt ?? 0,
+        activity?.lastActivityAt ?? 0,
+        lease?.lastSeenAt ?? 0,
+      );
+      return {
+        session: entry.session,
+        surface: entry.surface,
+        kind: entry.kind,
+        ownership: entry.ownership,
+        lifecycle: entry.lifecycle,
+        windowRole: entry.windowRole,
+        contextId: entry.contextId,
+        windowId: entry.windowId,
+        tabs: entry.tabs,
+        pid: lease?.pid ?? activity?.pid ?? null,
+        inFlight: activity?.inFlight ?? false,
+        lastCommand: activity?.command ?? lease?.command ?? null,
+        lastActivityAt: latestActivityMs > 0 ? (toIsoTimestamp(latestActivityMs) ?? null) : null,
+        idleDeadlineAt: toIsoTimestamp(entry.idleDeadlineAt) ?? null,
+        activeLease: formatLeaseSummary(lease),
+      };
+    });
+
+  for (const lease of opts.sessionLeases ?? []) {
+    if (seenKeys.has(lease.key)) continue;
+    const parsed = parseSessionLeaseKey(lease.key);
+    if (!parsed) continue;
+    if (opts.contextFilter && parsed.contextId !== opts.contextFilter) continue;
+    if (opts.surfaceFilter && parsed.surface !== opts.surfaceFilter) continue;
+    const activity = activityByKey.get(lease.key);
+    const latestActivityMs = Math.max(activity?.lastActivityAt ?? 0, lease.lastSeenAt ?? 0);
+    rows.push({
+      session: parsed.session,
+      surface: parsed.surface,
+      kind: 'lease',
+      ownership: 'unknown',
+      lifecycle: 'daemon-lease',
+      windowRole: null,
+      contextId: parsed.contextId,
+      windowId: -1,
+      tabs: [],
+      pid: lease.pid ?? activity?.pid ?? null,
+      inFlight: activity?.inFlight ?? false,
+      lastCommand: activity?.command ?? lease.command,
+      lastActivityAt: latestActivityMs > 0 ? (toIsoTimestamp(latestActivityMs) ?? null) : null,
+      idleDeadlineAt: null,
+      activeLease: formatLeaseSummary(lease),
+    });
+  }
+
+  rows.sort((a, b) => a.surface.localeCompare(b.surface) || a.session.localeCompare(b.session));
+  return rows;
 }
 
 function filterByTimeWindow<T extends { timestamp?: number }>(items: T[], opts: { sinceMs?: number | null; untilMs?: number | null }, now: number = Date.now()): T[] {
@@ -171,7 +286,7 @@ type BrowserTabSummary = {
 };
 
 function getBrowserCacheDir(): string {
-  return process.env.OPENCLI_CACHE_DIR || path.join(os.homedir(), '.opencli', 'cache');
+  return getOpenCliCacheDir();
 }
 
 function getBrowserTargetStatePath(scope: string): string {
@@ -597,6 +712,81 @@ export function registerBrowserCommands(program: Command): Command {
       saveBrowserTargetState(undefined, getBrowserScope(session, contextId));
       emitResult({ unbound: true, session });
     }));
+
+  const browserSession = browser
+    .command('session')
+    .description('Inspect active automation sessions, bound tabs, and process holders');
+
+  browserSession.command('list')
+    .description('List active automation sessions, bound tabs, and active daemon leases')
+    .option('--surface <surface>', 'Filter by surface: browser or adapter')
+    .action(async (opts: { surface?: string }, command: Command) => {
+      try {
+        const rawSurface = opts.surface?.trim();
+        if (rawSurface && rawSurface !== 'browser' && rawSurface !== 'adapter') {
+          emitFailure({
+            code: 'invalid_surface',
+            message: `--surface must be "browser" or "adapter", got "${rawSurface}"`,
+          }, EXIT_CODES.USAGE_ERROR);
+          return;
+        }
+        const surfaceFilter = rawSurface as ('browser' | 'adapter') | undefined;
+        const profileSelection = getBrowserProfileSelection(command);
+        const route = profileRouteParams(profileSelection);
+        const status = await fetchDaemonStatus(route);
+        if (!status) {
+          emitResult({
+            daemonRunning: false,
+            extensionConnected: false,
+            ...(profileSelection?.contextId ? { contextId: profileSelection.contextId } : {}),
+            ...(surfaceFilter ? { surface: surfaceFilter } : {}),
+            sessions: [],
+          });
+          return;
+        }
+
+        let extensionSessions: ExtensionSessionEntry[] = [];
+        let extensionSessionsSupported = true;
+        let extensionHint: string | undefined;
+        if (status.extensionConnected && !status.profileRequired && !status.profileDisconnected) {
+          try {
+            const data = await sendCommand('sessions', route) as { sessions?: ExtensionSessionEntry[] } | undefined;
+            if (Array.isArray(data?.sessions)) extensionSessions = data.sessions;
+          } catch (err) {
+            const code = err instanceof BrowserCommandError ? err.code : undefined;
+            const message = err instanceof Error ? err.message : String(err);
+            if (code === 'session_required' || /session is required|unknown action/i.test(message)) {
+              extensionSessionsSupported = false;
+              extensionHint = 'Browser Bridge extension does not support live session listing yet; showing daemon-tracked leases only. Update the extension for tab-level session details.';
+            } else {
+              throw err;
+            }
+          }
+        }
+
+        const sessions = buildSessionList({
+          extensionSessions,
+          sessionLeases: status.sessionLeases,
+          sessionActivity: status.sessionActivity,
+          fallbackContextId: status.contextId,
+          contextFilter: route.contextId ?? status.contextId,
+          surfaceFilter,
+        });
+
+        emitResult({
+          daemonRunning: true,
+          extensionConnected: status.extensionConnected,
+          ...(!extensionSessionsSupported ? { extensionSessionsSupported: false, hint: extensionHint } : {}),
+          ...(status.contextId ?? profileSelection?.contextId ? { contextId: status.contextId ?? profileSelection?.contextId } : {}),
+          ...(status.profileRequired ? { profileRequired: true } : {}),
+          ...(status.profileDisconnected ? { profileDisconnected: true } : {}),
+          ...(surfaceFilter ? { surface: surfaceFilter } : {}),
+          sessions,
+        });
+      } catch (err) {
+        emitFailure(err);
+      }
+    });
 
   const browserTab = browser
     .command('tab')
@@ -2170,7 +2360,7 @@ export function registerBrowserCommands(program: Command): Command {
 
 
   function addScopeOptions(command: Command, native = false): void {
-    native ||= command.name() === 'chrome';
+    native ||= command.name() === 'chrome' || command.name() === 'session';
     if (!command.commands.length) {
       if (!native) {
         command.option('--session <name>', 'Required page session');

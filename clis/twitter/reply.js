@@ -6,6 +6,7 @@ import { parseTweetUrl, unwrapBrowserResult } from './shared.js';
 import {
     COMPOSER_FILE_INPUT_SELECTOR,
     attachComposerImage,
+    buildTwitterToastClassifierSource,
     downloadRemoteImage,
     resolveImagePath,
 } from './utils.js';
@@ -144,72 +145,43 @@ async function clickReplyButton(page) {
   })()`), 'Twitter reply click');
 }
 
-async function detectReplySent(page) {
+async function detectReplySent(page, targetTweetId = null) {
     const result = requireReplyActionResult(await page.evaluate(`(() => {
         const visible = (el) => !!el && (el.offsetParent !== null || el.getClientRects().length > 0);
-        const statusUrl = (root) => {
-            if (!root || typeof root.querySelectorAll !== 'function') return undefined;
-            const links = Array.from(root.querySelectorAll('a[href*="/status/"]'));
-            for (const link of links) {
-                const href = link.href || link.getAttribute('href') || '';
-                if (!href) continue;
-                try {
-                    const url = new URL(href, window.location.origin);
-                    const hostname = url.hostname.toLowerCase().replace(/^www\\./, '');
-                    if (!['x.com', 'twitter.com', 'mobile.twitter.com'].includes(hostname)) continue;
-                    if (/^\\/([^/]+)\\/status\\/(\\d+)\\/?$/.test(url.pathname)) return url.href;
-                } catch {}
-            }
-            return undefined;
-        };
+        ${buildTwitterToastClassifierSource(targetTweetId)}
         const toasts = Array.from(document.querySelectorAll('[role="alert"], [data-testid="toast"]'))
             .filter((el) => visible(el) && !el.hasAttribute('data-opencli-before-reply-toast'));
-        const successToast = toasts.find((el) => /sent|posted|your post was sent|your tweet was sent/i.test(el.textContent || ''));
-        if (!successToast) return { ok: false };
+        const classified = __twClassifySubmitToasts(toasts);
+        if (classified?.kind !== 'success') return { ok: false };
         return {
             ok: true,
             message: 'Reply posted successfully.',
-            url: statusUrl(successToast)
+            ...(classified.url ? { url: classified.url } : {}),
         };
     })()`), 'Twitter reply success recovery');
     validateReplyStatusUrl(result);
     return result;
 }
 
-async function waitForReplySent(page, text) {
+async function waitForReplySent(page, text, targetTweetId = null) {
     const iterations = Math.ceil(SUBMIT_TIMEOUT_MS / SUBMIT_POLL_MS);
     try {
         const result = requireReplyActionResult(await page.evaluate(`(async () => {
             const visible = (el) => !!el && (el.offsetParent !== null || el.getClientRects().length > 0);
-            const statusUrl = (root) => {
-                if (!root || typeof root.querySelectorAll !== 'function') return undefined;
-                const links = Array.from(root.querySelectorAll('a[href*="/status/"]'));
-                for (const link of links) {
-                    const href = link.href || link.getAttribute('href') || '';
-                    if (!href) continue;
-                    try {
-                        const url = new URL(href, window.location.origin);
-                        const hostname = url.hostname.toLowerCase().replace(/^www\\./, '');
-                        if (!['x.com', 'twitter.com', 'mobile.twitter.com'].includes(hostname)) continue;
-                        if (/^\\/([^/]+)\\/status\\/(\\d+)\\/?$/.test(url.pathname)) return url.href;
-                    } catch {}
-                }
-                return undefined;
-            };
+            ${buildTwitterToastClassifierSource(targetTweetId)}
             for (let i = 0; i < ${JSON.stringify(iterations)}; i++) {
                 await new Promise(r => setTimeout(r, ${JSON.stringify(SUBMIT_POLL_MS)}));
                 const toasts = Array.from(document.querySelectorAll('[role="alert"], [data-testid="toast"]'))
                     .filter((el) => visible(el) && !el.hasAttribute('data-opencli-before-reply-toast'));
-                const successToast = toasts.find((el) => /sent|posted|your post was sent|your tweet was sent/i.test(el.textContent || ''));
-                if (successToast) {
+                const classified = __twClassifySubmitToasts(toasts);
+                if (classified?.kind === 'error') return { ok: false, message: classified.message || 'Reply failed to post.' };
+                if (classified?.kind === 'success') {
                     return {
                         ok: true,
                         message: 'Reply posted successfully.',
-                        url: statusUrl(successToast)
+                        ...(classified.url ? { url: classified.url } : {}),
                     };
                 }
-                const alert = toasts.find((el) => /failed|error|try again|not sent|could not/i.test(el.textContent || ''));
-                if (alert) return { ok: false, message: (alert.textContent || 'Reply failed to post.').trim() };
 
                 // Composer disappearance or text clearing alone can happen after
                 // modal rewrites or failed submits. Require a fresh success toast.
@@ -224,13 +196,13 @@ async function waitForReplySent(page, text) {
         // shows the success toast, report success instead of a false negative.
         if (!isPromiseCollectedError(err)) throw err;
         await page.wait(2);
-        const recovered = await detectReplySent(page);
+        const recovered = await detectReplySent(page, targetTweetId);
         if (recovered?.ok) return recovered;
         throw err;
     }
 }
 
-async function submitReply(page, text) {
+async function submitReply(page, text, targetTweetId = null) {
     const typed = await insertReplyText(page, text);
     if (!typed?.ok) return typed;
     let clicked;
@@ -240,7 +212,7 @@ async function submitReply(page, text) {
         if (!isPromiseCollectedError(err)) throw err;
     }
     if (clicked && !clicked.ok) return clicked;
-    return waitForReplySent(page, text);
+    return waitForReplySent(page, text, targetTweetId);
 }
 
 cli({
@@ -278,6 +250,7 @@ cli({
             // tweet page reply box, but X occasionally leaves that route on the
             // Home timeline behind a loading dialog. openReplyComposer falls
             // back to the target tweet's visible Reply action.
+            const target = parseTweetUrl(kwargs.url);
             const composer = await openReplyComposer(page, kwargs.url);
             if (!composer?.ok) {
                 throw new CommandExecutionError(composer?.message ?? 'Could not open the reply composer.', 'Open the tweet in the browser and check whether the reply box is available.');
@@ -286,7 +259,7 @@ cli({
                 await page.wait({ selector: COMPOSER_FILE_INPUT_SELECTOR, timeout: 20 });
                 await attachComposerImage(page, localImagePath);
             }
-            const result = await submitReply(page, kwargs.text);
+            const result = await submitReply(page, kwargs.text, target.id);
             if (result.unconfirmed) {
                 throw new TimeoutError('twitter reply', SUBMIT_TIMEOUT_MS / 1000, `${result.message} Check the tweet before retrying; the reply may already be live.`);
             }
