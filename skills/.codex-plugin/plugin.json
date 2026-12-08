@@ -1,0 +1,51 @@
+{
+  "name": "opencli",
+  "description": "Agent skills for OpenCLI: drive your logged-in Chrome, discover and run 170+ site adapters, author new adapters, auto-fix broken ones, and route searches.",
+  "author": {
+    "name": "jackwener",
+    "url": "https://opencli.info/"
+  },
+  "homepage": "https://opencli.info/",
+  "repository": "https://github.com/jackwener/OpenCLI",
+  "license": "Apache-2.0",
+  "keywords": [
+    "opencli",
+    "browser-automation",
+    "chrome",
+    "cli",
+    "web-scraping",
+    "adapters",
+    "ai-agents",
+    "coding-agents"
+  ],
+  "skills": [
+    "./opencli-adapter-author",
+    "./opencli-autofix",
+    "./opencli-browser",
+    "./opencli-usage",
+    "./smart-search"
+  ],
+  "interface": {
+    "displayName": "OpenCLI",
+    "shortDescription": "Drive Chrome and 170+ site adapters from your agent",
+    "longDescription": "OpenCLI turns websites and your logged-in Chrome into deterministic command-line interfaces for AI agents. This plugin packages the repository's agent skills so a coding agent can discover and run opencli commands, drive pages with opencli browser (navigate, click, fill, extract, capture network evidence), author new site adapters, repair broken adapters, and route searches to the right source.\n\nInstall the opencli CLI and the Browser Bridge extension first (see the OpenCLI README); the skills call the opencli command on your machine.",
+    "developerName": "jackwener",
+    "category": "Developer Tools",
+    "capabilities": [
+      "Browser automation",
+      "Site adapters",
+      "Adapter authoring",
+      "Adapter auto-repair",
+      "Search routing"
+    ],
+    "websiteURL": "https://opencli.info/",
+    "defaultPrompt": [
+      "What opencli commands are available for Twitter?",
+      "Use opencli browser to check my notifications and summarize them",
+      "Write an opencli adapter for a site's trending page"
+    ],
+    "brandColor": "#00B4D8",
+    "composerIcon": "./assets/logo.png",
+    "logo": "./assets/logo.png"
+  }
+}

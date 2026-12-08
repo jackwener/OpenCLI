@@ -1,0 +1,34 @@
+{
+  "name": "opencli",
+  "owner": {
+    "name": "jackwener",
+    "url": "https://opencli.info/"
+  },
+  "description": "OpenCLI agent skills",
+  "plugins": [
+    {
+      "name": "opencli",
+      "displayName": "OpenCLI",
+      "description": "Agent skills for OpenCLI: drive your logged-in Chrome, discover and run 170+ site adapters, author new adapters, auto-fix broken ones, and route searches.",
+      "source": "./skills",
+      "author": {
+        "name": "jackwener",
+        "url": "https://opencli.info/"
+      },
+      "homepage": "https://opencli.info/",
+      "repository": "https://github.com/jackwener/OpenCLI",
+      "license": "Apache-2.0",
+      "keywords": [
+        "opencli",
+        "browser-automation",
+        "chrome",
+        "cli",
+        "web-scraping",
+        "adapters",
+        "ai-agents",
+        "coding-agents"
+      ],
+      "category": "development"
+    }
+  ]
+}
