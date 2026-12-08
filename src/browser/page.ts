@@ -130,7 +130,22 @@ export class Page extends CDPBasePage {
         // Only settle-retry on target navigation (SPA client-side redirects).
         // Extension/daemon errors are already retried by sendCommandRaw —
         // retrying them here would silently swallow real failures.
-        if (advice.kind !== 'target-navigation') throw err;
+        if (advice.kind !== 'target-navigation') {
+          // A transient "Detached while handling command" (detached_mid_command) can occur
+          // after a successful navigate on newer Chromium (e.g. Chrome 158): the CDP target
+          // gets briefly detached during/after navigation. Navigation already succeeded
+          // (this._page is set), so this stealth/settle eval failure must not abort the
+          // browser open command — subsequent commands will work fine on the now-stable tab.
+          const errCode = err && typeof err === 'object' ? (err as { code?: unknown }).code : undefined;
+          const errMsg = err instanceof Error ? err.message : String(err);
+          if (
+            this._page !== undefined &&
+            (errCode === 'detached_mid_command' || errMsg.includes('Detached'))
+          ) {
+            return;
+          }
+          throw err;
+        }
         try {
           await new Promise((r) => setTimeout(r, advice.delayMs));
           await sendCommand('exec', combinedOpts);
