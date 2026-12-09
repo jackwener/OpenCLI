@@ -445,6 +445,7 @@ describe('background tab isolation', () => {
       registerListeners: vi.fn(),
       registerFrameTracking: vi.fn(),
       hasActiveNetworkCapture: vi.fn(() => false),
+      hasActiveNewDocumentScripts: vi.fn(() => false),
       detach: vi.fn(async () => {}),
       ensureAttached: vi.fn(async () => {}),
       sendCommandInFrameTarget,
@@ -490,6 +491,7 @@ describe('background tab isolation', () => {
       registerListeners: vi.fn(),
       registerFrameTracking: vi.fn(),
       hasActiveNetworkCapture: vi.fn(() => false),
+      hasActiveNewDocumentScripts: vi.fn(() => false),
       detach: vi.fn(async () => {}),
       waitForDownload,
     }));
@@ -526,6 +528,7 @@ describe('background tab isolation', () => {
       registerListeners: vi.fn(),
       registerFrameTracking: vi.fn(),
       hasActiveNetworkCapture: vi.fn(() => false),
+      hasActiveNewDocumentScripts: vi.fn(() => false),
       detach: vi.fn(async () => {}),
       evaluateAsync: vi.fn(async () => 'main-result'),
       evaluateInFrame,
@@ -585,6 +588,7 @@ describe('background tab isolation', () => {
       registerListeners: vi.fn(),
       registerFrameTracking: vi.fn(),
       hasActiveNetworkCapture: vi.fn(() => false),
+      hasActiveNewDocumentScripts: vi.fn(() => false),
       detach: vi.fn(async () => {}),
       evaluateAsync,
       evaluateInFrame: vi.fn(),
@@ -1225,6 +1229,107 @@ describe('background tab isolation', () => {
 
     expect(result.ok).toBe(true);
     expect(detachMock).not.toHaveBeenCalled();
+  });
+
+  it('keeps the debugger attached across navigate when new-document init scripts are armed (#584)', async () => {
+    const { chrome, tabs } = createChromeMock();
+    tabs.push({ id: 20, windowId: 1, url: 'about:blank', status: 'complete', active: true });
+    const onUpdatedListeners: Array<(tabId: number, info: { status?: string; url?: string }, tab: chrome.tabs.Tab) => void> = [];
+    chrome.tabs.onUpdated.addListener = vi.fn((fn) => { onUpdatedListeners.push(fn); });
+    chrome.tabs.onUpdated.removeListener = vi.fn((fn) => {
+      const idx = onUpdatedListeners.indexOf(fn);
+      if (idx >= 0) onUpdatedListeners.splice(idx, 1);
+    });
+    chrome.tabs.update = vi.fn(async (tabId: number, updates: { active?: boolean; url?: string }) => {
+      const tab = tabs.find((entry) => entry.id === tabId);
+      if (!tab) throw new Error(`Unknown tab ${tabId}`);
+      if (updates.active !== undefined) tab.active = updates.active;
+      if (updates.url !== undefined) tab.url = updates.url;
+      tab.status = 'complete';
+      for (const listener of [...onUpdatedListeners]) {
+        listener(tabId, { status: 'complete', url: tab.url }, tab as chrome.tabs.Tab);
+      }
+      return tab;
+    });
+    vi.stubGlobal('chrome', chrome);
+
+    const detachMock = vi.fn(async () => {});
+    vi.doMock('./cdp', () => ({
+      registerListeners: vi.fn(),
+      hasActiveNetworkCapture: vi.fn(() => false),
+      hasActiveNewDocumentScripts: vi.fn(() => true),
+      detach: detachMock,
+    }));
+
+    const mod = await import('./background');
+    mod.__test__.setAutomationWindowId(adapterKey('ctrip'), 1);
+
+    const result = await mod.__test__.handleNavigate(
+      { id: 'init-script-nav', action: 'navigate', url: 'https://flights.ctrip.com/online/list', session: adapterKey('ctrip') },
+      adapterKey('ctrip'),
+    );
+
+    expect(result.ok).toBe(true);
+    expect(detachMock).not.toHaveBeenCalled();
+  });
+
+  it('routes allowlisted Page new-document script CDP commands through executor tracking (#584)', async () => {
+    const { chrome, tabs } = createChromeMock();
+    tabs.push({ id: 30, windowId: 1, url: 'https://flights.ctrip.com/', status: 'complete', active: true });
+    vi.stubGlobal('chrome', chrome);
+
+    const ensureAttachedMock = vi.fn(async () => {});
+    const addScriptMock = vi.fn(async () => ({ identifier: 'script-1' }));
+    const removeScriptMock = vi.fn(async () => ({}));
+    const sendDebuggerMock = vi.fn(async () => ({}));
+    vi.doMock('./cdp', () => ({
+      registerListeners: vi.fn(),
+      registerFrameTracking: vi.fn(),
+      hasActiveNetworkCapture: vi.fn(() => false),
+      hasActiveNewDocumentScripts: vi.fn(() => false),
+      ensureAttached: ensureAttachedMock,
+      addScriptToEvaluateOnNewDocument: addScriptMock,
+      removeScriptToEvaluateOnNewDocument: removeScriptMock,
+      sendDebuggerCommand: sendDebuggerMock,
+      detach: vi.fn(async () => {}),
+    }));
+
+    const mod = await import('./background');
+    mod.__test__.setSession(adapterKey('ctrip'), { windowId: 1, owned: true, preferredTabId: 30 });
+
+    const enableRes = await mod.__test__.handleCommand({
+      id: 'cdp-enable',
+      action: 'cdp',
+      cdpMethod: 'Page.enable',
+      cdpParams: {},
+      session: 'ctrip',
+      surface: 'adapter',
+    });
+    expect(enableRes.ok).toBe(true);
+    expect(sendDebuggerMock).toHaveBeenCalledWith({ tabId: 30 }, 'Page.enable', {}, undefined);
+
+    const addRes = await mod.__test__.handleCommand({
+      id: 'cdp-add',
+      action: 'cdp',
+      cdpMethod: 'Page.addScriptToEvaluateOnNewDocument',
+      cdpParams: { source: '(() => {})();' },
+      session: 'ctrip',
+      surface: 'adapter',
+    });
+    expect(addRes.ok).toBe(true);
+    expect(addRes.data).toEqual({ identifier: 'script-1' });
+    expect(addScriptMock).toHaveBeenCalledWith(30, { source: '(() => {})();' }, undefined);
+
+    const removeRes = await mod.__test__.handleCommand({
+      id: 'cdp-remove',
+      action: 'cdp',
+      cdpMethod: 'Page.removeScriptToEvaluateOnNewDocument',
+      cdpParams: { identifier: 'script-1' },
+      session: 'ctrip',
+      surface: 'adapter',
+    });
+    expect(removeRes.ok).toBe(true);
+    expect(removeScriptMock).toHaveBeenCalledWith(30, { identifier: 'script-1' }, undefined);
   });
 
   it('keeps hash routes distinct when comparing target URLs', async () => {
@@ -2568,6 +2673,7 @@ describe('background tab isolation', () => {
       registerListeners: vi.fn(),
       registerFrameTracking: vi.fn(),
       hasActiveNetworkCapture: vi.fn(() => false),
+      hasActiveNewDocumentScripts: vi.fn(() => false),
       detach: vi.fn(async () => {}),
     }));
 

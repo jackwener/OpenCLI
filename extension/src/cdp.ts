@@ -61,7 +61,15 @@ export type DownloadWaitResult = {
   elapsedMs: number;
 };
 
+type NewDocumentScriptEntry = {
+  cdpIdentifier: string;
+  params: Record<string, unknown>;
+};
+
+const MAX_NEW_DOCUMENT_SCRIPTS_PER_TAB = 16;
 const networkCaptures = new Map<number, NetworkCaptureState>();
+const newDocumentScripts = new Map<number, Map<string, NewDocumentScriptEntry>>();
+let newDocumentScriptSeq = 0;
 
 /**
  * Default deadline for a single chrome.debugger command. chrome.debugger has
@@ -158,6 +166,10 @@ export async function ensureAttached(tabId: number, aggressiveRetry: boolean = f
   // failure during SPA navigation or third-party debugger interference) leaves
   // network-capture-read returning [] even though requests fired.
   const preservedNetworkCapture = networkCaptures.get(tabId);
+  const existingInitScripts = newDocumentScripts.get(tabId);
+  const preservedNewDocumentScripts = existingInitScripts && existingInitScripts.size > 0
+    ? new Map(existingInitScripts)
+    : undefined;
 
   for (let attempt = 1; attempt <= MAX_ATTACH_RETRIES; attempt++) {
     try {
@@ -224,6 +236,31 @@ export async function ensureAttached(tabId: number, aggressiveRetry: boolean = f
     } catch {
       // Leave capture cleared rather than arm a half-attached Network domain;
       // the next start-capture re-arms cleanly.
+    }
+  }
+
+  // Restore armed new-document init scripts (e.g. installInterceptor) that
+  // the forced detach tore down, preserving caller-visible logical IDs across
+  // re-attach so later Page.removeScriptToEvaluateOnNewDocument still matches.
+  if (preservedNewDocumentScripts && preservedNewDocumentScripts.size > 0) {
+    try {
+      await sendDebuggerCommand({ tabId }, 'Page.enable');
+      const restored = new Map<string, NewDocumentScriptEntry>();
+      for (const [logicalId, entry] of preservedNewDocumentScripts) {
+        const added = await sendDebuggerCommand<{ identifier?: string }>(
+          { tabId },
+          'Page.addScriptToEvaluateOnNewDocument',
+          entry.params,
+        );
+        if (typeof added?.identifier === 'string' && added.identifier.length > 0) {
+          restored.set(logicalId, { cdpIdentifier: added.identifier, params: entry.params });
+        }
+      }
+      if (restored.size > 0) {
+        newDocumentScripts.set(tabId, restored);
+      }
+    } catch {
+      // Leave init scripts cleared rather than half-armed.
     }
   }
 }
@@ -815,6 +852,80 @@ export function hasActiveNetworkCapture(tabId: number): boolean {
   return networkCaptures.has(tabId);
 }
 
+export function hasActiveNewDocumentScripts(tabId: number): boolean {
+  return (newDocumentScripts.get(tabId)?.size ?? 0) > 0;
+}
+
+export async function addScriptToEvaluateOnNewDocument(
+  tabId: number,
+  params: Record<string, unknown>,
+  timeoutMs: number = CDP_COMMAND_TIMEOUT_MS,
+): Promise<{ identifier: string }> {
+  if (typeof params.source !== 'string' || params.source.length === 0) {
+    throw new Error('Page.addScriptToEvaluateOnNewDocument requires a non-empty source string');
+  }
+  await sendDebuggerCommand({ tabId }, 'Page.enable', undefined, timeoutMs);
+  const result = await sendDebuggerCommand<{ identifier?: string }>(
+    { tabId },
+    'Page.addScriptToEvaluateOnNewDocument',
+    params,
+    timeoutMs,
+  );
+  const cdpIdentifier = typeof result?.identifier === 'string' && result.identifier.length > 0
+    ? result.identifier
+    : '';
+  if (!cdpIdentifier) {
+    throw new Error('Page.addScriptToEvaluateOnNewDocument returned no identifier');
+  }
+
+  let tabScripts = newDocumentScripts.get(tabId);
+  if (!tabScripts) {
+    tabScripts = new Map();
+    newDocumentScripts.set(tabId, tabScripts);
+  }
+  while (tabScripts.size >= MAX_NEW_DOCUMENT_SCRIPTS_PER_TAB) {
+    const oldest = tabScripts.entries().next().value as [string, NewDocumentScriptEntry] | undefined;
+    if (!oldest) break;
+    tabScripts.delete(oldest[0]);
+    await sendDebuggerCommand(
+      { tabId },
+      'Page.removeScriptToEvaluateOnNewDocument',
+      { identifier: oldest[1].cdpIdentifier },
+      timeoutMs,
+    ).catch(() => {});
+  }
+
+  const logicalId = tabScripts.has(cdpIdentifier)
+    ? `opencli-init-${++newDocumentScriptSeq}`
+    : cdpIdentifier;
+  tabScripts.set(logicalId, { cdpIdentifier, params: { ...params } });
+  return { identifier: logicalId };
+}
+
+export async function removeScriptToEvaluateOnNewDocument(
+  tabId: number,
+  params: Record<string, unknown>,
+  timeoutMs: number = CDP_COMMAND_TIMEOUT_MS,
+): Promise<unknown> {
+  if (typeof params.identifier !== 'string' || params.identifier.length === 0) {
+    throw new Error('Page.removeScriptToEvaluateOnNewDocument requires a non-empty identifier');
+  }
+  const tabScripts = newDocumentScripts.get(tabId);
+  const entry = tabScripts?.get(params.identifier);
+  const cdpIdentifier = entry?.cdpIdentifier ?? params.identifier;
+  const result = await sendDebuggerCommand(
+    { tabId },
+    'Page.removeScriptToEvaluateOnNewDocument',
+    { identifier: cdpIdentifier },
+    timeoutMs,
+  );
+  if (tabScripts) {
+    tabScripts.delete(params.identifier);
+    if (tabScripts.size === 0) newDocumentScripts.delete(tabId);
+  }
+  return result;
+}
+
 function clearFrameTargetsForTab(tabId: number): void {
   for (const [key, targetId] of [...frameTargets.entries()]) {
     if (!key.startsWith(`${tabId}:`)) continue;
@@ -826,6 +937,7 @@ function clearFrameTargetsForTab(tabId: number): void {
 
 export async function detach(tabId: number): Promise<void> {
   clearFrameTargetsForTab(tabId);
+  newDocumentScripts.delete(tabId);
   if (!attached.has(tabId)) return;
   attached.delete(tabId);
   networkCaptures.delete(tabId);
@@ -837,6 +949,7 @@ export function registerListeners(): void {
   chrome.tabs.onRemoved.addListener((tabId) => {
     attached.delete(tabId);
     networkCaptures.delete(tabId);
+    newDocumentScripts.delete(tabId);
     tabFrameContexts.delete(tabId);
     clearFrameTargetsForTab(tabId);
   });
@@ -844,6 +957,7 @@ export function registerListeners(): void {
     if (source.tabId) {
       attached.delete(source.tabId);
       networkCaptures.delete(source.tabId);
+      newDocumentScripts.delete(source.tabId);
       tabFrameContexts.delete(source.tabId);
       clearFrameTargetsForTab(source.tabId);
       return;

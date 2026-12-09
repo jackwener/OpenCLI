@@ -1829,14 +1829,15 @@ async function handleNavigate(cmd: Command, leaseKey: string): Promise<Result> {
   }
 
   // Detach any existing debugger before top-level navigation unless network
-  // capture is already armed on this tab. Otherwise we would clear the capture
-  // state right before the page load we are trying to observe.
+  // capture or new-document init scripts (e.g. installInterceptor) are already
+  // armed on this tab. Otherwise we would clear the capture/init-script state
+  // right before the page load we are trying to observe.
   // Some sites (observed on creator.xiaohongshu.com flows) can invalidate the
   // current inspected target during navigation, which leaves a stale CDP attach
   // state and causes the next Runtime.evaluate to fail with
   // "Inspected target navigated or closed". Resetting here forces a clean
-  // re-attach after navigation when capture is not active.
-  if (!executor.hasActiveNetworkCapture(tabId)) {
+  // re-attach after navigation when no pre-navigation hook is active.
+  if (!executor.hasActiveNetworkCapture(tabId) && !executor.hasActiveNewDocumentScripts(tabId)) {
     await executor.detach(tabId);
   }
 
@@ -2097,7 +2098,10 @@ const CDP_ALLOWLIST = new Set([
   'Input.dispatchMouseEvent',
   'Input.dispatchKeyEvent',
   'Input.insertText',
-  // Page metrics & screenshots
+  // Page metrics, screenshots & new-document init scripts
+  'Page.enable',
+  'Page.addScriptToEvaluateOnNewDocument',
+  'Page.removeScriptToEvaluateOnNewDocument',
   'Page.getLayoutMetrics',
   'Page.captureScreenshot',
   'Page.getFrameTree',
@@ -2124,14 +2128,19 @@ async function handleCdp(cmd: Command, leaseKey: string): Promise<Result> {
       ? params.frameId
       : undefined;
     const routeTargetUrl = typeof params.targetUrl === 'string' ? params.targetUrl : undefined;
+    const strippedParams = stripOpenCliFrameRoutingParams(params, Boolean(routeFrameId));
     const data = routeFrameId
-      ? await executor.sendCommandInFrameTarget(tabId, routeFrameId, cmd.cdpMethod, stripOpenCliFrameRoutingParams(params, true), aggressive, commandCdpTimeoutMs(cmd) ?? 30_000, routeTargetUrl)
-      : await executor.sendDebuggerCommand(
-        { tabId },
-        cmd.cdpMethod,
-        stripOpenCliFrameRoutingParams(params, false),
-        commandCdpTimeoutMs(cmd),
-      );
+      ? await executor.sendCommandInFrameTarget(tabId, routeFrameId, cmd.cdpMethod, strippedParams, aggressive, commandCdpTimeoutMs(cmd) ?? 30_000, routeTargetUrl)
+      : cmd.cdpMethod === 'Page.addScriptToEvaluateOnNewDocument'
+        ? await executor.addScriptToEvaluateOnNewDocument(tabId, strippedParams, commandCdpTimeoutMs(cmd))
+        : cmd.cdpMethod === 'Page.removeScriptToEvaluateOnNewDocument'
+          ? await executor.removeScriptToEvaluateOnNewDocument(tabId, strippedParams, commandCdpTimeoutMs(cmd))
+          : await executor.sendDebuggerCommand(
+            { tabId },
+            cmd.cdpMethod,
+            strippedParams,
+            commandCdpTimeoutMs(cmd),
+          );
     return pageScopedResult(cmd.id, tabId, data);
   } catch (err) {
     return errorResult(cmd.id, err);

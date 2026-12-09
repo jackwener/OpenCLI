@@ -138,7 +138,10 @@ const frameTargetKeys = /* @__PURE__ */ new Map();
 let frameTargetCleanupRegistered = false;
 const CDP_RESPONSE_BODY_CAPTURE_LIMIT = 8 * 1024 * 1024;
 const CDP_REQUEST_BODY_CAPTURE_LIMIT = 1 * 1024 * 1024;
+const MAX_NEW_DOCUMENT_SCRIPTS_PER_TAB = 16;
 const networkCaptures = /* @__PURE__ */ new Map();
+const newDocumentScripts = /* @__PURE__ */ new Map();
+let newDocumentScriptSeq = 0;
 const CDP_COMMAND_TIMEOUT_MS = 6e4;
 const CDP_PROBE_TIMEOUT_MS = 2e3;
 async function sendDebuggerCommand(target, method, params, timeoutMs = CDP_COMMAND_TIMEOUT_MS) {
@@ -190,6 +193,8 @@ async function ensureAttached(tabId, aggressiveRetry = false) {
   const RETRY_DELAY_MS = aggressiveRetry ? 1500 : 500;
   let lastError = "";
   const preservedNetworkCapture = networkCaptures.get(tabId);
+  const existingInitScripts = newDocumentScripts.get(tabId);
+  const preservedNewDocumentScripts = existingInitScripts && existingInitScripts.size > 0 ? new Map(existingInitScripts) : void 0;
   for (let attempt = 1; attempt <= MAX_ATTACH_RETRIES; attempt++) {
     try {
       try {
@@ -238,6 +243,26 @@ async function ensureAttached(tabId, aggressiveRetry = false) {
     try {
       await sendDebuggerCommand({ tabId }, "Network.enable");
       networkCaptures.set(tabId, preservedNetworkCapture);
+    } catch {
+    }
+  }
+  if (preservedNewDocumentScripts && preservedNewDocumentScripts.size > 0) {
+    try {
+      await sendDebuggerCommand({ tabId }, "Page.enable");
+      const restored = /* @__PURE__ */ new Map();
+      for (const [logicalId, entry] of preservedNewDocumentScripts) {
+        const added = await sendDebuggerCommand(
+          { tabId },
+          "Page.addScriptToEvaluateOnNewDocument",
+          entry.params
+        );
+        if (typeof added?.identifier === "string" && added.identifier.length > 0) {
+          restored.set(logicalId, { cdpIdentifier: added.identifier, params: entry.params });
+        }
+      }
+      if (restored.size > 0) {
+        newDocumentScripts.set(tabId, restored);
+      }
     } catch {
     }
   }
@@ -669,6 +694,64 @@ async function readNetworkCapture(tabId, retainIncomplete = false) {
 function hasActiveNetworkCapture(tabId) {
   return networkCaptures.has(tabId);
 }
+function hasActiveNewDocumentScripts(tabId) {
+  return (newDocumentScripts.get(tabId)?.size ?? 0) > 0;
+}
+async function addScriptToEvaluateOnNewDocument(tabId, params, timeoutMs = CDP_COMMAND_TIMEOUT_MS) {
+  if (typeof params.source !== "string" || params.source.length === 0) {
+    throw new Error("Page.addScriptToEvaluateOnNewDocument requires a non-empty source string");
+  }
+  await sendDebuggerCommand({ tabId }, "Page.enable", void 0, timeoutMs);
+  const result = await sendDebuggerCommand(
+    { tabId },
+    "Page.addScriptToEvaluateOnNewDocument",
+    params,
+    timeoutMs
+  );
+  const cdpIdentifier = typeof result?.identifier === "string" && result.identifier.length > 0 ? result.identifier : "";
+  if (!cdpIdentifier) {
+    throw new Error("Page.addScriptToEvaluateOnNewDocument returned no identifier");
+  }
+  let tabScripts = newDocumentScripts.get(tabId);
+  if (!tabScripts) {
+    tabScripts = /* @__PURE__ */ new Map();
+    newDocumentScripts.set(tabId, tabScripts);
+  }
+  while (tabScripts.size >= MAX_NEW_DOCUMENT_SCRIPTS_PER_TAB) {
+    const oldest = tabScripts.entries().next().value;
+    if (!oldest) break;
+    tabScripts.delete(oldest[0]);
+    await sendDebuggerCommand(
+      { tabId },
+      "Page.removeScriptToEvaluateOnNewDocument",
+      { identifier: oldest[1].cdpIdentifier },
+      timeoutMs
+    ).catch(() => {
+    });
+  }
+  const logicalId = tabScripts.has(cdpIdentifier) ? `opencli-init-${++newDocumentScriptSeq}` : cdpIdentifier;
+  tabScripts.set(logicalId, { cdpIdentifier, params: { ...params } });
+  return { identifier: logicalId };
+}
+async function removeScriptToEvaluateOnNewDocument(tabId, params, timeoutMs = CDP_COMMAND_TIMEOUT_MS) {
+  if (typeof params.identifier !== "string" || params.identifier.length === 0) {
+    throw new Error("Page.removeScriptToEvaluateOnNewDocument requires a non-empty identifier");
+  }
+  const tabScripts = newDocumentScripts.get(tabId);
+  const entry = tabScripts?.get(params.identifier);
+  const cdpIdentifier = entry?.cdpIdentifier ?? params.identifier;
+  const result = await sendDebuggerCommand(
+    { tabId },
+    "Page.removeScriptToEvaluateOnNewDocument",
+    { identifier: cdpIdentifier },
+    timeoutMs
+  );
+  if (tabScripts) {
+    tabScripts.delete(params.identifier);
+    if (tabScripts.size === 0) newDocumentScripts.delete(tabId);
+  }
+  return result;
+}
 function clearFrameTargetsForTab(tabId) {
   for (const [key, targetId] of [...frameTargets.entries()]) {
     if (!key.startsWith(`${tabId}:`)) continue;
@@ -680,6 +763,7 @@ function clearFrameTargetsForTab(tabId) {
 }
 async function detach(tabId) {
   clearFrameTargetsForTab(tabId);
+  newDocumentScripts.delete(tabId);
   if (!attached.has(tabId)) return;
   attached.delete(tabId);
   networkCaptures.delete(tabId);
@@ -693,6 +777,7 @@ function registerListeners() {
   chrome.tabs.onRemoved.addListener((tabId) => {
     attached.delete(tabId);
     networkCaptures.delete(tabId);
+    newDocumentScripts.delete(tabId);
     tabFrameContexts.delete(tabId);
     clearFrameTargetsForTab(tabId);
   });
@@ -700,6 +785,7 @@ function registerListeners() {
     if (source.tabId) {
       attached.delete(source.tabId);
       networkCaptures.delete(source.tabId);
+      newDocumentScripts.delete(source.tabId);
       tabFrameContexts.delete(source.tabId);
       clearFrameTargetsForTab(source.tabId);
       return;
@@ -2253,7 +2339,7 @@ async function handleNavigate(cmd, leaseKey) {
   if (beforeTab.status === "complete" && isTargetUrl(beforeTab.url, targetUrl)) {
     return pageScopedResult(cmd.id, tabId, { title: beforeTab.title, url: beforeTab.url, timedOut: false });
   }
-  if (!hasActiveNetworkCapture(tabId)) {
+  if (!hasActiveNetworkCapture(tabId) && !hasActiveNewDocumentScripts(tabId)) {
     await detach(tabId);
   }
   await chrome.tabs.update(tabId, { url: targetUrl });
@@ -2495,7 +2581,10 @@ const CDP_ALLOWLIST = /* @__PURE__ */ new Set([
   "Input.dispatchMouseEvent",
   "Input.dispatchKeyEvent",
   "Input.insertText",
-  // Page metrics & screenshots
+  // Page metrics, screenshots & new-document init scripts
+  "Page.enable",
+  "Page.addScriptToEvaluateOnNewDocument",
+  "Page.removeScriptToEvaluateOnNewDocument",
   "Page.getLayoutMetrics",
   "Page.captureScreenshot",
   "Page.getFrameTree",
@@ -2519,10 +2608,11 @@ async function handleCdp(cmd, leaseKey) {
     const params = cmd.cdpParams ?? {};
     const routeFrameId = typeof params.frameId === "string" && params.sessionId === "target" ? params.frameId : void 0;
     const routeTargetUrl = typeof params.targetUrl === "string" ? params.targetUrl : void 0;
-    const data = routeFrameId ? await sendCommandInFrameTarget(tabId, routeFrameId, cmd.cdpMethod, stripOpenCliFrameRoutingParams(params, true), aggressive, commandCdpTimeoutMs(cmd) ?? 3e4, routeTargetUrl) : await sendDebuggerCommand(
+    const strippedParams = stripOpenCliFrameRoutingParams(params, Boolean(routeFrameId));
+    const data = routeFrameId ? await sendCommandInFrameTarget(tabId, routeFrameId, cmd.cdpMethod, strippedParams, aggressive, commandCdpTimeoutMs(cmd) ?? 3e4, routeTargetUrl) : cmd.cdpMethod === "Page.addScriptToEvaluateOnNewDocument" ? await addScriptToEvaluateOnNewDocument(tabId, strippedParams, commandCdpTimeoutMs(cmd)) : cmd.cdpMethod === "Page.removeScriptToEvaluateOnNewDocument" ? await removeScriptToEvaluateOnNewDocument(tabId, strippedParams, commandCdpTimeoutMs(cmd)) : await sendDebuggerCommand(
       { tabId },
       cmd.cdpMethod,
-      stripOpenCliFrameRoutingParams(params, false),
+      strippedParams,
       commandCdpTimeoutMs(cmd)
     );
     return pageScopedResult(cmd.id, tabId, data);
