@@ -37,7 +37,6 @@ export async function loadSubstackFeed(page, url, limit) {
           .filter(Boolean);
 
         const readMeta = lines.find((line) => /\\b(read|watch|listen)\\b/i.test(line)) || '';
-        if (!readMeta) continue;
 
         const date = lines.find((line) => /^[A-Z]{3}\\s+\\d{1,2}$/i.test(line)) || '';
         const contentLines = lines.filter((line) =>
@@ -52,7 +51,7 @@ export async function loadSubstackFeed(page, url, limit) {
         const metaParts = readMeta.split('∙').map((part) => normalize(part));
         const author = metaParts[0] || '';
         const readTime = metaParts.slice(1).join(' ∙ ') || readMeta;
-        const title = contentLines.length >= 2 ? contentLines[1] : (contentLines[0] || '');
+        const title = contentLines.length >= 2 ? contentLines[1] : (contentLines[0] || linkEl.querySelector('img')?.alt || '');
         const description = contentLines.length >= 3 ? contentLines.slice(2).join(' ') : '';
         if (!title) continue;
 
