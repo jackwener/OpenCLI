@@ -60,10 +60,10 @@ For desktop use, start with **OpenCLIApp**. It bundles the OpenCLI runtime,
 keeps the managed `opencli` command installed, and gives you a system tray UI
 for setup, diagnostics, updates, browser-login keepalive, and Web → Markdown.
 
-**Option A — OpenCLIApp (recommended for macOS / Windows):**
-Download the latest app from <https://opencli.info/download>, install it, then
-open the app once and use the System page to install or repair the `opencli`
-command.
+**Option A — OpenCLIApp (open source in [`app/`](./app), recommended for macOS / Windows):**
+Download the latest app from <https://opencli.info/download> (or build from source in [`app/`](./app)), install it, then
+open the app once to complete the guided setup for the `opencli` command,
+Browser Bridge (Chrome, Edge, Brave, Arc, Chromium), and agent skills.
 
 **Option B — npm global install (CLI-only / CI / servers):**
 OpenCLI requires **Node.js >= 20.18.1** when installed through npm.

@@ -1,0 +1,20 @@
+#!/bin/sh
+set -eu
+
+CLI_PATH="/usr/local/bin/opencli"
+BACKUP_DIR="/Library/Application Support/BrowserBridge/cli-backups"
+SHIM_MARKER="OPENCLIAPP_MANAGED_SHIM"
+LEGACY_SHIM_MARKER="BROWSERBRIDGE_MANAGED_SHIM"
+KEEP_AWAKE_PLIST="/Library/LaunchDaemons/com.opencli.browserbridge.keepawake.plist"
+
+if [ -e "$CLI_PATH" ] && ! grep -qE "$SHIM_MARKER|$LEGACY_SHIM_MARKER" "$CLI_PATH" 2>/dev/null; then
+  mkdir -p "$BACKUP_DIR"
+  BACKUP_PATH="$BACKUP_DIR/opencli.$(date +%s).$$.bak"
+  cp -pP "$CLI_PATH" "$BACKUP_PATH"
+fi
+
+if [ -f "$KEEP_AWAKE_PLIST" ]; then
+  launchctl bootout system "$KEEP_AWAKE_PLIST" 2>/dev/null || true
+fi
+
+exit 0

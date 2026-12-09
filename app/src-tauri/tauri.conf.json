@@ -1,0 +1,81 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "OpenCLIApp",
+  "mainBinaryName": "opencli-app",
+  "version": "0.1.38",
+  "identifier": "com.opencli.browserbridge",
+  "build": {
+    "beforeDevCommand": "npm run dev:web",
+    "devUrl": "http://127.0.0.1:1420",
+    "beforeBuildCommand": "npm run build:web",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "macOSPrivateApi": true,
+    "withGlobalTauri": false,
+    "windows": [
+      {
+        "label": "popover",
+        "title": "OpenCLIApp",
+        "width": 380,
+        "height": 500,
+        "minWidth": 360,
+        "minHeight": 480,
+        "visible": false,
+        "resizable": false,
+        "transparent": true,
+        "decorations": false,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "shadow": false
+      },
+      {
+        "label": "settings",
+        "title": "OpenCLIApp",
+        "width": 980,
+        "height": 680,
+        "minWidth": 860,
+        "minHeight": 600,
+        "visible": false,
+        "titleBarStyle": "Overlay",
+        "hiddenTitle": true,
+        "trafficLightPosition": {
+          "x": 16,
+          "y": 27
+        }
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost https://opencli.info"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["app"],
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico",
+      "icons/icon.png"
+    ],
+    "category": "DeveloperTool",
+    "shortDescription": "OpenCLIApp for OpenCLI",
+    "longDescription": "Menu-bar OpenCLIApp and lifecycle manager for OpenCLI.",
+    "macOS": {
+      "entitlements": "macos/hardened-runtime.entitlements.plist",
+      "infoPlist": "Info.plist"
+    },
+    "resources": {
+      "../.runtime-resources/node_modules": "node_modules",
+      "uninstall.sh": "uninstall.sh"
+    }
+  },
+  "plugins": {
+    "updater": {
+      "endpoints": ["https://opencli.info/download/latest.json"],
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEMxNUU5QkVCQTYxMEQ5NEEKUldSSzJSQ202NXRld2NKVjdnczJ3dm9HR1F5b0JyazhOMmttU2NBUURHWHJ0M2NWM0NESWNQUFQK"
+    }
+  }
+}
