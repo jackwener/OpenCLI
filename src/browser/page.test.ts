@@ -586,4 +586,17 @@ describe('daemon-backed native input visibility', () => {
     await expect(page.nativeKeyPress('Enter')).rejects.toMatchObject({ code: 'COMMAND_EXEC' });
     expect(sendCommandMock.mock.calls.some(([action]) => action === 'cdp')).toBe(false);
   });
+  it('moves the pointer but does not press or release when the click guard rejects', async () => {
+    sendCommandMock.mockImplementation(async (action) => action === 'exec' ? 'visible' : undefined);
+    const page = new Page('guarded-session');
+    const guard = vi.fn(async () => {
+      expect(sendCommandMock.mock.calls.filter(([action]) => action === 'cdp')).toEqual([
+        ['cdp', expect.objectContaining({ cdpParams: { type: 'mouseMoved', x: 1, y: 2 } })],
+      ]);
+      throw new Error('Target changed');
+    });
+    await expect(page.nativeClick(1, 2, guard)).rejects.toThrow('Target changed');
+    expect(guard).toHaveBeenCalledOnce();
+    expect(sendCommandMock.mock.calls.filter(([action]) => action === 'cdp')).toHaveLength(1);
+  });
 });

@@ -1267,13 +1267,14 @@ export abstract class CDPBasePage extends BasePage {
     });
   }
 
-  async nativeClick(x: number, y: number): Promise<void> {
+  async nativeClick(x: number, y: number, beforePress?: () => Promise<void>): Promise<void> {
     await this.assertNativeInputVisible();
     await this.cdp('Input.dispatchMouseEvent', {
       type: 'mouseMoved',
       x,
       y,
     });
+    if (beforePress) await beforePress();
     await this.cdp('Input.dispatchMouseEvent', {
       type: 'mousePressed',
       x,
