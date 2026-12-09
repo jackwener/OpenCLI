@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { JSDOM } from 'jsdom';
 import { getRegistry } from '@jackwener/opencli/registry';
 import { ArgumentError, CommandExecutionError } from '@jackwener/opencli/errors';
 import './safe-send.js';
@@ -7,9 +8,22 @@ const {
   normalizeName,
   hashText,
   assessThreadSafety,
+  assessSendMode,
+  buildSendModeScript,
 } = await import('./safe-send.js').then((m) => m.__test__);
 
-function makeFakePage(probe) {
+function evaluateSendMode(html) {
+  const dom = new JSDOM(html, { url: 'https://www.linkedin.com/messaging/thread/lokesh/', runScripts: 'outside-only' });
+  Object.defineProperty(dom.window.HTMLElement.prototype, 'offsetParent', {
+    configurable: true,
+    get() {
+      return this.dataset.hidden === 'true' ? null : dom.window.document.body;
+    },
+  });
+  try { return dom.window.eval(buildSendModeScript()); } finally { dom.window.close(); }
+}
+
+function makeFakePage(probe, sendMode = { composerFound: true, hasSendButton: true }) {
   let composerText = probe.composerText || '';
   return {
     goto: vi.fn(async () => undefined),
@@ -17,6 +31,7 @@ function makeFakePage(probe) {
     evaluate: vi.fn(async (script) => {
       const text = String(script);
       if (text.includes('__OPENCLI_LINKEDIN_PROBE__')) return probe;
+      if (text.includes('__OPENCLI_LINKEDIN_SEND_MODE__')) return sendMode;
       if (text.includes('__OPENCLI_LINKEDIN_FOCUS_COMPOSER__')) return { ok: true, composerText: '' };
       if (text.includes('__OPENCLI_LINKEDIN_READ_COMPOSER__')) return { ok: true, composerText };
       if (text.includes('__OPENCLI_LINKEDIN_CLICK_SEND__')) return { ok: true, sent: true };
@@ -104,6 +119,43 @@ describe('linkedin safe-send helpers', () => {
   });
 });
 
+describe('linkedin safe-send send-mode detection', () => {
+  const composer = '<div class="msg-form__contenteditable" contenteditable="true" role="textbox" aria-label="Write a message…"></div>';
+
+  it('classifies a visible Send button as Click Send mode', () => {
+    expect(assessSendMode({ composerFound: true, hasSendButton: true })).toEqual({ ok: true, blockReason: 'click_to_send' });
+  });
+
+  it('classifies a composer without a Send button as Enter-to-send mode', () => {
+    expect(assessSendMode({ composerFound: true, hasSendButton: false })).toEqual({ ok: false, blockReason: 'enter_to_send_mode' });
+  });
+
+  it('fails closed when the composer is missing or the probe returned nothing', () => {
+    expect(assessSendMode({ composerFound: false, hasSendButton: true })).toEqual({ ok: false, blockReason: 'composer_not_found' });
+    expect(assessSendMode(undefined)).toEqual({ ok: false, blockReason: 'composer_not_found' });
+  });
+
+  it('sees the Send button in Click Send mode', () => {
+    const result = evaluateSendMode(`<form class="msg-form">${composer}<button class="msg-form__send-button" type="submit" disabled>Send</button></form>`);
+    expect(result).toEqual({ composerFound: true, hasSendButton: true });
+  });
+
+  it('reports no Send button in Enter-to-send mode', () => {
+    const result = evaluateSendMode(`<form class="msg-form">${composer}<p>Press Enter to Send</p><button aria-label="Open send options">…</button></form>`);
+    expect(result).toEqual({ composerFound: true, hasSendButton: false });
+  });
+
+  it('ignores a hidden Send button', () => {
+    const result = evaluateSendMode(`<form class="msg-form">${composer}<button data-hidden="true">Send</button></form>`);
+    expect(result).toEqual({ composerFound: true, hasSendButton: false });
+  });
+
+  it('reports a missing composer', () => {
+    const result = evaluateSendMode('<main><button>Send</button></main>');
+    expect(result).toEqual({ composerFound: false, hasSendButton: true });
+  });
+});
+
 describe('linkedin safe-send command', () => {
 
   it('does not type or send when verification fails', async () => {
@@ -183,5 +235,40 @@ describe('linkedin safe-send command', () => {
     expect(rows[0]).toMatchObject({ status: 'sent', recipient: 'Lokesh Ramesh', reason: 'verified' });
     expect(page.insertText).toHaveBeenCalledWith('both, but starting hands on');
     expect(page.pressKey).not.toHaveBeenCalled();
+  });
+
+  const verifiedProbe = {
+    url: 'https://www.linkedin.com/messaging/thread/lokesh/',
+    headerNames: ['Lokesh Ramesh'],
+    bodyText: 'Lokesh Ramesh\nprovider doc follow ups\nPress Enter to Send',
+    composerFound: true,
+    searchFailure: false,
+  };
+  const sendArgs = {
+    'thread-url': 'https://www.linkedin.com/messaging/thread/lokesh/',
+    'expected-name': 'Lokesh Ramesh',
+    message: 'both, but starting hands on',
+  };
+  const isClickSend = (call) => String(call[0]).includes('__OPENCLI_LINKEDIN_CLICK_SEND__');
+
+  it('blocks before typing when the composer is in Enter-to-send mode', async () => {
+    const command = getRegistry().get('linkedin/safe-send');
+    const page = makeFakePage(verifiedProbe, { composerFound: true, hasSendButton: false });
+
+    const error = await command.func(page, { ...sendArgs, send: true }).catch((e) => e);
+
+    expect(error).toBeInstanceOf(CommandExecutionError);
+    expect(error.message).toContain('enter_to_send_mode');
+    expect(error.hint).toContain('Click Send');
+    expect(page.insertText).not.toHaveBeenCalled();
+    expect(page.evaluate.mock.calls.some(isClickSend)).toBe(false);
+  });
+
+  it('reports Enter-to-send mode in dry-run too, so the dry run predicts the real send', async () => {
+    const command = getRegistry().get('linkedin/safe-send');
+    const page = makeFakePage(verifiedProbe, { composerFound: true, hasSendButton: false });
+
+    await expect(command.func(page, sendArgs)).rejects.toThrow(/enter_to_send_mode/);
+    expect(page.insertText).not.toHaveBeenCalled();
   });
 });
