@@ -42,18 +42,36 @@ cli({
             throw new AuthRequiredError('band.us', 'Not logged in to Band');
         // Install XHR interceptor before any clicks so all get_news responses are captured.
         await page.installInterceptor('get_news');
-        // Wait for the bell button to appear (React hydration) instead of a fixed sleep.
-        let bellReady = false;
-        for (let i = 0; i < 20; i++) {
-            const exists = await page.evaluate(`() => !!document.querySelector('button._btnWidgetIcon')`);
-            if (exists) {
-                bellReady = true;
-                break;
+        // Wait+click in one extension round-trip so the bell cannot disappear
+        // between a CLI poll and the click (Codex locator_wait_for + click).
+        if (typeof page.locatorClick === 'function') {
+            try {
+                await page.locatorClick({ css: 'button._btnWidgetIcon', timeoutMs: 10_000 });
+            } catch (err) {
+                throw selectorError('button._btnWidgetIcon', err instanceof Error ? err.message : 'Notification bell not found. The Band.us UI may have changed.');
             }
-            await page.wait(0.5);
-        }
-        if (!bellReady) {
-            throw selectorError('button._btnWidgetIcon', 'Notification bell not found. The Band.us UI may have changed.');
+        } else {
+            let bellReady = false;
+            for (let i = 0; i < 20; i++) {
+                const exists = await page.evaluate(`() => !!document.querySelector('button._btnWidgetIcon')`);
+                if (exists) {
+                    bellReady = true;
+                    break;
+                }
+                await page.wait(0.5);
+            }
+            if (!bellReady) {
+                throw selectorError('button._btnWidgetIcon', 'Notification bell not found. The Band.us UI may have changed.');
+            }
+            const bellClicked = await page.evaluate(`() => {
+      const el = document.querySelector('button._btnWidgetIcon');
+      if (!el) return false;
+      el.click();
+      return true;
+    }`);
+            if (!bellClicked) {
+                throw selectorError('button._btnWidgetIcon', 'Notification bell disappeared before click. The Band.us UI may have changed.');
+            }
         }
         // Poll until a capture containing result_data.news arrives, up to maxSecs seconds.
         // getInterceptedRequests() clears the array on each call, so captures are accumulated
@@ -72,17 +90,6 @@ cli({
             }
             return captures;
         };
-        // Click the bell. Guard against the element disappearing between the readiness
-        // check and the click (e.g. due to a React re-render) to surface a clear error.
-        const bellClicked = await page.evaluate(`() => {
-      const el = document.querySelector('button._btnWidgetIcon');
-      if (!el) return false;
-      el.click();
-      return true;
-    }`);
-        if (!bellClicked) {
-            throw selectorError('button._btnWidgetIcon', 'Notification bell disappeared before click. The Band.us UI may have changed.');
-        }
         const requests = await waitForOneCapture();
         // Find the get_news response (has result_data.news); get_news_count responses do not.
         const newsReq = requests.find((r) => Array.isArray(r?.result_data?.news));

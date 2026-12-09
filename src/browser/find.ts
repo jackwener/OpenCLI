@@ -74,7 +74,7 @@ export interface FindResult {
 
 export interface FindError {
   error: {
-    code: 'invalid_selector' | 'selector_not_found' | 'semantic_not_found';
+    code: 'invalid_selector' | 'selector_not_found' | 'semantic_not_found' | 'locator_timeout' | 'semantic_ambiguous';
     message: string;
     hint?: string;
   };
@@ -452,4 +452,70 @@ export function buildSemanticFindJs(opts: SemanticFindOptions): string {
 
 export function isFindError(result: unknown): result is FindError {
   return !!result && typeof result === 'object' && 'error' in result;
+}
+
+/**
+ * Like buildSemanticFindJs, but polls until a matching visible element appears
+ * or `timeoutMs` elapses. Codex's playwright_locator_wait_for lives in the
+ * extension; this JS is evaluated there via exec/interact so the wait happens
+ * on the same debugger session as the click, not in the CLI process.
+ */
+export function buildSemanticLocatorWaitJs(
+  opts: SemanticFindOptions & { timeoutMs?: number; requireUnique?: boolean },
+): string {
+  const timeoutMs = Math.max(200, Math.min(opts.timeoutMs ?? 8_000, 120_000));
+  const requireUnique = opts.requireUnique ?? true;
+  const inner = buildSemanticFindJs({ ...opts, limit: opts.limit ?? 6 });
+  return `
+    (async () => {
+      const REQUIRE_UNIQUE = ${JSON.stringify(requireUnique)};
+      const deadline = Date.now() + ${timeoutMs};
+      const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+      let last = null;
+      while (Date.now() < deadline) {
+        last = ${inner};
+        if (last && last.error && last.error.code && last.error.code !== 'semantic_not_found') return last;
+        if (last && !last.error && last.matches_n === 1 && last.entries && last.entries[0] && last.entries[0].visible) {
+          const el = document.querySelector('[data-opencli-ref="' + last.entries[0].ref + '"]');
+          if (el && el.scrollIntoView) el.scrollIntoView({ block: 'center', inline: 'center' });
+          const r = el && el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+          if (r && r.width > 0 && r.height > 0) {
+            last.rect = { x: r.x + r.width / 2, y: r.y + r.height / 2, w: r.width, h: r.height };
+            last.ref = last.entries[0].ref;
+          }
+          return last;
+        }
+        if (last && !last.error && last.matches_n > 1) {
+          if (!REQUIRE_UNIQUE) return last;
+          return {
+            error: {
+              code: 'semantic_ambiguous',
+              message: 'Semantic locator matched ' + last.matches_n + ' elements; write actions require a unique target.',
+              hint: 'Add --name/--label/--text/--testid or use browser find with a narrower locator.',
+            },
+            matches_n: last.matches_n,
+            entries: last.entries,
+          };
+        }
+        await sleep(100);
+      }
+      if (last && last.error && last.error.code && last.error.code !== 'semantic_not_found') return last;
+      if (last && last.matches_n === 1 && last.entries && last.entries[0] && !last.entries[0].visible) {
+        return {
+          error: {
+            code: 'locator_timeout',
+            message: 'Semantic locator matched an element that stayed hidden for ${timeoutMs}ms',
+            hint: 'Scroll it into view, or wait for the UI to finish rendering.',
+          },
+        };
+      }
+      return {
+        error: {
+          code: 'locator_timeout',
+          message: 'Semantic locator did not match a unique visible element within ${timeoutMs}ms',
+          hint: 'Try browser state, --source ax, or relax the semantic locator.',
+        },
+      };
+    })()
+  `;
 }

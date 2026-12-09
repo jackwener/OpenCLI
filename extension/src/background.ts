@@ -12,8 +12,10 @@ import type { Command, Result } from './protocol';
 import { DAEMON_HOST, DAEMON_PORT, DAEMON_WS_URL, DAEMON_PING_URL } from './protocol';
 import { findIdleInteractiveWindow, idlePlaceholderUrl, parkIdleInteractiveTab, consumeIdlePlaceholder } from './idle-container';
 import * as executor from './cdp';
+import { sendDebuggerCommand } from './cdp';
 import * as identity from './identity';
 import { executeWithJournal } from './journal';
+import { cursorOverlayExpression, locatorWaitExpression } from './locator';
 
 let ws: WebSocket | null = null;
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -291,6 +293,13 @@ type WindowMode = 'foreground' | 'background';
 type BrowserSurface = 'browser' | 'adapter';
 type LeaseKind = 'owned' | 'bound';
 
+type BoundTabIdentity = {
+  tabId: number;
+  url: string;
+  title: string;
+  origin: string;
+};
+
 type TargetLease = {
   session: string;
   surface: BrowserSurface;
@@ -301,6 +310,8 @@ type TargetLease = {
   lastActivityAt?: number;
   owned: boolean;
   preferredTabId: number | null;
+  /** Fail-closed snapshot for borrowed tabs (Codex claimTab: tabId+url+title). */
+  bindIdentity?: BoundTabIdentity;
   contextId: BrowserContextId;
   ownership: LeaseOwnership;
   lifecycle: LeaseLifecycle;
@@ -557,6 +568,7 @@ async function persistRuntimeState(): Promise<void> {
       windowId: session.windowId,
       owned: session.owned,
       preferredTabId: session.preferredTabId,
+      ...(session.bindIdentity ? { bindIdentity: session.bindIdentity } : {}),
       contextId: session.contextId,
       ownership: session.ownership,
       lifecycle: session.lifecycle,
@@ -1440,6 +1452,8 @@ async function handleCommand(cmd: Command): Promise<Result> {
         return await handleWaitDownload(cmd);
       case 'frames':
         return await handleFrames(cmd, leaseKey);
+      case 'interact':
+        return await handleInteract(cmd, leaseKey);
       default:
         return { id: cmd.id, ok: false, error: `Unknown action: ${cmd.action}` };
     }
@@ -1495,6 +1509,31 @@ function getUrlOrigin(url: string | undefined): string | null {
     return new URL(url).origin;
   } catch {
     return null;
+  }
+}
+
+/**
+ * Codex claimTab is fail-closed: tabId + title + url snapshot. After bind we
+ * allow same-origin navigation (the agent may click around) but refuse a
+ * recycled tab id that now points at a different origin.
+ */
+function boundIdentityMatches(tab: chrome.tabs.Tab, snap: BoundTabIdentity): boolean {
+  if (typeof tab.id === 'number' && tab.id !== snap.tabId) return false;
+  const liveOrigin = getUrlOrigin(tab.url) ?? '';
+  if (!snap.origin) return true;
+  if (!liveOrigin) return true;
+  return liveOrigin === snap.origin;
+}
+
+function assertBoundTabIdentity(leaseKey: string, session: TargetLease, tab: chrome.tabs.Tab): void {
+  if (!session.owned && session.bindIdentity && !boundIdentityMatches(tab, session.bindIdentity)) {
+    automationSessions.delete(leaseKey);
+    void persistRuntimeState();
+    throw new CommandFailure(
+      'bind_identity_mismatch',
+      `Bound tab for session "${session.session}" no longer matches the snapshot taken at bind (${session.bindIdentity.origin}).`,
+      'Focus the original tab and run "opencli browser bind" again.',
+    );
   }
 }
 
@@ -1574,7 +1613,10 @@ async function resolveTab(tabId: number | undefined, leaseKey: string, initialUr
       const matchesSession = session
         ? (session.preferredTabId !== null ? session.preferredTabId === tabId : tab.windowId === session.windowId)
         : false;
-      if (isDebuggableUrl(tab.url) && matchesSession) return { tabId, tab };
+      if (isDebuggableUrl(tab.url) && matchesSession) {
+        if (session) assertBoundTabIdentity(leaseKey, session, tab);
+        return { tabId, tab };
+      }
       if (session && !session.owned) {
         throw new CommandFailure(
           matchesSession ? 'bound_tab_not_debuggable' : 'bound_tab_mismatch',
@@ -1619,7 +1661,10 @@ async function resolveTab(tabId: number | undefined, leaseKey: string, initialUr
     const session = existingSession;
     try {
       const preferredTab = await chrome.tabs.get(existingPreferredTabId);
-      if (isDebuggableUrl(preferredTab.url)) return { tabId: preferredTab.id!, tab: preferredTab };
+      if (isDebuggableUrl(preferredTab.url)) {
+        assertBoundTabIdentity(leaseKey, session, preferredTab);
+        return { tabId: preferredTab.id!, tab: preferredTab };
+      }
       if (!session.owned) {
         throw new CommandFailure(
           'bound_tab_not_debuggable',
@@ -1904,6 +1949,16 @@ async function handleNavigate(cmd: Command, leaseKey: string): Promise<Result> {
     } catch (moveErr) {
       console.warn(`[opencli] Failed to recover drifted tab: ${moveErr}`);
     }
+  }
+
+  if (postNavigationSession && !postNavigationSession.owned && postNavigationSession.bindIdentity && tab.id !== undefined) {
+    postNavigationSession.bindIdentity = {
+      tabId: tab.id,
+      url: tab.url ?? '',
+      title: tab.title ?? '',
+      origin: getUrlOrigin(tab.url) ?? '',
+    };
+    void persistRuntimeState();
   }
 
   return pageScopedResult(cmd.id, tabId, { title: tab.title, url: tab.url, timedOut });
@@ -2398,6 +2453,10 @@ async function reconcileTargetLeaseRegistry(): Promise<void> {
       if (stored.lifecycle === 'ephemeral' || stored.lifecycle === 'persistent' || stored.lifecycle === 'pinned') {
         setSessionOverride(leaseKey, { lifecycle: stored.lifecycle });
       }
+      if (stored.kind === 'bound' || stored.owned === false) {
+        const snap = stored.bindIdentity;
+        if (snap && !boundIdentityMatches(tab, snap)) continue;
+      }
       const session = makeSession(leaseKey, {
         session: typeof stored.session === 'string' ? stored.session : getSessionFromKey(leaseKey),
         surface: stored.surface === 'adapter' ? 'adapter' : getSurfaceFromKey(leaseKey),
@@ -2405,6 +2464,7 @@ async function reconcileTargetLeaseRegistry(): Promise<void> {
         windowId: tab.windowId,
         owned: stored.owned,
         preferredTabId: tabId,
+        ...(stored.bindIdentity ? { bindIdentity: stored.bindIdentity } : {}),
       });
       const timeout = getIdleTimeout(leaseKey);
       automationSessions.set(leaseKey, {
@@ -2478,6 +2538,12 @@ async function handleBind(cmd: Command, leaseKey: string): Promise<Result> {
     await executor.detach(current.preferredTabId).catch(() => {});
   }
 
+  const bindIdentity: BoundTabIdentity = {
+    tabId: boundTab.id,
+    url: boundTab.url ?? '',
+    title: boundTab.title ?? '',
+    origin: getUrlOrigin(boundTab.url) ?? '',
+  };
   setLeaseSession(leaseKey, {
     session: getSessionFromKey(leaseKey),
     surface: getSurfaceFromKey(leaseKey),
@@ -2485,6 +2551,7 @@ async function handleBind(cmd: Command, leaseKey: string): Promise<Result> {
     windowId: boundTab.windowId,
     owned: false,
     preferredTabId: boundTab.id,
+    bindIdentity,
   });
   resetWindowIdleTimer(leaseKey);
   console.log(`[opencli] Session ${getSessionFromKey(leaseKey)} explicitly bound to tab ${boundTab.id} (${boundTab.url})`);
@@ -2492,6 +2559,105 @@ async function handleBind(cmd: Command, leaseKey: string): Promise<Result> {
     url: boundTab.url,
     title: boundTab.title,
     session: getSessionFromKey(leaseKey),
+    identity: bindIdentity,
+  });
+}
+
+async function handleInteract(cmd: Command, leaseKey: string): Promise<Result> {
+  const locator = cmd.locator;
+  if (!locator || (!locator.css && !locator.role && !locator.name && !locator.label && !locator.text && !locator.testid)) {
+    return { id: cmd.id, ok: false, error: 'interact requires locator.css or a semantic locator field' };
+  }
+  const cmdTabId = await resolveCommandTabId(cmd);
+  const tabId = await resolveTabId(cmdTabId, leaseKey);
+  const cdpBudgetMs = commandCdpTimeoutMs(cmd);
+  const requestedTimeoutMs = typeof cmd.timeoutMs === 'number' && cmd.timeoutMs > 0 ? cmd.timeoutMs : 8_000;
+  const timeoutMs = cdpBudgetMs !== undefined ? Math.min(requestedTimeoutMs, cdpBudgetMs) : requestedTimeoutMs;
+  const waitExpr = locatorWaitExpression(locator, timeoutMs);
+  const aggressive = getSurfaceFromKey(leaseKey) === 'browser';
+  const waited = await executor.evaluateAsync(tabId, waitExpr, aggressive, timeoutMs + 2_000) as {
+    error?: { code?: string; message?: string; hint?: string };
+    matches_n?: number;
+    match_level?: string;
+    rect?: { x: number; y: number; w: number; h: number };
+    tag?: string;
+    visibilityState?: string;
+  };
+  if (waited?.error) {
+    return {
+      id: cmd.id,
+      ok: false,
+      error: waited.error.message ?? 'Locator failed',
+      errorCode: waited.error.code,
+      ...(waited.error.hint ? { errorHint: waited.error.hint } : {}),
+    };
+  }
+  const rect = waited?.rect;
+  if (!rect || typeof rect.x !== 'number' || typeof rect.y !== 'number') {
+    return { id: cmd.id, ok: false, error: 'Locator resolved without a clickable rect', errorCode: 'locator_timeout' };
+  }
+  const op = cmd.op === 'hover' || cmd.op === 'dblclick' || cmd.op === 'resolve' ? cmd.op : 'click';
+  if (op === 'resolve') {
+    return pageScopedResult(cmd.id, tabId, {
+      matches_n: 1,
+      match_level: waited.match_level ?? 'exact',
+      rect,
+      tag: waited.tag,
+    });
+  }
+  const isVisibleDocument = waited.visibilityState === 'visible';
+  if (!isVisibleDocument) {
+    if (!aggressive && op === 'click') {
+      const clicked = await executor.evaluateAsync(
+        tabId,
+        '(() => { const el = window.__resolved; if (!el || typeof el.click !== "function") return false; el.click(); return true; })()',
+        false,
+        2_000,
+      );
+      if (clicked) {
+        return pageScopedResult(cmd.id, tabId, {
+          clicked: true,
+          matches_n: 1,
+          match_level: waited.match_level ?? 'exact',
+          click_method: 'js',
+          rect,
+        });
+      }
+    }
+    return {
+      id: cmd.id,
+      ok: false,
+      errorCode: 'native_input_hidden',
+      error: 'Native input requires a visible browser page; input was not dispatched.',
+      errorHint: 'Select the target tab and restore/uncover its browser window, then retry.',
+    };
+  }
+  if (cmd.windowMode === 'foreground') {
+    await executor.evaluateAsync(tabId, cursorOverlayExpression(rect.x, rect.y), aggressive, 2_000).catch(() => undefined);
+  }
+  await executor.ensureAttached(tabId, aggressive);
+  const target = { tabId };
+  await sendDebuggerCommand(target, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: rect.x, y: rect.y });
+  if (op === 'hover') {
+    return pageScopedResult(cmd.id, tabId, {
+      hovered: true,
+      matches_n: 1,
+      match_level: waited.match_level ?? 'exact',
+      click_method: 'cdp',
+      rect,
+    });
+  }
+  const clicks = op === 'dblclick' ? 2 : 1;
+  for (let n = 1; n <= clicks; n++) {
+    await sendDebuggerCommand(target, 'Input.dispatchMouseEvent', { type: 'mousePressed', x: rect.x, y: rect.y, button: 'left', clickCount: n });
+    await sendDebuggerCommand(target, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x: rect.x, y: rect.y, button: 'left', clickCount: n });
+  }
+  return pageScopedResult(cmd.id, tabId, {
+    clicked: true,
+    matches_n: 1,
+    match_level: waited.match_level ?? 'exact',
+    click_method: 'cdp',
+    rect,
   });
 }
 
@@ -2501,6 +2667,8 @@ export const __test__ = {
   isTargetUrl,
   handleTabs,
   handleBind,
+  handleInteract,
+  boundIdentityMatches,
   handleListSessions,
   resolveTabId,
   resetWindowIdleTimer,
