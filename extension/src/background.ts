@@ -1876,16 +1876,24 @@ async function handleNavigate(cmd: Command, leaseKey: string): Promise<Result> {
   // Detach any existing debugger before top-level navigation unless network
   // capture is already armed on this tab. Otherwise we would clear the capture
   // state right before the page load we are trying to observe.
-  // Some sites (observed on creator.xiaohongshu.com flows) can invalidate the
-  // current inspected target during navigation, which leaves a stale CDP attach
-  // state and causes the next Runtime.evaluate to fail with
-  // "Inspected target navigated or closed". Resetting here forces a clean
-  // re-attach after navigation when capture is not active.
-  if (!executor.hasActiveNetworkCapture(tabId)) {
-    await executor.detach(tabId);
+  // The detach is deferred until the navigation settles rather than done up
+  // front: the outgoing document's `beforeunload` handler raises Chrome's
+  // leave-confirmation dialog exactly when the navigation starts, and only a
+  // live CDP session with Page.enable can accept it
+  // (Page.javascriptDialogOpening -> Page.handleJavaScriptDialog in cdp.ts).
+  // Detaching first left the dialog unanswered, so the tab sat on it until the
+  // 15s navigate timeout and later commands hung on the blocked page.
+  // Releasing afterwards still forces the clean re-attach the old up-front
+  // detach was there for: some sites (observed on creator.xiaohongshu.com
+  // flows) keep a stale attach state across navigation and the next
+  // Runtime.evaluate fails with "Inspected target navigated or closed".
+  const releaseAfterNavigation = !executor.hasActiveNetworkCapture(tabId);
+  try {
+    await chrome.tabs.update(tabId, { url: targetUrl });
+  } catch (err) {
+    if (releaseAfterNavigation) await executor.detach(tabId).catch(() => {});
+    throw err;
   }
-
-  await chrome.tabs.update(tabId, { url: targetUrl });
 
   // Wait until navigation completes. Resolve when status is 'complete' AND either:
   // - the URL matches the target (handles same-URL / canonicalized navigations), OR
@@ -1934,6 +1942,13 @@ async function handleNavigate(cmd: Command, leaseKey: string): Promise<Result> {
       finish();
     }, 15000);
   });
+
+  // Navigation is settled (or timed out): release the session we held open for
+  // the dialog window above. Capture may have been armed while the load ran, so
+  // re-check before tearing it down.
+  if (releaseAfterNavigation && !executor.hasActiveNetworkCapture(tabId)) {
+    await executor.detach(tabId).catch(() => {});
+  }
 
   let tab = await chrome.tabs.get(tabId);
 

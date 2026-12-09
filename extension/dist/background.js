@@ -231,6 +231,10 @@ async function ensureAttached(tabId, aggressiveRetry = false) {
   }
   attached.add(tabId);
   try {
+    await sendDebuggerCommand({ tabId }, "Page.enable");
+  } catch {
+  }
+  try {
     await sendDebuggerCommand({ tabId }, "Runtime.enable");
   } catch {
   }
@@ -714,6 +718,11 @@ function registerListeners() {
   chrome.debugger.onEvent.addListener(async (source, method, params) => {
     const tabId = source.tabId;
     if (!tabId) return;
+    if (method === "Page.javascriptDialogOpening" && params?.type === "beforeunload" && attached.has(tabId)) {
+      await sendDebuggerCommand({ tabId }, "Page.handleJavaScriptDialog", { accept: true }).catch(() => {
+      });
+      return;
+    }
     const state = networkCaptures.get(tabId);
     if (!state) return;
     const eventParams = params;
@@ -2437,10 +2446,14 @@ async function handleNavigate(cmd, leaseKey) {
   if (beforeTab.status === "complete" && isTargetUrl(beforeTab.url, targetUrl)) {
     return pageScopedResult(cmd.id, tabId, { title: beforeTab.title, url: beforeTab.url, timedOut: false });
   }
-  if (!hasActiveNetworkCapture(tabId)) {
-    await detach(tabId);
+  const releaseAfterNavigation = !hasActiveNetworkCapture(tabId);
+  try {
+    await chrome.tabs.update(tabId, { url: targetUrl });
+  } catch (err) {
+    if (releaseAfterNavigation) await detach(tabId).catch(() => {
+    });
+    throw err;
   }
-  await chrome.tabs.update(tabId, { url: targetUrl });
   let timedOut = false;
   await new Promise((resolve) => {
     let settled = false;
@@ -2479,6 +2492,10 @@ async function handleNavigate(cmd, leaseKey) {
       finish();
     }, 15e3);
   });
+  if (releaseAfterNavigation && !hasActiveNetworkCapture(tabId)) {
+    await detach(tabId).catch(() => {
+    });
+  }
   let tab = await chrome.tabs.get(tabId);
   const postNavigationSession = automationSessions.get(leaseKey);
   if (postNavigationSession && tab.windowId !== postNavigationSession.windowId) {
