@@ -2946,4 +2946,140 @@ describe('background tab isolation', () => {
     const leftover = (await chrome.storage.local.get(REGISTRY_KEY) as any)[REGISTRY_KEY];
     expect(leftover).toBeUndefined();
   });
+
+  it('reuses an existing normal window with inactive tabs and no tab groups when tabPlacement is existing-window', async () => {
+    const { chrome } = createChromeMock();
+    Object.assign(chrome.windows, {
+      getAll: vi.fn(async () => [{ id: 1, type: 'normal', focused: true, state: 'normal' }]),
+    });
+    vi.stubGlobal('chrome', chrome);
+
+    const mod = await import('./background');
+    const created = await mod.__test__.handleCommand({
+      id: 'bg-new-1',
+      action: 'tabs',
+      op: 'new',
+      session: 'bg-existing',
+      url: 'https://example.com/a',
+      windowMode: 'background',
+      tabPlacement: 'existing-window',
+    });
+
+    expect(created.ok).toBe(true);
+    expect(chrome.windows.create).not.toHaveBeenCalled();
+    expect(chrome.tabs.group).not.toHaveBeenCalled();
+    expect(chrome.tabs.create).toHaveBeenCalledWith(expect.objectContaining({
+      windowId: 1,
+      url: 'https://example.com/a',
+      active: false,
+    }));
+
+    const second = await mod.__test__.handleCommand({
+      id: 'bg-new-2',
+      action: 'tabs',
+      op: 'new',
+      session: 'bg-existing',
+      url: 'https://example.com/b',
+      windowMode: 'background',
+      tabPlacement: 'existing-window',
+    });
+    expect(second.ok).toBe(true);
+    expect(chrome.tabs.group).not.toHaveBeenCalled();
+
+    // Selecting tab 0 updates logical target without activating the Chrome tab
+    chrome.tabs.update.mockClear();
+    const selected = await mod.__test__.handleCommand({
+      id: 'bg-select',
+      action: 'tabs',
+      op: 'select',
+      session: 'bg-existing',
+      index: 0,
+      tabPlacement: 'existing-window',
+    });
+    expect(selected.ok).toBe(true);
+    expect(chrome.tabs.update).not.toHaveBeenCalled();
+
+    // Closing the lease removes only its owned tabs and never touches user tab 1
+    const closed = await mod.__test__.handleCommand({
+      id: 'bg-close',
+      action: 'close-owned-tab',
+      session: 'bg-existing',
+      tabPlacement: 'existing-window',
+    });
+    expect(closed).toMatchObject({ ok: true, data: { tabCleanup: 'closed-owned-tab' } });
+    expect(chrome.tabs.remove).not.toHaveBeenCalledWith(1);
+  });
+
+  it('refuses to close a user page by identity in existing-window placement', async () => {
+    const { chrome } = createChromeMock();
+    Object.assign(chrome.windows, {
+      getAll: vi.fn(async () => [{ id: 1, type: 'normal', focused: true, state: 'normal' }]),
+    });
+    vi.stubGlobal('chrome', chrome);
+
+    const mod = await import('./background');
+    const created = await mod.__test__.handleCommand({
+      id: 'bg-new-owned',
+      action: 'tabs',
+      op: 'new',
+      session: 'bg-existing-close',
+      url: 'https://example.com/owned',
+      windowMode: 'background',
+      tabPlacement: 'existing-window',
+    });
+    expect(created.ok).toBe(true);
+
+    // Tab 1 is the user's page in the same borrowed window; the lease owns only
+    // the tab it created, so page identity alone must not authorize a close.
+    const result = await mod.__test__.handleTabs(
+      { id: 'bg-close-user', action: 'tabs', op: 'close', session: 'bg-existing-close', page: 'target-1' },
+      browserKey('bg-existing-close'),
+    );
+    expect(result).toMatchObject({ ok: false });
+    expect(chrome.tabs.remove).not.toHaveBeenCalledWith(1);
+  });
+
+  it('restores existing-window placement on reconcile without grouping a user window', async () => {
+    const { chrome, tabs } = createChromeMock();
+    tabs.push({ id: 70, windowId: 7, url: 'https://owned.example/a', title: 'owned', active: false, status: 'complete', groupId: -1 });
+    vi.stubGlobal('chrome', chrome);
+    await chrome.storage.session.set({
+      [REGISTRY_KEY]: {
+        version: 2,
+        contextId: 'user-default',
+        ownedContainers: {
+          interactive: { windowId: null, groupIds: [] },
+          automation: { windowId: null },
+        },
+        leases: {
+          [browserKey('bg-existing-restore')]: {
+            session: 'bg-existing-restore',
+            surface: 'browser',
+            kind: 'owned',
+            windowId: 7,
+            owned: true,
+            preferredTabId: 70,
+            tabPlacement: 'existing-window',
+            ownedTabIds: [70],
+            contextId: 'user-default',
+            ownership: 'owned',
+            lifecycle: 'persistent',
+            windowRole: 'interactive',
+            idleDeadlineAt: Date.now() + 600_000,
+            updatedAt: Date.now(),
+          },
+        },
+      },
+    });
+
+    const mod = await import('./background');
+    await mod.__test__.reconcileTargetLeaseRegistry();
+
+    const session = mod.__test__.getSession(browserKey('bg-existing-restore'));
+    expect(session?.tabPlacement).toBe('existing-window');
+    expect(session?.ownedTabIds).toEqual([70]);
+    expect(session?.windowId).toBe(7);
+    expect(chrome.tabs.group).not.toHaveBeenCalled();
+    expect(chrome.windows.create).not.toHaveBeenCalled();
+  });
 });
