@@ -7,7 +7,7 @@ import { DEFAULT_BROWSER_CONNECT_TIMEOUT } from '../browser/config.js';
 import { bindTab, BrowserCommandError, sendCommand } from '../browser/daemon-client.js';
 import { fetchDaemonStatus, type DaemonSessionActivity } from '../browser/daemon-transport.js';
 import { buildExtractHtmlJs, runExtractFromHtml } from '../browser/extract.js';
-import { buildFindJs, buildSemanticFindJs, isFindError, type FindError, type FindResult, type SemanticFindOptions } from '../browser/find.js';
+import { buildFindJs, buildSemanticFindJs, buildSemanticLocatorWaitJs, isFindError, type FindError, type FindResult, type SemanticFindOptions } from '../browser/find.js';
 import { buildHtmlTreeJs, type HtmlTreeResult } from '../browser/html-tree.js';
 import { DEFAULT_TTL_MS, findEntry, loadNetworkCache, saveNetworkCache, type CachedNetworkEntry } from '../browser/network-cache.js';
 import { NETWORK_INTERCEPTOR_JS } from '../browser/network-interceptor.js';
@@ -1077,7 +1077,12 @@ export function registerBrowserCommands(program: Command): Command {
     locator: SemanticFindOptions,
     mode: 'read' | 'write',
   ): Promise<string | { target: string; total_matches?: number } | { error: { code: string; message: string; hint?: string; matches_n?: number; entries?: FindResult['entries'] } }> => {
-    const result = await page.evaluate(buildSemanticFindJs({ ...locator, limit: 6 })) as FindResult | FindError;
+    const result = await page.evaluate(buildSemanticLocatorWaitJs({
+      ...locator,
+      limit: 6,
+      timeoutMs: 8_000,
+      requireUnique: mode === 'write',
+    })) as FindResult | FindError;
     if (isFindError(result)) return result;
     if (mode === 'write' && result.matches_n !== 1) {
       return {
@@ -1551,6 +1556,18 @@ export function registerBrowserCommands(program: Command): Command {
       .description('Click element — JSON envelope {clicked, target, matches_n}'),
   )
     .action(browserAction(async (page, target, opts) => {
+      const locator = semanticLocatorFromOptions(opts ?? {});
+      if (locator && (target == null || String(target).trim() === '') && opts?.nth == null && typeof page.locatorClick === 'function') {
+        const { matches_n, match_level, click_method } = await page.locatorClick(locator);
+        emitResult({
+          clicked: true,
+          locator,
+          matches_n,
+          match_level,
+          ...(click_method && { click_method }),
+        });
+        return;
+      }
       const resolvedTarget = await resolveExplicitOrSemanticTarget(page, target, opts ?? {}, 'write');
       if (typeof resolvedTarget !== 'string' && 'error' in resolvedTarget) {
         emitFailure(resolvedTarget.error, EXIT_CODES.USAGE_ERROR);
