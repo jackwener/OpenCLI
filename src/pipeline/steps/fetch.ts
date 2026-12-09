@@ -9,6 +9,8 @@ import { render, type RenderContext } from '../template.js';
 
 import { isRecord, mapConcurrent } from '../../utils.js';
 
+const DEFAULT_FETCH_TIMEOUT_SECONDS = 30;
+
 interface FetchRequest {
   url: string;
   method: string;
@@ -68,10 +70,21 @@ function prepareRequest(
 }
 
 /** Single URL fetch helper. Browser fetchJson accepts JSON values, Node accepts bytes. */
-async function fetchSingle(page: IPage | null, request: FetchRequest): Promise<unknown> {
+async function fetchSingle(page: IPage | null, request: FetchRequest, timeoutMs: number): Promise<unknown> {
   const { url, method, headers, body } = request;
   if (page === null) {
-    const resp = await fetch(url, { method, headers, ...(body !== undefined ? { body } : {}) });
+    // Without a signal a server that accepts the connection and never answers hangs the command.
+    const resp = await fetch(url, {
+      method,
+      headers,
+      ...(body !== undefined ? { body } : {}),
+      signal: AbortSignal.timeout(timeoutMs),
+    }).catch((error: unknown) => {
+      if (error instanceof Error && error.name === 'TimeoutError') {
+        throw new CliError('FETCH_ERROR', `No response from ${url} after ${timeoutMs / 1000}s`);
+      }
+      throw error;
+    });
     if (!resp.ok) {
       throw new CliError('FETCH_ERROR', `HTTP ${resp.status} ${resp.statusText} from ${url}`);
     }
@@ -140,6 +153,11 @@ export async function stepFetch(page: IPage | null, params: unknown, data: unkno
   }
 
   // Explicit batching also supports fixed endpoints with per-item JSON bodies.
+  const timeoutSeconds = paramObject.timeout ?? DEFAULT_FETCH_TIMEOUT_SECONDS;
+  if (typeof timeoutSeconds !== 'number' || !(timeoutSeconds > 0)) {
+    throw new ArgumentError('Fetch timeout must be a positive number of seconds.');
+  }
+  const timeoutMs = timeoutSeconds * 1000;
   const forEach = paramObject.forEach ?? urlTemplate.includes('item');
   if (Array.isArray(data) && forEach) {
     const concurrency = typeof paramObject.concurrency === 'number' ? paramObject.concurrency : 5;
@@ -166,7 +184,7 @@ export async function stepFetch(page: IPage | null, params: unknown, data: unkno
     // Non-browser: use concurrent pool (already optimized)
     return mapConcurrent(requests, concurrency, async (request) => {
       try {
-        return await fetchSingle(null, request);
+        return await fetchSingle(null, request, timeoutMs);
       } catch (error) {
         const message = getErrorMessage(error);
         log.warn(`Batch fetch failed for ${request.url}: ${message}`);
@@ -174,5 +192,5 @@ export async function stepFetch(page: IPage | null, params: unknown, data: unkno
       }
     });
   }
-  return fetchSingle(page, prepareRequest(urlTemplate, method, paramObject, { args, data }));
+  return fetchSingle(page, prepareRequest(urlTemplate, method, paramObject, { args, data }), timeoutMs);
 }
