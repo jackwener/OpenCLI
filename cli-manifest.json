@@ -5368,6 +5368,34 @@
   },
   {
     "site": "chatgpt",
+    "name": "archive",
+    "description": "Archive a ChatGPT conversation by exact ID or URL",
+    "access": "write",
+    "domain": "chatgpt.com",
+    "strategy": "cookie",
+    "browser": true,
+    "args": [
+      {
+        "name": "id",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "Conversation ID or full https://chatgpt.com conversation URL, including project URLs"
+      }
+    ],
+    "columns": [
+      "Id",
+      "Archived",
+      "Url"
+    ],
+    "type": "js",
+    "modulePath": "chatgpt/archive.js",
+    "sourceFile": "chatgpt/archive.js",
+    "navigateBefore": false,
+    "siteSession": "persistent"
+  },
+  {
+    "site": "chatgpt",
     "name": "ask",
     "description": "Send a prompt to ChatGPT web and wait for the response",
     "access": "write",
@@ -5928,6 +5956,41 @@
     "type": "js",
     "modulePath": "chatgpt/read.js",
     "sourceFile": "chatgpt/read.js",
+    "navigateBefore": false,
+    "siteSession": "persistent"
+  },
+  {
+    "site": "chatgpt",
+    "name": "rename",
+    "description": "Rename a ChatGPT conversation by exact ID or URL",
+    "access": "write",
+    "domain": "chatgpt.com",
+    "strategy": "cookie",
+    "browser": true,
+    "args": [
+      {
+        "name": "id",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "Conversation ID or full https://chatgpt.com conversation URL, including project URLs"
+      },
+      {
+        "name": "title",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "New conversation title"
+      }
+    ],
+    "columns": [
+      "Id",
+      "Title",
+      "Url"
+    ],
+    "type": "js",
+    "modulePath": "chatgpt/rename.js",
+    "sourceFile": "chatgpt/rename.js",
     "navigateBefore": false,
     "siteSession": "persistent"
   },
