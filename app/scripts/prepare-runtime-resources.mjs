@@ -266,17 +266,24 @@ async function extractNodeBinaryFromArchive(archivePath, nodeVersion, spec, dest
       throw new Error(`tar failed extracting ${memberPath}`);
     }
   } else if (process.platform === 'win32') {
-    const ps = runCommand(
-      'powershell',
-      [
-        '-NoProfile',
-        '-Command',
-        `Expand-Archive -LiteralPath '${archivePath.replace(/'/g, "''")}' -DestinationPath '${extractDir.replace(/'/g, "''")}' -Force`,
-      ],
-      runtimeRoot,
-    );
-    if (ps.status !== 0) {
-      throw new Error(`Expand-Archive failed extracting ${archivePath}`);
+    // Prefer Windows' built-in bsdtar (extracts only node.exe, avoids PowerShell 5.1/7
+    // Microsoft.PowerShell.Archive module overload conflicts on GitHub Actions runners).
+    const tarRes = runCommand('tar', ['-xf', archivePath, '-C', extractDir, memberPath], runtimeRoot);
+    if (tarRes.status !== 0) {
+      await fs.rm(extractDir, { force: true, recursive: true });
+      await fs.mkdir(extractDir, { recursive: true });
+      const ps = runCommand(
+        'powershell',
+        [
+          '-NoProfile',
+          '-Command',
+          `Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::ExtractToDirectory('${archivePath.replace(/'/g, "''")}', '${extractDir.replace(/'/g, "''")}')`,
+        ],
+        runtimeRoot,
+      );
+      if (ps.status !== 0) {
+        throw new Error(`Zip extraction failed for ${archivePath}`);
+      }
     }
   } else {
     const res = runCommand('unzip', ['-q', '-o', archivePath, memberPath, '-d', extractDir], runtimeRoot);

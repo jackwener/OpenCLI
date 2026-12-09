@@ -15,11 +15,15 @@
 //!   `windowMode`, `closeOwnedTab`) under the app support directory.
 
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+#[cfg(not(windows))]
+use std::collections::HashMap;
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+#[cfg(not(windows))]
 use std::sync::{Mutex, OnceLock};
+#[cfg(not(windows))]
 use std::time::SystemTime;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -193,9 +197,11 @@ const SUPPORTED_BROWSERS: &[BrowserDescriptor] = &[
     },
 ];
 
+#[cfg(not(windows))]
 static VERSION_CACHE: OnceLock<Mutex<HashMap<PathBuf, (Option<SystemTime>, Option<String>)>>> =
     OnceLock::new();
 
+#[cfg(not(windows))]
 fn version_cache() -> &'static Mutex<HashMap<PathBuf, (Option<SystemTime>, Option<String>)>> {
     VERSION_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
@@ -472,6 +478,7 @@ pub fn detect_supported_browsers(
 
             #[cfg(windows)]
             {
+                let _ = home;
                 let mut found_win = None;
                 for base in &windows_bases {
                     for rel in desc.windows_rel_paths {
