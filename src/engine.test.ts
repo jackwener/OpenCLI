@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { discoverClis, discoverPlugins, ensureUserCliCompatShims, ensureUserAdapters, PLUGINS_DIR } from './discovery.js';
+import { discoverClis, discoverClisWithOptions, discoverPlugins, ensureUserCliCompatShims, ensureUserAdapters, PLUGINS_DIR } from './discovery.js';
 import { executeCommand } from './execution.js';
 import { getRegistry, cli, Strategy } from './registry.js';
 import { clearAllHooks, onAfterExecute } from './hooks.js';
@@ -423,6 +423,50 @@ cli({
       await expect(executeCommand(cmd!, {})).resolves.toEqual([{ pong: true }]);
     } finally {
       getRegistry().delete('root-linked-site/ping');
+      await fs.promises.rm(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('skips disabledSites on both manifest fast-path and filesystem fallback (#1423)', async () => {
+    const tempRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'opencli-disabled-sites-'));
+    const manifestRoot = path.join(tempRoot, 'with-manifest');
+    const manifestClis = path.join(manifestRoot, 'clis');
+    const fsClis = path.join(tempRoot, 'fs-only');
+    try {
+      // 1. Manifest fast-path
+      await fs.promises.mkdir(path.join(manifestClis, 'kept-site'), { recursive: true });
+      await fs.promises.mkdir(path.join(manifestClis, 'blocked-site'), { recursive: true });
+      await fs.promises.writeFile(
+        path.join(manifestRoot, 'cli-manifest.json'),
+        JSON.stringify([
+          { site: 'kept-site', name: 'ping', access: 'read', description: 'kept', strategy: 'PUBLIC', browser: false, args: [], modulePath: 'kept-site/ping.js' },
+          { site: 'blocked-site', name: 'ping', access: 'read', description: 'blocked', strategy: 'PUBLIC', browser: false, args: [], modulePath: 'blocked-site/ping.js' },
+        ]),
+        'utf-8',
+      );
+      await discoverClisWithOptions([manifestClis], { disabledSites: new Set(['blocked-site']) });
+      expect(getRegistry().has('kept-site/ping')).toBe(true);
+      expect(getRegistry().has('blocked-site/ping')).toBe(false);
+
+      // 2. Filesystem fallback (blocked module must not even be imported)
+      await fs.promises.mkdir(path.join(fsClis, 'fs-kept'), { recursive: true });
+      await fs.promises.mkdir(path.join(fsClis, 'fs-blocked'), { recursive: true });
+      await fs.promises.writeFile(
+        path.join(fsClis, 'fs-kept', 'hello.js'),
+        `import { cli, Strategy } from '${pathToFileURL(path.resolve('src/registry-api.ts')).href}';\ncli({ site: 'fs-kept', name: 'hello', access: 'read', strategy: Strategy.PUBLIC, browser: false, func: async () => [{ ok: true }] });\n`,
+      );
+      await fs.promises.writeFile(
+        path.join(fsClis, 'fs-blocked', 'boom.js'),
+        `throw new Error('disabled site module should never be imported');\n`,
+      );
+      await discoverClisWithOptions([fsClis], { disabledSites: new Set(['fs-blocked']) });
+      expect(getRegistry().has('fs-kept/hello')).toBe(true);
+      expect(getRegistry().has('fs-blocked/boom')).toBe(false);
+    } finally {
+      getRegistry().delete('kept-site/ping');
+      getRegistry().delete('blocked-site/ping');
+      getRegistry().delete('fs-kept/hello');
+      getRegistry().delete('fs-blocked/boom');
       await fs.promises.rm(tempRoot, { recursive: true, force: true });
     }
   });

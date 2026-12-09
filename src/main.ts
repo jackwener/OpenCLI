@@ -18,6 +18,7 @@ import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getCompletionsFromManifest, hasAllManifests, printCompletionScriptFast } from './completion-fast.js';
 import { getUserClisDir } from './config-paths.js';
+import { loadUserConfig, UserConfigError, type OpenCliUserConfig } from './user-config.js';
 import { findPackageRoot, getCliManifestPath } from './package-paths.js';
 import { PKG_VERSION } from './version.js';
 import { EXIT_CODES } from './errors.js';
@@ -46,6 +47,17 @@ if (!isIgnorableDaemonPortEnv(process.env.OPENCLI_DAEMON_PORT)) {
   process.exit(EXIT_CODES.CONFIG_ERROR);
 }
 
+let userConfig: OpenCliUserConfig;
+try {
+  userConfig = loadUserConfig();
+} catch (err) {
+  const { emitFailure } = await import('./command-output.js');
+  const message = err instanceof Error ? err.message : String(err);
+  const hint = err instanceof UserConfigError ? err.hint : undefined;
+  emitFailure({ code: 'CONFIG', message, ...(hint ? { hint } : {}) }, EXIT_CODES.CONFIG_ERROR);
+  process.exit(EXIT_CODES.CONFIG_ERROR);
+}
+
 // Fast path: --version (only when it's the top-level intent, not passed to a subcommand)
 // e.g. `opencli --version` or `opencli -V`, but NOT `opencli browser --version`
 if (argv[0] === '--version' || argv[0] === '-V') {
@@ -66,7 +78,11 @@ const getCompIdx = process.argv.indexOf('--get-completions');
 if (getCompIdx !== -1) {
   // Only include manifests that actually exist on disk.
   // With sparse override, the user clis dir may exist but have no manifest.
-  const manifestPaths = [getCliManifestPath(BUILTIN_CLIS)];
+  const builtinManifestPath = getCliManifestPath(BUILTIN_CLIS);
+  const manifestPaths: string[] = [];
+  if (!userConfig.disableBuiltins) {
+    manifestPaths.push(builtinManifestPath);
+  }
   const userManifest = getCliManifestPath(USER_CLIS);
   try { fs.accessSync(userManifest); manifestPaths.push(userManifest); } catch { /* no user manifest */ }
   if (hasAllManifests(manifestPaths)) {
@@ -82,7 +98,10 @@ if (getCompIdx !== -1) {
       }
     }
     if (cursor === undefined) cursor = words.length;
-    const candidates = getCompletionsFromManifest(words, cursor, manifestPaths);
+    const excludeSitesByManifest = !userConfig.disableBuiltins && userConfig.disabledSites.size > 0
+      ? new Map([[builtinManifestPath, userConfig.disabledSites]])
+      : undefined;
+    const candidates = getCompletionsFromManifest(words, cursor, manifestPaths, { excludeSitesByManifest });
     if (candidates !== null) {
       process.stdout.write(candidates.join('\n') + '\n');
       process.exit(EXIT_CODES.SUCCESS);
@@ -94,7 +113,7 @@ if (getCompIdx !== -1) {
 // ── Full startup path ───────────────────────────────────────────────────
 // Dynamic imports: these are deferred so the fast path above never pays the cost.
 try {
-  const { discoverClis, discoverPlugins, ensureUserCliCompatShims, ensureUserAdapters } = await import('./discovery.js');
+  const { discoverClis, discoverClisWithOptions, discoverPlugins, ensureUserCliCompatShims, ensureUserAdapters } = await import('./discovery.js');
   const { getCompletions } = await import('./completion.js');
   const { runCli } = await import('./cli.js');
   const { emitHook } = await import('./hooks.js');
@@ -117,10 +136,13 @@ try {
     await discoverClis(BUILTIN_CLIS);
     for (const cmd of getRegistry().values()) cmd.origin ??= 'builtin';
   } else {
-    const [, ,] = await Promise.all([
+    const builtinDiscovery = userConfig.disableBuiltins
+      ? Promise.resolve()
+      : discoverClisWithOptions([BUILTIN_CLIS], { disabledSites: userConfig.disabledSites });
+    await Promise.all([
       ensureUserCliCompatShims(),
       ensureUserAdapters(),
-      discoverClis(BUILTIN_CLIS),
+      builtinDiscovery,
     ]);
     const registry = getRegistry();
     const builtinSnapshot = new Map(registry.entries());
@@ -168,14 +190,22 @@ try {
 
   // Preserve literal leading-dash adapter arguments; browser options are parsed by Commander.
   const { escapeLeadingDashPositional } = await import('./cli-argv-preprocess.js');
-  try {
-    const manifestPath = getCliManifestPath(BUILTIN_CLIS);
-    if (fs.existsSync(manifestPath)) {
-      const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf-8'));
-      if (Array.isArray(manifest)) process.argv.splice(2, process.argv.length - 2,
-        ...escapeLeadingDashPositional(process.argv.slice(2), manifest));
-    }
-  } catch { /* manifest unavailable; parse the original arguments */ }
+  if (skipUserDiscovery || !userConfig.disableBuiltins) {
+    try {
+      const manifestPath = getCliManifestPath(BUILTIN_CLIS);
+      if (fs.existsSync(manifestPath)) {
+        const rawManifest = JSON.parse(fs.readFileSync(manifestPath, 'utf-8'));
+        if (Array.isArray(rawManifest)) {
+          const filtered = !skipUserDiscovery && userConfig.disabledSites.size > 0
+            ? rawManifest.filter((entry: { site?: unknown }) =>
+                typeof entry?.site !== 'string' || !userConfig.disabledSites.has(entry.site.toLowerCase()))
+            : rawManifest;
+          process.argv.splice(2, process.argv.length - 2,
+            ...escapeLeadingDashPositional(process.argv.slice(2), filtered));
+        }
+      }
+    } catch { /* manifest unavailable; parse the original arguments */ }
+  }
 
   await emitHook('onStartup', { command: '__startup__', args: {} });
   await runCli(BUILTIN_CLIS, USER_CLIS);
