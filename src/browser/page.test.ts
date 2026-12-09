@@ -72,6 +72,19 @@ describe('Page.getCurrentUrl', () => {
       page: 'page-1',
     }));
   });
+
+  it('does not fail when the post-navigate stealth/settle eval hits a transient detached_mid_command (Chrome 158)', async () => {
+    sendCommandFullMock.mockResolvedValueOnce({ page: 'page-1', data: { url: 'https://example.com/' } });
+    sendCommandMock.mockRejectedValueOnce(
+      Object.assign(new Error('Detached while handling command'), { code: 'detached_mid_command' }),
+    );
+
+    const page = new Page('default');
+
+    // Navigation already succeeded; the transient detached eval must not abort goto.
+    await expect(page.goto('https://example.com/')).resolves.toBeUndefined();
+    expect(page.getActivePage()).toBe('page-1');
+  });
 });
 
 describe('Page.evaluate', () => {
