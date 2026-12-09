@@ -96,7 +96,24 @@ describe('login polling', () => {
 describe('API auth/error separation', () => {
   it('does not require Claude analytics cookies after authenticated API success', async () => {
     const page = browserFixture({ response: [{ uuid: 'org-1', name: 'Example' }] });
-    await expect(cmd('claude').func(page, {})).resolves.toMatchObject({ logged_in: true, user_id: '', org_uuid: 'org-1' });
+    page.fetch.mockImplementation(async url => ({ ok: true, status: 200,
+      json: async () => (String(url).includes('/api/account') ? { uuid: 'user-1' } : [{ uuid: 'org-1', name: 'Example' }]) }));
+    await expect(cmd('claude').func(page, {})).resolves.toMatchObject({ logged_in: true, user_id: 'user-1', org_uuid: 'org-1' });
+    expect(page.fetch.mock.calls.map(c => c[0])).toEqual(['/api/organizations', '/api/account']);
+    page.dom.window.close();
+  });
+  it('reports the Claude account endpoint when only /api/account fails', async () => {
+    const page = browserFixture();
+    page.fetch.mockImplementation(async url => (String(url).includes('/api/account')
+      ? { ok: false, status: 500, json: async () => ({}) }
+      : { ok: true, status: 200, json: async () => [{ uuid: 'org-1', name: 'Example' }] }));
+    await expect(cmd('claude').func(page, {})).rejects.toThrow('/api/account');
+    page.dom.window.close();
+  });
+  it('reuses an open chatgpt.com page without navigating again', async () => {
+    const page = browserFixture({ url: 'https://chatgpt.com/c/abc', response: { user: { id: 'user-1', name: 'Example' } } });
+    await expect(cmd('chatgpt').func(page, {})).resolves.toMatchObject({ logged_in: true, user_id: 'user-1' });
+    expect(page.goto).not.toHaveBeenCalled();
     page.dom.window.close();
   });
   it.each(['12306', 'xiaohongshu', 'hf', 'deepseek', 'chatgpt', 'claude', 'gitee', 'jimeng', 'quark'])('%s preserves HTTP 503 as a service error', async site => {
