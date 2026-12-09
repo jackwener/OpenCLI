@@ -416,7 +416,9 @@ export async function downloadArticle(
     cleanSelectors,
   );
 
-  const safeTitle = sanitizeFilename(data.title, maxTitleLength);
+  // A title made only of characters we strip would sanitize to '', and
+  // `path.join(output, '')` would write `<output>/.md` instead of a folder.
+  const safeTitle = sanitizeFilename(data.title, maxTitleLength) || 'untitled';
 
   // Download images only when writing to disk. In stdout mode remote URLs
   // stay intact so the piped output is self-contained.
