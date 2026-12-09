@@ -4,6 +4,7 @@
 > 把网站和浏览器会话，统一变成适合人类与 AI Agent 使用的确定性接口。
 > 或者在任意页面上跑 Browser Use —— 导航、填表单、点击、抓取、自动化。
 
+[![GitHub Stars](https://img.shields.io/github/stars/jackwener/OpenCLI?style=flat-square&logo=github)](https://github.com/jackwener/OpenCLI)
 [![English](https://img.shields.io/badge/docs-English-1D4ED8?style=flat-square)](./README.md)
 [![npm](https://img.shields.io/npm/v/@jackwener/opencli?style=flat-square)](https://www.npmjs.com/package/@jackwener/opencli)
 [![Chrome Web Store](https://img.shields.io/badge/Chrome_Web_Store-Install_extension-4285F4?style=flat-square&logo=googlechrome&logoColor=white)](https://chromewebstore.google.com/detail/opencli/ildkmabpimmkaediidaifkhjpohdnifk)
@@ -364,6 +365,8 @@ Albato、Goofish 和 Taobao 需要从本地 adapter 子目录安装，见[安装
   - 查看扩展日志：`curl localhost:19825/logs`
 
 ## Star History
+
+如果 OpenCLI 帮你省了不少时间，欢迎在 [GitHub](https://github.com/jackwener/OpenCLI) 点个 ⭐ 支持，让更多开发者与 AI Agent 玩家看到它。
 
 [![Star History Chart](https://star-history.dera.page/svg?repos=jackwener/opencli&type=Date)](https://star-history.dera.page/#jackwener/opencli&Date)
 
