@@ -763,7 +763,7 @@ function clickNewChatScript() {
 function openGeminiToolsMenuScript() {
     return `
     (() => {
-      const labels = ['tools', 'tool', 'mode', '研究', 'deep research', 'deep-research', '工具'];
+      const labels = ['tools', 'tool', 'mode', '研究', 'deep research', 'deep-research', '工具', '업로드 및 도구'];
       const normalize = (value) => (value || '').replace(/\\s+/g, ' ').trim().toLowerCase();
       const matchesLabel = (value) => {
         const text = normalize(value);
