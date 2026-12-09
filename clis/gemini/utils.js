@@ -1078,7 +1078,7 @@ function expandGeminiRecentScript() {
       // 1. Open the sidebar if it is collapsed (button only renders when closed).
       const openSidebar = buttons.find((b) => {
         const label = normalize(b.getAttribute('aria-label') || '');
-        return /打开边栏|open sidebar|open navigation|展开边栏/i.test(label);
+        return (b.getAttribute('data-test-id') === 'side-nav-sparkle-button' && b.getAttribute('aria-expanded') === 'false') || /打开边栏|open sidebar|open navigation|展开边栏|사이드바 열기/i.test(label);
       });
       if (openSidebar) { openSidebar.click(); changed = true; }
 
@@ -1086,7 +1086,8 @@ function expandGeminiRecentScript() {
       const recentToggle = buttons.find((b) => {
         const label = normalize(b.getAttribute('aria-label') || '');
         const expanded = (b.getAttribute('aria-expanded') || '').toLowerCase();
-        return /最近|recent/i.test(label) && (
+        const chatToggle = b.getAttribute('data-test-id') === 'expandable-section-toggle' && !!b.closest('[data-test-id="chats-expandable-section"]');
+        return (chatToggle || /最近|recent|최근/i.test(label)) && (
           /展开|收起|expand|collapse|toggle|show|hide/i.test(label)
           || expanded === 'false'
           || expanded === 'true'

@@ -253,6 +253,20 @@ describe('gemini evaluate result boundaries', () => {
             clicks: 1,
         });
     });
+    it('finds the sidebar and chats toggles by data-test-id when labels are localized', () => {
+        expect(runExpandRecentScript('<button data-test-id="side-nav-sparkle-button" aria-expanded="false" aria-label="기본 메뉴"></button>')).toEqual({
+            changed: true,
+            clicks: 1,
+        });
+        expect(runExpandRecentScript('<div data-test-id="chats-expandable-section"><button data-test-id="expandable-section-toggle" aria-expanded="false">채팅</button></div>')).toEqual({
+            changed: true,
+            clicks: 1,
+        });
+        expect(runExpandRecentScript('<div data-test-id="chats-expandable-section"><button data-test-id="expandable-section-toggle" aria-expanded="true">채팅</button></div>')).toEqual({
+            changed: false,
+            clicks: 0,
+        });
+    });
     it('unwraps Browser Bridge envelopes for conversation lists', async () => {
         const page = createPageMock();
         const evaluate = vi.mocked(page.evaluate);
