@@ -23,7 +23,14 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { createServer as createNetServer } from 'node:net';
 import { WebSocketServer, WebSocket, type RawData } from 'ws';
-import { DAEMON_HOST, DEFAULT_DAEMON_PORT, isIgnorableDaemonPortEnv, unsupportedDaemonPortEnvMessage } from './constants.js';
+import {
+  DAEMON_HOST,
+  DEFAULT_DAEMON_PORT,
+  isIgnorableDaemonPortEnv,
+  resolveDaemonBindHost,
+  resolveDaemonToken,
+  unsupportedDaemonPortEnvMessage,
+} from './constants.js';
 import { EXIT_CODES } from './errors.js';
 import { log } from './logger.js';
 import { PKG_VERSION } from './version.js';
@@ -35,7 +42,10 @@ import {
   buildCommandTimeoutFailure,
   buildExtensionDisconnectFailure,
   getResponseCorsHeaders,
+  isAuthorizedBearerToken,
+  isAuthorizedWsRequest,
   resolveProfileRoute,
+  validateDaemonBindSecurity,
 } from './daemon-utils.js';
 import {
   SESSION_LEASE_TTL_MS,
@@ -50,6 +60,13 @@ import { SLOT_WAIT_DEFAULT_MS, SiteSlotScheduler, SlotAdmission, parseSlotPolicy
 const PORT = DEFAULT_DAEMON_PORT;
 if (!isIgnorableDaemonPortEnv(process.env.OPENCLI_DAEMON_PORT)) {
   log.error(unsupportedDaemonPortEnvMessage(process.env.OPENCLI_DAEMON_PORT));
+  process.exit(EXIT_CODES.USAGE_ERROR);
+}
+const BIND_HOST = resolveDaemonBindHost();
+const DAEMON_TOKEN = resolveDaemonToken();
+const bindCheck = validateDaemonBindSecurity(BIND_HOST, DAEMON_TOKEN);
+if (!bindCheck.ok) {
+  log.error(bindCheck.error);
   process.exit(EXIT_CODES.USAGE_ERROR);
 }
 
@@ -341,6 +358,16 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     return;
   }
 
+  if (!isAuthorizedBearerToken(req.headers['authorization'], DAEMON_TOKEN)) {
+    jsonResponse(res, 401, {
+      ok: false,
+      errorCode: 'daemon_unauthorized',
+      error: 'Unauthorized: missing or invalid daemon token',
+      errorHint: 'Set OPENCLI_DAEMON_TOKEN to match the token configured on the opencli daemon.',
+    });
+    return;
+  }
+
   if (req.method === 'GET' && pathname === '/status') {
     const uptime = process.uptime();
     const mem = process.memoryUsage();
@@ -623,7 +650,8 @@ const wss = new WebSocketServer({
     // ws://localhost:19825/ext and impersonate the Extension.  Real Chrome
     // Extensions send origin chrome-extension://<id>.
     const origin = req.headers['origin'] as string | undefined;
-    return !origin || origin.startsWith('chrome-extension://');
+    if (origin && !origin.startsWith('chrome-extension://')) return false;
+    return isAuthorizedWsRequest(req.url, req.headers['authorization'], DAEMON_TOKEN);
   },
 });
 
@@ -721,13 +749,16 @@ ipv6LoopbackServer.on('error', (err: NodeJS.ErrnoException) => {
   log.warn(`[daemon] Not listening on [::1]:${PORT} (${err.code ?? err.message}); IPv4 loopback only.`);
 });
 
-httpServer.listen(PORT, DAEMON_HOST, () => {
-  log.info(`[daemon] Listening on http://${DAEMON_HOST}:${PORT}`);
-  // Only after the authoritative IPv4 bind succeeded: if another daemon owns
-  // the port, the EADDRINUSE handler below exits before touching ::1.
-  ipv6LoopbackServer.listen(PORT, '::1', () => {
-    log.info(`[daemon] Also listening on http://[::1]:${PORT}`);
-  });
+httpServer.listen(PORT, BIND_HOST, () => {
+  const authLabel = DAEMON_TOKEN ? ' (token auth enabled)' : '';
+  log.info(`[daemon] Listening on http://${BIND_HOST}:${PORT}${authLabel}`);
+  // Only after the authoritative IPv4 loopback bind succeeded: if another
+  // daemon owns the port, the EADDRINUSE handler below exits before touching ::1.
+  if (BIND_HOST === DAEMON_HOST) {
+    ipv6LoopbackServer.listen(PORT, '::1', () => {
+      log.info(`[daemon] Also listening on http://[::1]:${PORT}`);
+    });
+  }
 });
 
 httpServer.on('error', (err: NodeJS.ErrnoException) => {

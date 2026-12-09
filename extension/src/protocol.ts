@@ -134,6 +134,52 @@ export const DAEMON_WS_URL = `ws://${DAEMON_HOST}:${DAEMON_PORT}/ext`;
 /** Lightweight health-check endpoint — probed before each WebSocket attempt. */
 export const DAEMON_PING_URL = `http://${DAEMON_HOST}:${DAEMON_PORT}/ping`;
 
+export const DAEMON_URL_STORAGE_KEY = 'opencli_daemon_url_v1';
+export const DAEMON_TOKEN_STORAGE_KEY = 'opencli_daemon_token_v1';
+
+export interface DaemonEndpoints {
+  baseUrl: string;
+  pingUrl: string;
+  statusUrl: string;
+  wsUrl: string;
+  token?: string;
+}
+
+/**
+ * Build daemon HTTP and WebSocket endpoints from optional user-configured URL
+ * and bearer token, falling back to the default loopback daemon address.
+ */
+export function buildDaemonEndpoints(rawUrl?: string, rawToken?: string): DaemonEndpoints {
+  const token = rawToken?.trim() || undefined;
+  const trimmedUrl = rawUrl?.trim();
+  const normalizedInput = !trimmedUrl
+    ? `http://${DAEMON_HOST}:${DAEMON_PORT}`
+    : (/^[a-zA-Z][a-zA-Z\d+.-]*:\/\//.test(trimmedUrl) ? trimmedUrl : `http://${trimmedUrl}`);
+
+  let parsed: URL;
+  try {
+    parsed = new URL(normalizedInput);
+  } catch {
+    parsed = new URL(`http://${DAEMON_HOST}:${DAEMON_PORT}`);
+  }
+
+  const isSecure = parsed.protocol === 'https:' || parsed.protocol === 'wss:';
+  const httpProto = isSecure ? 'https:' : 'http:';
+  const wsProto = isSecure ? 'wss:' : 'ws:';
+  const cleanPath = parsed.pathname.replace(/\/+$/, '');
+  const baseUrl = `${httpProto}//${parsed.host}${cleanPath}`;
+  const wsBase = `${wsProto}//${parsed.host}${cleanPath}/ext`;
+  const wsUrl = token ? `${wsBase}?token=${encodeURIComponent(token)}` : wsBase;
+
+  return {
+    baseUrl,
+    pingUrl: `${baseUrl}/ping`,
+    statusUrl: `${baseUrl}/status`,
+    wsUrl,
+    ...(token ? { token } : {}),
+  };
+}
+
 /** Base reconnect delay for extension WebSocket (ms) */
 export const WS_RECONNECT_BASE_DELAY = 2000;
 /** Max reconnect delay (ms) — kept short since daemon is long-lived */

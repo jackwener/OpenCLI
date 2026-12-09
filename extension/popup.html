@@ -115,6 +115,60 @@
     }
     .footer a { color: #007aff; text-decoration: none; }
     .footer a:hover { text-decoration: underline; }
+    .settings-toggle {
+      margin-top: 10px;
+      width: 100%;
+      padding: 6px 8px;
+      font-size: 11px;
+      font-family: inherit;
+      color: #6e6e73;
+      background: #fafafa;
+      border: 1px solid #ececec;
+      border-radius: 8px;
+      cursor: pointer;
+      text-align: left;
+    }
+    .settings-toggle:hover { background: #f2f2f7; }
+    .settings-panel {
+      margin-top: 8px;
+      padding: 10px 12px;
+      border: 1px solid #ececec;
+      border-radius: 10px;
+      background: #fafafa;
+    }
+    .field-label {
+      display: block;
+      font-size: 11px;
+      color: #6e6e73;
+      margin-bottom: 4px;
+    }
+    .field-input {
+      width: 100%;
+      padding: 6px 8px;
+      margin-bottom: 8px;
+      font-size: 12px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      border: 1px solid #d2d2d7;
+      border-radius: 6px;
+      background: #fff;
+    }
+    .settings-actions {
+      display: flex;
+      gap: 6px;
+    }
+    .save-btn {
+      flex: 1;
+      padding: 6px 10px;
+      font-size: 11px;
+      font-family: inherit;
+      font-weight: 500;
+      color: #fff;
+      background: #007aff;
+      border: none;
+      border-radius: 6px;
+      cursor: pointer;
+    }
+    .save-btn:hover { background: #0066d6; }
   </style>
 </head>
 <body>
@@ -136,6 +190,17 @@
     </div>
     <div class="hint" id="hint" style="display: none;">
       The extension connects automatically when you run any <code>opencli</code> command.
+    </div>
+  </div>
+  <button type="button" class="settings-toggle" id="settingsToggle">Remote daemon settings ▸</button>
+  <div class="settings-panel" id="settingsPanel" style="display: none;">
+    <label class="field-label" for="daemonUrlInput">Daemon URL</label>
+    <input class="field-input" id="daemonUrlInput" type="text" placeholder="http://127.0.0.1:19825">
+    <label class="field-label" for="daemonTokenInput">Auth Token (optional)</label>
+    <input class="field-input" id="daemonTokenInput" type="password" placeholder="Leave blank if unchanged or unused">
+    <div class="settings-actions">
+      <button type="button" class="save-btn" id="saveSettingsBtn">Save &amp; Reconnect</button>
+      <button type="button" class="copy-btn" id="resetSettingsBtn">Reset</button>
     </div>
   </div>
   <div class="footer">

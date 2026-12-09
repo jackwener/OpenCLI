@@ -8,8 +8,12 @@
 declare const __OPENCLI_COMPAT_RANGE__: string;
 
 import { callChrome, describeChrome, ChromeApiError } from './chrome-api';
-import type { Command, Result } from './protocol';
-import { DAEMON_HOST, DAEMON_PORT, DAEMON_WS_URL, DAEMON_PING_URL } from './protocol';
+import type { Command, DaemonEndpoints, Result } from './protocol';
+import {
+  DAEMON_TOKEN_STORAGE_KEY,
+  DAEMON_URL_STORAGE_KEY,
+  buildDaemonEndpoints,
+} from './protocol';
 import { findIdleInteractiveWindow, idlePlaceholderUrl, parkIdleInteractiveTab, consumeIdlePlaceholder } from './idle-container';
 import * as executor from './cdp';
 import * as identity from './identity';
@@ -136,14 +140,35 @@ function connect(): Promise<void> {
   return connectInFlight;
 }
 
+async function getDaemonConfig(): Promise<{ daemonUrl: string; daemonToken: string }> {
+  try {
+    const local = chrome.storage?.local;
+    if (!local) return { daemonUrl: '', daemonToken: '' };
+    const stored = await local.get([DAEMON_URL_STORAGE_KEY, DAEMON_TOKEN_STORAGE_KEY]);
+    const daemonUrl = typeof stored[DAEMON_URL_STORAGE_KEY] === 'string' ? stored[DAEMON_URL_STORAGE_KEY].trim() : '';
+    const daemonToken = typeof stored[DAEMON_TOKEN_STORAGE_KEY] === 'string' ? stored[DAEMON_TOKEN_STORAGE_KEY].trim() : '';
+    return { daemonUrl, daemonToken };
+  } catch {
+    return { daemonUrl: '', daemonToken: '' };
+  }
+}
+
+async function getDaemonEndpoints(): Promise<DaemonEndpoints> {
+  const { daemonUrl, daemonToken } = await getDaemonConfig();
+  return buildDaemonEndpoints(daemonUrl, daemonToken);
+}
+
 async function connectAttempt(): Promise<void> {
+  if (isDaemonSocketActive()) return;
+
+  const endpoints = await getDaemonEndpoints();
   if (isDaemonSocketActive()) return;
 
   try {
     // omit credentials so the browser doesn't attach the localhost cookie jar —
     // a large jar can push the request past Node's default header limit and make
     // the daemon answer 431, silently wedging the connect loop forever.
-    const res = await fetch(DAEMON_PING_URL, {
+    const res = await fetch(endpoints.pingUrl, {
       signal: AbortSignal.timeout(1000),
       credentials: 'omit',
     });
@@ -167,7 +192,7 @@ async function connectAttempt(): Promise<void> {
   try {
     const contextId = await getCurrentContextId();
     if (isDaemonSocketActive()) return;
-    thisWs = new WebSocket(DAEMON_WS_URL);
+    thisWs = new WebSocket(endpoints.wsUrl);
     ws = thisWs;
     currentContextId = contextId;
   } catch {
@@ -1332,14 +1357,50 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       const contextId = await getCurrentContextId();
       const connected = ws?.readyState === WebSocket.OPEN;
       const extensionVersion = chrome.runtime.getManifest().version;
-      const daemonVersion = connected ? await fetchDaemonVersion() : null;
+      const [daemonVersion, config] = await Promise.all([
+        connected ? fetchDaemonVersion() : Promise.resolve(null),
+        getDaemonConfig(),
+      ]);
       sendResponse({
         connected,
         reconnecting: reconnectTimer !== null,
         contextId,
         extensionVersion,
         daemonVersion,
+        daemonUrl: config.daemonUrl,
+        hasToken: Boolean(config.daemonToken),
       });
+    })();
+    return true;
+  }
+  if (msg?.type === 'setDaemonConfig') {
+    void (async () => {
+      const local = chrome.storage?.local;
+      if (local) {
+        if (typeof msg.daemonUrl === 'string') {
+          const nextUrl = msg.daemonUrl.trim();
+          if (nextUrl) await local.set({ [DAEMON_URL_STORAGE_KEY]: nextUrl });
+          else await local.remove(DAEMON_URL_STORAGE_KEY);
+        }
+        if (typeof msg.daemonToken === 'string') {
+          const nextToken = msg.daemonToken.trim();
+          if (nextToken) await local.set({ [DAEMON_TOKEN_STORAGE_KEY]: nextToken });
+          else await local.remove(DAEMON_TOKEN_STORAGE_KEY);
+        }
+      }
+      if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      reconnectAttempts = 0;
+      if (ws) {
+        const oldWs = ws;
+        ws = null;
+        stopWsKeepalive(oldWs);
+        try { oldWs.close(); } catch { /* ignore */ }
+      }
+      void connect();
+      sendResponse({ ok: true });
     })();
     return true;
   }
@@ -1353,9 +1414,13 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
  */
 async function fetchDaemonVersion(): Promise<string | null> {
   try {
-    const res = await fetch(`http://${DAEMON_HOST}:${DAEMON_PORT}/status`, {
+    const endpoints = await getDaemonEndpoints();
+    const res = await fetch(endpoints.statusUrl, {
       method: 'GET',
-      headers: { 'X-OpenCLI': '1' },
+      headers: {
+        'X-OpenCLI': '1',
+        ...(endpoints.token ? { Authorization: `Bearer ${endpoints.token}` } : {}),
+      },
       signal: AbortSignal.timeout(1500),
     });
     if (!res.ok) return null;
