@@ -36,12 +36,22 @@ export function hasAllManifests(manifestPaths: string[]): boolean {
   return manifestPaths.length > 0;
 }
 
+export interface ManifestCompletionOptions {
+  /** Per-manifest site exclusions (key = exact manifestPath, value = lowercase site names). */
+  excludeSitesByManifest?: ReadonlyMap<string, ReadonlySet<string>>;
+}
+
 /**
  * Lightweight completion that reads directly from manifest JSON files,
  * bypassing full CLI discovery and adapter loading.
  */
-export function getCompletionsFromManifest(words: string[], cursor: number, manifestPaths: string[]): string[] | null {
-  const entries = loadManifestEntries(manifestPaths);
+export function getCompletionsFromManifest(
+  words: string[],
+  cursor: number,
+  manifestPaths: string[],
+  opts: ManifestCompletionOptions = {},
+): string[] | null {
+  const entries = loadManifestEntries(manifestPaths, opts.excludeSitesByManifest);
   if (entries === null) {
     return null;
   }
@@ -91,7 +101,10 @@ export function printCompletionScriptFast(shell: string): boolean {
   return true;
 }
 
-function loadManifestEntries(manifestPaths: string[]): ManifestCompletionEntry[] | null {
+function loadManifestEntries(
+  manifestPaths: string[],
+  excludeSitesByManifest?: ReadonlyMap<string, ReadonlySet<string>>,
+): ManifestCompletionEntry[] | null {
   const entries: ManifestCompletionEntry[] = [];
   if (manifestPaths.length === 0) return null;
   for (const manifestPath of manifestPaths) {
@@ -99,7 +112,14 @@ function loadManifestEntries(manifestPaths: string[]): ManifestCompletionEntry[]
       const raw = fs.readFileSync(manifestPath, 'utf-8');
       const manifest = JSON.parse(raw) as ManifestCompletionEntry[];
       if (!Array.isArray(manifest)) return null;
-      entries.push(...manifest);
+      const excluded = excludeSitesByManifest?.get(manifestPath);
+      if (excluded && excluded.size > 0) {
+        for (const entry of manifest) {
+          if (!excluded.has(entry.site.toLowerCase())) entries.push(entry);
+        }
+      } else {
+        entries.push(...manifest);
+      }
     } catch {
       return null;
     }
