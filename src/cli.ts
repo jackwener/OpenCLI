@@ -139,6 +139,10 @@ export function createProgram(BUILTIN_CLIS: string, USER_CLIS: string): Command 
       const { runBrowserDoctor } = await import('./doctor.js');
       const report = await runBrowserDoctor({ cliVersion: PKG_VERSION });
       emitResult(report);
+      if (report.daemonRunning && report.extensionConnected && report.issues.length === 0) {
+        const { maybePrintStarHint } = await import('./star-prompt.js');
+        maybePrintStarHint();
+      }
     });
 
   program
