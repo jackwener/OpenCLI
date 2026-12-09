@@ -41,7 +41,7 @@ the affected state before retrying a write.
 - Use `--nth` to resolve deliberate multiple matches. On stale refs, read fresh
   state or locate the element again; refs describe the observed page.
 - `fill` replaces a field and verifies its value; `type` types text. Other actions
-  include `click`, `select`, `check`, `upload`, `drag`, `keys` and `dialog`.
+  include `click`, `select`, `check`, `upload`, `paste`, `drag`, `keys` and `dialog`.
 - `get text|value|attributes|html`, `extract`, `screenshot` and `eval` expose page data.
   `eval` executes JavaScript in the page and can mutate state.
 - `wait xhr|selector|text|download` observes an expected condition. Consult help for

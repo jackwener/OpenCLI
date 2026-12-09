@@ -3020,6 +3020,17 @@ describe('browser click/type commands', () => {
       match_level: 'exact',
       multiple: false,
     }),
+    pasteFiles: vi.fn().mockResolvedValue({
+      pasted: true,
+      files: 1,
+      file_names: ['shot.png'],
+      mime_types: ['image/png'],
+      total_bytes: 4,
+      target: 'activeElement',
+      target_tag: 'textarea',
+      focused: true,
+      default_prevented: true,
+    }),
     drag: vi.fn().mockResolvedValue({
       dragged: true,
       source: '#card',
@@ -3396,6 +3407,68 @@ describe('browser click/type commands', () => {
     expect(lastJsonLog().error.code).toBe('file_not_found');
     expect(browserState.page!.uploadFiles).not.toHaveBeenCalled();
     expect(process.exitCode).toBeDefined();
+  });
+
+  it('paste: pastes multiple local files into the currently focused element by default (#1843)', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-paste-'));
+    const f1 = path.join(dir, 'a.png');
+    const f2 = path.join(dir, 'b.pdf');
+    fs.writeFileSync(f1, 'png');
+    fs.writeFileSync(f2, 'pdf');
+    (browserState.page!.pasteFiles as any).mockResolvedValueOnce({
+      pasted: true,
+      files: 2,
+      file_names: ['a.png', 'b.pdf'],
+      mime_types: ['image/png', 'application/pdf'],
+      total_bytes: 6,
+      target: 'activeElement',
+      target_tag: 'textarea',
+      focused: true,
+      default_prevented: true,
+    });
+    const program = createProgram('', '');
+
+    await program.parseAsync(['node', 'opencli', 'browser', '--session', 'test', 'paste', f1, f2]);
+
+    expect(browserState.page!.pasteFiles).toHaveBeenCalledWith([f1, f2], {});
+    expect(lastJsonLog()).toMatchObject({ pasted: true, files: 2, target: 'activeElement' });
+  });
+
+  it('paste: resolves --target and semantic locators and forwards them to page.pasteFiles (#1843)', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-paste-target-'));
+    const f1 = path.join(dir, 'shot.png');
+    fs.writeFileSync(f1, 'png');
+    (browserState.page!.evaluate as any).mockResolvedValueOnce({
+      matches_n: 1,
+      entries: [
+        { nth: 0, ref: 44, tag: 'div', role: 'textbox', text: 'Message', attrs: {}, visible: true },
+      ],
+    });
+    const program = createProgram('', '');
+
+    await program.parseAsync(['node', 'opencli', 'browser', '--session', 'test', 'paste', '--role', 'textbox', '--name', 'Message', f1]);
+    expect(browserState.page!.pasteFiles).toHaveBeenCalledWith([f1], { target: '44' });
+
+    await program.parseAsync(['node', 'opencli', 'browser', '--session', 'test', 'paste', '--target', '#composer', '--nth', '1', f1]);
+    expect(browserState.page!.pasteFiles).toHaveBeenCalledWith([f1], { target: '#composer', nth: 1 });
+  });
+
+  it('paste: rejects missing files, conflicting target flags, and --nth without target before touching the page (#1843)', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-paste-err-'));
+    const f1 = path.join(dir, 'ok.png');
+    fs.writeFileSync(f1, 'png');
+    const program = createProgram('', '');
+
+    await program.parseAsync(['node', 'opencli', 'browser', '--session', 'test', 'paste', '/tmp/opencli-missing-paste-file']);
+    expect(lastJsonLog().error.code).toBe('file_not_found');
+
+    await program.parseAsync(['node', 'opencli', 'browser', '--session', 'test', 'paste', '--target', '#a', '--role', 'textbox', f1]);
+    expect(lastJsonLog().error.code).toBe('usage_error');
+
+    await program.parseAsync(['node', 'opencli', 'browser', '--session', 'test', 'paste', '--nth', '1', f1]);
+    expect(lastJsonLog().error.code).toBe('usage_error');
+
+    expect(browserState.page!.pasteFiles).not.toHaveBeenCalled();
   });
 
   it('drag: delegates to page.drag and forwards source/target nth options', async () => {
