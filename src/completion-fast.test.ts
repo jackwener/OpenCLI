@@ -58,4 +58,28 @@ describe('getCompletionsFromManifest', () => {
 
     expect(getCompletionsFromManifest([], 1, [manifestPath])).toEqual([...BUILTIN_COMMANDS].sort());
   });
+
+  it('excludes disabled built-in sites without suppressing user-manifest entries for the same site (#1423)', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-completion-'));
+    tempDirs.push(dir);
+    const builtinManifest = path.join(dir, 'builtin-manifest.json');
+    const userManifest = path.join(dir, 'user-manifest.json');
+    fs.writeFileSync(builtinManifest, JSON.stringify([
+      { site: 'amazon', name: 'search' },
+      { site: 'hackernews', name: 'top' },
+      { site: 'twitter', name: 'search' },
+    ]), 'utf-8');
+    fs.writeFileSync(userManifest, JSON.stringify([
+      { site: 'hackernews', name: 'custom' },
+    ]), 'utf-8');
+
+    const excludeSitesByManifest = new Map([[builtinManifest, new Set(['amazon', 'hackernews'])]]);
+    const sites = getCompletionsFromManifest([], 1, [builtinManifest, userManifest], { excludeSitesByManifest });
+    expect(sites).toContain('twitter');
+    expect(sites).toContain('hackernews');
+    expect(sites).not.toContain('amazon');
+
+    const hnSubs = getCompletionsFromManifest(['hackernews', ''], 2, [builtinManifest, userManifest], { excludeSitesByManifest });
+    expect(hnSubs).toEqual(['custom']);
+  });
 });

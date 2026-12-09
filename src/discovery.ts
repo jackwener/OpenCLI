@@ -96,17 +96,33 @@ export async function ensureUserAdapters(): Promise<void> {
   await fs.promises.mkdir(getUserClisDir(), { recursive: true });
 }
 
+export interface DiscoverClisOptions {
+  /** Normalized (lowercase) site names to skip during discovery. */
+  disabledSites?: ReadonlySet<string>;
+}
+
 /**
  * Discover and register CLI commands.
  * Uses pre-compiled manifest when available for instant startup.
  */
 export async function discoverClis(...dirs: string[]): Promise<void> {
+  await discoverClisWithOptions(dirs);
+}
+
+/**
+ * Discover and register CLI commands with optional site filtering
+ * (used to honor `disabledSites` on built-in adapters without touching user/plugin overrides).
+ */
+export async function discoverClisWithOptions(
+  dirs: string[],
+  opts: DiscoverClisOptions = {},
+): Promise<void> {
   // Fast path: try manifest first (production / post-build)
   for (const dir of dirs) {
     const manifestPath = getCliManifestPath(dir);
     try {
       await fs.promises.access(manifestPath);
-      const loaded = await loadFromManifest(manifestPath, dir);
+      const loaded = await loadFromManifest(manifestPath, dir, opts.disabledSites);
       if (loaded) {
         await warnIgnoredYamlAdaptersInCliRoot(dir, loaded.manifestFiles);
         continue; // Skip filesystem scan only when manifest is usable
@@ -114,7 +130,7 @@ export async function discoverClis(...dirs: string[]): Promise<void> {
     } catch {
       // Fall through to filesystem scan
     }
-    await discoverClisFromFs(dir);
+    await discoverClisFromFs(dir, opts.disabledSites);
   }
 }
 
@@ -122,13 +138,18 @@ export async function discoverClis(...dirs: string[]): Promise<void> {
  * Fast-path: register commands from pre-compiled manifest.
  * TS modules are deferred — loaded lazily on first execution.
  */
-async function loadFromManifest(manifestPath: string, clisDir: string): Promise<{ manifestFiles: Set<string> } | null> {
+async function loadFromManifest(
+  manifestPath: string,
+  clisDir: string,
+  disabledSites?: ReadonlySet<string>,
+): Promise<{ manifestFiles: Set<string> } | null> {
   try {
     const raw = await fs.promises.readFile(manifestPath, 'utf-8');
     const manifest = JSON.parse(raw) as ManifestEntry[];
     const manifestFiles = new Set<string>();
     for (const entry of manifest) {
       if (!entry.modulePath) continue;
+      if (disabledSites?.has(entry.site.toLowerCase())) continue;
       const modulePath = path.resolve(clisDir, entry.modulePath);
       manifestFiles.add(modulePath);
       if (entry.sourceFile) manifestFiles.add(path.resolve(clisDir, entry.sourceFile));
@@ -166,12 +187,15 @@ async function loadFromManifest(manifestPath: string, clisDir: string): Promise<
 /**
  * Fallback: traditional filesystem scan (used during development with tsx).
  */
-async function discoverClisFromFs(dir: string): Promise<void> {
+async function discoverClisFromFs(
+  dir: string,
+  disabledSites?: ReadonlySet<string>,
+): Promise<void> {
   try { await fs.promises.access(dir); } catch { return; }
   const entries = await fs.promises.readdir(dir, { withFileTypes: true });
-  const siteEntries = await filterDirectoryEntries(dir, entries, (entryPath, err) => {
+  const siteEntries = (await filterDirectoryEntries(dir, entries, (entryPath, err) => {
     log.warn(`Failed to inspect adapter link ${entryPath}: ${getErrorMessage(err)}`);
-  });
+  })).filter((entry) => !disabledSites?.has(entry.name.toLowerCase()));
 
   if (await isSymbolicLinkPath(dir)) {
     await registerLinkedAdapterRoot(dir);
