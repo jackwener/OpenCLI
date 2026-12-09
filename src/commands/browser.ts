@@ -14,6 +14,7 @@ import { NETWORK_INTERCEPTOR_JS } from '../browser/network-interceptor.js';
 import { assignKeys } from '../browser/network-key.js';
 import { sanitizeCapturedRequest, sanitizeCapturedUrl, type SafeNetworkRequest } from '../browser/network-request.js';
 import { profileRouteParams, resolveProfileSelection, type ProfileSelection } from '../browser/profile.js';
+import { validatePasteFilePaths } from '../browser/paste-files.js';
 import { parseFilter, shapeMatchesFilter } from '../browser/shape-filter.js';
 import { inferShape } from '../browser/shape.js';
 import { TargetError, type TargetErrorCode } from '../browser/target-errors.js';
@@ -1732,6 +1733,54 @@ export function registerBrowserCommands(program: Command): Command {
         return;
       }
       const result = await page.uploadFiles(resolvedTarget, resolvedFiles.files, parsed.opts);
+      emitResult(result);
+    }));
+
+  addBrowserTabOption(
+    addSemanticLocatorOptions(browser.command('paste'))
+      .argument('[files...]', 'Local file path(s) to paste')
+      .option('--target <target>', 'Numeric ref or CSS selector to focus and paste into (defaults to the currently focused element)')
+      .option('--nth <n>', 'When --target is a multi-match CSS selector, pick the nth match (0-based)')
+      .description('Paste local file(s) into the focused or targeted element via a ClipboardEvent — JSON envelope {pasted, files, file_names, target, default_prevented}'),
+  )
+    .action(browserAction(async (page, files, opts) => {
+      if (typeof page.pasteFiles !== 'function') throw new Error('browser paste is not supported by this browser backend');
+      const explicitTarget = typeof opts?.target === 'string' && opts.target.trim() ? opts.target.trim() : undefined;
+      const hasSemantic = !!semanticLocatorFromOptions(opts ?? {});
+      if (explicitTarget && hasSemantic) {
+        emitFailure({
+          code: 'usage_error',
+          message: 'Pass either --target or semantic locator flags (--role/--name/--label/etc.), not both.',
+        }, EXIT_CODES.USAGE_ERROR);
+        return;
+      }
+      const parsed = nthToResolveOpts(opts?.nth);
+      if ('error' in parsed) {
+        emitFailure({ code: 'usage_error', message: parsed.error }, EXIT_CODES.USAGE_ERROR);
+        return;
+      }
+      if (!explicitTarget && !hasSemantic && parsed.opts.nth !== undefined) {
+        emitFailure({
+          code: 'usage_error',
+          message: '--nth requires --target or semantic locator flags.',
+        }, EXIT_CODES.USAGE_ERROR);
+        return;
+      }
+      const validatedFiles = validatePasteFilePaths(files);
+      if ('error' in validatedFiles) {
+        emitFailure(validatedFiles.error, EXIT_CODES.USAGE_ERROR);
+        return;
+      }
+      let resolvedTarget: string | undefined;
+      if (explicitTarget || hasSemantic) {
+        const target = await resolveWriteTargetOrPrint(page, explicitTarget, opts ?? {});
+        if (!target) return;
+        resolvedTarget = target;
+      }
+      const result = await page.pasteFiles(validatedFiles.files, {
+        ...(resolvedTarget ? { target: resolvedTarget } : {}),
+        ...parsed.opts,
+      });
       emitResult(result);
     }));
 

@@ -992,3 +992,70 @@ describe('hidden native input failures', () => {
     expect(page.scripts).toEqual([]);
   });
 });
+
+describe('BasePage.pasteFiles (#1843)', () => {
+  it('inlines small files in one evaluate call without staging and returns full result envelope', async () => {
+    const fs = await import('node:fs');
+    const os = await import('node:os');
+    const path = await import('node:path');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-basepage-paste-'));
+    try {
+      const f1 = path.join(dir, 'shot.png');
+      const f2 = path.join(dir, 'notes.txt');
+      fs.writeFileSync(f1, Buffer.from([1, 2, 3, 4]));
+      fs.writeFileSync(f2, 'hello');
+
+      const page = new ActionPage();
+      page.results = [{
+        ok: true,
+        files: 2,
+        file_names: ['shot.png', 'notes.txt'],
+        target_tag: 'textarea',
+        focused: true,
+        default_prevented: true,
+      }];
+
+      const res = await page.pasteFiles([f1, f2]);
+      expect(page.scripts).toHaveLength(1);
+      expect(res).toEqual({
+        pasted: true,
+        files: 2,
+        file_names: ['shot.png', 'notes.txt'],
+        mime_types: ['image/png', 'text/plain'],
+        total_bytes: 9,
+        target: 'activeElement',
+        target_tag: 'textarea',
+        focused: true,
+        default_prevented: true,
+      });
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('stages large files in chunks, resolves explicit targets, and cleans up staging on failure', async () => {
+    const fs = await import('node:fs');
+    const os = await import('node:os');
+    const path = await import('node:path');
+    const { PASTE_CHUNK_BYTES } = await import('./paste-files.js');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-basepage-paste-big-'));
+    try {
+      const big = path.join(dir, 'big.pdf');
+      fs.writeFileSync(big, Buffer.alloc(PASTE_CHUNK_BYTES + 10, 0x25));
+
+      const page = new ActionPage();
+      // 1: runResolve -> ok, 2: chunk 0, 3: chunk 1, 4: dispatch fails -> triggers 5: cleanup
+      page.results = [resolveOk, 1, 2, { ok: false, error: 'Simulated paste failure' }, true];
+
+      await expect(page.pasteFiles([big], { target: '#composer' })).rejects.toMatchObject({
+        code: 'COMMAND_EXEC',
+        message: expect.stringContaining('Simulated paste failure'),
+      });
+      // Resolve + 2 chunks + dispatch + finally cleanup = 5 evaluate calls
+      expect(page.scripts).toHaveLength(5);
+      expect(page.scripts[4]).toContain('delete window[');
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
