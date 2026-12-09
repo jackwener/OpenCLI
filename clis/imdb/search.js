@@ -130,13 +130,19 @@ cli({
               continue;
             }
 
-            var titleEl = el.querySelector('.ipc-metadata-list-summary-item__t, h3, a');
+            // The first matching anchor can be an image-only link on today's page,
+            // so take the first candidate that actually carries text.
+            var titleEl = ['.ipc-metadata-list-summary-item__t', 'h3', 'a']
+              .map(function (sel) { return el.querySelector(sel); })
+              .find(function (node) { return node && (node.textContent || '').trim(); })
+              || el.querySelector('img[alt]')
+              || el.querySelector('a');
             var metaEls = el.querySelectorAll('.ipc-metadata-list-summary-item__li, span');
             var absoluteUrl = href.startsWith('http') ? href : 'https://www.imdb.com' + href.split('?')[0];
 
             pushResult({
               id: idMatch[0],
-              title: titleEl ? (titleEl.textContent || '').trim() : '',
+              title: titleEl ? ((titleEl.textContent || '').trim() || (titleEl.getAttribute && (titleEl.getAttribute('alt') || titleEl.getAttribute('aria-label')) || '').trim()) : '',
               year: metaEls.length > 0 ? (metaEls[0].textContent || '').trim() : '',
               type: metaEls.length > 1 ? (metaEls[1].textContent || '').trim() : '',
               url: absoluteUrl
