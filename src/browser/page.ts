@@ -104,6 +104,7 @@ export class Page extends CDPBasePage {
       // cascades into "Page not found:" failures across concurrent calls.
       if (!isStalePageIdentityError(err) || this._page === undefined) throw err;
       this._page = undefined;
+      this._interceptorScriptId = null;
       result = await sendCommandFull('navigate', {
         url,
         ...this._cmdOpts(),
@@ -158,6 +159,9 @@ export class Page extends CDPBasePage {
 
   /** Bind this Page instance to a specific page identity (targetId). */
   setActivePage(page?: string): void {
+    if (page !== this._page) {
+      this._interceptorScriptId = null;
+    }
     this._page = page;
     this._lastUrl = null;
   }

@@ -734,3 +734,123 @@ describe('cdp command deadline', () => {
     await assertion;
   });
 });
+
+describe('cdp new-document init scripts (#584)', () => {
+  beforeEach(() => {
+    vi.resetModules();
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('tracks add/remove lifecycle and clears armed state on detach', async () => {
+    const { chrome, debuggerApi } = createChromeMock();
+    let seq = 0;
+    debuggerApi.sendCommand = vi.fn(async (_target: unknown, method: string) => {
+      if (method === 'Page.addScriptToEvaluateOnNewDocument') return { identifier: String(++seq) };
+      return {};
+    }) as typeof debuggerApi.sendCommand;
+    vi.stubGlobal('chrome', chrome);
+
+    const mod = await import('./cdp');
+    await mod.ensureAttached(1);
+    expect(mod.hasActiveNewDocumentScripts(1)).toBe(false);
+
+    const added = await mod.addScriptToEvaluateOnNewDocument(1, { source: '(() => {})();' });
+    expect(added).toEqual({ identifier: '1' });
+    expect(mod.hasActiveNewDocumentScripts(1)).toBe(true);
+    expect(debuggerApi.sendCommand).toHaveBeenCalledWith({ tabId: 1 }, 'Page.enable');
+
+    await mod.removeScriptToEvaluateOnNewDocument(1, { identifier: '1' });
+    expect(mod.hasActiveNewDocumentScripts(1)).toBe(false);
+    expect(debuggerApi.sendCommand).toHaveBeenCalledWith(
+      { tabId: 1 },
+      'Page.removeScriptToEvaluateOnNewDocument',
+      { identifier: '1' },
+    );
+
+    await mod.addScriptToEvaluateOnNewDocument(1, { source: '(() => 2)();' });
+    expect(mod.hasActiveNewDocumentScripts(1)).toBe(true);
+    await mod.detach(1);
+    expect(mod.hasActiveNewDocumentScripts(1)).toBe(false);
+  });
+
+  it('preserves armed init scripts across forced re-attach and remaps logical IDs for removal', async () => {
+    const onDetachListeners: Array<(source: chrome.debugger.Debuggee, reason: string) => void> = [];
+    let failNextProbe = false;
+    let attachGen = 0;
+    const removedIds: string[] = [];
+    const debuggerApi = {
+      attach: vi.fn(async () => { attachGen += 1; }),
+      detach: vi.fn(async (target: chrome.debugger.Debuggee) => {
+        for (const fn of onDetachListeners) fn(target, 'canceled_by_user');
+      }),
+      sendCommand: vi.fn(async (_target: unknown, method: string, params?: Record<string, unknown>) => {
+        if (method === 'Runtime.evaluate' && params?.expression === '1') {
+          if (failNextProbe) {
+            failNextProbe = false;
+            throw new Error('Not attached');
+          }
+          return { result: { value: '1' } };
+        }
+        if (method === 'Page.addScriptToEvaluateOnNewDocument') {
+          return { identifier: `gen${attachGen}-id1` };
+        }
+        if (method === 'Page.removeScriptToEvaluateOnNewDocument') {
+          removedIds.push(String(params?.identifier ?? ''));
+          return {};
+        }
+        return {};
+      }),
+      onDetach: { addListener: vi.fn((fn: (source: chrome.debugger.Debuggee, reason: string) => void) => { onDetachListeners.push(fn); }) },
+      onEvent: { addListener: vi.fn() },
+    };
+    const tabs = {
+      get: vi.fn(async () => ({ id: 1, windowId: 1, url: 'https://flights.ctrip.com/' })),
+      onRemoved: { addListener: vi.fn() },
+      onUpdated: { addListener: vi.fn() },
+    };
+    vi.stubGlobal('chrome', { tabs, debugger: debuggerApi, scripting: {}, runtime: { id: 'opencli-test' } });
+
+    const mod = await import('./cdp');
+    mod.registerListeners();
+
+    await mod.ensureAttached(1);
+    const { identifier } = await mod.addScriptToEvaluateOnNewDocument(1, { source: 'window.__patched = 1;' });
+    expect(identifier).toBe('gen1-id1');
+
+    // Force a detach + re-attach; Chrome issues a brand new CDP identifier (gen2-id1).
+    failNextProbe = true;
+    await mod.ensureAttached(1);
+    expect(mod.hasActiveNewDocumentScripts(1)).toBe(true);
+
+    // Caller removes using the original logical identifier -> must remove gen2-id1.
+    await mod.removeScriptToEvaluateOnNewDocument(1, { identifier });
+    expect(removedIds).toEqual(['gen2-id1']);
+    expect(mod.hasActiveNewDocumentScripts(1)).toBe(false);
+  });
+
+  it('bounds tracked new-document scripts per tab by evicting the oldest entry', async () => {
+    const { chrome, debuggerApi } = createChromeMock();
+    let seq = 0;
+    const removed: string[] = [];
+    debuggerApi.sendCommand = vi.fn(async (_target: unknown, method: string, params?: Record<string, unknown>) => {
+      if (method === 'Page.addScriptToEvaluateOnNewDocument') return { identifier: `s-${++seq}` };
+      if (method === 'Page.removeScriptToEvaluateOnNewDocument') {
+        removed.push(String(params?.identifier ?? ''));
+        return {};
+      }
+      return {};
+    }) as typeof debuggerApi.sendCommand;
+    vi.stubGlobal('chrome', chrome);
+
+    const mod = await import('./cdp');
+    await mod.ensureAttached(1);
+    for (let i = 1; i <= 17; i++) {
+      await mod.addScriptToEvaluateOnNewDocument(1, { source: `window.__s = ${i};` });
+    }
+    expect(removed).toEqual(['s-1']);
+    expect(mod.hasActiveNewDocumentScripts(1)).toBe(true);
+  });
+});

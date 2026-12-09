@@ -167,6 +167,8 @@ function parseKeyChord(rawKey: string): { key: string; modifiers: string[] } {
 
 export abstract class BasePage implements IPage {
   protected _lastUrl: string | null = null;
+  /** CDP script identifier registered by installInterceptor() for future navigations */
+  protected _interceptorScriptId: string | null = null;
   /** Cached previous snapshot hashes for incremental diff marking */
   private _prevSnapshotHashes: string | null = null;
   private _cdpTargetMarkerSeq = 0;
@@ -1203,10 +1205,47 @@ export abstract class BasePage implements IPage {
 
   async installInterceptor(pattern: string): Promise<void> {
     const { generateInterceptorJs } = await import('../interceptor.js');
-    await this.evaluate(generateInterceptorJs(JSON.stringify(pattern), {
+    const script = generateInterceptorJs(JSON.stringify(pattern), {
       arrayName: '__opencli_xhr',
       patchGuard: '__opencli_interceptor_patched',
-    }));
+    });
+
+    // 1. Patch the currently loaded document immediately so same-page triggers
+    //    (click/scroll/evaluate) capture right away and older extensions keep working.
+    await this.evaluate(script);
+
+    // 2. Register the interceptor as a CDP new-document init script so it
+    //    survives subsequent page.goto() navigations and runs before initial
+    //    page scripts fire startup fetch/XHR requests (#584).
+    const cdp = (this as IPage).cdp;
+    if (typeof cdp !== 'function') return;
+
+    const newDocSource = `(${script.trim()})();`;
+    const previousId = this._interceptorScriptId;
+    try {
+      await cdp.call(this, 'Page.enable', {});
+      const added = await cdp.call(this, 'Page.addScriptToEvaluateOnNewDocument', {
+        source: newDocSource,
+      }) as { identifier?: unknown } | null | undefined;
+      const nextId = typeof added?.identifier === 'string' && added.identifier.length > 0
+        ? added.identifier
+        : null;
+      this._interceptorScriptId = nextId;
+      if (previousId && previousId !== nextId) {
+        await cdp.call(this, 'Page.removeScriptToEvaluateOnNewDocument', {
+          identifier: previousId,
+        }).catch(() => {});
+      }
+    } catch (err) {
+      if (isUnsupportedNewDocumentScriptError(err)) {
+        // Older Browser Bridge extensions (<= v1.0.27) do not allowlist
+        // Page.addScriptToEvaluateOnNewDocument yet. Degrade gracefully so
+        // existing same-page interception continues to work.
+        this._interceptorScriptId = null;
+        return;
+      }
+      throw err;
+    }
   }
 
   async getInterceptedRequests(): Promise<unknown[]> {
@@ -1354,4 +1393,11 @@ function urlOrigin(url: string): string | null {
   } catch {
     return null;
   }
+}
+
+function isUnsupportedNewDocumentScriptError(err: unknown): boolean {
+  const message = err instanceof Error ? err.message : String(err);
+  return /CDP method not permitted:/i.test(message)
+    || /wasn't found/i.test(message)
+    || /not supported/i.test(message);
 }

@@ -992,3 +992,83 @@ describe('hidden native input failures', () => {
     expect(page.scripts).toEqual([]);
   });
 });
+
+describe('BasePage.installInterceptor persistence across navigations (#584)', () => {
+  it('evaluates on current document and registers an executable new-document init script via CDP', async () => {
+    const { createContext, runInContext } = await import('node:vm');
+    const page = new ActionPage();
+    page.cdp = vi.fn(async (method: string) => {
+      if (method === 'Page.addScriptToEvaluateOnNewDocument') return { identifier: 'script-1' };
+      return {};
+    });
+
+    await page.installInterceptor('/api/batchSearch');
+
+    expect(page.scripts).toHaveLength(1);
+    expect(page.cdp).toHaveBeenCalledWith('Page.enable', {});
+    const addCall = vi.mocked(page.cdp).mock.calls.find(([m]) => m === 'Page.addScriptToEvaluateOnNewDocument');
+    expect(addCall).toBeDefined();
+    const source = (addCall?.[1] as { source?: string })?.source ?? '';
+    expect(source).toContain('/api/batchSearch');
+
+    // Execute the exact new-document source in a brand-new realm (simulating
+    // a cross-document page.goto navigation before any page script runs).
+    const ctx = createContext({});
+    runInContext(`
+      globalThis.window = globalThis;
+      window.fetch = async (url) => ({
+        clone: () => ({ json: async () => ({ capturedUrl: url }) }),
+      });
+      class XMLHttpRequest {
+        open() {}
+        addEventListener() {}
+        send() {}
+      }
+      globalThis.XMLHttpRequest = XMLHttpRequest;
+    `, ctx);
+    runInContext(source, ctx);
+    await runInContext(`fetch('https://flights.ctrip.com/api/batchSearch?q=1')`, ctx);
+    expect(runInContext('window.__opencli_xhr', ctx)).toEqual([
+      { capturedUrl: 'https://flights.ctrip.com/api/batchSearch?q=1' },
+    ]);
+  });
+
+  it('replaces the previous new-document init script when installInterceptor is called again', async () => {
+    const page = new ActionPage();
+    let seq = 0;
+    page.cdp = vi.fn(async (method: string) => {
+      if (method === 'Page.addScriptToEvaluateOnNewDocument') return { identifier: `script-${++seq}` };
+      return {};
+    });
+
+    await page.installInterceptor('/api/first');
+    await page.installInterceptor('/api/second');
+
+    expect(page.cdp).toHaveBeenCalledWith('Page.removeScriptToEvaluateOnNewDocument', { identifier: 'script-1' });
+    const removeCalls = vi.mocked(page.cdp).mock.calls.filter(([m]) => m === 'Page.removeScriptToEvaluateOnNewDocument');
+    expect(removeCalls).toHaveLength(1);
+  });
+
+  it('degrades gracefully when an older extension rejects Page.enable / addScriptToEvaluateOnNewDocument', async () => {
+    const page = new ActionPage();
+    page.cdp = vi.fn().mockRejectedValue(new Error('CDP method not permitted: Page.enable'));
+
+    await expect(page.installInterceptor('/api/legacy')).resolves.toBeUndefined();
+    expect(page.scripts).toHaveLength(1);
+  });
+
+  it('does not swallow unexpected CDP failures during new-document script registration', async () => {
+    const page = new ActionPage();
+    page.cdp = vi.fn().mockRejectedValue(new Error('Tab 42 no longer exists'));
+
+    await expect(page.installInterceptor('/api/fail')).rejects.toThrow('Tab 42 no longer exists');
+  });
+
+  it('still works on pages that do not expose cdp()', async () => {
+    const page = new ActionPage();
+    page.cdp = undefined;
+
+    await expect(page.installInterceptor('/api/no-cdp')).resolves.toBeUndefined();
+    expect(page.scripts).toHaveLength(1);
+  });
+});
