@@ -168,6 +168,20 @@ describe('twitter device-follow', () => {
         });
     });
 
+    it('parseDeviceFollow does not count Top/Bottom cursor entries as parser drift', () => {
+        const cursor = (id, cursorType) => ({
+            entryId: id,
+            content: { operation: { cursor: { value: 'opaque', cursorType } } },
+        });
+        const parsed = parseDeviceFollow(payload(
+            { '1': tweet('1', 'u1') },
+            { u1: user('u1', 'alice') },
+            [cursor('cursor-top-1', 'Top'), entry('1'), cursor('cursor-bottom-1', 'Bottom')],
+        ), new Set());
+        expect(parsed).toMatchObject({ entryCount: 3, unmatchedTweetEntries: 0, malformedEntries: 0 });
+        expect(parsed.rows).toHaveLength(1);
+    });
+
     it('parseDeviceFollow tracks non-empty entries without tweet identity as parser drift', () => {
         const parsed = parseDeviceFollow(payload({}, {}, [nonTweetEntry()]), new Set());
         expect(parsed).toMatchObject({

@@ -100,6 +100,8 @@ function parseDeviceFollow(payload, seen) {
     let unmatchedTweetEntries = 0;
     let malformedEntries = 0;
     for (const entry of entries) {
+        // Top/bottom cursors navigate the stream; they are not tweet records.
+        if (entry?.content?.operation?.cursor) continue;
         const hasTweetEntry = Boolean(entry?.content?.item?.content?.tweet?.id);
         if (!hasTweetEntry) {
             malformedEntries++;
