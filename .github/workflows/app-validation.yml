@@ -1,0 +1,112 @@
+name: App Validation
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/app-validation.yml"
+      - "app/**"
+      - "package.json"
+      - "src/update-check.ts"
+      - "src/doctor.ts"
+      - "src/commands/list.ts"
+  push:
+    branches:
+      - main
+    paths:
+      - ".github/workflows/app-validation.yml"
+      - "app/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: app-validation-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  macos:
+    name: macOS desktop build and tests
+    runs-on: macos-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Setup Node
+        uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install & build monorepo OpenCLI runtime
+        run: |
+          npm ci
+          npm run build
+
+      - name: Install desktop app dependencies
+        working-directory: app
+        run: npm ci
+
+      - name: Prepare bundled runtime resources
+        working-directory: app
+        run: npm run prepare:runtime-resources
+
+      - name: Frontend typecheck & build
+        working-directory: app
+        run: |
+          npm run typecheck
+          npm run build:web
+
+      - name: Rust tests
+        working-directory: app
+        run: cargo test --manifest-path src-tauri/Cargo.toml --lib
+
+      - name: Build macOS app
+        working-directory: app
+        run: npm run build
+
+  windows:
+    name: Windows desktop build, NSIS install, and smoke
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Setup Node
+        uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install & build monorepo OpenCLI runtime
+        run: |
+          npm ci
+          npm run build
+
+      - name: Install desktop app dependencies
+        working-directory: app
+        run: npm ci
+
+      - name: Build and validate native Windows artifacts
+        working-directory: app
+        run: npm run validate:windows
+
+      - name: Install NSIS and smoke installed app
+        working-directory: app
+        shell: powershell
+        run: ./scripts/smoke-windows-installer.ps1 -DisposableHost -ValidateCliInstallBranches
+
+      - name: Upload Windows installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: opencliapp-windows-installer
+          path: app/src-tauri/target/release/bundle/nsis/*.exe
+          if-no-files-found: error

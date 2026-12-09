@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 22 22">
+  <!-- Tray icon: browser window + cursor pointing into it, echoing the
+       main app icon's "cursor on a browser" motif. macOS template images
+       use ALPHA ONLY; every visible shape becomes the menu-bar tint.
+
+       Keep this mark line-based, not panel-filled. A filled title bar
+       collapses into a speech-bubble/white-slab at 16px. The three
+       top-left dots are intentionally present because they are the
+       smallest reliable browser-window cue at tray size. -->
+
+  <!-- Browser window outline. A real rounded rectangle reads better than
+       separate rails at menu-bar size, and uses more of the 22px canvas. -->
+  <path fill="#000" fill-rule="evenodd"
+        d="M 3.0 1.8
+           H 17.4
+           Q 20.0 1.8 20.0 4.4
+           V 17.1
+           Q 20.0 19.7 17.4 19.7
+           H 3.0
+           Q 0.4 19.7 0.4 17.1
+           V 4.4
+           Q 0.4 1.8 3.0 1.8
+           Z
+           M 3.05 3.8
+           Q 2.4 3.8 2.4 4.45
+           V 17.05
+           Q 2.4 17.7 3.05 17.7
+           H 17.35
+           Q 18.0 17.7 18.0 17.05
+           V 4.45
+           Q 18.0 3.8 17.35 3.8
+           Z"/>
+  <rect x="1.6" y="6.95" width="17.6" height="1.45" rx="0.72" fill="#000"/>
+  <circle cx="4.0" cy="5.35" r="0.68" fill="#000"/>
+  <circle cx="6.1" cy="5.35" r="0.68" fill="#000"/>
+  <circle cx="8.2" cy="5.35" r="0.68" fill="#000"/>
+
+  <!-- Cursor: smaller than the previous solid arrow so the browser
+       remains primary, but still broad enough to survive template
+       downsampling. -->
+  <path fill="#000"
+        d="M 11.15 10.1
+           L 11.15 21.0
+           L 13.85 18.15
+           L 15.78 22.0
+           L 17.85 20.95
+           L 15.9 17.2
+           L 20.05 17.2 Z"/>
+</svg>

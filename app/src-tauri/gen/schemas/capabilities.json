@@ -1,0 +1,1 @@
+{"default":{"identifier":"default","description":"Default permissions for BrowserBridge windows","local":true,"windows":["settings","popover"],"permissions":["core:default","core:window:allow-start-dragging","dialog:allow-save",{"identifier":"fs:allow-write-text-file","allow":[{"path":"$HOME/**"}]}]}}

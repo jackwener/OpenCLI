@@ -27,6 +27,7 @@ export type CommandArgs = Record<string, any>;
 export type BrowserCommandFunc = (page: IPage, kwargs: CommandArgs, debug?: boolean) => Promise<unknown>;
 export type NonBrowserCommandFunc = (kwargs: CommandArgs, debug?: boolean) => Promise<unknown>;
 export type CommandAccess = 'read' | 'write';
+export type CommandOrigin = 'builtin' | 'user' | 'override' | 'plugin';
 export type SiteSessionMode = 'ephemeral' | 'persistent';
 
 export interface AuthStatusMetadata {
@@ -49,6 +50,8 @@ interface BaseCliCommand {
   pipeline?: Record<string, unknown>[];
   /** Origin of this command: 'yaml', 'ts', or plugin name. */
   source?: string;
+  /** Discovery tier for runtime catalogs and desktop UI badges. */
+  origin?: CommandOrigin;
   footerExtra?: (kwargs: CommandArgs) => string | undefined;
   validateArgs?: (kwargs: CommandArgs) => void;
   /**

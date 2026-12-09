@@ -61,9 +61,8 @@ adapter 开发入口统一为 `adapter init|check|test`；`state --diagnostics` 
 OpenCLI runtime，帮你安装 / 修复受管理的 `opencli` 命令，并提供系统托盘
 UI 来做环境诊断、更新、浏览器登录态保活和网页转 Markdown。
 
-**方式 A — OpenCLIApp（macOS / Windows 推荐）：**
-从 <https://opencli.info/download> 下载最新版 App，安装后打开一次，在
-System 页面安装或修复 `opencli` 命令。
+**方式 A — OpenCLIApp（已在 [`app/`](./app) 开源，macOS / Windows 推荐）：**
+从 <https://opencli.info/download> 下载最新版 App（或在 [`app/`](./app) 从源码构建），安装后打开一次，通过引导完成 `opencli` 命令、Browser Bridge（支持 Chrome / Edge / Brave / Arc / Chromium）与 Agent Skills 的配置。
 
 **方式 B — npm 全局安装（纯 CLI / CI / 服务器）：**
 通过 npm 安装时，OpenCLI 要求 **Node.js >= 20.18.1**。
