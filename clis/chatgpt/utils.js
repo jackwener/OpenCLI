@@ -1502,13 +1502,9 @@ function extractDeepResearchSourcesFromReportMessage(reportMessage) {
             throw new CommandExecutionError(`Malformed ChatGPT Deep Research ${label}: expected object source row.`);
         }
         const rawUrl = String(source.url || source.href || source.safe_url || '').trim();
+        // Some references are text-only. They are not links, but the report is still valid.
+        if (!rawUrl) return;
         const title = String(source.title || source.name || source.text || '').trim();
-        if (!rawUrl) {
-            if (title || source.matched_text || source.metadata) {
-                throw new CommandExecutionError(`Malformed ChatGPT Deep Research ${label}: missing source URL.`);
-            }
-            return;
-        }
         if (!/^https?:\/\//i.test(rawUrl)) {
             throw new CommandExecutionError(`Malformed ChatGPT Deep Research ${label}: invalid source URL.`);
         }
