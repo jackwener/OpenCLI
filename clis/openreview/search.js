@@ -30,7 +30,17 @@ cli({
         if (!notes.length) {
             throw new EmptyResultError('openreview', `No papers found for "${term}". Try a different keyword.`);
         }
-        return notes.slice(0, limit).map((note, i) => {
+        const seen = new Set();
+        const papers = notes.map((note) => note.forumContent
+            ? { ...note, id: note.forum || note.id, content: note.forumContent,
+                pdate: note.forum === note.id ? note.pdate : undefined,
+                cdate: note.forum === note.id ? note.cdate : undefined }
+            : note).filter((note) => {
+                if (seen.has(note.id)) return false;
+                seen.add(note.id);
+                return true;
+            });
+        return papers.slice(0, limit).map((note, i) => {
             const row = noteToRow(note);
             return {
                 rank: i + 1,
