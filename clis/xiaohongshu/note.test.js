@@ -132,6 +132,33 @@ describe('xiaohongshu note', () => {
         });
         expect(page.goto).not.toHaveBeenCalled();
     });
+    it('returns carousel image URLs without another navigation', async () => {
+        const noteId = '69c131c9000000002800be4c';
+        const url = `https://www.xiaohongshu.com/explore/${noteId}?xsec_token=abc`;
+        const first = 'https://sns-webpic.xhscdn.com/first';
+        const second = 'https://sns-webpic.xhscdn.com/second';
+        const html = notePage({ title: 'Example note' }).replace('</body>', `
+            <div class="swiper-slide"><img src="${second}"></div>
+            <div class="swiper-slide"><img src="${first}"></div>
+            </body>`);
+        const dom = new JSDOM(html, { url, runScripts: 'outside-only' });
+        dom.window.__INITIAL_STATE__ = {
+            note: {
+                noteDetailMap: {
+                    [noteId]: { note: { imageList: [{ urlDefault: first }, { urlDefault: second }] } },
+                },
+            },
+        };
+        const page = createPageMock(undefined);
+        page.evaluate.mockImplementation(script => dom.window.eval(script));
+        try {
+            const result = await command.func(page, { 'note-id': url });
+            expect(result).toContainEqual({ field: 'title', value: 'Example note' });
+            expect(result).toContainEqual({ field: 'images', value: [first, second] });
+            expect(page.goto).toHaveBeenCalledExactlyOnceWith(url);
+            expect(page.evaluate).toHaveBeenCalledTimes(1);
+        } finally { dom.window.close(); }
+    });
     it('parses note ID from full /explore/ URL', async () => {
         const page = createPageMock({
             loginWall: false, notFound: false,

@@ -9,7 +9,7 @@ Rednote is the international mirror of Xiaohongshu. Logged-in users outside main
 | Command | Description |
 |---------|-------------|
 | `opencli rednote search` | Search notes by keyword (returns title, author, likes, URL, author URL) |
-| `opencli rednote note` | Read full note content (title, author, description, likes, collects, comments, tags) |
+| `opencli rednote note` | Read full note content, engagement counts, tags and carousel image URLs |
 | `opencli rednote comments` | Read comments from a note (`--with-replies` for nested 楼中楼 replies) |
 | `opencli rednote user` | Get public notes from a user profile |
 | `opencli rednote feed` | Home feed (reads the hydrated Pinia store) |
