@@ -33,6 +33,17 @@ describe('substack utils wait selectors', () => {
             timeout: 5,
         });
     });
+    it('keeps feed cards without a read-time line and titles image-only cards from alt text', async () => {
+        const { JSDOM } = await import('jsdom');
+        const dom = new JSDOM('<a href="/home/post/p-1"><img alt="Image-only post"></a><a href="https://example.substack.com/p/second">Second</a>', { url: 'https://substack.com/', runScripts: 'outside-only' });
+        // jsdom has no layout, so give the anchors the innerText a browser would.
+        for (const a of dom.window.document.querySelectorAll('a')) Object.defineProperty(a, 'innerText', { value: a.textContent });
+        const page = createPageMock([]);
+        page.evaluate.mockImplementation(async (script) => dom.window.eval(script.replace('setTimeout(resolve, 3000)', 'setTimeout(resolve, 0)')));
+        const posts = await loadSubstackFeed(page, 'https://substack.com/', 5);
+        expect(posts.map((post) => post.title)).toEqual(['Image-only post', 'Second']);
+        expect(posts[0].url).toBe('https://substack.com/home/post/p-1');
+    });
     it('waits for archive post links before scraping archive pages', async () => {
         const page = createPageMock([]);
         await loadSubstackArchive(page, 'https://example.substack.com', 5);

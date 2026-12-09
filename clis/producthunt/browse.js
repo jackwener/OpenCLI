@@ -30,7 +30,9 @@ cli({
         const slug = String(args.category || '').trim().toLowerCase();
         await page.installInterceptor('producthunt.com');
         await page.goto(`https://www.producthunt.com/categories/${slug}`);
-        await page.waitForCapture(5);
+        // The capture is only a hint: the cards are scraped from the DOM.
+        // Waiting for an API response must never fail a result the page already shows.
+        try { await page.waitForCapture(5); } catch { /* keep going with the DOM read */ }
         const domItems = await page.evaluate(`
       (() => {
         const seen = new Set();

@@ -53,6 +53,28 @@ describe('uisdc/news', () => {
         }]);
     });
 
+    it('reads the current markup where the first anchor is not the article link', async () => {
+        const html = `
+          <div class="news-list">
+            <section class="news-day">
+              <div class="dubao-item">
+                <a href="/tag/ai">AI</a>
+                <div class="dubao-title"><a href="/article-2">Current layout news</a></div>
+                <div class="dubao-content">current summary</div>
+              </div>
+            </section>
+          </div>
+        `;
+        const payload = runBrowserScript(html, __test__.buildExtractUisdcNewsJs());
+        const rows = await uisdcNewsCommand.func(makePage(payload), { limit: 10 });
+        expect(rows).toEqual([{
+            rank: 1,
+            title: 'Current layout news',
+            summary: 'current summary',
+            url: 'https://www.uisdc.com/article-2',
+        }]);
+    });
+
     it('maps selector drift and empty rows to typed errors', async () => {
         await expect(uisdcNewsCommand.func(makePage({ ok: false, reason: 'selector-missing' }), { limit: 1 }))
             .rejects.toBeInstanceOf(CommandExecutionError);

@@ -34187,6 +34187,7 @@
       "rank",
       "name",
       "price",
+      "currency",
       "discount",
       "url"
     ],
