@@ -45,6 +45,17 @@ import { formatSnapshot } from '../snapshotFormatter.js';
 import { RENDERED_TEXT_JS } from './rendered-text.js';
 import { installVisualRefOverlayJs, removeVisualRefOverlayJs } from './visual-refs.js';
 import { cdpKeyPressEvents, keyModifierFlags } from './key-definitions.js';
+import {
+  buildCleanupPasteStagingJs,
+  buildPasteDispatchJs,
+  buildStagePasteChunkJs,
+  PASTE_CHUNK_BYTES,
+  preparePasteFiles,
+  type PasteDispatchFileMeta,
+  type PasteFilesResult,
+} from './paste-files.js';
+
+export type { PasteFilesResult };
 
 export const NATIVE_INPUT_VISIBILITY_JS = 'document.visibilityState';
 
@@ -843,6 +854,97 @@ export abstract class BasePage implements IPage {
             }
           })()
         `, { selector, markerAttr }, true).catch(() => undefined);
+      }
+    }
+  }
+
+  async pasteFiles(
+    files: string[],
+    opts: { target?: string; nth?: number; firstOnMulti?: boolean } = {},
+  ): Promise<PasteFilesResult> {
+    const prepared = preparePasteFiles(files);
+    const hasExplicitTarget = typeof opts.target === 'string' && opts.target.trim().length > 0;
+    const explicitTarget = hasExplicitTarget ? opts.target!.trim() : undefined;
+    const resolved = explicitTarget
+      ? await runResolve(this, explicitTarget, { nth: opts.nth, firstOnMulti: opts.firstOnMulti })
+      : null;
+
+    const inlineAll = prepared.totalBytes <= PASTE_CHUNK_BYTES
+      && prepared.files.every((file) => file.chunks.length === 1);
+    const stagingKey = inlineAll
+      ? null
+      : `__opencli_paste_${Date.now().toString(36)}_${Math.random().toString(36).slice(2)}`;
+
+    let stagedAny = false;
+    try {
+      const dispatchMeta: PasteDispatchFileMeta[] = [];
+      for (let i = 0; i < prepared.files.length; i++) {
+        const file = prepared.files[i];
+        if (stagingKey) {
+          stagedAny = true;
+          for (const chunk of file.chunks) {
+            await evaluateOnce(this, buildStagePasteChunkJs(stagingKey, i, chunk));
+          }
+          dispatchMeta.push({
+            name: file.name,
+            mime: file.mime,
+            lastModified: file.lastModified,
+            chunkCount: file.chunks.length,
+          });
+        } else {
+          dispatchMeta.push({
+            name: file.name,
+            mime: file.mime,
+            lastModified: file.lastModified,
+            chunkCount: file.chunks.length,
+            inlineChunks: file.chunks,
+          });
+        }
+      }
+
+      const rawResult = await evaluateOnce(
+        this,
+        buildPasteDispatchJs(stagingKey, dispatchMeta, Boolean(resolved)),
+      ) as {
+        ok?: boolean;
+        error?: string;
+        files?: number;
+        file_names?: unknown;
+        target_tag?: unknown;
+        focused?: unknown;
+        default_prevented?: unknown;
+      } | null;
+
+      if (!rawResult || typeof rawResult !== 'object') {
+        throw unconfirmedInput('file paste');
+      }
+      if (rawResult.ok === false) {
+        throw new CommandExecutionError(
+          `File paste failed: ${rawResult.error ?? 'unexpected browser response'}`,
+        );
+      }
+      if (rawResult.ok !== true) {
+        throw unconfirmedInput('file paste');
+      }
+
+      const fileNames = Array.isArray(rawResult.file_names)
+        ? rawResult.file_names.map((value) => String(value))
+        : prepared.files.map((file) => file.name);
+      return {
+        ...(resolved ?? {}),
+        pasted: true,
+        files: typeof rawResult.files === 'number' ? rawResult.files : prepared.files.length,
+        file_names: fileNames,
+        mime_types: prepared.files.map((file) => file.mime),
+        total_bytes: prepared.totalBytes,
+        target: explicitTarget ?? 'activeElement',
+        target_tag: typeof rawResult.target_tag === 'string' ? rawResult.target_tag : '',
+        focused: rawResult.focused === true,
+        default_prevented: rawResult.default_prevented === true,
+      };
+    } finally {
+      if (stagingKey && stagedAny) {
+        await evaluateOnce(this, buildCleanupPasteStagingJs(stagingKey)).catch(() => undefined);
       }
     }
   }
