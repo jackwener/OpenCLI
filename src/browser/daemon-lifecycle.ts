@@ -7,7 +7,15 @@ import { BrowserConnectError } from '../errors.js';
 import { PKG_VERSION } from '../version.js';
 import { waitForBridgeReady } from './bridge-readiness.js';
 import { isDaemonStale } from './daemon-version.js';
-import { fetchDaemonStatus, getDaemonHealth, requestDaemonShutdown, type DaemonHealth, type DaemonStatus } from './daemon-transport.js';
+import {
+  fetchDaemonStatus,
+  getDaemonHealth,
+  getDaemonUrl,
+  isRemoteDaemon,
+  requestDaemonShutdown,
+  type DaemonHealth,
+  type DaemonStatus,
+} from './daemon-transport.js';
 
 export interface DaemonLaunchSpec {
   binary: string;
@@ -84,6 +92,10 @@ export async function restartDaemon(opts: { stopTimeoutMs?: number; startTimeout
     }
   }
 
+  if (isRemoteDaemon()) {
+    return { previousStatus, status: null, stopped, spawned: false };
+  }
+
   spawnDaemonProcess();
   const status = await waitForDaemonStatus(opts.startTimeoutMs ?? 5000);
   return { previousStatus, status, stopped, spawned: true };
@@ -99,6 +111,7 @@ export async function ensureBrowserBridgeReady(
   const preferredContextId = opts.preferredContextId;
 
   const health = await getDaemonHealth({ contextId, preferredContextId });
+  const remote = isRemoteDaemon();
   const daemonVersion = health.status?.daemonVersion;
   const isStale = isDaemonStale(health.status, PKG_VERSION);
   let staleDaemonReplaced = false;
@@ -107,6 +120,13 @@ export async function ensureBrowserBridgeReady(
     const reason = daemonVersion
       ? `v${daemonVersion} ≠ v${PKG_VERSION}`
       : `pre-version daemon, CLI is v${PKG_VERSION}`;
+    if (remote) {
+      throw new BrowserConnectError(
+        `Remote daemon at ${getDaemonUrl()} is outdated (${reason})`,
+        'Restart the daemon on the host machine (opencli daemon restart) so it matches this CLI version.',
+        'daemon-not-running',
+      );
+    }
     if (verbose && (process.env.OPENCLI_VERBOSE || process.stderr.isTTY)) {
       process.stderr.write(`⚠️  Stale daemon detected (${reason}). Restarting...\n`);
     }
@@ -145,6 +165,14 @@ export async function ensureBrowserBridgeReady(
   }
 
   if (staleDaemonReplaced || health.state === 'stopped') {
+    if (remote) {
+      throw new BrowserConnectError(
+        `Remote opencli daemon is not reachable at ${getDaemonUrl()}`,
+        'Make sure the daemon is running on the host (e.g. OPENCLI_DAEMON_HOST=0.0.0.0 OPENCLI_DAEMON_TOKEN=<secret> opencli daemon restart) ' +
+        'and check OPENCLI_DAEMON_URL / OPENCLI_DAEMON_TOKEN.',
+        'daemon-not-running',
+      );
+    }
     if (verbose && (process.env.OPENCLI_VERBOSE || process.stderr.isTTY)) {
       process.stderr.write('⏳ Starting daemon...\n');
     }
