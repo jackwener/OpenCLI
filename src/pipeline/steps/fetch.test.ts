@@ -32,6 +32,28 @@ describe('stepFetch', () => {
     }
   });
 
+  it('gives up on a server that accepts the request and never answers', async () => {
+    const server = createServer(() => { /* never respond */ });
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(0, '127.0.0.1', resolve);
+    });
+    try {
+      const port = (server.address() as AddressInfo).port;
+      await expect(stepFetch(null, {
+        url: `http://127.0.0.1:${port}/slow`,
+        timeout: 0.2,
+      }, null, {})).rejects.toMatchObject({ code: 'FETCH_ERROR', message: expect.stringContaining('No response') });
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+    }
+  }, 5000);
+
+  it('rejects a non-positive fetch timeout', async () => {
+    await expect(stepFetch(null, { url: 'http://127.0.0.1:1/x', timeout: 0 }, null, {})).rejects.toBeInstanceOf(ArgumentError);
+  });
+
   it.each([
     ['/search#details?view=1', '/search?q=a%26b#details?view=1'],
     ['/search?existing=1#details', '/search?existing=1&q=a%26b#details'],
