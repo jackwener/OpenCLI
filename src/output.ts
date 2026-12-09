@@ -71,6 +71,14 @@ function renderTable(data: unknown, opts: RenderOptions): void {
   console.log(footer.join(' · '));
 }
 
+/**
+ * Columns whose single-row output is the payload itself, not a table.
+ * `plain` and `md` must agree here: they are two renderings of the same
+ * chat-style commands, and a key present in one but not the other silently
+ * changes the format depending on `-f`.
+ */
+const SINGLE_PAYLOAD_KEYS = new Set(['response', 'content', 'markdown', 'text', 'value']);
+
 function renderPlain(data: unknown): void {
   const rows = normalizeRows(data);
   if (!rows.length) return;
@@ -81,7 +89,7 @@ function renderPlain(data: unknown): void {
     const entries = Object.entries(row);
     if (entries.length === 1) {
       const [key, value] = entries[0];
-      if (key === 'response' || key === 'content' || key === 'markdown' || key === 'text' || key === 'value') {
+      if (SINGLE_PAYLOAD_KEYS.has(key)) {
         console.log(String(value ?? ''));
         return;
       }
@@ -111,7 +119,7 @@ function renderMarkdown(data: unknown, opts: RenderOptions): void {
     const entries = Object.entries(rows[0]);
     if (entries.length === 1) {
       const [key, value] = entries[0];
-      if (key === 'content' || key === 'markdown' || key === 'text' || key === 'value') {
+      if (SINGLE_PAYLOAD_KEYS.has(key)) {
         console.log(String(value ?? ''));
         return;
       }
