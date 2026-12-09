@@ -6,7 +6,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { ArgumentError, CommandExecutionError } from '@jackwener/opencli/errors';
 import { getRegistry } from '@jackwener/opencli/registry';
 import { __test__ } from './reply.js';
-import { __test__ as utilsTest } from './utils.js';
+import { __test__ as utilsTest, COMPOSER_FILE_INPUT_SELECTOR, COMPOSER_TEXTAREA_SELECTOR } from './utils.js';
 import { createPageMock } from '../test-utils.js';
 
 describe('twitter reply command', () => {
@@ -23,7 +23,7 @@ describe('twitter reply command', () => {
             text: 'text-only reply',
         });
         expect(page.goto).toHaveBeenCalledWith('https://x.com/compose/post?in_reply_to=2040254679301718161', { waitUntil: 'load', settleMs: 2500 });
-        expect(page.wait).toHaveBeenCalledWith({ selector: '[data-testid="tweetTextarea_0"]', timeout: 15 });
+        expect(page.wait).toHaveBeenCalledWith({ selector: COMPOSER_TEXTAREA_SELECTOR, timeout: 15 });
         expect(result).toEqual([
             {
                 status: 'success',
@@ -92,9 +92,9 @@ describe('twitter reply command', () => {
             image: imagePath,
         });
         expect(page.goto).toHaveBeenCalledWith('https://x.com/compose/post?in_reply_to=2040254679301718161', { waitUntil: 'load', settleMs: 2500 });
-        expect(page.wait).toHaveBeenNthCalledWith(1, { selector: '[data-testid="tweetTextarea_0"]', timeout: 15 });
-        expect(page.wait).toHaveBeenNthCalledWith(2, { selector: 'input[type="file"][data-testid="fileInput"]', timeout: 20 });
-        expect(setFileInput).toHaveBeenCalledWith([imagePath], 'input[type="file"][data-testid="fileInput"]');
+        expect(page.wait).toHaveBeenNthCalledWith(1, { selector: COMPOSER_TEXTAREA_SELECTOR, timeout: 15 });
+        expect(page.wait).toHaveBeenNthCalledWith(2, { selector: COMPOSER_FILE_INPUT_SELECTOR, timeout: 20 });
+        expect(setFileInput).toHaveBeenCalledWith([imagePath], COMPOSER_FILE_INPUT_SELECTOR);
         expect(result).toEqual([
             {
                 status: 'success',
@@ -167,7 +167,7 @@ describe('twitter reply command', () => {
         expect(page.goto).toHaveBeenNthCalledWith(1, 'https://x.com/compose/post?in_reply_to=2040254679301718161', { waitUntil: 'load', settleMs: 2500 });
         expect(page.goto).toHaveBeenNthCalledWith(2, url, { waitUntil: 'load', settleMs: 2500 });
         expect(page.evaluate.mock.calls[0][0]).toContain('[data-testid="reply"]');
-        expect(wait).toHaveBeenLastCalledWith({ selector: '[data-testid="tweetTextarea_0"]', timeout: 15 });
+        expect(wait).toHaveBeenLastCalledWith({ selector: COMPOSER_TEXTAREA_SELECTOR, timeout: 15 });
         expect(result).toEqual([{ status: 'success', message: 'Reply posted successfully.', text: 'fallback reply' }]);
     });
     it('treats an X success toast as success after a Promise was collected error', async () => {

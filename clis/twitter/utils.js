@@ -11,8 +11,13 @@ import { ArgumentError } from '@jackwener/opencli/errors';
  */
 export const TWITTER_BEARER_TOKEN = 'AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs%3D1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA';
 
-/** File-input selector used by the X /compose/post route for both posts and replies. */
-export const COMPOSER_FILE_INPUT_SELECTOR = 'input[type="file"][data-testid="fileInput"]';
+/**
+ * Selectors for X's compose dialog. The November 2026 redesign removed the
+ * old test ids, so prefer its semantic controls while retaining them as a
+ * fallback for the legacy composer.
+ */
+export const COMPOSER_TEXTAREA_SELECTOR = "[role=\"dialog\"] textarea[aria-label=\"What's happening?\"], [data-testid=\"tweetTextarea_0\"]";
+export const COMPOSER_FILE_INPUT_SELECTOR = '[role="dialog"] input[type="file"], input[type="file"][data-testid="fileInput"]';
 
 /** Image formats the X composer accepts. */
 export const SUPPORTED_IMAGE_EXTENSIONS = new Set(['.jpg', '.jpeg', '.png', '.gif', '.webp']);

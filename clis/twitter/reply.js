@@ -5,13 +5,14 @@ import { cli, Strategy } from '@jackwener/opencli/registry';
 import { parseTweetUrl, unwrapBrowserResult } from './shared.js';
 import {
     COMPOSER_FILE_INPUT_SELECTOR,
+    COMPOSER_TEXTAREA_SELECTOR,
     attachComposerImage,
     buildTwitterToastClassifierSource,
     downloadRemoteImage,
     resolveImagePath,
 } from './utils.js';
 
-const COMPOSER_SELECTOR = '[data-testid="tweetTextarea_0"]';
+const COMPOSER_SELECTOR = COMPOSER_TEXTAREA_SELECTOR;
 const SUBMIT_POLL_MS = 500;
 const SUBMIT_TIMEOUT_MS = 15_000;
 
@@ -86,7 +87,7 @@ async function insertReplyText(page, text) {
     return requireReplyActionResult(await page.evaluate(`(async () => {
       try {
           const visible = (el) => !!el && (el.offsetParent !== null || el.getClientRects().length > 0);
-          const boxes = Array.from(document.querySelectorAll('[data-testid="tweetTextarea_0"]'));
+          const boxes = Array.from(document.querySelectorAll(${JSON.stringify(COMPOSER_TEXTAREA_SELECTOR)}));
           const box = boxes.find(visible) || boxes[0];
           if (!box) {
               return { ok: false, message: 'Could not find the reply text area. Are you logged in?' };
@@ -108,7 +109,7 @@ async function insertReplyText(page, text) {
 
           await new Promise(r => setTimeout(r, 1000));
           const normalize = s => String(s || '').replace(/\\u00a0/g, ' ').replace(/\\s+/g, ' ').trim();
-          const actual = box.innerText || box.textContent || '';
+          const actual = box.value ?? box.innerText ?? box.textContent ?? '';
           if (!normalize(actual).includes(normalize(textToInsert))) {
               return { ok: false, message: 'Could not verify reply text in the composer after typing.', actualText: actual };
           }
@@ -126,9 +127,9 @@ async function clickReplyButton(page) {
           const visible = (el) => !!el && (el.offsetParent !== null || el.getClientRects().length > 0);
           for (let i = 0; i < ${JSON.stringify(iterations)}; i++) {
               const buttons = Array.from(
-                  document.querySelectorAll('[data-testid="tweetButton"], [data-testid="tweetButtonInline"]')
+                  document.querySelectorAll('[data-testid="tweetButton"], [data-testid="tweetButtonInline"], [role="dialog"] button')
               );
-              const btn = buttons.find((el) => visible(el) && !el.disabled && el.getAttribute('aria-disabled') !== 'true');
+              const btn = buttons.find((el) => visible(el) && !el.disabled && el.getAttribute('aria-disabled') !== 'true' && (el.matches('[data-testid="tweetButton"], [data-testid="tweetButtonInline"]') || (el.textContent || '').trim() === 'Post'));
               if (btn) {
                   for (const toast of Array.from(document.querySelectorAll('[role="alert"], [data-testid="toast"]'))) {
                       if (visible(toast)) toast.setAttribute('data-opencli-before-reply-toast', 'true');

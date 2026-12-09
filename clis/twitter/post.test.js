@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { JSDOM } from 'jsdom';
 import { CommandExecutionError } from '@jackwener/opencli/errors';
 import { getRegistry } from '@jackwener/opencli/registry';
+import { COMPOSER_FILE_INPUT_SELECTOR, COMPOSER_TEXTAREA_SELECTOR } from './utils.js';
 import './post.js';
 
 vi.mock('node:fs', async (importOriginal) => {
@@ -62,7 +63,7 @@ describe('twitter post command', () => {
 
         expect(result).toEqual([{ status: 'success', message: 'Tweet posted successfully.', text: 'hello world' }]);
         expect(page.goto).toHaveBeenCalledWith('https://x.com/compose/post', { waitUntil: 'load', settleMs: 2500 });
-        expect(page.wait).toHaveBeenNthCalledWith(1, { selector: '[data-testid="tweetTextarea_0"]', timeout: 15 });
+        expect(page.wait).toHaveBeenNthCalledWith(1, { selector: COMPOSER_TEXTAREA_SELECTOR, timeout: 15 });
         expect(page.insertText).toHaveBeenCalledWith('hello world');
     });
 
@@ -152,7 +153,7 @@ describe('twitter post command', () => {
         const result = await command.func(page, { text: 'with fallback', images: 'a.png' });
 
         expect(result).toEqual([{ status: 'success', message: 'Tweet posted successfully.', text: 'with fallback' }]);
-        expect(setFileInput).toHaveBeenCalledWith(['/abs/a.png'], 'input[type="file"][data-testid="fileInput"]');
+        expect(setFileInput).toHaveBeenCalledWith(['/abs/a.png'], COMPOSER_FILE_INPUT_SELECTOR);
         expect(page.evaluate.mock.calls[0][0]).toContain('new DataTransfer()');
     });
 
@@ -172,7 +173,7 @@ describe('twitter post command', () => {
 
         const result = await command.func(page, { text: 'image + text', images: 'a.png' });
         expect(result).toEqual([{ status: 'success', message: 'Tweet posted successfully.', text: 'image + text' }]);
-        expect(setFileInput).toHaveBeenCalledWith(['/abs/a.png'], 'input[type="file"][data-testid="fileInput"]');
+        expect(setFileInput).toHaveBeenCalledWith(['/abs/a.png'], COMPOSER_FILE_INPUT_SELECTOR);
         expect(page.evaluate.mock.calls[0][0]).toContain('new DataTransfer()');
         expect(page.insertText).toHaveBeenCalledWith('image + text');
     });
@@ -190,8 +191,8 @@ describe('twitter post command', () => {
         const result = await command.func(page, { text: 'with images', images: 'a.png,b.png' });
 
         expect(result).toEqual([{ status: 'success', message: 'Tweet posted successfully.', text: 'with images' }]);
-        expect(page.wait).toHaveBeenNthCalledWith(2, { selector: 'input[type="file"][data-testid="fileInput"]', timeout: 20 });
-        expect(page.setFileInput).toHaveBeenCalledWith(['/abs/a.png', '/abs/b.png'], 'input[type="file"][data-testid="fileInput"]');
+        expect(page.wait).toHaveBeenNthCalledWith(2, { selector: COMPOSER_FILE_INPUT_SELECTOR, timeout: 20 });
+        expect(page.setFileInput).toHaveBeenCalledWith(['/abs/a.png', '/abs/b.png'], COMPOSER_FILE_INPUT_SELECTOR);
         expect(page.insertText).toHaveBeenCalledWith('with images');
         expect(page.setFileInput.mock.invocationCallOrder[0]).toBeLessThan(page.insertText.mock.invocationCallOrder[0]);
 
@@ -231,12 +232,15 @@ describe('twitter post command', () => {
         const submitScript = page.evaluate.mock.calls[3][0];
         expect(submitScript).toContain('successToast');
         expect(submitScript).toContain('your post was sent');
+        const clickScript = page.evaluate.mock.calls[2][0];
+        expect(clickScript).toContain('CreateTweet');
+        expect(clickScript).toContain('__opencliTwitterCreateTweet');
     });
 
     // The compose route is a modal over the home timeline. The helper stubs the
     // pre-submit steps but runs click + submit polling against a real DOM.
-    const runPostAgainstDom = async (html, text, { afterClickHtml = '' } = {}) => {
-        const dom = new JSDOM(`<!doctype html><body><button data-testid="tweetButton">Post</button>${html}</body>`, {
+    const runPostAgainstDom = async (html, text, { afterClickHtml = '', composerHtml = '<button data-testid="tweetButton">Post</button>' } = {}) => {
+        const dom = new JSDOM(`<!doctype html><body>${composerHtml}${html}</body>`, {
             url: 'https://x.com/compose/post',
             runScripts: 'outside-only',
         });
@@ -261,6 +265,14 @@ describe('twitter post command', () => {
         });
         return getCommand().func(page, { text });
     };
+
+    it('uses the redesigned dialog textarea and Post button', async () => {
+        const toast = '<div role="alert">Your post was sent. <a href="/me/status/2222222222222222222">View</a></div>';
+        await expect(runPostAgainstDom('', 'modern compose', {
+            composerHtml: '<div role="dialog"><textarea aria-label="What\'s happening?"></textarea><input type="file"><button>Post</button></div>',
+            afterClickHtml: toast,
+        })).resolves.toMatchObject([{ status: 'success', text: 'modern compose' }]);
+    });
 
     it('does not report success from a cleared composer and a timeline permalink', async () => {
         const timelineOnly = '<article><a href="/nasa/status/1111111111111111111">someone else</a></article>';
