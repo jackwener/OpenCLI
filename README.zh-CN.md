@@ -90,7 +90,20 @@ OpenCLI 通过轻量 Browser Bridge 扩展和本地微型 daemon 与 Chrome/Chro
 opencli doctor
 ```
 
-### 4. 跑第一个命令
+### 4. 可选：为 Chrome profile 命名
+
+每个 Chrome profile 都有独立的 OpenCLI 扩展实例。如果你使用多个 Chrome profile，可以列出已连接的 profile，并为它们设置本地别名：
+
+```bash
+opencli profile list
+opencli profile rename <contextId> work
+opencli profile use work
+opencli --profile work browser main state
+```
+
+只有一个已连接的 profile 时，OpenCLI 会自动使用它。多个 profile 同时连接且未设置默认值时，OpenCLI 会提示你选择，不会自行猜测。
+
+### 5. 跑第一个命令
 
 ```bash
 opencli list
@@ -187,6 +200,7 @@ Agent 在内部自动处理所有 `opencli browser` 命令——你只需用自�
 
 | 变量 | 默认值 | 说明 |
 |------|--------|------|
+| `OPENCLI_PROFILE` | — | 多个 Chrome profile 同时连接时，指定 Browser Bridge 使用的 profile 别名或 contextId |
 | `OPENCLI_WINDOW` | 命令默认值 | 设为 `foreground` 或 `background` 来覆盖 Browser Bridge 窗口位置。浏览器型命令也支持 `--window <foreground\|background>` |
 | `OPENCLI_SITE_SESSION` | adapter 默认值 | 设为 `ephemeral` 或 `persistent`，覆盖浏览器型 adapter 命令的 `siteSession` 元数据。`ephemeral` 会在命令结束时释放一次性标签页，自动化窗口会保留为可复用的容器；`persistent` 会复用该站点的 session。命令级 `--site-session` 优先。 |
 | `OPENCLI_CLOSE_OWNED_TAB` | `0` | 设为 `1`，显式关闭会话或一次性 adapter 清理时关闭当前租约拥有的标签，不保留空白占位页。需要支持此功能的 Browser Bridge 扩展。 |
