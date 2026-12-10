@@ -2824,12 +2824,23 @@ async function handleSetFileInput(cmd, leaseKey) {
   }
   const cmdTabId = await resolveCommandTabId(cmd);
   const tabId = await resolveTabId(cmdTabId, leaseKey);
+  const fileAccess = await chrome.extension?.isAllowedFileSchemeAccess?.().catch(() => void 0);
+  if (fileAccess === false) return errorResult(cmd.id, fileAccessFailure());
   try {
     await setFileInputFiles(tabId, cmd.files, cmd.selector);
     return pageScopedResult(cmd.id, tabId, { count: cmd.files.length });
   } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    if (fileAccess === void 0 && message.includes("Not allowed")) return errorResult(cmd.id, fileAccessFailure());
     return errorResult(cmd.id, err);
   }
+}
+function fileAccessFailure() {
+  return new CommandFailure(
+    "file_access_denied",
+    "Not allowed: Chrome blocked setting files on the file input because the OpenCLI extension cannot read local files.",
+    'Open chrome://extensions, click Details on OpenCLI, turn on "Allow access to file URLs", then retry.'
+  );
 }
 async function handleInsertText(cmd, leaseKey) {
   if (typeof cmd.text !== "string") {
