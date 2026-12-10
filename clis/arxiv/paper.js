@@ -14,7 +14,7 @@ cli({
     columns: ['id', 'title', 'authors', 'published', 'updated', 'primary_category', 'categories', 'abstract', 'comment', 'pdf', 'url'],
     func: async (args) => {
         const xml = await arxivFetch(`id_list=${encodeURIComponent(args.id)}`);
-        const entries = parseEntries(xml);
+        const entries = parseEntries(xml, { preserveVersion: /v\d+$/.test(args.id) });
         if (!entries.length)
             throw new EmptyResultError('arxiv paper', `Paper ${args.id} was not found. Check the arXiv ID format, e.g. 1706.03762`);
         return entries;

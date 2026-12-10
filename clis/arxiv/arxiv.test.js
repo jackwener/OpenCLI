@@ -1,4 +1,8 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { getRegistry } from '@jackwener/opencli/registry';
+
+import './paper.js';
+import './search.js';
 
 import { normalizeArxivCategory, normalizeArxivLimit, parseEntries } from './utils.js';
 
@@ -30,6 +34,49 @@ const SAMPLE_ENTRY_XML = `<?xml version='1.0' encoding='UTF-8'?>
 </feed>`;
 
 describe('arxiv adapter', () => {
+
+  afterEach(() => vi.unstubAllGlobals());
+
+  it.each(['v1', 'v7'])('paper keeps the abstract link on explicit revision %s', async (version) => {
+    const entryId = `1706.03762${version}`;
+    const response = SAMPLE_ENTRY_XML.replaceAll('1706.03762v7', entryId);
+    const fetch = vi.fn(async () => new Response(response));
+    vi.stubGlobal('fetch', fetch);
+
+    const [entry] = await getRegistry().get('arxiv/paper').func({ id: entryId });
+
+    expect(fetch).toHaveBeenCalledWith(`https://export.arxiv.org/api/query?id_list=${entryId}`);
+    expect(entry).toMatchObject({
+      id: '1706.03762',
+      url: `https://arxiv.org/abs/${entryId}`,
+      pdf: `https://arxiv.org/pdf/${entryId}`,
+    });
+  });
+
+  it('paper uses the explicit revision for a legacy ID even without a PDF link', async () => {
+    const response = SAMPLE_ENTRY_XML
+      .replaceAll('1706.03762v7', 'hep-th/9901001v2')
+      .replace(/    <link [^\n]+\n/g, '');
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(response)));
+
+    const [entry] = await getRegistry().get('arxiv/paper').func({ id: 'hep-th/9901001v2' });
+
+    expect(entry).toMatchObject({
+      id: 'hep-th/9901001',
+      url: 'https://arxiv.org/abs/hep-th/9901001v2',
+      pdf: 'https://arxiv.org/pdf/hep-th/9901001v2',
+    });
+  });
+
+  it('unversioned paper lookups and search retain unversioned abstract URLs', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(SAMPLE_ENTRY_XML)));
+    const [paper] = await getRegistry().get('arxiv/paper').func({ id: '1706.03762' });
+    const [search] = await getRegistry().get('arxiv/search').func({ query: 'attention' });
+
+    for (const entry of [paper, search]) {
+      expect(entry).toMatchObject({ id: '1706.03762', url: 'https://arxiv.org/abs/1706.03762' });
+    }
+  });
 
   it('parseEntries returns full abstract, all authors, pdf, primary category and comment', () => {
     const [entry] = parseEntries(SAMPLE_ENTRY_XML);
