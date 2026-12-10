@@ -1,8 +1,10 @@
 /**
- * Shared machinery of the Xiaohongshu publisher command (publish.js): field
- * filling, file upload, topic typing primitives, and the publish/draft
- * submission and success reading used by the creator center.
+ * Shared helpers for Xiaohongshu publisher commands (publish.js image notes,
+ * publish-video.js video notes): field filling, file upload, topic typing
+ * primitives, and the publish/draft submission and success reading used by the
+ * creator center.
  */
+import { randomUUID } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { ArgumentError, CommandExecutionError } from '@jackwener/opencli/errors';
@@ -650,4 +652,389 @@ export async function readPublishOutcome(page, markers, { strict = false } = {})
     const url = String(finalUrl || '');
     const navigatedAway = !url.includes('/publish/publish') && !(strict && /login|passport|signin|captcha/i.test(url));
     return { successMsg, finalUrl, navigatedAway };
+}
+
+// ── Video notes ──────────────────────────────────────────────────────────────
+
+/**
+ * Sniff a file's MIME type from its leading bytes so uploads do not depend on
+ * the file extension. Returns null for unknown signatures.
+ */
+export function sniffMime(filePath) {
+    let head;
+    try {
+        const fd = fs.openSync(filePath, 'r');
+        try {
+            const buf = Buffer.alloc(32);
+            const read = fs.readSync(fd, buf, 0, 32, 0);
+            head = buf.subarray(0, read);
+        } finally {
+            fs.closeSync(fd);
+        }
+    } catch {
+        return null;
+    }
+    if (head.length >= 3 && head[0] === 0xff && head[1] === 0xd8 && head[2] === 0xff) return 'image/jpeg';
+    if (head.length >= 8 && head.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) return 'image/png';
+    if (head.length >= 6 && head.subarray(0, 6).toString('latin1') === 'GIF87a') return 'image/gif';
+    if (head.length >= 6 && head.subarray(0, 6).toString('latin1') === 'GIF89a') return 'image/gif';
+    if (head.length >= 12 && head.subarray(0, 4).toString('latin1') === 'RIFF' && head.subarray(8, 12).toString('latin1') === 'WEBP') return 'image/webp';
+    if (head.length >= 12 && head.subarray(4, 8).toString('latin1') === 'ftyp') {
+        const brand = head.subarray(8, 12).toString('latin1').toLowerCase();
+        if (brand.startsWith('qt') || brand.startsWith('m4')) return 'video/quicktime';
+        return 'video/mp4';
+    }
+    return null;
+}
+
+/**
+ * Validate a media file before any navigation: must exist, sniff to one of the
+ * accepted MIME types, and stay under the size cap. Returns { absPath, mime, size }.
+ */
+export function validateMediaFile(filePath, { accepted, maxBytes, label }) {
+    const absPath = path.resolve(String(filePath || '').trim());
+    if (!fs.existsSync(absPath)) {
+        throw new ArgumentError(`${label} file not found: ${absPath}`);
+    }
+    const stat = fs.statSync(absPath);
+    if (!stat.isFile()) {
+        throw new ArgumentError(`${label} is not a file: ${absPath}`);
+    }
+    if (stat.size <= 0) {
+        throw new ArgumentError(`${label} file is empty: ${absPath}`);
+    }
+    if (maxBytes && stat.size > maxBytes) {
+        throw new ArgumentError(`${label} is ${(stat.size / 1024 / 1024).toFixed(1)}MB; the limit is ${(maxBytes / 1024 / 1024).toFixed(0)}MB`);
+    }
+    const mime = sniffMime(absPath);
+    if (!mime || !accepted.includes(mime)) {
+        throw new ArgumentError(`${label} is not a supported file type (sniffed ${mime || 'unknown'}); accepted: ${accepted.join(', ')}`);
+    }
+    return { absPath, mime, size: stat.size };
+}
+
+/**
+ * File bytes staged per evaluate call in the DataTransfer fallback. The daemon
+ * rejects command bodies over 1 MB, so one whole video cannot be sent at once;
+ * each base64 chunk stays well below that limit.
+ */
+export const UPLOAD_CHUNK_BYTES = 256 * 1024;
+
+/**
+ * Stage local files into the page and hand them to the file input as a
+ * DataTransfer: each file is read in bounded chunks, pushed into a per-run
+ * array as base64, then decoded and wrapped in File objects in the page.
+ * Returns { ok, count, via } or { ok: false, error } and always drops the
+ * staged bytes.
+ */
+export async function stageFilesIntoInput(page, absPaths, selector) {
+    const key = `__opencliXhsUpload_${randomUUID().replace(/-/g, '')}`;
+    const files = absPaths.map((absPath) => ({
+        name: path.basename(absPath),
+        mimeType: sniffMime(absPath) || 'application/octet-stream',
+    }));
+    const resetStaged = `(() => { window.${key} = []; return true; })()`;
+    await page.evaluate(resetStaged);
+    try {
+        let staged = 0;
+        for (let index = 0; index < absPaths.length; index += 1) {
+            const fd = fs.openSync(absPaths[index], 'r');
+            try {
+                const size = fs.fstatSync(fd).size;
+                const expected = Math.ceil(size / UPLOAD_CHUNK_BYTES);
+                const before = staged;
+                const buffer = Buffer.allocUnsafe(UPLOAD_CHUNK_BYTES);
+                for (let position = 0; position < size;) {
+                    const read = fs.readSync(fd, buffer, 0, UPLOAD_CHUNK_BYTES, position);
+                    if (read <= 0) break;
+                    position += read;
+                    staged += 1;
+                    const count = unwrapBrowserResult(await page.evaluate(`
+          (() => { window.${key}.push(${JSON.stringify(buffer.subarray(0, read).toString('base64'))}); return window.${key}.length; })()
+        `));
+                    // A reloaded page or a dropped evaluate leaves the array
+                    // short; assembling it would hand the site a truncated file.
+                    if (count !== staged) {
+                        throw new Error(`staged ${count} of ${staged} chunks for ${files[index].name}`);
+                    }
+                }
+                files[index].chunks = staged - before;
+                if (files[index].chunks !== expected) {
+                    throw new Error(`${files[index].name} changed while it was being read`);
+                }
+            } finally {
+                fs.closeSync(fd);
+            }
+        }
+        return unwrapBrowserResult(await page.evaluate(`
+      (() => {
+        const files = ${JSON.stringify(files)};
+        const parts = window.${key};
+        const input = document.querySelector(${JSON.stringify(selector)});
+        if (!input) return { ok: false, count: 0, error: 'File input not found: ' + ${JSON.stringify(selector)} };
+        const dt = new DataTransfer();
+        let cursor = 0;
+        for (const file of files) {
+          const slices = parts.slice(cursor, cursor + file.chunks);
+          cursor += file.chunks;
+          const bytes = slices.map((chunk) => {
+            const binary = atob(chunk);
+            const out = new Uint8Array(binary.length);
+            for (let i = 0; i < binary.length; i += 1) out[i] = binary.charCodeAt(i);
+            return out;
+          });
+          dt.items.add(new File(bytes, file.name, { type: file.mimeType }));
+        }
+        Object.defineProperty(input, 'files', { value: dt.files, writable: false, configurable: true });
+        input.dispatchEvent(new Event('change', { bubbles: true }));
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        return { ok: true, count: dt.files.length, via: 'chunkedDataTransfer' };
+      })()
+    `));
+    } finally {
+        await Promise.resolve(page.evaluate(resetStaged)).catch(() => {});
+    }
+}
+
+/**
+ * Upload files into a file input. page.setFileInput (CDP DOM.setFileInputFiles)
+ * goes first: Chrome reads the files from disk and nothing crosses the bridge.
+ * When it cannot run — the intercepted chooser never opens on a hidden input
+ * (#2670), or Chrome rejects the debugger call ("-32000 Not allowed", crbug
+ * 928255) — the bytes are staged into the page in chunks instead, the fallback
+ * wechat-channels/publish.js and weixin/create-sticker.js use. MIME types come
+ * from the file bytes.
+ */
+export async function uploadFiles(page, absPaths, selector) {
+    let setFileInputError;
+    if (typeof page.setFileInput === 'function') {
+        try {
+            await page.setFileInput(absPaths, selector);
+            return { ok: true, count: absPaths.length, via: 'setFileInput' };
+        } catch (err) {
+            setFileInputError = err instanceof Error ? err.message : String(err);
+        }
+    }
+    if (typeof page.evaluate !== 'function') {
+        return { ok: false, count: 0, error: setFileInputError || 'No upload path available' };
+    }
+    const withOrigin = (error) => (setFileInputError ? `${error} (setFileInput: ${setFileInputError})` : error);
+    try {
+        const injected = unwrapBrowserResult(await stageFilesIntoInput(page, absPaths, selector));
+        if (injected && typeof injected === 'object' && 'ok' in injected && !injected.ok) {
+            injected.error = withOrigin(injected.error);
+        }
+        return injected;
+    } catch (err) {
+        return { ok: false, count: 0, error: withOrigin(err instanceof Error ? err.message : String(err)) };
+    }
+}
+
+/**
+ * Verify a video note's submit: a visible success marker, or a navigation away
+ * from the composer that is not a bounce to a login wall. Returns the marker
+ * text (may be '' when navigation alone proves success); throws a typed error
+ * otherwise.
+ */
+export async function verifyPublishSuccess(page, isDraft) {
+    const markers = isDraft ? ['草稿已保存', '暂存成功', '保存成功', '保存于'] : ['发布成功'];
+    const { successMsg, finalUrl, navigatedAway } = await readPublishOutcome(page, markers, { strict: true });
+    if (!successMsg && !navigatedAway) {
+        throw new CommandExecutionError(
+            `${isDraft ? '暂存成功' : '发布成功'} could not be verified: no success marker or post-submit navigation was observed. `
+            + `Current URL: ${finalUrl || 'empty'}`,
+        );
+    }
+    return { successMsg, finalUrl };
+}
+
+/** Total wait for a video upload + transcode before failing closed. */
+export const TRANSCODE_TIMEOUT_MS = 180_000;
+
+/**
+ * Wait until a creator-center video upload finished and the editor form
+ * rendered. Fails closed on a reported failure or on timeout — a
+ * half-uploaded video must not be published.
+ */
+export async function waitForVideoReady(page, { timeoutMs = TRANSCODE_TIMEOUT_MS, titleSelectors = TITLE_SELECTORS, pollSeconds = 2 } = {}) {
+    const deadline = Date.now() + timeoutMs;
+    let lastState = null;
+    while (Date.now() < deadline) {
+        lastState = unwrapBrowserResult(await page.evaluate(`
+          (titleSels => {
+            const bodyText = document.body.innerText || '';
+            const hasForm = titleSels.some((s) => {
+              const el = document.querySelector(s);
+              return el && el.offsetParent !== null;
+            });
+            const uploading = bodyText.includes('上传中') || bodyText.includes('转码中') || !!document.querySelector('[class*="progress"][class*="upload"]');
+            const failed = bodyText.includes('上传失败') || bodyText.includes('转码失败');
+            const done = bodyText.includes('上传成功') || bodyText.includes('重新上传') || bodyText.includes('替换视频') || bodyText.includes('设置封面') || bodyText.includes('修改封面');
+            return { hasForm, uploading, done, failed };
+          })(${JSON.stringify(titleSelectors)})
+        `));
+        if (lastState?.failed) {
+            throw new CommandExecutionError('Xiaohongshu reported a video upload/transcode failure.');
+        }
+        if (lastState?.hasForm && lastState?.done && !lastState?.uploading) return;
+        await page.wait({ time: pollSeconds });
+    }
+    throw new CommandExecutionError(
+        `Video upload did not finish within ${Math.round(timeoutMs / 1000)}s (last state: ${JSON.stringify(lastState)}). Nothing was published.`,
+    );
+}
+
+/** Cover images are small; anything larger is a mistake, not a cover. */
+export const COVER_MAX_BYTES = 20 * 1024 * 1024;
+
+export const COVER_ACCEPTED_MIMES = ['image/png', 'image/jpeg'];
+
+/**
+ * Apply a custom cover to the video note.
+ *
+ * Flow (creator center, verified 2026-11-09): the cover preview hides
+ * 「编辑封面」 until hovered, so the entry is clicked directly in the page;
+ * the editor exposes `input[aria-label="上传封面图片"]`, and 「完成」 closes
+ * it. Every stage is a postcondition: a requested cover that cannot be
+ * opened, uploaded or confirmed throws — the publish must not silently fall
+ * back to the default frame.
+ */
+export async function uploadCover(page, coverPath) {
+    const opened = unwrapBrowserResult(await page.evaluate(`
+      (() => {
+        const entry = document.querySelector('.cover-edit-entry');
+        if (entry) { entry.click(); return true; }
+        const labels = ['编辑封面', '设置封面', '修改封面', '更换封面'];
+        const el = Array.from(document.querySelectorAll('div,span,button'))
+          .find(node => node.offsetParent !== null && labels.includes((node.textContent || '').trim()));
+        if (!el) return false;
+        el.click();
+        return true;
+      })()
+    `));
+    if (!opened) {
+        throw new CommandExecutionError('Cover editor entry was not found on the publish page.');
+    }
+    await page.wait({ time: 2 });
+
+    const selector = unwrapBrowserResult(await page.evaluate(`
+      (() => {
+        let input = document.querySelector('input[aria-label="上传封面图片"]');
+        if (!input) {
+          const clear = document.querySelector('.uploaded-thumbnail-clear');
+          if (clear) clear.click();
+          input = document.querySelector('input[aria-label="上传封面图片"]');
+        }
+        if (!input) {
+          input = Array.from(document.querySelectorAll('input[type="file"]')).find(el => {
+            const accept = (el.getAttribute('accept') || '').toLowerCase();
+            const aria = el.getAttribute('aria-label') || '';
+            return /image|png|jpe?g/.test(accept) || /封面/.test(aria);
+          });
+        }
+        if (!input) return null;
+        input.setAttribute('data-opencli-cover-input', '1');
+        return 'input[data-opencli-cover-input="1"]';
+      })()
+    `));
+    if (!selector) {
+        throw new CommandExecutionError('Cover upload input was not found after opening the cover editor.');
+    }
+
+    const uploaded = await uploadFiles(page, [coverPath], selector);
+    if (!uploaded?.ok) {
+        throw new CommandExecutionError(`Cover upload failed: ${uploaded?.error || 'unknown'}. Nothing was published.`);
+    }
+    await page.wait({ time: 3 });
+
+    let confirmed = false;
+    for (let attempt = 0; attempt < 3 && !confirmed; attempt += 1) {
+        confirmed = Boolean(unwrapBrowserResult(await page.evaluate(`
+          (() => {
+            const btn = Array.from(document.querySelectorAll('button, .d-button'))
+              .find(el => el.offsetParent !== null && (el.textContent || '').trim() === '完成');
+            if (!btn) return false;
+            btn.click();
+            return true;
+          })()
+        `)));
+        if (!confirmed) await page.wait({ time: 1 });
+    }
+    if (!confirmed) {
+        throw new CommandExecutionError('Cover editor confirm (完成) was not found; the cover was not applied.');
+    }
+    await page.wait({ time: 2 });
+
+    const applied = unwrapBrowserResult(await page.evaluate(`
+      (() => {
+        const preview = document.querySelector('.default.row, .cover-plugin-preview img');
+        if (!preview) return false;
+        if (preview.tagName === 'IMG') return Boolean(preview.getAttribute('src'));
+        return /url\\(/.test(getComputedStyle(preview).backgroundImage || '');
+      })()
+    `));
+    if (!applied) {
+        throw new CommandExecutionError('Cover preview did not update after confirming; the cover was not applied.');
+    }
+    return 'ok';
+}
+
+/**
+ * Set the note's content-type declaration. Only `ai` is supported today:
+ * 「笔记含AI合成内容」. The control is a d-select whose options are mounted
+ * hidden until the select is opened, so the option is clicked by exact text.
+ */
+export async function selectDeclaration(page, declaration) {
+    const value = String(declaration || '').trim().toLowerCase();
+    if (value !== 'ai') {
+        throw new ArgumentError(`Unsupported --declaration value: ${declaration}. Only "ai" is supported.`);
+    }
+    const label = '笔记含AI合成内容';
+
+    const opened = unwrapBrowserResult(await page.evaluate(`
+      (() => {
+        const host = Array.from(document.querySelectorAll('.wrapper, .d-select-wrapper'))
+          .find(el => el && el.offsetParent !== null && /添加内容类型声明|内容类型声明|AI合成/.test(el.innerText || ''));
+        if (!host) return false;
+        host.scrollIntoView({ block: 'center' });
+        const select = host.querySelector('.d-select') || host;
+        select.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
+        select.dispatchEvent(new MouseEvent('mouseup', { bubbles: true }));
+        select.click();
+        return true;
+      })()
+    `));
+    if (!opened) {
+        throw new CommandExecutionError('Content-type declaration control was not found on the publish page.');
+    }
+    await page.wait({ time: 1 });
+
+    const clicked = unwrapBrowserResult(await page.evaluate(`
+      (label => {
+        const visible = Array.from(document.querySelectorAll('.d-option, [role="option"]'))
+          .filter(el => el && el.offsetParent !== null && (el.textContent || '').trim() === label);
+        const all = Array.from(document.querySelectorAll('.d-option, [role="option"], div, span'))
+          .filter(el => el && (el.textContent || '').trim() === label);
+        const el = visible[visible.length - 1] || all[all.length - 1];
+        if (!el) return false;
+        el.click();
+        return true;
+      })(${JSON.stringify(label)})
+    `));
+    if (!clicked) {
+        throw new CommandExecutionError(`Declaration option "${label}" was not found; refusing to publish without it.`);
+    }
+    await page.wait({ time: 1.5 });
+
+    const applied = unwrapBrowserResult(await page.evaluate(`
+      (label => {
+        const host = Array.from(document.querySelectorAll('.wrapper, .d-select-wrapper'))
+          .find(el => el && el.offsetParent !== null && /内容类型声明|AI合成/.test(el.innerText || ''));
+        return Boolean(host && (host.innerText || '').includes(label));
+      })(${JSON.stringify(label)})
+    `));
+    if (!applied) {
+        throw new CommandExecutionError('The declaration was not applied; refusing to publish without it.');
+    }
+    return label;
 }
