@@ -89,7 +89,7 @@ export class Page extends CDPBasePage {
     };
   }
 
-  async goto(url: string, options?: { waitUntil?: 'load' | 'none'; settleMs?: number }): Promise<void> {
+  async goto(url: string, options?: { waitUntil?: 'load' | 'none'; settleMs?: number; allowStaleRetry?: boolean }): Promise<void> {
     let result: { data: unknown; page?: string };
     try {
       result = await sendCommandFull('navigate', {
@@ -102,7 +102,7 @@ export class Page extends CDPBasePage {
       // session lease or open a fresh automation tab. Without this, every subsequent
       // adapter call in the same process keeps re-sending the same dead targetId and
       // cascades into "Page not found:" failures across concurrent calls.
-      if (!isStalePageIdentityError(err) || this._page === undefined) throw err;
+      if (options?.allowStaleRetry === false || !isStalePageIdentityError(err) || this._page === undefined) throw err;
       this._page = undefined;
       result = await sendCommandFull('navigate', {
         url,
@@ -227,12 +227,23 @@ export class Page extends CDPBasePage {
     return Array.isArray(result) ? result : [];
   }
 
-  async newTab(url?: string): Promise<string | undefined> {
-    const result = await sendCommandFull('tabs', {
-      op: 'new',
-      ...(url !== undefined && { url }),
-      ...this._sessionOpts(),
-    });
+  async newTab(url?: string, options?: { fresh?: boolean }): Promise<string | undefined> {
+    let result: { data: unknown; page?: string };
+    try {
+      result = await sendCommandFull('tabs', {
+        op: options?.fresh ? 'new-fresh' : 'new',
+        ...(url !== undefined && { url }),
+        ...this._sessionOpts(),
+      });
+    } catch (err) {
+      if (options?.fresh && err instanceof Error && /Unknown tabs op:\s*new-fresh/i.test(err.message)) {
+        throw new CommandExecutionError(
+          'Browser Bridge extension does not support --fresh tabs.',
+          'Update or reload the Browser Bridge extension, then retry.',
+        );
+      }
+      throw err;
+    }
     this._lastUrl = null;
     return result.page;
   }

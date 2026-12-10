@@ -1755,7 +1755,9 @@ async function ensureOwnedContainerGroupUnlocked(role, fallbackWindowId, ids) {
 }
 async function ensureOwnedContainerWindow(role, initialUrl, mode = "background") {
   const container = ownedContainers[role];
-  if (container.promise) return container.promise;
+  if (container.promise) {
+    return container.promise.then((result) => ({ ...result, createdWindow: false }));
+  }
   container.promise = ensureOwnedContainerWindowUnlocked(role, initialUrl, mode).finally(() => {
     container.promise = null;
   });
@@ -1780,7 +1782,8 @@ async function ensureOwnedContainerWindowUnlocked(role, initialUrl, mode = "back
         const initialTabId2 = await findReusableOwnedContainerTab(group2.windowId, group2.id);
         return {
           windowId: group2.windowId,
-          initialTabId: initialTabId2
+          initialTabId: initialTabId2,
+          createdWindow: false
         };
       }
       if (role === "interactive") {
@@ -1789,7 +1792,8 @@ async function ensureOwnedContainerWindowUnlocked(role, initialUrl, mode = "back
           await focusOwnedWindowIfRequested(idleWindow.windowId, mode);
           return {
             windowId: idleWindow.windowId,
-            initialTabId: idleWindow.tabId
+            initialTabId: idleWindow.tabId,
+            createdWindow: false
           };
         }
         container.windowId = null;
@@ -1799,7 +1803,8 @@ async function ensureOwnedContainerWindowUnlocked(role, initialUrl, mode = "back
         const initialTabId2 = await findReusableOwnedContainerTab(windowId, null);
         return {
           windowId,
-          initialTabId: initialTabId2
+          initialTabId: initialTabId2,
+          createdWindow: false
         };
       }
     }
@@ -1811,7 +1816,8 @@ async function ensureOwnedContainerWindowUnlocked(role, initialUrl, mode = "back
     await persistRuntimeState();
     return {
       windowId: existingGroup.windowId,
-      initialTabId: initialTabId2
+      initialTabId: initialTabId2,
+      createdWindow: false
     };
   }
   if (role === "interactive") {
@@ -1823,7 +1829,8 @@ async function ensureOwnedContainerWindowUnlocked(role, initialUrl, mode = "back
       await persistRuntimeState();
       return {
         windowId: idleWindow.windowId,
-        initialTabId: idleWindow.tabId
+        initialTabId: idleWindow.tabId,
+        createdWindow: false
       };
     }
   }
@@ -1860,7 +1867,7 @@ async function ensureOwnedContainerWindowUnlocked(role, initialUrl, mode = "back
   }
   const group = await ensureOwnedContainerGroup(role, container.windowId, [initialTabId]);
   await persistRuntimeState();
-  return { windowId: group?.windowId ?? container.windowId, initialTabId };
+  return { windowId: group?.windowId ?? container.windowId, initialTabId, createdWindow: true };
 }
 async function findReusableOwnedContainerTab(windowId, ownedGroupId) {
   const idleUrl = await idlePlaceholderUrl();
@@ -1877,15 +1884,28 @@ function initialTabIsAvailable(tabId) {
   }
   return true;
 }
-async function createOwnedTabLease(leaseKey, initialUrl) {
-  return withLeaseMutation(() => createOwnedTabLeaseUnlocked(leaseKey, initialUrl));
+async function retireIdlePlaceholderTab(tabId) {
+  try {
+    const idleUrl = await idlePlaceholderUrl();
+    if (!idleUrl) return;
+    const candidate = await chrome.tabs.get(tabId);
+    if (candidate.url === idleUrl && !candidate.pendingUrl) {
+      await consumeIdlePlaceholder(candidate);
+      await chrome.tabs.remove(tabId);
+    }
+  } catch {
+  }
 }
-async function createOwnedTabLeaseUnlocked(leaseKey, initialUrl) {
+async function createOwnedTabLease(leaseKey, initialUrl, options = {}) {
+  return withLeaseMutation(() => createOwnedTabLeaseUnlocked(leaseKey, initialUrl, options));
+}
+async function createOwnedTabLeaseUnlocked(leaseKey, initialUrl, options = {}) {
   const targetUrl = initialUrl && isSafeNavigationUrl(initialUrl) ? initialUrl : BLANK_PAGE;
   const role = getOwnedWindowRole(leaseKey);
-  const { windowId, initialTabId } = await ensureOwnedContainerWindow(role, BLANK_PAGE, getWindowMode(leaseKey));
+  const { windowId, initialTabId, createdWindow } = await ensureOwnedContainerWindow(role, BLANK_PAGE, getWindowMode(leaseKey));
   let tab;
-  if (initialTabIsAvailable(initialTabId)) {
+  const canReuseInitialTab = (!options.fresh || createdWindow) && initialTabIsAvailable(initialTabId);
+  if (canReuseInitialTab) {
     tab = await chrome.tabs.get(initialTabId);
     await consumeIdlePlaceholder(tab);
     if (!isTargetUrl(tab.url, targetUrl)) {
@@ -1901,6 +1921,9 @@ async function createOwnedTabLeaseUnlocked(leaseKey, initialUrl) {
   const group = await ensureOwnedContainerGroup(role, windowId, [tabId]);
   const sessionWindowId = group?.windowId ?? tab.windowId;
   if (tab.windowId !== sessionWindowId) tab = await chrome.tabs.get(tabId);
+  if (!canReuseInitialTab && options.fresh && initialTabId !== void 0 && initialTabId !== tabId) {
+    await retireIdlePlaceholderTab(initialTabId);
+  }
   setLeaseSession(leaseKey, {
     session: getSessionFromKey(leaseKey),
     surface: getSurfaceFromKey(leaseKey),
@@ -2525,31 +2548,62 @@ async function handleTabs(cmd, leaseKey) {
       }));
       return { id: cmd.id, ok: true, data };
     }
-    case "new": {
+    case "new":
+    case "new-fresh": {
+      const fresh = cmd.op === "new-fresh";
       if (cmd.url && !isSafeNavigationUrl(cmd.url)) {
         return { id: cmd.id, ok: false, error: "Blocked URL scheme -- only http:// and https:// are allowed" };
       }
-      if (!automationSessions.has(leaseKey)) {
-        const created = await createOwnedTabLease(leaseKey, cmd.url);
+      try {
+        const created = await withLeaseMutation(async () => {
+          const currentSession = automationSessions.get(leaseKey);
+          if (currentSession && !currentSession.owned) {
+            throw new CommandFailure(
+              "bound_tab_mutation_blocked",
+              `Session "${currentSession.session}" is bound to a user tab; tab new/select/close requires an owned OpenCLI session.`,
+              "Unbind the session first, or use a different session for owned OpenCLI tabs."
+            );
+          }
+          if (!currentSession) {
+            return createOwnedTabLeaseUnlocked(leaseKey, cmd.url, { fresh });
+          }
+          let liveWindowId = null;
+          try {
+            if (currentSession.preferredTabId !== null) {
+              const existingTab = await chrome.tabs.get(currentSession.preferredTabId);
+              if (isDebuggableUrl(existingTab.url)) {
+                liveWindowId = existingTab.windowId;
+              }
+            }
+            if (liveWindowId === null) {
+              await chrome.windows.get(currentSession.windowId);
+              liveWindowId = currentSession.windowId;
+            }
+          } catch {
+            await removeLeaseSession(leaseKey);
+            return createOwnedTabLeaseUnlocked(leaseKey, cmd.url, { fresh });
+          }
+          let tab = await chrome.tabs.create({ windowId: liveWindowId, url: cmd.url ?? BLANK_PAGE, active: true });
+          const tabId = tab.id;
+          if (!tabId) throw new Error("Failed to create tab");
+          const group = await ensureOwnedContainerGroup(getOwnedWindowRole(leaseKey), liveWindowId, [tabId]);
+          const sessionWindowId = group?.windowId ?? tab.windowId;
+          if (tab.windowId !== sessionWindowId) tab = await chrome.tabs.get(tabId);
+          setLeaseSession(leaseKey, {
+            session: getSessionFromKey(leaseKey),
+            surface: getSurfaceFromKey(leaseKey),
+            kind: "owned",
+            windowId: sessionWindowId,
+            owned: true,
+            preferredTabId: tabId
+          });
+          resetWindowIdleTimer(leaseKey);
+          return { tabId, tab };
+        });
         return pageScopedResult(cmd.id, created.tabId, { url: created.tab?.url });
+      } catch (err) {
+        return errorResult(cmd.id, err);
       }
-      const windowId = await getAutomationWindow(leaseKey);
-      let tab = await chrome.tabs.create({ windowId, url: cmd.url ?? BLANK_PAGE, active: true });
-      const tabId = tab.id;
-      if (!tabId) return { id: cmd.id, ok: false, error: "Failed to create tab" };
-      const group = await ensureOwnedContainerGroup(getOwnedWindowRole(leaseKey), windowId, [tabId]);
-      const sessionWindowId = group?.windowId ?? tab.windowId;
-      if (tab.windowId !== sessionWindowId) tab = await chrome.tabs.get(tabId);
-      setLeaseSession(leaseKey, {
-        session: getSessionFromKey(leaseKey),
-        surface: getSurfaceFromKey(leaseKey),
-        kind: "owned",
-        windowId: sessionWindowId,
-        owned: true,
-        preferredTabId: tabId
-      });
-      resetWindowIdleTimer(leaseKey);
-      return pageScopedResult(cmd.id, tabId, { url: tab.url });
     }
     case "close": {
       if (cmd.index !== void 0) {

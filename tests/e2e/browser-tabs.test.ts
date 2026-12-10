@@ -31,6 +31,7 @@ type FakeTab = {
 type FakeDaemon = {
   close: () => Promise<void>;
   maxInFlightExec: () => number;
+  commands: () => Array<{ action: string; op?: string; page?: string; url?: string }>;
 };
 
 const DAEMON_PORT = 19825;
@@ -95,6 +96,7 @@ async function startFakeDaemon(): Promise<FakeDaemon> {
   let nextId = 3;
   let inFlightExec = 0;
   let maxInFlightExec = 0;
+  const recordedCommands: Array<{ action: string; op?: string; page?: string; url?: string }> = [];
 
   const server = createServer(async (req, res) => {
     const pathname = req.url?.split('?')[0] ?? '/';
@@ -128,6 +130,12 @@ async function startFakeDaemon(): Promise<FakeDaemon> {
       url?: string;
       code?: string;
     };
+    recordedCommands.push({
+      action: body.action,
+      ...(body.op !== undefined ? { op: body.op } : {}),
+      ...(body.page !== undefined ? { page: body.page } : {}),
+      ...(body.url !== undefined ? { url: body.url } : {}),
+    });
 
     const listTabs = () => [...tabs.values()].map((tab, index) => ({ index, ...tab }));
     const tabByIndex = (index?: number) => index === undefined ? undefined : listTabs()[index];
@@ -138,7 +146,8 @@ async function startFakeDaemon(): Promise<FakeDaemon> {
           case 'list':
             json(res, 200, { id: body.id, ok: true, data: listTabs() });
             return;
-          case 'new': {
+          case 'new':
+          case 'new-fresh': {
             const page = `tab-${nextId++}`;
             const url = body.url ?? 'about:blank';
             tabs.set(page, {
@@ -173,6 +182,11 @@ async function startFakeDaemon(): Promise<FakeDaemon> {
             json(res, 200, { id: body.id, ok: false, error: `Unknown tabs op: ${body.op}` });
             return;
         }
+      }
+      case 'network-capture-start': {
+        const targetPage = typeof body.page === 'string' && tabs.has(body.page) ? body.page : 'tab-1';
+        json(res, 200, { id: body.id, ok: true, page: targetPage, data: { started: true } });
+        return;
       }
       case 'navigate': {
         const targetPage = typeof body.page === 'string' && tabs.has(body.page) ? body.page : 'tab-1';
@@ -260,6 +274,7 @@ async function startFakeDaemon(): Promise<FakeDaemon> {
       });
     },
     maxInFlightExec: () => maxInFlightExec,
+    commands: () => [...recordedCommands],
   };
 }
 
@@ -375,5 +390,38 @@ describe('browser tab CLI e2e', () => {
     const fallback = await runCli(browserArgs(session, 'eval', 'document.title'), { env });
     expect(fallback.code).toBe(0);
     expect(parseJsonOutput(fallback.stdout)).toEqual(expect.objectContaining({ page: 'tab-1', title: 'tab-one' }));
+  }, 30_000);
+
+  it('opens a fresh tab on browser open --fresh with capture and rejects --tab', async () => {
+    const daemon = await startFakeDaemon();
+    daemons.push(daemon);
+    const cacheDir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-browser-fresh-'));
+    cacheDirs.push(cacheDir);
+    const env = {
+      OPENCLI_CACHE_DIR: cacheDir,
+    };
+    const session = 'tabs-open-fresh';
+
+    const selected = await runCli(browserArgs(session, 'tab', 'select', 'tab-2'), { env });
+    expect(selected.code).toBe(0);
+
+    const conflict = await runCli(browserArgs(session, 'open', 'https://one.example/', '--fresh', '--tab', 'tab-1'), { env });
+    expect(conflict.code).toBe(2);
+    expect(parseJsonOutput(conflict.stdout).error.code).toBe('invalid_args');
+
+    const opened = await runCli(browserArgs(session, 'open', 'https://one.example/', '--fresh'), { env });
+    expect(opened.code).toBe(0);
+    expect(parseJsonOutput(opened.stdout)).toEqual({
+      url: 'https://one.example/',
+      page: 'tab-3',
+    });
+
+    const cmds = daemon.commands();
+    const newIdx = cmds.findIndex((c) => c.action === 'tabs' && c.op === 'new-fresh');
+    const capIdx = cmds.findIndex((c) => c.action === 'network-capture-start' && c.page === 'tab-3');
+    const navIdx = cmds.findIndex((c) => c.action === 'navigate' && c.page === 'tab-3' && c.url === 'https://one.example/');
+    expect(newIdx).toBeGreaterThanOrEqual(0);
+    expect(capIdx).toBeGreaterThan(newIdx);
+    expect(navIdx).toBeGreaterThan(capIdx);
   }, 30_000);
 });

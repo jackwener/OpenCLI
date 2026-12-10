@@ -46,8 +46,8 @@ export interface Command {
   siteSession?: 'ephemeral' | 'persistent';
   /** URL to navigate to (navigate action) */
   url?: string;
-  /** Sub-operation for tabs or interact: list/new/close/select or click/hover/dblclick/resolve */
-  op?: 'list' | 'new' | 'close' | 'select' | 'click' | 'hover' | 'dblclick' | 'resolve';
+  /** Sub-operation for tabs or interact: list/new/new-fresh/close/select or click/hover/dblclick/resolve */
+  op?: 'list' | 'new' | 'new-fresh' | 'close' | 'select' | 'click' | 'hover' | 'dblclick' | 'resolve';
   /** Tab index for tabs select/close */
   index?: number;
   /** Cookie domain filter */
