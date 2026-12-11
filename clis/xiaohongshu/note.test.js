@@ -385,6 +385,43 @@ describe('xiaohongshu note', () => {
         expect(result.find((r) => r.field === 'tags')).toBeUndefined();
         expect(result).toHaveLength(6);
     });
+    it('appends images/video/date/location rows after the existing rows', async () => {
+        const page = createPageMock({
+            loginWall: false, notFound: false,
+            title: 'Media note', desc: 'Content', author: 'Author',
+            likes: '1', collects: '2', comments: '3', tags: ['#x'],
+            images: ['https://cdn.example/1.jpg', 'https://cdn.example/2.jpg'],
+            hasVideo: true, videoUrl: 'https://cdn.example/v.mp4', videoPoster: '',
+            date: '2026-12-01', location: '广东',
+        });
+        const result = (await command.func(page, {
+            'note-id': 'https://www.xiaohongshu.com/search_result/abc123?xsec_token=tok',
+        }));
+        expect(result.slice(0, 7).map((r) => r.field)).toEqual(
+            ['title', 'author', 'content', 'likes', 'collects', 'comments', 'tags'],
+        );
+        expect(result.find((r) => r.field === 'images').value)
+            .toBe('https://cdn.example/1.jpg, https://cdn.example/2.jpg');
+        expect(result.find((r) => r.field === 'video').value).toBe('https://cdn.example/v.mp4');
+        expect(result.find((r) => r.field === 'date').value).toBe('2026-12-01');
+        expect(result.find((r) => r.field === 'location').value).toBe('广东');
+    });
+    it('falls back to the video poster (then true) when no video URL is present', async () => {
+        const page = createPageMock({
+            loginWall: false, notFound: false,
+            title: 'Poster only', desc: 'Content', author: 'Author',
+            likes: '1', collects: '2', comments: '3', tags: [],
+            images: [], hasVideo: true, videoUrl: '', videoPoster: 'https://cdn.example/p.jpg',
+            date: '', location: '',
+        });
+        const result = (await command.func(page, {
+            'note-id': 'https://www.xiaohongshu.com/search_result/abc123?xsec_token=tok',
+        }));
+        expect(result.find((r) => r.field === 'video').value).toBe('https://cdn.example/p.jpg');
+        expect(result.find((r) => r.field === 'images')).toBeUndefined();
+        expect(result.find((r) => r.field === 'date')).toBeUndefined();
+        expect(result.find((r) => r.field === 'location')).toBeUndefined();
+    });
 });
 
 describe('NOTE_EXTRACT_JS', () => {
@@ -429,5 +466,44 @@ describe('NOTE_EXTRACT_JS', () => {
         expect(d.title).toBe('');
         expect(d.desc).toBe('');
         expect(d.author).toBe('作者');
+    });
+
+    it('extracts images, video, date and IP location from the detail panel (issue #2953)', () => {
+        const d = runExtract(`<!doctype html><html><body>
+          <div id="noteContainer">
+            <div class="swiper-slide"><img src="https://cdn.example/1.jpg"></div>
+            <div class="swiper-slide"><img src="https://cdn.example/2.jpg"></div>
+            <div class="swiper-slide"><img src="https://cdn.example/1.jpg"></div>
+            <video poster="https://cdn.example/poster.jpg"><source src="https://cdn.example/v.mp4"></video>
+            <div class="author-wrapper"><span class="username">作者</span></div>
+            <div id="detail-title">标题</div>
+            <div id="detail-desc">正文</div>
+            <span class="date" datetime="2026-12-01">2026-12-01 广东</span>
+            <span>IP属地：广东</span>
+            <div class="interact-container">
+              <span class="like-wrapper"><span class="count">10</span></span>
+              <span class="collect-wrapper"><span class="count">1</span></span>
+              <span class="chat-wrapper"><span class="count">15</span></span>
+            </div>
+          </div>
+          <div class="feeds-container">
+            <section class="note-item"><div class="swiper-slide"><img src="https://cdn.example/feed.jpg"></div></section>
+          </div>
+        </body></html>`);
+        expect(d.images).toEqual(['https://cdn.example/1.jpg', 'https://cdn.example/2.jpg']);
+        expect(d.hasVideo).toBe(true);
+        expect(d.videoUrl).toBe('https://cdn.example/v.mp4');
+        expect(d.videoPoster).toBe('https://cdn.example/poster.jpg');
+        expect(d.date).toBe('2026-12-01');
+        expect(d.location).toBe('广东');
+    });
+
+    it('reports no media fields for a plain text note', () => {
+        const d = runExtract(notePage({ title: '纯文本' }));
+        expect(d.images).toEqual([]);
+        expect(d.hasVideo).toBe(false);
+        expect(d.videoUrl).toBe('');
+        expect(d.date).toBe('');
+        expect(d.location).toBe('');
     });
 });

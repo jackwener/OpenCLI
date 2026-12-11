@@ -61,7 +61,29 @@ export const NOTE_EXTRACT_JS = `
           if (t) tags.push(t)
         })
 
-        return { pageUrl: location.href, securityBlock, loginWall, notFound, title, desc, author, likes, likesPresent, collects, comments, tags }
+        // Media / meta fields from the same detail panel (issue #2953).
+        // Scoped to #noteContainer like the fields above so recommendation
+        // cards in the feed cannot leak their images/date into the result.
+        const root = scope || document
+        const images = [...new Set(
+          [...root.querySelectorAll('.swiper-slide img')]
+            .map(el => el.currentSrc || el.getAttribute('src') || '')
+            .filter(Boolean)
+        )]
+        const videoEl = root.querySelector('video')
+        const hasVideo = Boolean(videoEl)
+        const videoUrl = videoEl
+          ? (videoEl.currentSrc || videoEl.getAttribute('src') || videoEl.querySelector('source')?.getAttribute('src') || '')
+          : ''
+        const videoPoster = videoEl ? (videoEl.getAttribute('poster') || '') : ''
+        const dateEl = root.querySelector('.date, .bottom-container .date, time[datetime]')
+        const date = dateEl
+          ? (dateEl.getAttribute('datetime') || clean(dateEl))
+          : ''
+        const ipMatch = clean(root).match(/IP属地[:：]\\s*(\\S+)/)
+        const ipLocation = ipMatch ? ipMatch[1] : clean(root.querySelector('.ip-container, .location, [class*="ip-detail"]'))
+
+        return { pageUrl: location.href, securityBlock, loginWall, notFound, title, desc, author, likes, likesPresent, collects, comments, tags, images, hasVideo, videoUrl, videoPoster, date, location: ipLocation }
       })()
     `;
 // A loaded bar renders a zero collect/comment count as its localized label,
@@ -181,6 +203,20 @@ export async function runNote(page, kwargs, siteConfig = XHS_NOTE_SITE) {
     ];
     if (d.tags?.length) {
         rows.push({ field: 'tags', value: d.tags.join(', ') });
+    }
+    // Media/meta rows (issue #2953), appended after the existing rows so
+    // consumers reading the first six rows are unaffected.
+    if (d.images?.length) {
+        rows.push({ field: 'images', value: d.images.join(', ') });
+    }
+    if (d.hasVideo) {
+        rows.push({ field: 'video', value: d.videoUrl || d.videoPoster || 'true' });
+    }
+    if (d.date) {
+        rows.push({ field: 'date', value: d.date });
+    }
+    if (d.location) {
+        rows.push({ field: 'location', value: d.location });
     }
     return rows;
 }
