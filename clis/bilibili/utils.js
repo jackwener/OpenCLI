@@ -338,3 +338,11 @@ export async function resolveUid(page, input) {
     }
     throw new EmptyResultError(`bilibili user search: ${input}`, 'User may not exist or username may have changed.');
 }
+
+export async function getWatchLaterVideos(page) {
+    const payload = await apiGet(page, '/x/v2/history/toview');
+    const data = requireOkPayload(payload, 'watch later');
+    if (Array.isArray(data?.list)) return data.list;
+    if (data?.count === 0 && data.list == null) return [];
+    throw new CommandExecutionError('Bilibili watch later API returned a malformed video list');
+}

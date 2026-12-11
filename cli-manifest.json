@@ -3415,6 +3415,52 @@
   },
   {
     "site": "bilibili",
+    "name": "watch-later",
+    "description": "List videos in your Bilibili Watch Later queue (稍后再看)",
+    "access": "read",
+    "domain": "www.bilibili.com",
+    "strategy": "cookie",
+    "browser": true,
+    "args": [],
+    "columns": [
+      "bvid",
+      "title",
+      "author",
+      "url"
+    ],
+    "type": "js",
+    "modulePath": "bilibili/watch-later.js",
+    "sourceFile": "bilibili/watch-later.js",
+    "navigateBefore": "https://www.bilibili.com"
+  },
+  {
+    "site": "bilibili",
+    "name": "watch-later-add",
+    "description": "Save a video to your Bilibili Watch Later queue (稍后再看)",
+    "access": "write",
+    "domain": "www.bilibili.com",
+    "strategy": "cookie",
+    "browser": true,
+    "args": [
+      {
+        "name": "video",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "BVID or Bilibili video URL"
+      }
+    ],
+    "columns": [
+      "bvid",
+      "status"
+    ],
+    "type": "js",
+    "modulePath": "bilibili/watch-later-add.js",
+    "sourceFile": "bilibili/watch-later-add.js",
+    "navigateBefore": "https://www.bilibili.com"
+  },
+  {
+    "site": "bilibili",
     "name": "whoami",
     "description": "Show the current logged-in bilibili account",
     "access": "read",
