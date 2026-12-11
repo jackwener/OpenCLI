@@ -2,7 +2,7 @@
  * Tests for the pipeline template engine: render, evalExpr, resolvePath.
  */
 
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { render, evalExpr, resolvePath, normalizeEvaluateSource } from './template.js';
 
 describe('resolvePath', () => {
@@ -237,5 +237,18 @@ describe('sanitizeContext (via VM sandbox path)', () => {
     const ctx = { args };
     // The expression must not throw even if the args object has a cycle.
     expect(() => evalExpr('args.keep || "fallback"', ctx)).not.toThrow();
+  });
+
+  it('only copies data and root when the expression can read them', () => {
+    const data = [{ n: 1 }, { n: 2 }];
+    const stringify = vi.spyOn(JSON, 'stringify');
+    try {
+      expect(evalExpr('index + 1', { data, root: data, item: data[1], index: 1 })).toBe(2);
+      expect(stringify.mock.calls.some(([value]) => value === data)).toBe(false);
+      expect(evalExpr('data.length + root.length', { data, root: data })).toBe(4);
+      expect(evalExpr('this.data.length', { data })).toBe(2);
+    } finally {
+      stringify.mockRestore();
+    }
   });
 });
