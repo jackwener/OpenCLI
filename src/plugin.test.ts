@@ -39,11 +39,15 @@ const {
   _installLocalPlugin,
   _isLocalPluginSource,
   _moveDir,
+  _beginReplaceDir,
+  _renameSyncWithRetry,
   _resolvePluginSource,
   _resolveStoredPluginSource,
   _toStoredPluginSource,
   _toLocalPluginSource,
 } = pluginModule;
+
+const dirSymlinkType: fs.symlink.Type = process.platform === 'win32' ? 'junction' : 'dir';
 
 describe('parseSource', () => {
   it('parses github:user/repo format', () => {
@@ -477,7 +481,7 @@ describe('listPlugins', () => {
     fs.writeFileSync(path.join(localTarget, 'hello.js'), 'cli({ site: "test", name: "hello", access: "read" })');
     try { fs.unlinkSync(linkPath); } catch {}
     try { fs.rmSync(linkPath, { recursive: true, force: true }); } catch {}
-    fs.symlinkSync(localTarget, linkPath, 'dir');
+    fs.symlinkSync(localTarget, linkPath, dirSymlinkType);
 
     const lock = _readLockFile();
     lock['__test-list-plugin__'] = {
@@ -545,7 +549,7 @@ describe('updatePlugin', () => {
 
     fs.mkdirSync(PLUGINS_DIR, { recursive: true });
     fs.writeFileSync(path.join(localTarget, 'hello.js'), 'cli({ site: "test", name: "hello", access: "read" })');
-    fs.symlinkSync(localTarget, linkPath, 'dir');
+    fs.symlinkSync(localTarget, linkPath, dirSymlinkType);
 
     const lock = _readLockFile();
     lock['__test-local-update__'] = {
@@ -821,7 +825,7 @@ describe('isSymlinkSync', () => {
     const target = path.join(tmpDir, 'target');
     const link = path.join(tmpDir, 'link');
     fs.mkdirSync(target);
-    fs.symlinkSync(target, link, 'dir');
+    fs.symlinkSync(target, link, dirSymlinkType);
     expect(_isSymlinkSync(link)).toBe(true);
   });
 
@@ -845,7 +849,7 @@ describe('monorepo uninstall with symlink', () => {
     fs.writeFileSync(path.join(subDir, 'cmd.js'), 'cli({ site: "test", name: "cmd", access: "read" })');
 
     fs.mkdirSync(PLUGINS_DIR, { recursive: true });
-    fs.symlinkSync(subDir, pluginDir, 'dir');
+    fs.symlinkSync(subDir, pluginDir, dirSymlinkType);
 
     const lock = _readLockFile();
     lock['__test-mono-sub__'] = {
@@ -915,7 +919,7 @@ describe('listPlugins with monorepo metadata', () => {
 
     fs.mkdirSync(PLUGINS_DIR, { recursive: true });
     try { fs.unlinkSync(testLink); } catch {}
-    fs.symlinkSync(testSymlinkTarget, testLink, 'dir');
+    fs.symlinkSync(testSymlinkTarget, testLink, dirSymlinkType);
 
     const lock = _readLockFile();
     lock['__test-mono-list__'] = {
@@ -1276,7 +1280,7 @@ describe('updatePlugin transactional staging', () => {
     fs.mkdirSync(subDir, { recursive: true });
     fs.writeFileSync(path.join(subDir, 'old.js'), 'cli({ site: "old", name: "old", access: "read" })');
     fs.mkdirSync(PLUGINS_DIR, { recursive: true });
-    fs.symlinkSync(subDir, monorepoLink, 'dir');
+    fs.symlinkSync(subDir, monorepoLink, dirSymlinkType);
 
     const lock = _readLockFile();
     lock[monorepoPluginName] = {
@@ -1329,7 +1333,7 @@ describe('updatePlugin transactional staging', () => {
     fs.mkdirSync(oldSubDir, { recursive: true });
     fs.writeFileSync(path.join(oldSubDir, 'old.js'), 'cli({ site: "old", name: "old", access: "read" })');
     fs.mkdirSync(PLUGINS_DIR, { recursive: true });
-    fs.symlinkSync(oldSubDir, monorepoLink, 'dir');
+    fs.symlinkSync(oldSubDir, monorepoLink, dirSymlinkType);
 
     const lock = _readLockFile();
     lock[monorepoPluginName] = {
@@ -1378,7 +1382,7 @@ describe('updatePlugin transactional staging', () => {
     fs.mkdirSync(oldSubDir, { recursive: true });
     fs.writeFileSync(path.join(oldSubDir, 'old.js'), 'cli({ site: "old", name: "old", access: "read" })');
     fs.mkdirSync(PLUGINS_DIR, { recursive: true });
-    fs.symlinkSync(oldSubDir, monorepoLink, 'dir');
+    fs.symlinkSync(oldSubDir, monorepoLink, dirSymlinkType);
 
     const lock = _readLockFile();
     lock[monorepoPluginName] = {
@@ -1465,5 +1469,126 @@ describe('updatePlugin transactional staging', () => {
       kind: 'monorepo',
       subPath: 'packages/old-alpha',
     });
+  });
+});
+
+describe('Windows transient rename retry (#2940)', () => {
+  const errno = (code: string, message: string): NodeJS.ErrnoException => {
+    const err = new Error(message) as NodeJS.ErrnoException;
+    err.code = code;
+    return err;
+  };
+
+  it.each(['EPERM', 'EBUSY', 'EACCES'] as const)(
+    'retries transient Windows %s errors with bounded backoff and succeeds once unlocked',
+    (code) => {
+      let calls = 0;
+      const sleeps: number[] = [];
+      const renameSync = vi.fn(() => {
+        calls += 1;
+        if (calls <= 2) throw errno(code, `${code}: transient lock`);
+      });
+
+      _renameSyncWithRetry('a', 'b', { renameSync }, {
+        platform: 'win32',
+        sleepMs: (ms) => sleeps.push(ms),
+      });
+
+      expect(renameSync).toHaveBeenCalledTimes(3);
+      expect(sleeps).toEqual([50, 100]);
+    },
+  );
+
+  it('rethrows after exhausting the bounded retry schedule on Windows', () => {
+    const sleeps: number[] = [];
+    const renameSync = vi.fn(() => {
+      throw errno('EPERM', 'still locked');
+    });
+
+    expect(() => _renameSyncWithRetry('a', 'b', { renameSync }, {
+      platform: 'win32',
+      sleepMs: (ms) => sleeps.push(ms),
+    })).toThrow('still locked');
+
+    expect(renameSync).toHaveBeenCalledTimes(4);
+    expect(sleeps).toEqual([50, 100, 200]);
+  });
+
+  it('never retries EPERM on POSIX platforms', () => {
+    const sleeps: number[] = [];
+    const renameSync = vi.fn(() => {
+      throw errno('EPERM', 'posix permission denied');
+    });
+
+    expect(() => _renameSyncWithRetry('a', 'b', { renameSync }, {
+      platform: 'linux',
+      sleepMs: (ms) => sleeps.push(ms),
+    })).toThrow('posix permission denied');
+
+    expect(renameSync).toHaveBeenCalledTimes(1);
+    expect(sleeps).toEqual([]);
+  });
+
+  it('falls straight through to EXDEV copy+remove in moveDir without sleeping on Windows', () => {
+    const sleeps: number[] = [];
+    const renameSync = vi.fn(() => {
+      throw errno('EXDEV', 'cross-device link');
+    });
+    const cpSync = vi.fn();
+    const rmSync = vi.fn();
+
+    _moveDir('/tmp/src', '/home/dest', { renameSync, cpSync, rmSync }, {
+      platform: 'win32',
+      sleepMs: (ms) => sleeps.push(ms),
+    });
+
+    expect(renameSync).toHaveBeenCalledTimes(1);
+    expect(cpSync).toHaveBeenCalledWith('/tmp/src', '/home/dest', { recursive: true });
+    expect(rmSync).toHaveBeenCalledWith('/tmp/src', { recursive: true, force: true });
+    expect(sleeps).toEqual([]);
+  });
+
+  it('recovers transactional beginReplaceDir swaps and rollbacks from transient Windows EPERM', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-replace-retry-'));
+    try {
+      const staging = path.join(root, 'staging');
+      const dest = path.join(root, 'dest');
+      fs.mkdirSync(staging, { recursive: true });
+      fs.mkdirSync(dest, { recursive: true });
+      fs.writeFileSync(path.join(staging, 'v.txt'), 'new');
+      fs.writeFileSync(path.join(dest, 'v.txt'), 'old');
+
+      let failBackupOnce = true;
+      let failRestoreOnce = true;
+      const sleeps: number[] = [];
+      const wrappedFs = {
+        ...fs,
+        renameSync: (from: fs.PathLike, to: fs.PathLike) => {
+          const fromStr = String(from);
+          const toStr = String(to);
+          if (failBackupOnce && fromStr === dest && toStr.includes('.bak-')) {
+            failBackupOnce = false;
+            throw errno('EPERM', 'antivirus handle lock on dest');
+          }
+          if (failRestoreOnce && fromStr.includes('.bak-') && toStr === dest) {
+            failRestoreOnce = false;
+            throw errno('EBUSY', 'transient handle lock on rollback');
+          }
+          fs.renameSync(from, to);
+        },
+      };
+
+      const handle = _beginReplaceDir(staging, dest, wrappedFs, {
+        platform: 'win32',
+        sleepMs: (ms) => sleeps.push(ms),
+      });
+      expect(fs.readFileSync(path.join(dest, 'v.txt'), 'utf-8')).toBe('new');
+
+      handle.rollback();
+      expect(fs.readFileSync(path.join(dest, 'v.txt'), 'utf-8')).toBe('old');
+      expect(sleeps).toEqual([50, 50]);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
   });
 });

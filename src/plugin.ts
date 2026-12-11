@@ -200,15 +200,67 @@ function resolveStoredPluginSource(lockEntry: LockEntry | undefined, pluginDir: 
 // ── Filesystem helpers ──────────────────────────────────────────────────────
 
 /**
- * Move a directory, with EXDEV fallback.
+ * Windows antivirus / search indexers transiently hold open handles on freshly
+ * written directories, causing fs.renameSync to fail with EPERM/EBUSY/EACCES (#2940).
+ */
+const WINDOWS_TRANSIENT_RENAME_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
+const WINDOWS_RENAME_RETRY_DELAYS_MS = [50, 100, 200] as const;
+
+export interface RenameRetryOptions {
+  platform?: NodeJS.Platform;
+  sleepMs?: (ms: number) => void;
+  retryDelaysMs?: readonly number[];
+}
+
+function sleepSyncMs(ms: number): void {
+  if (ms <= 0) return;
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+function renameSyncWithRetry(
+  from: string,
+  to: string,
+  fsOps: Pick<typeof fs, 'renameSync'> = fs,
+  opts: RenameRetryOptions = {},
+): void {
+  const platform = opts.platform ?? process.platform;
+  const sleep = opts.sleepMs ?? sleepSyncMs;
+  const delays = opts.retryDelaysMs ?? WINDOWS_RENAME_RETRY_DELAYS_MS;
+
+  for (let attempt = 0; ; attempt++) {
+    try {
+      fsOps.renameSync(from, to);
+      return;
+    } catch (err: unknown) {
+      const code = (err as NodeJS.ErrnoException | null)?.code;
+      if (
+        platform !== 'win32'
+        || attempt >= delays.length
+        || !code
+        || !WINDOWS_TRANSIENT_RENAME_CODES.has(code)
+      ) {
+        throw err;
+      }
+      sleep(delays[attempt]);
+    }
+  }
+}
+
+/**
+ * Move a directory, with EXDEV fallback and bounded Windows transient rename retry.
  * fs.renameSync fails when source and destination are on different
  * filesystems (e.g. /tmp → ~/.opencli). In that case we copy then remove.
  */
 type MoveDirFsOps = Pick<typeof fs, 'renameSync' | 'cpSync' | 'rmSync'>;
 
-function moveDir(src: string, dest: string, fsOps: MoveDirFsOps = fs): void {
+function moveDir(
+  src: string,
+  dest: string,
+  fsOps: MoveDirFsOps = fs,
+  retryOpts: RenameRetryOptions = {},
+): void {
   try {
-    fsOps.renameSync(src, dest);
+    renameSyncWithRetry(src, dest, fsOps, retryOpts);
   } catch (err: unknown) {
     if ((err as NodeJS.ErrnoException).code === 'EXDEV') {
       try {
@@ -341,6 +393,7 @@ function beginReplaceDir(
   stagingDir: string,
   dest: string,
   fsOps: ReplaceDirFsOps = fs,
+  retryOpts: RenameRetryOptions = {},
 ): TransactionHandle {
   const destExisted = fsOps.existsSync(dest);
   fsOps.mkdirSync(path.dirname(dest), { recursive: true });
@@ -350,15 +403,15 @@ function beginReplaceDir(
   let settled = false;
 
   try {
-    moveDir(stagingDir, tempDest, fsOps);
+    moveDir(stagingDir, tempDest, fsOps, retryOpts);
     if (backupDest) {
-      fsOps.renameSync(dest, backupDest);
+      renameSyncWithRetry(dest, backupDest, fsOps, retryOpts);
     }
-    fsOps.renameSync(tempDest, dest);
+    renameSyncWithRetry(tempDest, dest, fsOps, retryOpts);
   } catch (err) {
     try { fsOps.rmSync(tempDest, { recursive: true, force: true }); } catch {}
     if (backupDest && !fsOps.existsSync(dest)) {
-      try { fsOps.renameSync(backupDest, dest); } catch {}
+      try { renameSyncWithRetry(backupDest, dest, fsOps, retryOpts); } catch {}
     }
     throw err;
   }
@@ -376,7 +429,7 @@ function beginReplaceDir(
       settled = true;
       try { fsOps.rmSync(dest, { recursive: true, force: true }); } catch {}
       if (backupDest) {
-        try { fsOps.renameSync(backupDest, dest); } catch {}
+        try { renameSyncWithRetry(backupDest, dest, fsOps, retryOpts); } catch {}
       }
       try { fsOps.rmSync(tempDest, { recursive: true, force: true }); } catch {}
     },
@@ -399,13 +452,13 @@ function beginReplaceSymlink(target: string, linkPath: string): TransactionHandl
   try {
     fs.symlinkSync(target, tempLink, linkType);
     if (backupLink) {
-      fs.renameSync(linkPath, backupLink);
+      renameSyncWithRetry(linkPath, backupLink);
     }
-    fs.renameSync(tempLink, linkPath);
+    renameSyncWithRetry(tempLink, linkPath);
   } catch (err) {
     removePathSync(tempLink);
     if (backupLink && !pathExistsSync(linkPath)) {
-      try { fs.renameSync(backupLink, linkPath); } catch {}
+      try { renameSyncWithRetry(backupLink, linkPath); } catch {}
     }
     throw err;
   }
@@ -423,7 +476,7 @@ function beginReplaceSymlink(target: string, linkPath: string): TransactionHandl
       settled = true;
       removePathSync(linkPath);
       if (backupLink && !pathExistsSync(linkPath)) {
-        try { fs.renameSync(backupLink, linkPath); } catch {}
+        try { renameSyncWithRetry(backupLink, linkPath); } catch {}
       }
       removePathSync(tempLink);
     },
@@ -491,7 +544,7 @@ function writeLockFileWithFs(
 
   try {
     fsOps.writeFileSync(tempPath, JSON.stringify(lock, null, 2) + '\n');
-    fsOps.renameSync(tempPath, lockPath);
+    renameSyncWithRetry(tempPath, lockPath, fsOps);
   } catch (err) {
     try { fsOps.rmSync(tempPath, { force: true }); } catch {}
     throw err;
@@ -1544,6 +1597,8 @@ export {
   installLocalPlugin as _installLocalPlugin,
   isLocalPluginSource as _isLocalPluginSource,
   moveDir as _moveDir,
+  beginReplaceDir as _beginReplaceDir,
+  renameSyncWithRetry as _renameSyncWithRetry,
   resolvePluginSource as _resolvePluginSource,
   resolveStoredPluginSource as _resolveStoredPluginSource,
   toStoredPluginSource as _toStoredPluginSource,
