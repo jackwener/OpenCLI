@@ -18,15 +18,20 @@ afterEach(() => {
  * Runs the adapter's real page-side source inside a jsdom window, so the extraction code
  * itself is exercised instead of a mocked return value.
  */
-function pageWithRawData(rawData) {
+function pageWithRawData(rawData, url = SEARCH_URL) {
   const dom = new JSDOM('<!doctype html><html><body><div id="main"></div></body></html>', {
-    url: SEARCH_URL,
+    url,
     runScripts: 'outside-only',
   });
   dom.window.rawData = rawData;
+  const pollTimer = vi.spyOn(dom.window, 'setTimeout').mockImplementation(callback => {
+    callback();
+    return 0;
+  });
   globalThis.window = dom.window;
   globalThis.document = dom.window.document;
   return {
+    pollTimer,
     goto: vi.fn().mockResolvedValue(undefined),
     wait: vi.fn().mockResolvedValue(undefined),
     evaluate: vi.fn(async source => await dom.window.eval(source)),
@@ -169,13 +174,30 @@ describe('pinduoduo search page extraction', () => {
     expect(page.evaluate).toHaveBeenCalledTimes(1);
   });
 
-  it('reports EMPTY_RESULT when the page never exposes rawData', async () => {
-    // 该分支下页面侧源码会轮询 40 次，这里只验证适配器控制流。
-    const page = {
-      goto: vi.fn().mockResolvedValue(undefined),
-      wait: vi.fn().mockResolvedValue(undefined),
-      evaluate: vi.fn().mockResolvedValue(null),
-    };
+  it('reports AUTH_REQUIRED without polling when redirected to the Pinduoduo login page', async () => {
+    const page = pageWithRawData(undefined, 'https://mobile.yangkeduo.com/login.html?redirect=search');
+
+    await expect(command.func(page, { query: '手机壳', limit: 1 })).rejects.toMatchObject({
+      code: 'AUTH_REQUIRED',
+    });
+    expect(page.pollTimer).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    SEARCH_URL,
+    'https://mobile.yangkeduo.com/other/login.html',
+    'https://example.com/login.html',
+  ])('reports EMPTY_RESULT without rawData on %s', async url => {
+    const page = pageWithRawData(undefined, url);
+
+    await expect(command.func(page, { query: '手机壳', limit: 1 })).rejects.toMatchObject({
+      code: 'EMPTY_RESULT',
+    });
+    expect(page.pollTimer).toHaveBeenCalledTimes(40);
+  });
+
+  it('reports EMPTY_RESULT for an empty results list while logged in', async () => {
+    const page = pageWithRawData(storeWith({ hasLogin: true, ssrListData: { list: [] } }));
 
     await expect(command.func(page, { query: '手机壳', limit: 1 })).rejects.toMatchObject({
       code: 'EMPTY_RESULT',

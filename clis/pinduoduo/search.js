@@ -64,6 +64,10 @@ cli({
 
     const state = await page.evaluate(`(async () => {
       const read = () => {
+        // 登录跳转页没有搜索页的 rawData。
+        if (location.hostname === 'mobile.yangkeduo.com' && location.pathname === '/login.html') {
+          return { hasLogin: false, list: [] };
+        }
         const store = window.rawData && window.rawData.stores && window.rawData.stores.store;
         if (!store || !store.data) return null;
         const ssr = store.data.ssrListData;
