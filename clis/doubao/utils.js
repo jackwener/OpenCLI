@@ -439,6 +439,27 @@ function detectDoubaoVerificationScript() {
         return rect.width > 0 && rect.height > 0;
       };
 
+      // Doubao keeps a preloaded captcha SDK iframe in the DOM that can be
+      // "visible" to layout (non-zero box) while being transparent, tiny or
+      // parked off-screen. Only treat a selector match as a real challenge when
+      // the user could actually see and interact with it.
+      const isActivelyShown = (el) => {
+        if (!isVisible(el)) return false;
+        const rect = el.getBoundingClientRect();
+        if (rect.width < 20 || rect.height < 20) return false;
+        const vw = window.innerWidth || document.documentElement.clientWidth || 0;
+        const vh = window.innerHeight || document.documentElement.clientHeight || 0;
+        if (rect.right <= 0 || rect.bottom <= 0) return false;
+        if (vw && rect.left >= vw) return false;
+        if (vh && rect.top >= vh) return false;
+        for (let cur = el; cur instanceof HTMLElement; cur = cur.parentElement) {
+          const style = window.getComputedStyle(cur);
+          if (style.display === 'none' || style.visibility === 'hidden') return false;
+          if (parseFloat(style.opacity || '1') === 0) return false;
+        }
+        return true;
+      };
+
       const challengeSelectors = [
         'iframe[src*="captcha"]',
         'iframe[src*="verify"]',
@@ -446,7 +467,7 @@ function detectDoubaoVerificationScript() {
         'input[aria-label*="验证码"]',
       ];
       const selectorMatch = challengeSelectors.find((selector) => {
-        return Array.from(document.querySelectorAll(selector)).some((node) => isVisible(node));
+        return Array.from(document.querySelectorAll(selector)).some((node) => isActivelyShown(node));
       });
       if (selectorMatch) {
         return { detected: true, reason: selectorMatch };
