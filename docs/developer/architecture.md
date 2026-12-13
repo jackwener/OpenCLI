@@ -63,7 +63,7 @@ personal information visible on the page.
 - `src/pipeline/template.ts` — template expansion
 - `src/pipeline/transform.ts` — transform helpers
 - `src/pipeline/steps/` — concrete steps such as:
-  - `fetch`
+  - `fetch` — each request has a deadline through body consumption (30 seconds in Node, 15 in the browser). An explicit step `timeout` in seconds overrides that request deadline within the outer command budget.
   - `download` — HTTP timeouts apply while waiting for headers and between chunks. The pipeline accepts seconds and passes milliseconds to `httpDownload`. Each redirect starts a new request.
   - `browser`
   - `intercept`
