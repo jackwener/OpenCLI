@@ -103,7 +103,18 @@ const SEND_BUTTON_LABELS = [
     '发送',
     '发送消息',
     '发送提示',
+    'Envoyer',
+    'Envoyer le prompt',
+    'Envoyer le message',
+    'Senden',
+    'Enviar',
+    'Invia',
+    '送信',
+    '전송',
 ];
+const SEND_BUTTON_LABEL_PATTERN_SOURCE = '(?:\\b(?:send|envoyer|senden|enviar|invia)\\b|发送|傳送|送信|전송)';
+const NON_SEND_TESTID_PATTERN_SOURCE = 'stop|voice|speech|dictat|mic|attach|upload|file|plus|model|menu|tool';
+const NON_SEND_LABEL_PATTERN_SOURCE = '(?:\\b(?:stop\\w*|cancel\\w*|detener|interrompre|voice|vocal|speech|dictat\\w*|dicter|micro\\w*|attach\\w*|upload\\w*|ajouter|joindre|arr[eê]ter|annuler|mod[eè]le|model|menu)\\b|停止|中止|중지|语音|听写|上传|附加|添加文件|选择模型)';
 const CLOSE_SIDEBAR_LABELS = [
     'Close sidebar',
     '关闭边栏',
@@ -1209,6 +1220,70 @@ async function fillChatGPTMessage(page, text) {
     return true;
 }
 
+function buildSendButtonLocatorScript() {
+    return `
+        const isVisible = (el) => {
+            if (!(el instanceof HTMLElement) || el.closest('[hidden], [inert], [aria-hidden="true"]')) return false;
+            const style = window.getComputedStyle(el);
+            if (style.display === 'none' || style.visibility === 'hidden') return false;
+            const rect = el.getBoundingClientRect();
+            return rect.width > 0 && rect.height > 0;
+        };
+        const isUsable = (button) => Boolean(button)
+            && isVisible(button)
+            && !button.disabled
+            && button.getAttribute('aria-disabled') !== 'true';
+        const nonSendTestIdRe = new RegExp(${JSON.stringify(NON_SEND_TESTID_PATTERN_SOURCE)}, 'i');
+        const nonSendLabelRe = new RegExp(${JSON.stringify(NON_SEND_LABEL_PATTERN_SOURCE)}, 'i');
+        const sendLabelRe = new RegExp(${JSON.stringify(SEND_BUTTON_LABEL_PATTERN_SOURCE)}, 'i');
+        const isNonSendControl = (button) => {
+            const testid = button.getAttribute('data-testid') || '';
+            if (testid && nonSendTestIdRe.test(testid)) return true;
+            const aria = button.getAttribute('aria-label') || '';
+            const title = button.getAttribute('title') || '';
+            return (aria && nonSendLabelRe.test(aria)) || (title && nonSendLabelRe.test(title));
+        };
+        const composer = (() => {
+            ${buildComposerLocatorScript()}
+            return findComposer();
+        })();
+        const findSendButton = () => {
+            if (!composer) return null;
+            const form = composer.closest('form');
+            const root = form || document.body;
+            const primary = root.querySelector(${JSON.stringify(SEND_BUTTON_SELECTOR)})
+                || ${JSON.stringify(SEND_BUTTON_FALLBACK_SELECTORS)}.map(selector => root.querySelector(selector)).find(Boolean);
+            if (isUsable(primary)) return primary;
+
+            const btns = Array.from(root.querySelectorAll('button'));
+            const labels = ${JSON.stringify(SEND_BUTTON_LABELS)};
+            const looksLikeSend = (button) => {
+                if (isNonSendControl(button)) return false;
+                const label = (button.getAttribute('aria-label') || '').trim();
+                const title = (button.getAttribute('title') || '').trim();
+                const text = (button.innerText || button.textContent || '').replace(/\\s+/g, ' ').trim();
+                return labels.includes(label)
+                    || labels.includes(title)
+                    || labels.includes(text)
+                    || sendLabelRe.test(label)
+                    || sendLabelRe.test(title)
+                    || sendLabelRe.test(text);
+            };
+            const labeled = btns.find(b => isUsable(b) && looksLikeSend(b));
+            if (labeled) return labeled;
+
+            // Locale-independent structural fallback: an unambiguous explicit
+            // button[type="submit"] inside the composer's <form>.
+            if (form) {
+                const explicitSubmitBtns = Array.from(form.querySelectorAll('button[type="submit"]'))
+                    .filter(b => isUsable(b) && !isNonSendControl(b));
+                if (explicitSubmitBtns.length === 1) return explicitSubmitBtns[0];
+            }
+            return null;
+        };
+    `;
+}
+
 /**
  * Submit the current ChatGPT composer contents.
  * Returns true if the message was sent successfully.
@@ -1219,35 +1294,8 @@ async function submitChatGPTMessage(page) {
         await page.wait(0.5);
         sent = requireObjectEvaluateResult(unwrapEvaluateResult(await page.evaluate(`
             (() => {
-                const isVisible = (el) => {
-                    if (!(el instanceof HTMLElement)) return false;
-                    const style = window.getComputedStyle(el);
-                    if (style.display === 'none' || style.visibility === 'hidden') return false;
-                    const rect = el.getBoundingClientRect();
-                    return rect.width > 0 && rect.height > 0;
-                };
-                const isUsable = (button) => button
-                    && isVisible(button)
-                    && !button.disabled
-                    && button.getAttribute('aria-disabled') !== 'true';
-                const composer = (() => {
-                    ${buildComposerLocatorScript()}
-                    return findComposer();
-                })();
-                if (!composer) return { sendBtnFound: false };
-                const root = composer.closest('form') || document.body;
-                const primary = root.querySelector(${JSON.stringify(SEND_BUTTON_SELECTOR)})
-                    || ${JSON.stringify(SEND_BUTTON_FALLBACK_SELECTORS)}.map(selector => root.querySelector(selector)).find(Boolean);
-                const btns = Array.from(root.querySelectorAll('button'));
-                const labels = ${JSON.stringify(SEND_BUTTON_LABELS)};
-                const looksLikeSend = (button) => {
-                    const label = button.getAttribute('aria-label') || '';
-                    const text = (button.innerText || button.textContent || '').replace(/\\s+/g, ' ').trim();
-                    return labels.includes(label) || labels.includes(text) || /send|发送/i.test(label) || /send|发送/i.test(text);
-                };
-                const sendBtn = isUsable(primary)
-                    ? primary
-                    : btns.find(b => looksLikeSend(b) && isUsable(b));
+                ${buildSendButtonLocatorScript()}
+                const sendBtn = findSendButton();
                 return { sendBtnFound: !!sendBtn };
             })()
         `)), 'chatgpt send button readiness');
@@ -1260,34 +1308,8 @@ async function submitChatGPTMessage(page) {
 
     await page.evaluate(`
         (() => {
-            const isVisible = (el) => {
-                if (!(el instanceof HTMLElement)) return false;
-                const style = window.getComputedStyle(el);
-                if (style.display === 'none' || style.visibility === 'hidden') return false;
-                const rect = el.getBoundingClientRect();
-                return rect.width > 0 && rect.height > 0;
-            };
-            const isUsable = (button) => button
-                && isVisible(button)
-                && !button.disabled
-                && button.getAttribute('aria-disabled') !== 'true';
-            const composer = (() => {
-                ${buildComposerLocatorScript()}
-                return findComposer();
-            })();
-            if (!composer) return { ready: false };
-            const root = composer.closest('form') || document.body;
-            const primary = root.querySelector(${JSON.stringify(SEND_BUTTON_SELECTOR)})
-                || ${JSON.stringify(SEND_BUTTON_FALLBACK_SELECTORS)}.map(selector => root.querySelector(selector)).find(Boolean);
-            const labels = ${JSON.stringify(SEND_BUTTON_LABELS)};
-            const looksLikeSend = (button) => {
-                const label = button.getAttribute('aria-label') || '';
-                const text = (button.innerText || button.textContent || '').replace(/\\s+/g, ' ').trim();
-                return labels.includes(label) || labels.includes(text) || /send|发送/i.test(label) || /send|发送/i.test(text);
-            };
-            const sendBtn = isUsable(primary)
-                ? primary
-                : Array.from(root.querySelectorAll('button')).find(b => looksLikeSend(b) && isUsable(b));
+            ${buildSendButtonLocatorScript()}
+            const sendBtn = findSendButton();
             if (sendBtn) sendBtn.click();
         })()
     `);
