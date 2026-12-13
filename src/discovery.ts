@@ -9,9 +9,8 @@
  */
 
 import * as fs from 'node:fs';
-import * as os from 'node:os';
 import * as path from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { pathToFileURL } from 'node:url';
 import yaml from 'js-yaml';
 import { type InternalCliCommand, Strategy, registerCommand } from './registry.js';
 import { getErrorMessage } from './errors.js';
@@ -20,8 +19,9 @@ import { isSymbolicLinkPath, registerLinkedAdapterRoot } from './linked-adapter-
 import { log } from './logger.js';
 import type { ManifestEntry } from './manifest-types.js';
 import { getOpenCliConfigDir, getPluginsDir, getUserClisDir } from './config-paths.js';
-import { findPackageRoot, getCliManifestPath } from './package-paths.js';
-import { linkHostOpencli } from './plugin-runtime.js';
+import { getCliManifestPath } from './package-paths.js';
+import { isPluginSwap } from './plugin-path.js';
+import { linkHostOpencli, linkPluginRuntime } from './plugin-runtime.js';
 
 /** User runtime directory: $OPENCLI_CONFIG_DIR or ~/.opencli */
 export const USER_OPENCLI_DIR = getOpenCliConfigDir();
@@ -41,48 +41,15 @@ function parseStrategy(rawStrategy: string | undefined, fallback: Strategy = Str
   return Strategy[key] ?? fallback;
 }
 
-const PACKAGE_ROOT = findPackageRoot(fileURLToPath(import.meta.url));
-
-/**
- * Ensure ~/.opencli/node_modules/@jackwener/opencli symlink exists so that
- * user CLIs in ~/.opencli/clis/ can `import { cli } from '@jackwener/opencli/registry'`.
- *
- * This is the sole resolution mechanism — adapters use package exports
- * (e.g. `@jackwener/opencli/registry`, `@jackwener/opencli/errors`) and
- * Node.js resolves them through this symlink.
- */
-export async function ensureUserCliCompatShims(baseDir: string = getOpenCliConfigDir()): Promise<void> {
+export async function ensureUserCliCompatShims(baseDir: string = getOpenCliConfigDir()): Promise<boolean> {
   await fs.promises.mkdir(baseDir, { recursive: true });
-
-  // package.json for ESM resolution in ~/.opencli/
-  const pkgJsonPath = path.join(baseDir, 'package.json');
-  const pkgJsonContent = `${JSON.stringify({ name: 'opencli-user-runtime', private: true, type: 'module' }, null, 2)}\n`;
+  const pkg = { name: 'opencli-user-runtime', private: true, type: 'module' };
   try {
-    const existing = await fs.promises.readFile(pkgJsonPath, 'utf-8');
-    if (existing !== pkgJsonContent) await fs.promises.writeFile(pkgJsonPath, pkgJsonContent, 'utf-8');
-  } catch {
-    await fs.promises.writeFile(pkgJsonPath, pkgJsonContent, 'utf-8');
-  }
-
-  // Create node_modules/@jackwener/opencli symlink pointing to the installed package root.
-  const opencliRoot = PACKAGE_ROOT;
-  const symlinkDir = path.join(baseDir, 'node_modules', '@jackwener');
-  const symlinkPath = path.join(symlinkDir, 'opencli');
-  try {
-    let needsUpdate = true;
-    try {
-      const existing = await fs.promises.readlink(symlinkPath);
-      if (existing === opencliRoot) needsUpdate = false;
-    } catch { /* doesn't exist */ }
-    if (needsUpdate) {
-      await fs.promises.mkdir(symlinkDir, { recursive: true });
-      try { await fs.promises.rm(symlinkPath, { recursive: true, force: true }); } catch { /* doesn't exist */ }
-      const symlinkType = process.platform === 'win32' ? 'junction' : 'dir';
-      await fs.promises.symlink(opencliRoot, symlinkPath, symlinkType);
-    }
+    await fs.promises.writeFile(path.join(baseDir, 'package.json'), JSON.stringify(pkg, null, 2) + '\n', { flag: 'wx' });
   } catch (err) {
-    log.warn(`Could not create symlink at ${symlinkPath}: ${getErrorMessage(err)}`);
+    if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
   }
+  return linkHostOpencli(baseDir);
 }
 
 /**
@@ -245,6 +212,8 @@ export async function discoverPlugins(pluginRoot: string = getPluginsDir()): Pro
 
   const discoverable: Array<{ site: string; pluginDir: string; files: string[] }> = [];
   for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+    // Staging and rollback paths are never published plugins.
+    if (isPluginSwap(entry.name)) continue;
     const pluginDir = path.join(pluginRoot, entry.name);
     if (!(await isDiscoverablePluginDir(entry, pluginDir))) continue;
     const files = await fs.promises.readdir(pluginDir).catch(err => warnPluginScanError(pluginDir, err));
@@ -254,7 +223,7 @@ export async function discoverPlugins(pluginRoot: string = getPluginsDir()): Pro
   }
 
   await Promise.all(discoverable.map(async ({ site, pluginDir, files }) => {
-    if (!linkHostOpencli(pluginDir)) {
+    if (!linkPluginRuntime(pluginDir)) {
       log.warn(`Skipping plugin ${site} because its host package could not be linked.`);
       return;
     }

@@ -992,6 +992,13 @@ describe('installLocalPlugin', () => {
     _writeLockFile(lock);
   });
 
+  it('does not publish a local plugin when host setup fails', () => {
+    fs.writeFileSync(path.join(tmpDir, 'node_modules'), 'busy');
+    expect(() => _installLocalPlugin(tmpDir, pluginName)).toThrow('Failed to link the host');
+    expect(fs.existsSync(path.join(PLUGINS_DIR, pluginName))).toBe(false);
+    expect(_readLockFile()[pluginName]).toBeUndefined();
+  });
+
   it('creates a symlink to the local directory', () => {
     const result = _installLocalPlugin(tmpDir, pluginName);
     expect(result).toBe(pluginName);

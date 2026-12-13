@@ -117,7 +117,7 @@ try {
     await discoverClis(BUILTIN_CLIS);
     stampDiscoveredOrigins(getRegistry(), new Map(), 'builtin');
   } else {
-    const [, ,] = await Promise.all([
+    const [userRuntimeReady] = await Promise.all([
       ensureUserCliCompatShims(),
       ensureUserAdapters(),
       discoverClis(BUILTIN_CLIS),
@@ -126,7 +126,7 @@ try {
     stampDiscoveredOrigins(registry, new Map(), 'builtin');
     const builtinCanonical = snapshotCanonicalCommands(registry);
 
-    await discoverClis(USER_CLIS);
+    if (userRuntimeReady) await discoverClis(USER_CLIS);
     stampDiscoveredOrigins(registry, builtinCanonical, 'user');
 
     const beforePlugins = snapshotCanonicalCommands(registry);

@@ -572,6 +572,44 @@ browser: false
     expect(getRegistry().get('__test-plugin-broken__/hello')).toBeUndefined();
   });
 
+  it('repairs a managed monorepo root and skips unpublished plugin swaps', async () => {
+    const config = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-discovery-'));
+    vi.stubEnv('OPENCLI_CONFIG_DIR', config);
+    try {
+      const pluginRoot = path.join(config, 'plugins');
+      const repo = path.join(config, 'monorepos', 'workspace');
+      const sub = path.join(repo, 'packages', 'demo');
+      const tmp = path.join(pluginRoot, '.demo.tmp-1-1234-abc');
+      fs.mkdirSync(sub, { recursive: true });
+      fs.mkdirSync(tmp, { recursive: true });
+      fs.symlinkSync(sub, path.join(pluginRoot, 'demo'), process.platform === 'win32' ? 'junction' : 'dir');
+      await discoverPlugins(pluginRoot);
+      for (const dir of [repo, sub]) {
+        expect(fs.realpathSync(path.join(dir, 'node_modules', '@jackwener', 'opencli'))).toBe(fs.realpathSync('.'));
+      }
+      expect(fs.existsSync(path.join(tmp, 'node_modules'))).toBe(false);
+    } finally {
+      vi.unstubAllEnvs();
+      fs.rmSync(config, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps existing user package metadata and linked dependency trees untouched', async () => {
+    const config = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-user-shim-'));
+    try {
+      const shared = path.join(config, 'shared');
+      const manifest = path.join(config, 'package.json');
+      fs.mkdirSync(shared);
+      fs.writeFileSync(manifest, '{"type":"module","private":true}');
+      fs.symlinkSync(shared, path.join(config, 'node_modules'), process.platform === 'win32' ? 'junction' : 'dir');
+      await ensureUserCliCompatShims(config);
+      expect(fs.readdirSync(shared)).toEqual([]);
+      expect(JSON.parse(fs.readFileSync(manifest, 'utf8'))).toEqual({ type: 'module', private: true });
+    } finally {
+      fs.rmSync(config, { recursive: true, force: true });
+    }
+  });
+
   it('restores the host package link before loading a plugin', async () => {
     const pluginRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'opencli-plugin-runtime-'));
     const pluginDir = path.join(pluginRoot, 'peer-demo');
