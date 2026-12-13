@@ -5,7 +5,7 @@
 import { ArgumentError, CliError, getErrorMessage } from '../../errors.js';
 import { log } from '../../logger.js';
 import type { IPage } from '../../types.js';
-import { render, type RenderContext } from '../template.js';
+import { referencesRow, render, type RenderContext } from '../template.js';
 
 import { isRecord, mapConcurrent } from '../../utils.js';
 
@@ -140,8 +140,7 @@ export async function stepFetch(page: IPage | null, params: unknown, data: unkno
   }
 
   // Explicit batching also supports fixed endpoints with per-item JSON bodies.
-  const forEach = paramObject.forEach ?? urlTemplate.includes('item');
-  if (Array.isArray(data) && forEach) {
+  if (Array.isArray(data) && (paramObject.forEach ?? referencesRow(urlTemplate))) {
     const concurrency = typeof paramObject.concurrency === 'number' ? paramObject.concurrency : 5;
     if (!Number.isInteger(concurrency) || concurrency < 1) {
       throw new ArgumentError(`Concurrency limit must be a positive integer. Received: "${String(concurrency)}"`);

@@ -474,6 +474,7 @@ describe('createProgram root help descriptions', () => {
       expect(getText).toMatchObject({
         command: 'opencli browser get text',
         positionals: [{ name: 'target' }],
+        command_options: expect.arrayContaining([expect.objectContaining({ name: 'raw', flags: '--raw' })]),
       });
       expect(data.structured_help).toMatchObject({
         formats: ['yaml', 'json'],
@@ -2920,6 +2921,21 @@ describe('browser get text/value/attributes commands', () => {
     await program.parseAsync(['node', 'opencli', 'browser', '--session', 'test', 'get', 'text', '7']);
 
     expect(lastJsonLog()).toEqual({ value: 'Hello world', matches_n: 1, match_level: 'exact' });
+  });
+
+  it.each([
+    { flags: [], value: '' },
+    { flags: ['--raw'], value: 'explicit raw data' },
+  ])('returns "$value" through get text with $flags', async ({ flags, value }) => {
+    const evaluate = vi.mocked(browserState.page!.evaluate);
+    evaluate.mockResolvedValueOnce({ ok: true, matches_n: 1, match_level: 'exact' });
+    evaluate.mockImplementationOnce(async (js) => {
+      const element = { innerText: '', textContent: 'explicit raw data' };
+      return new Function('window', 'return (' + js + ')')({ __resolved: element });
+    });
+    const program = createProgram('', '');
+    await program.parseAsync(['node', 'opencli', 'browser', 'get', 'text', '7', ...flags, '--session', 'test']);
+    expect(lastJsonLog()).toEqual({ value, matches_n: 1, match_level: 'exact' });
   });
 
   it('resolves a semantic locator to a ref before get text', async () => {

@@ -84,6 +84,24 @@ describe('stepFetch', () => {
     });
   });
 
+  it.each([
+    ['/items', ['/items']],
+    ['/${{ args.item }}', ['/fixed']],
+    ['/${{ args.items }}', ['/fixed']],
+    ['/${{ args?.index }}', ['/42']],
+    ["/${{ 'item' }}", ['/item']],
+    ['/${{ item.id }}', ['/a', '/b']],
+    ['/page/${{ index + 1 }}', ['/page/1', '/page/2']],
+    ['/${{ item.id | upper }}', ['/A', '/B']],
+  ] as const)('infers per-row requests only from URL bindings in %s', async (path, expected) => {
+    const request = vi.fn(async (_url: string) => ({ ok: true, json: async () => 'ok' }));
+    vi.stubGlobal('fetch', request);
+    const result = await stepFetch(null, { url: 'https://example.com' + path },
+      [{ id: 'a' }, { id: 'b' }], { item: 'fixed', items: 'fixed', index: 42 });
+    expect(request.mock.calls.map(([url]) => new URL(url).pathname)).toEqual(expected);
+    expect(result).toEqual(expected.length === 1 ? 'ok' : ['ok', 'ok']);
+  });
+
   it('returns per-item HTTP errors for batch fetches without a browser session', async () => {
     const jsonMock = vi.fn().mockResolvedValue({ error: 'upstream unavailable' });
     const fetchMock = vi.fn().mockResolvedValue({

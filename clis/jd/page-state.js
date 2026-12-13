@@ -15,10 +15,15 @@ export function detectJdGate() {
     const href = location.href;
     const title = document.title || '';
     const bodyText = document.body?.innerText || document.body?.textContent || '';
-    const combined = `${href}\n${title}\n${bodyText}`;
-    const isLoginPage = /passport\.jd\.com|\/login\.aspx/.test(href) || /京东-欢迎登录|京东登录/.test(title);
+    // Search terms and return URLs are not evidence of a redirect.
+    const { hostname, pathname } = new URL(href);
+    const combined = `${title}\n${bodyText}`;
+    const isLoginPage = hostname === 'passport.jd.com' || hostname === 'plogin.m.jd.com'
+        || /\/login\.aspx$/i.test(pathname) || /京东-欢迎登录|京东登录/.test(title);
     const isRateLimited = /访问(?:过于)?频繁|操作(?:过于)?频繁|请求(?:过于)?频繁/.test(combined);
-    const hasSecurityChallenge = isRateLimited || /risk_handler|安全验证|安全校验|完成安全验证|滑块|captcha|验证中心|京东验证/.test(combined);
+    const hasSecurityChallenge = isRateLimited || hostname === 'safe.jd.com'
+        || /\/(?:risk_handler|captcha)(?:\/|$)/i.test(pathname)
+        || /安全验证|安全校验|滑块|captcha|验证中心|京东验证/i.test(combined);
     return { href, title, bodyText, isLoginPage, isRateLimited, hasSecurityChallenge };
 }
 

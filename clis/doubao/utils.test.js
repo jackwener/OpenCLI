@@ -338,6 +338,52 @@ describe('waitForDoubaoResponse', () => {
         await expect(waitForDoubaoResponse(page, [], [], '你好', 2)).rejects.toBeInstanceOf(CommandExecutionError);
     });
 });
+describe('doubao verification detection', () => {
+    // Each element reports its box via a data-rect="left,top,width,height" attribute.
+    function runVerificationScript(html) {
+        const dom = new JSDOM(html, { url: 'https://www.doubao.com/chat', runScripts: 'outside-only' });
+        Object.defineProperty(dom.window.HTMLElement.prototype, 'innerText', {
+            configurable: true,
+            get() {
+                return this.textContent || '';
+            },
+        });
+        dom.window.HTMLElement.prototype.getBoundingClientRect = function () {
+            const [left, top, width, height] = (this.getAttribute('data-rect') || '0,0,0,0').split(',').map(Number);
+            return { left, top, width, height, right: left + width, bottom: top + height, x: left, y: top, toJSON: () => ({}) };
+        };
+        try {
+            return dom.window.eval(__test__.detectDoubaoVerificationScript());
+        } finally {
+            dom.window.close();
+        }
+    }
+    it('detects a captcha iframe that is actually shown to the user', () => {
+        const result = runVerificationScript('<body><iframe src="https://verify.example/captcha" data-rect="300,200,340,280"></iframe></body>');
+        expect(result.detected).toBe(true);
+        expect(result.reason).toBe('iframe[src*="captcha"]');
+    });
+    it('ignores a preloaded captcha iframe that is fully transparent', () => {
+        const result = runVerificationScript('<body><div style="opacity:0"><iframe src="https://verify.example/captcha" data-rect="300,200,340,280"></iframe></div></body>');
+        expect(result.detected).toBe(false);
+    });
+    it('ignores a captcha iframe parked off-screen', () => {
+        const result = runVerificationScript('<body><iframe src="https://verify.example/captcha" data-rect="-9999,-9999,340,280"></iframe></body>');
+        expect(result.detected).toBe(false);
+    });
+    it('ignores a tiny captcha iframe used only as a tracking pixel', () => {
+        const result = runVerificationScript('<body><iframe src="https://verify.example/captcha" data-rect="10,10,1,1"></iframe></body>');
+        expect(result.detected).toBe(false);
+    });
+    it('ignores an invisible challenge dialog and detects a visible compact verification field', () => {
+        expect(runVerificationScript('<div role="dialog" style="opacity:0" data-rect="20,30,300,200">完成安全验证</div>').detected).toBe(false);
+        expect(runVerificationScript('<input placeholder="验证码" data-rect="20,30,160,18">').detected).toBe(true);
+    });
+    it('reports no challenge on a normal page', () => {
+        const result = runVerificationScript('<body><div data-rect="0,0,100,100">hello</div></body>');
+        expect(result.detected).toBe(false);
+    });
+});
 describe('mergeTranscriptSnapshots', () => {
     it('extends the transcript when the next snapshot overlaps with the tail', () => {
         const merged = mergeTranscriptSnapshots('Alice 00:00\nHello team\nBob 00:05\nHi', 'Bob 00:05\nHi\nAlice 00:10\nNext topic');
