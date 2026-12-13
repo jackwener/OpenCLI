@@ -1079,14 +1079,15 @@ async function ensureOwnedContainerWindowUnlocked(
 
   const startUrl = (initialUrl && isSafeNavigationUrl(initialUrl)) ? initialUrl : BLANK_PAGE;
 
-  // Note: Do NOT set `state` parameter here. Chrome 146+ rejects 'normal' as an invalid
-  // state value for windows.create(). The window defaults to 'normal' state anyway.
+  // macOS can promote a new window into the user's fullscreen space.
+  // Chromium's focused:false path ignores an initial minimized state. Omit
+  // both focused and bounds when minimizing. Other platforms keep their size.
+  const minimize = mode === 'background'
+    && (await chrome.runtime.getPlatformInfo?.().catch(() => undefined))?.os === 'mac';
   const win = await chrome.windows.create({
     url: startUrl,
-    focused: mode === 'foreground',
-    width: 1280,
-    height: 900,
     type: 'normal',
+    ...(minimize ? { state: 'minimized' as const } : { focused: mode === 'foreground', width: 1280, height: 900 }),
   });
   container.windowId = win.id!;
   // Persist windowId before any further awaits so a worker crash between
