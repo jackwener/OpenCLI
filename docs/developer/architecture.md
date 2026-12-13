@@ -116,7 +116,8 @@ retry policies.
 
 ### Direct CDP mode
 
-Used when OpenCLI talks directly to a Chrome debugging endpoint through `OPENCLI_CDP_ENDPOINT`.
+Site adapters use `OPENCLI_CDP_ENDPOINT` to talk directly to a Chrome debugging endpoint.
+The `browser` group requires Browser Bridge session and tab identities. With a CDP endpoint set, it exits with `cdp_endpoint_unsupported` before connecting to the extension browser.
 
 Typical uses:
 
