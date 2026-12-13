@@ -152,6 +152,14 @@ describe('gmail positional response parsers', () => {
     expect(parseLabels(body)).toEqual([]);
   });
 
+  it('rejects malformed tagged thread sections instead of reporting an empty inbox', () => {
+    const body = batchViewFixture({ arity: 20 });
+    body[19] = [[2, null]];
+    expect(() => parseBatchView(body)).toThrow(CommandExecutionError);
+    body[19] = {};
+    expect(() => parseBatchView(body)).toThrow(CommandExecutionError);
+  });
+
   it('returns no thread rows for an arity-20 batch-view without kind-2 sections', () => {
     const body = batchViewFixture({ threads: false, arity: 20 });
     body[19] = [[1, [], 1, []], [3, [], 1, []]];

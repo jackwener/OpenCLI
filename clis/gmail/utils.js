@@ -130,25 +130,32 @@ function labelIdsFromMessages(messages) {
     .filter((label) => typeof label === 'string' && label.startsWith('^')))];
 }
 
+function assertBatchView(body) {
+  if (!Array.isArray(body) || (body.length !== 19 && body.length !== 20)) {
+    throw new CommandExecutionError('Gmail batch-view response had an unexpected shape');
+  }
+}
+
 function batchViewThreadRows(body) {
   // Legacy /bv payloads (19 top-level fields) carried the thread rows at
   // body[2]. Current Gmail appends a 20th field: a list of tagged sections
   // where a section of the form [2, <thread wrappers>, ...] holds the rows.
   if (Array.isArray(body[2]) && body[2].length > 0) return body[2];
-  const sections = Array.isArray(body[19]) ? body[19] : [];
-  const rows = [];
-  for (const section of sections) {
-    if (Array.isArray(section) && section[0] === 2 && Array.isArray(section[1])) {
-      rows.push(...section[1]);
-    }
+  if (body.length === 19) return [];
+  if (!Array.isArray(body[19])) {
+    throw new CommandExecutionError('Gmail batch-view returned malformed sections');
   }
-  return rows;
+  return body[19].flatMap(section => {
+    if (section?.[0] !== 2) return [];
+    if (!Array.isArray(section[1])) {
+      throw new CommandExecutionError('Gmail batch-view returned a malformed thread section');
+    }
+    return section[1];
+  });
 }
 
 export function parseBatchView(body) {
-  if (!Array.isArray(body) || (body.length !== 19 && body.length !== 20)) {
-    throw new CommandExecutionError('Gmail batch-view response had an unexpected shape');
-  }
+  assertBatchView(body);
   const rows = batchViewThreadRows(body);
   return rows.map((wrapper, index) => {
     const record = Array.isArray(wrapper?.[0]) ? wrapper[0] : null;
@@ -194,9 +201,7 @@ export function parseLabels(body) {
   // Current /bv responses append a 20th field (thread sections at body[19])
   // and no longer carry label rows at body[1]/body[6]. Return no rows for
   // them so listLabels falls back to renderedLabels() instead of failing.
-  if (!Array.isArray(body) || (body.length !== 19 && body.length !== 20)) {
-    throw new CommandExecutionError('Gmail batch-view response had an unexpected shape');
-  }
+  assertBatchView(body);
   const counts = labelCounts(body[6]);
   const rows = Array.isArray(body[1]) ? body[1] : [];
   return rows.map((wrapper, index) => {
@@ -416,7 +421,7 @@ async function renderedLabels(page, account) {
       const cell = row.querySelector('td');
       const name = String(cell?.innerText || cell?.textContent || '').split('\\n').map((text) => text.trim()).find(Boolean) || '';
       if (!name || headings.has(name.toLowerCase()) || /^note:/i.test(name) || /^注意[:：]/.test(name) || name.length > 120) continue;
-      const systemKey = localizedSystemNames[name]
+      const systemKey = (Object.hasOwn(localizedSystemNames, name) && localizedSystemNames[name])
         || Object.keys(systemNames).find((key) => systemNames[key].toLowerCase() === name.toLowerCase());
       add(systemKey || 'label/' + name, name, systemKey ? 'system' : 'user');
     }
