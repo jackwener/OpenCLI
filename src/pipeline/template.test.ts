@@ -257,4 +257,23 @@ describe('sanitizeContext (via VM sandbox path)', () => {
     // The expression must not throw even if the args object has a cycle.
     expect(() => evalExpr('args.keep || "fallback"', ctx)).not.toThrow();
   });
+
+  it('leaves unused source collections untouched even for a row property named data', () => {
+    let reads = 0;
+    const source = [{ get n() { reads++; return 7; } }];
+    const ctx = { item: { data: 3 }, index: 4, data: source, root: source };
+    expect(evalExpr('index + 1', ctx)).toBe(5);
+    expect(evalExpr('Number(item.data)', ctx)).toBe(3);
+    expect(reads).toBe(0);
+    expect(evalExpr('data[0].n + root.length', ctx)).toBe(8);
+  });
+
+  it('keeps indirect and escaped source reads isolated across VM evaluations', () => {
+    const ctx = { data: [{ n: 7 }], root: [1, 2] };
+    expect(evalExpr('this["data"][0].n + this.root.length', ctx)).toBe(9);
+    expect(evalExpr('d\\u0061ta[0].n + r\\u006fot.length', ctx)).toBe(9);
+    expect(evalExpr('data[0].n++', ctx)).toBe(7);
+    expect(evalExpr('data[0].n++', ctx)).toBe(7);
+    expect(ctx.data[0].n).toBe(7);
+  });
 });
