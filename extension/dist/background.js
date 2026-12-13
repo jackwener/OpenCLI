@@ -110,7 +110,7 @@ async function idlePlaceholderUrl(role) {
 }
 async function parkIdleTab(role, tabId, windowId) {
   const tabs = await chrome.tabs.query({ windowId });
-  if (tabs.length !== 1 || tabs[0].id !== tabId || tabs[0].incognito) return null;
+  if (tabs.length !== 1 || tabs[0].id !== tabId || tabs[0].incognito || tabs[0].pendingUrl) return null;
   const token = crypto.randomUUID();
   await chrome.storage.local.set({ [markerKey(role)]: token });
   return `${chrome.runtime.getURL(PAGE)}#${token}`;
@@ -119,6 +119,10 @@ async function consumeIdlePlaceholder(role, tab, windowId) {
   const url = await idlePlaceholderUrl(role);
   if (!url || tab.url !== url || tab.pendingUrl || tab.windowId !== windowId || tab.incognito) {
     throw new Error("Idle OpenCLI tab changed or is being navigated; retry the command.");
+  }
+  const idle = await findIdleWindow(role, /* @__PURE__ */ new Set());
+  if (!idle || idle.windowId !== windowId || idle.tabId !== tab.id) {
+    throw new Error("Idle OpenCLI tab changed before reuse. Retry the command.");
   }
   await chrome.storage.local.remove(markerKey(role));
 }
@@ -1555,7 +1559,7 @@ function resetWindowIdleTimer(leaseKey, remainingMs) {
     if ((activeCommandCounts.get(leaseKey) ?? 0) > 0) {
       return;
     }
-    await releaseLease(leaseKey, "idle timeout");
+    await releaseLease(leaseKey, { idle: true });
   }, interval);
 }
 async function focusOwnedWindowIfRequested(windowId, mode) {
@@ -1572,20 +1576,17 @@ async function toOwnedContainerGroupCandidate(group) {
     if (err instanceof Error && classifyExtensionError(err.message) === "tab_gone") return null;
     throw err;
   }
-  const reusableTabId = await findReusableOwnedContainerTab(group.windowId, group.id);
   return {
     id: group.id,
     windowId: group.windowId,
     title: group.title,
-    focused: !!chromeWindow.focused,
-    hasReusableTab: reusableTabId !== void 0
+    focused: !!chromeWindow.focused
   };
 }
 function selectOwnedContainerGroupCandidate(candidates) {
   if (candidates.length === 0) return null;
   return [...candidates].sort((a, b) => {
     if (a.focused !== b.focused) return a.focused ? -1 : 1;
-    if (a.hasReusableTab !== b.hasReusableTab) return a.hasReusableTab ? -1 : 1;
     if (a.windowId !== b.windowId) return a.windowId - b.windowId;
     return a.id - b.id;
   })[0];
@@ -1707,7 +1708,11 @@ async function convergeOwnedGroupDuplicates(role, canonical, candidates) {
   for (const duplicate of candidates) {
     if (duplicate.id === canonical.id) continue;
     const tabs = await chrome.tabs.query({ groupId: duplicate.id });
-    const tabIds = tabs.map((tab) => tab.id).filter((id) => id !== void 0);
+    const tabIds = tabs.flatMap((tab) => {
+      if (tab.id === void 0 || tab.pendingUrl || tab.incognito) return [];
+      const leases = [...automationSessions.entries()].filter(([, lease]) => lease.preferredTabId === tab.id);
+      return leases.length === 1 && leases[0][1].owned && getOwnedWindowRole(leases[0][0]) === role ? [tab.id] : [];
+    });
     if (tabIds.length === 0) continue;
     await ensureTabsInWindow(tabIds, canonical.windowId);
     await chrome.tabs.group({ groupId: canonical.id, tabIds });
@@ -1841,11 +1846,7 @@ async function ensureOwnedContainerWindowUnlocked(role, initialUrl, mode = "back
       const group2 = await ensureOwnedContainerGroup(role, windowId, []);
       if (group2) {
         await focusOwnedWindowIfRequested(group2.windowId, mode);
-        const initialTabId2 = await findReusableOwnedContainerTab(group2.windowId, group2.id);
-        return {
-          windowId: group2.windowId,
-          initialTabId: initialTabId2
-        };
+        return { windowId: group2.windowId };
       }
       if (role === "interactive" && ![...automationSessions.values()].some(
         (session) => session.owned && session.surface === "browser" && session.windowId === windowId && session.preferredTabId !== null
@@ -1854,23 +1855,15 @@ async function ensureOwnedContainerWindowUnlocked(role, initialUrl, mode = "back
         container.groupId = null;
       } else {
         await focusOwnedWindowIfRequested(windowId, mode);
-        const initialTabId2 = role === "automation" ? await findReusableOwnedContainerTab(windowId, null) : void 0;
-        return {
-          windowId,
-          initialTabId: initialTabId2
-        };
+        return { windowId };
       }
     }
   }
   const existingGroup = await ensureOwnedContainerGroup(role, null, []);
   if (existingGroup) {
     await focusOwnedWindowIfRequested(existingGroup.windowId, mode);
-    const initialTabId2 = await findReusableOwnedContainerTab(existingGroup.windowId, existingGroup.id);
     await persistRuntimeState();
-    return {
-      windowId: existingGroup.windowId,
-      initialTabId: initialTabId2
-    };
+    return { windowId: existingGroup.windowId };
   }
   const startUrl = initialUrl && isSafeNavigationUrl(initialUrl) ? initialUrl : BLANK_PAGE;
   const minimize = mode === "background" && (await chrome.runtime.getPlatformInfo?.().catch(() => void 0))?.os === "mac";
@@ -1882,36 +1875,25 @@ async function ensureOwnedContainerWindowUnlocked(role, initialUrl, mode = "back
   container.windowId = win.id;
   await persistRuntimeState();
   console.log(`[opencli] Created owned ${role} window ${container.windowId} (start=${startUrl})`);
-  const tabs = await chrome.tabs.query({ windowId: win.id });
-  const initialTabId = tabs[0]?.id;
-  if (initialTabId) {
+  const initial = win.tabs?.[0] ?? (await chrome.tabs.query({ windowId: win.id }))[0];
+  const initialTabId = initial?.id;
+  if (initialTabId && initial.status !== "complete") {
     await new Promise((resolve) => {
-      const timeout = setTimeout(resolve, 500);
-      const listener = (tabId, info) => {
-        if (tabId === initialTabId && info.status === "complete") {
-          chrome.tabs.onUpdated.removeListener(listener);
-          clearTimeout(timeout);
-          resolve();
-        }
-      };
-      if (tabs[0].status === "complete") {
-        clearTimeout(timeout);
+      const finish = () => {
+        chrome.tabs.onUpdated.removeListener(listener);
+        clearTimeout(timer);
         resolve();
-      } else {
-        chrome.tabs.onUpdated.addListener(listener);
-      }
+      };
+      const listener = (tabId, info) => {
+        if (tabId === initialTabId && info.status === "complete") finish();
+      };
+      const timer = setTimeout(finish, 500);
+      chrome.tabs.onUpdated.addListener(listener);
     });
   }
   const group = await ensureOwnedContainerGroup(role, container.windowId, [initialTabId]);
   await persistRuntimeState();
   return { windowId: group?.windowId ?? container.windowId, initialTabId };
-}
-async function findReusableOwnedContainerTab(windowId, ownedGroupId) {
-  const tabs = await chrome.tabs.query({ windowId });
-  const reusable = tabs.find(
-    (tab) => tab.id !== void 0 && initialTabIsAvailable(tab.id) && isDebuggableUrl(tab.url) && !tab.pendingUrl && (ownedGroupId === void 0 || ownedGroupId !== null && tab.groupId === ownedGroupId || !isSafeNavigationUrl(tab.url ?? ""))
-  );
-  return reusable?.id;
 }
 function initialTabIsAvailable(tabId) {
   if (tabId === void 0) return false;
@@ -2057,7 +2039,7 @@ chrome.alarms.onAlarm.addListener(async (alarm) => {
     resetWindowIdleTimer(leaseKey);
     return;
   }
-  await releaseLease(leaseKey, "idle alarm");
+  await releaseLease(leaseKey, { idle: true });
 });
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg?.type === "getStatus") {
@@ -2345,28 +2327,9 @@ async function resolveTab(tabId, leaseKey, initialUrl) {
   if (!existingSession || existingSession.owned && existingSession.preferredTabId === null) {
     return createOwnedTabLease(leaseKey, initialUrl);
   }
-  const windowId = await getAutomationWindow(leaseKey, initialUrl);
-  const role = getOwnedWindowRole(leaseKey);
-  const group = existingSession?.owned ? await ensureOwnedContainerGroup(role, windowId, []) : null;
-  const scopedWindowId = group?.windowId ?? windowId;
-  const reusableTabId = await findReusableOwnedContainerTab(scopedWindowId, existingSession?.owned ? group?.id ?? null : void 0);
-  if (reusableTabId !== void 0) return { tabId: reusableTabId, tab: await chrome.tabs.get(reusableTabId) };
-  const tabs = await chrome.tabs.query({ windowId: scopedWindowId });
-  const reuseTab = existingSession?.owned ? void 0 : tabs.find((t) => t.id);
-  if (reuseTab?.id) {
-    await chrome.tabs.update(reuseTab.id, { url: BLANK_PAGE });
-    await new Promise((resolve) => setTimeout(resolve, 300));
-    try {
-      const updated = await chrome.tabs.get(reuseTab.id);
-      if (isDebuggableUrl(updated.url)) return { tabId: reuseTab.id, tab: updated };
-      console.warn(`[opencli] data: URI was intercepted (${updated.url}), creating fresh tab`);
-    } catch {
-    }
-  }
-  const newTab = await chrome.tabs.create({ windowId: scopedWindowId, url: BLANK_PAGE, active: true });
-  if (!newTab.id) throw new Error("Failed to create tab in automation container");
-  await ensureOwnedContainerGroup(role, scopedWindowId, [newTab.id]);
-  return { tabId: newTab.id, tab: await chrome.tabs.get(newTab.id) };
+  if (!existingSession.owned) throw new CommandFailure("bound_tab_gone", "The bound tab is unavailable. Bind the session again.");
+  ownedContainers[getOwnedWindowRole(leaseKey)].windowId ??= existingSession.windowId;
+  return createOwnedTabLease(leaseKey, initialUrl);
 }
 async function pageScopedResult(id, tabId, data) {
   const page = await resolveTargetId(tabId);
@@ -2647,7 +2610,7 @@ async function handleTabs(cmd, leaseKey) {
         const closedPage2 = await resolveTargetId(target.id).catch(() => void 0);
         const currentSession2 = automationSessions.get(leaseKey);
         if (currentSession2?.preferredTabId === target.id) {
-          await releaseLease(leaseKey, "tab close");
+          await releaseLease(leaseKey);
         } else {
           await safeDetach(target.id);
           await chrome.tabs.remove(target.id);
@@ -2675,7 +2638,7 @@ async function handleTabs(cmd, leaseKey) {
         }
         const closedPage2 = await resolveTargetId(tabId2).catch(() => void 0);
         if (session.preferredTabId === tabId2) {
-          await releaseLease(leaseKey, "tab close");
+          await releaseLease(leaseKey);
         } else {
           await safeDetach(tabId2);
           await chrome.tabs.remove(tabId2);
@@ -2687,7 +2650,7 @@ async function handleTabs(cmd, leaseKey) {
       const closedPage = await resolveTargetId(tabId).catch(() => void 0);
       const currentSession = automationSessions.get(leaseKey);
       if (currentSession?.preferredTabId === tabId) {
-        await releaseLease(leaseKey, "tab close");
+        await releaseLease(leaseKey);
       } else {
         await safeDetach(tabId);
         await chrome.tabs.remove(tabId);
@@ -2875,7 +2838,7 @@ async function handleCloseWindow(cmd, leaseKey) {
       try {
         const session = automationSessions.get(leaseKey);
         if (!session?.owned) {
-          await releaseLease(leaseKey, "explicit close");
+          await releaseLeaseUnlocked(leaseKey);
           return { id: cmd.id, ok: true, data: { closed: true, session: getSessionFromKey(leaseKey), tabCleanup: "no-owned-tab" } };
         }
         const tabId = session.preferredTabId;
@@ -2903,7 +2866,7 @@ async function handleCloseWindow(cmd, leaseKey) {
     });
   }
   const sessionName = automationSessions.get(leaseKey)?.session ?? getSessionFromKey(leaseKey);
-  await releaseLease(leaseKey, "explicit close");
+  await releaseLease(leaseKey);
   return { id: cmd.id, ok: true, data: { closed: true, session: sessionName } };
 }
 async function handleSetFileInput(cmd, leaseKey) {
@@ -2971,65 +2934,60 @@ async function handleWaitDownload(cmd) {
     return errorResult(cmd.id, err);
   }
 }
-async function releaseLease(leaseKey, reason = "released") {
-  const session = automationSessions.get(leaseKey);
-  if (!session) {
-    sessionOverrides.delete(leaseKey);
-    scheduleIdleAlarm(leaseKey, IDLE_TIMEOUT_NONE);
-    await persistRuntimeState();
-    return;
-  }
-  if (session.idleTimer) clearTimeout(session.idleTimer);
-  scheduleIdleAlarm(leaseKey, IDLE_TIMEOUT_NONE);
-  if (session.owned) {
-    const tabId = session.preferredTabId;
-    if (tabId !== null) {
-      const hasOtherOwnedLease = [...automationSessions.entries()].some(
-        ([otherLease, otherSession]) => otherLease !== leaseKey && otherSession.owned && otherSession.windowId === session.windowId && otherSession.preferredTabId !== null
-      );
-      await safeDetach(tabId);
-      evictTab(tabId);
-      if (hasOtherOwnedLease) {
-        await chrome.tabs.remove(tabId).catch(() => {
-        });
-        console.log(`[opencli] Released owned tab lease ${tabId} (session=${session.session}, surface=${session.surface}, ${reason})`);
-      } else {
-        try {
-          const role = getOwnedWindowRole(leaseKey);
-          const idleUrl = await parkIdleTab(role, tabId, session.windowId);
-          const tab = await chrome.tabs.update(tabId, { url: idleUrl ?? BLANK_PAGE, active: true });
-          const parkedTabId = tab.id ?? tabId;
-          if (role === "interactive" && idleUrl !== null) {
-            const currentTab = tab.groupId !== void 0 ? tab : await chrome.tabs.get(parkedTabId);
-            const activeGroupId = tabGroupsAvailable && currentTab.groupId !== void 0 && currentTab.groupId !== chrome.tabGroups.TAB_GROUP_ID_NONE ? currentTab.groupId : null;
-            const dissolvedGroupId = activeGroupId ?? ownedContainers.interactive.groupId;
-            if (activeGroupId !== null) {
-              await chrome.tabs.ungroup(parkedTabId);
-            }
-            if (dissolvedGroupId !== null) interactiveGroupLedger.delete(dissolvedGroupId);
-            ownedContainers.interactive.groupId = null;
-            ownedContainers.interactive.windowId = currentTab.windowId ?? session.windowId;
-          } else {
-            const group = await ensureOwnedContainerGroup(role, session.windowId, [parkedTabId]);
-            if (group) session.windowId = group.windowId;
-          }
-          console.log(`[opencli] Released owned tab lease ${tabId} as reusable placeholder (session=${session.session}, surface=${session.surface}, ${reason})`);
-        } catch {
-          await chrome.tabs.remove(tabId).catch(() => {
-          });
-          console.log(`[opencli] Released owned tab lease ${tabId} (session=${session.session}, surface=${session.surface}, ${reason})`);
-        }
-      }
-    } else {
-      console.log(`[opencli] Released legacy owned window lease ${session.windowId} without closing container (session=${session.session}, surface=${session.surface}, ${reason})`);
+async function releaseLease(leaseKey, { idle = false } = {}) {
+  const original = automationSessions.get(leaseKey);
+  const deadline = original?.idleDeadlineAt;
+  await withLeaseMutation(async () => {
+    if (automationSessions.get(leaseKey) !== original) return;
+    const active = activeCommandCounts.get(leaseKey) ?? 0;
+    if (idle && (active > 0 || original?.idleDeadlineAt !== deadline)) return;
+    if (active > 1) throw new CommandFailure("session_busy", "Another command is using this session.");
+    closingLeases.add(leaseKey);
+    try {
+      await releaseLeaseUnlocked(leaseKey);
+    } finally {
+      closingLeases.delete(leaseKey);
     }
-  } else if (session.preferredTabId !== null) {
-    await safeDetach(session.preferredTabId);
-    console.log(`[opencli] Detached borrowed tab lease ${session.preferredTabId} (session=${session.session}, surface=${session.surface}, ${reason})`);
+  });
+}
+async function releaseLeaseUnlocked(leaseKey) {
+  const session = automationSessions.get(leaseKey);
+  const tabId = session?.preferredTabId;
+  if (!session || tabId == null || [...automationSessions.entries()].some(([key, lease]) => key !== leaseKey && lease.preferredTabId === tabId)) {
+    return removeLeaseSession(leaseKey);
   }
-  automationSessions.delete(leaseKey);
-  sessionOverrides.delete(leaseKey);
-  await persistRuntimeState();
+  closingTabs.add(tabId);
+  try {
+    await safeDetach(tabId);
+    if (!session.owned) return;
+    evictTab(tabId);
+    const tab = await chrome.tabs.get(tabId);
+    if (tab.windowId !== session.windowId || tab.pendingUrl || tab.incognito) return;
+    const otherOwned = [...automationSessions.entries()].some(([key, lease]) => key !== leaseKey && lease.owned && lease.windowId === session.windowId && lease.preferredTabId !== null);
+    if (otherOwned) {
+      await chrome.tabs.remove(tabId);
+      return;
+    }
+    const role = getOwnedWindowRole(leaseKey);
+    const idleUrl = await parkIdleTab(role, tabId, session.windowId);
+    const current = await chrome.tabs.get(tabId);
+    if (current.windowId !== session.windowId || current.pendingUrl || current.incognito || current.url !== tab.url) return;
+    await chrome.tabs.update(tabId, { url: idleUrl ?? BLANK_PAGE });
+    if (role === "interactive" && idleUrl) {
+      if (tabGroupsAvailable && current.groupId !== void 0 && current.groupId !== chrome.tabGroups.TAB_GROUP_ID_NONE) {
+        const groupId = current.groupId;
+        await chrome.tabs.ungroup(tabId);
+        interactiveGroupLedger.delete(groupId);
+      }
+      ownedContainers.interactive.groupId = null;
+      ownedContainers.interactive.windowId = session.windowId;
+    }
+  } catch (error) {
+    console.warn("[opencli] Could not park released tab", tabId, error);
+  } finally {
+    closingTabs.delete(tabId);
+    await removeLeaseSession(leaseKey);
+  }
 }
 async function reconcileTargetLeaseRegistry() {
   const registry = await readRegistry();
@@ -3047,6 +3005,7 @@ async function reconcileTargetLeaseRegistry() {
     }
   }
   automationSessions.clear();
+  const expired = [];
   for (const [leaseKey, stored] of Object.entries(registry.leases)) {
     const tabId = stored.preferredTabId;
     if (tabId === null) continue;
@@ -3088,7 +3047,7 @@ async function reconcileTargetLeaseRegistry() {
       const remaining = stored.idleDeadlineAt > 0 ? stored.idleDeadlineAt - Date.now() : timeout;
       if (timeout > 0) {
         if (remaining <= 0) {
-          await releaseLease(leaseKey, "reconciled idle expiry");
+          expired.push(leaseKey);
         } else {
           resetWindowIdleTimer(leaseKey, remaining);
         }
@@ -3096,6 +3055,7 @@ async function reconcileTargetLeaseRegistry() {
     } catch {
     }
   }
+  for (const key of expired) await releaseLease(key, { idle: true });
   try {
     await ensureOwnedContainerGroup("interactive", null, []);
   } catch (err) {
@@ -3106,7 +3066,7 @@ async function reconcileTargetLeaseRegistry() {
 async function handleBind(cmd, leaseKey) {
   const existing = automationSessions.get(leaseKey);
   if (existing?.owned) {
-    await releaseLease(leaseKey, "rebind");
+    await releaseLease(leaseKey);
   }
   const activeTabs = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
   const fallbackTabs = await chrome.tabs.query({ lastFocusedWindow: true });

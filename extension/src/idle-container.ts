@@ -18,7 +18,7 @@ export async function idlePlaceholderUrl(role: OwnedWindowRole): Promise<string 
 
 export async function parkIdleTab(role: OwnedWindowRole, tabId: number, windowId: number): Promise<string | null> {
   const tabs = await chrome.tabs.query({ windowId });
-  if (tabs.length !== 1 || tabs[0].id !== tabId || tabs[0].incognito) return null;
+  if (tabs.length !== 1 || tabs[0].id !== tabId || tabs[0].incognito || tabs[0].pendingUrl) return null;
   const token = crypto.randomUUID();
   await chrome.storage.local.set({ [markerKey(role)]: token });
   return `${chrome.runtime.getURL(PAGE)}#${token}`;
@@ -28,6 +28,12 @@ export async function consumeIdlePlaceholder(role: OwnedWindowRole, tab: chrome.
   const url = await idlePlaceholderUrl(role);
   if (!url || tab.url !== url || tab.pendingUrl || tab.windowId !== windowId || tab.incognito) {
     throw new Error('Idle OpenCLI tab changed or is being navigated; retry the command.');
+  }
+  // Recheck live membership, including duplicates outside this window. The tab
+  // may have changed after discovery while the container was being focused.
+  const idle = await findIdleWindow(role, new Set());
+  if (!idle || idle.windowId !== windowId || idle.tabId !== tab.id) {
+    throw new Error('Idle OpenCLI tab changed before reuse. Retry the command.');
   }
   await chrome.storage.local.remove(markerKey(role));
 }
