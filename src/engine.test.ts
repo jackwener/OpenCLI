@@ -563,6 +563,33 @@ cli({ site: 'peer-demo', name: 'host-link', description: 'host link test', strat
     }
   });
 
+  it('skips a plugin removed after the root scan without recreating it or dropping its sibling', async () => {
+    const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'opencli-plugin-race-'));
+    const gone = path.join(root, 'gone');
+    const other = path.join(root, 'other');
+    await fs.promises.mkdir(gone);
+    await fs.promises.mkdir(other);
+    await fs.promises.writeFile(path.join(other, 'hello.js'), `
+import { cli } from '@jackwener/opencli/registry';
+cli({ site: 'race-sibling', name: 'hello', description: 'Surviving plugin', access: 'read', browser: false, func: async () => [{ ok: true }] });
+`);
+    const read = fs.promises.readdir.bind(fs.promises);
+    const scan = vi.spyOn(fs.promises, 'readdir').mockImplementationOnce(async (dir, options) => {
+      const entries = await read(dir, options);
+      await fs.promises.rmdir(gone);
+      return entries;
+    });
+    try {
+      await discoverPlugins(root);
+      expect(fs.existsSync(gone)).toBe(false);
+      expect(getRegistry().get('race-sibling/hello')).toBeDefined();
+    } finally {
+      scan.mockRestore();
+      getRegistry().delete('race-sibling/hello');
+      await fs.promises.rm(root, { recursive: true, force: true });
+    }
+  });
+
   it('skips plugins when the host package link cannot be created', async () => {
     const pluginRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'opencli-plugin-link-failure-'));
     const pluginDir = path.join(pluginRoot, 'peer-demo');

@@ -230,40 +230,39 @@ async function discoverClisFromFs(dir: string): Promise<void> {
   await Promise.all(sitePromises);
 }
 
-/**
- * Discover and register plugins from ~/.opencli/plugins/.
- * Each subdirectory is treated as a plugin (site = directory name).
- * Files inside are scanned flat (no nested site subdirs).
- */
+function warnPluginScanError(dir: string, err: unknown): void {
+  const code = (err as NodeJS.ErrnoException).code;
+  if (code !== 'ENOENT' && code !== 'ENOTDIR') {
+    log.warn(`Failed to scan plugin directory ${dir}: ${getErrorMessage(err)}`);
+  }
+}
+
+/** Scan each plugin once so YAML checks and command discovery share a snapshot. */
 export async function discoverPlugins(pluginRoot: string = getPluginsDir()): Promise<void> {
-  try { await fs.promises.access(pluginRoot); } catch { return; }
-  const entries = (await fs.promises.readdir(pluginRoot, { withFileTypes: true }))
-    .sort((a, b) => a.name.localeCompare(b.name));
-  const discoverable: Array<{ entry: fs.Dirent; pluginDir: string }> = [];
-  for (const entry of entries) {
+  const entries = await fs.promises.readdir(pluginRoot, { withFileTypes: true })
+    .catch(err => warnPluginScanError(pluginRoot, err));
+  if (!entries) return;
+
+  const discoverable: Array<{ site: string; pluginDir: string; files: string[] }> = [];
+  for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
     const pluginDir = path.join(pluginRoot, entry.name);
-    if (await isDiscoverablePluginDir(entry, pluginDir)) {
-      discoverable.push({ entry, pluginDir });
-    }
+    if (!(await isDiscoverablePluginDir(entry, pluginDir))) continue;
+    const files = await fs.promises.readdir(pluginDir).catch(err => warnPluginScanError(pluginDir, err));
+    if (!files) continue;
+    await warnIgnoredYamlAdaptersInFlatDir(pluginDir, { owner: `plugin ${entry.name}`, pluginMode: true, files });
+    discoverable.push({ site: entry.name, pluginDir, files });
   }
-  for (const { entry, pluginDir } of discoverable) {
-    await warnIgnoredYamlAdaptersInFlatDir(pluginDir, { owner: `plugin ${entry.name}`, pluginMode: true });
-  }
-  await Promise.all(discoverable.map(async ({ entry, pluginDir }) => {
+
+  await Promise.all(discoverable.map(async ({ site, pluginDir, files }) => {
     if (!linkHostOpencli(pluginDir)) {
-      log.warn(`Skipping plugin ${entry.name} because its host package could not be linked.`);
+      log.warn(`Skipping plugin ${site} because its host package could not be linked.`);
       return;
     }
-    await discoverPluginDir(pluginDir, entry.name);
+    await discoverPluginDir(pluginDir, site, files);
   }));
 }
 
-/**
- * Flat scan: read ts/js files directly in a plugin directory.
- * Unlike discoverClisFromFs, this does NOT expect nested site subdirectories.
- */
-async function discoverPluginDir(dir: string, site: string): Promise<void> {
-  const files = await fs.promises.readdir(dir);
+async function discoverPluginDir(dir: string, site: string, files: string[]): Promise<void> {
   const fileSet = new Set(files);
   await Promise.all(files.map(async (file) => {
     const filePath = path.join(dir, file);
@@ -309,11 +308,11 @@ async function warnIgnoredYamlAdaptersInCliRoot(dir: string, manifestFiles?: Set
 
 async function warnIgnoredYamlAdaptersInFlatDir(
   dir: string,
-  options: { owner: string; manifestFiles?: Set<string>; pluginMode?: boolean },
+  options: { owner: string; manifestFiles?: Set<string>; pluginMode?: boolean; files?: string[] },
 ): Promise<void> {
   let files: string[];
   try {
-    files = await fs.promises.readdir(dir);
+    files = options.files ?? await fs.promises.readdir(dir);
   } catch (err) {
     log.warn(`Could not inspect YAML adapters for ${options.owner}: ${getErrorMessage(err)}`);
     return;
