@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { AuthRequiredError, CommandExecutionError } from '@jackwener/opencli/errors';
-import { assertOk, bossFetch } from './utils.js';
+import { assertOk, bossFetch, bossRead } from './utils.js';
 
 function detachedMidCommandError() {
     return Object.assign(new Error('Detached while handling command.'), {
@@ -11,32 +11,40 @@ function detachedMidCommandError() {
 describe('bossFetch', () => {
     it('retries a detached GET once because replaying a read is safe', async () => {
         const page = {
-            evaluate: vi.fn()
+            evaluateOnce: vi.fn()
                 .mockRejectedValueOnce(detachedMidCommandError())
                 .mockResolvedValueOnce({ code: 0, zpData: { jobList: [] } }),
         };
 
-        await expect(bossFetch(page, 'https://www.zhipin.com/wapi/zpgeek/search/joblist.json'))
+        await expect(bossRead(page, 'https://www.zhipin.com/wapi/zpgeek/search/joblist.json'))
             .resolves.toEqual({ code: 0, zpData: { jobList: [] } });
-        expect(page.evaluate).toHaveBeenCalledTimes(2);
+        expect(page.evaluateOnce).toHaveBeenCalledTimes(2);
     });
 
     it('propagates a second detached GET without entering a retry loop', async () => {
-        const page = { evaluate: vi.fn().mockRejectedValue(detachedMidCommandError()) };
+        const page = { evaluateOnce: vi.fn().mockRejectedValue(detachedMidCommandError()) };
 
-        await expect(bossFetch(page, 'https://www.zhipin.com/wapi/zpgeek/search/joblist.json'))
+        await expect(bossRead(page, 'https://www.zhipin.com/wapi/zpgeek/search/joblist.json'))
             .rejects.toThrow('Detached while handling command');
-        expect(page.evaluate).toHaveBeenCalledTimes(2);
+        expect(page.evaluateOnce).toHaveBeenCalledTimes(2);
+    });
+
+    it.each(['addMark', 'deleteMark'])('never retries the %s GET mutation', async action => {
+        const page = { evaluateOnce: vi.fn().mockRejectedValue(detachedMidCommandError()), evaluate: vi.fn() };
+        await expect(bossFetch(page, `https://www.zhipin.com/wapi/zprelation/friend/label/${action}`))
+            .rejects.toThrow('Detached while handling command');
+        expect(page.evaluate).not.toHaveBeenCalled();
+        expect(page.evaluateOnce).toHaveBeenCalledTimes(1);
     });
 
     it('does not retry a detached POST because its outcome may be a completed write', async () => {
-        const page = { evaluate: vi.fn().mockRejectedValueOnce(detachedMidCommandError()) };
+        const page = { evaluateOnce: vi.fn().mockRejectedValueOnce(detachedMidCommandError()) };
 
         await expect(bossFetch(page, 'https://www.zhipin.com/wapi/write', {
             method: 'POST',
             body: 'value=1',
         })).rejects.toThrow('Detached while handling command');
-        expect(page.evaluate).toHaveBeenCalledTimes(1);
+        expect(page.evaluateOnce).toHaveBeenCalledTimes(1);
     });
 });
 
