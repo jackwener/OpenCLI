@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { JSDOM } from 'jsdom';
-import { resolveTargetJs } from './target-resolver.js';
-import { buildFindJs, buildSemanticFindJs, isFindError, type FindError, type FindResult } from './find.js';
+import { getTextResolvedJs, resolveTargetJs, scrollResolvedJs } from './target-resolver.js';
+import { buildFindJs, buildSemanticFindJs, buildSemanticLocatorWaitJs, isFindError, type FindError, type FindResult } from './find.js';
 
 describe('isFindError', () => {
   it('narrows { error: ... } as FindError', () => {
@@ -58,6 +58,32 @@ describe('buildSemanticFindJs', () => {
       ],
     });
   });
+
+  it('locator wait returns a center rect for an already-visible unique match', async () => {
+    const js = buildSemanticLocatorWaitJs({ role: 'button', name: 'Save', timeoutMs: 400 });
+    const dom = new JSDOM('<button aria-label="Save now">Save</button>', { runScripts: 'outside-only', pretendToBeVisual: true });
+    pages.push(dom);
+    Object.defineProperty(dom.window.HTMLElement.prototype, 'getBoundingClientRect', {
+      value() { return { x: 10, y: 20, width: 80, height: 20, top: 20, left: 10, bottom: 40, right: 90, toJSON() { return this; } }; },
+    });
+    const result = await (dom.window as unknown as { eval: (code: string) => Promise<unknown> }).eval(js) as {
+      matches_n: number;
+      rect: { x: number; y: number };
+      ref: number;
+    };
+    expect(result.matches_n).toBe(1);
+    expect(result.rect).toMatchObject({ x: 50, y: 30 });
+    expect(result.ref).toBe(1);
+  });
+
+  it('locator wait times out when nothing matches', async () => {
+    const js = buildSemanticLocatorWaitJs({ role: 'button', name: 'Missing', timeoutMs: 250 });
+    const dom = new JSDOM('<p>empty</p>', { runScripts: 'outside-only', pretendToBeVisual: true });
+    pages.push(dom);
+    const result = await (dom.window as unknown as { eval: (code: string) => Promise<unknown> }).eval(js);
+    expect(isFindError(result)).toBe(true);
+    expect((result as FindError).error.code).toBe('locator_timeout');
+  });
 });
 
 // Exercise the generated find → resolve contract rather than private helper names.
@@ -68,6 +94,39 @@ function page(html: string) {
 }
 const pages: JSDOM[] = [];
 afterEach(() => { for (const dom of pages.splice(0)) dom.window.close(); });
+
+describe('rendered browser text', () => {
+  it('keeps script data and hidden descendants out of text and interaction previews', () => {
+    const dom = page('<button>Read<script type="application/json">SCRIPT_MARKER</script><span hidden>HIDDEN_MARKER</span></button><button>More</button>');
+    const run = (js: string) => dom.window.eval(js);
+    const first = dom.window.document.querySelector('button')!;
+    Object.defineProperty(first, 'innerText', { value: '  Read  ' });
+    expect(run(resolveTargetJs('button', { nth: 0 }))).toMatchObject({ ok: true });
+    expect(run(getTextResolvedJs())).toBe('Read');
+    expect(run(getTextResolvedJs({ raw: true }))).toBe('ReadSCRIPT_MARKERHIDDEN_MARKER');
+    expect(run(scrollResolvedJs({ skipScroll: true }))).toMatchObject({ text: 'Read' });
+    expect((run(buildFindJs('button')) as FindResult).entries[0].text).toBe('Read');
+    expect((run(buildSemanticFindJs({ role: 'button' })) as FindResult).entries[0].text).toBe('Read');
+    expect(JSON.stringify(run(resolveTargetJs('button')))).not.toContain('MARKER');
+    first.textContent = 'Different';
+    const stale = run(resolveTargetJs('1'));
+    expect(stale).toMatchObject({ code: 'stale_ref' });
+    expect(JSON.stringify(stale)).not.toContain('MARKER');
+  });
+
+  it('does not fall back to unrendered text on direct targets, empty innerText or SVG', () => {
+    const dom = page('<script type="application/json">SCRIPT_MARKER</script><div hidden>HIDDEN_MARKER</div>'
+      + '<main>EMPTY_MARKER</main><svg><text>Chart</text><script>SVG_MARKER</script></svg>');
+    const run = (js: string) => dom.window.eval(js);
+    const doc = dom.window.document;
+    Object.defineProperty(doc.querySelector('main')!, 'innerText', { value: '' });
+    Object.defineProperty(doc.querySelector('div')!, 'innerText', { value: 'HIDDEN_MARKER' });
+    for (const target of ['head script', 'div', 'main', 'svg']) {
+      expect(run(resolveTargetJs(target))).toMatchObject({ ok: true });
+      expect(run(getTextResolvedJs())).toBe(target === 'svg' ? 'Chart' : '');
+    }
+  });
+});
 
 describe('CSS find and target resolution', () => {
   it('limits results, truncates text, filters attributes and allocates noncolliding refs', () => {

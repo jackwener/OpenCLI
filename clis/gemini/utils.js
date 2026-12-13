@@ -431,6 +431,73 @@ function getTurnsScript() {
         .replace(/\\n{3,}/g, '\\n\\n')
         .trim();
 
+      // Layout-independent text: Gemini lays out off-screen responses with zero
+      // height, so innerText is empty there even though the text is in the DOM.
+      // Plain textContent would glue paragraphs and list items together, so walk
+      // the tree and re-insert block breaks. The same node always yields the same
+      // text whether or not it is rendered, which keeps turn diffs stable while
+      // the conversation scrolls.
+      const BLOCK_TAGS = new Set(['ADDRESS', 'ARTICLE', 'ASIDE', 'BLOCKQUOTE', 'DD', 'DIV', 'DL', 'DT',
+        'FIGCAPTION', 'FIGURE', 'FOOTER', 'FORM', 'HEADER', 'HR', 'LI', 'MAIN', 'NAV', 'OL', 'SECTION',
+        'TABLE', 'TBODY', 'THEAD', 'TFOOT', 'TR', 'UL']);
+      const PARAGRAPH_TAGS = new Set(['P', 'PRE', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6']);
+      const SKIP_TAGS = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'BUTTON', 'MAT-ICON']);
+      const textOf = (root) => {
+        if (!root) return '';
+        let out = '';
+        const walk = (node, inPre) => {
+          if (node.nodeType === Node.TEXT_NODE) {
+            if (inPre) { out += node.nodeValue; return; }
+            const collapsed = node.nodeValue.replace(/\\s+/g, ' ');
+            out += (out === '' || out.endsWith('\\n')) ? collapsed.replace(/^ /, '') : collapsed;
+            return;
+          }
+          if (node.nodeType !== Node.ELEMENT_NODE) return;
+          const tag = node.tagName;
+          if (SKIP_TAGS.has(tag) || node.classList.contains('cdk-visually-hidden')) return;
+          if (tag === 'BR') { out += '\\n'; return; }
+          const pre = inPre || tag === 'PRE';
+          // Like innerText's "required line break count": adjacent block
+          // boundaries merge to the larger break instead of stacking.
+          const breaks = PARAGRAPH_TAGS.has(tag) ? 2 : BLOCK_TAGS.has(tag) ? 1 : 0;
+          const addBreak = () => {
+            if (!breaks || out === '') return;
+            out = out.replace(/ +$/, '');
+            const have = (out.match(/\\n*$/) || [''])[0].length;
+            if (breaks > have) out += '\\n'.repeat(breaks - have);
+          };
+          addBreak();
+          for (const child of node.childNodes) walk(child, pre);
+          addBreak();
+          if (tag === 'TD' || tag === 'TH') out += '\\t';
+        };
+        walk(root, false);
+        return clean(out.replace(/[ \\t]+\\n/g, '\\n'));
+      };
+
+      // Current Gemini web DOM groups each exchange in a conversation-container,
+      // with the prompt under user-query-container (query-text-line per line) and
+      // the answer under response-container (model-response-text). Reading those
+      // directly avoids the duplicate matches a broad message-class sweep produced.
+      const turns = [];
+      const containers = Array.from(document.querySelectorAll('.conversation-container'));
+      for (const container of containers) {
+        const userLines = Array.from(container.querySelectorAll('.query-text-line'))
+          .map(textOf)
+          .filter(Boolean);
+        const userText = userLines.length
+          ? userLines.join('\\n')
+          : textOf(container.querySelector('.query-text'));
+        if (userText) turns.push({ Role: 'User', Text: userText });
+
+        const responses = Array.from(container.querySelectorAll('.model-response-text'))
+          .map(textOf)
+          .filter(Boolean);
+        if (responses.length) turns.push({ Role: 'Assistant', Text: responses[responses.length - 1] });
+      }
+      if (turns.length > 0) return turns;
+
+      // Fallback for older layouts: broad selector sweep with role sniffing.
       const isVisible = (el) => {
         if (!(el instanceof HTMLElement)) return false;
         const style = window.getComputedStyle(el);
@@ -460,7 +527,7 @@ function getTurnsScript() {
           return 0;
         });
 
-      const turns = unique.map((el) => {
+      const legacy = unique.map((el) => {
         const text = clean(el.innerText || el.textContent || '');
         if (!text) return null;
 
@@ -478,7 +545,7 @@ function getTurnsScript() {
         return role ? { Role: role, Text: text } : null;
       }).filter(Boolean);
 
-      return turns;
+      return legacy;
     })()
   `;
 }
@@ -696,7 +763,7 @@ function clickNewChatScript() {
 function openGeminiToolsMenuScript() {
     return `
     (() => {
-      const labels = ['tools', 'tool', 'mode', '研究', 'deep research', 'deep-research', '工具'];
+      const labels = ['tools', 'tool', 'mode', '研究', 'deep research', 'deep-research', '工具', '업로드 및 도구'];
       const normalize = (value) => (value || '').replace(/\\s+/g, ' ').trim().toLowerCase();
       const matchesLabel = (value) => {
         const text = normalize(value);
@@ -1011,7 +1078,10 @@ function expandGeminiRecentScript() {
       // 1. Open the sidebar if it is collapsed (button only renders when closed).
       const openSidebar = buttons.find((b) => {
         const label = normalize(b.getAttribute('aria-label') || '');
-        return /打开边栏|open sidebar|open navigation|展开边栏/i.test(label);
+        const expanded = b.getAttribute('aria-expanded');
+        if (expanded === 'true') return false;
+        if (b.getAttribute('data-test-id') === 'side-nav-sparkle-button' && expanded === 'false') return true;
+        return /打开边栏|open sidebar|open navigation|展开边栏|사이드바 열기/i.test(label);
       });
       if (openSidebar) { openSidebar.click(); changed = true; }
 
@@ -1019,7 +1089,8 @@ function expandGeminiRecentScript() {
       const recentToggle = buttons.find((b) => {
         const label = normalize(b.getAttribute('aria-label') || '');
         const expanded = (b.getAttribute('aria-expanded') || '').toLowerCase();
-        return /最近|recent/i.test(label) && (
+        const chatToggle = b.getAttribute('data-test-id') === 'expandable-section-toggle' && !!b.closest('[data-test-id="chats-expandable-section"]');
+        return (chatToggle || /最近|recent|최근/i.test(label)) && (
           /展开|收起|expand|collapse|toggle|show|hide/i.test(label)
           || expanded === 'false'
           || expanded === 'true'

@@ -82,4 +82,16 @@ describe('stealth behavior', () => {
       expect(r.run(`Function.prototype.toString.call(${fn}) === ${fn}.toString()`)).toBe(true);
     }
   });
+
+  it('preserves direct eval lexical scope (does not wrap window.eval)', () => {
+    const r = realm(); r.apply();
+    // A wrapped window.eval makes every eval(code) in page scripts an indirect
+    // eval, which runs in global scope and cannot see local bindings. Any
+    // CJS/UMD loader using a local `exports` binding would break. See #2878.
+    expect(r.run(`(() => { var exports = {}; eval('exports.default = 42'); return exports.default; })()`)).toBe(42);
+    // Indirect eval and debugger stripping still behave as before.
+    expect(r.run(`(0, eval)('9')`)).toBe(9);
+    expect(r.run(`eval('debugger; 6')`)).toBe(6);
+    expect(r.run(`eval.toString()`)).toMatch(/\[native code\]/);
+  });
 });

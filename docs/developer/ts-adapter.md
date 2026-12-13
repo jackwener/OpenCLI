@@ -115,7 +115,11 @@ URLs, query parameters, headers and bodies all receive the same per-item context
 array, and `args` contains command arguments. `forEach: true` requires an array;
 an empty array produces `[]` without making requests. Use `forEach: false` to
 force a single request, for example to send an entire array as one JSON body.
-When omitted, existing implicit per-item URL fetching continues to apply.
+When omitted, OpenCLI infers batching from `item` or `index` references in URL
+template expressions. A literal `/items` path or `args.item` makes one request.
+
+Set `timeout` in seconds for each request, including reading the body. Defaults are
+30 seconds in Node and 15 seconds in the browser. The command deadline still applies.
 
 Concurrency defaults to 5 and must be a positive integer. Results retain input
 order even if requests finish out of order. Batch HTTP or network failures occupy
