@@ -218,6 +218,7 @@ function findUniversalData() {
     const trimmed = text.trim();
     if (!(trimmed.startsWith('{') || trimmed.startsWith('['))) continue;
     if (
+      !text.includes('webapp.app-context') &&
       !text.includes('webapp.user-detail') &&
       !text.includes('webapp.recommend-feed') &&
       !text.includes('webapp.live-discover') &&
@@ -261,6 +262,7 @@ function walkObjects(root, visit) {
 // The live app context identifies the viewer. A profile in user-detail
 // may belong to somebody else and needs an explicit owner flag.
 export const VIEWER_SCRIPT = `(() => {
+  if (window.location.origin !== ${JSON.stringify(TIKTOK_HOST)}) return null;
   function identity(user) {
     const id = user?.secUid || user?.sec_uid;
     if (typeof id !== 'string' || !id.trim()) return null;
@@ -270,18 +272,18 @@ export const VIEWER_SCRIPT = `(() => {
       nickname: String(user.nickname || user.nickName || ''),
     };
   }
-  const appUser = data => identity(data?.__DEFAULT_SCOPE__?.['webapp.app-context']?.user);
-  const live = appUser(window.__$UNIVERSAL_DATA$__);
-  if (live) return live;
+  const app = data => data?.__DEFAULT_SCOPE__?.['webapp.app-context'];
+  const live = app(window.__$UNIVERSAL_DATA$__);
+  if (live && Object.hasOwn(live, 'user')) return identity(live.user);
   const snapshot = findUniversalData();
-  let viewer = appUser(snapshot);
-  if (!viewer) {
-    walkObjects(snapshot, node => {
-      const u = node.user;
-      if (u?.isOwner === true || u?.is_owner === true || u?.isCurrentUser === true) viewer = identity(u);
-      return !!viewer;
-    });
-  }
+  const initial = app(snapshot);
+  if (initial && Object.hasOwn(initial, 'user')) return identity(initial.user);
+  let viewer = null;
+  walkObjects(snapshot, node => {
+    const u = node.user;
+    if (u?.isOwner === true || u?.is_owner === true || u?.isCurrentUser === true) viewer = identity(u);
+    return !!viewer;
+  });
   return viewer;
 })()`;
 
@@ -311,8 +313,12 @@ function getCookie(name) {
 
 async function fetchJson(url) {
   const requestUrl = new URL(url, ${JSON.stringify(TIKTOK_HOST)});
+  if (requestUrl.origin !== ${JSON.stringify(TIKTOK_HOST)} || location.origin !== requestUrl.origin) {
+    throw new Error('Unexpected origin for a TikTok API request');
+  }
   const res = await fetch(requestUrl.href, {
     credentials: 'include',
+    redirect: 'error',
     headers: { accept: 'application/json,text/plain,*/*' },
   });
   const text = await res.text();
@@ -474,23 +480,7 @@ function normalizeNotification(item, indexHint) {
 export const BUTTON_WALKER_HELPERS = `
 function checkLoggedIn() {
   if (getCookie('sessionid') || getCookie('sid_tt') || getCookie('uid_tt')) return true;
-  const root = findUniversalData();
-  if (!root) return false;
-  let found = false;
-  walkObjects(root, (node) => {
-    if (Array.isArray(node)) return false;
-    const candidate = node && node.user;
-    if (candidate && typeof candidate === 'object') {
-      const secUid = String(candidate.secUid || candidate.sec_uid || '').trim();
-      const isMe = Boolean(candidate.isOwner || candidate.is_owner || candidate.isCurrentUser);
-      if (secUid && isMe) {
-        found = true;
-        return true;
-      }
-    }
-    return false;
-  });
-  return found;
+  return Boolean(${VIEWER_SCRIPT});
 }
 
 function findButtonByText(texts) {

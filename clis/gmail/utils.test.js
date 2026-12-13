@@ -152,6 +152,21 @@ describe('gmail positional response parsers', () => {
     expect(parseLabels(body)).toEqual([]);
   });
 
+  it('keeps invalid legacy and tagged payloads distinct from an empty mailbox', () => {
+    const legacy = batchViewFixture();
+    legacy[2] = { rows: [] };
+    expect(() => parseBatchView(legacy)).toThrow(CommandExecutionError);
+    const tagged = batchViewFixture({ arity: 20 });
+    tagged[19] = [null];
+    expect(() => parseBatchView(tagged)).toThrow(CommandExecutionError);
+  });
+
+  it('does not fabricate read status or counts when a thread has no message array', () => {
+    const body = batchViewFixture();
+    body[2][0][0][4] = {};
+    expect(() => parseBatchView(body)).toThrow(CommandExecutionError);
+  });
+
   it('rejects malformed tagged thread sections instead of reporting an empty inbox', () => {
     const body = batchViewFixture({ arity: 20 });
     body[19] = [[2, null]];

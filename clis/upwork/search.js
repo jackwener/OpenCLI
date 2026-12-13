@@ -67,6 +67,9 @@ cli({
         if (payload?.challenge) {
             throw new CommandExecutionError('Upwork served a Cloudflare challenge page', 'Open https://www.upwork.com in the connected browser and clear the challenge, then retry.');
         }
+        if (payload?.redirected) {
+            throw new CommandExecutionError('Upwork redirected away from the job search page', 'Check the current tab and retry the search.');
+        }
         if (!payload?.ready) {
             throw new CommandExecutionError('No readable Upwork search results appeared within 15s', 'The page may not have finished hydrating, or the SSR state shape may have changed.');
         }
