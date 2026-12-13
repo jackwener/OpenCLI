@@ -16,7 +16,7 @@
  * 已知边界：SSR 列表固定首屏 20 条，滚动加载的后续数据不写回该 store，因此 limit 上限 20。
  */
 import { cli, Strategy } from '@jackwener/opencli/registry';
-import { ArgumentError, AuthRequiredError, CommandExecutionError, EmptyResultError } from '@jackwener/opencli/errors';
+import { ArgumentError, AuthRequiredError, CliError, CommandExecutionError, EmptyResultError } from '@jackwener/opencli/errors';
 
 const SEARCH_URL = 'https://mobile.yangkeduo.com/search_result.html';
 const SSR_PAGE_SIZE = 20;
@@ -60,13 +60,18 @@ cli({
 
     const state = await page.evaluate(`(async () => {
       const read = () => {
-        // 登录跳转页没有搜索页的 rawData。
-        if (location.hostname === 'mobile.yangkeduo.com' && location.pathname === '/login.html') {
-          return { hasLogin: false, list: [] };
+        if (location.hostname === 'mobile.yangkeduo.com') {
+          const title = document.title.trim();
+          if (/^(?:安全验证|滑块验证|验证码|访问验证)(?:\\s*[-—_]\\s*拼多多)?$/.test(title)) {
+            return { blocked: true };
+          }
+          if (location.pathname === '/login.html' || /^登录(?:\\s*[-—_]\\s*拼多多)?$/.test(title)) {
+            return { hasLogin: false };
+          }
         }
         const store = window.rawData && window.rawData.stores && window.rawData.stores.store;
         if (!store || !store.data) return null;
-        if (store.data.hasLogin === false) return { hasLogin: false, list: [] };
+        if (store.data.hasLogin === false) return { hasLogin: false };
         const ssr = store.data.ssrListData?.list;
         const initial = store.initialState?.list;
         const list = Array.isArray(ssr) && ssr.length ? ssr : Array.isArray(initial) ? initial : ssr;
@@ -74,14 +79,15 @@ cli({
       };
       for (let i = 0; i < 40; i++) {
         const s = read();
-        // 明确未登录时不再等列表，直接交给调用方报登录错误。
-        if (s && s.hasLogin === false) return s;
-        if (s && s.list.length) return s;
+        if (s && (s.blocked || s.hasLogin === false || s.list.length)) return s;
         await new Promise(r => setTimeout(r, 500));
       }
       return read();
     })()`);
 
+    if (state?.blocked) {
+      throw new CliError('SECURITY_BLOCK', '拼多多搜索需要安全验证', '请在浏览器中自行完成验证，再重试搜索');
+    }
     if (!state) {
       throw new CommandExecutionError('拼多多搜索页未加载有效的商品列表', '请在浏览器中检查登录状态和验证提示，再重试搜索');
     }
