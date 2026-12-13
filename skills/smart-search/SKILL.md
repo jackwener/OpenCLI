@@ -11,8 +11,8 @@ description: 基于 opencli 命令的智能搜索路由器。当用户想要使�
 
 每次使用前，必须先做下面两步：
 
-- 运行 `opencli list -f json [query]`，在内置命令和适配器中搜索命令名称及描述。返回结果采用紧凑的分页格式：`{ok:true,data:{commands,total,nextOffset?}}`，通过 `--offset <nextOffset>` 参数继续获取后续结果。
-- 用 live registry 确认候选站点是否存在，并检查 `strategy`、`browser`、`domain`
+- 用 `opencli list [query] -f json` 查命令。若有 `data.nextOffset`，用同一查询和 `--offset <nextOffset>` 继续翻页，不能从首屏断定站点不存在。
+- 用 `opencli list --site <site> --catalog -f json` 核对候选命令的 `strategy`、`browser`、`domain`。
 
 选定站点后，必须再做下面两步：
 
