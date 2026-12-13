@@ -46,6 +46,51 @@ describe('parseDoubaoConversationId', () => {
     });
 });
 describe('doubao send strategy', () => {
+    it.each(['nativeType', 'nativeKeyPress', 'ambiguous result'])('stops on interrupted %s', async phase => {
+        const page = createPageMock();
+        const error = Object.assign(new Error('interrupted'), { code: 'command_result_unknown' });
+        if (page[phase]) page[phase].mockRejectedValueOnce(error);
+        const state = { hasText: true, text: 'hello' };
+        page.evaluate.mockResolvedValueOnce('https://www.doubao.com/chat')
+            .mockResolvedValueOnce({ ok: true }).mockResolvedValueOnce(state).mockResolvedValueOnce(state)
+            .mockResolvedValueOnce(phase === 'ambiguous result' ? null : false);
+        await expect(sendDoubaoMessage(page, 'hello')).rejects.toThrow(phase === 'ambiguous result' ? /submit/i : 'interrupted');
+        expect(page.pressKey).not.toHaveBeenCalled();
+        expect(page.nativeKeyPress).toHaveBeenCalledTimes(phase === 'nativeKeyPress' ? 1 : 0);
+    });
+
+    it('does not send a prompt to an unrelated URL containing the chat URL', async () => {
+        const page = createPageMock();
+        page.evaluate.mockResolvedValue('https://example.org/?next=https://www.doubao.com/chat');
+        page.tabs.mockResolvedValue([{ url: 'https://example.org/?next=https://www.doubao.com/chat' }]);
+        await expect(sendDoubaoMessage(page, 'hello')).rejects.toThrow();
+        expect(page.goto).toHaveBeenCalled();
+        expect(page.selectTab).not.toHaveBeenCalled();
+        expect(page.nativeType).not.toHaveBeenCalled();
+    });
+    it.each([false, true])('verifies the current prompt before clicking only its form button (changed=%s)', async changed => {
+        const dom = new JSDOM('<button id="flow-end-msg-send"></button><form><textarea data-testid="chat_input_input"></textarea><button type="button">发送</button></form>',
+            { url: 'https://www.doubao.com/chat/42', runScripts: 'outside-only' });
+        try {
+            const { document } = dom.window;
+            for (const el of document.querySelectorAll('*')) el.getBoundingClientRect = () => ({ width: 10, height: 20 });
+            const wrong = document.querySelector('#flow-end-msg-send');
+            const right = document.querySelector('form button');
+            right.onclick = vi.fn();
+            wrong.onclick = vi.fn();
+            const page = {
+                evaluate: async js => dom.window.eval(js),
+                nativeType: async text => { document.activeElement.value = changed ? 'different' : text; },
+                wait: async () => {},
+            };
+            const result = sendDoubaoMessage(page, 'hello\nthere');
+            if (changed) await expect(result).rejects.toThrow(/composer/);
+            else await expect(result).resolves.toBe('button');
+            expect(right.onclick).toHaveBeenCalledTimes(changed ? 0 : 1);
+            expect(wrong.onclick).not.toHaveBeenCalled();
+        } finally { dom.window.close(); }
+    });
+
     it('prefers native CDP text insertion and button submission when a send button is available', async () => {
         const page = createPageMock();
         const evaluate = vi.mocked(page.evaluate);

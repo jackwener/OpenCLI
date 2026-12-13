@@ -1,3 +1,5 @@
+import { evaluateOnce, tryNativeInput } from '@jackwener/opencli/browser/utils';
+import { matchesPromptExpression } from '../_shared/composer.js';
 import { MODEL_PARSER, THINKING_LEVELS } from './model-picker.js';
 import { CommandExecutionError, TimeoutError } from '@jackwener/opencli/errors';
 export const GEMINI_DOMAIN = 'gemini.google.com';
@@ -70,7 +72,7 @@ function buildGeminiComposerLocatorScript() {
     const markerAttrJson = JSON.stringify(GEMINI_COMPOSER_MARKER_ATTR);
     return `
       const isVisible = (el) => {
-        if (!(el instanceof HTMLElement)) return false;
+        if (!(el instanceof HTMLElement) || el.closest('[hidden], [inert], [aria-hidden="true"]')) return false;
         const style = window.getComputedStyle(el);
         if (style.display === 'none' || style.visibility === 'hidden') return false;
         const rect = el.getBoundingClientRect();
@@ -92,10 +94,10 @@ function buildGeminiComposerLocatorScript() {
       };
 
       const findComposer = () => {
-        const marked = document.querySelector('[' + markerAttr + '="1"]');
-        if (marked instanceof HTMLElement && isVisible(marked)) return marked;
-
         const selectors = ${selectorsJson};
+        const marked = document.querySelector('[' + markerAttr + '="1"]');
+        if (marked instanceof HTMLElement && isVisible(marked) && selectors.some(selector => marked.matches(selector))) return marked;
+
         for (const selector of selectors) {
           const node = Array.from(document.querySelectorAll(selector)).find((candidate) => candidate instanceof HTMLElement && isVisible(candidate));
           if (node instanceof HTMLElement) return markComposer(node);
@@ -554,6 +556,7 @@ function prepareComposerScript(native = false) {
     return `
     (() => {
       ${buildGeminiComposerLocatorScript()}
+      if (location.origin !== 'https://gemini.google.com') throw new Error('Not on Gemini');
       const composer = findComposer();
 
       if (!(composer instanceof HTMLElement)) {
@@ -593,7 +596,7 @@ function composerHasTextScript() {
       const composer = findComposer();
 
       return {
-        hasText: !!(composer && ((composer.textContent || '').trim() || (composer.innerText || '').trim())),
+        hasText: composer && !!((composer.textContent || '').trim() || (composer.innerText || '').trim()),
       };
     })()
   `;
@@ -602,6 +605,7 @@ function insertComposerTextFallbackScript(text) {
     return `
     ((inputText) => {
       ${buildGeminiComposerLocatorScript()}
+      if (location.origin !== 'https://gemini.google.com') throw new Error('Not on Gemini');
       const composer = findComposer();
 
       if (!(composer instanceof HTMLElement)) {
@@ -641,85 +645,41 @@ function insertComposerTextFallbackScript(text) {
     })(${JSON.stringify(text)})
   `;
 }
-function submitComposerScript() {
+function submitComposerScript(text) {
     return `
     (() => {
       ${buildGeminiComposerLocatorScript()}
+      if (location.origin !== 'https://gemini.google.com') throw new Error('Not on Gemini');
       const composer = findComposer();
 
-      if (!(composer instanceof HTMLElement)) {
-        throw new Error('Could not find Gemini composer');
-      }
+      if (!${matchesPromptExpression(text)}) return 'changed';
 
-      const composerRect = composer.getBoundingClientRect();
-      const rootCandidates = [
-        composer.closest('form'),
-        composer.closest('[role="form"]'),
-        composer.closest('.input-area-container'),
-        composer.closest('.textbox-container'),
-        composer.closest('.input-wrapper'),
-        composer.parentElement,
-        composer.parentElement?.parentElement,
-      ].filter(Boolean);
-
-      const seen = new Set();
-      const buttons = [];
-      for (const root of rootCandidates) {
-        root.querySelectorAll('button, [role="button"]').forEach((node) => {
-          if (!(node instanceof HTMLElement)) return;
-          if (seen.has(node)) return;
-          seen.add(node);
-          buttons.push(node);
-        });
-      }
-
-      const excludedPattern = /main menu|主菜单|microphone|麦克风|upload|上传|mode|模式|tools|工具|settings|临时对话|new chat|新对话|dictar|dictate|micrófono|subidas|herramientas|modo|ajustes|conversación temporal|temporary chat|nueva conversación/i;
-      const submitPattern = /send|发送|傳送|submit|提交|enviar/i;
-      let bestButton = null;
-      let bestScore = -1;
-
-      for (const button of buttons) {
-        if (!isVisible(button)) continue;
-        if (button instanceof HTMLButtonElement && button.disabled) continue;
-        if (button.getAttribute('aria-disabled') === 'true') continue;
-
-        const label = ((button.getAttribute('aria-label') || '') + ' ' + ((button.textContent || '').trim())).trim();
-        if (excludedPattern.test(label)) continue;
-
-        const rect = button.getBoundingClientRect();
-        const verticalDistance = Math.abs((rect.top + rect.bottom) / 2 - (composerRect.top + composerRect.bottom) / 2);
-        if (verticalDistance > 160) continue;
-
-        let score = 0;
-        if (submitPattern.test(label)) score += 10;
-        if (rect.left >= composerRect.right - 160) score += 3;
-        if (rect.left >= composerRect.left) score += 1;
-        if (rect.width <= 96 && rect.height <= 96) score += 1;
-
-        if (score > bestScore) {
-          bestScore = score;
-          bestButton = button;
-        }
-      }
-
-      if (bestButton instanceof HTMLElement && bestScore >= 3) {
-        bestButton.click();
+      const root = composer.closest('form, [role="form"], .input-area-container, .textbox-container, .input-wrapper')
+        || composer.parentElement?.parentElement || composer.parentElement;
+      const submitPattern = /^(?:send(?: (?:message|prompt))?|submit|发送(?:消息)?|傳送(?:訊息)?|提交|enviar(?: mensaje)?)(?:\\s*\\(enter\\))?$/i;
+      const matches = Array.from(root.querySelectorAll('button, [role="button"]')).filter(button => {
+        if (!isVisible(button)) return false;
+        const label = button.getAttribute('aria-label') || button.getAttribute('title') || button.textContent || '';
+        return submitPattern.test(label.trim()) || button.matches('button.send-button, [data-test-id="send-button"]');
+      });
+      if (matches.length === 1 && !matches[0].matches(':disabled, [aria-disabled="true"]')) {
+        matches[0].click();
         return 'button';
       }
-
-      return 'enter';
+      if (matches.length) return 'unavailable';
+      composer.focus();
+      return document.activeElement === composer ? 'enter' : 'unavailable';
     })()
   `;
 }
-function dispatchComposerEnterScript() {
+function dispatchComposerEnterScript(text) {
     return `
     (() => {
       ${buildGeminiComposerLocatorScript()}
+      if (location.origin !== 'https://gemini.google.com') throw new Error('Not on Gemini');
       const composer = findComposer();
 
-      if (!(composer instanceof HTMLElement)) {
-        throw new Error('Could not find Gemini composer');
-      }
+      if (!${matchesPromptExpression(text)}) return 'changed';
 
       composer.focus();
       composer.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
@@ -1144,8 +1104,7 @@ export async function isOnGemini(page) {
     if (typeof url !== 'string' || !url)
         return false;
     try {
-        const hostname = new URL(url).hostname;
-        return hostname === GEMINI_DOMAIN || hostname.endsWith(`.${GEMINI_DOMAIN}`);
+        return new URL(url).origin === new URL(GEMINI_APP_URL).origin;
     }
     catch {
         return false;
@@ -1162,7 +1121,7 @@ export async function ensureGeminiPage(page) {
     if (typeof page.tabs === 'function' && typeof page.selectTab === 'function') {
         const tabs = await page.tabs();
         const candidates = Array.isArray(tabs) ? tabs.filter((tab) => {
-            try { return new URL(tab.url).hostname === GEMINI_DOMAIN; }
+            try { return new URL(tab.url).origin === new URL(GEMINI_APP_URL).origin; }
             catch { return false; }
         }) : [];
         const targetId = page.getActivePage?.();
@@ -1200,9 +1159,9 @@ export async function waitForGeminiConfirmButton(page, labels, timeoutSeconds) {
     const maxPolls = Math.max(1, Math.ceil(timeoutSeconds / pollIntervalSeconds));
     for (let index = 0; index < maxPolls; index += 1) {
         await page.wait(index === 0 ? 0.5 : pollIntervalSeconds);
-        const matched = await page.evaluate(clickGeminiConfirmButtonScript(labels));
-        if (typeof matched === 'string' && matched)
-            return matched;
+        const matched = await evaluateOnce(page, clickGeminiConfirmButtonScript(labels));
+        if (typeof matched !== 'string') throw new CommandExecutionError('Gemini confirmation returned an invalid result');
+        if (matched) return matched;
     }
     return '';
 }
@@ -1212,7 +1171,7 @@ export async function getGeminiPageState(page) {
 }
 export async function startNewGeminiChat(page) {
     await ensureGeminiPage(page);
-    const action = await page.evaluate(clickNewChatScript());
+    const action = await evaluateOnce(page, clickNewChatScript());
     if (action === 'navigate') {
         await page.goto(GEMINI_APP_URL, { waitUntil: 'load', settleMs: 2500 });
     }
@@ -1236,7 +1195,7 @@ export async function getGeminiConversationList(page) {
         });
         if (rows.length > 0)
             break;
-        const changedRaw = unwrapGeminiEvaluateResult(await page.evaluate(expandGeminiRecentScript()), 'Gemini sidebar expand');
+        const changedRaw = unwrapGeminiEvaluateResult(await evaluateOnce(page, expandGeminiRecentScript()), 'Gemini sidebar expand');
         const changed = changedRaw === true;
         // Give the React sidebar a moment to render the expanded anchors,
         // longer on the first expansion (sidebar slide-in is async).
@@ -1251,7 +1210,7 @@ export async function clickGeminiConversationByTitle(page, query) {
     const normalizedQuery = normalizeGeminiTitle(query);
     if (!normalizedQuery)
         return false;
-    const clicked = await page.evaluate(clickGeminiConversationByTitleScript(normalizedQuery));
+    const clicked = await evaluateOnce(page, clickGeminiConversationByTitleScript(normalizedQuery));
     if (clicked)
         await page.wait(1);
     return !!clicked;
@@ -1369,10 +1328,11 @@ export async function waitForGeminiSubmission(page, before, timeoutSeconds) {
     return null;
 }
 export async function sendGeminiMessage(page, text) {
+    if (typeof text !== 'string' || !text.trim()) throw new CommandExecutionError('A non-empty Gemini prompt is required');
     await ensureGeminiPage(page);
     let prepared;
     for (let attempt = 0; attempt < GEMINI_COMPOSER_PREPARE_ATTEMPTS; attempt += 1) {
-        prepared = await page.evaluate(prepareComposerScript(typeof page.nativeType === 'function'));
+        prepared = await evaluateOnce(page, prepareComposerScript(typeof page.nativeType === 'function'));
         if (prepared?.ok)
             break;
         if (attempt < GEMINI_COMPOSER_PREPARE_ATTEMPTS - 1)
@@ -1381,41 +1341,24 @@ export async function sendGeminiMessage(page, text) {
     if (!prepared?.ok) {
         throw new CommandExecutionError(prepared?.reason || 'Could not find Gemini composer');
     }
-    let hasText = false;
-    if (page.nativeType) {
-        try {
-            await page.nativeType(text);
-            await page.wait(0.2);
-            const nativeState = await page.evaluate(composerHasTextScript());
-            hasText = !!nativeState?.hasText;
+    const typed = page.nativeType && await tryNativeInput(() => page.nativeType(text));
+    if (typed) await page.wait(0.2);
+    const nativeState = typed ? await page.evaluate(composerHasTextScript()) : null;
+    if (!typed || nativeState?.hasText === false) {
+        const fallbackState = await evaluateOnce(page, insertComposerTextFallbackScript(text));
+        if (!fallbackState?.hasText) throw new CommandExecutionError('Failed to insert text into Gemini composer');
+    }
+    const action = await evaluateOnce(page, submitComposerScript(text));
+    if (action === 'enter') {
+        if (!page.nativeKeyPress || !await tryNativeInput(() => page.nativeKeyPress('Enter'))) {
+            const result = await evaluateOnce(page, dispatchComposerEnterScript(text));
+            if (result !== 'enter') throw new CommandExecutionError('Gemini composer changed before Enter');
         }
-        catch { }
-    }
-    if (!hasText) {
-        const fallbackState = await page.evaluate(insertComposerTextFallbackScript(text));
-        hasText = !!fallbackState?.hasText;
-    }
-    if (!hasText) {
-        throw new CommandExecutionError('Failed to insert text into Gemini composer');
-    }
-    const submitAction = await page.evaluate(submitComposerScript());
-    if (submitAction === 'button') {
-        await page.wait(1);
-        return 'button';
-    }
-    if (page.nativeKeyPress) {
-        try {
-            await page.nativeKeyPress('Enter');
-        }
-        catch {
-            await page.evaluate(dispatchComposerEnterScript());
-        }
-    }
-    else {
-        await page.evaluate(dispatchComposerEnterScript());
+    } else if (action !== 'button') {
+        throw new CommandExecutionError('Could not confirm Gemini submit action or composer contents', 'Inspect the current conversation before retrying.');
     }
     await page.wait(1);
-    return 'enter';
+    return action;
 }
 function normalizeGeminiExportUrls(value) {
     if (!Array.isArray(value))

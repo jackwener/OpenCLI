@@ -69,6 +69,16 @@ describe('gemini send strategy', () => {
         expect(__test__.GEMINI_COMPOSER_SELECTORS).toContain('.ql-editor[contenteditable="true"]');
         expect(__test__.GEMINI_COMPOSER_SELECTORS).toContain('.ql-editor[role="textbox"]');
     });
+    it.each(['nativeType', 'nativeKeyPress', 'ambiguous result'])('stops on interrupted %s', async phase => {
+        const page = createPageMock();
+        const error = Object.assign(new Error('interrupted'), { code: 'command_result_unknown' });
+        if (page[phase]) page[phase].mockRejectedValueOnce(error);
+        page.evaluate.mockResolvedValueOnce('https://gemini.google.com/app')
+            .mockResolvedValueOnce({ ok: true }).mockResolvedValueOnce({ hasText: true })
+            .mockResolvedValueOnce(phase === 'ambiguous result' ? null : 'enter');
+        await expect(sendGeminiMessage(page, 'hello')).rejects.toThrow(phase === 'ambiguous result' ? /submit/i : 'interrupted');
+        expect(page.nativeKeyPress).toHaveBeenCalledTimes(phase === 'nativeKeyPress' ? 1 : 0);
+    });
     it('prefers native text insertion before submitting the composer', async () => {
         const page = createPageMock();
         const evaluate = vi.mocked(page.evaluate);
@@ -185,8 +195,9 @@ describe('gemini turn normalization', () => {
 describe('gemini submit button selection', () => {
     function runSubmitScript(labels) {
         const buttons = labels.map((label) => `<button aria-label="${label}">${label}</button>`).join('');
-        const dom = new JSDOM(`<!doctype html><body><form><div class="ql-editor" contenteditable="true" role="textbox"></div>${buttons}</form></body>`, {
+        const dom = new JSDOM(`<!doctype html><body><form><div class="ql-editor" contenteditable="true" role="textbox">hello</div>${buttons}</form></body>`, {
             pretendToBeVisual: true,
+            url: 'https://gemini.google.com/app',
             runScripts: 'outside-only',
         });
         const { window } = dom;
@@ -201,11 +212,15 @@ describe('gemini submit button selection', () => {
         });
         const clicked = [];
         window.document.querySelectorAll('button').forEach((button) => {
-            button.addEventListener('click', () => clicked.push(button.getAttribute('aria-label')));
+            button.addEventListener('click', e => { e.preventDefault(); clicked.push(button.getAttribute('aria-label')); });
         });
-        const method = window.eval(__test__.submitComposerScript());
+        const method = window.eval(__test__.submitComposerScript('hello'));
+        window.close();
         return { method, clicked };
     }
+    it('does not infer submission from proximity or a feedback label', () => {
+        expect(runSubmitScript(['Share', 'Send feedback'])).toEqual({ method: 'enter', clicked: [] });
+    });
     it('clicks the Spanish send button instead of the dictation button', () => {
         expect(runSubmitScript(['Dictar', 'Enviar mensaje'])).toEqual({ method: 'button', clicked: ['Enviar mensaje'] });
     });
@@ -269,6 +284,7 @@ describe('gemini evaluate result boundaries', () => {
     function runExpandRecentScript(buttonHtml) {
         const dom = new JSDOM(`<!doctype html><body>${buttonHtml}</body>`, {
             pretendToBeVisual: true,
+            url: 'https://gemini.google.com/app',
             runScripts: 'outside-only',
         });
         const { window } = dom;
@@ -728,6 +744,7 @@ describe('gemini Spanish UI reply handling', () => {
     function readSnapshot(html) {
         const dom = new JSDOM(`<!doctype html><body><main>${html}</main><div class="ql-editor" contenteditable="true" role="textbox"></div></body>`, {
             pretendToBeVisual: true,
+            url: 'https://gemini.google.com/app',
             runScripts: 'outside-only',
         });
         const { window } = dom;

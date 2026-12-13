@@ -1416,46 +1416,19 @@ describe('chatgpt send selectors', () => {
         expect(result).toBe(true);
     });
 
-    it('keeps locale-independent send-button selector before aria-label fallbacks', async () => {
-        const page = {
-            wait: vi.fn().mockResolvedValue(undefined),
-            nativeClick: vi.fn().mockResolvedValue(undefined),
-            nativeType: vi.fn().mockResolvedValue(undefined),
-            evaluate: vi.fn((script) => {
-                if (script.includes('findComposer') && !script.includes('sendBtn')) return Promise.resolve({ ready: true, x: 12, y: 34 });
-                if (script.includes('sendBtnFound')) {
-                    expect(script).toContain('data-testid=\\\"send-button\\\"');
-                    return Promise.resolve({ sendBtnFound: true });
-                }
-                if (script.includes('if (sendBtn) sendBtn.click')) {
-                    expect(script).toContain('data-testid=\\\"send-button\\\"');
-                }
-                return Promise.resolve(undefined);
-            }),
-        };
-
+    it('prefers the site send control over other localized buttons', async () => {
+        const { clicked, page } = createSendDomPage(composerForm.replace('<button', '<button type="button" aria-label="Send">Other</button><button'));
         await expect(sendChatGPTMessage(page, 'hello')).resolves.toBe(true);
-        expect(page.nativeClick).toHaveBeenCalledWith(12, 34);
+        expect(clicked).toEqual(['send-button']);
     });
 
-    it('uses the composer submit fallback consistently for readiness and click', async () => {
-        const page = {
-            wait: vi.fn().mockResolvedValue(undefined),
-            nativeType: vi.fn().mockResolvedValue(undefined),
-            evaluate: vi.fn((script) => {
-                if (script.includes('findComposer') && !script.includes('sendBtn')) return Promise.resolve({ ready: true, x: 12, y: 34 });
-                if (script.includes('sendBtnFound')) {
-                    expect(script).toContain('#composer-submit-button:not([disabled])');
-                    return Promise.resolve({ sendBtnFound: true });
-                }
-                if (script.includes('if (sendBtn) sendBtn.click')) {
-                    expect(script).toContain('#composer-submit-button:not([disabled])');
-                }
-                return Promise.resolve(undefined);
-            }),
-        };
-
-        await expect(sendChatGPTMessage(page, 'hello')).resolves.toBe(true);
+    it('scopes an explicit submit to the composer and retries only while absent', async () => {
+        const { clicked, page, document } = createSendDomPage(composerForm.replace('type="button" data-testid="send-button"', 'disabled type="submit" aria-label="送出"'));
+        page.wait.mockImplementation(async seconds => {
+            if (seconds === 0.5 && page.wait.mock.calls.length > 2) document.querySelector('button').disabled = false;
+        });
+        await expect(sendChatGPTMessage(page, 'first\nsecond')).resolves.toBe(true);
+        expect(clicked).toEqual(['送出']);
     });
 
     it('keeps zh-CN aria and placeholder fallbacks without replacing English selectors', () => {
@@ -1487,15 +1460,52 @@ describe('chatgpt send selectors', () => {
             });
         });
         return {
-            clicked,
+            clicked, document: dom.window.document,
             page: {
                 wait: vi.fn().mockResolvedValue(undefined),
                 nativeClick: vi.fn().mockResolvedValue(undefined),
-                nativeType: vi.fn().mockResolvedValue(undefined),
+                nativeType: vi.fn(async text => { dom.window.document.activeElement.textContent = text; }),
                 evaluate: vi.fn((script) => Promise.resolve(dom.window.eval(String(script)))),
             },
         };
     }
+
+    const composerForm = '<form><div id="prompt-textarea" contenteditable="true" role="textbox"></div><button type="button" data-testid="send-button">Send</button></form>';
+
+    it.each(['nativeType', 'nativeClick'])('stops on interrupted %s without sending a second time', async phase => {
+        const { clicked, page } = createSendDomPage(composerForm);
+        const error = Object.assign(new Error('interrupted'), { code: 'command_result_unknown' });
+        page[phase].mockRejectedValueOnce(error);
+        await expect(sendChatGPTMessage(page, 'hello')).rejects.toBe(error);
+        expect(clicked).toEqual([]);
+    });
+
+    it('does not send after an acknowledged insertion with the wrong contents', async () => {
+        const { clicked, page } = createSendDomPage(composerForm);
+        page.nativeType.mockImplementationOnce(async () => {});
+        await expect(sendChatGPTMessage(page, 'hello')).resolves.toBe(false);
+        expect(clicked).toEqual([]);
+    });
+    it('checks rich text across paragraphs without treating an attachment chip as prompt text', async () => {
+        const { clicked, page, document } = createSendDomPage(composerForm);
+        page.nativeType.mockImplementationOnce(async () => {
+            document.activeElement.innerHTML = '<p><span contenteditable="false">file.pdf</span> first</p><p>second</p>';
+        });
+        await expect(sendChatGPTMessage(page, 'first\nsecond')).resolves.toBe(true);
+        expect(clicked).toEqual(['send-button']);
+    });
+
+    it('does not use a Send feedback button to submit a prompt', async () => {
+        const { clicked, page } = createSendDomPage(composerForm.replace('data-testid="send-button">Send', 'aria-label="Send feedback">Send feedback'));
+        await expect(sendChatGPTMessage(page, 'hello')).resolves.toBe(false);
+        expect(clicked).toEqual([]);
+    });
+
+    it('rejects a typed message when the button label conflicts with its id', async () => {
+        const { clicked, page } = createSendDomPage(composerForm.replace('>Send<', ' aria-label="Stop generating">Stop<'));
+        await expect(sendChatGPTMessage(page, 'hello')).resolves.toBe(false);
+        expect(clicked).toEqual([]);
+    });
 
     it('clicks French aria-label="Envoyer" button without data-testid/id in real JSDOM', async () => {
         const { clicked, page } = createSendDomPage(`
