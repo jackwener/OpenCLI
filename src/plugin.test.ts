@@ -40,7 +40,6 @@ const {
   _isLocalPluginSource,
   _moveDir,
   _beginReplaceDir,
-  _renameSyncWithRetry,
   _resolvePluginSource,
   _resolveStoredPluginSource,
   _toStoredPluginSource,
@@ -1489,7 +1488,7 @@ describe('Windows transient rename retry (#2940)', () => {
         if (calls <= 2) throw errno(code, `${code}: transient lock`);
       });
 
-      _renameSyncWithRetry('a', 'b', { renameSync }, {
+      _moveDir('a', 'b', { ...fs, renameSync }, {
         platform: 'win32',
         sleepMs: (ms) => sleeps.push(ms),
       });
@@ -1505,7 +1504,7 @@ describe('Windows transient rename retry (#2940)', () => {
       throw errno('EPERM', 'still locked');
     });
 
-    expect(() => _renameSyncWithRetry('a', 'b', { renameSync }, {
+    expect(() => _moveDir('a', 'b', { ...fs, renameSync }, {
       platform: 'win32',
       sleepMs: (ms) => sleeps.push(ms),
     })).toThrow('still locked');
@@ -1520,7 +1519,7 @@ describe('Windows transient rename retry (#2940)', () => {
       throw errno('EPERM', 'posix permission denied');
     });
 
-    expect(() => _renameSyncWithRetry('a', 'b', { renameSync }, {
+    expect(() => _moveDir('a', 'b', { ...fs, renameSync }, {
       platform: 'linux',
       sleepMs: (ms) => sleeps.push(ms),
     })).toThrow('posix permission denied');

@@ -206,14 +206,12 @@ function resolveStoredPluginSource(lockEntry: LockEntry | undefined, pluginDir: 
 const WINDOWS_TRANSIENT_RENAME_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
 const WINDOWS_RENAME_RETRY_DELAYS_MS = [50, 100, 200] as const;
 
-export interface RenameRetryOptions {
+interface RenameRetryOptions {
   platform?: NodeJS.Platform;
   sleepMs?: (ms: number) => void;
-  retryDelaysMs?: readonly number[];
 }
 
 function sleepSyncMs(ms: number): void {
-  if (ms <= 0) return;
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
 
@@ -225,7 +223,7 @@ function renameSyncWithRetry(
 ): void {
   const platform = opts.platform ?? process.platform;
   const sleep = opts.sleepMs ?? sleepSyncMs;
-  const delays = opts.retryDelaysMs ?? WINDOWS_RENAME_RETRY_DELAYS_MS;
+  const delays = WINDOWS_RENAME_RETRY_DELAYS_MS;
 
   for (let attempt = 0; ; attempt++) {
     try {
@@ -1597,7 +1595,6 @@ export {
   isLocalPluginSource as _isLocalPluginSource,
   moveDir as _moveDir,
   beginReplaceDir as _beginReplaceDir,
-  renameSyncWithRetry as _renameSyncWithRetry,
   resolvePluginSource as _resolvePluginSource,
   resolveStoredPluginSource as _resolveStoredPluginSource,
   toStoredPluginSource as _toStoredPluginSource,
