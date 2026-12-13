@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import * as fs from 'node:fs';
 import type { IPage } from '../../types.js';
 
 const { mockHttpDownload, mockYtdlpDownload, mockExportCookiesToNetscape } = vi.hoisted(() => ({
@@ -91,6 +92,32 @@ describe('stepDownload', () => {
       'https://b.example/file-2.txt',
       path.join(os.tmpdir(), 'opencli-download-test', '1.txt'),
       expect.objectContaining({ cookies: 'sid=b.example' }),
+    );
+  });
+
+  it('falls back to a URL-derived name when a filename template sanitizes to empty', async ({ onTestFinished }) => {
+    const page = createMockPage(vi.fn().mockResolvedValue([]));
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-download-empty-name-'));
+    onTestFinished(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+    await stepDownload(
+      page,
+      {
+        url: '${{ item.url }}',
+        dir,
+        filename: '${{ item.name }}',
+        progress: false,
+        concurrency: 1,
+      },
+      [{ url: 'https://a.example/file-1.txt', name: '???' }],
+      {},
+    );
+
+    // `path.join(dir, '')` is `dir`, so the empty name must not reach the writer.
+    expect(mockHttpDownload).toHaveBeenCalledWith(
+      'https://a.example/file-1.txt',
+      path.join(dir, 'file-1.txt'),
+      expect.objectContaining({}),
     );
   });
 

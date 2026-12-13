@@ -214,7 +214,10 @@ export async function stepDownload(
     } else {
       filename = generateFilename(url, index);
     }
-    filename = sanitizeFilename(filename);
+    // A sanitized name can be empty (a template that renders to only
+    // punctuation). `path.join(dir, '')` is `dir` itself, so fall back to a
+    // URL-derived name rather than trying to write to the directory.
+    filename = sanitizeFilename(filename) || generateFilename(url, index);
 
     const destPath = path.join(dir, filename);
 
