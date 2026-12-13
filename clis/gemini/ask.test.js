@@ -223,6 +223,12 @@ describe('gemini ask orchestration', () => {
         vi.clearAllMocks();
     });
 
+    it.each([{ model: 'pro' }, { thinking: 'invalid' }, { prompt: '   ' }])('validates %j before starting a chat', async args => {
+        const page = createPageMock();
+        await expect(askCommand.func(page, { prompt: 'hello', timeout: 10, new: 'true', ...args })).rejects.toThrow();
+        expect(mocks.startNewGeminiChat).not.toHaveBeenCalled();
+        expect(mocks.sendGeminiMessage).not.toHaveBeenCalled();
+    });
     // ── Baseline behavior (no --model) ───────────────────────────────────
 
     it('captures baseline, sends, waits for confirmed submission, then waits with the remaining timeout', async () => {

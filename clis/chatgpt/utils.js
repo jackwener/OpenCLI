@@ -3,6 +3,8 @@
  * Cross-platform: works on Linux/macOS/Windows via OpenCLI's CDP browser automation.
  */
 
+import { evaluateOnce, tryNativeInput } from '@jackwener/opencli/browser/utils';
+import { matchesPromptExpression } from '../_shared/composer.js';
 import { htmlToMarkdown } from '@jackwener/opencli/utils';
 import { ArgumentError, AuthRequiredError, CommandExecutionError, TimeoutError } from '@jackwener/opencli/errors';
 
@@ -112,9 +114,9 @@ const SEND_BUTTON_LABELS = [
     '送信',
     '전송',
 ];
-const SEND_BUTTON_LABEL_PATTERN_SOURCE = '(?:\\b(?:send|envoyer|senden|enviar|invia)\\b|发送|傳送|送信|전송)';
+const SEND_BUTTON_LABEL_PATTERN_SOURCE = '^(?:send(?: (?:message|prompt))?|envoyer(?: le (?:message|prompt))?|senden|enviar|invia|发送(?:消息|提示)?|傳送(?:訊息|提示)?|送信|전송)(?:\\s*\\(enter\\))?$';
 const NON_SEND_TESTID_PATTERN_SOURCE = 'stop|voice|speech|dictat|mic|attach|upload|file|plus|model|menu|tool';
-const NON_SEND_LABEL_PATTERN_SOURCE = '(?:\\b(?:stop\\w*|cancel\\w*|detener|interrompre|voice|vocal|speech|dictat\\w*|dicter|micro\\w*|attach\\w*|upload\\w*|ajouter|joindre|arr[eê]ter|annuler|mod[eè]le|model|menu)\\b|停止|中止|중지|语音|听写|上传|附加|添加文件|选择模型)';
+const NON_SEND_LABEL_PATTERN_SOURCE = '(?:\\b(?:stop\\w*|cancel\\w*|detener|interrompre|voice|vocal|speech|dictat\\w*|dicter|micro\\w*|attach\\w*|upload\\w*|ajouter|joindre|arr[eê]ter|annuler|mod[eè]le|model|menu|feedback)\\b|反馈|回饋|停止|中止|중지|语音|听写|上传|附加|添加文件|选择模型)';
 const CLOSE_SIDEBAR_LABELS = [
     'Close sidebar',
     '关闭边栏',
@@ -1112,8 +1114,9 @@ export function parseChatGPTProjectId(value) {
 
 async function closeChatGPTSidebar(page) {
     // Close sidebar if open (it can cover the chat composer)
-    await page.evaluate(`
+    await evaluateOnce(page, `
         (() => {
+            if (location.origin !== 'https://chatgpt.com') return;
             const labels = ${JSON.stringify(CLOSE_SIDEBAR_LABELS)};
             const closeBtn = Array.from(document.querySelectorAll('button')).find(b => labels.includes(b.getAttribute('aria-label') || ''));
             if (closeBtn) closeBtn.click();
@@ -1127,16 +1130,11 @@ async function closeChatGPTSidebar(page) {
  */
 async function fillChatGPTMessage(page, text) {
     await closeChatGPTSidebar(page);
-    // The previous 0.5 s + 1.5 s pre-composer settles are dropped: the next
-    // page.evaluate roundtrip flushes the close-sidebar React update and
-    // findComposer() retries inside a single CDP call, so no fixed sleep is
-    // needed before reading the composer.
-
-    const typeResult = requireObjectEvaluateResult(unwrapEvaluateResult(await page.evaluate(`
+    const typeResult = requireObjectEvaluateResult(unwrapEvaluateResult(await evaluateOnce(page, `
         (() => {
             ${buildComposerLocatorScript()}
             const composer = findComposer();
-            if (!composer) return { ready: false };
+            if (location.origin !== 'https://chatgpt.com' || !composer) return { ready: false };
             composer.focus();
             if (composer instanceof HTMLTextAreaElement || composer instanceof HTMLInputElement) {
                 composer.value = '';
@@ -1150,8 +1148,9 @@ async function fillChatGPTMessage(page, text) {
                     }
                     composer.replaceChildren(p);
                 } else {
-                    composer.textContent = '';
-                    composer.innerHTML = '<p><br></p>';
+                    const p = document.createElement('p');
+                    p.appendChild(document.createElement('br'));
+                    composer.replaceChildren(p);
                 }
                 const range = document.createRange();
                 range.selectNodeContents(composer);
@@ -1168,7 +1167,6 @@ async function fillChatGPTMessage(page, text) {
             const rect = composer.getBoundingClientRect();
             return {
                 ready: true,
-                contentEditable: !!composer.isContentEditable,
                 x: Math.round(rect.left + Math.max(8, Math.min(rect.width / 2, rect.width - 8))),
                 y: Math.round(rect.top + Math.max(8, Math.min(rect.height / 2, rect.height - 8))),
             };
@@ -1177,47 +1175,40 @@ async function fillChatGPTMessage(page, text) {
 
     if (!typeResult.ready) return false;
 
-    // Use page.type() which is Playwright's native method
-    try {
-        if (page.nativeType) {
-            if (typeof page.nativeClick === 'function') {
-                await page.nativeClick(Number(typeResult.x), Number(typeResult.y));
-                await page.wait(0.2);
-            }
-            if (typeResult.contentEditable) {
-                await page.evaluate(`
-                    (() => {
-                        ${buildComposerLocatorScript()}
-                        const composer = findComposer();
-                        if (!composer || !composer.isContentEditable) return;
-                        composer.focus();
-                        const range = document.createRange();
-                        range.selectNodeContents(composer);
-                        range.collapse(false);
-                        const selection = window.getSelection();
-                        selection?.removeAllRanges();
-                        selection?.addRange(range);
-                    })()
-                `);
-            }
-            await page.nativeType(text);
-        } else {
-            throw new Error('nativeType unavailable');
+    if (page.nativeType) {
+        if (page.nativeClick && await tryNativeInput(() => page.nativeClick(typeResult.x, typeResult.y))) {
+            await page.wait(0.2);
         }
-    } catch (e) {
-        // Fallback: use execCommand
-        await page.evaluate(`
+        const focused = await evaluateOnce(page, `
             (() => {
                 ${buildComposerLocatorScript()}
                 const composer = findComposer();
-                if (!composer) return;
+                if (!composer || location.origin !== 'https://chatgpt.com') return false;
                 composer.focus();
-                document.execCommand('insertText', false, ${JSON.stringify(text)});
+                if (composer.isContentEditable) {
+                    const range = document.createRange();
+                    range.selectNodeContents(composer);
+                    range.collapse(false);
+                    const selection = window.getSelection();
+                    selection?.removeAllRanges();
+                    selection?.addRange(range);
+                }
+                return document.activeElement === composer;
             })()
         `);
+        if (unwrapEvaluateResult(focused) !== true) return false;
+        if (await tryNativeInput(() => page.nativeType(text))) return true;
     }
-
-    return true;
+    const inserted = await evaluateOnce(page, `
+        (() => {
+            ${buildComposerLocatorScript()}
+            const composer = findComposer();
+            if (!composer || location.origin !== 'https://chatgpt.com') return false;
+            composer.focus();
+            return document.execCommand('insertText', false, ${JSON.stringify(text)});
+        })()
+    `);
+    return unwrapEvaluateResult(inserted) === true;
 }
 
 function buildSendButtonLocatorScript() {
@@ -1250,10 +1241,11 @@ function buildSendButtonLocatorScript() {
         const findSendButton = () => {
             if (!composer) return null;
             const form = composer.closest('form');
-            const root = form || document.body;
+            const root = form || composer.closest('[data-type="unified-composer"], [data-chatgpt-composer]')
+                || composer.parentElement?.parentElement || composer.parentElement;
             const primary = root.querySelector(${JSON.stringify(SEND_BUTTON_SELECTOR)})
                 || ${JSON.stringify(SEND_BUTTON_FALLBACK_SELECTORS)}.map(selector => root.querySelector(selector)).find(Boolean);
-            if (isUsable(primary)) return primary;
+            if (isUsable(primary) && !isNonSendControl(primary)) return primary;
 
             const btns = Array.from(root.querySelectorAll('button'));
             const labels = ${JSON.stringify(SEND_BUTTON_LABELS)};
@@ -1262,15 +1254,11 @@ function buildSendButtonLocatorScript() {
                 const label = (button.getAttribute('aria-label') || '').trim();
                 const title = (button.getAttribute('title') || '').trim();
                 const text = (button.innerText || button.textContent || '').replace(/\\s+/g, ' ').trim();
-                return labels.includes(label)
-                    || labels.includes(title)
-                    || labels.includes(text)
-                    || sendLabelRe.test(label)
-                    || sendLabelRe.test(title)
-                    || sendLabelRe.test(text);
+                const name = label || title || text;
+                return labels.includes(name) || sendLabelRe.test(name);
             };
-            const labeled = btns.find(b => isUsable(b) && looksLikeSend(b));
-            if (labeled) return labeled;
+            const labeled = btns.filter(b => isUsable(b) && looksLikeSend(b));
+            if (labeled.length) return labeled.length === 1 ? labeled[0] : null;
 
             // Locale-independent structural fallback: an unambiguous explicit
             // button[type="submit"] inside the composer's <form>.
@@ -1288,32 +1276,24 @@ function buildSendButtonLocatorScript() {
  * Submit the current ChatGPT composer contents.
  * Returns true if the message was sent successfully.
  */
-async function submitChatGPTMessage(page) {
-    let sent = null;
+async function submitChatGPTMessage(page, text) {
     for (let attempt = 0; attempt < 20; attempt += 1) {
         await page.wait(0.5);
-        sent = requireObjectEvaluateResult(unwrapEvaluateResult(await page.evaluate(`
+        const action = unwrapEvaluateResult(await evaluateOnce(page, `
             (() => {
                 ${buildSendButtonLocatorScript()}
-                const sendBtn = findSendButton();
-                return { sendBtnFound: !!sendBtn };
+                if (location.origin !== 'https://chatgpt.com' || !${matchesPromptExpression(text)}) return 'changed';
+                const button = findSendButton();
+                if (!button) return 'waiting';
+                button.click();
+                return 'sent';
             })()
-        `)), 'chatgpt send button readiness');
-        if (sent?.sendBtnFound) break;
+        `));
+        if (action === 'sent') return true;
+        if (action === 'changed') return false;
+        if (action !== 'waiting') throw new CommandExecutionError('Could not confirm ChatGPT submission', 'Inspect the current conversation before retrying.');
     }
-
-    if (!sent?.sendBtnFound) {
-        return false;
-    }
-
-    await page.evaluate(`
-        (() => {
-            ${buildSendButtonLocatorScript()}
-            const sendBtn = findSendButton();
-            if (sendBtn) sendBtn.click();
-        })()
-    `);
-    return true;
+    return false;
 }
 
 /**
@@ -1321,9 +1301,10 @@ async function submitChatGPTMessage(page) {
  * Returns true if the message was sent successfully.
  */
 export async function sendChatGPTMessage(page, text) {
+    if (typeof text !== 'string' || !text.trim()) throw new ArgumentError('A non-empty ChatGPT prompt is required');
     const filled = await fillChatGPTMessage(page, text);
     if (!filled) return false;
-    return submitChatGPTMessage(page);
+    return submitChatGPTMessage(page, text);
 }
 
 export async function getVisibleMessages(page, { textOnly = false } = {}) {

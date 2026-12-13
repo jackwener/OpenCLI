@@ -97,6 +97,7 @@ opencli gemini models -f json
 ## Behavior
 
 - Reused Gemini automation tabs are activated within their session so response rendering can resume after another adapter has run.
+- Each submission checks the visible prompt before sending. If Deep Research reports `submit-not-found` or `confirm-not-found`, inspect the conversation before retrying. The command never resends the prompt or repeats an acknowledged confirmation click.
 - Native prompt insertion replaces the selected composer contents while preserving the rich editor structure, preventing visible text from becoming detached from the editor state.
 - Response polling uses fixed elapsed-time waits, so quiet model reasoning does not prematurely exhaust `--timeout`. The current submitted turn remains the reply anchor across consecutive asks.
 

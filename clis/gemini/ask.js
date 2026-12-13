@@ -95,15 +95,11 @@ export const askCommand = cli({
     columns: ['response'],
     func: async (page, kwargs) => {
         const prompt = kwargs.prompt;
+        if (typeof prompt !== 'string' || !prompt.trim()) throw new ArgumentError('A non-empty prompt is required');
         const timeout = kwargs.timeout;
         if (!Number.isInteger(timeout) || timeout < 1) {
             throw new ArgumentError('--timeout must be a positive integer (seconds)');
         }
-
-        // ── New chat (must happen before model/thinking selection) ──────
-        const startFresh = normalizeBooleanFlag(kwargs.new);
-        if (startFresh)
-            await startNewGeminiChat(page);
 
         // ── Early validation: model format & thinking value ────────────
         const hasModel = kwargs.model !== undefined && kwargs.model !== null;
@@ -125,6 +121,8 @@ export const askCommand = cli({
                 );
             }
         }
+
+        if (normalizeBooleanFlag(kwargs.new)) await startNewGeminiChat(page);
 
         // ── Model and thinking discovery (shared by both model and
         //    thinking selection) ──────────────────────────────────────
