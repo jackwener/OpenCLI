@@ -1,6 +1,6 @@
 import { cli, Strategy } from '@jackwener/opencli/registry';
 import { ArgumentError, AuthRequiredError, CommandExecutionError } from '@jackwener/opencli/errors';
-import { escapeRestliValue } from './shared.js';
+import { linkedInFetch, escapeRestliValue } from './shared.js';
 const LINKEDIN_DOMAIN = 'linkedin.com';
 const MIN_LIMIT = 1;
 const MAX_LIMIT = 100;
@@ -259,8 +259,7 @@ async function fetchJobCards(page, input) {
         const count = Math.min(MAX_BATCH, input.limit - allJobs.length);
         const apiPath = buildVoyagerUrl(input, offset, count);
         const batch = await page.evaluate(`(async () => {
-      const res = await fetch(${JSON.stringify(apiPath)}, {
-        credentials: 'include',
+      const res = await (${linkedInFetch.toString()})(${JSON.stringify(apiPath)}, {
         headers: { 'csrf-token': ${JSON.stringify(csrf)}, 'x-restli-protocol-version': '2.0.0' },
       });
       if (res.status === 401 || res.status === 403) {

@@ -1,3 +1,4 @@
+import { runInNewContext } from 'node:vm';
 import { describe, expect, it, vi } from 'vitest';
 import { AuthRequiredError, CommandExecutionError } from '@jackwener/opencli/errors';
 import { assertOk, bossFetch, bossRead } from './utils.js';
@@ -9,6 +10,35 @@ function detachedMidCommandError() {
 }
 
 describe('bossFetch', () => {
+    it.each(['addMark', 'deleteMark', 'unknown'])('does not make %s replayable via read options', async action => {
+        const error = detachedMidCommandError();
+        const page = { evaluateOnce: vi.fn().mockRejectedValue(error) };
+        await expect(bossRead(page, `https://www.zhipin.com/wapi/zprelation/friend/label/${action}`)).rejects.toThrow();
+        expect(page.evaluateOnce).toHaveBeenCalledTimes(1);
+    });
+
+    it('preserves the interrupted write cause so session cleanup leaves the page available', async () => {
+        const error = detachedMidCommandError();
+        const page = { evaluateOnce: vi.fn().mockRejectedValue(error) };
+        await expect(bossFetch(page, 'https://www.zhipin.com/wapi/zprelation/friend/label/addMark'))
+            .rejects.toMatchObject({ cause: error });
+    });
+
+    it('does not return a private response preview on an invalid API reply', async () => {
+        class Request {
+            open() {}
+            setRequestHeader() {}
+            send() { this.status = 200; this.responseText = 'personal fixture'; this.onload(); }
+        }
+        const page = { evaluateOnce: script => runInNewContext('(' + script + ')()', {
+            XMLHttpRequest: Request, URL, location: { origin: 'https://www.zhipin.com' },
+        }) };
+        await expect(bossFetch(page, 'https://www.zhipin.com/wapi/zprelation/friend/label/get'))
+            .rejects.toThrow(/JSON/);
+        await expect(bossFetch(page, 'https://www.zhipin.com/wapi/zprelation/friend/label/get'))
+            .rejects.not.toThrow('personal fixture');
+    });
+
     it('retries a detached GET once because replaying a read is safe', async () => {
         const page = {
             evaluateOnce: vi.fn()

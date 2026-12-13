@@ -1,6 +1,6 @@
 import { cli, Strategy } from '@jackwener/opencli/registry';
 import { ArgumentError, AuthRequiredError, CommandExecutionError, EmptyResultError } from '@jackwener/opencli/errors';
-import { escapeRestliValue, unwrapEvaluateResult } from './shared.js';
+import { linkedInFetch, escapeRestliValue, unwrapEvaluateResult } from './shared.js';
 
 const LINKEDIN_DOMAIN = 'www.linkedin.com';
 const SALES_HOME = 'https://www.linkedin.com/sales/';
@@ -50,7 +50,7 @@ function fetchLeadSearchScript(url, csrf) {
       accept: 'application/json',
     };
     try {
-      const res = await fetch(${JSON.stringify(url)}, { credentials: 'include', headers });
+      const res = await (${linkedInFetch.toString()})(${JSON.stringify(url)}, { headers });
       if (res.status === 401 || res.status === 403) return { authRequired: true, status: res.status };
       if (!res.ok) return { error: 'HTTP ' + res.status };
       return { json: await res.json() };

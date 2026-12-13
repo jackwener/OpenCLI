@@ -3,6 +3,7 @@ import { AuthRequiredError, CommandExecutionError, EmptyResultError } from '@jac
 import {
     LINKEDIN_DOMAIN,
     unwrapEvaluateResult,
+    linkedInFetch,
     requireLinkedInCookie,
     normalizeWhitespace,
     parseLimit,
@@ -14,10 +15,9 @@ const PAGE_SIZE = 40;
 
 // Runs in-page: fetch the legacy voyager connections REST endpoint with the
 // session csrf token. Returns { authRequired } / { error } / { json }.
-async function fetchConnections(url, csrf) {
+async function fetchConnections(url, csrf, request) {
     try {
-        const res = await fetch(url, {
-            credentials: 'include',
+        const res = await request(url, {
             headers: {
                 'csrf-token': csrf,
                 accept: 'application/json',
@@ -97,7 +97,7 @@ cli({
             // Most recently added first, so a caller can stop once it passes a date.
             const url = `${CONNECTIONS_PATH}?start=${start}&count=${count}&sortType=RECENTLY_ADDED`;
             const fetched = unwrapEvaluateResult(
-                await page.evaluate(`(${fetchConnections.toString()})(${JSON.stringify(url)}, ${JSON.stringify(csrf)})`),
+                await page.evaluate(`(${fetchConnections.toString()})(${JSON.stringify(url)}, ${JSON.stringify(csrf)}, ${linkedInFetch.toString()})`),
             );
             if (fetched && fetched.authRequired) {
                 throw new AuthRequiredError(LINKEDIN_DOMAIN, 'LinkedIn connections API authentication failed: ' + fetched.error);
