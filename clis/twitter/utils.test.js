@@ -1,7 +1,26 @@
 import { describe, expect, it } from 'vitest';
+import { JSDOM } from 'jsdom';
 import { __test__ } from './utils.js';
 
-const { computeEngagementScore, applyTopByEngagement, ENGAGEMENT_WEIGHTS } = __test__;
+const { computeEngagementScore, applyTopByEngagement, isRecoverableFileInputError } = __test__;
+
+describe('isRecoverableFileInputError', () => {
+    it('falls back when Chrome never reports Page.fileChooserOpened', () => {
+        expect(isRecoverableFileInputError(new Error(
+            'Page.fileChooserOpened not received within 5s — the input may not have opened a file chooser',
+        ))).toBe(true);
+    });
+
+    it('keeps existing CDP rejection fallbacks', () => {
+        expect(isRecoverableFileInputError(new Error('Unknown action'))).toBe(true);
+        expect(isRecoverableFileInputError(new Error('NotAllowedError: Not allowed'))).toBe(true);
+    });
+
+    it('does not swallow unrelated upload errors', () => {
+        expect(isRecoverableFileInputError(new Error('Network lost'))).toBe(false);
+        expect(isRecoverableFileInputError(new Error('fileChooserOpened returned an unexpected event'))).toBe(false);
+    });
+});
 
 describe('computeEngagementScore', () => {
     it('returns 0 for empty / nullish rows', () => {
@@ -84,15 +103,6 @@ describe('computeEngagementScore', () => {
         expect(computeEngagementScore(bookmarkRow)).toBe(95);
     });
 
-    it('exposes the documented weight table', () => {
-        expect(ENGAGEMENT_WEIGHTS).toEqual({
-            likes: 1,
-            retweets: 3,
-            replies: 2,
-            bookmarks: 5,
-            viewsLog: 0.5,
-        });
-    });
 });
 
 describe('applyTopByEngagement', () => {
@@ -165,5 +175,45 @@ describe('applyTopByEngagement', () => {
         ];
         const result = applyTopByEngagement(mixed, 2);
         expect(result.map(r => r.id)).toEqual(['bookmark-heavy', 'likes-only']);
+    });
+});
+
+describe('twitter submit toast classifier (#2820)', () => {
+    function classify(html, excludeTweetId = null) {
+        const dom = new JSDOM(`<body>${html}</body>`, { url: 'https://x.com/home', runScripts: 'outside-only' });
+        try {
+            const script = `(() => {
+                ${__test__.buildTwitterToastClassifierSource(excludeTweetId)}
+                const toasts = Array.from(document.querySelectorAll('[role="alert"], [data-testid="toast"]'));
+                return __twClassifySubmitToasts(toasts);
+            })()`;
+            return dom.window.eval(script);
+        } finally {
+            dom.window.close();
+        }
+    }
+
+    it('confirms success structurally via a fresh /status/<id> permalink in any UI language', () => {
+        expect(classify('<div data-testid="toast">Ваш пост опубликован <a href="/alice/status/999000111">Посмотреть</a></div>'))
+            .toEqual({ kind: 'success', url: 'https://x.com/alice/status/999000111', id: '999000111' });
+        expect(classify('<div data-testid="toast">تم نشر منشورك <a href="/alice/status/999000222">عرض</a></div>'))
+            .toEqual({ kind: 'success', url: 'https://x.com/alice/status/999000222', id: '999000222' });
+    });
+
+    it('ignores the parent target tweet id when checking reply/quote toasts', () => {
+        expect(classify('<div data-testid="toast">Unrelated notice <a href="/bob/status/12345">Link</a></div>', '12345'))
+            .toBeNull();
+    });
+
+    it('recognizes Chinese and Russian text-only success toasts without a permalink', () => {
+        expect(classify('<div data-testid="toast">已发送你的帖子。</div>')).toEqual({ kind: 'success' });
+        expect(classify('<div data-testid="toast">Ваш ответ отправлен.</div>')).toEqual({ kind: 'success' });
+    });
+
+    it('checks error toasts BEFORE success signals so "Your post was not sent" never matches success', () => {
+        expect(classify('<div role="alert">Your post was not sent. Try again.</div>'))
+            .toEqual({ kind: 'error', message: 'Your post was not sent. Try again.' });
+        expect(classify('<div role="alert">发送失败，请重试</div>'))
+            .toEqual({ kind: 'error', message: '发送失败，请重试' });
     });
 });

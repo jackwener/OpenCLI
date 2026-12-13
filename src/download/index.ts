@@ -2,7 +2,8 @@
  * Download utilities: HTTP downloads, yt-dlp wrapper, format conversion.
  */
 
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
@@ -10,7 +11,6 @@ import { Readable, Transform } from 'node:stream';
 import type { ReadableStream as WebReadableStream } from 'node:stream/web';
 import { pipeline } from 'node:stream/promises';
 import { URL } from 'node:url';
-import { isBinaryInstalled } from '../external.js';
 import type { BrowserCookie } from '../types.js';
 import { getErrorMessage } from '../errors.js';
 import { fetchWithNodeNetwork } from '../node-network.js';
@@ -46,7 +46,12 @@ export interface YtdlpOptions {
 
 /** Check if yt-dlp is available in PATH. */
 export function checkYtdlp(): boolean {
-  return isBinaryInstalled('yt-dlp');
+  try {
+    execFileSync(os.platform() === 'win32' ? 'where' : 'which', ['yt-dlp'], { stdio: 'ignore' });
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /** Domains that host video content and can be downloaded via yt-dlp. */
@@ -127,7 +132,8 @@ export async function httpDownload(
     requestHeaders['Cookie'] = cookies;
   }
 
-  const tempPath = `${destPath}.tmp`;
+  // Keep each in-flight download isolated, including its failure cleanup.
+  const tempPath = path.join(path.dirname(destPath), `.opencli-download-${randomUUID()}.tmp`);
 
   const cleanupTempFile = async () => {
     try {
@@ -348,7 +354,9 @@ export async function ytdlpDownload(
     });
 
     proc.on('close', (code) => {
-      if (code === 0 && fs.existsSync(destPath)) {
+      if (code !== 0) {
+        resolve({ success: false, size: 0, error: errorOutput.slice(0, 200) || `Exit code ${code}` });
+      } else if (fs.existsSync(destPath)) {
         const stats = fs.statSync(destPath);
         resolve({ success: true, size: stats.size });
       } else {

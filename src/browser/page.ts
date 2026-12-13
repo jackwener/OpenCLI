@@ -15,8 +15,9 @@ import { buildEvaluateExpression } from './utils.js';
 import { saveBase64ToFile } from '../utils.js';
 import { generateStealthJs } from './stealth.js';
 import { waitForDomStableJs } from './dom-helpers.js';
-import { CDPBasePage } from './base-page.js';
+import { CDPBasePage, NativeInputVisibilityError } from './base-page.js';
 import { classifyBrowserError } from './errors.js';
+import { CommandExecutionError } from '../errors.js';
 import { log } from '../logger.js';
 
 function isUnsupportedNetworkCaptureError(err: unknown): boolean {
@@ -184,23 +185,41 @@ export class Page extends CDPBasePage {
     }
   }
 
+  /** Non-idempotent writes must not use evaluate's navigation retry. */
+  async evaluateOnce<T = unknown>(js: string): Promise<T> {
+    return await sendCommand('exec', { code: buildEvaluateExpression(js, []), ...this._cmdOpts() }) as T;
+  }
+
   async getCookies(opts: { domain?: string; url?: string } = {}): Promise<BrowserCookie[]> {
     const result = await sendCommand('cookies', { ...this._sessionOpts(), ...opts });
-    return Array.isArray(result) ? result : [];
+    if (!Array.isArray(result) || result.some(cookie => !cookie || typeof cookie.name !== 'string' || typeof cookie.value !== 'string')) {
+      throw new CommandExecutionError('Browser Bridge returned an invalid cookies response');
+    }
+    return result;
   }
 
   /** Release the current browser session lease in the extension */
   async closeWindow(): Promise<void> {
+    const closeOwnedTab = process.env.OPENCLI_CLOSE_OWNED_TAB === '1';
     try {
-      await sendCommand('close-window', { ...this._sessionOpts() });
-    } catch {
+      const result = await sendCommand(closeOwnedTab ? 'close-owned-tab' : 'close-window', {
+        ...this._sessionOpts(),
+      });
+      const cleanup = result && typeof result === 'object' && 'tabCleanup' in result ? result.tabCleanup : undefined;
+      if (closeOwnedTab && cleanup !== 'closed-owned-tab' && cleanup !== 'no-owned-tab') {
+        throw new CommandExecutionError('Browser Bridge did not acknowledge owned-tab cleanup; update the extension.');
+      }
+    } catch (err) {
+      if (closeOwnedTab) {
+        log.warn(`Owned-tab cleanup failed (session=${this.session}, surface=${this.surface}): ${err instanceof Error ? err.message : String(err)}. Retry cleanup separately or close the remaining tab manually; do not repeat the site action.`);
+        throw err;
+      }
       // Window may already be closed or daemon may be down
-    } finally {
-      this._page = undefined;
-      this._lastUrl = null;
-      this._networkCaptureUnsupported = false;
-      this._networkCaptureWarned = false;
     }
+    this._page = undefined;
+    this._lastUrl = null;
+    this._networkCaptureUnsupported = false;
+    this._networkCaptureWarned = false;
   }
 
   async tabs(): Promise<unknown[]> {
@@ -278,10 +297,11 @@ export class Page extends CDPBasePage {
     }
   }
 
-  async readNetworkCapture(): Promise<unknown[]> {
+  async readNetworkCapture(options: { retainIncomplete?: boolean } = {}): Promise<unknown[]> {
     if (this._networkCaptureUnsupported) return [];
     try {
       const result = await sendCommand('network-capture-read', {
+        ...options,
         ...this._cmdOpts(),
       });
       return Array.isArray(result) ? result : [];
@@ -345,8 +365,69 @@ export class Page extends CDPBasePage {
     });
   }
 
+  async locatorClick(locator: {
+    css?: string;
+    role?: string;
+    name?: string;
+    label?: string;
+    text?: string;
+    testid?: string;
+    timeoutMs?: number;
+  }): Promise<{ matches_n: number; match_level: 'exact' | 'stable' | 'reidentified'; click_method?: 'cdp' | 'js' | 'ax' }> {
+    try {
+      const data = await sendCommand('interact', {
+        op: 'click',
+        locator: {
+          ...(locator.css ? { css: locator.css } : {}),
+          ...(locator.role ? { role: locator.role } : {}),
+          ...(locator.name ? { name: locator.name } : {}),
+          ...(locator.label ? { label: locator.label } : {}),
+          ...(locator.text ? { text: locator.text } : {}),
+          ...(locator.testid ? { testid: locator.testid } : {}),
+        },
+        ...(locator.timeoutMs ? { timeoutMs: locator.timeoutMs } : {}),
+        ...this._cmdOpts(),
+      }) as { matches_n?: number; match_level?: 'exact' | 'stable' | 'reidentified'; click_method?: 'cdp' | 'js' | 'ax' };
+      return {
+        matches_n: data.matches_n ?? 1,
+        match_level: data.match_level ?? 'exact',
+        click_method: data.click_method ?? 'cdp',
+      };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      if (!/unknown action/i.test(message)) throw err;
+      const hasSemantic = Boolean(locator.role || locator.name || locator.label || locator.text || locator.testid);
+      if (locator.css && !hasSemantic) {
+        const timeout = Math.max(200, Math.min(locator.timeoutMs ?? 8_000, 120_000));
+        const { waitForSelectorJs } = await import('./dom-helpers.js');
+        const found = await this.evaluate(waitForSelectorJs(locator.css, timeout));
+        if (!found) {
+          throw new Error(`Locator "${locator.css}" did not appear within ${timeout}ms`);
+        }
+        return this.click(locator.css);
+      }
+      const { buildSemanticLocatorWaitJs, isFindError } = await import('./find.js');
+      const waited = await this.evaluate(buildSemanticLocatorWaitJs({
+        role: locator.role,
+        name: locator.name,
+        label: locator.label,
+        text: locator.text,
+        testid: locator.testid,
+        timeoutMs: locator.timeoutMs,
+      }));
+      if (isFindError(waited) || (waited && typeof waited === 'object' && 'error' in (waited as object))) {
+        const error = (waited as { error: { message?: string } }).error;
+        throw new Error(error?.message ?? 'Locator failed');
+      }
+      const ref = String((waited as { entries?: Array<{ ref: number }> }).entries?.[0]?.ref ?? '');
+      if (!ref) throw new Error('Locator resolved without a ref');
+      return this.click(ref);
+    }
+  }
+
   /** Precise click using DOM.getContentQuads/getBoxModel for inline elements */
   async clickWithQuads(ref: string): Promise<void> {
+    await this.assertNativeInputVisible();
     const safeRef = JSON.stringify(ref);
     const cssSelector = `[data-opencli-ref="${ref.replace(/"/g, '\\"')}"]`;
 
@@ -381,7 +462,10 @@ export class Page extends CDPBasePage {
           await this.nativeClick(Math.round(cx), Math.round(cy));
           return;
         }
-      } catch { /* fallthrough */ }
+      } catch (error) {
+        if (error instanceof NativeInputVisibilityError) throw error;
+        // Fall through for unsupported geometry lookup.
+      }
 
       // Try getBoxModel
       try {
@@ -393,8 +477,14 @@ export class Page extends CDPBasePage {
           await this.nativeClick(Math.round(cx), Math.round(cy));
           return;
         }
-      } catch { /* fallthrough */ }
-    } catch { /* fallthrough */ }
+      } catch (error) {
+        if (error instanceof NativeInputVisibilityError) throw error;
+        // Fall through for unsupported geometry lookup.
+      }
+    } catch (error) {
+      if (error instanceof NativeInputVisibilityError) throw error;
+      // Fall through for unsupported DOM lookup.
+    }
 
     // Final fallback: regular click
     await this.evaluate(`

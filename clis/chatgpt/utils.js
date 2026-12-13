@@ -81,6 +81,8 @@ export const CHATGPT_TOOL_CHOICES = Object.keys(CHATGPT_TOOL_OPTIONS);
 
 // Selectors
 const COMPOSER_SELECTORS = [
+    'form[data-chatgpt-composer] .ProseMirror[contenteditable="true"]',
+    'form[data-composer-placement="thread"] .ProseMirror[contenteditable="true"]',
     '[contenteditable="true"][role="textbox"]',
     '#prompt-textarea[contenteditable="true"]',
     '[aria-label="Chat with ChatGPT"]',
@@ -101,7 +103,18 @@ const SEND_BUTTON_LABELS = [
     '发送',
     '发送消息',
     '发送提示',
+    'Envoyer',
+    'Envoyer le prompt',
+    'Envoyer le message',
+    'Senden',
+    'Enviar',
+    'Invia',
+    '送信',
+    '전송',
 ];
+const SEND_BUTTON_LABEL_PATTERN_SOURCE = '(?:\\b(?:send|envoyer|senden|enviar|invia)\\b|发送|傳送|送信|전송)';
+const NON_SEND_TESTID_PATTERN_SOURCE = 'stop|voice|speech|dictat|mic|attach|upload|file|plus|model|menu|tool';
+const NON_SEND_LABEL_PATTERN_SOURCE = '(?:\\b(?:stop\\w*|cancel\\w*|detener|interrompre|voice|vocal|speech|dictat\\w*|dicter|micro\\w*|attach\\w*|upload\\w*|ajouter|joindre|arr[eê]ter|annuler|mod[eè]le|model|menu)\\b|停止|中止|중지|语音|听写|上传|附加|添加文件|选择模型)';
 const CLOSE_SIDEBAR_LABELS = [
     'Close sidebar',
     '关闭边栏',
@@ -118,9 +131,12 @@ function buildComposerLocatorScript() {
     const markerAttr = 'data-opencli-chatgpt-composer';
     return `
       const isVisible = (el) => {
-        if (!(el instanceof HTMLElement)) return false;
-        const style = window.getComputedStyle(el);
-        if (style.display === 'none' || style.visibility === 'hidden') return false;
+        if (!(el instanceof HTMLElement) || el.closest('[hidden], [inert], [aria-hidden="true"]')) return false;
+        for (let node = el; node; node = node.parentElement) {
+          const style = window.getComputedStyle(node);
+          if (style.display === 'none' || style.visibility === 'hidden' ||
+              (style.opacity !== '' && Number(style.opacity) < 0.01)) return false;
+        }
         const rect = el.getBoundingClientRect();
         return rect.width > 0 && rect.height > 0;
       };
@@ -135,6 +151,7 @@ function buildComposerLocatorScript() {
       const findComposer = () => {
         for (const selector of ${JSON.stringify(COMPOSER_SELECTORS)}) {
           const candidates = Array.from(document.querySelectorAll(selector)).filter(c => c instanceof HTMLElement && isVisible(c));
+          if (candidates.length > 1) return null;
           const node = candidates.find(c => c.isContentEditable) || candidates[0];
           if (node instanceof HTMLElement) {
             clearMarkers(node);
@@ -296,9 +313,26 @@ const CONVERSATION_LINK_SELECTOR = 'a[href*="/c/"]';
 const PROJECT_LINK_SELECTOR = 'a[href*="/g/g-p-"]';
 // Selector used by detail.js to wait for at least one rendered message bubble
 // after navigating to /c/<id>; mirrors the markup queried by getVisibleMessages.
-export const CONVERSATION_MESSAGE_SELECTOR = '[data-message-author-role], article[data-testid*="conversation-turn"]';
+// 2026-10 redesign: turns are [data-chatgpt-search-unit-key="…:user|:assistant"].
+export const CONVERSATION_MESSAGE_SELECTOR = '[data-message-author-role], article[data-testid*="conversation-turn"], [data-chatgpt-search-unit-key]';
+
+async function activateChatGPTSessionTab(page) {
+    if (typeof page.tabs !== 'function' || typeof page.selectTab !== 'function') return;
+    const tabs = await page.tabs();
+    const candidates = Array.isArray(tabs) ? tabs.filter((tab) => {
+        try { return isTrustedChatGPTHost(new URL(tab.url).hostname); }
+        catch { return false; }
+    }) : [];
+    const targetId = page.getActivePage?.();
+    const target = candidates.find((tab) => tab.page === targetId)
+        ?? (candidates.length === 1 ? candidates[0] : null);
+    if (target?.active === false && typeof target.page === 'string') {
+        await page.selectTab(target.page);
+    }
+}
 
 export async function ensureOnChatGPT(page) {
+    await activateChatGPTSessionTab(page);
     if (await isOnChatGPT(page)) return false;
     await page.goto(CHATGPT_URL, { settleMs: 2000 });
     try {
@@ -310,6 +344,7 @@ export async function ensureOnChatGPT(page) {
 }
 
 export async function startNewChat(page) {
+    await activateChatGPTSessionTab(page);
     await page.goto(`${CHATGPT_URL}/new`, { settleMs: 2000 });
     try {
         await page.wait({ selector: COMPOSER_WAIT_SELECTOR, timeout: 8 });
@@ -400,6 +435,30 @@ function requireKnownChatGPTTool(tool) {
     return { key, ...option };
 }
 
+const REASONING_CONTROLS_JS = `
+    const reasoningVisible = (element) => {
+        if (!(element instanceof HTMLElement) || element.closest('[hidden], [inert], [aria-hidden="true"]')) return false;
+        const rect = element.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) return false;
+        for (let node = element; node; node = node.parentElement) {
+            const style = getComputedStyle(node);
+            if (style.display === 'none' || style.visibility === 'hidden' ||
+                (style.opacity !== '' && Number(style.opacity) < 0.01)) return false;
+        }
+        return true;
+    };
+    const reasoningMatches = (selector) => Array.from(document.querySelectorAll(selector)).filter(reasoningVisible);
+`;
+const FOCUS_REASONING_SLIDER_JS = `(() => {
+    ${REASONING_CONTROLS_JS}
+    const rows = reasoningMatches('[data-reasoning-slider="true"]');
+    if (rows.length !== 1) return false;
+    const row = rows[0];
+    if (!row.querySelector('[role="slider"]') || row.getAttribute('aria-disabled') === 'true') return false;
+    row.focus();
+    return document.activeElement === row;
+})()`;
+
 export async function getCurrentChatGPTModel(page) {
     return requireObjectEvaluateResult(unwrapEvaluateResult(await page.evaluate(`(() => {
         const isVisible = (el) => {
@@ -422,6 +481,14 @@ export async function getCurrentChatGPTModel(page) {
             return normalizedText.replace(/\\s+/g, '').includes(normalizedLabel.replace(/\\s+/g, ''));
         };
         const labels = ${JSON.stringify(CHATGPT_MODEL_TARGETS)};
+        ${REASONING_CONTROLS_JS}
+        const effortTriggers = reasoningMatches('button[data-selected-reasoning-effort]');
+        if (effortTriggers.length > 1) return { model: null, label: '', ambiguousReasoning: true };
+        const effortTrigger = effortTriggers[0];
+        if (effortTrigger instanceof HTMLElement && isVisible(effortTrigger)) {
+            const effortKey = { low: 'fast', medium: 'balanced', high: 'advanced', xhigh: 'very-high' }[effortTrigger.getAttribute('data-selected-reasoning-effort')];
+            if (effortKey) return { model: effortKey, label: labels[effortKey].label };
+        }
         const findEntryForText = (text) => {
             const matches = [];
             for (const [key, value] of Object.entries(labels)) {
@@ -558,6 +625,58 @@ async function setChatGPTModelConfig(page, target) {
     return { ok: true, status: response.status, modelSlug, effort };
 }
 
+async function selectModernChatGPTIntelligence(page, target) {
+    const desiredEffort = { fast: 'low', balanced: 'medium', advanced: 'high', 'very-high': 'xhigh' }[target.key];
+    if (!desiredEffort) return false;
+    const trigger = requireObjectEvaluateResult(unwrapEvaluateResult(await page.evaluate(`(() => {
+        ${REASONING_CONTROLS_JS}
+        const buttons = reasoningMatches('button[data-selected-reasoning-effort]');
+        if (buttons.length > 1) return { ambiguous: true };
+        const button = buttons[0];
+        if (!button) return { found: false };
+        if (button.disabled || button.getAttribute('aria-disabled') === 'true') return { disabled: true };
+        const rect = button.getBoundingClientRect();
+        if (!rect.width || !rect.height) return { found: false };
+        return { found: true, open: button.getAttribute('aria-expanded') === 'true', x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+    })()`)), 'chatgpt reasoning trigger');
+    if (trigger.ambiguous || trigger.disabled) {
+        throw new CommandExecutionError('ChatGPT reasoning control is ambiguous or disabled.');
+    }
+    if (!trigger.found) return false;
+    if (typeof page.nativeKeyPress !== 'function' || (!trigger.open && typeof page.nativeClick !== 'function')) {
+        throw new CommandExecutionError('ChatGPT reasoning selection requires native browser keyboard support.');
+    }
+    if (!trigger.open) await page.nativeClick(trigger.x, trigger.y);
+    await page.wait(0.5);
+    try {
+        let focused = false;
+        for (let attempt = 0; attempt < 6 && !focused; attempt += 1) {
+            focused = requireBooleanEvaluateResult(unwrapEvaluateResult(await page.evaluate(FOCUS_REASONING_SLIDER_JS)), 'chatgpt reasoning slider focus');
+            if (!focused) await page.wait({ time: 0.25 });
+        }
+        if (!focused) throw new CommandExecutionError('Could not focus the ChatGPT reasoning slider.');
+        const order = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
+        for (let attempt = 0; attempt < order.length; attempt += 1) {
+            const effort = unwrapEvaluateResult(await page.evaluate(`(() => {
+                ${REASONING_CONTROLS_JS}
+                const buttons = reasoningMatches('button[data-selected-reasoning-effort]');
+                return buttons.length === 1 ? buttons[0].getAttribute('data-selected-reasoning-effort') : null;
+            })()`));
+            if (effort === desiredEffort) return true;
+            const currentIndex = order.indexOf(effort);
+            if (currentIndex < 0) throw new CommandExecutionError('ChatGPT returned an unknown reasoning effort.');
+            if (!requireBooleanEvaluateResult(unwrapEvaluateResult(await page.evaluate(FOCUS_REASONING_SLIDER_JS)), 'chatgpt reasoning slider focus')) {
+                throw new CommandExecutionError('ChatGPT reasoning slider lost its unique focus target.');
+            }
+            await page.nativeKeyPress(currentIndex < order.indexOf(desiredEffort) ? 'ArrowRight' : 'ArrowLeft');
+            await page.wait(0.2);
+        }
+        throw new CommandExecutionError(`ChatGPT reasoning effort did not switch to ${target.label}.`);
+    } finally {
+        await page.nativeKeyPress('Escape');
+    }
+}
+
 export async function selectChatGPTModel(page, model) {
     const target = requireKnownChatGPTModel(model);
     debugChatGPTModel(`target=${target.key}`);
@@ -577,8 +696,14 @@ export async function selectChatGPTModel(page, model) {
 
     const before = await getCurrentChatGPTModel(page);
     debugChatGPTModel(`before=${before.model || 'none'}`);
+    if (before.ambiguousReasoning) {
+        throw new CommandExecutionError('ChatGPT reasoning control is ambiguous.');
+    }
     if (before.model === target.key) {
         return { Status: 'Already selected', Model: target.label };
+    }
+    if (await selectModernChatGPTIntelligence(page, target)) {
+        return { Status: 'Success', Model: target.label };
     }
     const apiResult = await setChatGPTModelConfig(page, target);
     debugChatGPTModel(`api=${apiResult ? JSON.stringify({ ok: apiResult.ok, status: apiResult.status, reason: apiResult.reason }) : 'none'}`);
@@ -840,7 +965,7 @@ export async function selectChatGPTTool(page, tool) {
             const rect = el.getBoundingClientRect();
             return rect.width > 0 && rect.height > 0;
         };
-        const button = document.querySelector('button[data-testid="composer-plus-btn"]');
+        const button = document.querySelector('button[data-testid="composer-plus-btn"], button[aria-label="Add files and more"]');
         if (!(button instanceof HTMLElement) || !isVisible(button)) return { found: false };
         button.scrollIntoView({ block: 'center', inline: 'center' });
         const rect = button.getBoundingClientRect();
@@ -882,7 +1007,7 @@ export async function selectChatGPTTool(page, tool) {
                         || (compactedLabel && compacted.includes(compactedLabel));
                 });
             };
-            const rootSelector = '[role="menu"], [role="listbox"], [data-radix-popper-content-wrapper], [data-radix-menu-content], [data-testid*="menu"], [data-testid*="popover"]';
+            const rootSelector = '[role="menu"], [role="listbox"], [data-radix-popper-content-wrapper], [data-radix-menu-content], [data-testid*="menu"], [data-testid*="popover"], [data-mention-list-scroll-area]';
             const visibleRoots = Array.from(document.querySelectorAll(rootSelector))
                 .filter((node) => node instanceof HTMLElement && isVisible(node) && !node.closest('nav, aside'));
             const searchRoots = visibleRoots.length ? visibleRoots : [document];
@@ -890,7 +1015,9 @@ export async function selectChatGPTTool(page, tool) {
                 const matchesRoot = root instanceof HTMLElement && root.matches(optionSelector) ? [root] : [];
                 return matchesRoot.concat(Array.from(root.querySelectorAll(optionSelector)));
             })));
-            const option = options.find((node) => {
+            // Prefer a row whose text starts with the label: 'Search' also matches 'Browse and search your files'.
+            const startsWithLabel = (node) => labels.some((label) => normalize(node.textContent).toLowerCase().startsWith(normalize(label).toLowerCase()));
+            const option = options.filter(startsWithLabel).concat(options).find((node) => {
                 if (!(node instanceof HTMLElement) || !isVisible(node) || node.closest('nav, aside')) return false;
                 const haystacks = [
                     node.textContent,
@@ -1081,9 +1208,8 @@ async function fillChatGPTMessage(page, text) {
         // Fallback: use execCommand
         await page.evaluate(`
             (() => {
-                var composer = null;
-                var sels = ${JSON.stringify(COMPOSER_SELECTORS)};
-                for (var si = 0; si < sels.length; si++) { composer = document.querySelector(sels[si]); if (composer) break; }
+                ${buildComposerLocatorScript()}
+                const composer = findComposer();
                 if (!composer) return;
                 composer.focus();
                 document.execCommand('insertText', false, ${JSON.stringify(text)});
@@ -1092,6 +1218,70 @@ async function fillChatGPTMessage(page, text) {
     }
 
     return true;
+}
+
+function buildSendButtonLocatorScript() {
+    return `
+        const isVisible = (el) => {
+            if (!(el instanceof HTMLElement) || el.closest('[hidden], [inert], [aria-hidden="true"]')) return false;
+            const style = window.getComputedStyle(el);
+            if (style.display === 'none' || style.visibility === 'hidden') return false;
+            const rect = el.getBoundingClientRect();
+            return rect.width > 0 && rect.height > 0;
+        };
+        const isUsable = (button) => Boolean(button)
+            && isVisible(button)
+            && !button.disabled
+            && button.getAttribute('aria-disabled') !== 'true';
+        const nonSendTestIdRe = new RegExp(${JSON.stringify(NON_SEND_TESTID_PATTERN_SOURCE)}, 'i');
+        const nonSendLabelRe = new RegExp(${JSON.stringify(NON_SEND_LABEL_PATTERN_SOURCE)}, 'i');
+        const sendLabelRe = new RegExp(${JSON.stringify(SEND_BUTTON_LABEL_PATTERN_SOURCE)}, 'i');
+        const isNonSendControl = (button) => {
+            const testid = button.getAttribute('data-testid') || '';
+            if (testid && nonSendTestIdRe.test(testid)) return true;
+            const aria = button.getAttribute('aria-label') || '';
+            const title = button.getAttribute('title') || '';
+            return (aria && nonSendLabelRe.test(aria)) || (title && nonSendLabelRe.test(title));
+        };
+        const composer = (() => {
+            ${buildComposerLocatorScript()}
+            return findComposer();
+        })();
+        const findSendButton = () => {
+            if (!composer) return null;
+            const form = composer.closest('form');
+            const root = form || document.body;
+            const primary = root.querySelector(${JSON.stringify(SEND_BUTTON_SELECTOR)})
+                || ${JSON.stringify(SEND_BUTTON_FALLBACK_SELECTORS)}.map(selector => root.querySelector(selector)).find(Boolean);
+            if (isUsable(primary)) return primary;
+
+            const btns = Array.from(root.querySelectorAll('button'));
+            const labels = ${JSON.stringify(SEND_BUTTON_LABELS)};
+            const looksLikeSend = (button) => {
+                if (isNonSendControl(button)) return false;
+                const label = (button.getAttribute('aria-label') || '').trim();
+                const title = (button.getAttribute('title') || '').trim();
+                const text = (button.innerText || button.textContent || '').replace(/\\s+/g, ' ').trim();
+                return labels.includes(label)
+                    || labels.includes(title)
+                    || labels.includes(text)
+                    || sendLabelRe.test(label)
+                    || sendLabelRe.test(title)
+                    || sendLabelRe.test(text);
+            };
+            const labeled = btns.find(b => isUsable(b) && looksLikeSend(b));
+            if (labeled) return labeled;
+
+            // Locale-independent structural fallback: an unambiguous explicit
+            // button[type="submit"] inside the composer's <form>.
+            if (form) {
+                const explicitSubmitBtns = Array.from(form.querySelectorAll('button[type="submit"]'))
+                    .filter(b => isUsable(b) && !isNonSendControl(b));
+                if (explicitSubmitBtns.length === 1) return explicitSubmitBtns[0];
+            }
+            return null;
+        };
+    `;
 }
 
 /**
@@ -1104,31 +1294,8 @@ async function submitChatGPTMessage(page) {
         await page.wait(0.5);
         sent = requireObjectEvaluateResult(unwrapEvaluateResult(await page.evaluate(`
             (() => {
-                const isVisible = (el) => {
-                    if (!(el instanceof HTMLElement)) return false;
-                    const style = window.getComputedStyle(el);
-                    if (style.display === 'none' || style.visibility === 'hidden') return false;
-                    const rect = el.getBoundingClientRect();
-                    return rect.width > 0 && rect.height > 0;
-                };
-                const isUsable = (button) => button
-                    && isVisible(button)
-                    && !button.disabled
-                    && button.getAttribute('aria-disabled') !== 'true';
-                const form = Array.from(document.querySelectorAll('form')).find((node) => node instanceof HTMLElement && isVisible(node));
-                const root = form || document.body;
-                const primary = root.querySelector(${JSON.stringify(SEND_BUTTON_SELECTOR)})
-                    || ${JSON.stringify(SEND_BUTTON_FALLBACK_SELECTORS)}.map(selector => root.querySelector(selector)).find(Boolean);
-                const btns = Array.from(root.querySelectorAll('button'));
-                const labels = ${JSON.stringify(SEND_BUTTON_LABELS)};
-                const looksLikeSend = (button) => {
-                    const label = button.getAttribute('aria-label') || '';
-                    const text = (button.innerText || button.textContent || '').replace(/\\s+/g, ' ').trim();
-                    return labels.includes(label) || labels.includes(text) || /send|发送/i.test(label) || /send|发送/i.test(text);
-                };
-                const sendBtn = isUsable(primary)
-                    ? primary
-                    : btns.find(b => looksLikeSend(b) && isUsable(b));
+                ${buildSendButtonLocatorScript()}
+                const sendBtn = findSendButton();
                 return { sendBtnFound: !!sendBtn };
             })()
         `)), 'chatgpt send button readiness');
@@ -1141,30 +1308,8 @@ async function submitChatGPTMessage(page) {
 
     await page.evaluate(`
         (() => {
-            const isVisible = (el) => {
-                if (!(el instanceof HTMLElement)) return false;
-                const style = window.getComputedStyle(el);
-                if (style.display === 'none' || style.visibility === 'hidden') return false;
-                const rect = el.getBoundingClientRect();
-                return rect.width > 0 && rect.height > 0;
-            };
-            const isUsable = (button) => button
-                && isVisible(button)
-                && !button.disabled
-                && button.getAttribute('aria-disabled') !== 'true';
-            const form = Array.from(document.querySelectorAll('form')).find((node) => node instanceof HTMLElement && isVisible(node));
-            const root = form || document.body;
-            const primary = root.querySelector(${JSON.stringify(SEND_BUTTON_SELECTOR)})
-                || ${JSON.stringify(SEND_BUTTON_FALLBACK_SELECTORS)}.map(selector => root.querySelector(selector)).find(Boolean);
-            const labels = ${JSON.stringify(SEND_BUTTON_LABELS)};
-            const looksLikeSend = (button) => {
-                const label = button.getAttribute('aria-label') || '';
-                const text = (button.innerText || button.textContent || '').replace(/\\s+/g, ' ').trim();
-                return labels.includes(label) || labels.includes(text) || /send|发送/i.test(label) || /send|发送/i.test(text);
-            };
-            const sendBtn = isUsable(primary)
-                ? primary
-                : Array.from(root.querySelectorAll('button')).find(b => looksLikeSend(b) && isUsable(b));
+            ${buildSendButtonLocatorScript()}
+            const sendBtn = findSendButton();
             if (sendBtn) sendBtn.click();
         })()
     `);
@@ -1198,6 +1343,9 @@ export async function getVisibleMessages(page, { textOnly = false } = {}) {
         const normalize = (value) => String(value || '').replace(/\\u00a0/g, ' ').replace(/[ \\t]+\\n/g, '\\n').replace(/\\n{3,}/g, '\\n\\n').trim();
         const roleOf = (node) => {
             const attr = node.getAttribute('data-message-author-role') || node.getAttribute('data-author') || '';
+            const searchKey = node.getAttribute('data-chatgpt-search-unit-key') || '';
+            if (/:assistant$/.test(searchKey)) return 'Assistant';
+            if (/:user$/.test(searchKey)) return 'User';
             if (/assistant/i.test(attr)) return 'Assistant';
             if (/user/i.test(attr)) return 'User';
             const testid = node.getAttribute('data-testid') || '';
@@ -1209,7 +1357,7 @@ export async function getVisibleMessages(page, { textOnly = false } = {}) {
             return '';
         };
 
-        let nodes = Array.from(document.querySelectorAll('[data-message-author-role], article[data-testid*="conversation-turn"]'));
+        let nodes = Array.from(document.querySelectorAll('[data-message-author-role], article[data-testid*="conversation-turn"], [data-chatgpt-search-unit-key]'));
         nodes = nodes.filter((node) => node instanceof HTMLElement && isVisible(node));
 
         const rows = [];
@@ -1220,19 +1368,25 @@ export async function getVisibleMessages(page, { textOnly = false } = {}) {
             if (!role && roleNode) role = roleOf(roleNode);
             if (!role) continue;
 
-            const contentNode = node.querySelector('[data-message-author-role] .markdown')
+            let contentNode = node.querySelector('[data-markdown-copy="contents"], [data-markdown-text-style="assistant-message"], [data-user-message-bubble] [data-search-result-target]')
+                || node.querySelector('[data-message-author-role] .markdown')
                 || node.querySelector('.markdown')
                 || node.querySelector('[data-message-author-role]')
                 || node;
+            // Deduplicate overlapping markup by node identity, preserving repeated turns.
+            if (seen.has(contentNode)) continue;
+            seen.add(contentNode);
+            // Tool chips ("Web search", "Deep research") render inside the user prompt; drop them so it matches the sent text.
+            if (role === 'User' && contentNode.querySelector('[data-prompt-link-href]')) {
+                contentNode = contentNode.cloneNode(true);
+                contentNode.querySelectorAll('[data-prompt-link-href]').forEach((pill) => pill.remove());
+            }
             const html = includeHtml && contentNode instanceof HTMLElement ? (contentNode.innerHTML || '') : '';
             const rawText = contentNode instanceof HTMLElement
                 ? (includeHtml ? (contentNode.innerText || contentNode.textContent || '') : (contentNode.textContent || ''))
                 : '';
             const text = normalize(rawText);
             if (!text) continue;
-            const key = role + '\\n' + text;
-            if (seen.has(key)) continue;
-            seen.add(key);
             rows.push({ role, text, html });
         }
         return rows;
@@ -1371,6 +1525,11 @@ function extractDeepResearchSourcesFromReportMessage(reportMessage) {
         if (hasDirectSource) addSource(reference, 'content reference');
         if (reference?.matched_text) addSource({ title: reference.matched_text, url: reference.url }, 'matched content reference');
         if (reference?.metadata) addSource(reference.metadata, 'content reference metadata');
+    }
+    // Deep Research reports now cite through metadata.citations[].metadata.
+    for (const citation of Array.isArray(metadata.citations) ? metadata.citations : []) {
+        const url = String(citation?.metadata?.url || '').split('#')[0];
+        if (url) addSource({ title: citation.metadata.title, url }, 'citation');
     }
     for (const url of safeUrls) addSource(typeof url === 'string' ? { url } : url, 'safe URL');
     for (const group of groups) {
@@ -1583,7 +1742,7 @@ function extractDeepResearchFromConversationPayload(payload, { expectedConversat
 }
 
 function conversationIdFromBackendConversationUrl(url) {
-    const match = String(url || '').match(/\/backend-api\/conversation\/([^/?#]+)/);
+    const match = String(url || '').match(/\/backend-api\/conversation\/([^/?#]+)(?:[?#]|$)/);
     return match?.[1] ? decodeURIComponent(match[1]) : '';
 }
 
@@ -1591,8 +1750,9 @@ function extractDeepResearchFromNetworkEntries(entries, { expectedConversationId
     const candidates = [];
     for (const entry of Array.isArray(entries) ? entries : []) {
         const url = String(entry?.url || '');
-        if (!/\/backend-api\/conversation\//.test(url)) continue;
         const entryConversationId = conversationIdFromBackendConversationUrl(url);
+        // Sub-resources (/conversation/<id>/stream_status, textdocs…) carry no mapping.
+        if (!entryConversationId) continue;
         if (expectedConversationId && entryConversationId !== expectedConversationId) continue;
         const body = parseJsonMaybe(entry?.responsePreview) || parseJsonMaybe(entry?.body) || null;
         if (!body) {
@@ -1698,7 +1858,8 @@ async function fetchChatGPTConversationPayload(page, conversationId) {
                     };
                 }
                 errors.push('node fetch returned non-json');
-            } else if (response.status === 401 || response.status === 403) {
+            // Cookie-only requests now get 404 conversation_inaccessible instead of 401/403.
+            } else if (response.status === 401 || response.status === 403 || response.status === 404) {
                 errors.push(`node cookie fetch status ${response.status}`);
                 const bearerAuth = await buildChatGPTConversationHeaders(page, { includeAuthorization: true });
                 if (bearerAuth.ok) {
@@ -2238,7 +2399,7 @@ export async function waitForChatGPTResponse(page, baselineCount, prompt, timeou
     throw new TimeoutError(
         'chatgpt ask',
         timeoutSeconds,
-        'No ChatGPT response appeared before timeout. Re-run with a higher --timeout if it is still generating.',
+        'Your message may already be submitted. Check "opencli chatgpt read" before sending again. For future requests, use a higher --timeout.',
     );
 }
 
@@ -2249,7 +2410,7 @@ export async function getConversationList(page) {
 
     const openSidebar = requireBooleanEvaluateResult(unwrapEvaluateResult(await page.evaluate(`(() => {
         const button = Array.from(document.querySelectorAll('button'))
-            .find((node) => /open sidebar/i.test(node.getAttribute('aria-label') || ''));
+            .find((node) => /^(?:open|show) sidebar$|^(?:打开|展开)(?:侧边栏|边栏)$/i.test(node.getAttribute('aria-label') || ''));
         if (button instanceof HTMLElement) {
             button.click();
             return true;
@@ -2356,15 +2517,27 @@ async function waitForChatGPTUploadPreview(page, fileNames) {
         const ready = requireBooleanEvaluateResult(unwrapEvaluateResult(await page.evaluate(`
             (() => {
                 const names = ${namesJson};
-                const text = document.body ? (document.body.innerText || '') : '';
-                const matchedNames = names.filter(name => text.includes(name)).length;
-                if (matchedNames >= names.length) return true;
-
                 const composer = document.querySelector('[aria-label="Chat with ChatGPT"], [placeholder="Ask anything"], #prompt-textarea');
+                if (!composer) return false;
                 let root = composer;
-                for (let i = 0; i < 6 && root && root.parentElement; i += 1) root = root.parentElement;
-                const scope = root || document.body;
-                if (!scope) return false;
+                for (let i = 0; i < 6 && root.parentElement; i += 1) root = root.parentElement;
+                const scope = composer.closest('form') || root;
+                const text = scope.innerText || '';
+                if (names.every(name => text.includes(name))) return true;
+
+                // Some attachment chips expose their filename only as an accessible name.
+                // Match the exact name in the composer, not a historical message or control.
+                const chips = Array.from(scope.querySelectorAll('[role="group"][aria-label], [data-composer-attachments] button[aria-label]')).filter(node => {
+                    if (node.closest('[hidden], [aria-hidden="true"]')) return false;
+                    const rect = node.getBoundingClientRect();
+                    if (rect.width <= 0 || rect.height <= 0) return false;
+                    for (let ancestor = node; ancestor; ancestor = ancestor.parentElement) {
+                        const style = getComputedStyle(ancestor);
+                        if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+                    }
+                    return true;
+                });
+                if (names.every(name => chips.some(node => node.getAttribute('aria-label') === name))) return true;
 
                 const isVisibleMedia = (node) => {
                     if (!(node instanceof HTMLElement)) return false;
@@ -2386,8 +2559,97 @@ async function waitForChatGPTUploadPreview(page, fileNames) {
     return false;
 }
 
-export async function uploadChatGPTImages(page, imagePaths) {
+async function uploadChatGPTChunkedFiles(page, paths, selector, mimeForPath) {
     const fs = await import('node:fs');
+    const path = await import('node:path');
+    if (typeof page.evaluateOnce !== 'function') {
+        throw new CommandExecutionError('File upload fallback requires a browser backend with evaluateOnce support.');
+    }
+    if (paths.some(file => fs.default.statSync(file).size > 25 * 1024 * 1024)) {
+        return { ok: false, reason: 'Uploads over 25 MB require a current Browser Bridge extension with native file-input support' };
+    }
+    // Base64 can exceed the daemon's 1 MB request limit. Stage bounded,
+    // idempotent chunks on the pinned input, then assign files only once.
+    const chunkSize = 192 * 1024;
+    const files = paths.map(absPath => ({
+        name: path.default.basename(absPath),
+        mime: mimeForPath(absPath),
+        bytes: fs.default.readFileSync(absPath),
+    }));
+    let fallbackResult;
+    try {
+        await page.evaluate(`(() => {
+            const input = document.querySelector(${JSON.stringify(selector)});
+            if (!(input instanceof HTMLInputElement)) throw new Error('Pinned file input disappeared');
+            input.__opencliFileChunks = ${JSON.stringify(files.map(file => ({ name: file.name, mime: file.mime, count: Math.max(1, Math.ceil(file.bytes.length / chunkSize)), chunks: [] })))};
+            return true;
+        })()`);
+        for (let fileIndex = 0; fileIndex < files.length; fileIndex += 1) {
+            const bytes = files[fileIndex].bytes;
+            const count = Math.max(1, Math.ceil(bytes.length / chunkSize));
+            for (let index = 0; index < count; index += 1) {
+                const chunk = bytes.subarray(index * chunkSize, (index + 1) * chunkSize).toString('base64');
+                await page.evaluate(`(() => {
+                    const input = document.querySelector(${JSON.stringify(selector)});
+                    if (!input?.__opencliFileChunks) throw new Error('Pinned file input disappeared');
+                    input.__opencliFileChunks[${fileIndex}].chunks[${index}] = ${JSON.stringify(chunk)};
+                    return true;
+                })()`);
+            }
+        }
+        fallbackResult = requireObjectEvaluateResult(unwrapEvaluateResult(await page.evaluateOnce(`
+        (() => {
+            const input = document.querySelector(${JSON.stringify(selector)});
+            const files = input?.__opencliFileChunks;
+            if (!Array.isArray(files)) return { ok: false, reason: 'staged file data is missing' };
+            if (!(input instanceof HTMLInputElement)) {
+                return { ok: false, reason: 'file input not found' };
+            }
+
+            const dt = new DataTransfer();
+            for (const item of files) {
+                if (item.chunks.length !== item.count || Array.from({ length: item.count }, (_, index) => item.chunks[index]).some(chunk => typeof chunk !== 'string')) {
+                    return { ok: false, reason: 'staged file data is incomplete' };
+                }
+                const parts = item.chunks.map(chunk => {
+                    const binary = atob(chunk);
+                    return Uint8Array.from(binary, char => char.charCodeAt(0));
+                });
+                dt.items.add(new File(parts, item.name, { type: item.mime }));
+            }
+            input.files = dt.files;
+
+            const propsKey = Object.keys(input).find(key => key.startsWith('__reactProps$'));
+            if (propsKey && input[propsKey] && typeof input[propsKey].onChange === 'function') {
+                const nativeEvent = new Event('change', { bubbles: true });
+                input[propsKey].onChange({
+                    target: input,
+                    currentTarget: input,
+                    nativeEvent,
+                    preventDefault() {},
+                    stopPropagation() {},
+                    isDefaultPrevented() { return false; },
+                    isPropagationStopped() { return false; },
+                    persist() {},
+                });
+            } else {
+                input.dispatchEvent(new Event('input', { bubbles: true }));
+                input.dispatchEvent(new Event('change', { bubbles: true }));
+            }
+            return { ok: true };
+        })()
+    `)), 'chatgpt file upload fallback');
+    } finally {
+        await page.evaluate(`(() => {
+            const input = document.querySelector(${JSON.stringify(selector)});
+            if (input) delete input.__opencliFileChunks;
+            return true;
+        })()`);
+    }
+    return fallbackResult;
+}
+
+export async function uploadChatGPTImages(page, imagePaths) {
     const path = await import('node:path');
     const prepared = await prepareChatGPTImagePaths(imagePaths);
     if (!prepared.ok) return prepared;
@@ -2402,55 +2664,14 @@ export async function uploadChatGPTImages(page, imagePaths) {
             uploaded = true;
         } catch (err) {
             const msg = String(err?.message || err);
-            if (!msg.includes('Unknown action') && !msg.includes('not supported') && !msg.includes('Not allowed') && !msg.includes('No element found')) {
+            if (!msg.includes('Unknown action') && !msg.includes('not supported') && !msg.includes('Not allowed') && !msg.includes('No element found') && !msg.includes('fileChooserOpened not received')) {
                 throw err;
             }
         }
     }
 
     if (!uploaded) {
-        const files = absPaths.map(absPath => ({
-            name: path.default.basename(absPath),
-            mime: imageMimeFromPath(absPath),
-            base64: fs.default.readFileSync(absPath).toString('base64'),
-        }));
-        const fallbackResult = requireObjectEvaluateResult(unwrapEvaluateResult(await page.evaluate(`
-            (() => {
-                const files = ${JSON.stringify(files)};
-                const input = document.querySelector('input[type="file"]');
-                if (!(input instanceof HTMLInputElement)) {
-                    return { ok: false, reason: 'file input not found' };
-                }
-
-                const dt = new DataTransfer();
-                for (const item of files) {
-                    const binary = atob(item.base64);
-                    const bytes = new Uint8Array(binary.length);
-                    for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
-                    dt.items.add(new File([bytes], item.name, { type: item.mime }));
-                }
-                input.files = dt.files;
-
-                const propsKey = Object.keys(input).find(key => key.startsWith('__reactProps$'));
-                if (propsKey && input[propsKey] && typeof input[propsKey].onChange === 'function') {
-                    const nativeEvent = new Event('change', { bubbles: true });
-                    input[propsKey].onChange({
-                        target: input,
-                        currentTarget: input,
-                        nativeEvent,
-                        preventDefault() {},
-                        stopPropagation() {},
-                        isDefaultPrevented() { return false; },
-                        isPropagationStopped() { return false; },
-                        persist() {},
-                    });
-                } else {
-                    input.dispatchEvent(new Event('input', { bubbles: true }));
-                    input.dispatchEvent(new Event('change', { bubbles: true }));
-                }
-                return { ok: true };
-            })()
-        `)), 'chatgpt image upload fallback');
+        const fallbackResult = await uploadChatGPTChunkedFiles(page, absPaths, 'input[type="file"]', imageMimeFromPath);
         if (fallbackResult && !fallbackResult.ok) return fallbackResult;
     }
 
@@ -2458,6 +2679,115 @@ export async function uploadChatGPTImages(page, imagePaths) {
     if (!ready) return { ok: false, reason: 'image upload preview did not appear' };
 
     return { ok: true, files: absPaths };
+}
+
+const CHATGPT_ATTACHMENT_CARD_JS = `
+    const attachmentCard = (node, scope) => {
+        let card = node;
+        for (let current = node; current && current !== scope; current = current.parentElement) {
+            if (current.matches('[class~="group/composer-attachment"]')) return current;
+            if (current.getAttribute('role') === 'group') card = current;
+        }
+        return card;
+    };
+`;
+
+/** Attach documents to the active composer and verify new, ready attachment chips. */
+export async function uploadChatGPTFiles(page, filePaths) {
+    const path = await import('node:path');
+    const prepared = await prepareChatGPTFilePaths(filePaths);
+    if (!prepared.ok) return prepared;
+    const names = prepared.paths.map(file => path.default.basename(file));
+    if (new Set(names).size !== names.length) return { ok: false, reason: 'Attachments must have distinct filenames' };
+    const target = requireObjectEvaluateResult(unwrapEvaluateResult(await page.evaluate(`(() => {
+        ${buildComposerLocatorScript()}
+        const composer = findComposer();
+        const scope = composer?.closest('form');
+        if (!scope) return { ok: false, reason: 'active composer form not found' };
+        document.querySelectorAll('[data-opencli-file-input]').forEach(node => node.removeAttribute('data-opencli-file-input'));
+        // A portal input is allowed only when it is the sole eligible input on the page.
+        document.querySelectorAll('[data-opencli-file-scope]').forEach(node => node.removeAttribute('data-opencli-file-scope'));
+        scope.setAttribute('data-opencli-file-scope', '1');
+        const fileTypes = ${JSON.stringify(prepared.paths.map(file => ({ ext: path.default.extname(file).toLowerCase(), mime: mimeFromFilePath(file) })))};
+        const acceptsFiles = node => {
+            if (node.disabled || node.hasAttribute('capture') || (fileTypes.length > 1 && !node.multiple)) return false;
+            const accept = (node.getAttribute('accept') || '').toLowerCase().split(',').map(value => value.trim()).filter(Boolean);
+            return !accept.length || fileTypes.every(file => accept.some(type => type === '*/*' || type === file.ext || type === file.mime || type.endsWith('/*') && file.mime.startsWith(type.slice(0, -1))));
+        };
+        const local = Array.from(scope.querySelectorAll('input[type="file"]')).filter(acceptsFiles);
+        const inputs = local.length ? local : Array.from(document.querySelectorAll('input[type="file"]'))
+            .filter(node => acceptsFiles(node) && !node.closest('form, [role="dialog"], [data-project-home-sources-surface]'));
+        if (inputs.length !== 1) return { ok: false, reason: 'file input is missing or ambiguous' };
+        inputs[0].setAttribute('data-opencli-file-input', '1');
+        ${CHATGPT_ATTACHMENT_CARD_JS}
+        scope.querySelectorAll('[role="group"][aria-label], [data-composer-attachments] button[aria-label], [data-composer-attachments] [role="button"][aria-label]').forEach(node => attachmentCard(node, scope).setAttribute('data-opencli-existing-file', '1'));
+        return { ok: true };
+    })()`)), 'chatgpt file input targeting');
+    if (!target.ok) return target;
+    let uploaded = false;
+    if (typeof page.setFileInput === 'function') {
+        try {
+            await page.setFileInput(prepared.paths, '[data-opencli-file-input="1"]');
+            uploaded = true;
+        } catch (error) {
+            // These failures occur before native file assignment. Do not retry
+            // arbitrary transport failures that could have already uploaded.
+            if (!/Not allowed|not supported|Unknown action|fileChooserOpened not received/.test(String(error?.message || error))) throw error;
+        }
+    }
+    if (!uploaded) {
+        const fallbackResult = await uploadChatGPTChunkedFiles(page, prepared.paths, '[data-opencli-file-input="1"]', mimeFromFilePath);
+        if (fallbackResult && !fallbackResult.ok) return fallbackResult;
+    }
+
+    for (let attempt = 0; attempt < 30; attempt += 1) {
+        await page.sleep(1);
+        const ready = requireBooleanEvaluateResult(unwrapEvaluateResult(await page.evaluate(`(() => {
+            ${buildComposerLocatorScript()}
+            const scope = document.querySelector('[data-opencli-file-scope="1"]');
+            if (!scope || findComposer()?.closest('form') !== scope) return false;
+            ${CHATGPT_ATTACHMENT_CARD_JS}
+            const names = ${JSON.stringify(names)};
+            const chips = Array.from(scope.querySelectorAll('[role="group"][aria-label], [data-composer-attachments] button[aria-label], [data-composer-attachments] [role="button"][aria-label]')).filter(node => {
+                if (node.closest('[data-opencli-existing-file]') || node.closest('[hidden], [aria-hidden="true"]')) return false;
+                const card = attachmentCard(node, scope);
+                if (!isVisible(node) || card.matches('[aria-busy="true"]') || card.querySelector('[role="progressbar"], [aria-busy="true"], [role="alert"]')) return false;
+                for (let ancestor = node; ancestor; ancestor = ancestor.parentElement) {
+                    const style = getComputedStyle(ancestor);
+                    if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+                }
+                return true;
+            });
+            const assigned = new Map();
+            const matchesName = (label, name) => {
+                if (label === name) return true;
+                const dot = name.lastIndexOf('.');
+                const base = dot > 0 ? name.slice(0, dot) : name;
+                const ext = dot > 0 ? name.slice(dot) : '';
+                if (!label.startsWith(base) || !label.endsWith(ext)) return false;
+                const suffix = label.slice(base.length, ext ? -ext.length : undefined).trim();
+                return /^\\(\\d+\\)$/.test(suffix);
+            };
+            const assign = (nameIndex, seen) => {
+                const name = names[nameIndex];
+                const candidates = chips.filter(node => matchesName(node.getAttribute('aria-label') || '', name));
+                candidates.sort((a, b) => Number(b.getAttribute('aria-label') === name) - Number(a.getAttribute('aria-label') === name));
+                for (const node of candidates) {
+                    const card = attachmentCard(node, scope);
+                    if (seen.has(card)) continue;
+                    seen.add(card);
+                    if (!assigned.has(card) || assign(assigned.get(card), seen)) {
+                        assigned.set(card, nameIndex);
+                        return true;
+                    }
+                }
+                return false;
+            };
+            return names.every((_, index) => assign(index, new Set()));
+        })()`)), 'chatgpt file attachment readiness');
+        if (ready) return { ok: true, files: prepared.paths };
+    }
+    return { ok: false, reason: 'new ready attachment chips did not appear in the active composer; prompt was not sent' };
 }
 
 /**
@@ -2492,7 +2822,7 @@ export async function isGenerating(page) {
             // [data-message-author-role] nodes when articles are absent.
             // Bare 'Thinking' only counts inside the last turn — the composer
             // area shows 'Thinking' as an idle model label.
-            const turns = document.querySelectorAll('article[data-testid*="conversation-turn"]');
+            const turns = document.querySelectorAll('article[data-testid*="conversation-turn"], [data-chatgpt-search-unit-key]');
             const messages = turns.length ? turns : document.querySelectorAll('[data-message-author-role]');
             if (messages.length) scopes.push([messages[messages.length - 1], /正在思考|停止生成|Thinking/]);
             const composer = document.querySelector('#prompt-textarea, [aria-label="Chat with ChatGPT"]');
@@ -2663,6 +2993,10 @@ export async function getChatGPTVisibleImageUrls(page) {
  * Wait for new images to appear after sending a prompt.
  */
 export async function waitForChatGPTImages(page, beforeUrls, timeoutSeconds, convUrl) {
+    // Local draft IDs are replaced by persisted IDs after submission. Reloading
+    // one discards the active rendering surface instead of restoring the chat.
+    const hasStableConversation = convUrl && convUrl.includes('/c/')
+        && !/\/c\/local-chatgpt(?::|%3A)/i.test(convUrl);
     const beforeSet = new Set(beforeUrls);
     const pollIntervalSeconds = 3;
     const maxPolls = Math.max(1, Math.ceil(timeoutSeconds / pollIntervalSeconds));
@@ -2674,7 +3008,7 @@ export async function waitForChatGPTImages(page, beforeUrls, timeoutSeconds, con
         await page.sleep(i === 0 ? 3 : pollIntervalSeconds);
 
         let currentUrl = '';
-        if (convUrl && convUrl.includes('/c/')) {
+        if (hasStableConversation) {
             currentUrl = unwrapEvaluateResult(await page.evaluate('window.location.href').catch(() => ''));
             if (currentUrl && !isSameChatGPTConversation(currentUrl, convUrl)) {
                 await page.goto(convUrl);
@@ -2686,7 +3020,7 @@ export async function waitForChatGPTImages(page, beforeUrls, timeoutSeconds, con
         stillRendering = generating;
         if (generating) continue;
 
-        if (convUrl && convUrl.includes('/c/') && i > 0 && i % 5 === 0) {
+        if (hasStableConversation && i > 0 && i % 5 === 0) {
             const onConversation = !currentUrl || isSameChatGPTConversation(currentUrl, convUrl);
             if (onConversation) {
                 await page.goto(convUrl);
@@ -2741,7 +3075,7 @@ export async function getProjectList(page) {
     // Ensure sidebar is open
     const openSidebar = requireBooleanEvaluateResult(unwrapEvaluateResult(await page.evaluate(`(() => {
         const button = Array.from(document.querySelectorAll('button'))
-            .find((node) => /open sidebar/i.test(node.getAttribute('aria-label') || ''));
+            .find((node) => /^(?:open|show) sidebar$|^(?:打开|展开)(?:侧边栏|边栏)$/i.test(node.getAttribute('aria-label') || ''));
         if (button instanceof HTMLElement) {
             button.click();
             return true;
@@ -3095,7 +3429,7 @@ export async function uploadChatGPTProjectFiles(page, projectId, filePaths) {
                 break;
             } catch (err) {
                 const msg = String(err?.message || err);
-                if (!msg.includes('Unknown action') && !msg.includes('not supported') && !msg.includes('Not allowed') && !msg.includes('No element found')) {
+                if (!msg.includes('Unknown action') && !msg.includes('not supported') && !msg.includes('Not allowed') && !msg.includes('No element found') && !msg.includes('fileChooserOpened not received')) {
                     throw err;
                 }
             }

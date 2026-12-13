@@ -7,6 +7,7 @@ import { redactValue } from './redaction.js';
 import { pruneTraceArtifacts, traceExpiresAt, type TraceRetentionPolicyInput } from './retention.js';
 import { CliError, getErrorMessage } from '../errors.js';
 import { log } from '../logger.js';
+import { getOpenCliConfigDir } from '../config-paths.js';
 import { PKG_VERSION } from '../version.js';
 
 export interface ExportObservationOptions {
@@ -17,7 +18,7 @@ export interface ExportObservationOptions {
 }
 
 function baseOpenCliDir(): string {
-  return process.env.OPENCLI_CONFIG_DIR || path.join(os.homedir(), '.opencli');
+  return getOpenCliConfigDir();
 }
 
 function safeSegment(value: string | undefined): string {
