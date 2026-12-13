@@ -370,16 +370,24 @@ describe('chatgpt deep research result extraction', () => {
         )).toThrow(CommandExecutionError);
     });
 
-    it('typed-fails malformed source rows instead of silently dropping them', () => {
-        const payload = makeDeepResearchPayload();
-        const widget = JSON.parse(payload.mapping.report_node.message.metadata.chatgpt_sdk.widget_state);
-        widget.report_message.metadata.search_result_groups = [
-            { entries: [{ title: 'Source without URL' }] },
-        ];
-        payload.mapping.report_node.message.metadata.chatgpt_sdk.widget_state = JSON.stringify(widget);
+    it('keeps the completed report and valid sources when a source has no URL', () => {
+        const report = makeDeepResearchReport();
+        const payload = makeDeepResearchPayload(report);
+        const sdk = payload.mapping.report_node.message.metadata.chatgpt_sdk;
+        const widget = JSON.parse(sdk.widget_state);
+        widget.report_message.metadata.search_result_groups[0].entries.unshift({ title: 'Source without URL' });
+        sdk.widget_state = JSON.stringify(widget);
 
-        expect(() => __test__.extractDeepResearchFromConversationPayload(payload))
-            .toThrow(CommandExecutionError);
+        expect(__test__.extractDeepResearchFromConversationPayload(payload)).toMatchObject({
+            status: 'completed',
+            report,
+            sources: [
+                { title: 'Reference A', url: 'https://example.com/a' },
+                { title: 'Matched B', url: 'https://example.com/b' },
+                { title: '', url: 'https://example.com/c' },
+                { title: 'Reference D', url: 'https://example.com/d' },
+            ],
+        });
     });
 
     it('typed-fails malformed conversation payloads instead of treating them as empty reports', () => {
