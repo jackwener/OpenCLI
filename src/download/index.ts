@@ -247,8 +247,9 @@ export function exportCookiesToNetscape(
   ];
 
   for (const cookie of cookies) {
-    const domain = cookie.domain.startsWith('.') ? cookie.domain : `.${cookie.domain}`;
-    const includeSubdomains = 'TRUE';
+    // Chrome uses a leading dot for domain cookies; no dot means host-only.
+    const domain = cookie.domain;
+    const includeSubdomains = domain.startsWith('.') ? 'TRUE' : 'FALSE';
     const cookiePath = cookie.path || '/';
     const secure = cookie.secure ? 'TRUE' : 'FALSE';
     const expiry = typeof cookie.expirationDate === 'number' && cookie.expirationDate > 0
