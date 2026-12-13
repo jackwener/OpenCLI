@@ -10,12 +10,15 @@ vi.mock('@jackwener/opencli/download', () => ({
     formatCookieHeader: mockFormatCookieHeader,
 }));
 import { getRegistry } from '@jackwener/opencli/registry';
-import { ArgumentError, AuthRequiredError, CommandExecutionError, EmptyResultError } from '@jackwener/opencli/errors';
+import { ArgumentError, AuthRequiredError, CliError, CommandExecutionError, EmptyResultError } from '@jackwener/opencli/errors';
+import { JSDOM } from 'jsdom';
 import { __test__ } from './download.js';
 
 const {
     buildUserMediaUrl,
     buildUserByScreenNameUrl,
+    buildTweetDetailUrl,
+    parseTweetDetailMedia,
     parseUserMedia,
     classifyMediaUrl,
     requireLimit,
@@ -437,8 +440,207 @@ describe('twitter download helpers', () => {
         await expect(cmd.func(profilePage, { username: 'jack', limit: 1 }))
             .rejects.toBeInstanceOf(EmptyResultError);
 
-        const tweetPage = createPageMock([[]]);
+        const tweetPage = createPageMock([
+            { queryId: 'TD', features: {}, fieldToggles: {} },
+            {
+                ok: true,
+                payload: {
+                    data: {
+                        threaded_conversation_with_injections_v2: {
+                            instructions: [{
+                                entries: [{
+                                    content: {
+                                        itemContent: {
+                                            tweet_results: {
+                                                result: { rest_id: '123', legacy: {} },
+                                            },
+                                        },
+                                    },
+                                }],
+                            }],
+                        },
+                    },
+                },
+            },
+        ]);
         await expect(cmd.func(tweetPage, { 'tweet-url': 'https://x.com/jack/status/123' }))
             .rejects.toBeInstanceOf(EmptyResultError);
+        expect(tweetPage.wait).not.toHaveBeenCalled();
+    });
+
+    it('parses TweetDetail media only from focal tweet and chooses highest-bitrate MP4', () => {
+        const url = buildTweetDetailUrl({ queryId: 'TD1', features: { f: true }, fieldToggles: {} }, '999');
+        expect(url.startsWith('/i/api/graphql/TD1/TweetDetail?')).toBe(true);
+        expect(decodeURIComponent(url)).toContain('"focalTweetId":"999"');
+
+        const parsed = parseTweetDetailMedia({
+            data: {
+                threaded_conversation_with_injections_v2: {
+                    instructions: [{
+                        entries: [
+                            {
+                                content: {
+                                    itemContent: {
+                                        tweet_results: {
+                                            result: {
+                                                __typename: 'TweetWithVisibilityResults',
+                                                tweet: {
+                                                    rest_id: '999',
+                                                    legacy: {
+                                                        extended_entities: {
+                                                            media: [{
+                                                                type: 'video',
+                                                                media_url_https: 'https://pbs.twimg.com/ext_tw_video_thumb/999.jpg',
+                                                                video_info: {
+                                                                    variants: [
+                                                                        { content_type: 'application/x-mpegURL', url: 'https://video.twimg.com/999.m3u8' },
+                                                                        { content_type: 'video/mp4', bitrate: 632000, url: 'https://video.twimg.com/low.mp4' },
+                                                                        { content_type: 'video/mp4', bitrate: 2176000, url: 'https://video.twimg.com/high.mp4' },
+                                                                    ],
+                                                                },
+                                                            }],
+                                                        },
+                                                    },
+                                                },
+                                            },
+                                        },
+                                    },
+                                },
+                            },
+                            tweetEntry('1000', 'https://pbs.twimg.com/media/reply-should-be-ignored.jpg'),
+                        ],
+                    }],
+                },
+            },
+        }, '999');
+
+        expect(parsed).toEqual({
+            found: true,
+            items: [{ type: 'video', url: 'https://video.twimg.com/high.mp4', tweet_id: '999' }],
+        });
+    });
+
+    it('downloads single-tweet video via TweetDetail GraphQL and normalizes /video/1 URLs', async () => {
+        const cmd = getRegistry().get('twitter/download');
+        mockDownloadMedia.mockResolvedValueOnce([{ index: 1, type: 'video', status: 'success', size: '4 MB' }]);
+        const page = createPageMock([
+            { queryId: 'TDQ', features: {}, fieldToggles: {} },
+            {
+                ok: true,
+                payload: {
+                    data: {
+                        threaded_conversation_with_injections_v2: {
+                            instructions: [{
+                                entries: [{
+                                    content: {
+                                        itemContent: {
+                                            tweet_results: {
+                                                result: {
+                                                    rest_id: '2041362107428593944',
+                                                    legacy: {
+                                                        extended_entities: {
+                                                            media: [{
+                                                                type: 'video',
+                                                                media_url_https: 'https://pbs.twimg.com/thumb.jpg',
+                                                                video_info: {
+                                                                    variants: [
+                                                                        { content_type: 'video/mp4', bitrate: 2176000, url: 'https://video.twimg.com/ext_tw_video/hd.mp4' },
+                                                                    ],
+                                                                },
+                                                            }],
+                                                        },
+                                                    },
+                                                },
+                                            },
+                                        },
+                                    },
+                                }],
+                            }],
+                        },
+                    },
+                },
+            },
+        ]);
+
+        const rows = await cmd.func(page, {
+            'tweet-url': 'https://x.com/alice/status/2041362107428593944/video/1',
+            output: './downloads',
+        });
+
+        expect(page.goto).toHaveBeenCalledWith('https://x.com/alice/status/2041362107428593944');
+        expect(page.wait).not.toHaveBeenCalled();
+        expect(mockDownloadMedia).toHaveBeenCalledWith(
+            [{ type: 'video', url: 'https://video.twimg.com/ext_tw_video/hd.mp4', tweet_id: '2041362107428593944' }],
+            expect.objectContaining({ subdir: 'tweets', filenamePrefix: 'tweet' }),
+        );
+        expect(rows).toEqual([{
+            index: 1,
+            tweet_id: '2041362107428593944',
+            url: 'https://video.twimg.com/ext_tw_video/hd.mp4',
+            type: 'video',
+            status: 'success',
+            size: '4 MB',
+        }]);
+    });
+
+    it('surfaces auth and rate-limit errors from TweetDetail instead of silently falling back', async () => {
+        const cmd = getRegistry().get('twitter/download');
+        const authPage = createPageMock([
+            { queryId: 'TDQ', features: {}, fieldToggles: {} },
+            { ok: false, status: 401 },
+        ]);
+        await expect(cmd.func(authPage, { 'tweet-url': 'https://x.com/alice/status/123' }))
+            .rejects.toBeInstanceOf(AuthRequiredError);
+
+        const rateLimitedPage = createPageMock([
+            { queryId: 'TDQ', features: {}, fieldToggles: {} },
+            { ok: false, status: 429 },
+        ]);
+        const rateLimitErr = await cmd.func(rateLimitedPage, { 'tweet-url': 'https://x.com/alice/status/123' }).catch((err) => err);
+        expect(rateLimitErr).toBeInstanceOf(CliError);
+        expect(rateLimitErr.code).toBe('RATE_LIMITED');
+        expect(rateLimitedPage.wait).not.toHaveBeenCalled();
+    });
+
+    it('falls back to article-scoped DOM extraction, skips blob video URLs, and detects videoComponent', async () => {
+        const cmd = getRegistry().get('twitter/download');
+        const dom = new JSDOM(`
+            <article>
+                <a href="https://x.com/other/status/999">reply</a>
+                <img src="https://pbs.twimg.com/media/replyImg?format=jpg&name=small" />
+            </article>
+            <article>
+                <a href="https://x.com/alice/status/555">focal</a>
+                <img src="https://pbs.twimg.com/media/focalImg?format=jpg&name=small" />
+                <div data-testid="videoComponent">
+                    <video src="blob:https://x.com/abc-123"></video>
+                </div>
+            </article>
+        `, { url: 'https://x.com/alice/status/555' });
+
+        mockDownloadMedia.mockResolvedValueOnce([
+            { index: 1, type: 'image', status: 'success', size: '10 KB' },
+            { index: 2, type: 'video-tweet', status: 'success', size: '2 MB' },
+        ]);
+        const page = {
+            goto: vi.fn().mockResolvedValue(undefined),
+            wait: vi.fn().mockResolvedValue(undefined),
+            getCookies: vi.fn().mockResolvedValue([]), // no ct0 -> skip GraphQL, run DOM fallback
+            evaluate: vi.fn(async (script) => {
+                const fn = new Function('window', 'document', `return (${script});`);
+                return fn(dom.window, dom.window.document);
+            }),
+        };
+
+        await cmd.func(page, { 'tweet-url': 'https://x.com/alice/status/555/photo/1', output: './out' });
+
+        expect(page.wait).toHaveBeenCalledWith(3);
+        expect(mockDownloadMedia).toHaveBeenCalledWith(
+            [
+                { type: 'image', url: 'https://pbs.twimg.com/media/focalImg?format=jpg&name=large', tweet_id: '555' },
+                { type: 'video-tweet', url: 'https://x.com/alice/status/555', tweet_id: '555' },
+            ],
+            expect.objectContaining({ subdir: 'tweets' }),
+        );
     });
 });

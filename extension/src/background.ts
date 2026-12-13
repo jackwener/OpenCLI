@@ -10,10 +10,12 @@ declare const __OPENCLI_COMPAT_RANGE__: string;
 import { callChrome, describeChrome, ChromeApiError } from './chrome-api';
 import type { Command, Result } from './protocol';
 import { DAEMON_HOST, DAEMON_PORT, DAEMON_WS_URL, DAEMON_PING_URL } from './protocol';
-import { findIdleInteractiveGroup, idlePlaceholderUrl, parkIdleInteractiveTab, consumeIdlePlaceholder } from './idle-container';
+import { findIdleInteractiveWindow, idlePlaceholderUrl, parkIdleInteractiveTab, consumeIdlePlaceholder } from './idle-container';
 import * as executor from './cdp';
+import { sendDebuggerCommand } from './cdp';
 import * as identity from './identity';
 import { executeWithJournal } from './journal';
+import { cursorOverlayExpression, locatorWaitExpression } from './locator';
 
 let ws: WebSocket | null = null;
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -291,6 +293,13 @@ type WindowMode = 'foreground' | 'background';
 type BrowserSurface = 'browser' | 'adapter';
 type LeaseKind = 'owned' | 'bound';
 
+type BoundTabIdentity = {
+  tabId: number;
+  url: string;
+  title: string;
+  origin: string;
+};
+
 type TargetLease = {
   session: string;
   surface: BrowserSurface;
@@ -298,8 +307,11 @@ type TargetLease = {
   windowId: number;
   idleTimer: ReturnType<typeof setTimeout> | null;
   idleDeadlineAt: number;
+  lastActivityAt?: number;
   owned: boolean;
   preferredTabId: number | null;
+  /** Fail-closed snapshot for borrowed tabs (Codex claimTab: tabId+url+title). */
+  bindIdentity?: BoundTabIdentity;
   contextId: BrowserContextId;
   ownership: LeaseOwnership;
   lifecycle: LeaseLifecycle;
@@ -341,6 +353,7 @@ const interactiveGroupLedger = new Set<number>();
 
 type StoredLease = Omit<TargetLease, 'idleTimer' | 'idleDeadlineAt'> & {
   idleDeadlineAt: number;
+  lastActivityAt?: number;
   updatedAt: number;
 };
 
@@ -555,11 +568,13 @@ async function persistRuntimeState(): Promise<void> {
       windowId: session.windowId,
       owned: session.owned,
       preferredTabId: session.preferredTabId,
+      ...(session.bindIdentity ? { bindIdentity: session.bindIdentity } : {}),
       contextId: session.contextId,
       ownership: session.ownership,
       lifecycle: session.lifecycle,
       windowRole: session.windowRole,
       idleDeadlineAt: session.idleDeadlineAt,
+      ...(session.lastActivityAt !== undefined ? { lastActivityAt: session.lastActivityAt } : {}),
       updatedAt: Date.now(),
     };
   }
@@ -616,6 +631,7 @@ function resetWindowIdleTimer(leaseKey: string, remainingMs?: number): void {
   const session = automationSessions.get(leaseKey);
   if (!session) return;
   if (session.idleTimer) clearTimeout(session.idleTimer);
+  if (remainingMs === undefined) session.lastActivityAt = Date.now();
   const timeout = getIdleTimeout(leaseKey);
   if (timeout <= 0) {
     scheduleIdleAlarm(leaseKey, timeout);
@@ -684,6 +700,11 @@ function selectOwnedContainerGroupCandidate(candidates: OwnedContainerGroupCandi
     if (a.windowId !== b.windowId) return a.windowId - b.windowId;
     return a.id - b.id;
   })[0];
+}
+
+function getReservedIdleTabs(): Set<number> {
+  return new Set([...automationSessions.values()]
+    .flatMap(session => session.preferredTabId === null ? [] : [session.preferredTabId]));
 }
 
 function isMissingTabGroupError(err: unknown): boolean {
@@ -774,10 +795,15 @@ async function collectOwnedGroupCandidates(role: OwnedWindowRole): Promise<Owned
   // A persisted extension-owned placeholder is evidence across browser restarts;
   // group titles, colors, and restored numeric IDs are not.
   if (groupsById.size === 0) {
-    const reservedTabs = new Set([...automationSessions.values()]
-      .flatMap(session => session.preferredTabId === null ? [] : [session.preferredTabId]));
-    const idleGroup = await findIdleInteractiveGroup(reservedTabs);
-    if (idleGroup) groupsById.set(idleGroup.id, idleGroup);
+    const idleWindow = await findIdleInteractiveWindow(getReservedIdleTabs());
+    if (idleWindow && idleWindow.groupId !== null) {
+      try {
+        const idleGroup = await chrome.tabGroups.get(idleWindow.groupId);
+        if (idleGroup.windowId === idleWindow.windowId) groupsById.set(idleGroup.id, idleGroup);
+      } catch (err) {
+        if (!isMissingTabGroupError(err)) throw err;
+      }
+    }
   }
 
   const candidates = await Promise.all([...groupsById.values()].map(toOwnedContainerGroupCandidate));
@@ -940,7 +966,12 @@ async function ensureOwnedContainerGroupUnlocked(
       }
     } else {
       ownedContainers[role].groupId = null;
-      if (fallbackWindowId === null) ownedContainers[role].windowId = null;
+      if (fallbackWindowId === null) {
+        const idleWindow = role === 'interactive' && ids.length === 0
+          ? await findIdleInteractiveWindow(getReservedIdleTabs())
+          : null;
+        ownedContainers[role].windowId = idleWindow ? idleWindow.windowId : null;
+      }
     }
     return canonical;
   } catch (err) {
@@ -1000,6 +1031,14 @@ async function ensureOwnedContainerWindowUnlocked(
         };
       }
       if (role === 'interactive') {
+        const idleWindow = await findIdleInteractiveWindow(getReservedIdleTabs());
+        if (idleWindow && idleWindow.windowId === windowId) {
+          await focusOwnedWindowIfRequested(idleWindow.windowId, mode);
+          return {
+            windowId: idleWindow.windowId,
+            initialTabId: idleWindow.tabId,
+          };
+        }
         container.windowId = null;
         container.groupId = null;
       } else {
@@ -1022,6 +1061,20 @@ async function ensureOwnedContainerWindowUnlocked(
       windowId: existingGroup.windowId,
       initialTabId,
     };
+  }
+
+  if (role === 'interactive') {
+    const idleWindow = await findIdleInteractiveWindow(getReservedIdleTabs());
+    if (idleWindow) {
+      container.windowId = idleWindow.windowId;
+      container.groupId = idleWindow.groupId;
+      await focusOwnedWindowIfRequested(idleWindow.windowId, mode);
+      await persistRuntimeState();
+      return {
+        windowId: idleWindow.windowId,
+        initialTabId: idleWindow.tabId,
+      };
+    }
   }
 
   const startUrl = (initialUrl && isSafeNavigationUrl(initialUrl)) ? initialUrl : BLANK_PAGE;
@@ -1339,6 +1392,13 @@ async function handleCommand(cmd: Command): Promise<Result> {
       ) }));
     } catch (error) { return errorResult(cmd.id, error); }
   }
+  if (cmd.action === 'sessions') {
+    try {
+      return await handleListSessions(cmd);
+    } catch (error) {
+      return errorResult(cmd.id, error);
+    }
+  }
   const session = getSessionName(cmd.session);
   const surface = getCommandSurface(cmd);
   const leaseKey = getLeaseKey(session, surface);
@@ -1392,6 +1452,8 @@ async function handleCommand(cmd: Command): Promise<Result> {
         return await handleWaitDownload(cmd);
       case 'frames':
         return await handleFrames(cmd, leaseKey);
+      case 'interact':
+        return await handleInteract(cmd, leaseKey);
       default:
         return { id: cmd.id, ok: false, error: `Unknown action: ${cmd.action}` };
     }
@@ -1450,6 +1512,31 @@ function getUrlOrigin(url: string | undefined): string | null {
   }
 }
 
+/**
+ * Codex claimTab is fail-closed: tabId + title + url snapshot. After bind we
+ * allow same-origin navigation (the agent may click around) but refuse a
+ * recycled tab id that now points at a different origin.
+ */
+function boundIdentityMatches(tab: chrome.tabs.Tab, snap: BoundTabIdentity): boolean {
+  if (typeof tab.id === 'number' && tab.id !== snap.tabId) return false;
+  const liveOrigin = getUrlOrigin(tab.url) ?? '';
+  if (!snap.origin) return true;
+  if (!liveOrigin) return true;
+  return liveOrigin === snap.origin;
+}
+
+function assertBoundTabIdentity(leaseKey: string, session: TargetLease, tab: chrome.tabs.Tab): void {
+  if (!session.owned && session.bindIdentity && !boundIdentityMatches(tab, session.bindIdentity)) {
+    automationSessions.delete(leaseKey);
+    void persistRuntimeState();
+    throw new CommandFailure(
+      'bind_identity_mismatch',
+      `Bound tab for session "${session.session}" no longer matches the snapshot taken at bind (${session.bindIdentity.origin}).`,
+      'Focus the original tab and run "opencli browser bind" again.',
+    );
+  }
+}
+
 function enumerateCrossOriginFrames(tree: any): Array<{ index: number; frameId: string; url: string; name: string }> {
   const frames: Array<{ index: number; frameId: string; url: string; name: string }> = [];
 
@@ -1496,6 +1583,7 @@ function setLeaseSession(
     ...makeSession(leaseKey, session),
     idleTimer: null,
     idleDeadlineAt: timeout <= 0 ? 0 : Date.now() + timeout,
+    lastActivityAt: Date.now(),
   });
   void persistRuntimeState();
 }
@@ -1525,7 +1613,10 @@ async function resolveTab(tabId: number | undefined, leaseKey: string, initialUr
       const matchesSession = session
         ? (session.preferredTabId !== null ? session.preferredTabId === tabId : tab.windowId === session.windowId)
         : false;
-      if (isDebuggableUrl(tab.url) && matchesSession) return { tabId, tab };
+      if (isDebuggableUrl(tab.url) && matchesSession) {
+        if (session) assertBoundTabIdentity(leaseKey, session, tab);
+        return { tabId, tab };
+      }
       if (session && !session.owned) {
         throw new CommandFailure(
           matchesSession ? 'bound_tab_not_debuggable' : 'bound_tab_mismatch',
@@ -1570,7 +1661,10 @@ async function resolveTab(tabId: number | undefined, leaseKey: string, initialUr
     const session = existingSession;
     try {
       const preferredTab = await chrome.tabs.get(existingPreferredTabId);
-      if (isDebuggableUrl(preferredTab.url)) return { tabId: preferredTab.id!, tab: preferredTab };
+      if (isDebuggableUrl(preferredTab.url)) {
+        assertBoundTabIdentity(leaseKey, session, preferredTab);
+        return { tabId: preferredTab.id!, tab: preferredTab };
+      }
       if (!session.owned) {
         throw new CommandFailure(
           'bound_tab_not_debuggable',
@@ -1712,11 +1806,64 @@ function errorResult(id: string, err: unknown): Result {
   return { id, ok: false, error: message, ...(errorCode ? { errorCode } : {}) };
 }
 
+// Recheck the live debugger target instead of the identity cache. Never fall
+// back to another tab or create a lease while recovering a detached setup.
+async function settleAfterNavigation(cmd: Command, leaseKey: string, tabId: number, code: string): Promise<Result> {
+  const session = automationSessions.get(leaseKey);
+  const matchesLease = (tab: chrome.tabs.Tab) => {
+    if (!session || automationSessions.get(leaseKey) !== session || tab.windowId !== session.windowId
+      || !isDebuggableUrl(tab.url) || (session.preferredTabId !== null && session.preferredTabId !== tabId)) return false;
+    assertBoundTabIdentity(leaseKey, session, tab);
+    return true;
+  };
+  const initial = await chrome.tabs.get(tabId);
+  if (!matchesLease(initial)) throw new CommandFailure('stale_page', 'Navigation target is no longer available.');
+  const url = initial.url;
+  const run = () => executor.evaluateAsync(tabId, code, getSurfaceFromKey(leaseKey) === 'browser', commandCdpTimeoutMs(cmd));
+  let cancellation: Result | undefined;
+  const onDetach = (source: chrome.debugger.Debuggee, reason: string) => {
+    if (reason === 'canceled_by_user' && (source.tabId === tabId || source.targetId === cmd.page)) {
+      cancellation = { id: cmd.id, ok: false, errorCode: 'detached_mid_command', error: 'Debugger cancelled by the user.' };
+    }
+  };
+  const stillCurrent = async () => {
+    const [tab, targets] = await Promise.all([chrome.tabs.get(tabId), chrome.debugger.getTargets()]);
+    if (cancellation || !url || tab.url !== url || tab.pendingUrl || !matchesLease(tab)
+      || (cmd.deadlineAt != null && Date.now() >= cmd.deadlineAt)) return false;
+    return targets.some(t => t.type === 'page' && t.tabId === tabId && t.id === cmd.page);
+  };
+  chrome.debugger.onDetach.addListener(onDetach);
+  try {
+    const data = await run();
+    return cancellation ?? pageScopedResult(cmd.id, tabId, data);
+  } catch (err) {
+    // Cancellation takes precedence even if Chrome also reports a redirect.
+    if (cancellation) return cancellation;
+    const failure = errorResult(cmd.id, err);
+    if (failure.errorCode !== 'detached_mid_command') return failure;
+    try {
+      if (!await stillCurrent()) return cancellation ?? failure;
+      const data = await run();
+      if (await stillCurrent()) return { id: cmd.id, ok: true, data, page: cmd.page };
+    } catch {
+      // Keep the original non-retryable outcome. A fresh transport or page
+      // retry here could mask a lost target or turn this into an unbounded loop.
+    }
+    return cancellation ?? failure;
+  } finally {
+    chrome.debugger.onDetach.removeListener(onDetach);
+  }
+}
+
 async function handleExec(cmd: Command, leaseKey: string): Promise<Result> {
   if (!cmd.code) return { id: cmd.id, ok: false, error: 'Missing code' };
-  const cmdTabId = await resolveCommandTabId(cmd);
-  const tabId = await resolveTabId(cmdTabId, leaseKey);
   try {
+    const cmdTabId = await resolveCommandTabId(cmd);
+    if (cmd.navigationSettle === true) {
+      if (cmdTabId === undefined || cmd.frameIndex != null) throw new CommandFailure('stale_page', 'Expected the navigation target.');
+      return await settleAfterNavigation(cmd, leaseKey, cmdTabId, cmd.code);
+    }
+    const tabId = await resolveTabId(cmdTabId, leaseKey);
     const aggressive = getSurfaceFromKey(leaseKey) === 'browser';
     if (cmd.frameIndex != null) {
       const tree = await executor.getFrameTree(tabId);
@@ -1855,6 +2002,16 @@ async function handleNavigate(cmd: Command, leaseKey: string): Promise<Result> {
     } catch (moveErr) {
       console.warn(`[opencli] Failed to recover drifted tab: ${moveErr}`);
     }
+  }
+
+  if (postNavigationSession && !postNavigationSession.owned && postNavigationSession.bindIdentity && tab.id !== undefined) {
+    postNavigationSession.bindIdentity = {
+      tabId: tab.id,
+      url: tab.url ?? '',
+      title: tab.title ?? '',
+      origin: getUrlOrigin(tab.url) ?? '',
+    };
+    void persistRuntimeState();
   }
 
   return pageScopedResult(cmd.id, tabId, { title: tab.title, url: tab.url, timedOut });
@@ -2095,6 +2252,54 @@ function stripOpenCliFrameRoutingParams(params: Record<string, unknown>, stripFr
   return rest;
 }
 
+async function handleListSessions(cmd: Command): Promise<Result> {
+  await workerReady;
+  const entries = await Promise.all([...automationSessions.values()].map(async (lease) => {
+    const rawTabs: chrome.tabs.Tab[] = [];
+    if (lease.preferredTabId !== null) {
+      try {
+        rawTabs.push(await chrome.tabs.get(lease.preferredTabId));
+      } catch {
+        // Tab no longer exists; surface empty tab list cleanly.
+      }
+    } else {
+      try {
+        const winTabs = await chrome.tabs.query({ windowId: lease.windowId });
+        rawTabs.push(...winTabs.filter((t) => isDebuggableUrl(t.url)));
+      } catch {
+        // Window gone.
+      }
+    }
+    const tabs = await Promise.all(rawTabs.map(async (tab) => {
+      let page: string | undefined;
+      if (tab.id !== undefined) {
+        try { page = await identity.resolveTargetId(tab.id); } catch { /* skip */ }
+      }
+      return {
+        ...(page ? { page } : {}),
+        ...(tab.url !== undefined ? { url: tab.url } : {}),
+        ...(tab.title !== undefined ? { title: tab.title } : {}),
+        active: !!tab.active,
+      };
+    }));
+    return {
+      session: lease.session,
+      surface: lease.surface,
+      kind: lease.kind,
+      ownership: lease.ownership,
+      lifecycle: lease.lifecycle,
+      windowRole: lease.windowRole,
+      contextId: lease.contextId,
+      windowId: lease.windowId,
+      tabs,
+      lastActivityAt: lease.lastActivityAt ?? null,
+      idleDeadlineAt: lease.idleDeadlineAt > 0 ? lease.idleDeadlineAt : null,
+    };
+  }));
+  entries.sort((a, b) => a.surface.localeCompare(b.surface) || a.session.localeCompare(b.session));
+  return { id: cmd.id, ok: true, data: { sessions: entries } };
+}
+
 async function handleCloseWindow(cmd: Command, leaseKey: string): Promise<Result> {
   if (cmd.action === 'close-owned-tab') {
     return withLeaseMutation(async () => {
@@ -2233,8 +2438,24 @@ async function releaseLease(leaseKey: string, reason: string = 'released'): Prom
           const idleUrl = role === 'interactive'
             ? await parkIdleInteractiveTab(tabId, session.windowId) : null;
           const tab = await chrome.tabs.update(tabId, { url: idleUrl ?? BLANK_PAGE, active: true });
-          const group = await ensureOwnedContainerGroup(getOwnedWindowRole(leaseKey), session.windowId, [tab.id ?? tabId]);
-          if (group) session.windowId = group.windowId;
+          const parkedTabId = tab.id ?? tabId;
+          if (idleUrl !== null) {
+            const currentTab = tab.groupId !== undefined ? tab : await chrome.tabs.get(parkedTabId);
+            const activeGroupId =
+              currentTab.groupId !== undefined && currentTab.groupId !== chrome.tabGroups.TAB_GROUP_ID_NONE
+                ? currentTab.groupId
+                : null;
+            const dissolvedGroupId = activeGroupId ?? ownedContainers.interactive.groupId;
+            if (activeGroupId !== null) {
+              await chrome.tabs.ungroup(parkedTabId);
+            }
+            if (dissolvedGroupId !== null) interactiveGroupLedger.delete(dissolvedGroupId);
+            ownedContainers.interactive.groupId = null;
+            ownedContainers.interactive.windowId = currentTab.windowId ?? session.windowId;
+          } else {
+            const group = await ensureOwnedContainerGroup(role, session.windowId, [parkedTabId]);
+            if (group) session.windowId = group.windowId;
+          }
           console.log(`[opencli] Released owned tab lease ${tabId} as reusable placeholder (session=${session.session}, surface=${session.surface}, ${reason})`);
         } catch {
           await chrome.tabs.remove(tabId).catch(() => {});
@@ -2285,6 +2506,10 @@ async function reconcileTargetLeaseRegistry(): Promise<void> {
       if (stored.lifecycle === 'ephemeral' || stored.lifecycle === 'persistent' || stored.lifecycle === 'pinned') {
         setSessionOverride(leaseKey, { lifecycle: stored.lifecycle });
       }
+      if (stored.kind === 'bound' || stored.owned === false) {
+        const snap = stored.bindIdentity;
+        if (snap && !boundIdentityMatches(tab, snap)) continue;
+      }
       const session = makeSession(leaseKey, {
         session: typeof stored.session === 'string' ? stored.session : getSessionFromKey(leaseKey),
         surface: stored.surface === 'adapter' ? 'adapter' : getSurfaceFromKey(leaseKey),
@@ -2292,12 +2517,16 @@ async function reconcileTargetLeaseRegistry(): Promise<void> {
         windowId: tab.windowId,
         owned: stored.owned,
         preferredTabId: tabId,
+        ...(stored.bindIdentity ? { bindIdentity: stored.bindIdentity } : {}),
       });
       const timeout = getIdleTimeout(leaseKey);
       automationSessions.set(leaseKey, {
         ...session,
         idleTimer: null,
         idleDeadlineAt: stored.idleDeadlineAt,
+        lastActivityAt: typeof stored.lastActivityAt === 'number'
+          ? stored.lastActivityAt
+          : (typeof stored.updatedAt === 'number' ? stored.updatedAt : undefined),
       });
       if (session.owned) {
         const role = getOwnedWindowRole(leaseKey);
@@ -2362,6 +2591,12 @@ async function handleBind(cmd: Command, leaseKey: string): Promise<Result> {
     await executor.detach(current.preferredTabId).catch(() => {});
   }
 
+  const bindIdentity: BoundTabIdentity = {
+    tabId: boundTab.id,
+    url: boundTab.url ?? '',
+    title: boundTab.title ?? '',
+    origin: getUrlOrigin(boundTab.url) ?? '',
+  };
   setLeaseSession(leaseKey, {
     session: getSessionFromKey(leaseKey),
     surface: getSurfaceFromKey(leaseKey),
@@ -2369,6 +2604,7 @@ async function handleBind(cmd: Command, leaseKey: string): Promise<Result> {
     windowId: boundTab.windowId,
     owned: false,
     preferredTabId: boundTab.id,
+    bindIdentity,
   });
   resetWindowIdleTimer(leaseKey);
   console.log(`[opencli] Session ${getSessionFromKey(leaseKey)} explicitly bound to tab ${boundTab.id} (${boundTab.url})`);
@@ -2376,6 +2612,105 @@ async function handleBind(cmd: Command, leaseKey: string): Promise<Result> {
     url: boundTab.url,
     title: boundTab.title,
     session: getSessionFromKey(leaseKey),
+    identity: bindIdentity,
+  });
+}
+
+async function handleInteract(cmd: Command, leaseKey: string): Promise<Result> {
+  const locator = cmd.locator;
+  if (!locator || (!locator.css && !locator.role && !locator.name && !locator.label && !locator.text && !locator.testid)) {
+    return { id: cmd.id, ok: false, error: 'interact requires locator.css or a semantic locator field' };
+  }
+  const cmdTabId = await resolveCommandTabId(cmd);
+  const tabId = await resolveTabId(cmdTabId, leaseKey);
+  const cdpBudgetMs = commandCdpTimeoutMs(cmd);
+  const requestedTimeoutMs = typeof cmd.timeoutMs === 'number' && cmd.timeoutMs > 0 ? cmd.timeoutMs : 8_000;
+  const timeoutMs = cdpBudgetMs !== undefined ? Math.min(requestedTimeoutMs, cdpBudgetMs) : requestedTimeoutMs;
+  const waitExpr = locatorWaitExpression(locator, timeoutMs);
+  const aggressive = getSurfaceFromKey(leaseKey) === 'browser';
+  const waited = await executor.evaluateAsync(tabId, waitExpr, aggressive, timeoutMs + 2_000) as {
+    error?: { code?: string; message?: string; hint?: string };
+    matches_n?: number;
+    match_level?: string;
+    rect?: { x: number; y: number; w: number; h: number };
+    tag?: string;
+    visibilityState?: string;
+  };
+  if (waited?.error) {
+    return {
+      id: cmd.id,
+      ok: false,
+      error: waited.error.message ?? 'Locator failed',
+      errorCode: waited.error.code,
+      ...(waited.error.hint ? { errorHint: waited.error.hint } : {}),
+    };
+  }
+  const rect = waited?.rect;
+  if (!rect || typeof rect.x !== 'number' || typeof rect.y !== 'number') {
+    return { id: cmd.id, ok: false, error: 'Locator resolved without a clickable rect', errorCode: 'locator_timeout' };
+  }
+  const op = cmd.op === 'hover' || cmd.op === 'dblclick' || cmd.op === 'resolve' ? cmd.op : 'click';
+  if (op === 'resolve') {
+    return pageScopedResult(cmd.id, tabId, {
+      matches_n: 1,
+      match_level: waited.match_level ?? 'exact',
+      rect,
+      tag: waited.tag,
+    });
+  }
+  const isVisibleDocument = waited.visibilityState === 'visible';
+  if (!isVisibleDocument) {
+    if (!aggressive && op === 'click') {
+      const clicked = await executor.evaluateAsync(
+        tabId,
+        '(() => { const el = window.__resolved; if (!el || typeof el.click !== "function") return false; el.click(); return true; })()',
+        false,
+        2_000,
+      );
+      if (clicked) {
+        return pageScopedResult(cmd.id, tabId, {
+          clicked: true,
+          matches_n: 1,
+          match_level: waited.match_level ?? 'exact',
+          click_method: 'js',
+          rect,
+        });
+      }
+    }
+    return {
+      id: cmd.id,
+      ok: false,
+      errorCode: 'native_input_hidden',
+      error: 'Native input requires a visible browser page; input was not dispatched.',
+      errorHint: 'Select the target tab and restore/uncover its browser window, then retry.',
+    };
+  }
+  if (cmd.windowMode === 'foreground') {
+    await executor.evaluateAsync(tabId, cursorOverlayExpression(rect.x, rect.y), aggressive, 2_000).catch(() => undefined);
+  }
+  await executor.ensureAttached(tabId, aggressive);
+  const target = { tabId };
+  await sendDebuggerCommand(target, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: rect.x, y: rect.y });
+  if (op === 'hover') {
+    return pageScopedResult(cmd.id, tabId, {
+      hovered: true,
+      matches_n: 1,
+      match_level: waited.match_level ?? 'exact',
+      click_method: 'cdp',
+      rect,
+    });
+  }
+  const clicks = op === 'dblclick' ? 2 : 1;
+  for (let n = 1; n <= clicks; n++) {
+    await sendDebuggerCommand(target, 'Input.dispatchMouseEvent', { type: 'mousePressed', x: rect.x, y: rect.y, button: 'left', clickCount: n });
+    await sendDebuggerCommand(target, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x: rect.x, y: rect.y, button: 'left', clickCount: n });
+  }
+  return pageScopedResult(cmd.id, tabId, {
+    clicked: true,
+    matches_n: 1,
+    match_level: waited.match_level ?? 'exact',
+    click_method: 'cdp',
+    rect,
   });
 }
 
@@ -2385,6 +2720,9 @@ export const __test__ = {
   isTargetUrl,
   handleTabs,
   handleBind,
+  handleInteract,
+  boundIdentityMatches,
+  handleListSessions,
   resolveTabId,
   resetWindowIdleTimer,
   handleCommand,

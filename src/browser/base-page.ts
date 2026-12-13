@@ -37,6 +37,7 @@ import {
 import { TargetError, type TargetErrorCode } from './target-errors.js';
 import { CliError, CommandExecutionError } from '../errors.js';
 import { formatSnapshot } from '../snapshotFormatter.js';
+import { RENDERED_TEXT_JS } from './rendered-text.js';
 import { installVisualRefOverlayJs, removeVisualRefOverlayJs } from './visual-refs.js';
 import { cdpKeyPressEvents, keyModifierFlags } from './key-definitions.js';
 
@@ -1225,10 +1226,11 @@ export abstract class BasePage implements IPage {
     const maxDepth = Math.max(1, Math.min(Number(opts.maxDepth) || 50, 200));
     const code = `
       (async () => {
+        ${RENDERED_TEXT_JS}
         function buildTree(node, depth) {
           if (depth > ${maxDepth}) return '';
           const role = node.getAttribute?.('role') || node.tagName?.toLowerCase() || 'generic';
-          const name = node.getAttribute?.('aria-label') || node.getAttribute?.('alt') || node.textContent?.trim().slice(0, 80) || '';
+          const name = node.getAttribute?.('aria-label') || node.getAttribute?.('alt') || renderedText(node).slice(0, 80);
           const isInteractive = ['a', 'button', 'input', 'select', 'textarea'].includes(node.tagName?.toLowerCase()) || node.getAttribute?.('tabindex') != null;
 
           ${opts.interactive ? 'if (!isInteractive && !node.children?.length) return "";' : ''}
