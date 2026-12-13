@@ -59,7 +59,13 @@ and `COMMAND_EXEC` for missing or inconsistent tables.
 
 ## Add-to-cart confirmation
 
-`add-cart` supports both text and compact icon-only buttons. It clicks only one
+`--spec` prefers an exact label over a unique partial match. Use one option per
+dimension. If a dimension is unspecified, an existing selection or its sole
+enabled option is used. Run `--dry-run` to check the choices without clicking.
+Prices are blank when the selected price cannot be verified.
+
+`add-cart` recognizes text, accessible labels and compact cart icons. It
+never substitutes a purchase or checkout control. It clicks only one
 visible, enabled match and requires a new success message before reporting success.
 Missing or ambiguous buttons, additional required specifications, and unconfirmed
 outcomes return errors. For an unconfirmed outcome, check the cart before retrying
