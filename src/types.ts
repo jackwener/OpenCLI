@@ -86,6 +86,19 @@ export interface IPage {
   getCookies(opts?: { domain?: string; url?: string }): Promise<BrowserCookie[]>;
   snapshot(opts?: SnapshotOptions): Promise<any>;
   click(ref: string, opts?: { nth?: number; firstOnMulti?: boolean }): Promise<{ matches_n: number; match_level: 'exact' | 'stable' | 'reidentified'; click_method?: 'cdp' | 'js' | 'ax'; hit?: 'target' | 'ancestor' | 'other' | 'none'; retargeted?: boolean }>;
+  /**
+   * Wait for a unique locator on the extension debugger session, then click.
+   * Falls back to CLI-side find+click when the extension has no `interact` action.
+   */
+  locatorClick?(locator: {
+    css?: string;
+    role?: string;
+    name?: string;
+    label?: string;
+    text?: string;
+    testid?: string;
+    timeoutMs?: number;
+  }): Promise<{ matches_n: number; match_level: 'exact' | 'stable' | 'reidentified'; click_method?: 'cdp' | 'js' | 'ax' }>;
   dblClick?(ref: string, opts?: { nth?: number; firstOnMulti?: boolean }): Promise<{ matches_n: number; match_level: 'exact' | 'stable' | 'reidentified' }>;
   hover?(ref: string, opts?: { nth?: number; firstOnMulti?: boolean }): Promise<{ matches_n: number; match_level: 'exact' | 'stable' | 'reidentified' }>;
   focus?(ref: string, opts?: { nth?: number; firstOnMulti?: boolean }): Promise<{ focused: boolean; matches_n: number; match_level: 'exact' | 'stable' | 'reidentified' }>;
@@ -150,8 +163,8 @@ export interface IPage {
   frames?(): Promise<Array<{ index: number; frameId: string; url: string; name: string }>>;
   /** Evaluate JavaScript inside a cross-origin iframe identified by its frame index. */
   evaluateInFrame?(js: string, frameIndex: number): Promise<unknown>;
-  /** Click via CDP. A supplied guard runs after pointer movement and can abort before pressing. */
-  nativeClick?(x: number, y: number, beforePress?: () => Promise<void>): Promise<void>;
+  /** Click at native coordinates via CDP Input.dispatchMouseEvent. */
+  nativeClick?(x: number, y: number): Promise<void>;
   /** Type text via CDP Input.insertText. */
   nativeType?(text: string): Promise<void>;
   /** Press a key via CDP Input.dispatchKeyEvent. */

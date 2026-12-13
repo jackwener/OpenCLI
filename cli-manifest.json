@@ -12177,7 +12177,7 @@
         "type": "str",
         "default": null,
         "required": false,
-        "help": "Thinking level: standard or extended (omitted = leave unchanged)"
+        "help": "Thinking level: low, medium, high, standard or extended (omitted = leave unchanged)"
       }
     ],
     "columns": [
@@ -17952,7 +17952,9 @@
       "shop",
       "specs",
       "mainImages",
-      "detailImages"
+      "detailImages",
+      "totalImages",
+      "pageState"
     ],
     "type": "js",
     "modulePath": "jd/item.js",
@@ -34806,6 +34808,37 @@
   },
   {
     "site": "taobao",
+    "name": "sku",
+    "description": "淘宝商品规格、价格与库存",
+    "access": "read",
+    "domain": "item.taobao.com",
+    "strategy": "cookie",
+    "browser": true,
+    "args": [
+      {
+        "name": "id",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "商品 ID"
+      }
+    ],
+    "columns": [
+      "item_id",
+      "sku_id",
+      "spec",
+      "price",
+      "sub_price",
+      "stock",
+      "saleable"
+    ],
+    "type": "js",
+    "modulePath": "taobao/sku.js",
+    "sourceFile": "taobao/sku.js",
+    "navigateBefore": false
+  },
+  {
+    "site": "taobao",
     "name": "whoami",
     "description": "Show the current logged-in taobao account",
     "access": "read",
@@ -42498,7 +42531,8 @@
       "collects",
       "comments",
       "published_at",
-      "url"
+      "url",
+      "author_url"
     ],
     "type": "js",
     "modulePath": "xiaohongshu/search.js",

@@ -9,6 +9,7 @@
  * getCookies, screenshot, tabs, etc.
  */
 
+import { DEFAULT_BROWSER_FETCH_TIMEOUT_MS } from '../constants.js';
 import type { BrowserCookie, BrowserEvaluateFunction, FetchJsonOptions, IPage, ScreenshotOptions, SnapshotOptions, WaitOptions } from '../types.js';
 import { generateSnapshotJs, getFormStateJs } from './dom-snapshot.js';
 import { buildAxSnapshotFromTrees, findAxRefReplacement, type AxSnapshotTree, type BrowserRef } from './ax-snapshot.js';
@@ -37,6 +38,7 @@ import {
 import { TargetError, type TargetErrorCode } from './target-errors.js';
 import { CliError, CommandExecutionError } from '../errors.js';
 import { formatSnapshot } from '../snapshotFormatter.js';
+import { RENDERED_TEXT_JS } from './rendered-text.js';
 import { installVisualRefOverlayJs, removeVisualRefOverlayJs } from './visual-refs.js';
 import { cdpKeyPressEvents, keyModifierFlags } from './key-definitions.js';
 
@@ -211,7 +213,7 @@ export abstract class BasePage implements IPage {
       headers: opts.headers ?? {},
       body: opts.body,
       hasBody: opts.body !== undefined,
-      timeoutMs: opts.timeoutMs ?? 15_000,
+      timeoutMs: opts.timeoutMs ?? DEFAULT_BROWSER_FETCH_TIMEOUT_MS,
     };
 
     const result = await this.evaluateWithArgs(`
@@ -1225,10 +1227,11 @@ export abstract class BasePage implements IPage {
     const maxDepth = Math.max(1, Math.min(Number(opts.maxDepth) || 50, 200));
     const code = `
       (async () => {
+        ${RENDERED_TEXT_JS}
         function buildTree(node, depth) {
           if (depth > ${maxDepth}) return '';
           const role = node.getAttribute?.('role') || node.tagName?.toLowerCase() || 'generic';
-          const name = node.getAttribute?.('aria-label') || node.getAttribute?.('alt') || node.textContent?.trim().slice(0, 80) || '';
+          const name = node.getAttribute?.('aria-label') || node.getAttribute?.('alt') || renderedText(node).slice(0, 80);
           const isInteractive = ['a', 'button', 'input', 'select', 'textarea'].includes(node.tagName?.toLowerCase()) || node.getAttribute?.('tabindex') != null;
 
           ${opts.interactive ? 'if (!isInteractive && !node.children?.length) return "";' : ''}
@@ -1267,14 +1270,13 @@ export abstract class CDPBasePage extends BasePage {
     });
   }
 
-  async nativeClick(x: number, y: number, beforePress?: () => Promise<void>): Promise<void> {
+  async nativeClick(x: number, y: number): Promise<void> {
     await this.assertNativeInputVisible();
     await this.cdp('Input.dispatchMouseEvent', {
       type: 'mouseMoved',
       x,
       y,
     });
-    if (beforePress) await beforePress();
     await this.cdp('Input.dispatchMouseEvent', {
       type: 'mousePressed',
       x,

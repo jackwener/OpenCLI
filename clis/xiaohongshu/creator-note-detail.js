@@ -10,6 +10,7 @@
  */
 import { cli, Strategy } from '@jackwener/opencli/registry';
 import { CommandExecutionError, EmptyResultError } from '@jackwener/opencli/errors';
+import { creatorNoteId } from './note-helpers.js';
 const NOTE_DETAIL_DATETIME_RE = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/;
 const NOTE_DETAIL_METRICS = [
     { label: '曝光数', section: '基础数据' },
@@ -440,7 +441,8 @@ async function captureNoteDetailDomData(page) {
         return null;
     return result;
 }
-export async function fetchCreatorNoteDetailRows(page, noteId) {
+export async function fetchCreatorNoteDetailRows(page, input) {
+    const noteId = creatorNoteId(input);
     // Land on the dashboard root first so the React app boots before the
     // note-specific signed APIs fire. captureNoteDetailPayload then installs
     // the fetch+XHR hook and SPA-navigates to /statistics/note-detail under
@@ -471,8 +473,7 @@ cli({
     ],
     columns: ['section', 'metric', 'value', 'extra'],
     func: async (page, kwargs) => {
-        const noteId = kwargs['note-id'];
-        const rows = await fetchCreatorNoteDetailRows(page, noteId);
+        const rows = await fetchCreatorNoteDetailRows(page, kwargs['note-id']);
         const hasCoreMetric = rows.some((row) => row.section !== '笔记信息' && row.value);
         if (!hasCoreMetric) {
             throw new EmptyResultError('xiaohongshu creator-note-detail', 'No note detail data found. Check note_id and login status for creator.xiaohongshu.com.');

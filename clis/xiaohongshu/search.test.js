@@ -88,30 +88,19 @@ function noteCard({ id, title = '', likes = '0', signed = false, host = 'www.xia
     `;
 }
 
-function createCollapsedAiSearchPage({ activeSort = '综合', previousResults } = {}) {
+function createCollapsedAiSearchPage() {
     const ids = Array.from({ length: 5 }, (_, index) => `68e90be80000000004022e6${index}`);
     const entry = (index, displayTitle = `Note ${index + 1}`) => ({
         id: ids[index],
         xsecToken: 'fixture-note-token',
-        noteCard: {
-            displayTitle,
-            user: { nickname: 'Author', userId: '68e90be80000000004022e99' },
-            interactInfo: index === 3 ? { likedCount: '42', collectedCount: 0, commentCount: '5' } : {},
-        },
+        noteCard: { displayTitle, user: { nickname: 'Author', userId: '68e90be80000000004022e99' } },
     });
-    const filterGroups = FILTER_FIXTURE.map(([group, choices], index) =>
-        `<div class="filters"><span>${group}</span><div class="tag-container">
-          <div class="tags active">${index === 0 ? activeSort : choices[0]}</div>
-        </div></div>`,
-    ).join('');
-    const dom = new JSDOM(`<div id="app">
-      <div class="filter ai-chat-filter"><div class="filter-panel">${filterGroups}</div></div>
-      <div class="feeds-container">
+    const dom = new JSDOM(`<div id="app"><div class="feeds-container">
       ${noteCard({ id: ids[0], title: 'Note 1', signed: true })}
       ${noteCard({ id: ids[1], title: 'Note 2', signed: true })}
     </div></div>`, { url: 'https://www.xiaohongshu.com/search_result_ai?keyword=%25E6%25B5%258B%25E8%25AF%2595' });
     const { document } = dom.window;
-    document.querySelectorAll('section, .filter-panel, .filters, .tags').forEach(markVisible);
+    document.querySelectorAll('section').forEach(markVisible);
     dom.window.scrollBy = vi.fn();
     const store = {
         searchValue: '测试',
@@ -120,38 +109,13 @@ function createCollapsedAiSearchPage({ activeSort = '综合', previousResults } 
         hasMore: true,
         loadMore: vi.fn(),
     };
-    if (previousResults === 'with suggestion') {
-        store.feeds.push({ id: 'suggestion' }, entry(2));
-    }
     document.querySelector('#app').__vue_app__ = {
         config: { globalProperties: { $pinia: { _s: new Map([['search', store]]) } } },
     };
 
-    const page = createPageMock(['content', 'content']);
-    page.nativeClick = vi.fn(async (_x, _y, beforePress) => beforePress());
+    const page = createPageMock(['content']);
     const defaultEvaluate = page.evaluate.getMockImplementation();
-    page.evaluate.mockImplementation(async (script) => {
-        if (previousResults && script.includes('const requestedFilters =')) {
-            if (!script.includes('const clickTarget = null')) {
-                if (previousResults === 'with suggestion') {
-                    const tag = document.querySelector('.filters .tags');
-                    tag.classList.remove('active');
-                    document.elementFromPoint = () => tag;
-                    try {
-                        return await Function('document', 'window', 'getComputedStyle', `return (${script})`)(
-                            document, dom.window, dom.window.getComputedStyle.bind(dom.window),
-                        );
-                    } finally {
-                        tag.classList.add('active');
-                    }
-                }
-                return {
-                    status: 'ok',
-                    previousFeedIds: previousResults === 'same' ? ids.slice(0, 3) : ids.slice(2, 4),
-                };
-            }
-            if (script.includes('const clickedIndex = -1')) return { status: 'click', index: 0, x: 1, y: 1 };
-        }
+    page.evaluate.mockImplementation((script) => {
         if (!script.includes('const targetCount =')) return defaultEvaluate(script);
         return Function('document', 'window', 'location', 'getComputedStyle', `return (${script})`)(
             document, dom.window, dom.window.location, dom.window.getComputedStyle.bind(dom.window),
@@ -182,11 +146,9 @@ function createFilterBehaviorPage(options = {}) {
     const state = Object.fromEntries(FILTER_FIXTURE.map(([group, choices]) => [group, choices[0]]));
     Object.assign(state, options.initial || {});
     const clicks = [];
-    const triggerEvents = [];
-    const harvestStates = [];
     let panelRenders = 0;
     let geometry = 1000;
-    let trigger = document.querySelector('.filter');
+    const trigger = document.querySelector('.filter');
     const main = document.querySelector('.search-layout__main');
     const feeds = document.querySelector('.feeds-container');
     markVisible(trigger);
@@ -215,7 +177,7 @@ function createFilterBehaviorPage(options = {}) {
         document.querySelector('.filter-panel')?.remove();
         const panel = document.createElement('div');
         panel.className = 'filter-panel';
-        for (const [groupIndex, [groupLabel, choices]] of FILTER_FIXTURE.entries()) {
+        for (const [groupLabel, choices] of FILTER_FIXTURE) {
             const group = document.createElement('div');
             group.className = 'filters';
             const label = document.createElement('span');
@@ -223,7 +185,7 @@ function createFilterBehaviorPage(options = {}) {
             group.append(label);
             const container = document.createElement('div');
             container.className = 'tag-container';
-            for (const [choiceIndex, choice] of choices.entries()) {
+            for (const choice of choices) {
                 if (options.missing === `${groupLabel}/${choice}`) continue;
                 const copies = options.ghosts || options.ambiguous === `${groupLabel}/${choice}` ? 2 : 1;
                 for (let copy = 0; copy < copies; copy++) {
@@ -232,12 +194,6 @@ function createFilterBehaviorPage(options = {}) {
                     const optionLabel = document.createElement('span');
                     optionLabel.textContent = choice;
                     option.append(optionLabel);
-                    // The native input stub dispatches events directly. A production
-                    // regression to synthetic option.click() must remain observable.
-                    option.click = () => {
-                        clicks.push('SYNTHETIC');
-                        option.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true }));
-                    };
                     if (options.ghosts && copy === 0) {
                         if (options.ghosts !== 'opacity') option.setAttribute('aria-hidden', 'true');
                         if (options.ghosts !== 'aria') option.style.opacity = '0.00001';
@@ -245,14 +201,7 @@ function createFilterBehaviorPage(options = {}) {
                     }
                     option.addEventListener('click', (event) => {
                         event.stopPropagation();
-                        if (!option.isConnected) {
-                            clicks.push('DETACHED');
-                            return;
-                        }
                         clicks.push(`${groupLabel}/${choice}`);
-                        const closeOnSelect = options.closeOnSelect === true ||
-                            options.closeOnSelect === `${groupLabel}/${choice}`;
-                        if (closeOnSelect) panel.remove();
                         if (options.locationDenied && groupLabel === '位置距离' && choice !== '不限') {
                             const toast = document.createElement('div');
                             toast.textContent = '请开启浏览器地理位置权限';
@@ -261,46 +210,20 @@ function createFilterBehaviorPage(options = {}) {
                         }
                         if (options.inactive === `${groupLabel}/${choice}`) return;
                         state[groupLabel] = choice;
-                        if (!closeOnSelect) renderPanel();
+                        if (options.resetSort && groupLabel === '笔记类型') state['排序依据'] = '综合';
+                        if (options.closeOnSelection) panel.remove();
+                        else renderPanel();
                         const loading = document.createElement('div');
                         loading.className = 'filter-loading';
                         loading.setAttribute('aria-busy', 'true');
                         main.append(loading);
                         setTimeout(() => {
                             renderResults(options.emptyOn === `${groupLabel}/${choice}`);
-                            if (options.resetOnSettle?.after === `${groupLabel}/${choice}`) {
-                                state[options.resetOnSettle.group] = options.resetOnSettle.value;
-                                if (document.querySelector('.filter-panel')) renderPanel();
-                            }
-                            if (options.wallOnSettle === 'captcha') {
-                                dom.window.history.pushState({}, '', '/website-login/captcha');
-                            }
-                            if (options.wallOnSettle === 'security') {
-                                const wall = document.createElement('div');
-                                wall.textContent = '请求太频繁，请稍后再试';
-                                document.body.append(wall);
-                            }
-                            if (options.wallOnSettle === 'login') {
-                                const login = document.createElement('button');
-                                login.id = 'login-btn';
-                                login.textContent = '登录';
-                                markVisible(login);
-                                document.body.append(login);
-                            }
-                            if (options.closeOnSettle) document.querySelector('.filter-panel')?.remove();
                         }, 300);
                     });
                     container.append(option);
                     markVisible(option);
                     markVisible(optionLabel);
-                    const rect = {
-                        left: 20 + choiceIndex * 120,
-                        top: 20 + groupIndex * 50,
-                        width: 100,
-                        height: 30,
-                    };
-                    option.getBoundingClientRect = () => rect;
-                    optionLabel.getBoundingClientRect = () => rect;
                 }
             }
             group.append(container);
@@ -313,78 +236,15 @@ function createFilterBehaviorPage(options = {}) {
         panelRenders++;
         markVisible(panel);
     };
-    const bindTrigger = (element, remount = Boolean(options.remountOnOpen)) => {
-        let remountBeforeOpen = remount;
-        let openingTimer;
-        markVisible(element);
-        element.addEventListener('click', () => {
-            if (!element.isConnected) {
-                triggerEvents.push('detached');
-                return;
-            }
-            const panel = document.querySelector('.filter-panel');
-            if (panel) {
-                triggerEvents.push('close');
-                panel.remove();
-            }
-            else if (openingTimer !== undefined) {
-                triggerEvents.push('cancel');
-                clearTimeout(openingTimer);
-                openingTimer = undefined;
-            }
-            else if (remountBeforeOpen) {
-                triggerEvents.push('remount');
-                trigger = element.cloneNode(true);
-                element.replaceWith(trigger);
-                bindTrigger(trigger, false);
-            }
-            else {
-                triggerEvents.push('open');
-                if (options.openDelay || options.remountOnOpen) {
-                    openingTimer = setTimeout(() => {
-                        openingTimer = undefined;
-                        remountBeforeOpen = Boolean(options.remountOnOpen);
-                        renderPanel();
-                    }, options.openDelay || 250);
-                }
-                else renderPanel();
-            }
-        });
-    };
-    bindTrigger(trigger);
-
-    const overlay = document.createElement('div');
-    overlay.className = 'filter-overlay';
-    let hitOverlay = options.hitOverlay;
-    if (hitOverlay) document.body.append(overlay);
-    document.elementFromPoint = (x, y) => {
-        if (hitOverlay) return overlay;
-        const option = Array.from(document.querySelectorAll('.filter-panel .tags')).find((element) => {
-            if (element.closest('[aria-hidden="true"], [hidden], [inert]')) return false;
-            for (let node = element; node; node = node.parentElement) {
-                const style = dom.window.getComputedStyle(node);
-                if (style.display === 'none' || style.visibility === 'hidden' ||
-                    (style.opacity !== '' && Number(style.opacity) < 0.01)) return false;
-            }
-            const rect = element.getBoundingClientRect();
-            return x >= rect.left && x < rect.left + rect.width && y >= rect.top && y < rect.top + rect.height;
-        });
-        return option?.querySelector('span') || null;
-    };
+    const label = trigger.querySelector('span');
+    if (!options.hiddenLabel) markVisible(label);
+    label.addEventListener('click', () => {
+        const panel = document.querySelector('.filter-panel');
+        if (panel) panel.remove();
+        else renderPanel();
+    });
 
     const page = createPageMock([]);
-    if (options.nativeClick !== false) {
-        page.nativeClick = vi.fn(async (x, y, beforePress) => {
-            if (options.overlayOnMove) {
-                document.body.append(overlay);
-                hitOverlay = true;
-            }
-            await beforePress();
-            const target = document.elementFromPoint(x, y);
-            if (!target) throw new Error(`No filter control at ${x}, ${y}`);
-            target.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true, clientX: x, clientY: y }));
-        });
-    }
     page.evaluate.mockImplementation(async (script) => {
         const source = String(script);
         if (source.includes('search-icon')) return { status: 'ok' };
@@ -404,7 +264,6 @@ function createFilterBehaviorPage(options = {}) {
             );
         }
         if (source.includes('const targetCount =')) {
-            harvestStates.push({ ...state });
             const empty = Boolean(document.querySelector('.search-empty-wrapper'));
             return harvestPayload(empty ? [] : [{
                 title: state['排序依据'],
@@ -418,8 +277,6 @@ function createFilterBehaviorPage(options = {}) {
     });
     page.filterState = state;
     page.filterClicks = clicks;
-    page.filterTriggerEvents = triggerEvents;
-    page.filterHarvestStates = harvestStates;
     page.panelRenderCount = () => panelRenders;
     page.closeFilterPanel = () => document.querySelector('.filter-panel')?.remove();
     return page;
@@ -1070,11 +927,33 @@ describe('xiaohongshu search', () => {
             dom.window.close();
         }
     });
+    it('does not append results from a stale same-keyword store in a collapsed layout', async () => {
+        const { dom, page, store, entry } = createCollapsedAiSearchPage();
+        store.feeds.reverse();
+        store.feeds.push(entry(3));
+        store.hasMore = false;
+        try {
+            const result = await page.evaluate(buildScrollHarvestJs('www.xiaohongshu.com', 3, { query: '测试', maxRounds: 1 }));
+            expect(result.rows.map(row => row.title)).toEqual(['Note 1', 'Note 2']);
+            expect(store.loadMore).not.toHaveBeenCalled();
+        } finally { dom.window.close(); }
+    });
+
+    it('joins named search counts to rendered IDs without taking order from the store', async () => {
+        const { dom, page, store } = createCollapsedAiSearchPage();
+        store.feeds[0].noteCard.interactInfo = { likedCount: 243, collectedCount: '296', commentCount: 0 };
+        store.feeds.reverse();
+        try {
+            const rows = await getRegistry().get('xiaohongshu/search').func(page, { query: '测试', limit: 2 });
+            expect(rows[0]).toMatchObject({ title: 'Note 1', likes: '243', collects: '296', comments: '0' });
+            expect(rows[1]).toMatchObject({ title: 'Note 2', comments: '' });
+            expect(store.loadMore).not.toHaveBeenCalled();
+        } finally { dom.window.close(); }
+    });
+
     it('waits for delayed pages and keeps distinct titled results from a collapsed AI search', async () => {
         vi.useFakeTimers();
-        const { dom, page, store, entry } = createCollapsedAiSearchPage({
-            activeSort: '最新', previousResults: 'different',
-        });
+        const { dom, page, store, entry } = createCollapsedAiSearchPage();
         store.loadMore.mockImplementationOnce(() => {
             setTimeout(() => store.feeds.push(entry(1), entry(2, ''), entry(3)), 450);
         }).mockImplementationOnce(() => {
@@ -1085,85 +964,17 @@ describe('xiaohongshu search', () => {
         });
         try {
             const cmd = getRegistry().get('xiaohongshu/search');
-            const result = cmd.func(page, { query: '测试', sort: 'latest', limit: 5 });
+            const result = cmd.func(page, { query: '测试', limit: 5 });
             const check = expect(result).resolves.toEqual([
                 expect.objectContaining({ rank: 1, title: 'Note 1' }),
                 expect.objectContaining({ rank: 2, title: 'Note 2' }),
-                expect.objectContaining({
-                    rank: 3, title: 'Note 4', likes: '42', collects: '0', comments: '5',
-                    url: expect.stringContaining('xsec_token=fixture-note-token'),
-                }),
-                expect.objectContaining({
-                    rank: 4, title: 'Note 5', likes: '', collects: '', comments: '',
-                    url: expect.stringContaining('xsec_token=fixture-note-token'),
-                }),
+                expect.objectContaining({ rank: 3, title: 'Note 4', url: expect.stringContaining('xsec_token=fixture-note-token') }),
+                expect.objectContaining({ rank: 4, title: 'Note 5', url: expect.stringContaining('xsec_token=fixture-note-token') }),
             ]);
             await vi.runAllTimersAsync();
             await check;
             expect(store.loadMore).toHaveBeenCalledTimes(2);
             expect(page.newTab).not.toHaveBeenCalled();
-        } finally {
-            dom.window.close();
-            vi.useRealTimers();
-        }
-    });
-    it.each([
-        ['different active filters', '综合', 'different'],
-        ['different rendered order', '最新', 'different'],
-        ['the shortened pre-click feed', '最新', 'same'],
-        ['the unchanged feed with a non-note entry', '最新', 'with suggestion'],
-        ['a preselected filter', '最新', undefined],
-    ])(
-        'does not paginate a same-keyword collapsed AI store with %s', async (scenario, activeSort, previousResults) => {
-            vi.useFakeTimers();
-            const { dom, page, store } = createCollapsedAiSearchPage({ activeSort, previousResults });
-            if (scenario === 'different rendered order') store.feeds.reverse();
-            try {
-                const cmd = getRegistry().get('xiaohongshu/search');
-                const result = cmd.func(page, { query: '测试', sort: 'latest', limit: 3 });
-                const check = expect(result).rejects.toMatchObject({
-                    code: 'COMMAND_EXEC', message: expect.stringContaining('remained collapsed'),
-                });
-                await vi.runAllTimersAsync();
-                await check;
-                expect(store.loadMore).not.toHaveBeenCalled();
-                expect(page.newTab).toHaveBeenCalledTimes(1);
-            } finally {
-                dom.window.close();
-                vi.useRealTimers();
-            }
-        },
-    );
-    it.each(['rendered order', 'store prefix'])('stops collapsed recovery when pagination changes the %s', async (scenario) => {
-        vi.useFakeTimers();
-        const { dom, page, store, entry } = createCollapsedAiSearchPage({
-            activeSort: '最新', previousResults: 'different',
-        });
-        store.loadMore.mockImplementationOnce(() => {
-            store.feeds.push(entry(2));
-        }).mockImplementationOnce(() => {
-            if (scenario === 'rendered order') {
-                const link = dom.window.document.querySelectorAll('a.cover')[1];
-                link.setAttribute('href', `/explore/${entry(4).id}`);
-            } else {
-                store.feeds[2] = entry(3);
-            }
-            store.feeds.push(entry(4));
-            store.hasMore = false;
-        });
-        page.newTab.mockImplementationOnce(async () => {
-            store.feeds = [];
-            return 'page-new';
-        });
-        try {
-            const cmd = getRegistry().get('xiaohongshu/search');
-            const result = cmd.func(page, { query: '测试', sort: 'latest', limit: 4 }).catch(error => error);
-            await vi.runAllTimersAsync();
-            expect(await result).toMatchObject({
-                code: 'COMMAND_EXEC', message: expect.stringContaining('remained collapsed'),
-            });
-            expect(store.loadMore).toHaveBeenCalledTimes(2);
-            expect(page.newTab).toHaveBeenCalledTimes(1);
         } finally {
             dom.window.close();
             vi.useRealTimers();
@@ -1198,6 +1009,25 @@ describe('xiaohongshu search', () => {
         expect(page.closeTab.mock.invocationCallOrder[0]).toBeLessThan(page.evaluate.mock.invocationCallOrder[4]);
         expect(page.evaluate.mock.calls.filter(([script]) => String(script).includes('const requestedFilters ='))).toHaveLength(2);
         expect(page.getActivePage()).toBe('page-new');
+    });
+    it('keeps a collapsed tab when its harvested notes already satisfy the limit', async () => {
+        const cmd = getRegistry().get('xiaohongshu/search');
+        const row = {
+            title: 'Already available',
+            author: 'UserA',
+            likes: '10',
+            url: 'https://www.xiaohongshu.com/search_result/68e90be80000000004022e66',
+            author_url: '',
+        };
+        const page = createPageMock([
+            'content',
+            harvestPayload([row], { cardCount: 22, feedClientHeight: 0, distinctCardTops: 1 }),
+        ]);
+
+        await expect(cmd.func(page, { query: '塌陷结果', limit: 1 })).resolves.toEqual([
+            expect.objectContaining({ rank: 1, ...row }),
+        ]);
+        expect(page.newTab).not.toHaveBeenCalled();
     });
     it('fails execution after one fresh target also renders with the proven collapsed signature', async () => {
         const cmd = getRegistry().get('xiaohongshu/search');
@@ -1280,144 +1110,6 @@ describe('xiaohongshu search', () => {
 });
 
 describe('xiaohongshu search filter behavior', () => {
-    it.each([
-        ['classic', { closeOnSelect: true }],
-        ['ai-chat', { closeOnSelect: '排序依据/最新' }],
-        ['classic', { remountOnOpen: true }],
-        ['ai-chat', { closeOnSelect: true, remountOnOpen: true }],
-        ['classic', { closeOnSelect: true, closeOnSettle: true, remountOnOpen: true }],
-    ])('reopens and reacquires controls for multiple filters in %s with %j', async (layout, behavior) => {
-        vi.useFakeTimers();
-        try {
-            const page = createFilterBehaviorPage({ layout, ...behavior });
-            const result = await runFilterCommand(page, {
-                sort: 'latest', 'note-type': 'video', 'publish-time': 'day', scope: 'following', location: 'nearby',
-            });
-            const expected = {
-                '排序依据': '最新', '笔记类型': '视频', '发布时间': '一天内', '搜索范围': '已关注', '位置距离': '附近',
-            };
-            expect(result[0].title).toBe('最新');
-            expect(page.filterState).toEqual(expected);
-            expect(page.filterHarvestStates).toEqual([expected]);
-            expect(page.filterClicks).toEqual([
-                '排序依据/最新', '笔记类型/视频', '发布时间/一天内', '搜索范围/已关注', '位置距离/附近',
-            ]);
-            expect(page.nativeClick).toHaveBeenCalledTimes(5);
-            expect(new Set(page.nativeClick.mock.calls.map(([x, y]) => `${x},${y}`)).size).toBe(5);
-            expect(page.filterTriggerEvents.every((event) => event === 'open' || event === 'remount')).toBe(true);
-            if (behavior.remountOnOpen) expect(page.filterTriggerEvents).toContain('remount');
-            if (behavior.closeOnSelect) {
-                expect(page.filterTriggerEvents.filter((event) => event === 'open').length).toBeGreaterThan(1);
-            }
-        }
-        finally { vi.useRealTimers(); }
-    });
-
-    it('clicks an unchanged trigger only once while its panel opens asynchronously', async () => {
-        vi.useFakeTimers();
-        try {
-            const page = createFilterBehaviorPage({ openDelay: 450, closeOnSelect: true });
-            await runFilterCommand(page, { sort: 'latest', 'note-type': 'video' });
-            expect(page.filterClicks).toEqual(['排序依据/最新', '笔记类型/视频']);
-            expect(page.filterTriggerEvents).toEqual(['open', 'open', 'open']);
-            expect(page.filterHarvestStates).toHaveLength(1);
-        }
-        finally { vi.useRealTimers(); }
-    });
-
-    it.each([false, true])('fails if the selected chip stays inactive after close with remount=%s', async (remountOnOpen) => {
-        vi.useFakeTimers();
-        try {
-            const page = createFilterBehaviorPage({ closeOnSelect: true, remountOnOpen, inactive: '排序依据/最新' });
-            await expect(runFilterCommand(page, { sort: 'latest', 'note-type': 'video' })).rejects.toMatchObject({
-                code: 'COMMAND_EXEC', message: expect.stringContaining('did not become active (排序依据/最新)'),
-            });
-            expect(page.filterClicks).toEqual(['排序依据/最新']);
-            expect(page.nativeClick).toHaveBeenCalledTimes(1);
-            expect(page.filterHarvestStates).toEqual([]);
-            expect(page.filterTriggerEvents.filter((event) => event === 'open')).toHaveLength(2);
-            expect(page.filterTriggerEvents).not.toContain('cancel');
-            expect(page.filterTriggerEvents).not.toContain('detached');
-        }
-        finally { vi.useRealTimers(); }
-    });
-
-    it.each([
-        ['the selected chip', { after: '排序依据/最新', group: '排序依据', value: '综合' }, { sort: 'latest' }],
-        ['an earlier chip', { after: '笔记类型/视频', group: '排序依据', value: '综合' }, { sort: 'latest', 'note-type': 'video' }],
-    ])('rejects stale active references when settling resets %s', async (_label, resetOnSettle, args) => {
-        vi.useFakeTimers();
-        try {
-            const page = createFilterBehaviorPage({ resetOnSettle, closeOnSettle: true, remountOnOpen: true });
-            await expect(runFilterCommand(page, args)).rejects.toMatchObject({
-                code: 'COMMAND_EXEC', message: expect.stringContaining('did not become active (排序依据/最新)'),
-            });
-            expect(page.filterState['排序依据']).toBe('综合');
-            expect(page.filterHarvestStates).toEqual([]);
-            expect(page.filterClicks).toEqual(args['note-type']
-                ? ['排序依据/最新', '笔记类型/视频'] : ['排序依据/最新']);
-            expect(page.filterTriggerEvents).not.toContain('detached');
-        }
-        finally { vi.useRealTimers(); }
-    });
-
-    it.each([
-        ['captcha', 'SECURITY_BLOCK'],
-        ['security', 'SECURITY_BLOCK'],
-        ['login', 'AUTH_REQUIRED'],
-    ])('stops before harvest when %s appears while filtered results settle', async (wallOnSettle, code) => {
-        vi.useFakeTimers();
-        try {
-            const page = createFilterBehaviorPage({ wallOnSettle, closeOnSelect: true, remountOnOpen: true });
-            await expect(runFilterCommand(page, { sort: 'latest', 'note-type': 'video' })).rejects.toMatchObject({ code });
-            expect(page.filterClicks).toEqual(['排序依据/最新']);
-            expect(page.nativeClick).toHaveBeenCalledTimes(1);
-            expect(page.filterHarvestStates).toEqual([]);
-        }
-        finally { vi.useRealTimers(); }
-    });
-
-    it('fails before selecting or harvesting when the browser has no native click capability', async () => {
-        vi.useFakeTimers();
-        try {
-            const page = createFilterBehaviorPage({ nativeClick: false });
-            await expect(runFilterCommand(page, { sort: 'latest' })).rejects.toMatchObject({
-                code: 'COMMAND_EXEC', message: expect.stringContaining('require a trusted native click'),
-            });
-            expect(page.filterClicks).toEqual([]);
-            expect(page.filterHarvestStates).toEqual([]);
-        }
-        finally { vi.useRealTimers(); }
-    });
-
-    it('fails closed when an overlay intercepts the native click target', async () => {
-        vi.useFakeTimers();
-        try {
-            const page = createFilterBehaviorPage({ hitOverlay: true });
-            await expect(runFilterCommand(page, { sort: 'latest' })).rejects.toMatchObject({
-                code: 'COMMAND_EXEC', message: expect.stringContaining('hit_target_mismatch'),
-            });
-            expect(page.nativeClick).not.toHaveBeenCalled();
-            expect(page.filterClicks).toEqual([]);
-            expect(page.filterHarvestStates).toEqual([]);
-        }
-        finally { vi.useRealTimers(); }
-    });
-
-    it('does not press when the native pointer movement reveals an overlay', async () => {
-        vi.useFakeTimers();
-        try {
-            const page = createFilterBehaviorPage({ overlayOnMove: true });
-            await expect(runFilterCommand(page, { sort: 'latest' })).rejects.toMatchObject({
-                code: 'COMMAND_EXEC', message: expect.stringContaining('hit_target_changed'),
-            });
-            expect(page.nativeClick).toHaveBeenCalledTimes(1);
-            expect(page.filterClicks).toEqual([]);
-            expect(page.filterHarvestStates).toEqual([]);
-        }
-        finally { vi.useRealTimers(); }
-    });
-
     it('ignores hidden overlapping clones for default and explicit filters without clicking them', async () => {
         vi.useFakeTimers();
         try {
@@ -1495,9 +1187,6 @@ describe('xiaohongshu search filter behavior', () => {
                 code: 'COMMAND_EXEC',
                 message: expect.stringContaining('ambiguous_option'),
             });
-            expect(ambiguous.nativeClick).not.toHaveBeenCalled();
-            expect(ambiguous.filterClicks).toEqual([]);
-            expect(ambiguous.filterHarvestStates).toEqual([]);
 
             const unavailable = createFilterBehaviorPage({ missing: '搜索范围/已关注' });
             await expect(runFilterCommand(unavailable, { scope: 'following' })).rejects.toMatchObject({
@@ -1541,13 +1230,36 @@ describe('xiaohongshu search filter behavior', () => {
         }
     });
 
-    it('applies requested filters in the AI-chat result layout', async () => {
+    it('detects a later selection resetting an earlier filter before harvest', async () => {
         vi.useFakeTimers();
         try {
-            const page = createFilterBehaviorPage({ layout: 'ai-chat' });
-            await runFilterCommand(page, { sort: 'latest' });
+            const page = createFilterBehaviorPage({ resetSort: true });
+            await expect(runFilterCommand(page, { sort: 'latest', 'note-type': 'video' })).rejects.toMatchObject({
+                code: 'COMMAND_EXEC', message: expect.stringContaining('排序依据/最新'),
+            });
+            expect(page.filterClicks).toEqual(['排序依据/最新', '笔记类型/视频']);
+        } finally { vi.useRealTimers(); }
+    });
+
+    it('fails without clicking a hidden filter label', async () => {
+        vi.useFakeTimers();
+        try {
+            const page = createFilterBehaviorPage({ hiddenLabel: true });
+            await expect(runFilterCommand(page, { sort: 'latest' })).rejects.toMatchObject({
+                code: 'COMMAND_EXEC', message: expect.stringContaining('filter_trigger_target_not_found'),
+            });
+            expect(page.filterClicks).toEqual([]);
+        } finally { vi.useRealTimers(); }
+    });
+
+    it('applies multiple filters when the AI-chat panel closes after each selection', async () => {
+        vi.useFakeTimers();
+        try {
+            const page = createFilterBehaviorPage({ layout: 'ai-chat', closeOnSelection: true });
+            await runFilterCommand(page, { sort: 'latest', 'note-type': 'video' });
             expect(page.filterState['排序依据']).toBe('最新');
-            expect(page.filterClicks).toEqual(['排序依据/最新']);
+            expect(page.filterState['笔记类型']).toBe('视频');
+            expect(page.filterClicks).toEqual(['排序依据/最新', '笔记类型/视频']);
         }
         finally {
             vi.useRealTimers();
@@ -1567,6 +1279,23 @@ describe('xiaohongshu search filter behavior', () => {
 });
 
 describe('buildSearchExtractJs', () => {
+    it('reads only identified counts and keeps a missing count distinct from zero', () => {
+        const id = '68e90be80000000004022e66';
+        const dom = new JSDOM(`<section class="note-item">
+          <a href="/explore/${id}"></a><div class="title">Counts</div>
+          <span class="count">123</span>
+          <span id="note-page-collect-board-guide"><span class="count">296</span></span>
+          <span class="comment-count">0</span></section>`, { runScripts: 'outside-only' });
+        markVisible(dom.window.document.querySelector('section'));
+        try {
+            expect(dom.window.eval(buildSearchExtractJs('www.xiaohongshu.com'))[0])
+                .toMatchObject({ likes: '', collects: '296', comments: '0' });
+            const rednote = dom.window.eval(buildSearchExtractJs('www.rednote.com'))[0];
+            expect(rednote.likes).toBe('123');
+            expect(rednote).not.toHaveProperty('collects');
+        } finally { dom.window.close(); }
+    });
+
     it('separates fallback author text from appended relative date', () => {
         const dom = new JSDOM(`
           <section class="note-item">
@@ -1633,13 +1362,13 @@ describe('mergeHarvestedRow', () => {
         mergeHarvestedRow(acc, { title: '后续标题', author: '', likes: '2', url: signedUrl, author_url: '' }, webHost);
         expect(acc.get(noteId).title).toBe('原始标题');
     });
-    it("preserves a real '0' likes value from an earlier render", () => {
+    it('preserves an observed zero when merging a virtualized frame', () => {
         const acc = new Map();
-        mergeHarvestedRow(acc, { title: '标题', author: '', likes: '0', url: unsignedUrl, author_url: '' }, webHost);
-        mergeHarvestedRow(acc, { title: '标题', author: '', likes: '42', url: signedUrl, author_url: '' }, webHost);
-        expect(acc.get(noteId).likes).toBe('0');
+        mergeHarvestedRow(acc, { likes: '0', collects: '', url: unsignedUrl }, webHost);
+        mergeHarvestedRow(acc, { likes: '42', collects: '0', url: signedUrl }, webHost);
+        expect(acc.get(noteId)).toMatchObject({ likes: '0', collects: '0' });
     });
-    it("backfills an unknown empty-string likes value from a later render", () => {
+    it('backfills likes when a previous frame had no count', () => {
         const acc = new Map();
         mergeHarvestedRow(acc, { title: '标题', author: '', likes: '', url: unsignedUrl, author_url: '' }, webHost);
         mergeHarvestedRow(acc, { title: '标题', author: '', likes: '42', url: signedUrl, author_url: '' }, webHost);

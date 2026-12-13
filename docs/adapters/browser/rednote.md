@@ -14,7 +14,7 @@ Rednote is the international mirror of Xiaohongshu. Logged-in users outside main
 | `opencli rednote user` | Get public notes from a user profile |
 | `opencli rednote feed` | Home feed (reads the hydrated Pinia store) |
 | `opencli rednote notifications` | Notifications (`--type mentions|likes|connections`) |
-| `opencli rednote download` | Download images and videos from a note |
+| `opencli rednote download` | Download the ordered images and one highest-resolution video from a note without forwarding browser cookies |
 
 ## Usage Examples
 
@@ -37,6 +37,8 @@ opencli rednote user 5b21f6564eacab3b38f05c39 --limit 10
 # Download
 opencli rednote download "https://www.rednote.com/search_result/<id>?xsec_token=..."
 ```
+
+`note` preserves the original field/value rows and appends available metadata in the same page read. `images` is an ordered array. `has_video` can be true even when there is no playable `video` URL. `date` and `location` come from the detail panel.
 
 > Note: `note`, `comments`, and `download` require a full signed rednote.com note URL with `xsec_token`. Bare note IDs and xhslink.com short links are not accepted because they cannot prove the rednote host/cookie identity before navigation.
 > With `comments --with-replies`, `reply_to` is the direct reply target displayed by the page. Replies without an explicit `回复 <name>` marker target the enclosing top-level comment.

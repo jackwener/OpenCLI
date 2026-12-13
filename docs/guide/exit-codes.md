@@ -16,9 +16,18 @@
 
 ## Example: branch on exit code
 
-```bash
-opencli spotify status || echo "exit $?"   # 69 if browser not running
+In a Bash script, capture the status of a browser-backed read command before
+printing a recovery hint. Exit with that same status so a caller can still
+detect the failure.
 
-opencli twitter timeline 2>/dev/null
-[ $? -eq 77 ] && opencli twitter login      # auto-auth if not logged in
+```bash
+status=0
+opencli twitter timeline --limit 1 || status=$?
+
+case "$status" in
+  69) printf '%s\n' 'Connect the OpenCLI Browser Bridge, then retry.' >&2 ;;
+  77) printf '%s\n' 'Sign in to x.com in the connected browser, then retry.' >&2 ;;
+esac
+
+exit "$status"
 ```
