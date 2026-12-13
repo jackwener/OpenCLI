@@ -465,19 +465,6 @@
     ]
   },
   {
-    "command": "jd/item",
-    "file": "clis/jd/item.js",
-    "missing": [
-      "hasProductMarker",
-      "hasSecurityChallenge",
-      "href",
-      "isLoginPage",
-      "isProductPage",
-      "looksBlocked",
-      "onExpectedItemUrl"
-    ]
-  },
-  {
     "command": "jianyu/search",
     "file": "clis/jianyu/search.js",
     "missing": [
