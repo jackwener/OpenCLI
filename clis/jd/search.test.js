@@ -128,6 +128,25 @@ describe('jd search command', () => {
         expect(page.goto).toHaveBeenCalledTimes(2);
     });
 
+    it('does not extract cached cards from a login redirect', async () => {
+        installDom('<body><div data-sku="1001">有库存的商品标题¥100.00</div></body>', LOGIN_URL);
+        const page = createDomPage();
+        await expect(command.func(page, { query: '鞋', limit: 1 })).rejects.toMatchObject({ code: 'AUTH_REQUIRED' });
+        expect(page.goto).toHaveBeenCalledTimes(1);
+    });
+
+    it('distinguishes a search for sliders from an interactive verification prompt', async () => {
+        installDom('<title>滑块 - 商品搜索 - 京东</title><body>抱歉，没有找到相关的商品</body>', SEARCH_URL);
+        await expect(command.func(createDomPage(), { query: '滑块' })).rejects.toMatchObject({ code: 'EMPTY_RESULT' });
+    });
+
+    it('does not accept cards from an unrelated search redirect', async () => {
+        installDom('<body><div data-sku="1001">有库存的商品标题¥100.00</div></body>', 'https://other.test/Search');
+        const page = createDomPage();
+        await expect(command.func(page, { query: '鞋', limit: 1 })).rejects.toMatchObject({ code: 'COMMAND_EXEC' });
+        expect(page.goto).toHaveBeenCalledTimes(1);
+    });
+
     it('keeps the query out of gate detection', () => {
         installDom('<body></body>', 'https://search.jd.com/Search?keyword=captcha&next=passport.jd.com');
         expect(detectJdGate()).toMatchObject({ isLoginPage: false, hasSecurityChallenge: false });

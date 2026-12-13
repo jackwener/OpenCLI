@@ -66,6 +66,28 @@ describe('pinduoduo search page extraction', () => {
     expect(page.goto).not.toHaveBeenCalled();
   });
 
+  it.each(['https://other.test/search_result.html', 'https://mobile.yangkeduo.com/goods.html'])(
+    'does not consume an unrelated store at %s', async url => {
+      const page = pageWithRawData(storeWith({ hasLogin: true, ssrListData: { list: [{ goodsID: 1 }] } }), url);
+      await expect(command.func(page, { query: '手机壳' })).rejects.toMatchObject({ code: 'COMMAND_EXEC' });
+    },
+  );
+
+  it('keeps invalid cents and non-card data out of the browser result', async () => {
+    const list = [{ goodsID: 1, price: ' ', extra: 'unrelated' }, { goodsID: 2, price: false }, { goodsID: 3 }];
+    const page = pageWithRawData(storeWith({ hasLogin: true, ssrListData: { list } }));
+    const rows = await command.func(page, { query: '手机壳', limit: 2 });
+    expect(rows.map(row => row.group_price)).toEqual(['', '']);
+    const result = await page.evaluate.mock.results[0].value;
+    expect(JSON.stringify(result)).not.toContain('unrelated');
+    expect(result.list).toHaveLength(2);
+  });
+
+  it('rejects a malformed card instead of returning a broken goods link', async () => {
+    const page = pageWithRawData(storeWith({ hasLogin: true, ssrListData: { list: [{ goodsID: '1&ref=2' }] } }));
+    await expect(command.func(page, { query: '手机壳' })).rejects.toMatchObject({ code: 'COMMAND_EXEC' });
+  });
+
   it('reads the SSR list in the page and maps displayed price apart from group price', async () => {
     const items = [
       {

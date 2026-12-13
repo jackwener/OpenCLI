@@ -16,7 +16,9 @@ limits stop both commands with `AUTH_REQUIRED`, `SECURITY_BLOCK` or `RATE_LIMITE
 
 `jd item --images 0` skips image scrolling and detail requests. The existing
 `totalImages` and `pageState` fields are also available in table output. The
-reported page URL excludes the query string and fragment.
+reported page URL excludes the query string and fragment. Missing shop and
+price values stay blank. Image fallback requests use the requested SKU for
+the JD graphics API and omit credentials on public detail data files.
 
 ## Usage Examples
 

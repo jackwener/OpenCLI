@@ -29,9 +29,9 @@ function requireQuery(value) {
 
 /** 分 → 元。未知价格保持空字符串，不能变成 "0.00"。 */
 function toYuan(fen) {
-  if (fen === null || fen === undefined || fen === '') return '';
+  if (typeof fen !== 'number' && (typeof fen !== 'string' || !/^\d+$/.test(fen))) return '';
   const n = Number(fen);
-  return Number.isFinite(n) ? (n / 100).toFixed(2) : '';
+  return Number.isSafeInteger(n) && n >= 0 ? (n / 100).toFixed(2) : '';
 }
 
 const clean = value => String(value ?? '').replace(/\s+/g, ' ').trim();
@@ -59,6 +59,8 @@ cli({
     await page.goto(`${SEARCH_URL}?search_key=${encodeURIComponent(query)}`);
 
     const state = await page.evaluate(`(async () => {
+      const clean = ${clean};
+      const toYuan = ${toYuan};
       const read = () => {
         if (location.hostname === 'mobile.yangkeduo.com') {
           const title = document.title.trim();
@@ -69,13 +71,30 @@ cli({
             return { hasLogin: false };
           }
         }
+        if (location.origin + location.pathname !== ${JSON.stringify(SEARCH_URL)}) return null;
         const store = window.rawData && window.rawData.stores && window.rawData.stores.store;
         if (!store || !store.data) return null;
         if (store.data.hasLogin === false) return { hasLogin: false };
         const ssr = store.data.ssrListData?.list;
         const initial = store.initialState?.list;
         const list = Array.isArray(ssr) && ssr.length ? ssr : Array.isArray(initial) ? initial : ssr;
-        return Array.isArray(list) ? { hasLogin: store.data.hasLogin, list } : null;
+        if (!Array.isArray(list)) return null;
+        return { list: list.slice(0, ${limit}).map((item, i) => {
+          const id = item?.goodsID;
+          if (typeof id === 'number' ? !Number.isSafeInteger(id) || id <= 0
+            : typeof id !== 'string' || !/^[1-9]\\d*$/.test(id)) return null;
+          return {
+            rank: i + 1,
+            title: clean(item.goodsName),
+            price: clean(item.priceInfo),
+            price_label: clean(item.pricePrefixInfo),
+            group_price: toYuan(item.price),
+            sales: clean(item.salesTip),
+            tags: Array.isArray(item.tagList) ? item.tagList.map(t => clean(t?.text)).filter(Boolean).join(' / ') : '',
+            goods_id: String(id),
+            url: 'https://mobile.yangkeduo.com/goods.html?goods_id=' + id,
+          };
+        }) };
       };
       for (let i = 0; i < 40; i++) {
         const s = read();
@@ -98,21 +117,14 @@ cli({
         '在这个浏览器打开 https://mobile.yangkeduo.com 登录一次，然后重跑',
       );
     }
+    if (!Array.isArray(state.list) || state.list.some(row => !/^[1-9]\d*$/.test(row?.goods_id))) {
+      throw new CommandExecutionError('拼多多搜索页商品 ID 无效', '请检查搜索结果页是否加载完整');
+    }
     if (!state.list.length) {
       throw new EmptyResultError(`pinduoduo search "${query}"`, '首屏没有搜索结果');
     }
 
-    return state.list.slice(0, limit).map((item, i) => ({
-      rank: i + 1,
-      title: clean(item.goodsName),
-      price: clean(item.priceInfo),
-      price_label: clean(item.pricePrefixInfo),
-      group_price: toYuan(item.price),
-      sales: clean(item.salesTip),
-      tags: (item.tagList || []).map(t => clean(t.text)).filter(Boolean).join(' / '),
-      goods_id: String(item.goodsID ?? ''),
-      url: item.goodsID ? `https://mobile.yangkeduo.com/goods.html?goods_id=${item.goodsID}` : '',
-    }));
+    return state.list;
   },
 });
 

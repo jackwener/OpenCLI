@@ -16,15 +16,19 @@ export function detectJdGate() {
     const title = document.title || '';
     const bodyText = document.body?.innerText || document.body?.textContent || '';
     // Search terms and return URLs are not evidence of a redirect.
-    const { hostname, pathname } = new URL(href);
+    const { hostname, origin, pathname } = new URL(href);
     const combined = `${title}\n${bodyText}`;
+    // Names of products and search terms can mention sliders and security.
+    // Prefer a challenge route, a standalone title or an instruction to act.
+    const challenge = /^(?:京东验证|安全验证|安全校验|验证中心|captcha)(?:\s*[-_—]\s*京东)?$/i;
     const isLoginPage = hostname === 'passport.jd.com' || hostname === 'plogin.m.jd.com'
         || /\/login\.aspx$/i.test(pathname) || /京东-欢迎登录|京东登录/.test(title);
     const isRateLimited = /访问(?:过于)?频繁|操作(?:过于)?频繁|请求(?:过于)?频繁/.test(combined);
     const hasSecurityChallenge = isRateLimited || hostname === 'safe.jd.com'
         || /\/(?:risk_handler|captcha)(?:\/|$)/i.test(pathname)
-        || /安全验证|安全校验|滑块|captcha|验证中心|京东验证/i.test(combined);
-    return { href, title, bodyText, isLoginPage, isRateLimited, hasSecurityChallenge };
+        || challenge.test(title.trim()) || challenge.test(bodyText.trim())
+        || /(?:请|需要|完成|进行)(?:先|完成|进行)?(?:安全验证|安全校验|滑块验证)|(?:拖动|滑动|移动)滑块|(?:complete|solve) (?:the )?captcha/i.test(bodyText);
+    return { href: origin + pathname, title, isLoginPage, isRateLimited, hasSecurityChallenge };
 }
 
 function describeLocation(href) {
