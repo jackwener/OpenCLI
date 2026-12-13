@@ -13,11 +13,11 @@ import * as path from 'node:path';
 import { execSync, execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { getMonoreposDir as resolveMonoreposDir, getPluginLockFilePath, getPluginsDir } from './config-paths.js';
-import { managedPluginPath } from './plugin-path.js';
+import { isPluginSwap, managedPluginPath } from './plugin-path.js';
 import { getErrorMessage, PluginError } from './errors.js';
 import { log } from './logger.js';
 import { isRecord } from './utils.js';
-import { linkHostOpencli, resolveHostOpencliRoot } from './plugin-runtime.js';
+import { hostPackagePath, linkHostOpencli, resolveHostOpencliRoot } from './plugin-runtime.js';
 import {
   readPluginManifest,
   isMonorepo,
@@ -622,6 +622,12 @@ function installDependencies(dir: string): void {
   if (!fs.existsSync(pkgJsonPath)) return;
 
   try {
+    hostPackagePath(dir);
+  } catch (err) {
+    throw new PluginError(`Failed to link the host OpenCLI package into ${dir}: ${getErrorMessage(err)}`,
+      'Use real directories for node_modules and its @jackwener scope.');
+  }
+  try {
     // --ignore-scripts is a security boundary, not an optimization: the plugin
     // repo was just cloned from an untrusted third-party Git URL, and without
     // this flag npm would execute preinstall/install/postinstall lifecycle
@@ -866,27 +872,17 @@ function installLocalPlugin(localPath: string, name: string): string {
     throw new PluginError(`Plugin "${pluginName}" is already installed at ${targetDir}`, 'Use "opencli plugin uninstall" first, or pick a different name.');
   }
 
-  const validation = validatePluginStructure(localPath);
-  if (!validation.valid) {
-    throw new PluginError(`Invalid plugin structure:\n- ${validation.errors.join('\n- ')}`);
-  }
-
-  fs.mkdirSync(pluginsDir(), { recursive: true });
-
+  ensureStandalonePluginReady(localPath);
   const resolvedPath = path.resolve(localPath);
-  const linkType = isWindows ? 'junction' : 'dir';
-  fs.symlinkSync(resolvedPath, targetDir, linkType);
-
-  installDependencies(localPath);
-  finalizePluginRuntime(localPath);
-
   const lock = readLockFile();
-  const commitHash = getCommitHash(localPath);
   upsertLockEntry(lock, pluginName, {
     source: { kind: 'local', path: resolvedPath },
-    commitHash: commitHash ?? 'local',
+    commitHash: getCommitHash(localPath) ?? 'local',
   });
-  writeLockFile(lock);
+  runTransaction(tx => {
+    tx.track(beginReplaceSymlink(resolvedPath, targetDir));
+    writeLockFile(lock);
+  });
 
   return pluginName;
 }
@@ -1297,6 +1293,7 @@ export function listPlugins(): PluginInfo[] {
   const plugins: PluginInfo[] = [];
 
   for (const entry of entries) {
+    if (isPluginSwap(entry.name)) continue;
     // Accept both real directories and symlinks (monorepo sub-plugins)
     const pluginDir = path.join(pluginsDir(), entry.name);
     const isDir = entry.isDirectory() || isSymlinkSync(pluginDir);
