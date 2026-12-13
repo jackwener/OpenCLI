@@ -1,3 +1,5 @@
+import { CommandExecutionError, TimeoutError } from '@jackwener/opencli/errors';
+
 /**
  * Product Hunt shared helpers.
  */
@@ -27,10 +29,20 @@ export async function fetchFeed(category) {
     const url = category
         ? `https://www.producthunt.com/feed?category=${encodeURIComponent(category)}`
         : 'https://www.producthunt.com/feed';
-    const resp = await fetch(url, { headers: { 'User-Agent': UA } });
-    if (!resp.ok)
-        return [];
-    const xml = await resp.text();
+    const timeoutSeconds = 10;
+    let xml;
+    try {
+        const resp = await fetch(url, { headers: { 'User-Agent': UA }, signal: AbortSignal.timeout(timeoutSeconds * 1000) });
+        if (!resp.ok) throw new CommandExecutionError(`Product Hunt feed returned HTTP ${resp.status}`, 'Check Product Hunt availability and retry.');
+        xml = await resp.text();
+    } catch (error) {
+        if (error instanceof CommandExecutionError) throw error;
+        if (error?.name === 'TimeoutError') throw new TimeoutError('Product Hunt feed', timeoutSeconds, 'Check connectivity and retry.');
+        throw new CommandExecutionError('Could not read the Product Hunt feed', 'Check connectivity and retry.');
+    }
+    if (!/<feed(?:\s[^>]*)?>[\s\S]*<\/feed>/i.test(xml)) {
+        throw new CommandExecutionError('Product Hunt did not return an Atom feed', 'Check the feed in a browser and retry.');
+    }
     return parseFeed(xml);
 }
 export function parseFeed(xml) {

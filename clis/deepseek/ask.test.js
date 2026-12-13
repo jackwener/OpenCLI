@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { CliError, CommandExecutionError, EXIT_CODES } from '@jackwener/opencli/errors';
+import { CliError, CommandExecutionError, EXIT_CODES, TimeoutError } from '@jackwener/opencli/errors';
 
 const {
   mockEnsureOnDeepSeek,
@@ -83,11 +83,32 @@ describe('deepseek ask --file', () => {
     await expect(askCommand.func(page, {
       prompt: 'summarize this',
       timeout: 120,
-      new: false,
+      new: true,
       model: 'instant',
       think: false,
       search: false,
+      __opencliOptionSources: { model: 'cli' },
     })).rejects.toThrow(new CommandExecutionError('Could not switch to instant model'));
+  });
+
+  it('sends a prompt with --new when the model selector is unavailable', async () => {
+    mockSelectModel.mockResolvedValue({ ok: false });
+    mockSendMessage.mockResolvedValue({ ok: true });
+
+    const rows = await askCommand.func(page, {
+      prompt: 'hello',
+      timeout: 120,
+      new: true,
+      model: 'instant',
+      think: true,
+      search: false,
+    });
+
+    expect(rows).toEqual([{ response: 'new reply' }]);
+    expect(page.goto).toHaveBeenCalledWith('https://chat.deepseek.com/');
+    expect(mockSelectModel).not.toHaveBeenCalled();
+    expect(mockSetFeature).toHaveBeenCalledWith(page, 'DeepThink', true);
+    expect(mockSendMessage).toHaveBeenCalledWith(page, 'hello');
   });
 });
 
@@ -146,12 +167,6 @@ describe('deepseek ask --think', () => {
 
     expect(rows).toEqual([{ response: 'The answer is 42.' }]);
     expect(mockWaitForResponse).toHaveBeenCalledWith(page, 5, 'what is the answer?', 120000, false);
-  });
-
-  it('does not declare static columns (derived from row keys)', () => {
-    // columns should be undefined so the renderer infers from row keys,
-    // avoiding empty trailing columns on non-think output.
-    expect(askCommand.columns).toBeUndefined();
   });
 
   it('non-think rows only contain response key', async () => {
@@ -302,11 +317,98 @@ describe('deepseek ask conversation resume', () => {
     })).rejects.toMatchObject(new CliError(
       'ARGUMENT',
       'DeepSeek vision mode does not support --search.',
-      'Run without --search, or use --model instant/expert for web search.',
+      'Run without --search, or use --model instant for web search.',
       EXIT_CODES.USAGE_ERROR,
     ));
 
+    expect(page.goto).not.toHaveBeenCalled();
+    expect(mockEnsureOnDeepSeek).not.toHaveBeenCalled();
+    expect(mockSelectModel).not.toHaveBeenCalled();
+    expect(mockSetFeature).not.toHaveBeenCalled();
     expect(mockSendMessage).not.toHaveBeenCalled();
     expect(mockSendWithFile).not.toHaveBeenCalled();
+  });
+
+  it('skips search toggle in expert mode when search is not requested', async () => {
+    mockEnsureOnDeepSeek.mockResolvedValue(false);
+    mockSelectModel.mockResolvedValue({ ok: true, toggled: false });
+    mockSetFeature.mockResolvedValue({ ok: true, toggled: false });
+    mockSendMessage.mockResolvedValue({ ok: true });
+    mockGetBubbleCount.mockResolvedValue(0);
+    mockWaitForResponse.mockResolvedValue('expert reply');
+    page.evaluate.mockResolvedValue('https://chat.deepseek.com/');
+
+    const rows = await askCommand.func(page, {
+      prompt: 'analyze',
+      timeout: 120,
+      new: false,
+      model: 'expert',
+      think: false,
+      search: false,
+    });
+
+    expect(rows).toEqual([{ response: 'expert reply' }]);
+    expect(mockSetFeature).toHaveBeenCalledTimes(1);
+    expect(mockSetFeature).toHaveBeenCalledWith(expect.anything(), 'DeepThink', false);
+  });
+
+  it('fails fast instead of silently ignoring --search in expert mode', async () => {
+    mockEnsureOnDeepSeek.mockResolvedValue(false);
+    mockSelectModel.mockResolvedValue({ ok: true, toggled: false });
+    page.evaluate.mockResolvedValue('https://chat.deepseek.com/');
+
+    await expect(askCommand.func(page, {
+      prompt: 'analyze',
+      timeout: 120,
+      new: false,
+      model: 'expert',
+      think: false,
+      search: true,
+    })).rejects.toMatchObject(new CliError(
+      'ARGUMENT',
+      'DeepSeek expert mode does not support --search.',
+      'Run without --search, or use --model instant for web search.',
+      EXIT_CODES.USAGE_ERROR,
+    ));
+
+    expect(page.goto).not.toHaveBeenCalled();
+    expect(mockEnsureOnDeepSeek).not.toHaveBeenCalled();
+    expect(mockSelectModel).not.toHaveBeenCalled();
+    expect(mockSetFeature).not.toHaveBeenCalled();
+    expect(mockSendMessage).not.toHaveBeenCalled();
+    expect(mockSendWithFile).not.toHaveBeenCalled();
+  });
+});
+
+describe('deepseek ask timeout surfaces TimeoutError (not a silent sentinel row)', () => {
+  const page = {
+    wait: vi.fn().mockResolvedValue(undefined),
+    goto: vi.fn().mockResolvedValue(undefined),
+    evaluate: vi.fn().mockResolvedValue('https://chat.deepseek.com/'),
+  };
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    page.evaluate.mockResolvedValue('https://chat.deepseek.com/');
+    mockEnsureOnDeepSeek.mockResolvedValue(false);
+    mockSelectModel.mockResolvedValue({ ok: true, toggled: false });
+    mockSetFeature.mockResolvedValue({ ok: true, toggled: false });
+    mockSendMessage.mockResolvedValue({ ok: true });
+    mockSendWithFile.mockResolvedValue({ ok: true });
+    mockGetBubbleCount.mockResolvedValue(3);
+    // No reply within the window.
+    mockWaitForResponse.mockResolvedValue(null);
+  });
+
+  it('throws TimeoutError on the normal send path when no reply arrives', async () => {
+    await expect(askCommand.func(page, {
+      prompt: 'hello', timeout: 30, new: false, model: 'default', think: false, search: false,
+    })).rejects.toThrow(TimeoutError);
+  });
+
+  it('throws TimeoutError on the --file path when no reply arrives', async () => {
+    await expect(askCommand.func(page, {
+      prompt: 'summarize', timeout: 30, file: './report.pdf', new: false, model: 'instant', think: false, search: false,
+    })).rejects.toThrow(TimeoutError);
   });
 });

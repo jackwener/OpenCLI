@@ -40,7 +40,7 @@ export interface MediaDownloadOptions {
   cookies?: string;
   /** Raw browser cookies — auto-exported to Netscape for yt-dlp, auto-cleaned up */
   browserCookies?: BrowserCookie[];
-  /** Timeout in ms (default: 30000 for images, 60000 for videos) */
+  /** HTTP idle timeout in ms (default: 30000 for images, 60000 for videos) */
   timeout?: number;
   /** File name prefix (default: 'download') */
   filenamePrefix?: string;

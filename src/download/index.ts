@@ -2,7 +2,8 @@
  * Download utilities: HTTP downloads, yt-dlp wrapper, format conversion.
  */
 
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
@@ -10,8 +11,6 @@ import { Readable, Transform } from 'node:stream';
 import type { ReadableStream as WebReadableStream } from 'node:stream/web';
 import { pipeline } from 'node:stream/promises';
 import { URL } from 'node:url';
-import type { ProgressBar } from './progress.js';
-import { isBinaryInstalled } from '../external.js';
 import type { BrowserCookie } from '../types.js';
 import { getErrorMessage } from '../errors.js';
 import { fetchWithNodeNetwork } from '../node-network.js';
@@ -22,9 +21,20 @@ export type { BrowserCookie } from '../types.js';
 export interface DownloadOptions {
   cookies?: string;
   headers?: Record<string, string>;
+  /** Maximum idle time in milliseconds while waiting for headers or the next chunk. */
   timeout?: number;
   onProgress?: (received: number, total: number) => void;
   maxRedirects?: number;
+  /** Include the final response MIME type in the result. */
+  includeContentType?: boolean;
+}
+
+export interface HttpDownloadResult {
+  success: boolean;
+  size: number;
+  error?: string;
+  contentType?: string;
+  finalUrl?: string;
 }
 
 export interface YtdlpOptions {
@@ -37,7 +47,12 @@ export interface YtdlpOptions {
 
 /** Check if yt-dlp is available in PATH. */
 export function checkYtdlp(): boolean {
-  return isBinaryInstalled('yt-dlp');
+  try {
+    execFileSync(os.platform() === 'win32' ? 'where' : 'which', ['yt-dlp'], { stdio: 'ignore' });
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /** Domains that host video content and can be downloaded via yt-dlp. */
@@ -45,6 +60,44 @@ const VIDEO_PLATFORM_DOMAINS = [
   'youtube.com', 'youtu.be', 'bilibili.com', 'twitter.com',
   'x.com', 'tiktok.com', 'vimeo.com', 'twitch.tv',
 ];
+
+/**
+ * Whether a URL's host is a known video platform.
+ *
+ * Matches on the parsed hostname with a domain boundary (exact host or a
+ * subdomain) rather than a raw substring of the whole URL. A plain
+ * `url.includes('x.com')` wrongly classifies `netflix.com`, `max.com`, etc.
+ * (and any URL whose path merely contains a token like `youtu.be`) as a
+ * video platform, routing ordinary files to yt-dlp and mislabelling content
+ * types. Mirrors the host-boundary check used in execution.ts.
+ */
+function isVideoPlatformUrl(url: string): boolean {
+  let host: string;
+  try {
+    host = new URL(url).hostname.toLowerCase();
+  } catch {
+    return false;
+  }
+  return VIDEO_PLATFORM_DOMAINS.some((d) => host === d || host.endsWith(`.${d}`));
+}
+
+/**
+ * Path portion of a URL, for extension sniffing.
+ *
+ * `new URL()` throws on relative (`/media/a.jpg`) and protocol-relative
+ * (`//cdn.example.com/a.jpg`) values, which adapters hand us whenever a site's
+ * JSON returns unqualified media paths. Trimming the query and hash by hand
+ * keeps those classified by extension instead of throwing out of a caller that
+ * has no reason to expect it. Mirrors the tolerance `isVideoPlatformUrl`
+ * already has.
+ */
+function urlPathForExtension(url: string): string {
+  try {
+    return new URL(url).pathname;
+  } catch {
+    return url.split(/[?#]/, 1)[0];
+  }
+}
 
 const IMAGE_EXTENSIONS = new Set(['.jpg', '.jpeg', '.png', '.gif', '.webp', '.svg', '.ico', '.bmp', '.avif']);
 const VIDEO_EXTENSIONS = new Set(['.mp4', '.webm', '.avi', '.mov', '.mkv', '.flv', '.m3u8', '.ts']);
@@ -60,12 +113,11 @@ export function detectContentType(url: string, contentType?: string): 'image' | 
     if (contentType.startsWith('text/') || contentType.includes('json') || contentType.includes('xml')) return 'document';
   }
 
-  const urlLower = url.toLowerCase();
-  const ext = path.extname(new URL(url).pathname).toLowerCase();
+  const ext = path.extname(urlPathForExtension(url)).toLowerCase();
 
   if (IMAGE_EXTENSIONS.has(ext)) return 'image';
   if (VIDEO_EXTENSIONS.has(ext)) return 'video';
-  if (VIDEO_PLATFORM_DOMAINS.some(d => urlLower.includes(d))) return 'video';
+  if (isVideoPlatformUrl(url)) return 'video';
   if (DOC_EXTENSIONS.has(ext)) return 'document';
   return 'binary';
 }
@@ -74,8 +126,7 @@ export function detectContentType(url: string, contentType?: string): 'image' | 
  * Check if URL requires yt-dlp for download.
  */
 export function requiresYtdlp(url: string): boolean {
-  const urlLower = url.toLowerCase();
-  return VIDEO_PLATFORM_DOMAINS.some(d => urlLower.includes(d));
+  return isVideoPlatformUrl(url);
 }
 
 /**
@@ -86,8 +137,10 @@ export async function httpDownload(
   destPath: string,
   options: DownloadOptions = {},
   redirectCount = 0,
-): Promise<{ success: boolean; size: number; error?: string }> {
-  const { cookies, headers = {}, timeout = 30000, onProgress, maxRedirects = 10 } = options;
+): Promise<HttpDownloadResult> {
+  const {
+    cookies, headers = {}, timeout = 30000, onProgress, maxRedirects = 10, includeContentType = false,
+  } = options;
 
   const requestHeaders: Record<string, string> = {
     'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36',
@@ -98,7 +151,8 @@ export async function httpDownload(
     requestHeaders['Cookie'] = cookies;
   }
 
-  const tempPath = `${destPath}.tmp`;
+  // Keep each in-flight download isolated, including its failure cleanup.
+  const tempPath = path.join(path.dirname(destPath), `.opencli-download-${randomUUID()}.tmp`);
 
   const cleanupTempFile = async () => {
     try {
@@ -116,7 +170,7 @@ export async function httpDownload(
       signal: controller.signal,
       redirect: 'manual',
     });
-    clearTimeout(timer);
+    timer.refresh();
 
     // Handle redirects before creating any file handles.
     if (response.status >= 300 && response.status < 400) {
@@ -152,29 +206,37 @@ export async function httpDownload(
     let received = 0;
     const progressStream = new Transform({
       transform(chunk, _encoding, callback) {
+        timer.refresh();
         received += chunk.length;
         if (onProgress) onProgress(received, totalSize);
         callback(null, chunk);
       },
     });
 
-    try {
-      await fs.promises.mkdir(path.dirname(destPath), { recursive: true });
-      await pipeline(
-        Readable.fromWeb(response.body as unknown as WebReadableStream),
-        progressStream,
-        fs.createWriteStream(tempPath),
-      );
-      await fs.promises.rename(tempPath, destPath);
-      return { success: true, size: received };
-    } catch (err) {
-      await cleanupTempFile();
-      return { success: false, size: 0, error: getErrorMessage(err) };
-    }
-  } catch (err) {
+    await fs.promises.mkdir(path.dirname(destPath), { recursive: true });
+    await pipeline(
+      Readable.fromWeb(response.body as unknown as WebReadableStream),
+      progressStream,
+      fs.createWriteStream(tempPath),
+      { signal: controller.signal },
+    );
     clearTimeout(timer);
+    await fs.promises.rename(tempPath, destPath);
+    const contentType = includeContentType
+      ? response.headers.get('content-type')?.split(';', 1)[0]?.trim().toLowerCase()
+      : undefined;
+    return {
+      success: true,
+      size: received,
+      ...(includeContentType && { finalUrl: url }),
+      ...(contentType && { contentType }),
+    };
+  } catch (err) {
+    const error = controller.signal.aborted ? `Download idle for ${timeout} ms` : getErrorMessage(err);
     await cleanupTempFile();
-    return { success: false, size: 0, error: err instanceof Error ? err.message : String(err) };
+    return { success: false, size: 0, error };
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -204,8 +266,9 @@ export function exportCookiesToNetscape(
   ];
 
   for (const cookie of cookies) {
-    const domain = cookie.domain.startsWith('.') ? cookie.domain : `.${cookie.domain}`;
-    const includeSubdomains = 'TRUE';
+    // Chrome uses a leading dot for domain cookies; no dot means host-only.
+    const domain = cookie.domain;
+    const includeSubdomains = domain.startsWith('.') ? 'TRUE' : 'FALSE';
     const cookiePath = cookie.path || '/';
     const secure = cookie.secure ? 'TRUE' : 'FALSE';
     const expiry = typeof cookie.expirationDate === 'number' && cookie.expirationDate > 0
@@ -217,7 +280,18 @@ export function exportCookiesToNetscape(
   }
 
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  fs.writeFileSync(filePath, lines.join('\n'));
+  // 0o600: file holds live session cookies, must be owner-only. fchmod before
+  // writing also tightens a pre-existing broad file before new secrets land.
+  let fd: number | undefined;
+  try {
+    fd = fs.openSync(filePath, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_TRUNC, 0o600);
+    fs.fchmodSync(fd, 0o600);
+    fs.writeFileSync(fd, lines.join('\n'), 'utf8');
+  } finally {
+    if (fd !== undefined) {
+      fs.closeSync(fd);
+    }
+  }
 }
 
 export function formatCookieHeader(cookies: BrowserCookie[]): string {
@@ -300,7 +374,9 @@ export async function ytdlpDownload(
     });
 
     proc.on('close', (code) => {
-      if (code === 0 && fs.existsSync(destPath)) {
+      if (code !== 0) {
+        resolve({ success: false, size: 0, error: errorOutput.slice(0, 200) || `Exit code ${code}` });
+      } else if (fs.existsSync(destPath)) {
         const stats = fs.statSync(destPath);
         resolve({ success: true, size: stats.size });
       } else {
@@ -354,16 +430,22 @@ export async function saveDocument(
   }
 }
 
-/**
- * Sanitize filename by removing invalid characters.
- */
+// Windows reserves these names even with an extension.
+const WINDOWS_RESERVED_NAME = /^(con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/i;
+
+/** Return one usable path segment, or '' so the caller can choose a fallback. */
 export function sanitizeFilename(name: string, maxLength: number = 200): string {
-  return name
-    .replace(/[<>:"/\\|?*\x00-\x1f]/g, '_') // Remove invalid chars
-    .replace(/\s+/g, '_') // Replace spaces with underscores
-    .replace(/_+/g, '_') // Collapse multiple underscores
-    .replace(/^_|_$/g, '') // Trim underscores
-    .slice(0, maxLength);
+  if (maxLength <= 0) return '';
+  const cleaned = name
+    .replace(/[<>:"/\\|?*\x00-\x1f\s]+/g, '_')
+    .replace(/_+/g, '_')
+    .replace(/^_|_$/g, '');
+  // Shortening can itself create a device name, a dot segment or half a surrogate.
+  const shorten = (value: string) => value.slice(0, maxLength)
+    .replace(/[\uD800-\uDBFF]$/, '')
+    .replace(/\.+$/, '');
+  const safe = shorten(cleaned);
+  return WINDOWS_RESERVED_NAME.test(safe) ? shorten(`_${safe}`) : safe;
 }
 
 /**
@@ -376,7 +458,8 @@ export function generateFilename(url: string, index: number, extension?: string)
     const basename = path.basename(pathname);
 
     if (basename && basename !== '/' && basename.includes('.')) {
-      return sanitizeFilename(basename);
+      const filename = sanitizeFilename(basename);
+      if (filename) return filename;
     }
 
     // Generate from hostname and index
@@ -385,7 +468,7 @@ export function generateFilename(url: string, index: number, extension?: string)
     return sanitizeFilename(`${hostname}_${index + 1}${ext}`);
   } catch {
     const ext = extension || '.bin';
-    return `download_${index + 1}${ext}`;
+    return sanitizeFilename(`download_${index + 1}${ext}`);
   }
 }
 

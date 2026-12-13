@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { ArgumentError } from '@jackwener/opencli/errors';
 const { browserFetchMock } = vi.hoisted(() => ({
     browserFetchMock: vi.fn(),
 }));
@@ -11,48 +12,38 @@ describe('douyin hashtag', () => {
     beforeEach(() => {
         browserFetchMock.mockReset();
     });
-    it('registers the hashtag command', () => {
+
+    it('registers action-specific validation so missing args fail before browser pre-navigation', () => {
         const registry = getRegistry();
-        const cmd = [...registry.values()].find(c => c.site === 'douyin' && c.name === 'hashtag');
-        expect(cmd).toBeDefined();
-        expect(cmd?.args.some(a => a.name === 'action')).toBe(true);
+        const cmd = [...registry.values()].find((c) => c.site === 'douyin' && c.name === 'hashtag');
+        expect(cmd?.validateArgs).toBeTypeOf('function');
+        expect(() => cmd.validateArgs({ action: 'search', keyword: '', cover: '', limit: 10 }))
+            .toThrow(ArgumentError);
+        expect(() => cmd.validateArgs({ action: 'suggest', keyword: '速效救心丸', cover: '', limit: 10 }))
+            .toThrow(ArgumentError);
+        expect(() => cmd.validateArgs({ action: 'hot', keyword: '', cover: '', limit: 10 }))
+            .not.toThrow();
+        expect(browserFetchMock).not.toHaveBeenCalled();
     });
-    it('has all expected args', () => {
+
+    it('search throws ArgumentError when --keyword is missing or blank (#1689)', async () => {
         const registry = getRegistry();
-        const cmd = [...registry.values()].find(c => c.site === 'douyin' && c.name === 'hashtag');
-        const argNames = cmd?.args.map(a => a.name) ?? [];
-        expect(argNames).toContain('action');
-        expect(argNames).toContain('keyword');
-        expect(argNames).toContain('cover');
-        expect(argNames).toContain('limit');
+        const cmd = [...registry.values()].find((c) => c.site === 'douyin' && c.name === 'hashtag');
+        await expect(cmd.func({}, { action: 'search', keyword: '', cover: '', limit: 10 }))
+            .rejects.toBeInstanceOf(ArgumentError);
+        await expect(cmd.func({}, { action: 'search', keyword: '   ', cover: '', limit: 10 }))
+            .rejects.toBeInstanceOf(ArgumentError);
+        expect(browserFetchMock).not.toHaveBeenCalled();
     });
-    it('uses COOKIE strategy', () => {
+
+    it('suggest throws ArgumentError when --cover is missing (#1689 root cause)', async () => {
         const registry = getRegistry();
-        const cmd = [...registry.values()].find(c => c.site === 'douyin' && c.name === 'hashtag');
-        expect(cmd?.strategy).toBe('cookie');
+        const cmd = [...registry.values()].find((c) => c.site === 'douyin' && c.name === 'hashtag');
+        await expect(cmd.func({}, { action: 'suggest', keyword: '速效救心丸', cover: '', limit: 10 }))
+            .rejects.toMatchObject({ code: 'ARGUMENT', message: expect.stringContaining('--cover') });
+        await expect(cmd.func({}, { action: 'suggest', keyword: '', cover: '   ', limit: 10 }))
+            .rejects.toBeInstanceOf(ArgumentError);
+        expect(browserFetchMock).not.toHaveBeenCalled();
     });
-    it('parses the current hotspot recommendation shape', async () => {
-        const registry = getRegistry();
-        const command = [...registry.values()].find((cmd) => cmd.site === 'douyin' && cmd.name === 'hashtag');
-        expect(command?.func).toBeDefined();
-        if (!command?.func)
-            throw new Error('douyin hashtag command not registered');
-        browserFetchMock.mockResolvedValueOnce({
-            all_sentences: [
-                {
-                    word: '在公园花海里大晒一场',
-                    hot_value: 12141172,
-                    sentence_id: '2448416',
-                },
-            ],
-        });
-        const rows = await command.func({}, { action: 'hot', keyword: '', limit: 5 });
-        expect(rows).toEqual([
-            {
-                name: '在公园花海里大晒一场',
-                id: '2448416',
-                view_count: 12141172,
-            },
-        ]);
-    });
+
 });

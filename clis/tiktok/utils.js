@@ -143,7 +143,7 @@ export function looksTikTokAuthFailure(message) {
 }
 
 export function looksTikTokUpstreamFailure(message) {
-    return /\b(API failed|HTTP\s+\d+|invalid JSON|Failed to fetch|network|fetch)\b/i.test(String(message || ''));
+    return /\b(API failed|HTTP\s+\d+|invalid JSON|empty response|Failed to fetch|network|fetch)\b/i.test(String(message || ''));
 }
 
 export function throwTikTokPageContextError(error, { authMessage, emptyPattern, emptyTarget, failureMessage }) {
@@ -205,58 +205,12 @@ export function throwButtonWalkerError(error, { authMessage, failureMessage, ret
     );
 }
 
-// Browser-side helper bundle. Embedded into IIFEs as a string template.
-// Stays self-contained so an adapter can paste `${BROWSER_HELPERS}` into its
-// `page.evaluate` script and call any helper inside.
-export const BROWSER_HELPERS = `
-function asNumber(value) {
-  if (value === null || value === undefined || value === '') return null;
-  const n = Number(value);
-  return Number.isFinite(n) ? n : null;
-}
-
-function cleanText(value, maxLength) {
-  return String(value ?? '').replace(/\\s+/g, ' ').trim().slice(0, maxLength ?? 500);
-}
-
-function getCookie(name) {
-  const prefix = name + '=';
-  for (const part of (document.cookie || '').split('; ')) {
-    if (part.startsWith(prefix)) return decodeURIComponent(part.slice(prefix.length));
-  }
-  return '';
-}
-
-async function fetchJson(url) {
-  const requestUrl = new URL(url, ${JSON.stringify(TIKTOK_HOST)}).toString();
-  const res = await fetch(requestUrl, {
-    credentials: 'include',
-    headers: { accept: 'application/json,text/plain,*/*' },
-  });
-  const text = await res.text();
-  if (!res.ok) {
-    throw new Error('HTTP ' + res.status + ' from ' + requestUrl + ': ' + text.slice(0, 160));
-  }
-  if (!text.trim()) return {};
-  try {
-    return JSON.parse(text);
-  } catch (error) {
-    throw new Error('invalid JSON from ' + requestUrl + ': ' + (error instanceof Error ? error.message : String(error)));
-  }
-}
-
-function assertTikTokApiSuccess(data, label) {
-  if (!data || typeof data !== 'object') return;
-  const code = data.status_code ?? data.statusCode;
-  if (code === undefined || code === null || Number(code) === 0) return;
-  const message = cleanText(data.status_msg ?? data.statusMsg ?? data.message ?? data.msg ?? code, 240);
-  if (Number(code) === 8 || /auth|captcha|login|permission|unauthori[sz]ed|forbidden/i.test(message)) {
-    throw new Error('AUTH_REQUIRED: ' + label + ' API failed: ' + message);
-  }
-  throw new Error(label + ' API failed: ' + message);
-}
-
+const UNIVERSAL_HELPERS = `
 function findUniversalData() {
+  const raw = document.getElementById('__UNIVERSAL_DATA_FOR_REHYDRATION__')?.textContent;
+  if (raw) {
+    try { return JSON.parse(raw); } catch { /* try older embedded snapshots */ }
+  }
   const scripts = Array.from(document.querySelectorAll('script'));
   for (const script of scripts) {
     const text = script.textContent || '';
@@ -302,6 +256,89 @@ function walkObjects(root, visit) {
   }
   return false;
 }
+`;
+
+// The live app context identifies the viewer. A profile in user-detail
+// may belong to somebody else and needs an explicit owner flag.
+export const VIEWER_SCRIPT = `(() => {
+  function identity(user) {
+    const id = user?.secUid || user?.sec_uid;
+    if (typeof id !== 'string' || !id.trim()) return null;
+    return {
+      sec_uid: id.trim(),
+      username: String(user.uniqueId || user.unique_id || user.username || ''),
+      nickname: String(user.nickname || user.nickName || ''),
+    };
+  }
+  const appUser = data => identity(data?.__DEFAULT_SCOPE__?.['webapp.app-context']?.user);
+  const live = appUser(window.__$UNIVERSAL_DATA$__);
+  if (live) return live;
+  const snapshot = findUniversalData();
+  let viewer = appUser(snapshot);
+  if (!viewer) {
+    walkObjects(snapshot, node => {
+      const u = node.user;
+      if (u?.isOwner === true || u?.is_owner === true || u?.isCurrentUser === true) viewer = identity(u);
+      return !!viewer;
+    });
+  }
+  return viewer;
+})()`;
+
+export const VIEWER_LOOKUP = `(() => { ${UNIVERSAL_HELPERS}; return ${VIEWER_SCRIPT}; })()`;
+
+// Browser-side helper bundle. Embedded into IIFEs as a string template.
+// Stays self-contained so an adapter can paste `${BROWSER_HELPERS}` into its
+// `page.evaluate` script and call any helper inside.
+export const BROWSER_HELPERS = `
+function asNumber(value) {
+  if (value === null || value === undefined || value === '') return null;
+  const n = Number(value);
+  return Number.isFinite(n) ? n : null;
+}
+
+function cleanText(value, maxLength) {
+  return String(value ?? '').replace(/\\s+/g, ' ').trim().slice(0, maxLength ?? 500);
+}
+
+function getCookie(name) {
+  const prefix = name + '=';
+  for (const part of (document.cookie || '').split('; ')) {
+    if (part.startsWith(prefix)) return decodeURIComponent(part.slice(prefix.length));
+  }
+  return '';
+}
+
+async function fetchJson(url) {
+  const requestUrl = new URL(url, ${JSON.stringify(TIKTOK_HOST)});
+  const res = await fetch(requestUrl.href, {
+    credentials: 'include',
+    headers: { accept: 'application/json,text/plain,*/*' },
+  });
+  const text = await res.text();
+  if (!res.ok) {
+    throw new Error('HTTP ' + res.status + ' from ' + requestUrl.pathname);
+  }
+  if (!text.trim()) throw new Error('empty response from TikTok API');
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new Error('invalid JSON from ' + requestUrl.pathname);
+  }
+}
+
+function assertTikTokApiSuccess(data, label) {
+  if (!data || typeof data !== 'object') return;
+  const code = data.status_code ?? data.statusCode;
+  if (code === undefined || code === null || Number(code) === 0) return;
+  const message = cleanText(data.status_msg ?? data.statusMsg ?? data.message ?? data.msg ?? code, 240);
+  if (Number(code) === 8 || /auth|captcha|login|permission|unauthori[sz]ed|forbidden/i.test(message)) {
+    throw new Error('AUTH_REQUIRED: ' + label + ' API failed: ' + message);
+  }
+  throw new Error(label + ' API failed: ' + message);
+}
+
+${UNIVERSAL_HELPERS}
 
 function findValueByKey(root, key) {
   let found = null;

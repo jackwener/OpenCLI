@@ -27,7 +27,13 @@ export type CommandArgs = Record<string, any>;
 export type BrowserCommandFunc = (page: IPage, kwargs: CommandArgs, debug?: boolean) => Promise<unknown>;
 export type NonBrowserCommandFunc = (kwargs: CommandArgs, debug?: boolean) => Promise<unknown>;
 export type CommandAccess = 'read' | 'write';
+export type CommandOrigin = 'builtin' | 'user' | 'override' | 'plugin';
 export type SiteSessionMode = 'ephemeral' | 'persistent';
+
+export interface AuthStatusMetadata {
+  quickCheck?: BrowserCommandFunc;
+  refresh?: BrowserCommandFunc;
+}
 
 interface BaseCliCommand {
   site: string;
@@ -44,6 +50,8 @@ interface BaseCliCommand {
   pipeline?: Record<string, unknown>[];
   /** Origin of this command: 'yaml', 'ts', or plugin name. */
   source?: string;
+  /** Discovery tier for runtime catalogs and desktop UI badges. */
+  origin?: CommandOrigin;
   footerExtra?: (kwargs: CommandArgs) => string | undefined;
   validateArgs?: (kwargs: CommandArgs) => void;
   /**
@@ -64,8 +72,12 @@ interface BaseCliCommand {
   navigateBefore?: boolean | string;
   /** Site session lifecycle for adapter commands. */
   siteSession?: SiteSessionMode;
+  /** Default browser window mode for commands whose UX requires visibility. */
+  defaultWindowMode?: 'foreground' | 'background';
   /** Override the default CLI output format when the user does not pass -f/--format. */
   defaultFormat?: 'table' | 'plain' | 'json' | 'yaml' | 'yml' | 'md' | 'markdown' | 'csv';
+  /** Optional auth-status metadata attached by shared auth adapters. */
+  authStatus?: AuthStatusMetadata;
 }
 
 export interface BrowserCliCommand extends BaseCliCommand {
@@ -101,11 +113,11 @@ type RequiredCliOptions = {
 };
 
 type BrowserStrategy = Exclude<Strategy, Strategy.PUBLIC | Strategy.LOCAL>;
-type BrowserCliOptions = Partial<Omit<BrowserCliCommand, 'args' | 'description' | 'browser' | 'strategy'>> & RequiredCliOptions & (
+type BrowserCliOptions = Partial<Omit<BrowserCliCommand, 'args' | 'description' | 'browser' | 'strategy' | 'origin'>> & RequiredCliOptions & (
   | { browser: true; strategy?: Strategy }
   | { browser?: true; strategy?: BrowserStrategy }
 );
-type NonBrowserCliOptions = Partial<Omit<NonBrowserCliCommand, 'args' | 'description'>> & RequiredCliOptions & (
+type NonBrowserCliOptions = Partial<Omit<NonBrowserCliCommand, 'args' | 'description' | 'origin'>> & RequiredCliOptions & (
   | { browser: false }
   | { strategy: Strategy.PUBLIC | Strategy.LOCAL; browser?: false }
 );
@@ -135,9 +147,12 @@ export function cli(opts: CliOptions): CliCommand {
     func: opts.func,
     pipeline: opts.pipeline,
     footerExtra: opts.footerExtra,
+    validateArgs: opts.validateArgs,
     navigateBefore: opts.navigateBefore,
     siteSession: opts.siteSession,
+    defaultWindowMode: opts.defaultWindowMode,
     defaultFormat: opts.defaultFormat,
+    authStatus: opts.authStatus,
   };
 
   registerCommand(cmd);
@@ -150,6 +165,46 @@ export function getRegistry(): Map<string, CliCommand> {
 
 export function fullName(cmd: Pick<BaseCliCommand, 'site' | 'name'>): string {
   return `${cmd.site}/${cmd.name}`;
+}
+
+/**
+ * Snapshot canonical command entries (ignoring alias keys) so origin tagging
+ * is immune to added or colliding command aliases.
+ */
+export function snapshotCanonicalCommands(
+  registry: ReadonlyMap<string, CliCommand>,
+): Map<string, CliCommand> {
+  const snapshot = new Map<string, CliCommand>();
+  for (const [key, cmd] of registry.entries()) {
+    if (key === fullName(cmd)) snapshot.set(key, cmd);
+  }
+  return snapshot;
+}
+
+/**
+ * Stamp `origin` on commands added or replaced since `beforeSnapshot`.
+ * Evaluates strictly on canonical `site/name` keys so new aliases on an
+ * override never downgrade `'override'` to `'user'`, and user aliases
+ * colliding with built-in aliases never misclassify `'user'` as `'override'`.
+ */
+export function stampDiscoveredOrigins(
+  registry: ReadonlyMap<string, CliCommand>,
+  beforeSnapshot: ReadonlyMap<string, CliCommand>,
+  tier: 'builtin' | 'user' | 'plugin',
+): void {
+  for (const [key, cmd] of registry.entries()) {
+    if (key !== fullName(cmd)) continue;
+    if (tier === 'builtin') {
+      cmd.origin ??= 'builtin';
+      continue;
+    }
+    if (beforeSnapshot.get(key) === cmd) continue;
+    cmd.origin = tier === 'plugin'
+      ? 'plugin'
+      : beforeSnapshot.has(key)
+        ? 'override'
+        : 'user';
+  }
 }
 
 export function strategyLabel(cmd: CliCommand): string {
@@ -211,9 +266,19 @@ export function registerCommand(cmd: RawCliCommand): void {
   const normalized = normalizeCommand(cmd);
   const canonicalKey = fullName(normalized);
   const existing = _registry.get(canonicalKey);
-  if (existing?.aliases) {
-    for (const alias of existing.aliases) {
-      _registry.delete(`${existing.site}/${alias}`);
+  if (existing) {
+    if (fullName(existing) === canonicalKey) {
+      if (existing.aliases) {
+        for (const alias of existing.aliases) {
+          const aliasKey = `${existing.site}/${alias}`;
+          if (_registry.get(aliasKey) === existing) {
+            _registry.delete(aliasKey);
+          }
+        }
+      }
+    } else if (existing.aliases) {
+      const remaining = existing.aliases.filter(alias => `${existing.site}/${alias}` !== canonicalKey);
+      existing.aliases = remaining.length > 0 ? remaining : undefined;
     }
   }
 
@@ -221,7 +286,24 @@ export function registerCommand(cmd: RawCliCommand): void {
   normalized.aliases = aliases.length > 0 ? aliases : undefined;
   _registry.set(canonicalKey, normalized);
   for (const alias of aliases) {
-    _registry.set(`${normalized.site}/${alias}`, normalized);
+    const aliasKey = `${normalized.site}/${alias}`;
+    const prevAtAlias = _registry.get(aliasKey);
+    if (prevAtAlias && prevAtAlias !== normalized) {
+      if (fullName(prevAtAlias) === aliasKey) {
+        if (prevAtAlias.aliases) {
+          for (const prevAlias of prevAtAlias.aliases) {
+            const prevAliasKey = `${prevAtAlias.site}/${prevAlias}`;
+            if (_registry.get(prevAliasKey) === prevAtAlias) {
+              _registry.delete(prevAliasKey);
+            }
+          }
+        }
+      } else if (prevAtAlias.aliases) {
+        const remaining = prevAtAlias.aliases.filter(a => `${prevAtAlias.site}/${a}` !== aliasKey);
+        prevAtAlias.aliases = remaining.length > 0 ? remaining : undefined;
+      }
+    }
+    _registry.set(aliasKey, normalized);
   }
 }
 

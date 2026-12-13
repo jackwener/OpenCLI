@@ -1,9 +1,25 @@
 import { describe, expect, it } from 'vitest';
 import { JSDOM } from 'jsdom';
-import { __test__ } from './shared.js';
+import { __test__, parseTwidUserId } from './shared.js';
 import { ArgumentError } from '@jackwener/opencli/errors';
 
-const { extractMedia, extractCard, extractQuotedTweet, parseTweetUrl, buildTwitterArticleScopeSource, unwrapBrowserResult, normalizeTwitterGraphqlPayload, normalizeTwitterScreenName, sanitizeTwitterOperationMetadata } = __test__;
+const {
+    extractMedia,
+    extractAuthorAvatar,
+    extractCard,
+    extractQuotedTweet,
+    parseTweetUrl,
+    buildTwitterArticleScopeSource,
+    buildUserByScreenNameQueryUrl,
+    unwrapBrowserResult,
+    normalizeTwitterGraphqlPayload,
+    normalizeTwitterScreenName,
+    normalizeTwitterOperationFlags,
+    sanitizeTwitterOperationMetadata,
+    looksLikePrivateTwitterTimeline,
+    parseOperationFromBundleText,
+    describeTwitterApiError,
+} = __test__;
 
 function makeCardTweet({ name, bindings, expandedUrl, urls }) {
     const tweet = {
@@ -26,6 +42,29 @@ function imgBinding(key, url) {
 }
 
 describe('twitter browser result helpers', () => {
+    it('builds the legacy queryId UserByScreenName URL contract', () => {
+        const url = new URL(buildUserByScreenNameQueryUrl('query_123', 'jack'), 'https://x.com');
+        expect(url.pathname).toBe('/i/api/graphql/query_123/UserByScreenName');
+        expect(JSON.parse(url.searchParams.get('variables'))).toEqual({
+            screen_name: 'jack',
+            withSafetyModeUserFields: true,
+        });
+        expect(JSON.parse(url.searchParams.get('features'))).toEqual({
+            hidden_profile_subscriptions_enabled: true,
+            rweb_tipjar_consumption_enabled: true,
+            responsive_web_graphql_exclude_directive_enabled: true,
+            verified_phone_label_enabled: false,
+            subscriptions_verification_info_is_identity_verified_enabled: true,
+            subscriptions_verification_info_verified_since_enabled: true,
+            highlights_tweets_tab_ui_enabled: true,
+            responsive_web_twitter_article_notes_tab_enabled: true,
+            subscriptions_feature_can_gift_premium: true,
+            creator_subscriptions_tweet_preview_api_enabled: true,
+            responsive_web_graphql_skip_user_profile_image_extensions_enabled: false,
+            responsive_web_graphql_timeline_navigation_enabled: true,
+        });
+    });
+
     it('unwraps Browser Bridge exec envelopes', () => {
         expect(unwrapBrowserResult({ session: 'site:twitter', data: '123' })).toBe('123');
         expect(unwrapBrowserResult({ data: { user: true } })).toEqual({ data: { user: true } });
@@ -48,12 +87,6 @@ describe('twitter browser result helpers', () => {
     });
 
     it('falls back to baked features / fieldToggles when the bundle parser returns empty maps', () => {
-        // Regression guard: resolveTwitterOperationMetadata's bundle parser can
-        // find a queryId but miss `featureSwitches:[...]` (e.g. minification
-        // change, or the 2500-char snippet window truncating before the array).
-        // In that case keysToFlags(undefined) returns {}; if sanitize kept the
-        // empty map, Twitter would receive a request with no features and reply
-        // 400, surfacing a misleading "queryId expired" error.
         const result = sanitizeTwitterOperationMetadata({
             queryId: 'newQueryId',
             features: {},
@@ -84,6 +117,48 @@ describe('twitter browser result helpers', () => {
         expect(result.fieldToggles).toEqual({ fallback_field: true });
     });
 
+    it('normalizes operation feature arrays and boolean maps without losing false flags', () => {
+        expect(normalizeTwitterOperationFlags(['feature_a', 'feature_b'])).toEqual({
+            feature_a: true,
+            feature_b: true,
+        });
+        expect(normalizeTwitterOperationFlags({
+            rweb_video_screen_enabled: false,
+            responsive_web_graphql_timeline_navigation_enabled: true,
+            ignored_non_boolean: 'true',
+        })).toEqual({
+            rweb_video_screen_enabled: false,
+            responsive_web_graphql_timeline_navigation_enabled: true,
+        });
+    });
+
+    it('keeps GitHub placeholder-style features boolean maps instead of falling back', () => {
+        const result = sanitizeTwitterOperationMetadata({
+            queryId: 'newQueryId',
+            features: {
+                rweb_video_screen_enabled: false,
+                responsive_web_graphql_timeline_navigation_enabled: true,
+            },
+            fieldToggles: {
+                withArticlePlainText: true,
+            },
+        }, {
+            queryId: 'fallback',
+            features: { fallback_feature: true },
+            fieldToggles: { fallback_field: true },
+        });
+        expect(result).toEqual({
+            queryId: 'newQueryId',
+            features: {
+                rweb_video_screen_enabled: false,
+                responsive_web_graphql_timeline_navigation_enabled: true,
+            },
+            fieldToggles: {
+                withArticlePlainText: true,
+            },
+        });
+    });
+
     it('normalizes GraphQL payloads when the bridge strips the top-level data key', () => {
         expect(normalizeTwitterGraphqlPayload({ user: { result: {} } })).toEqual({
             data: { user: { result: {} } },
@@ -92,6 +167,76 @@ describe('twitter browser result helpers', () => {
             data: { search_by_raw_query: { search_timeline: {} } },
         });
         expect(normalizeTwitterGraphqlPayload({ data: { user: {} } })).toEqual({ data: { user: {} } });
+    });
+});
+
+describe('parseOperationFromBundleText (bundle queryId resolver)', () => {
+    it('extracts queryId + featureSwitches + fieldToggles when queryId precedes operationName', () => {
+        const bundle = 'something={queryId:"FRESH_ID_AAA",operationName:"SearchTimeline",metadata:{featureSwitches:["feat_one","feat_two"],fieldToggles:["ft_one"]}};other';
+        const result = parseOperationFromBundleText(bundle, 'SearchTimeline');
+        expect(result).toEqual({
+            queryId: 'FRESH_ID_AAA',
+            features: { feat_one: true, feat_two: true },
+            fieldToggles: { ft_one: true },
+        });
+    });
+
+    it('extracts queryId when operationName precedes queryId (reverse order)', () => {
+        const bundle = 'mod={operationName:"SearchTimeline",queryId:"REVERSED_ID_BBB",metadata:{featureSwitches:["x"],fieldToggles:[]}};tail';
+        const result = parseOperationFromBundleText(bundle, 'SearchTimeline');
+        expect(result?.queryId).toBe('REVERSED_ID_BBB');
+        expect(result?.features).toEqual({ x: true });
+    });
+
+    it("does not return another operation's queryId from a neighboring module (cross-module pollution)", () => {
+        // Regression guard: the previous resolver cut a snippet via lastIndexOf('e.exports=')
+        // / indexOf('}}}') around the operationName marker, then ran /queryId:"..."/
+        // unanchored. That returned the first queryId in the snippet — often
+        // belonging to a different operation in the same chunk. Twitter then
+        // rejected the request as a stale queryId, surfacing as "queryId expired".
+        const bundle = [
+            'e.exports={queryId:"OTHER_QID_AAA",operationName:"UserTweets",metadata:{}};',
+            'e.exports={queryId:"SEARCH_QID_BBB",operationName:"SearchTimeline",metadata:{featureSwitches:["f1"],fieldToggles:[]}};',
+        ].join('');
+        const result = parseOperationFromBundleText(bundle, 'SearchTimeline');
+        expect(result?.queryId).toBe('SEARCH_QID_BBB');
+        expect(result?.queryId).not.toBe('OTHER_QID_AAA');
+    });
+
+    it('returns null when operationName is absent from the bundle', () => {
+        const bundle = 'no operation here, just queryId:"STRAY_QID" floating around';
+        expect(parseOperationFromBundleText(bundle, 'SearchTimeline')).toBeNull();
+    });
+
+    it('returns null when queryId is too far from operationName (cross-object)', () => {
+        // The [^}]{0,400} separator prevents matches that cross object boundaries
+        // (a `}` between queryId and operationName means they belong to different
+        // objects/modules).
+        const bundle = 'e.exports={queryId:"WRONG_QID"};lots_of_other_code={};e.exports={operationName:"SearchTimeline",noQueryIdHere:true};';
+        expect(parseOperationFromBundleText(bundle, 'SearchTimeline')).toBeNull();
+    });
+
+    it('falls back to empty features when featureSwitches array is not in the window', () => {
+        // sanitizeTwitterOperationMetadata then uses the baked fallback features.
+        const bundle = 'e.exports={queryId:"BARE_QID",operationName:"SearchTimeline"};';
+        const result = parseOperationFromBundleText(bundle, 'SearchTimeline');
+        expect(result?.queryId).toBe('BARE_QID');
+        expect(result?.features).toEqual({});
+        expect(result?.fieldToggles).toEqual({});
+    });
+
+    it('escapes regex metacharacters in operationName', () => {
+        // Defensive — operationName values are controlled by callers but escaping
+        // protects against future operation names with special chars.
+        const bundle = 'queryId:"ESCAPED_QID"___operationName:"Foo.Bar"___';
+        const result = parseOperationFromBundleText(bundle, 'Foo.Bar');
+        expect(result?.queryId).toBe('ESCAPED_QID');
+    });
+
+    it('returns null for empty / invalid input', () => {
+        expect(parseOperationFromBundleText('', 'SearchTimeline')).toBeNull();
+        expect(parseOperationFromBundleText('text', '')).toBeNull();
+        expect(parseOperationFromBundleText(null, 'SearchTimeline')).toBeNull();
     });
 });
 
@@ -138,6 +283,22 @@ describe('twitter parseTweetUrl', () => {
         });
     });
 
+    it('accepts and normalizes /photo/<n> and /video/<n> suffixes only when allowMediaSuffix is true', () => {
+        expect(parseTweetUrl('https://x.com/alice/status/2040254679301718161/video/1', { allowMediaSuffix: true })).toEqual({
+            id: '2040254679301718161',
+            url: 'https://x.com/alice/status/2040254679301718161',
+        });
+        expect(parseTweetUrl('https://x.com/alice/status/2040254679301718161/photo/2?s=20', { allowMediaSuffix: true })).toEqual({
+            id: '2040254679301718161',
+            url: 'https://x.com/alice/status/2040254679301718161?s=20',
+        });
+        expect(() => parseTweetUrl('https://x.com/alice/status/2040254679301718161/photo/1')).toThrow(ArgumentError);
+        expect(() => parseTweetUrl('https://x.com/alice/status/2040254679301718161/video/1')).toThrow(ArgumentError);
+        expect(() => parseTweetUrl('https://x.com/alice/status/2040254679301718161/analytics', { allowMediaSuffix: true })).toThrow(ArgumentError);
+        expect(() => parseTweetUrl('https://x.com/alice/status/2040254679301718161/photo/abc', { allowMediaSuffix: true })).toThrow(ArgumentError);
+        expect(() => parseTweetUrl('https://x.com/alice/status/2040254679301718161/video/1/extra', { allowMediaSuffix: true })).toThrow(ArgumentError);
+    });
+
     it('rejects non-https, off-domain, host-suffix, embedded, and path-suffix URLs', () => {
         const invalid = [
             'http://x.com/alice/status/2040254679301718161',
@@ -145,6 +306,7 @@ describe('twitter parseTweetUrl', () => {
             'https://x.com.evil.com/alice/status/2040254679301718161',
             'https://evil.com/?next=https://x.com/alice/status/2040254679301718161',
             'https://x.com/alice/status/2040254679301718161/photo/1',
+            'https://x.com/alice/status/2040254679301718161/analytics',
         ];
         for (const url of invalid) {
             expect(() => parseTweetUrl(url)).toThrow(ArgumentError);
@@ -259,11 +421,13 @@ describe('twitter buildTwitterArticleScopeSource', () => {
 
 describe('twitter extractMedia', () => {
     it('returns false + empty list when legacy has no media', () => {
-        expect(extractMedia({})).toEqual({ has_media: false, media_urls: [] });
-        expect(extractMedia(undefined)).toEqual({ has_media: false, media_urls: [] });
+        expect(extractMedia({})).toEqual({ has_media: false, media_urls: [], media_posters: [], media_durations: [] });
+        expect(extractMedia(undefined)).toEqual({ has_media: false, media_urls: [], media_posters: [], media_durations: [] });
         expect(extractMedia({ extended_entities: { media: [] } })).toEqual({
             has_media: false,
             media_urls: [],
+            media_posters: [],
+            media_durations: [],
         });
     });
 
@@ -278,6 +442,11 @@ describe('twitter extractMedia', () => {
         });
         expect(result.has_media).toBe(true);
         expect(result.media_urls).toEqual([
+            'https://pbs.twimg.com/media/a.jpg',
+            'https://pbs.twimg.com/media/b.jpg',
+        ]);
+        // For photos the poster equals the photo URL itself.
+        expect(result.media_posters).toEqual([
             'https://pbs.twimg.com/media/a.jpg',
             'https://pbs.twimg.com/media/b.jpg',
         ]);
@@ -314,6 +483,14 @@ describe('twitter extractMedia', () => {
             'https://video.twimg.com/x.mp4',
             'https://video.twimg.com/g.mp4',
         ]);
+        // The previously-discarded video_info thumbnails are now exposed as
+        // posters, index-aligned with media_urls and distinct from the mp4 URLs.
+        expect(result.media_posters).toEqual([
+            'https://pbs.twimg.com/media/thumb.jpg',
+            'https://pbs.twimg.com/tweet_video_thumb/g.jpg',
+        ]);
+        expect(result.media_posters[0]).not.toBe(result.media_urls[0]);
+        expect(result.media_posters[1]).not.toBe(result.media_urls[1]);
     });
 
     it('falls back to media_url_https when no mp4 variant is available', () => {
@@ -331,6 +508,8 @@ describe('twitter extractMedia', () => {
         expect(result).toEqual({
             has_media: true,
             media_urls: ['https://pbs.twimg.com/media/thumb.jpg'],
+            media_posters: ['https://pbs.twimg.com/media/thumb.jpg'],
+            media_durations: [0],
         });
     });
 
@@ -345,7 +524,81 @@ describe('twitter extractMedia', () => {
         expect(result).toEqual({
             has_media: true,
             media_urls: ['https://pbs.twimg.com/media/c.jpg'],
+            media_posters: ['https://pbs.twimg.com/media/c.jpg'],
+            media_durations: [0],
         });
+    });
+
+    it('picks the highest-bitrate mp4 variant, not the first one', () => {
+        const result = extractMedia({
+            extended_entities: {
+                media: [
+                    {
+                        type: 'video',
+                        media_url_https: 'https://pbs.twimg.com/media/thumb.jpg',
+                        video_info: {
+                            duration_millis: 30500,
+                            // X returns variants ascending by bitrate; 480x270 comes first.
+                            variants: [
+                                { content_type: 'video/mp4', bitrate: 288000, url: 'https://video.twimg.com/480x270.mp4' },
+                                { content_type: 'video/mp4', bitrate: 832000, url: 'https://video.twimg.com/640x360.mp4' },
+                                { content_type: 'application/x-mpegURL', url: 'https://video.twimg.com/x.m3u8' },
+                                { content_type: 'video/mp4', bitrate: 2176000, url: 'https://video.twimg.com/1280x720.mp4' },
+                            ],
+                        },
+                    },
+                ],
+            },
+        });
+        expect(result.media_urls).toEqual(['https://video.twimg.com/1280x720.mp4']);
+        expect(result.media_durations).toEqual([30500]);
+    });
+
+    it('reports media_durations index-aligned with media_urls (0 for photos)', () => {
+        const result = extractMedia({
+            extended_entities: {
+                media: [
+                    { type: 'photo', media_url_https: 'https://pbs.twimg.com/media/a.jpg' },
+                    {
+                        type: 'video',
+                        media_url_https: 'https://pbs.twimg.com/media/thumb.jpg',
+                        video_info: {
+                            duration_millis: 12345,
+                            variants: [{ content_type: 'video/mp4', bitrate: 832000, url: 'https://video.twimg.com/v.mp4' }],
+                        },
+                    },
+                    {
+                        // Video with no duration_millis: still aligned, reported as 0.
+                        type: 'animated_gif',
+                        media_url_https: 'https://pbs.twimg.com/tweet_video_thumb/g.jpg',
+                        video_info: {
+                            variants: [{ content_type: 'video/mp4', url: 'https://video.twimg.com/g.mp4' }],
+                        },
+                    },
+                ],
+            },
+        });
+        expect(result.media_urls).toHaveLength(3);
+        expect(result.media_durations).toEqual([0, 12345, 0]);
+    });
+});
+
+describe('twitter extractAuthorAvatar', () => {
+    it('upgrades the _normal suffix to _400x400', () => {
+        expect(extractAuthorAvatar({
+            legacy: { profile_image_url_https: 'https://pbs.twimg.com/profile_images/1/abc_normal.jpg' },
+        })).toBe('https://pbs.twimg.com/profile_images/1/abc_400x400.jpg');
+    });
+
+    it('reads the newer avatar.image_url shape', () => {
+        expect(extractAuthorAvatar({
+            avatar: { image_url: 'https://pbs.twimg.com/profile_images/1/abc_normal.png' },
+        })).toBe('https://pbs.twimg.com/profile_images/1/abc_400x400.png');
+    });
+
+    it('returns an empty string when the user object carries no avatar', () => {
+        expect(extractAuthorAvatar({})).toBe('');
+        expect(extractAuthorAvatar(undefined)).toBe('');
     });
 });
 
@@ -626,6 +879,8 @@ describe('twitter extractQuotedTweet', () => {
             url: 'https://x.com/alice/status/2040254679301718161',
             has_media: false,
             media_urls: [],
+            media_posters: [],
+            media_durations: [],
         });
     });
 
@@ -651,6 +906,10 @@ describe('twitter extractQuotedTweet', () => {
         const q = extractQuotedTweet(tweet);
         expect(q.has_media).toBe(true);
         expect(q.media_urls).toEqual([
+            'https://pbs.twimg.com/media/a.jpg',
+            'https://pbs.twimg.com/media/b.jpg',
+        ]);
+        expect(q.media_posters).toEqual([
             'https://pbs.twimg.com/media/a.jpg',
             'https://pbs.twimg.com/media/b.jpg',
         ]);
@@ -754,5 +1013,132 @@ describe('twitter extractQuotedTweet', () => {
         expect(q?.id).toBe('200');
         expect(q?.text).toBe('level-1 quote text');
         expect(q).not.toHaveProperty('quoted_tweet');
+    });
+});
+
+describe('looksLikePrivateTwitterTimeline', () => {
+    it('returns true when result.timeline is an empty object', () => {
+        expect(looksLikePrivateTwitterTimeline({
+            data: { user: { result: { __typename: 'User', timeline: {} } } },
+        })).toBe(true);
+    });
+    it('returns false when timeline.timeline.instructions is present', () => {
+        expect(looksLikePrivateTwitterTimeline({
+            data: { user: { result: { timeline: { timeline: { instructions: [] } } } } },
+        })).toBe(false);
+    });
+    it('returns false when timeline_v2.timeline.instructions is present', () => {
+        expect(looksLikePrivateTwitterTimeline({
+            data: { user: { result: { timeline_v2: { timeline: { instructions: [] } } } } },
+        })).toBe(false);
+    });
+    it('returns false when result is missing entirely', () => {
+        expect(looksLikePrivateTwitterTimeline({})).toBe(false);
+        expect(looksLikePrivateTwitterTimeline(null)).toBe(false);
+        expect(looksLikePrivateTwitterTimeline({ data: { user: {} } })).toBe(false);
+    });
+    it('returns false for non-empty malformed timeline objects', () => {
+        expect(looksLikePrivateTwitterTimeline({
+            data: { user: { result: { timeline: { unexpected: true } } } },
+        })).toBe(false);
+        expect(looksLikePrivateTwitterTimeline({
+            data: { user: { result: { timeline: { timeline: {} } } } },
+        })).toBe(false);
+    });
+    it('returns true when timeline_v2.timeline is an empty object', () => {
+        expect(looksLikePrivateTwitterTimeline({
+            data: { user: { result: { timeline_v2: { timeline: {} } } } },
+        })).toBe(true);
+    });
+});
+
+describe('describeTwitterApiError', () => {
+    it('429 -> rate-limited language so callers cool down instead of treating as queryId expiry', () => {
+        const msg = describeTwitterApiError('SearchTimeline', 429);
+        expect(msg).toContain('HTTP 429');
+        expect(msg).toContain('SearchTimeline');
+        expect(msg).toContain('rate-limited');
+        expect(msg).toContain('cooldown');
+        expect(msg).not.toContain('queryId');
+    });
+
+    it('401 -> auth-failed language so callers trigger re-login instead of retrying', () => {
+        const msg = describeTwitterApiError('TweetDetail', 401);
+        expect(msg).toContain('HTTP 401');
+        expect(msg).toContain('auth failed');
+        expect(msg).toContain('re-login');
+    });
+
+    it('403 -> forbidden language with cookie-scope hint', () => {
+        const msg = describeTwitterApiError('Likes', 403);
+        expect(msg).toContain('HTTP 403');
+        expect(msg).toContain('forbidden');
+    });
+
+    it('404 -> not-found language so callers map to empty/missing', () => {
+        const msg = describeTwitterApiError('UserByScreenName', 404);
+        expect(msg).toContain('HTTP 404');
+        expect(msg).toContain('not found');
+    });
+
+    it('5xx (500) -> server-error language so callers retry later', () => {
+        const msg = describeTwitterApiError('Bookmarks', 500);
+        expect(msg).toContain('HTTP 500');
+        expect(msg).toContain('server error');
+    });
+
+    it('5xx (503) -> server-error language', () => {
+        const msg = describeTwitterApiError('UserTweets', 503);
+        expect(msg).toContain('HTTP 503');
+        expect(msg).toContain('server error');
+    });
+
+    it('unknown code -> falls back to queryId/schema-change hint (the original guess, now scoped)', () => {
+        const msg = describeTwitterApiError('SearchTimeline', 999);
+        expect(msg).toContain('HTTP 999');
+        expect(msg).toContain('queryId');
+        expect(msg).toContain('schema change');
+    });
+
+    it('numeric-string status (e.g. "429" from JSON) still routes to rate-limited branch', () => {
+        const msg = describeTwitterApiError('SearchTimeline', '429');
+        expect(msg).toContain('rate-limited');
+    });
+
+    it('appends adapter-specific extraHint in parentheses after the generic suffix', () => {
+        const msg = describeTwitterApiError('ListLatestTweetsTimeline', 404, 'list may be private');
+        expect(msg).toContain('not found');
+        expect(msg).toContain('(list may be private)');
+    });
+
+    it('runtime-interpolated extraHint (e.g. folder id) is preserved verbatim', () => {
+        const msg = describeTwitterApiError('BookmarkFolderTimeline', 404, 'folder=abc123');
+        expect(msg).toContain('(folder=abc123)');
+    });
+
+    it('preserves "HTTP <status>:" prefix for backward-compat string matching by downstream pipelines', () => {
+        // Downstream callers (ml-scout, ad-hoc scripts) may regex-match
+        // /HTTP (\d+):/ to extract status code. The refactor must keep
+        // that prefix verbatim so existing log parsers don't break.
+        const cases = [400, 401, 403, 404, 429, 500, 503, 999];
+        for (const code of cases) {
+            const msg = describeTwitterApiError('SearchTimeline', code);
+            expect(msg).toMatch(/^HTTP \d+: /);
+            expect(msg).toContain(`HTTP ${code}:`);
+        }
+    });
+});
+
+describe('parseTwidUserId', () => {
+    it('reads the rest_id from encoded, decoded and quoted twid values', () => {
+        expect(parseTwidUserId('u%3D1234567890')).toBe('1234567890');
+        expect(parseTwidUserId('u=1234567890')).toBe('1234567890');
+        expect(parseTwidUserId('"u%3D1234567890"')).toBe('1234567890');
+    });
+
+    it('rejects missing or malformed values', () => {
+        for (const value of [undefined, '', 'u%3D', 'u%3Dabc', 'x%3D123', 'u%3D123%26v%3D1', '%E0%A4%A']) {
+            expect(parseTwidUserId(value)).toBe('');
+        }
     });
 });

@@ -1,6 +1,7 @@
 import { cli, Strategy } from '@jackwener/opencli/registry';
 import { AuthRequiredError, CommandExecutionError } from '@jackwener/opencli/errors';
-import { extractMedia, extractCard, extractQuotedTweet } from './shared.js';
+import { BROWSER_JSON_SNIFF_FN, throwIfLoginWall } from '@jackwener/opencli/utils';
+import { extractAuthorAvatar, extractMedia, extractCard, extractQuotedTweet, describeTwitterApiError } from './shared.js';
 import { TWITTER_BEARER_TOKEN, applyTopByEngagement } from './utils.js';
 // ── Twitter GraphQL constants ──────────────────────────────────────────
 const TWEET_DETAIL_QUERY_ID = 'nBS-WpgA6ZG0CyNHD517JQ';
@@ -10,6 +11,8 @@ const FEATURES = {
     creator_subscriptions_tweet_preview_api_enabled: true,
     responsive_web_graphql_timeline_navigation_enabled: true,
     responsive_web_graphql_skip_user_profile_image_extensions_enabled: false,
+    // Without this flag TweetDetail omits views.count entirely and every row reports '0'.
+    view_counts_everywhere_api_enabled: true,
     longform_notetweets_consumption_enabled: true,
     longform_notetweets_rich_text_read_enabled: true,
     longform_notetweets_inline_media_enabled: true,
@@ -50,10 +53,15 @@ function extractTweet(r, seen) {
     return {
         id: tw.rest_id,
         author: screenName,
+        author_avatar: extractAuthorAvatar(u),
+        author_verified: Boolean(u?.is_blue_verified || u?.legacy?.verified),
         bio,
         text: noteText || l.full_text || '',
         likes: l.favorite_count || 0,
         retweets: l.retweet_count || 0,
+        // Same shape `twitter search` emits: a numeric string, '0' when X omits it.
+        // Also feeds the log10(views) term of --top-by-engagement, which scored 0 before.
+        views: tw.views?.count || '0',
         in_reply_to: l.in_reply_to_status_id_str || undefined,
         created_at: l.created_at,
         url: `https://x.com/${screenName}/status/${tw.rest_id}`,
@@ -113,7 +121,7 @@ cli({
         { name: 'limit', type: 'int', default: 50 },
         { name: 'top-by-engagement', type: 'int', default: 0, help: 'When set to N>0, re-rank the thread by weighted engagement (likes×1 + retweets×3 + replies×2 + bookmarks×5 + log10(views+1)×0.5) and return the top N. Default 0 keeps the conversation\'s structural ordering.' },
     ],
-    columns: ['id', 'author', 'bio', 'text', 'likes', 'retweets', 'url', 'has_media', 'media_urls', 'card', 'quoted_tweet'],
+    columns: ['id', 'author', 'author_avatar', 'bio', 'text', 'likes', 'retweets', 'views', 'url', 'has_media', 'media_urls', 'media_posters', 'media_durations', 'card', 'quoted_tweet', 'author_verified'],
     func: async (page, kwargs) => {
         let tweetId = kwargs['tweet-id'];
         const urlMatch = tweetId.match(/\/status\/(\d+)/);
@@ -138,14 +146,16 @@ cli({
         let cursor = null;
         for (let i = 0; i < 5; i++) {
             const apiUrl = buildTweetDetailUrl(tweetId, cursor);
-            // Browser-side: just fetch + return JSON (3 lines)
-            const data = await page.evaluate(`async () => {
-        const r = await fetch("${apiUrl}", { headers: ${headers}, credentials: 'include' });
-        return r.ok ? await r.json() : { error: r.status };
-      }`);
+            // Browser-side: fetch + JSON parse with HTML-as-JSON sniffer so a
+            // login wall / WAF page surfaces as a structured LoginWallError
+            // instead of `SyntaxError: Unexpected token '<'`.
+            const data = throwIfLoginWall(await page.evaluate(`async () => {
+        ${BROWSER_JSON_SNIFF_FN}
+        return await fetchJsonOrLoginWall("${apiUrl}", { headers: ${headers}, credentials: 'include' });
+      }`), { url: apiUrl });
             if (data?.error) {
                 if (allTweets.length === 0)
-                    throw new CommandExecutionError(`HTTP ${data.error}: Tweet not found or queryId expired`);
+                    throw new CommandExecutionError(describeTwitterApiError('TweetDetail', data.error));
                 break;
             }
             // TypeScript-side: type-safe parsing + cursor extraction

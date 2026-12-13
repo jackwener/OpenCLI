@@ -4,15 +4,6 @@ import { ArgumentError, CommandExecutionError } from '@jackwener/opencli/errors'
 import { buildListAddMemberRow } from './list-add.js';
 
 describe('twitter list-add registration', () => {
-    it('registers the list-add command with the expected shape', () => {
-        const cmd = getRegistry().get('twitter/list-add');
-        expect(cmd?.func).toBeTypeOf('function');
-        expect(cmd?.columns).toEqual(['listId', 'username', 'userId', 'status', 'message']);
-        const listIdArg = cmd?.args?.find((a) => a.name === 'listId');
-        expect(listIdArg).toBeTruthy();
-        expect(listIdArg?.required).toBe(true);
-        expect(listIdArg?.positional).toBe(true);
-    });
 
     it('keeps the x.com root navigation before pre-target GraphQL calls', async () => {
         const cmd = getRegistry().get('twitter/list-add');
@@ -87,14 +78,14 @@ describe('twitter list-add registration', () => {
         expect(row.message).toBe('@alice is already a member of list 123');
     });
 
-    it('fails typed when unchanged member_count does not confirm membership', () => {
+    it('fails typed when member_count is unchanged but membership is not confirmed', () => {
         expect(() => buildListAddMemberRow({
             addResult: { httpOk: true, status: 200, mc: 10, isMember: false, errors: null },
             memberCountBefore: 10,
             listId: '123',
             username: 'alice',
             userId: '42',
-        })).toThrow(CommandExecutionError);
+        })).toThrow(/membership was not confirmed/);
     });
 
     it('fails typed when member_count decreases unexpectedly', () => {

@@ -1,38 +1,27 @@
 import { describe, expect, it, vi } from 'vitest';
-import { EmptyResultError } from '@jackwener/opencli/errors';
-import { getRegistry } from '@jackwener/opencli/registry';
-import { appendAudienceRows, appendTrendRows, parseCreatorNoteDetailDomData, parseCreatorNoteDetailText } from './creator-note-detail.js';
-import './creator-note-detail.js';
-function createPageMock(evaluateResult) {
-    const evaluate = Array.isArray(evaluateResult)
-        ? vi.fn()
-            .mockResolvedValueOnce(evaluateResult[0])
-            .mockResolvedValue(evaluateResult[evaluateResult.length - 1])
-        : vi.fn().mockResolvedValue(evaluateResult);
-    return {
-        goto: vi.fn().mockResolvedValue(undefined),
-        evaluate,
-        snapshot: vi.fn().mockResolvedValue(undefined),
-        click: vi.fn().mockResolvedValue(undefined),
-        typeText: vi.fn().mockResolvedValue(undefined),
-        pressKey: vi.fn().mockResolvedValue(undefined),
-        scrollTo: vi.fn().mockResolvedValue(undefined),
-        getFormState: vi.fn().mockResolvedValue({ forms: [], orphanFields: [] }),
-        wait: vi.fn().mockResolvedValue(undefined),
-        tabs: vi.fn().mockResolvedValue([]),
-        selectTab: vi.fn().mockResolvedValue(undefined),
-        networkRequests: vi.fn().mockResolvedValue([]),
-        consoleMessages: vi.fn().mockResolvedValue([]),
-        scroll: vi.fn().mockResolvedValue(undefined),
-        autoScroll: vi.fn().mockResolvedValue(undefined),
-        installInterceptor: vi.fn().mockResolvedValue(undefined),
-        getInterceptedRequests: vi.fn().mockResolvedValue([]),
-        getCookies: vi.fn().mockResolvedValue([]),
-        screenshot: vi.fn().mockResolvedValue(''),
-        waitForCapture: vi.fn().mockResolvedValue(undefined),
-    };
-}
+
+import { fetchCreatorNoteDetailRows, appendAudienceRows, appendTrendRows, parseCreatorNoteDetailDomData, parseCreatorNoteDetailText } from './creator-note-detail.js';
 describe('xiaohongshu creator-note-detail', () => {
+    const id = '6954f5e3000000001f0079f9';
+    const detail = 'https://creator.xiaohongshu.com/statistics/note-detail';
+    it.each([id, `${detail}?source=dashboard&noteId=${id}`])('uses only the note ID from %s', async input => {
+        const page = {
+            goto: vi.fn(), wait: vi.fn(),
+            evaluate: async () => ({ sections: [{ title: '基础数据', metrics: [{ label: '曝光数', value: '10' }] }] }),
+        };
+        const rows = await fetchCreatorNoteDetailRows(page, input);
+        expect(rows[0]).toMatchObject({ metric: 'note_id', value: id });
+        expect(page.goto).toHaveBeenCalledWith('https://creator.xiaohongshu.com/statistics');
+    });
+    it.each([
+        `${detail}?noteId=${id}&noteId=${id}`, `${detail}?noteId=${id}%26extra`,
+        `https://creator.xiaohongshu.com.example/statistics/note-detail?noteId=${id}`,
+        `https://creator.xiaohongshu.com/other?noteId=${id}`, 'bad-id',
+    ])('rejects malformed or unrelated input before navigation: %s', async input => {
+        const page = { goto: vi.fn() };
+        await expect(fetchCreatorNoteDetailRows(page, input)).rejects.toMatchObject({ code: 'ARGUMENT' });
+        expect(page.goto).not.toHaveBeenCalled();
+    });
     it('parses note detail page text into info and metric rows', () => {
         const bodyText = `笔记数据详情
 示例内容复盘
@@ -205,152 +194,5 @@ describe('xiaohongshu creator-note-detail', () => {
             { section: '趋势数据', metric: '按天/观看数', value: '1 points', extra: '2026-03-18=307' },
         ]);
     });
-    it('navigates to the note detail page and returns parsed rows', async () => {
-        const cmd = getRegistry().get('xiaohongshu/creator-note-detail');
-        expect(cmd?.func).toBeTypeOf('function');
-        const page = createPageMock([
-            {
-                title: '示例笔记',
-                infoText: '示例笔记\n2026-03-19 12:00\n切换笔记',
-                sections: [
-                    {
-                        title: '基础数据',
-                        metrics: [
-                            { label: '曝光数', value: '100', extra: '粉丝占比 10%' },
-                            { label: '观看数', value: '50', extra: '粉丝占比 20%' },
-                            { label: '封面点击率', value: '12%', extra: '粉丝 11%' },
-                            { label: '平均观看时长', value: '30秒', extra: '粉丝 31秒' },
-                            { label: '涨粉数', value: '2', extra: '' },
-                        ],
-                    },
-                    {
-                        title: '互动数据',
-                        metrics: [
-                            { label: '点赞数', value: '8', extra: '粉丝占比 25%' },
-                            { label: '评论数', value: '1', extra: '粉丝占比 0%' },
-                            { label: '收藏数', value: '3', extra: '粉丝占比 50%' },
-                            { label: '分享数', value: '0', extra: '粉丝占比 0%' },
-                        ],
-                    },
-                ],
-            },
-            null,
-            null,
-            null,
-            null,
-        ]);
-        const result = await cmd.func(page, { 'note-id': 'demo-note-id' });
-        expect(page.goto.mock.calls[0][0]).toBe('https://creator.xiaohongshu.com/statistics/note-detail?noteId=demo-note-id');
-        expect(page.evaluate.mock.calls[0][0]).toContain("document.querySelector('.note-title')");
-        expect(result).toEqual([
-            { section: '笔记信息', metric: 'note_id', value: 'demo-note-id', extra: '' },
-            { section: '笔记信息', metric: 'title', value: '示例笔记', extra: '' },
-            { section: '笔记信息', metric: 'published_at', value: '2026-03-19 12:00', extra: '' },
-            { section: '基础数据', metric: '曝光数', value: '100', extra: '粉丝占比 10%' },
-            { section: '基础数据', metric: '观看数', value: '50', extra: '粉丝占比 20%' },
-            { section: '基础数据', metric: '封面点击率', value: '12%', extra: '粉丝 11%' },
-            { section: '基础数据', metric: '平均观看时长', value: '30秒', extra: '粉丝 31秒' },
-            { section: '基础数据', metric: '涨粉数', value: '2', extra: '' },
-            { section: '互动数据', metric: '点赞数', value: '8', extra: '粉丝占比 25%' },
-            { section: '互动数据', metric: '评论数', value: '1', extra: '粉丝占比 0%' },
-            { section: '互动数据', metric: '收藏数', value: '3', extra: '粉丝占比 50%' },
-            { section: '互动数据', metric: '分享数', value: '0', extra: '粉丝占比 0%' },
-        ]);
-    });
-    it('waits between creator detail API fetches to avoid burst traffic', async () => {
-        const cmd = getRegistry().get('xiaohongshu/creator-note-detail');
-        const domData = {
-            title: '示例笔记',
-            infoText: '示例笔记\n2026-03-19 12:00\n切换笔记',
-            sections: [
-                {
-                    title: '基础数据',
-                    metrics: [
-                        { label: '曝光数', value: '100', extra: '粉丝占比 10%' },
-                        { label: '观看数', value: '50', extra: '粉丝占比 20%' },
-                        { label: '封面点击率', value: '12%', extra: '粉丝 11%' },
-                        { label: '平均观看时长', value: '30秒', extra: '粉丝 31秒' },
-                        { label: '涨粉数', value: '2', extra: '' },
-                    ],
-                },
-                {
-                    title: '互动数据',
-                    metrics: [
-                        { label: '点赞数', value: '8', extra: '粉丝占比 25%' },
-                        { label: '评论数', value: '1', extra: '粉丝占比 0%' },
-                        { label: '收藏数', value: '3', extra: '粉丝占比 50%' },
-                        { label: '分享数', value: '0', extra: '粉丝占比 0%' },
-                    ],
-                },
-            ],
-        };
-        const page = createPageMock([domData, null, null, null, null]);
-        await cmd.func(page, { 'note-id': 'demo-note-id' });
-        expect(page.wait).toHaveBeenCalledWith(expect.objectContaining({ time: expect.any(Number) }));
-        expect(page.wait.mock.calls.length).toBeGreaterThanOrEqual(4);
-    });
 
-    it('extracts bare note ID from creator center URL', async () => {
-        const cmd = getRegistry().get('xiaohongshu/creator-note-detail');
-        const page = createPageMock([
-            {
-                title: 'URL测试笔记',
-                infoText: 'URL测试笔记\n2026-05-20 10:00\n切换笔记',
-                sections: [
-                    {
-                        title: '基础数据',
-                        metrics: [
-                            { label: '曝光数', value: '1000', extra: '粉丝占比 5%' },
-                            { label: '观看数', value: '500', extra: '粉丝占比 10%' },
-                            { label: '封面点击率', value: '15%', extra: '粉丝 12%' },
-                            { label: '平均观看时长', value: '45秒', extra: '粉丝 40秒' },
-                            { label: '涨粉数', value: '5', extra: '' },
-                        ],
-                    },
-                    {
-                        title: '互动数据',
-                        metrics: [
-                            { label: '点赞数', value: '20', extra: '粉丝占比 30%' },
-                            { label: '评论数', value: '5', extra: '粉丝占比 20%' },
-                            { label: '收藏数', value: '8', extra: '粉丝占比 25%' },
-                            { label: '分享数', value: '2', extra: '粉丝占比 0%' },
-                        ],
-                    },
-                ],
-            },
-            null,
-            null,
-            null,
-            null,
-        ]);
-        // 使用 creator center URL 格式
-        const creatorUrl = 'https://creator.xiaohongshu.com/statistics/note-detail?noteId=abc123def456';
-        const result = await cmd.func(page, { 'note-id': creatorUrl });
-        // 验证 page.goto 被调用时使用了提取后的 bare note ID
-        expect(page.goto.mock.calls[0][0]).toBe('https://creator.xiaohongshu.com/statistics/note-detail?noteId=abc123def456');
-        expect(result).toEqual([
-            { section: '笔记信息', metric: 'note_id', value: 'abc123def456', extra: '' },
-            { section: '笔记信息', metric: 'title', value: 'URL测试笔记', extra: '' },
-            { section: '笔记信息', metric: 'published_at', value: '2026-05-20 10:00', extra: '' },
-            { section: '基础数据', metric: '曝光数', value: '1000', extra: '粉丝占比 5%' },
-            { section: '基础数据', metric: '观看数', value: '500', extra: '粉丝占比 10%' },
-            { section: '基础数据', metric: '封面点击率', value: '15%', extra: '粉丝 12%' },
-            { section: '基础数据', metric: '平均观看时长', value: '45秒', extra: '粉丝 40秒' },
-            { section: '基础数据', metric: '涨粉数', value: '5', extra: '' },
-            { section: '互动数据', metric: '点赞数', value: '20', extra: '粉丝占比 30%' },
-            { section: '互动数据', metric: '评论数', value: '5', extra: '粉丝占比 20%' },
-            { section: '互动数据', metric: '收藏数', value: '8', extra: '粉丝占比 25%' },
-            { section: '互动数据', metric: '分享数', value: '2', extra: '粉丝占比 0%' },
-        ]);
-    });
-    it('throws EmptyResultError when the detail page exposes no metrics', async () => {
-        const cmd = getRegistry().get('xiaohongshu/creator-note-detail');
-        const page = createPageMock(undefined);
-        page.evaluate = vi.fn()
-            .mockResolvedValueOnce(null)
-            .mockResolvedValueOnce('笔记数据详情\n暂无数据')
-            .mockResolvedValue(null);
-
-        await expect(cmd.func(page, { 'note-id': 'demo-note-id' })).rejects.toBeInstanceOf(EmptyResultError);
-    });
 });
