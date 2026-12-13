@@ -431,12 +431,24 @@ function fillComposerScript(text) {
 function detectDoubaoVerificationScript() {
     return `
     (() => {
+      // Preloaded verification frames can have layout boxes even when hidden.
+      // Compact code inputs and dialogs do not share the iframe size threshold.
       const isVisible = (el) => {
         if (!(el instanceof HTMLElement)) return false;
-        const style = window.getComputedStyle(el);
-        if (style.display === 'none' || style.visibility === 'hidden') return false;
         const rect = el.getBoundingClientRect();
-        return rect.width > 0 && rect.height > 0;
+        if (rect.width <= 0 || rect.height <= 0) return false;
+        if (el instanceof HTMLIFrameElement && (rect.width < 20 || rect.height < 20)) return false;
+        const vw = window.innerWidth || document.documentElement.clientWidth || 0;
+        const vh = window.innerHeight || document.documentElement.clientHeight || 0;
+        if (rect.right <= 0 || rect.bottom <= 0) return false;
+        if (vw && rect.left >= vw) return false;
+        if (vh && rect.top >= vh) return false;
+        for (let cur = el; cur instanceof HTMLElement; cur = cur.parentElement) {
+          const style = window.getComputedStyle(cur);
+          if (style.display === 'none' || style.visibility === 'hidden') return false;
+          if (parseFloat(style.opacity || '1') === 0) return false;
+        }
+        return true;
       };
 
       const challengeSelectors = [
@@ -446,7 +458,7 @@ function detectDoubaoVerificationScript() {
         'input[aria-label*="验证码"]',
       ];
       const selectorMatch = challengeSelectors.find((selector) => {
-        return Array.from(document.querySelectorAll(selector)).some((node) => isVisible(node));
+        return Array.from(document.querySelectorAll(selector)).some(isVisible);
       });
       if (selectorMatch) {
         return { detected: true, reason: selectorMatch };

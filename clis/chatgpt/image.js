@@ -4,7 +4,7 @@ import * as fs from 'node:fs';
 import { cli, Strategy } from '@jackwener/opencli/registry';
 import { saveBase64ToFile } from '@jackwener/opencli/utils';
 import { ArgumentError, CommandExecutionError, EmptyResultError } from '@jackwener/opencli/errors';
-import { clearChatGPTDraft, getChatGPTVisibleImageUrls, normalizeBooleanFlag, prepareChatGPTImagePaths, sendChatGPTMessage, unwrapEvaluateResult, waitForChatGPTImages, getChatGPTImageAssets, uploadChatGPTImages } from './utils.js';
+import { ensureOnChatGPT, clearChatGPTDraft, getChatGPTVisibleImageUrls, navigateToProject, normalizeBooleanFlag, prepareChatGPTImagePaths, sendChatGPTMessage, unwrapEvaluateResult, waitForChatGPTImages, getChatGPTImageAssets, uploadChatGPTImages } from './utils.js';
 
 const CHATGPT_DOMAIN = 'chatgpt.com';
 
@@ -72,6 +72,7 @@ export const imageCommand = cli({
     args: [
         { name: 'prompt', positional: true, required: true, help: 'Image prompt to send to ChatGPT' },
         { name: 'image', help: 'Local image path to attach before prompting; comma-separated paths are supported' },
+        { name: 'project', valueRequired: true, help: 'Start image generation inside a ChatGPT project ID or /g/g-p-<id> URL' },
         { name: 'op', help: 'Output directory (default: ~/Pictures/chatgpt)' },
         { name: 'sd', type: 'boolean', default: false, help: 'Skip download shorthand; only show ChatGPT link' },
         { name: 'timeout', type: 'int', required: false, default: 240, help: 'Max seconds for the overall command (default: 240)' },
@@ -92,8 +93,14 @@ export const imageCommand = cli({
             throw new ArgumentError(preparedImages.reason);
         }
 
-        // Navigate to chatgpt.com/new with full reload to clear React sidebar state
-        await page.goto(`https://${CHATGPT_DOMAIN}/new`, { settleMs: 2000 });
+        // Resume rendering on this session's tab before starting generation.
+        await ensureOnChatGPT(page);
+        // Navigate with full reload to clear React sidebar state before editing the draft.
+        if (kwargs.project) {
+            await navigateToProject(page, kwargs.project);
+        } else {
+            await page.goto(`https://${CHATGPT_DOMAIN}/new`, { settleMs: 2000 });
+        }
         await clearChatGPTDraft(page);
 
         if (imagePaths.length) {
@@ -123,14 +130,14 @@ export const imageCommand = cli({
         for (let ci = 0; ci < 10; ci++) {
             const url = await currentChatGPTLink(page);
             if (url.includes('/c/')) { convUrl = url; break; }
-            await page.wait(2);
+            await page.sleep(2);
         }
         if (!convUrl) {
             convUrl = await currentChatGPTLink(page);
         }
 
         const urls = await waitForChatGPTImages(page, beforeUrls, timeout, convUrl);
-        const link = convUrl;
+        const link = await currentChatGPTLink(page);
 
         if (!urls.length) {
             throw new EmptyResultError('chatgpt image', `No generated images were detected before timeout. Open ${link} and verify whether ChatGPT finished generating the image.`);
