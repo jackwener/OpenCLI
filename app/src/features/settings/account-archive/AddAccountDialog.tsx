@@ -34,7 +34,7 @@ export function AddAccountDialog({
   open: boolean;
   onOpenChange: (open: boolean) => void;
   syncing: boolean;
-  onSubmit: (handle: string, limit: number) => Promise<void>;
+  onSubmit: (handle: string, limit: number) => Promise<boolean>;
   t: T;
 }) {
   const [handle, setHandle] = useState('');
@@ -42,13 +42,15 @@ export function AddAccountDialog({
 
   async function submit() {
     const cleaned = handle.trim().replace(/^@+/, '');
-    if (!/^[A-Za-z0-9_]{1,50}$/.test(cleaned)) {
+    if (!/^[A-Za-z0-9_]{1,32}$/.test(cleaned)) {
       toast.warning(t('archiveAccountInvalid'));
       return;
     }
     const parsedLimit = Math.max(1, Math.min(10000, parseInt(limit, 10) || 200));
-    await onSubmit(cleaned, parsedLimit);
-    setHandle('');
+    const ok = await onSubmit(cleaned, parsedLimit);
+    if (ok) {
+      setHandle('');
+    }
   }
 
   return (

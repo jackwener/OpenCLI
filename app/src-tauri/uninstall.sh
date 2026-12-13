@@ -52,7 +52,7 @@ for arg in "$@"; do
     --restore-cli-backup) RESTORE_BACKUP=1 ;;
     --remove-skills) REMOVE_SKILLS=1 ;;
     -h | --help)
-      sed -n '2,38p' "$0"
+      sed -n '2,31p' "$0"
       exit 0
       ;;
     *)
@@ -72,7 +72,17 @@ step() {
   printf "  • %s\n" "$1"
 }
 
+is_safe_real_dir() {
+  [ -d "$1" ] && [ ! -L "$1" ]
+}
+
 echo "Uninstalling ${APP_NAME}…"
+
+# 0. Stop any running app process and bundled OpenCLI daemon before teardown.
+pkill -x opencli-app 2>/dev/null || true
+if command -v curl >/dev/null 2>&1; then
+  curl -sS --max-time 2 -X POST "http://127.0.0.1:19825/shutdown" >/dev/null 2>&1 || true
+fi
 
 # 1. Stop and remove the keep-awake LaunchDaemon (root-owned).
 if [ -f "${KEEP_AWAKE_PLIST}" ]; then
@@ -98,20 +108,29 @@ fi
 # 3. Stop and remove the per-user Launch at Login agents.
 LOGIN_LABEL="com.opencli.browserbridge.login"
 for home in /Users/*; do
-  [ -d "${home}" ] || continue
+  is_safe_real_dir "${home}" || continue
   name="$(basename "${home}")"
   case "${name}" in .* | Shared | Guest) continue ;; esac
-  plist="${home}/Library/LaunchAgents/${LOGIN_LABEL}.plist"
-  if [ -f "${plist}" ]; then
-    uid="$(stat -f %u "${home}" 2>/dev/null || echo "")"
-    if [ -n "${uid}" ]; then
-      step "Stopping Launch at Login agent for ${name}"
-      launchctl bootout "gui/${uid}" "${plist}" 2>/dev/null || true
-    fi
-    rm -f "${plist}"
+  if ! is_safe_real_dir "${home}/Library"; then
+    continue
   fi
-  rm -rf "${home}/Library/Application Support/${SUPPORT_NAME}"
-  rm -rf "${home}/Library/Logs/${SUPPORT_NAME}"
+  if is_safe_real_dir "${home}/Library/LaunchAgents"; then
+    plist="${home}/Library/LaunchAgents/${LOGIN_LABEL}.plist"
+    if [ -f "${plist}" ] && [ ! -L "${plist}" ]; then
+      uid="$(stat -f %u "${home}" 2>/dev/null || echo "")"
+      if [ -n "${uid}" ]; then
+        step "Stopping Launch at Login agent for ${name}"
+        launchctl bootout "gui/${uid}" "${plist}" 2>/dev/null || true
+      fi
+      rm -f "${plist}"
+    fi
+  fi
+  if is_safe_real_dir "${home}/Library/Application Support" && is_safe_real_dir "${home}/Library/Application Support/${SUPPORT_NAME}"; then
+    rm -rf "${home}/Library/Application Support/${SUPPORT_NAME}"
+  fi
+  if is_safe_real_dir "${home}/Library/Logs" && is_safe_real_dir "${home}/Library/Logs/${SUPPORT_NAME}"; then
+    rm -rf "${home}/Library/Logs/${SUPPORT_NAME}"
+  fi
 done
 
 # 4. Remove the managed /usr/local/bin/opencli, leaving a foreign one alone.
@@ -120,13 +139,15 @@ done
 #    @jackwener/opencli@latest` afterwards, and silently downgrading is
 #    worse than leaving the PATH empty for a few seconds. `--restore-cli-backup`
 #    opts in.
+KEEP_CLI_BACKUPS=0
 if [ -f "${CLI_PATH}" ]; then
   if grep -qE "${SHIM_MARKER}|${LEGACY_SHIM_MARKER}" "${CLI_PATH}" 2>/dev/null; then
     if [ "${RESTORE_BACKUP}" -eq 1 ] && [ -d "${CLI_BACKUP_DIR}" ]; then
       # shellcheck disable=SC2012
-      latest="$(ls -t "${CLI_BACKUP_DIR}"/opencli.*.bak 2>/dev/null | head -n 1)"
-      if [ -n "${latest}" ] && [ -e "${latest}" ]; then
+      latest="$(ls -t "${CLI_BACKUP_DIR}"/opencli.*.bak 2>/dev/null | head -n 1 || true)"
+      if [ -n "${latest}" ] && { [ -L "${latest}" ] || [ -e "${latest}" ]; }; then
         step "Restoring previous opencli from ${latest}"
+        rm -f "${CLI_PATH}"
         cp -pP "${latest}" "${CLI_PATH}"
       else
         step "--restore-cli-backup set but no backup found in ${CLI_BACKUP_DIR}; removing managed opencli shim"
@@ -135,19 +156,32 @@ if [ -f "${CLI_PATH}" ]; then
     else
       step "Removing managed opencli shim"
       rm -f "${CLI_PATH}"
-      if [ -d "${CLI_BACKUP_DIR}" ]; then
-        step "Pre-install backups remain at ${CLI_BACKUP_DIR} (re-run with --restore-cli-backup to restore the most recent)"
+      if [ -d "${CLI_BACKUP_DIR}" ] && [ -n "$(ls -A "${CLI_BACKUP_DIR}" 2>/dev/null || true)" ]; then
+        KEEP_CLI_BACKUPS=1
+        step "Pre-install backups preserved at ${CLI_BACKUP_DIR} (restore manually or copy back to ${CLI_PATH})"
       fi
     fi
   else
-    step "Leaving foreign /usr/local/bin/opencli in place (does not carry BrowserBridge marker)"
+    step "Leaving foreign /usr/local/bin/opencli in place (does not carry OpenCLIApp marker)"
   fi
 fi
 
-# 5. Remove system support directory + helper log.
-if [ -d "${SUPPORT_DIR_SYSTEM}" ]; then
-  step "Removing ${SUPPORT_DIR_SYSTEM}"
-  rm -rf "${SUPPORT_DIR_SYSTEM}"
+# 5. Remove system support directory + helper log (preserving cli-backups when
+#    backups exist and --restore-cli-backup was not requested).
+if is_safe_real_dir "${SUPPORT_DIR_SYSTEM}"; then
+  if [ "${KEEP_CLI_BACKUPS}" -eq 1 ]; then
+    step "Cleaning ${SUPPORT_DIR_SYSTEM} (keeping ${CLI_BACKUP_DIR})"
+    for entry in "${SUPPORT_DIR_SYSTEM}"/* "${SUPPORT_DIR_SYSTEM}"/.[!.]* "${SUPPORT_DIR_SYSTEM}"/..?*; do
+      [ -e "${entry}" ] || [ -L "${entry}" ] || continue
+      if [ "${entry}" = "${CLI_BACKUP_DIR}" ]; then
+        continue
+      fi
+      rm -rf "${entry}"
+    done
+  else
+    step "Removing ${SUPPORT_DIR_SYSTEM}"
+    rm -rf "${SUPPORT_DIR_SYSTEM}"
+  fi
 fi
 if [ -f "${LOGS_SYSTEM}" ]; then
   step "Removing ${LOGS_SYSTEM}"
@@ -161,14 +195,16 @@ fi
 #    have that marker and are left alone.
 if [ "${REMOVE_SKILLS}" -eq 1 ]; then
   for home in /Users/*; do
-    [ -d "${home}" ] || continue
+    is_safe_real_dir "${home}" || continue
     name="$(basename "${home}")"
     case "${name}" in .* | Shared | Guest) continue ;; esac
-    for skill_root in "${home}/.claude/skills" "${home}/.agents/skills"; do
-      [ -d "${skill_root}" ] || continue
+    for agent_parent in ".claude" ".agents"; do
+      is_safe_real_dir "${home}/${agent_parent}" || continue
+      skill_root="${home}/${agent_parent}/skills"
+      is_safe_real_dir "${skill_root}" || continue
       for skill_dir in "${skill_root}"/opencli-*; do
-        [ -d "${skill_dir}" ] || continue
-        if [ -f "${skill_dir}/.opencli-managed.json" ]; then
+        is_safe_real_dir "${skill_dir}" || continue
+        if [ -f "${skill_dir}/.opencli-managed.json" ] && [ ! -L "${skill_dir}/.opencli-managed.json" ]; then
           step "Removing $(basename "${skill_dir}") from ${skill_root}"
           rm -rf "${skill_dir}"
         fi

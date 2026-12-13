@@ -125,11 +125,12 @@ fn find_in_path_dirs(
             if has_known_ext {
                 candidates.push(dir.join(trimmed));
             } else {
-                // Match Windows `where.exe` ordering: exact name if present, then PATHEXT order.
+                // Only probe executable PATHEXT extensions on Windows so extensionless
+                // npm POSIX shims (`opencli` alongside `opencli.cmd`) are not flagged as
+                // duplicate executables.
                 for ext in &exts {
                     candidates.push(dir.join(format!("{trimmed}{ext}")));
                 }
-                candidates.push(dir.join(trimmed));
             }
             for candidate in candidates {
                 if candidate.is_file() {
@@ -244,6 +245,8 @@ mod tests {
         fs::write(first.join("node.exe"), b"MZ").unwrap();
         fs::write(second.join("node.exe"), b"MZ").unwrap();
         fs::write(second.join("opencli.cmd"), b"@echo off").unwrap();
+        // npm global installs also drop an extensionless POSIX shim alongside opencli.cmd.
+        fs::write(second.join("opencli"), b"#!/bin/sh").unwrap();
 
         let joined = std::env::join_paths([&first, &second, &first]).unwrap();
         let pathext = OsStr::new(".COM;.EXE;.BAT;.CMD");

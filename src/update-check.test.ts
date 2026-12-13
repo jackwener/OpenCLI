@@ -154,6 +154,13 @@ describe('buildUpdateNotices', () => {
   it('detects app-managed runtime via OPENCLI_MANAGED_BY_APP or BROWSERBRIDGE_APP_ENDPOINT', () => {
     expect(isAppManagedRuntime({})).toBe(false);
     expect(isAppManagedRuntime({ OPENCLI_MANAGED_BY_APP: '0' })).toBe(false);
+    expect(isAppManagedRuntime({ OPENCLI_MANAGED_BY_APP: 'FALSE' })).toBe(false);
+    expect(isAppManagedRuntime({ OPENCLI_MANAGED_BY_APP: 'no' })).toBe(false);
+    expect(isAppManagedRuntime({ OPENCLI_MANAGED_BY_APP: '   ' })).toBe(false);
+    expect(isAppManagedRuntime({ BROWSERBRIDGE_APP_ENDPOINT: '   ' })).toBe(false);
+    // Explicit opt-out overrides BROWSERBRIDGE_APP_ENDPOINT
+    expect(isAppManagedRuntime({ OPENCLI_MANAGED_BY_APP: '0', BROWSERBRIDGE_APP_ENDPOINT: 'unix:///tmp/bb.sock' })).toBe(false);
+    expect(isAppManagedRuntime({ OPENCLI_MANAGED_BY_APP: 'false', BROWSERBRIDGE_APP_ENDPOINT: 'unix:///tmp/bb.sock' })).toBe(false);
     expect(isAppManagedRuntime({ OPENCLI_MANAGED_BY_APP: '1' })).toBe(true);
     expect(isAppManagedRuntime({ BROWSERBRIDGE_APP_ENDPOINT: 'unix:///tmp/bb.sock' })).toBe(true);
   });

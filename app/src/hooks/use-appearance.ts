@@ -74,16 +74,11 @@ export function applyAppearance(mode: ThemeMode, palette: ColorPalette): Appeara
 // Synchronously apply before React renders to prevent any un-themed frame.
 applyAppearance(readStoredTheme(), readStoredPalette());
 
-function emitSettingsChanged(next: Partial<SettingsChangedPayload>) {
-  const payload: SettingsChangedPayload = {
-    theme: next.theme ?? readStoredTheme(),
-    language: next.language ?? readStoredLanguage(),
-    palette: next.palette ?? readStoredPalette(),
-  };
+function emitSettingsChanged(next: SettingsChangedPayload) {
   if (isTauriRuntime()) {
-    void emit(SETTINGS_CHANGED_EVENT, payload);
+    void emit(SETTINGS_CHANGED_EVENT, next);
   }
-  window.dispatchEvent(new CustomEvent(SETTINGS_CHANGED_EVENT, { detail: payload }));
+  window.dispatchEvent(new CustomEvent(SETTINGS_CHANGED_EVENT, { detail: next }));
 }
 
 function subscribeSettingsChanged(handler: (payload: SettingsChangedPayload) => void): () => void {
@@ -133,8 +128,8 @@ export function useTheme() {
 
   useEffect(() => {
     return subscribeSettingsChanged((next) => {
-      if (!isThemeMode(next.theme)) return;
-      setThemeState((prev) => (prev === next.theme ? prev : next.theme));
+      if (!next.theme || !isThemeMode(next.theme)) return;
+      setThemeState((prev) => (prev === next.theme ? prev : next.theme!));
     });
   }, []);
 
@@ -171,12 +166,39 @@ export function usePalette() {
 
   useEffect(() => {
     return subscribeSettingsChanged((next) => {
-      if (!isColorPalette(next.palette)) return;
-      setPaletteState((prev) => (prev === next.palette ? prev : next.palette));
+      if (!next.palette || !isColorPalette(next.palette)) return;
+      setPaletteState((prev) => (prev === next.palette ? prev : next.palette!));
     });
   }, []);
 
   return [palette, setPalette] as const;
+}
+
+/** Reactive resolved appearance mode (`'light' | 'dark'`) for portals like Sonner `<Toaster>`. */
+export function useResolvedAppearanceMode(): AppearanceMode {
+  const [resolved, setResolved] = useState<AppearanceMode>(() =>
+    typeof document !== 'undefined' && document.documentElement.classList.contains('dark')
+      ? 'dark'
+      : 'light',
+  );
+
+  useEffect(() => {
+    const sync = () => {
+      const next: AppearanceMode = document.documentElement.classList.contains('dark')
+        ? 'dark'
+        : 'light';
+      setResolved((prev) => (prev === next ? prev : next));
+    };
+    const observer = new MutationObserver(sync);
+    observer.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ['class', 'data-palette', 'data-theme'],
+    });
+    sync();
+    return () => observer.disconnect();
+  }, []);
+
+  return resolved;
 }
 
 export function useLanguage(osLocale?: string | null) {
@@ -203,8 +225,8 @@ export function useLanguage(osLocale?: string | null) {
 
   useEffect(() => {
     return subscribeSettingsChanged((next) => {
-      if (!isLanguage(next.language)) return;
-      setLanguageState((prev) => (prev === next.language ? prev : next.language));
+      if (!next.language || !isLanguage(next.language)) return;
+      setLanguageState((prev) => (prev === next.language ? prev : next.language!));
     });
   }, []);
 

@@ -97,8 +97,16 @@ export type UpdateDownloadProgress = {
   targetVersion: string;
 };
 
+export type InstallCliOutcome = {
+  kind: 'installed' | 'alreadyInstalled' | 'takeoverConfirmationRequired';
+  message: string;
+  existingPath?: string;
+  existingKind?: string;
+  backupDir?: string;
+};
+
 export type SkillInstallResult = {
-  status: string;
+  status: 'installed' | 'not_available' | 'conflict' | 'error';
   message: string;
   installed: string[];
   skipped: string[];
@@ -126,7 +134,7 @@ export type AutostartStatus = {
   label: string;
   plistPath: string;
   appPath: string;
-  status: string;
+  status: 'ok' | 'enabled' | 'enabled_pending' | 'disabled' | 'error';
   message: string;
 };
 
@@ -368,9 +376,9 @@ export const CAPABILITY_PAGES: SettingsPage[] = [
 ];
 
 export type SettingsChangedPayload = {
-  theme: ThemeMode;
-  language: Language;
-  palette: import('./palettes').ColorPalette;
+  theme?: ThemeMode;
+  language?: Language;
+  palette?: import('./palettes').ColorPalette;
 };
 
 export const SETTINGS_CHANGED_EVENT = 'browser-bridge://settings-changed';

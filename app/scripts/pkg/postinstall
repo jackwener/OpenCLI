@@ -24,10 +24,14 @@ restart_app_for_console_user() {
   fi
 
   # A pkg install replaces files on disk, but a menu-bar app process keeps
-  # running the old binary until it is restarted. Restart it so users do not
-  # keep invoking stale updater/config code after installation.
-  pkill -x opencli-app 2>/dev/null || true
-  sleep 0.5
+  # running the old binary until it is restarted. Scope the kill to the
+  # console user and wait briefly for clean exit before relaunching.
+  pkill -u "$console_uid" -x opencli-app 2>/dev/null || true
+  wait_ticks=0
+  while [ "$wait_ticks" -lt 15 ] && pgrep -u "$console_uid" -x opencli-app >/dev/null 2>&1; do
+    sleep 0.2
+    wait_ticks=$((wait_ticks + 1))
+  done
   launchctl asuser "$console_uid" sudo -u "$console_user" \
     open -na "$APP_BUNDLE" 2>/dev/null || true
 }
@@ -42,15 +46,18 @@ if [ -d "$LEGACY_APP_BUNDLE" ] && [ "$LEGACY_APP_BUNDLE" != "$APP_BUNDLE" ]; the
   rm -rf "$LEGACY_APP_BUNDLE"
 fi
 
+chown root:wheel "$CLI_PATH" 2>/dev/null || true
 chmod 0755 "$CLI_PATH"
 
 if [ -f "$KEEP_AWAKE_HELPER" ]; then
+  chown root:wheel "$KEEP_AWAKE_HELPER" || echo "warning: failed to chown keep-awake helper: $KEEP_AWAKE_HELPER" >&2
   chmod 0755 "$KEEP_AWAKE_HELPER" || echo "warning: failed to chmod keep-awake helper: $KEEP_AWAKE_HELPER" >&2
 else
   echo "warning: keep-awake helper missing after install: $KEEP_AWAKE_HELPER" >&2
 fi
 
 if [ -f "$KEEP_AWAKE_PLIST" ]; then
+  chown root:wheel "$KEEP_AWAKE_PLIST" || echo "warning: failed to chown keep-awake plist: $KEEP_AWAKE_PLIST" >&2
   chmod 0644 "$KEEP_AWAKE_PLIST" || echo "warning: failed to chmod keep-awake plist: $KEEP_AWAKE_PLIST" >&2
 else
   echo "warning: keep-awake plist missing after install: $KEEP_AWAKE_PLIST" >&2

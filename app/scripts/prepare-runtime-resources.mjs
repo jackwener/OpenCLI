@@ -58,7 +58,7 @@ const nodeBinary = path.join(
 const opencliPackageDir = path.join(output, '@jackwener', 'opencli');
 const opencliEntry = path.join(opencliPackageDir, 'dist', 'src', 'main.js');
 
-const frontendPackages = [
+const LEGACY_FRONTEND_PACKAGES = [
   '@base-ui',
   '@heroui',
   '@react-aria',
@@ -199,12 +199,18 @@ async function assertTargetBinaryHeader(filePath, expectedMagic) {
   }
 }
 
-async function fetchWithCheck(url) {
-  const response = await fetch(url);
+async function fetchWithCheck(url, timeoutMs = 30_000) {
+  const response = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
   if (!response.ok) {
     throw new Error(`HTTP ${response.status} fetching ${url}`);
   }
   return Buffer.from(await response.arrayBuffer());
+}
+
+async function writeFileAtomic(targetPath, data) {
+  const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.tmp`;
+  await fs.writeFile(tmpPath, data);
+  await fs.rename(tmpPath, targetPath);
 }
 
 async function downloadAndVerifyNodeArchive(nodeVersion, spec) {
@@ -217,9 +223,12 @@ async function downloadAndVerifyNodeArchive(nodeVersion, spec) {
   if (await exists(shasumsPath)) {
     shasumsText = await fs.readFile(shasumsPath, 'utf8');
   } else {
-    const shasumsBuf = await fetchWithCheck(`https://nodejs.org/dist/v${nodeVersion}/SHASUMS256.txt`);
+    const shasumsBuf = await fetchWithCheck(
+      `https://nodejs.org/dist/v${nodeVersion}/SHASUMS256.txt`,
+      30_000,
+    );
     shasumsText = shasumsBuf.toString('utf8');
-    await fs.writeFile(shasumsPath, shasumsText);
+    await writeFileAtomic(shasumsPath, shasumsText);
   }
 
   const expectedLine = shasumsText
@@ -242,12 +251,15 @@ async function downloadAndVerifyNodeArchive(nodeVersion, spec) {
   }
   if (!archiveBytes) {
     console.log(`Downloading official Node.js runtime: ${fileName}`);
-    archiveBytes = await fetchWithCheck(`https://nodejs.org/dist/v${nodeVersion}/${fileName}`);
+    archiveBytes = await fetchWithCheck(
+      `https://nodejs.org/dist/v${nodeVersion}/${fileName}`,
+      120_000,
+    );
     const actualSha = crypto.createHash('sha256').update(archiveBytes).digest('hex');
     if (actualSha !== expectedSha) {
       throw new Error(`SHA-256 mismatch for ${fileName}: expected ${expectedSha}, got ${actualSha}`);
     }
-    await fs.writeFile(cachedPath, archiveBytes);
+    await writeFileAtomic(cachedPath, archiveBytes);
   }
   return cachedPath;
 }
@@ -303,14 +315,29 @@ async function extractNodeBinaryFromArchive(archivePath, nodeVersion, spec, dest
 }
 
 /** Prune non-runtime test suites, fixtures, type definitions, and source maps (#2412). */
+const opencliProtectedSubdirs = [
+  path.join(opencliPackageDir, 'clis'),
+  path.join(opencliPackageDir, 'dist'),
+  path.join(opencliPackageDir, 'skills'),
+];
+
+function isInsideProtectedOpencliTree(candidatePath) {
+  return opencliProtectedSubdirs.some(
+    (protectedDir) =>
+      candidatePath === protectedDir || candidatePath.startsWith(`${protectedDir}${path.sep}`),
+  );
+}
+
 async function pruneNonRuntimeArtifacts(dir, stats = { files: 0, dirs: 0 }) {
   const entries = await fs.readdir(dir, { withFileTypes: true });
   for (const entry of entries) {
     const entryPath = path.join(dir, entry.name);
     if (entry.isDirectory()) {
-      // Never prune OpenCLI's bundled skills/ directory.
+      // Never prune OpenCLI's bundled skills/ directory, and never apply
+      // generic PRUNED_DIR_NAMES (like "test" or "example") inside OpenCLI's
+      // own clis/ or dist/ adapter trees.
       if (entry.name === 'skills' && dir === opencliPackageDir) continue;
-      if (PRUNED_DIR_NAMES.has(entry.name)) {
+      if (!isInsideProtectedOpencliTree(entryPath) && PRUNED_DIR_NAMES.has(entry.name)) {
         await fs.rm(entryPath, { force: true, recursive: true });
         stats.dirs += 1;
         continue;
@@ -376,24 +403,28 @@ if (await exists(monorepoLockPath)) {
 
 // 3. Pack the local monorepo @jackwener/opencli package (honoring root `files` allowlist)
 //    and unpack into .runtime-resources/node_modules/@jackwener/opencli.
+//    Note: `npm pack` invokes root `prepare` -> `npm run build`, so do NOT pass
+//    `--ignore-scripts` (which suppresses `prebuild-manifest` inside `prepare`)
+//    and read the resulting `.tgz` directly from the clean `packDir` instead of
+//    parsing stdout.
 const packDir = path.join(runtimeRoot, '.pack');
+await fs.rm(packDir, { force: true, recursive: true });
 await fs.mkdir(packDir, { recursive: true });
 const packRes = runCommand(
   'npm',
-  ['pack', '--pack-destination', packDir, '--silent'],
+  ['pack', '--pack-destination', packDir],
   monorepoRoot,
-  { stdio: ['ignore', 'pipe', 'inherit'] },
 );
 if (packRes.status !== 0) {
   console.error('npm pack failed for monorepo @jackwener/opencli');
   process.exit(packRes.status ?? 1);
 }
-const tarballName = (packRes.stdout?.toString('utf8') ?? '').trim().split('\n').pop()?.trim();
-if (!tarballName) {
-  console.error('npm pack did not report a tarball filename');
+const tarballs = (await fs.readdir(packDir)).filter((name) => name.endsWith('.tgz'));
+if (tarballs.length !== 1) {
+  console.error(`expected exactly 1 tarball in ${packDir}, found ${tarballs.length}: ${tarballs.join(', ')}`);
   process.exit(65);
 }
-const tarballPath = path.join(packDir, tarballName);
+const tarballPath = path.join(packDir, tarballs[0]);
 await fs.rm(opencliPackageDir, { force: true, recursive: true });
 await fs.mkdir(opencliPackageDir, { recursive: true });
 const unpackRes = runCommand(
@@ -432,6 +463,15 @@ const pruneStats = await pruneNonRuntimeArtifacts(output);
 const executableCheck = targetPlatform === 'win32' ? constants.F_OK : constants.X_OK;
 await assertFile(nodeBinary, `missing runtime Node binary in ${nodeBinary}`, executableCheck);
 await assertFile(opencliEntry, `missing OpenCLI runtime entry in ${opencliEntry}`);
+
+const runtimeDepNames = new Set(Object.keys(monorepoPkg.dependencies ?? {}));
+const frontendPackages = Array.from(
+  new Set([
+    ...LEGACY_FRONTEND_PACKAGES,
+    ...Object.keys(appPackageJson.dependencies ?? {}),
+    ...Object.keys(appPackageJson.devDependencies ?? {}),
+  ]),
+).filter((pkg) => !runtimeDepNames.has(pkg));
 
 for (const packageName of frontendPackages) {
   const packagePath = path.join(output, ...packageName.split('/'));

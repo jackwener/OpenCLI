@@ -18,8 +18,10 @@ if ($env:OS -ne "Windows_NT") {
   throw "smoke-windows-install.ps1 must run on Windows."
 }
 
+$Root = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $SupportDir = Join-Path $env:LOCALAPPDATA "BrowserBridge"
 $PortFile = Join-Path $SupportDir "server-port"
+$TokenFile = Join-Path $SupportDir "server-token"
 $ShimPath = Join-Path $env:LOCALAPPDATA "Microsoft\WindowsApps\opencli.cmd"
 $RunKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
 $RunValueName = "OpenCLIApp"
@@ -59,7 +61,27 @@ function Resolve-AppExePath([string]$RequestedPath) {
   throw "Could not find OpenCLIApp executable. Pass -AppExe <path>."
 }
 
-function Invoke-Protocol($Port, $Target, $Method, $Params) {
+function Read-AuthToken() {
+  Assert-File $TokenFile "Missing BrowserBridge server auth token file at $TokenFile"
+  $Raw = (Get-Content -LiteralPath $TokenFile -Raw).Trim()
+  if ([string]::IsNullOrWhiteSpace($Raw)) {
+    throw "BrowserBridge server auth token file is empty at $TokenFile"
+  }
+  return $Raw
+}
+
+function Invoke-Protocol(
+  $Port,
+  $Target,
+  $Method,
+  $Params,
+  [string]$AuthToken = $null,
+  [switch]$OmitAuthToken
+) {
+  $EffectiveToken = $null
+  if (-not $OmitAuthToken) {
+    $EffectiveToken = if ([string]::IsNullOrWhiteSpace($AuthToken)) { Read-AuthToken } else { $AuthToken }
+  }
   $Client = New-Object System.Net.Sockets.TcpClient
   try {
     $Client.ReceiveTimeout = 5000
@@ -70,14 +92,18 @@ function Invoke-Protocol($Port, $Target, $Method, $Params) {
     $Utf8 = [System.Text.Encoding]::UTF8
     $Writer = New-Object System.IO.StreamWriter -ArgumentList $Stream, $Utf8NoBom
     $Reader = New-Object System.IO.StreamReader -ArgumentList $Stream, $Utf8
-    $Request = @{
+    $Payload = @{
       v = 1
       id = "windows_smoke_$([System.Guid]::NewGuid().ToString("N"))"
       kind = "request"
       target = $Target
       method = $Method
       params = $Params
-    } | ConvertTo-Json -Compress -Depth 20
+    }
+    if (-not $OmitAuthToken) {
+      $Payload["authToken"] = $EffectiveToken
+    }
+    $Request = $Payload | ConvertTo-Json -Compress -Depth 20
     $Writer.WriteLine($Request)
     $Writer.Flush()
     $Line = $Reader.ReadLine()
@@ -107,7 +133,7 @@ function Wait-AppStatus($Deadline) {
   $LastError = $null
   while ((Get-Date) -lt $Deadline) {
     try {
-      if (Test-Path -LiteralPath $PortFile -PathType Leaf) {
+      if ((Test-Path -LiteralPath $PortFile -PathType Leaf) -and (Test-Path -LiteralPath $TokenFile -PathType Leaf)) {
         $Port = Read-Port
         $Status = Invoke-Protocol $Port "app" "app.status" @{}
         if ($Status.ok -and $Status.result.appName -eq "OpenCLIApp") {
@@ -228,6 +254,16 @@ try {
   }
   Write-Host "OpenCLIApp TCP endpoint is ready: $($Status.result.controlEndpoint)"
 
+  $UnauthResponse = Invoke-Protocol $Port "app" "app.status" @{} -OmitAuthToken
+  if ($UnauthResponse.ok -or $UnauthResponse.error.code -ne "protocol.unauthorized") {
+    throw "Unauthenticated loopback TCP request was not rejected with protocol.unauthorized: $($UnauthResponse | ConvertTo-Json -Compress)"
+  }
+  $WrongTokenResponse = Invoke-Protocol $Port "app" "app.status" @{} -AuthToken "0000000000000000000000000000000000000000000000000000000000000000"
+  if ($WrongTokenResponse.ok -or $WrongTokenResponse.error.code -ne "protocol.unauthorized") {
+    throw "Wrong-token loopback TCP request was not rejected with protocol.unauthorized: $($WrongTokenResponse | ConvertTo-Json -Compress)"
+  }
+  Write-Host "Loopback TCP auth token enforcement verified (missing & invalid tokens rejected)."
+
   if ($ValidateCliInstallBranches) {
     # Startup auto-install waits 750ms. Keep the unmanaged fixture in place
     # until that one-shot background repair has observed the takeover guard.
@@ -297,6 +333,16 @@ try {
     throw "opencli.cmd --version failed: $($ShimVersion.Output)"
   }
   Write-Host "Bundled OpenCLI version: $($ShimVersion.Output)"
+
+  $ShimList = Invoke-ShimCommand @("list", "--limit", "1", "-f", "json")
+  if ($ShimList.ExitCode -ne 0 -or -not $ShimList.Output) {
+    throw "opencli.cmd list --limit 1 -f json failed: $($ShimList.Output)"
+  }
+  $ParsedList = $ShimList.Output | ConvertFrom-Json
+  if (-not $ParsedList.ok -or -not $ParsedList.data -or @($ParsedList.data.commands).Count -ne 1 -or -not $ParsedList.data.commands[0].command) {
+    throw "opencli.cmd list --limit 1 -f json returned unexpected payload: $($ShimList.Output)"
+  }
+  Write-Host "Bundled OpenCLI list smoke passed (first command: $($ParsedList.data.commands[0].command))."
 
   $Snapshot = Invoke-Protocol $Port "app" "state.snapshot" @{}
   if (-not $Snapshot.ok) {

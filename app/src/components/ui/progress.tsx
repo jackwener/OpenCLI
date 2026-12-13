@@ -11,7 +11,7 @@ export function Progress({
   return (
     <BaseProgress.Root value={value} className={cn('w-full', className)}>
       <BaseProgress.Track className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
-        <BaseProgress.Indicator className="h-full rounded-full bg-primary transition-[width] duration-200 ease-out" />
+        <BaseProgress.Indicator className="oc-progress-indeterminate h-full rounded-full bg-primary transition-[width] duration-200 ease-out" />
       </BaseProgress.Track>
     </BaseProgress.Root>
   );

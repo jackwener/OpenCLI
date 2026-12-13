@@ -253,7 +253,11 @@ export function SystemPage({
           <Button
             variant="outline"
             size="xs"
-            onClick={() => void tauri.openExternalUrl(GITHUB_ISSUES_URL)}
+            onClick={() =>
+              void tauri
+                .openExternalUrl(GITHUB_ISSUES_URL)
+                .catch((err) => toast.error(formatError(err)))
+            }
           >
             <ExternalLink className="size-3" />
             {t('openGithubIssues')}
@@ -280,16 +284,19 @@ export function SystemPage({
             <CardTitle className="text-danger">{t('uninstallOpenCLIApp')}</CardTitle>
             <CardDescription>{t('uninstallOpenCLIAppSummary')}</CardDescription>
           </div>
-          <Button variant="destructive-soft" size="sm" onClick={() => setUninstallOpen(true)}>
+          <Button
+            variant="destructive-soft"
+            size="sm"
+            disabled={status?.environment.capabilities.privilegedUninstall === false}
+            onClick={() => setUninstallOpen(true)}
+          >
             <Trash2 className="size-3.5" />
             {t('uninstallConfirmAction')}
           </Button>
         </CardHeader>
         {status?.environment.capabilities.privilegedUninstall === false && (
           <CardContent className="pt-1">
-            <Alert variant="warning">
-              Automated uninstaller is unavailable on this OS. Remove the app manually.
-            </Alert>
+            <Alert variant="warning">{t('uninstallUnsupported')}</Alert>
           </CardContent>
         )}
       </Card>

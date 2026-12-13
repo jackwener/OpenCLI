@@ -74,6 +74,12 @@ export function CommandRunnerDialog({
   const outputEndRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
+    // Cancel any previous run if entry switches (e.g. via Cmd+K) before reset.
+    if (activeRunIdRef.current) {
+      const prevRunId = activeRunIdRef.current;
+      activeRunIdRef.current = null;
+      void tauri.opencliCommandCancel(prevRunId).catch(() => {});
+    }
     if (!entry) return;
     const initVals = initialArgValues(entry);
     setArgValues(initVals);
@@ -86,8 +92,17 @@ export function CommandRunnerDialog({
     setRunning(false);
     setOutput('');
     setDoneMeta(null);
-    activeRunIdRef.current = null;
   }, [entry]);
+
+  useEffect(() => {
+    return () => {
+      if (activeRunIdRef.current) {
+        const activeId = activeRunIdRef.current;
+        activeRunIdRef.current = null;
+        void tauri.opencliCommandCancel(activeId).catch(() => {});
+      }
+    };
+  }, []);
 
   useEffect(() => {
     outputEndRef.current?.scrollIntoView({ block: 'end' });

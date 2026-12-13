@@ -213,15 +213,6 @@ export function resolvePath(pathStr: string, ctx: RenderContext): unknown {
 const FORBIDDEN_EXPR_PATTERNS = /\b(constructor|__proto__|prototype|globalThis|process|require|import|eval)\b/;
 
 /**
- * Deep-copy plain data to sever prototype chains, preventing sandbox escape
- * via `args.constructor.constructor('return process')()` etc.
- *
- * Uses a WeakMap cache keyed by object reference: when the same object
- * (e.g. `args` or `data`) is passed repeatedly across loop iterations,
- * the expensive JSON round-trip is performed only once. The WeakMap
- * lets entries be GC'd when the source object is no longer referenced.
- */
-/**
  * Cache serialized JSON strings (not parsed objects) by source reference.
  * Caching the parsed object would be unsafe: the VM sandbox could mutate it,
  * and the polluted version would leak to subsequent calls. By caching the
@@ -255,23 +246,45 @@ function sanitizeContext(obj: unknown): unknown {
   }
 }
 
-/** LRU-bounded cache for compiled VM scripts — prevents unbounded memory growth. */
+// Inspect identifiers once per compiled expression. A row property such as
+// item.data does not require copying the entire input array for every row.
+function sourceReads(expr: string) {
+  let data = false;
+  let root = false;
+  let property = false;
+  try {
+    for (const token of tokenizer(expr, { ecmaVersion: 'latest' })) {
+      const label = token.type.label;
+      if (!property && label === 'this') return { data: true, root: true };
+      if (!property && label === 'name') {
+        // Acorn decodes escaped identifiers but omits value from its Token type.
+        if (!('value' in token) || token.value === 'globalThis') return { data: true, root: true };
+        if (token.value === 'data') data = true;
+        if (token.value === 'root') root = true;
+      }
+      property = label === '.' || label === '?.';
+    }
+  } catch {
+    // If V8 accepts syntax the tokenizer cannot classify, preserve both bindings.
+    return { data: true, root: true };
+  }
+  return { data, root };
+}
+
 const MAX_VM_CACHE_SIZE = 256;
-const _vmCache = new Map<string, vm.Script>();
+const _vmCache = new Map<string, { script: vm.Script; reads: ReturnType<typeof sourceReads> }>();
 
-function getOrCompileScript(expr: string): vm.Script {
-  let script = _vmCache.get(expr);
-  if (script) return script;
+function getOrCompileScript(expr: string) {
+  const cached = _vmCache.get(expr);
+  if (cached) return cached;
 
-  // Evict oldest entry when cache is full
+  const entry = { script: new vm.Script(`(${expr})`), reads: sourceReads(expr) };
   if (_vmCache.size >= MAX_VM_CACHE_SIZE) {
     const firstKey = _vmCache.keys().next().value;
     if (firstKey !== undefined) _vmCache.delete(firstKey);
   }
-
-  script = new vm.Script(`(${expr})`);
-  _vmCache.set(expr, script);
-  return script;
+  _vmCache.set(expr, entry);
+  return entry;
 }
 
 /**
@@ -331,7 +344,7 @@ function evalJsExpr(expr: string, ctx: RenderContext): unknown {
   if (FORBIDDEN_EXPR_PATTERNS.test(expr)) return undefined;
 
   try {
-    const script = getOrCompileScript(expr);
+    const { script, reads } = getOrCompileScript(expr);
     const { sandbox, context } = getReusableContext();
 
     // Clean non-whitelisted properties that a previous script may have added.
@@ -345,10 +358,8 @@ function evalJsExpr(expr: string, ctx: RenderContext): unknown {
     // Update mutable sandbox properties — sanitizeContext severs prototype chains.
     sandbox.args = sanitizeContext(ctx.args ?? {});
     sandbox.item = sanitizeContext(ctx.item ?? {});
-    // data and root can be the whole source array, so copy them only when the expression uses them.
-    const readsGlobal = /\bthis\b/.test(expr);
-    sandbox.data = readsGlobal || /\bdata\b/.test(expr) ? sanitizeContext(ctx.data) : null;
-    sandbox.root = readsGlobal || /\broot\b/.test(expr) ? sanitizeContext(ctx.root) : null;
+    sandbox.data = reads.data ? sanitizeContext(ctx.data) : undefined;
+    sandbox.root = reads.root ? sanitizeContext(ctx.root) : undefined;
     sandbox.index = ctx.index ?? 0;
     return script.runInContext(context, { timeout: 50 });
   } catch {
