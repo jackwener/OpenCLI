@@ -294,6 +294,19 @@ describe('sanitizeContext (via VM sandbox path)', () => {
     expect(evalExpr('data[0].n + root.length', ctx)).toBe(8);
   });
 
+  it('observes updates to a reused input object without leaking changes back', () => {
+    const ctx = { item: { count: 1 } };
+    expect(evalExpr('item.count++', ctx)).toBe(1);
+    expect(ctx.item.count).toBe(1);
+    ctx.item.count = 7;
+    expect(evalExpr('item.count + 1', ctx)).toBe(8);
+  });
+
+  it('does not retain reassigned globals between evaluations', () => {
+    expect(evalExpr('Math = 1', {})).toBe(1);
+    expect(evalExpr('Math.ceil(1.5)', {})).toBe(2);
+  });
+
   it('keeps indirect and escaped source reads isolated across VM evaluations', () => {
     const ctx = { data: [{ n: 7 }], root: [1, 2] };
     expect(evalExpr('this["data"][0].n + this.root.length', ctx)).toBe(9);

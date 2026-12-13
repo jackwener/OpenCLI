@@ -132,6 +132,13 @@ describe('stepFetch', () => {
     ["/${{ 'item' }}", ['/item']],
     ['/${{ item.id }}', ['/a', '/b']],
     ['/page/${{ index + 1 }}', ['/page/1', '/page/2']],
+    ['/${{ index.toString().padStart(2, "0") }}', ['/00', '/01']],
+    ['/${{ ({ item: args.item }).item }}', ['/fixed']],
+    ['/${{ [args.item].map(item => item)[0] }}', ['/fixed']],
+    ['/${{ (({ index }) => index)(args) }}', ['/42']],
+    ['/${{ (() => { const item = args.item; return item; })() }}', ['/fixed']],
+    ['/${{ [args.item].map(item => item + index)[0] }}', ['/fixed0', '/fixed1']],
+    ['/${{\n item.id\n }}', ['/a', '/b']],
     ['/${{ item.id | upper }}', ['/A', '/B']],
   ] as const)('infers per-row requests only from URL bindings in %s', async (path, expected) => {
     const request = vi.fn(async (_url: string) => ({ ok: true, json: async () => 'ok' }));
@@ -161,24 +168,6 @@ describe('stepFetch', () => {
       { error: 'HTTP 503 Service Unavailable from https://api.example.com/items/1' },
     ]);
     expect(jsonMock).not.toHaveBeenCalled();
-  });
-
-  it.each([
-    ['/items', ['/items']],
-    ['/${{ args.item }}', ['/fixed']],
-    ['/${{ args.items }}', ['/fixed']],
-    ['/${{ args?.index }}', ['/42']],
-    ["/${{ 'item' }}", ['/item']],
-    ['/${{ item.id }}', ['/a', '/b']],
-    ['/page/${{ index + 1 }}', ['/page/1', '/page/2']],
-    ['/${{ item.id | upper }}', ['/A', '/B']],
-  ] as const)('infers per-row requests only from URL bindings in %s', async (path, expected) => {
-    const request = vi.fn(async (_url: string) => ({ ok: true, json: async () => 'ok' }));
-    vi.stubGlobal('fetch', request);
-    const result = await stepFetch(null, { url: 'https://example.com' + path },
-      [{ id: 'a' }, { id: 'b' }], { item: 'fixed', items: 'fixed', index: 42 });
-    expect(request.mock.calls.map(([url]) => new URL(url).pathname)).toEqual(expected);
-    expect(result).toEqual(expected.length === 1 ? 'ok' : ['ok', 'ok']);
   });
 
   it('returns per-item HTTP errors for batch browser fetches', async () => {

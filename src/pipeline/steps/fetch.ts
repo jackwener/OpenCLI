@@ -2,15 +2,14 @@
  * Pipeline step: fetch — HTTP API requests.
  */
 
-import { DEFAULT_BROWSER_FETCH_TIMEOUT_MS } from '../../constants.js';
+import { requestTarget } from '../../observation/redaction.js';
+import { DEFAULT_BROWSER_FETCH_TIMEOUT_MS, DEFAULT_FETCH_TIMEOUT_MS } from '../../constants.js';
 import { ArgumentError, CliError, getErrorMessage } from '../../errors.js';
 import { log } from '../../logger.js';
 import type { IPage } from '../../types.js';
 import { referencesRow, render, type RenderContext } from '../template.js';
 
 import { isRecord, mapConcurrent } from '../../utils.js';
-
-const DEFAULT_FETCH_TIMEOUT_MS = 30_000;
 
 interface FetchRequest {
   url: string;
@@ -55,13 +54,16 @@ function prepareRequest(
   const request: FetchRequest = { url, method, headers: renderedHeaders };
   if ('body' in params) {
     try {
-      request.body = JSON.stringify(renderBody(params.body, ctx));
+      request.body = JSON.stringify(renderBody(params.body, ctx), (_key, value) => {
+        if (value === undefined || typeof value === 'function' || typeof value === 'symbol' ||
+            (typeof value === 'number' && !Number.isFinite(value))) {
+          throw new ArgumentError('Fetch body contains a non-JSON value. Supply a value or use an explicit null.');
+        }
+        return value;
+      });
     } catch (error) {
       if (error instanceof ArgumentError) throw error;
       throw new ArgumentError('Fetch body must be JSON-serializable.', getErrorMessage(error));
-    }
-    if (request.body === undefined) {
-      throw new ArgumentError('Fetch body must resolve to a JSON value, not undefined.');
     }
     if (!Object.keys(renderedHeaders).some(key => key.toLowerCase() === 'content-type')) {
       renderedHeaders['Content-Type'] = 'application/json';
@@ -79,11 +81,12 @@ async function fetchSingle(page: IPage | null, request: FetchRequest, timeoutMs?
       const resp = await fetch(url, { method, headers, ...(body !== undefined ? { body } : {}), signal });
       if (!resp.ok) {
         await resp.body?.cancel().catch(() => {});
-        throw new CliError('FETCH_ERROR', `HTTP ${resp.status} ${resp.statusText} from ${url}`);
+        throw new CliError('FETCH_ERROR', `HTTP ${resp.status} ${resp.statusText} from ${requestTarget(url)}`);
       }
-      return await resp.json();
+      return method === 'HEAD' || resp.status === 204 || resp.status === 205 ? null : await resp.json();
     } catch (error) {
-      if (!signal.aborted) throw error;
+      if (error instanceof CliError) throw error;
+      if (!signal.aborted) throw new CliError('FETCH_ERROR', getErrorMessage(error), 'Check the endpoint and the response format.');
       throw new CliError('FETCH_ERROR', 'Fetch timed out before the response completed.',
         'Check the endpoint or increase the fetch step timeout in seconds.');
     }
@@ -100,7 +103,7 @@ async function fetchSingle(page: IPage | null, request: FetchRequest, timeoutMs?
 async function fetchBatchInBrowser(
   page: IPage, requests: FetchRequest[], concurrency: number, timeoutMs = DEFAULT_BROWSER_FETCH_TIMEOUT_MS,
 ): Promise<unknown[]> {
-  return (await page.evaluate(`
+  const results = await page.evaluate<Array<{ value: unknown } | { error: string; http?: boolean }>>(`
     async () => {
       const requests = JSON.parse(${JSON.stringify(JSON.stringify(requests))});
       const concurrency = ${concurrency};
@@ -118,12 +121,14 @@ async function fetchBatchInBrowser(
               ...(body !== undefined ? { body } : {}),
             });
             if (!resp.ok) {
-              throw new Error('HTTP ' + resp.status + ' ' + resp.statusText + ' from ' + url);
+              await resp.body?.cancel().catch(() => {});
+              results[i] = { error: 'HTTP ' + resp.status + ' ' + resp.statusText, http: true };
+              continue;
             }
-            results[i] = await resp.json();
+            const value = method === 'HEAD' || resp.status === 204 || resp.status === 205 ? null : await resp.json();
+            results[i] = { value };
           } catch (e) {
             results[i] = { error: e instanceof Error ? e.message : String(e) };
-            // Note: getErrorMessage() is a Node.js utility — can't use it inside evaluate()
           }
         }
       }
@@ -132,7 +137,14 @@ async function fetchBatchInBrowser(
       await Promise.all(workers);
       return results;
     }
-  `)) as unknown[];
+  `);
+  return results.map((entry, index) => {
+    if ('value' in entry) return entry.value;
+    const target = requestTarget(requests[index].url);
+    const error = entry.http ? `${entry.error} from ${target}` : entry.error;
+    log.warn(`Batch fetch failed for ${target}: ${error}`);
+    return { error };
+  });
 }
 
 export async function stepFetch(page: IPage | null, params: unknown, data: unknown, args: Record<string, unknown>): Promise<unknown> {
@@ -161,8 +173,8 @@ export async function stepFetch(page: IPage | null, params: unknown, data: unkno
 
   // Explicit batching also supports fixed endpoints with per-item JSON bodies.
   if (Array.isArray(data) && (paramObject.forEach ?? referencesRow(urlTemplate))) {
-    const concurrency = typeof paramObject.concurrency === 'number' ? paramObject.concurrency : 5;
-    if (!Number.isInteger(concurrency) || concurrency < 1) {
+    const concurrency = paramObject.concurrency === undefined ? 5 : paramObject.concurrency;
+    if (typeof concurrency !== 'number' || !Number.isInteger(concurrency) || concurrency < 1) {
       throw new ArgumentError(`Concurrency limit must be a positive integer. Received: "${String(concurrency)}"`);
     }
 
@@ -170,17 +182,7 @@ export async function stepFetch(page: IPage | null, params: unknown, data: unkno
     const requests = data.map((item, index) => prepareRequest(urlTemplate, method, paramObject, { args, data, item, index }));
     if (requests.length === 0) return [];
 
-    // BATCH IPC: if browser is available, batch all fetches into a single evaluate() call
-    if (page !== null) {
-      const results = await fetchBatchInBrowser(page, requests, concurrency, timeoutMs);
-      for (let i = 0; i < results.length; i++) {
-        const r = results[i];
-        if (r && typeof r === 'object' && 'error' in r) {
-          log.warn(`Batch fetch failed for ${requests[i].url}: ${(r as { error: string }).error}`);
-        }
-      }
-      return results;
-    }
+    if (page !== null) return fetchBatchInBrowser(page, requests, concurrency, timeoutMs);
 
     // Non-browser: use concurrent pool (already optimized)
     return mapConcurrent(requests, concurrency, async (request) => {
@@ -188,7 +190,7 @@ export async function stepFetch(page: IPage | null, params: unknown, data: unkno
         return await fetchSingle(null, request, timeoutMs);
       } catch (error) {
         const message = getErrorMessage(error);
-        log.warn(`Batch fetch failed for ${request.url}: ${message}`);
+        log.warn(`Batch fetch failed for ${requestTarget(request.url)}: ${message}`);
         return { error: message };
       }
     });
