@@ -9,6 +9,7 @@
  */
 import { cli, Strategy } from '@jackwener/opencli/registry';
 import { CommandExecutionError, EmptyResultError } from '@jackwener/opencli/errors';
+import { CREATOR_NOTE_URL } from './note-helpers.js';
 import { unwrapEvaluateResult } from './shared.js';
 const DATE_LINE_RE = /^发布于 (\d{4}年\d{2}月\d{2}日 \d{2}:\d{2})$/;
 const METRIC_LINE_RE = /^\d+$/;
@@ -17,10 +18,9 @@ const NOTE_ANALYZE_API_PATH = '/api/galaxy/creator/datacenter/note/analyze/list'
 const NOTE_ANALYZE_PAGE_SIZE = 10;
 const CAPTURE_POLL_ATTEMPTS = 20;
 const CAPTURE_POLL_INTERVAL_S = 0.5;
-const NOTE_DETAIL_PAGE_URL = 'https://creator.xiaohongshu.com/statistics/note-detail';
 const NOTE_ID_HTML_RE = /&quot;noteId&quot;:&quot;([0-9a-f]{24})&quot;/g;
 function buildNoteDetailUrl(noteId) {
-    return noteId ? `${NOTE_DETAIL_PAGE_URL}?noteId=${encodeURIComponent(noteId)}` : '';
+    return noteId ? `${CREATOR_NOTE_URL}?noteId=${encodeURIComponent(noteId)}` : '';
 }
 function formatPostTime(ts) {
     if (!ts)
