@@ -2,7 +2,7 @@
 //
 // Replaces legacy DOM-link scraping which mistakenly hoovered up navigation
 // links and "Profile" / "Upload" labels. We resolve the viewer's `secUid` from
-// the warm `__UNIVERSAL_DATA_FOR_REHYDRATION__` snapshot, then page through
+// the current app context or embedded owner record, then page through
 // `/api/user/list/?scene=21` (TikTok's own following endpoint).
 
 import { cli, Strategy } from '@jackwener/opencli/registry';
@@ -11,6 +11,7 @@ import {
 } from '@jackwener/opencli/errors';
 import {
     BROWSER_HELPERS,
+    VIEWER_SCRIPT,
     MAX_PAGES,
     SERVER_PAGE_MAX,
     TIKTOK_AID,
@@ -34,41 +35,7 @@ function buildFollowingScript(limit) {
   ${BROWSER_HELPERS}
   ${USER_ITEM_NORMALIZER}
 
-  function findViewerSecUid(root) {
-    if (!root) return '';
-    let found = '';
-    walkObjects(root, (node) => {
-      if (Array.isArray(node)) return false;
-      const candidate = node?.user;
-      if (candidate && typeof candidate === 'object') {
-        const secUid = String(candidate.secUid || candidate.sec_uid || '').trim();
-        const isMe = Boolean(candidate.isOwner || candidate.is_owner || candidate.isCurrentUser);
-        if (secUid && isMe) {
-          found = secUid;
-          return true;
-        }
-      }
-      const direct = node?.userInfo?.user;
-      if (direct && (direct.isOwner || direct.is_owner)) {
-        const secUid = String(direct.secUid || direct.sec_uid || '').trim();
-        if (secUid) {
-          found = secUid;
-          return true;
-        }
-      }
-      return false;
-    });
-    return found;
-  }
-
-  function findViewerSecUidFromAppContext() {
-    const scope = window.__$UNIVERSAL_DATA$__?.__DEFAULT_SCOPE__;
-    const appUser = scope?.['webapp.app-context']?.user;
-    return String(appUser?.secUid || appUser?.sec_uid || '').trim();
-  }
-
-  const universal = findUniversalData();
-  let viewerSecUid = findViewerSecUid(universal) || findViewerSecUidFromAppContext();
+  let viewerSecUid = ${VIEWER_SCRIPT}?.sec_uid;
   const msToken = getCookie('msToken');
 
   if (!viewerSecUid) {
@@ -156,7 +123,6 @@ export const followingCommand = cli({
     domain: 'www.tiktok.com',
     strategy: Strategy.COOKIE,
     browser: true,
-    siteSession: 'persistent',
     args: [
         { name: 'limit', type: 'int', default: DEFAULT_LIMIT, help: `Number of accounts (max ${MAX_LIMIT})` },
     ],
