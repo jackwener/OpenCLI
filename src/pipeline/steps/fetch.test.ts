@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { CliError } from '../../errors.js';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { ArgumentError, CliError } from '../../errors.js';
 import type { IPage } from '../../types.js';
 import { stepFetch } from './fetch.js';
 
@@ -9,6 +11,42 @@ afterEach(() => {
 });
 
 describe('stepFetch', () => {
+  it('sends query parameters to the HTTP server when the URL has a fragment', async () => {
+    const server = createServer((request, response) => {
+      response.setHeader('Content-Type', 'application/json');
+      response.end(JSON.stringify({ url: request.url }));
+    });
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(0, '127.0.0.1', resolve);
+    });
+    try {
+      const port = (server.address() as AddressInfo).port;
+      await expect(stepFetch(null, {
+        url: `http://127.0.0.1:${port}/search?existing=1#details`,
+        params: { q: 'a&b' },
+      }, null, {})).resolves.toEqual({ url: '/search?existing=1&q=a%26b' });
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+    }
+  });
+
+  it.each([
+    ['/search#details?view=1', '/search?q=a%26b#details?view=1'],
+    ['/search?existing=1#details', '/search?existing=1&q=a%26b#details'],
+  ])('keeps browser query parameters before the fragment in %s', async (suffix, expected) => {
+    const fetchJson = vi.fn().mockResolvedValue({ ok: true });
+    const page = { fetchJson } as unknown as IPage;
+    await stepFetch(page, {
+      url: `https://api.example.com${suffix}`,
+      params: { q: 'a&b' },
+    }, null, {});
+    expect(fetchJson).toHaveBeenCalledWith(`https://api.example.com${expected}`, {
+      method: 'GET', headers: {},
+    });
+  });
+
   // W1 + W4: non-browser single fetch throws CliError with FETCH_ERROR code and full message
   it('throws CliError with FETCH_ERROR code on non-ok responses without a browser session', async () => {
     const jsonMock = vi.fn().mockResolvedValue({ error: 'rate limited' });
@@ -46,107 +84,22 @@ describe('stepFetch', () => {
     });
   });
 
-  // A URL whose only mention of "item" is the path segment (not an ${{ item }}
-  // binding) must NOT fan out per array element: a single fetch, object result.
-  it('does not fan out per-item for a URL containing "item" without an item binding', async () => {
-    const jsonMock = vi.fn().mockResolvedValue({ ok: true });
-    const fetchMock = vi.fn().mockResolvedValue({
-      ok: true,
-      status: 200,
-      statusText: 'OK',
-      json: jsonMock,
-    });
-    vi.stubGlobal('fetch', fetchMock);
-
-    const result = await stepFetch(
-      null,
-      { url: 'https://x/items' },
-      [{ id: 1 }, { id: 2 }, { id: 3 }],
-      {},
-    );
-
-    expect(result).toEqual({ ok: true });
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect(fetchMock).toHaveBeenCalledWith('https://x/items', { method: 'GET', headers: {} });
-  });
-
-  // A URL with an ${{ item.* }} binding DOES fan out: one fetch per array element.
-  it('fans out per-item for a URL with an item binding', async () => {
-    const jsonMock = vi.fn().mockResolvedValue({ ok: true });
-    const fetchMock = vi.fn().mockResolvedValue({
-      ok: true,
-      status: 200,
-      statusText: 'OK',
-      json: jsonMock,
-    });
-    vi.stubGlobal('fetch', fetchMock);
-
-    const result = await stepFetch(
-      null,
-      { url: 'https://x/items/${{ item.id }}' },
-      [{ id: 1 }, { id: 2 }, { id: 3 }],
-      {},
-    );
-
-    expect(Array.isArray(result)).toBe(true);
-    expect(result).toHaveLength(3);
-    expect(fetchMock).toHaveBeenCalledTimes(3);
-    expect(fetchMock).toHaveBeenCalledWith('https://x/items/1', { method: 'GET', headers: {} });
-    expect(fetchMock).toHaveBeenCalledWith('https://x/items/2', { method: 'GET', headers: {} });
-    expect(fetchMock).toHaveBeenCalledWith('https://x/items/3', { method: 'GET', headers: {} });
-  });
-
-  // The `\b` word boundary must keep a plural/compound identifier such as
-  // `items.length` from being read as the `item` binding: a single fetch, object result.
-  it('does not fan out for a URL whose only "item" is the plural "items" identifier', async () => {
-    const jsonMock = vi.fn().mockResolvedValue({ ok: true });
-    const fetchMock = vi.fn().mockResolvedValue({
-      ok: true,
-      status: 200,
-      statusText: 'OK',
-      json: jsonMock,
-    });
-    vi.stubGlobal('fetch', fetchMock);
-
-    const result = await stepFetch(
-      null,
-      { url: 'https://x/${{ items.length }}' },
-      [{ id: 1 }, { id: 2 }, { id: 3 }],
-      {},
-    );
-
-    expect(result).toEqual({ ok: true });
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-    // `items` is not a per-item binding, so it renders as a single fetch (the
-    // unresolved expression stringifies to "undefined") — crucially, NOT N fetches.
-    expect(fetchMock).toHaveBeenCalledWith('https://x/undefined', { method: 'GET', headers: {} });
-  });
-
-  // `index` is a first-class per-item binding (template.ts resolvePath), so a URL
-  // referencing only ${{ index }} over array data DOES fan out: one fetch per element.
-  it('fans out per-item for a URL with an index binding (no item)', async () => {
-    const jsonMock = vi.fn().mockResolvedValue({ ok: true });
-    const fetchMock = vi.fn().mockResolvedValue({
-      ok: true,
-      status: 200,
-      statusText: 'OK',
-      json: jsonMock,
-    });
-    vi.stubGlobal('fetch', fetchMock);
-
-    const result = await stepFetch(
-      null,
-      { url: 'https://x/page/${{ index }}' },
-      [{ id: 1 }, { id: 2 }, { id: 3 }],
-      {},
-    );
-
-    expect(Array.isArray(result)).toBe(true);
-    expect(result).toHaveLength(3);
-    expect(fetchMock).toHaveBeenCalledTimes(3);
-    expect(fetchMock).toHaveBeenCalledWith('https://x/page/0', { method: 'GET', headers: {} });
-    expect(fetchMock).toHaveBeenCalledWith('https://x/page/1', { method: 'GET', headers: {} });
-    expect(fetchMock).toHaveBeenCalledWith('https://x/page/2', { method: 'GET', headers: {} });
+  it.each([
+    ['/items', ['/items']],
+    ['/${{ args.item }}', ['/fixed']],
+    ['/${{ args.items }}', ['/fixed']],
+    ['/${{ args?.index }}', ['/42']],
+    ["/${{ 'item' }}", ['/item']],
+    ['/${{ item.id }}', ['/a', '/b']],
+    ['/page/${{ index + 1 }}', ['/page/1', '/page/2']],
+    ['/${{ item.id | upper }}', ['/A', '/B']],
+  ] as const)('infers per-row requests only from URL bindings in %s', async (path, expected) => {
+    const request = vi.fn(async (_url: string) => ({ ok: true, json: async () => 'ok' }));
+    vi.stubGlobal('fetch', request);
+    const result = await stepFetch(null, { url: 'https://example.com' + path },
+      [{ id: 'a' }, { id: 'b' }], { item: 'fixed', items: 'fixed', index: 42 });
+    expect(request.mock.calls.map(([url]) => new URL(url).pathname)).toEqual(expected);
+    expect(result).toEqual(expected.length === 1 ? 'ok' : ['ok', 'ok']);
   });
 
   it('returns per-item HTTP errors for batch fetches without a browser session', async () => {
@@ -193,6 +146,20 @@ describe('stepFetch', () => {
       { error: 'HTTP 503 Service Unavailable from https://api.example.com/items/1' },
     ]);
     expect(jsonMock).not.toHaveBeenCalled();
+  });
+
+  it('rejects invalid browser batch concurrency before evaluating page code', async () => {
+    const page = {
+      evaluate: vi.fn(),
+    } as unknown as IPage;
+
+    await expect(stepFetch(
+      page,
+      { url: 'https://api.example.com/items/${{ item.id }}', concurrency: 0 },
+      [{ id: 1 }],
+      {},
+    )).rejects.toBeInstanceOf(ArgumentError);
+    expect(page.evaluate).not.toHaveBeenCalled();
   });
 
   it('stringifies non-Error batch browser failures consistently', async () => {

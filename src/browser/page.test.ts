@@ -74,6 +74,50 @@ describe('Page.getCurrentUrl', () => {
   });
 });
 
+describe('Page.goto after navigation', () => {
+  const detached = Object.assign(new Error('Detached while handling command'), { code: 'detached_mid_command' });
+  beforeEach(() => {
+    sendCommandMock.mockReset();
+    sendCommandFullMock.mockReset();
+  });
+
+  it('marks only the idempotent setup for a confirmed target, never navigation or user code', async () => {
+    const page = new Page('test', undefined, 'profile-1');
+    sendCommandFullMock.mockResolvedValueOnce({ page: 'page-1', data: { url: 'https://example.com/', timedOut: false } });
+    await page.goto('https://example.com/');
+    expect(sendCommandFullMock).toHaveBeenCalledExactlyOnceWith('navigate', expect.not.objectContaining({ navigationSettle: true }));
+    expect(sendCommandMock).toHaveBeenCalledExactlyOnceWith('exec', expect.objectContaining({
+      navigationSettle: true, page: 'page-1', session: 'test', contextId: 'profile-1',
+    }));
+    for (const invoke of [() => page.evaluate('read()'), () => page.evaluateOnce('write()')]) {
+      sendCommandMock.mockClear().mockRejectedValueOnce(detached);
+      await expect(invoke()).rejects.toBe(detached);
+      expect(sendCommandMock).toHaveBeenCalledExactlyOnceWith('exec', expect.not.objectContaining({ navigationSettle: true }));
+    }
+  });
+
+  it.each([
+    { data: { timedOut: false } },
+    { page: 'page-1', data: { timedOut: true } },
+    { page: 'page-1', data: {} },
+  ])('does not allow recovery from cached page IDs or incomplete navigations', async result => {
+    const page = new Page('test');
+    page.setActivePage('cached');
+    sendCommandFullMock.mockResolvedValueOnce(result);
+    sendCommandMock.mockRejectedValueOnce(detached);
+    await expect(page.goto('https://example.com/')).rejects.toBe(detached);
+    expect(sendCommandMock).toHaveBeenCalledExactlyOnceWith('exec', expect.not.objectContaining({ navigationSettle: true }));
+  });
+
+  it('does not replay an interrupted navigate', async () => {
+    const page = new Page('test');
+    sendCommandFullMock.mockRejectedValueOnce(detached);
+    await expect(page.goto('https://example.com/')).rejects.toBe(detached);
+    expect(sendCommandFullMock).toHaveBeenCalledTimes(1);
+    expect(sendCommandMock).not.toHaveBeenCalled();
+  });
+});
+
 describe('Page.evaluate', () => {
   beforeEach(() => {
     sendCommandMock.mockReset();
@@ -170,6 +214,16 @@ describe('Page network capture compatibility', () => {
     expect(sendCommandMock).toHaveBeenCalledWith('network-capture-read', expect.objectContaining({
       session: 'notebooklm',
       surface: 'adapter',
+    }));
+  });
+
+  it('forwards the opt-in incomplete-capture retention flag', async () => {
+    sendCommandMock.mockResolvedValueOnce([]);
+    const page = new Page('suno', undefined, undefined, undefined, 'adapter');
+    await page.readNetworkCapture({ retainIncomplete: true });
+    expect(sendCommandMock).toHaveBeenCalledWith('network-capture-read', expect.objectContaining({
+      session: 'suno',
+      retainIncomplete: true,
     }));
   });
 
@@ -323,6 +377,28 @@ describe('Page active target tracking', () => {
     expect(retryCall[1]).not.toHaveProperty('page');
   });
 
+  it('retries on a bare "Page not found:" error without the stale-identity suffix', async () => {
+    // Under concurrent adapter calls the extension can reject with just
+    // "Page not found: <id>" (no "— stale page identity" suffix) when the cached
+    // targetId was evicted. That still means the identity is dead, so goto() must
+    // drop it and retry once instead of cascading failures.
+    sendCommandFullMock
+      .mockResolvedValueOnce({ data: { url: 'https://example.com/first' }, page: 'page-1' })
+      .mockRejectedValueOnce(new Error('Page not found: deadbeef'))
+      .mockResolvedValueOnce({ data: { url: 'https://example.com/second' }, page: 'page-2' });
+
+    const page = new Page('site:youtube', undefined, undefined, undefined, 'adapter', 'persistent');
+
+    await page.goto('https://example.com/first', { waitUntil: 'none' });
+    await page.goto('https://example.com/second', { waitUntil: 'none' });
+    expect(page.getActivePage()).toBe('page-2');
+
+    expect(sendCommandFullMock).toHaveBeenCalledTimes(3);
+    const retryCall = sendCommandFullMock.mock.calls[2];
+    expect(retryCall[0]).toBe('navigate');
+    expect(retryCall[1]).not.toHaveProperty('page');
+  });
+
   it('does not retry stale page errors when no identity was cached', async () => {
     // _page is undefined on a fresh Page — there's nothing to drop, so propagate the
     // error instead of silently retrying with the same params.
@@ -347,6 +423,19 @@ describe('Page active target tracking', () => {
     await expect(page.goto('https://example.com/second', { waitUntil: 'none' }))
       .rejects.toThrow('Extension disconnected');
     // No retry for unrelated errors — exactly two navigate calls total.
+    expect(sendCommandFullMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not retry unrelated navigate errors that only mention Page not found in details', async () => {
+    sendCommandFullMock
+      .mockResolvedValueOnce({ data: { url: 'https://example.com/first' }, page: 'page-1' })
+      .mockRejectedValueOnce(new Error('Navigation failed: upstream says Page not found: /missing'));
+
+    const page = new Page('site:youtube', undefined, undefined, undefined, 'adapter', 'persistent');
+
+    await page.goto('https://example.com/first', { waitUntil: 'none' });
+    await expect(page.goto('https://example.com/missing', { waitUntil: 'none' }))
+      .rejects.toThrow('Navigation failed');
     expect(sendCommandFullMock).toHaveBeenCalledTimes(2);
   });
 
@@ -410,6 +499,22 @@ describe('Page active target tracking', () => {
     }));
   });
 
+  it('keeps the fresh active binding when closing an exact old page', async () => {
+    sendCommandMock.mockResolvedValueOnce({ closed: 'page-old' });
+
+    const page = new Page('site:xiaohongshu');
+    page.setActivePage?.('page-fresh');
+    await page.closeTab?.('page-old');
+
+    expect(sendCommandMock).toHaveBeenCalledWith('tabs', expect.objectContaining({
+      op: 'close',
+      session: 'site:xiaohongshu',
+      surface: 'browser',
+      page: 'page-old',
+    }));
+    expect(page.getActivePage()).toBe('page-fresh');
+  });
+
   it('clears the active page binding when closing the selected tab by numeric index', async () => {
     sendCommandFullMock.mockResolvedValueOnce({ data: { selected: true }, page: 'page-2' });
     sendCommandMock
@@ -470,5 +575,59 @@ describe('Page.screenshot', () => {
     expect(args.width).toBeUndefined();
     expect(args.height).toBeUndefined();
     expect(args.fullPage).toBeUndefined();
+  });
+});
+
+describe('Page.getCookies error classification', () => {
+  it.each([null, undefined, {}, { error: 'disconnected' }, [null], [{ name: 'sid' }]])('rejects malformed transport data %j instead of returning anonymous cookies', async result => {
+    sendCommandMock.mockReset().mockResolvedValue(result);
+    await expect(new Page('auth').getCookies({ url: 'https://example.com' })).rejects.toMatchObject({ code: 'COMMAND_EXEC' });
+  });
+  it('preserves a valid empty cookie jar', async () => {
+    sendCommandMock.mockReset().mockResolvedValue([]);
+    await expect(new Page('auth').getCookies({ url: 'https://example.com' })).resolves.toEqual([]);
+  });
+});
+
+describe('Page.evaluateOnce', () => {
+  beforeEach(() => { sendCommandMock.mockReset(); });
+
+  it('never replays a write when the target navigates after dispatch', async () => {
+    let writes = 0;
+    const error = Object.assign(new Error('Inspected target navigated or closed'), { code: 'target_navigated' });
+    sendCommandMock.mockImplementation(async () => { writes++; throw error; });
+    const page = new Page('site:youtube', undefined, undefined, undefined, 'adapter');
+    await expect(page.evaluateOnce('publishComment()')).rejects.toBe(error);
+    expect(writes).toBe(1);
+  });
+
+  it('preserves routing and returns the write result', async () => {
+    sendCommandMock.mockResolvedValue({ commentId: 'created' });
+    const page = new Page('site:youtube', 60, 'profile', 'background', 'adapter', 'persistent');
+    await expect(page.evaluateOnce('publishComment()')).resolves.toEqual({ commentId: 'created' });
+    expect(sendCommandMock).toHaveBeenCalledWith('exec', expect.objectContaining({
+      session: 'site:youtube', contextId: 'profile', windowMode: 'background',
+      surface: 'adapter', siteSession: 'persistent', idleTimeout: 60,
+    }));
+  });
+});
+
+
+describe('daemon-backed native input visibility', () => {
+  beforeEach(() => { sendCommandMock.mockReset(); sendCommandFullMock.mockReset(); });
+  it('blocks hidden native clicks, key presses and quad clicks before CDP dispatch', async () => {
+    sendCommandMock.mockResolvedValue('hidden');
+    const page = new Page('hidden-session');
+    await expect(page.nativeClick(1, 2)).rejects.toMatchObject({ code: 'COMMAND_EXEC' });
+    await expect(page.pressKey('Enter')).rejects.toMatchObject({ code: 'COMMAND_EXEC' });
+    await expect(page.clickWithQuads('1')).rejects.toMatchObject({ code: 'COMMAND_EXEC' });
+    expect(sendCommandMock.mock.calls.every(([action]) => action === 'exec')).toBe(true);
+    expect(sendCommandMock.mock.calls.every(([, args]) => args.code.includes('document.visibilityState'))).toBe(true);
+  });
+  it('does not dispatch input when the visibility probe fails', async () => {
+    sendCommandMock.mockRejectedValue(new Error('Execution context unavailable'));
+    const page = new Page('unavailable-session');
+    await expect(page.nativeKeyPress('Enter')).rejects.toMatchObject({ code: 'COMMAND_EXEC' });
+    expect(sendCommandMock.mock.calls.some(([action]) => action === 'cdp')).toBe(false);
   });
 });

@@ -1,12 +1,18 @@
 # JD.com
 
-**Mode**: 🔐 Browser · **Domain**: `item.jd.com`
+**Mode**: 🔐 Browser · **Domains**: `search.jd.com`, `item.jd.com`
 
 ## Commands
 
 | Command | Description |
 |---------|-------------|
+| `opencli jd search <query> [--limit 10]` | Search products and return their SKUs. The limit must be an integer from 1 to 30. |
 | `opencli jd item <sku>` | Fetch product details (price, shop, specs, AVIF images) |
+
+Use the `sku` from search as the argument to `jd item`. Search returns `EMPTY_RESULT`
+only when JD explicitly reports no matches. A page that still has no readable
+cards after one retry returns `COMMAND_EXEC`. Login, verification and rate
+limits stop the search immediately with `AUTH_REQUIRED`, `SECURITY_BLOCK` or `RATE_LIMITED`.
 
 ## Usage Examples
 
