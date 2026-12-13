@@ -431,22 +431,13 @@ function fillComposerScript(text) {
 function detectDoubaoVerificationScript() {
     return `
     (() => {
+      // Preloaded verification frames can have layout boxes even when hidden.
+      // Compact code inputs and dialogs do not share the iframe size threshold.
       const isVisible = (el) => {
         if (!(el instanceof HTMLElement)) return false;
-        const style = window.getComputedStyle(el);
-        if (style.display === 'none' || style.visibility === 'hidden') return false;
         const rect = el.getBoundingClientRect();
-        return rect.width > 0 && rect.height > 0;
-      };
-
-      // Doubao keeps a preloaded captcha SDK iframe in the DOM that can be
-      // "visible" to layout (non-zero box) while being transparent, tiny or
-      // parked off-screen. Only treat a selector match as a real challenge when
-      // the user could actually see and interact with it.
-      const isActivelyShown = (el) => {
-        if (!isVisible(el)) return false;
-        const rect = el.getBoundingClientRect();
-        if (rect.width < 20 || rect.height < 20) return false;
+        if (rect.width <= 0 || rect.height <= 0) return false;
+        if (el instanceof HTMLIFrameElement && (rect.width < 20 || rect.height < 20)) return false;
         const vw = window.innerWidth || document.documentElement.clientWidth || 0;
         const vh = window.innerHeight || document.documentElement.clientHeight || 0;
         if (rect.right <= 0 || rect.bottom <= 0) return false;
@@ -467,7 +458,7 @@ function detectDoubaoVerificationScript() {
         'input[aria-label*="验证码"]',
       ];
       const selectorMatch = challengeSelectors.find((selector) => {
-        return Array.from(document.querySelectorAll(selector)).some((node) => isActivelyShown(node));
+        return Array.from(document.querySelectorAll(selector)).some(isVisible);
       });
       if (selectorMatch) {
         return { detected: true, reason: selectorMatch };
