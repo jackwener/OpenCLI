@@ -85,15 +85,17 @@ function findLinkHref(xml, rel) {
     return '';
 }
 /** Parse Atom XML feed into structured entries. */
-export function parseEntries(xml) {
+export function parseEntries(xml, { preserveVersion = false } = {}) {
     const entryRe = /<entry>([\s\S]*?)<\/entry>/g;
     const entries = [];
     let m;
     while ((m = entryRe.exec(xml)) !== null) {
         const e = m[1];
-        const rawId = extract(e, 'id');
-        const arxivId = rawId.replace(/^https?:\/\/arxiv\.org\/abs\//, '').replace(/v\d+$/, '');
-        const pdf = findLinkHref(e, 'related') || `https://arxiv.org/pdf/${arxivId}`;
+        const versionedId = extract(e, 'id').replace(/^https?:\/\/arxiv\.org\/abs\//, '');
+        const arxivId = versionedId.replace(/v\d+$/, '');
+        const linkId = preserveVersion ? versionedId : arxivId;
+        // A related link can point to the latest PDF even for a pinned lookup.
+        const pdf = (!preserveVersion && findLinkHref(e, 'related')) || `https://arxiv.org/pdf/${linkId}`;
         entries.push({
             id: arxivId,
             title: decodeEntities(extract(e, 'title').replace(/\s+/g, ' ')),
@@ -105,7 +107,7 @@ export function parseEntries(xml) {
             categories: extractAllAttr(e, 'category', 'term').join(', '),
             comment: decodeEntities(extract(e, 'arxiv:comment').replace(/\s+/g, ' ')),
             pdf,
-            url: `https://arxiv.org/abs/${arxivId}`,
+            url: `https://arxiv.org/abs/${linkId}`,
         });
     }
     return entries;

@@ -3,7 +3,7 @@ import * as http from 'node:http';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { detectContentType, exportCookiesToNetscape, formatCookieHeader, httpDownload, requiresYtdlp, resolveRedirectUrl } from './index.js';
+import { detectContentType, exportCookiesToNetscape, formatCookieHeader, generateFilename, httpDownload, requiresYtdlp, resolveRedirectUrl, sanitizeFilename } from './index.js';
 
 const servers: http.Server[] = [];
 const tempDirs: string[] = [];
@@ -44,6 +44,26 @@ describe('download helpers', { retry: process.platform === 'win32' ? 2 : 0 }, ()
       { name: 'sid', value: 'abc', domain: 'example.com' },
       { name: 'ct0', value: 'def', domain: 'example.com' },
     ])).toBe('sid=abc; ct0=def');
+  });
+
+  it('preserves host-only and domain cookie scope in Netscape exports', async () => {
+    const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'opencli-dl-'));
+    tempDirs.push(tempDir);
+    const cookiesPath = path.join(tempDir, 'cookies.txt');
+
+    exportCookiesToNetscape([
+      { name: 'host', value: 'host-secret', domain: 'example.com', expirationDate: 2_000_000_000 },
+      { name: 'domain', value: 'domain-secret', domain: '.example.com', expirationDate: 2_000_000_000 },
+    ], cookiesPath);
+
+    const rows = fs.readFileSync(cookiesPath, 'utf8')
+      .split('\n')
+      .filter(line => line && !line.startsWith('#'))
+      .map(line => line.split('\t'));
+    expect(rows.map(row => row.slice(0, 2))).toEqual([
+      ['example.com', 'FALSE'],
+      ['.example.com', 'TRUE'],
+    ]);
   });
 
   it('fails after exceeding the redirect limit', async () => {
@@ -170,6 +190,52 @@ describe('download helpers', { retry: process.platform === 'win32' ? 2 : 0 }, ()
     expect(fs.readdirSync(tempDir)).toEqual(['file.txt']);
   });
 
+  it.each([false, true])('times out a stalled body without replacing an existing destination (%s)', async (existing) => {
+    const baseUrl = await startServer((_req, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/octet-stream' });
+      res.write('partial');
+      // Bound the pre-fix failure: without a body timeout this completes successfully.
+      const finish = setTimeout(() => res.end('late'), 2000);
+      res.once('close', () => clearTimeout(finish));
+    });
+    const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'opencli-dl-timeout-'));
+    tempDirs.push(tempDir);
+    const destPath = path.join(tempDir, 'file.bin');
+    if (existing) fs.writeFileSync(destPath, 'original');
+    let received = 0;
+
+    const result = await httpDownload(`${baseUrl}/stalled`, destPath, {
+      timeout: 500,
+      onProgress: (size) => { received = size; },
+    });
+
+    expect(result).toMatchObject({ success: false, size: 0, error: 'Download idle for 500 ms' });
+    expect(received).toBeGreaterThan(0);
+    expect(fs.readdirSync(tempDir)).toEqual(existing ? ['file.bin'] : []);
+    if (existing) expect(fs.readFileSync(destPath, 'utf8')).toBe('original');
+    else expect(fs.existsSync(destPath)).toBe(false);
+  });
+
+  it('allows a transfer to outlast its idle timeout while data keeps arriving', async () => {
+    const baseUrl = await startServer((_req, res) => {
+      res.write('start');
+      let chunks = 0;
+      const send = setInterval(() => {
+        if (++chunks === 8) res.end('end');
+        else res.write('.');
+      }, 100);
+      res.once('close', () => clearInterval(send));
+    });
+    const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'opencli-dl-progress-'));
+    tempDirs.push(dir);
+    const dest = path.join(dir, 'file.bin');
+
+    const result = await httpDownload(`${baseUrl}/steady`, dest, { timeout: 500 });
+
+    expect(result).toEqual({ success: true, size: 15 });
+    expect(fs.readFileSync(dest, 'utf8')).toBe('start.......end');
+  });
+
   it.skipIf(process.platform === 'win32')('writes the Netscape cookie file with 0o600 owner-only permissions', async () => {
     const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'opencli-dl-'));
     tempDirs.push(tempDir);
@@ -233,5 +299,79 @@ describe('video-platform host detection', () => {
 
   it('returns false for an unparseable URL instead of throwing', () => {
     expect(requiresYtdlp('not a url')).toBe(false);
+    expect(detectContentType('not a url')).toBe('binary');
+  });
+
+  it('classifies relative and protocol-relative media URLs by extension', () => {
+    // Site JSON often returns unqualified media paths; `new URL()` rejects
+    // them, so classification has to fall back to the raw path.
+    expect(detectContentType('/media/photo.jpg')).toBe('image');
+    expect(detectContentType('//cdn.example.com/clip.mp4')).toBe('video');
+    expect(detectContentType('media/notes.md?v=2')).toBe('document');
+    expect(detectContentType('/media/photo.jpg?w=320#top')).toBe('image');
+  });
+});
+
+describe('sanitizeFilename', () => {
+  it('replaces characters that are invalid in path segments', () => {
+    expect(sanitizeFilename('a<b>c:d"e/f\\g|h?i*j')).toBe('a_b_c_d_e_f_g_h_i_j');
+    expect(sanitizeFilename('tab\tand\nnewline')).toBe('tab_and_newline');
+  });
+
+  it('keeps ordinary titles readable', () => {
+    expect(sanitizeFilename('How to build a browser CLI')).toBe('How_to_build_a_browser_CLI');
+    expect(sanitizeFilename('A.B.C')).toBe('A.B.C');
+    expect(sanitizeFilename('.env')).toBe('.env');
+  });
+
+  it('never returns a segment that resolves somewhere else', () => {
+    // `..` used to survive sanitizing and made path.join(output, title) point
+    // at the parent directory.
+    for (const name of ['.', '..', '...', ' . . ', '?', '///']) {
+      const segment = sanitizeFilename(name);
+      // Either a real segment, or '' so the caller can supply its own fallback,
+      // but never '.'/'..' or a name the filesystem would reinterpret.
+      expect(segment).not.toMatch(/^\.+$/);
+      if (!segment) continue;
+      const joined = path.join('/output', segment);
+      expect(path.dirname(joined)).toBe(path.join('/output'));
+      expect(path.basename(joined)).toBe(segment);
+    }
+  });
+
+  it('returns empty when nothing survives, so callers can pick a fallback', () => {
+    expect(sanitizeFilename('???')).toBe('');
+    expect(sanitizeFilename('   ')).toBe('');
+    expect(sanitizeFilename('<>:"/\\|?*')).toBe('');
+  });
+
+  it('drops trailing dots that Windows would silently strip', () => {
+    expect(sanitizeFilename('Hello.')).toBe('Hello');
+    expect(sanitizeFilename('Hello... ')).toBe('Hello');
+  });
+
+  it('escapes Windows reserved device names, including with an extension', () => {
+    for (const name of ['CON', 'nul', 'Aux.txt', 'COM1', 'lpt9.md']) {
+      const segment = sanitizeFilename(name);
+      expect(segment.startsWith('_')).toBe(true);
+      expect(segment.slice(1).toLowerCase()).toBe(name.toLowerCase());
+    }
+    expect(sanitizeFilename('console')).toBe('console');
+    expect(sanitizeFilename('COM10')).toBe('COM10');
+  });
+
+  it('validates the final segment after shortening it', () => {
+    expect(sanitizeFilename('..hidden', 2)).toBe('');
+    expect(sanitizeFilename('file.name', 5)).toBe('file');
+    expect(sanitizeFilename('CONSOLE', 3)).toHaveLength(3);
+    expect(sanitizeFilename('CONSOLE', 3)).not.toBe('CON');
+    expect(sanitizeFilename('abc', 0)).toBe('');
+    expect(generateFilename('https://example.org/...', 0)).toBe('example.org_1.bin');
+  });
+
+  it('honours maxLength without splitting a surrogate pair', () => {
+    expect(sanitizeFilename('abcdefgh', 4)).toBe('abcd');
+    expect(sanitizeFilename('abcd\u{1F600}', 5)).toBe('abcd');
+    expect(sanitizeFilename('\u{1F600}\u{1F600}', 3)).toBe('\u{1F600}');
   });
 });

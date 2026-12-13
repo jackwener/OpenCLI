@@ -67,7 +67,14 @@ export function linkHostOpencli(pluginDir: string): boolean {
     const current = fs.lstatSync(targetLink, { throwIfNoEntry: false });
     if (current?.isSymbolicLink() && resolvesToHost()) return true;
 
-    fs.mkdirSync(path.dirname(targetLink), { recursive: true });
+    // A concurrent uninstall owns the plugin root. Only create its children.
+    for (const dir of [path.join(pluginDir, 'node_modules'), path.dirname(targetLink)]) {
+      try {
+        fs.mkdirSync(dir);
+      } catch (err) {
+        if (errorCode(err) !== 'EEXIST') throw err;
+      }
+    }
     const linkType = process.platform === 'win32' ? 'junction' : 'dir';
     stagedLink = `${targetLink}.host-${randomUUID()}`;
     fs.symlinkSync(hostRoot, stagedLink, linkType);

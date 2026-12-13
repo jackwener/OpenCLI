@@ -717,6 +717,31 @@ describe('daemon-client', () => {
     expect(body.timeout).toBe(300);
   });
 
+  it('honors OPENCLI_BROWSER_COMMAND_TIMEOUT for the daemon transport deadline when --timeout is not set', async () => {
+    const fetchMock = vi.mocked(fetch);
+    fetchMock.mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: () => Promise.resolve({ id: 'server', ok: true, data: 1 }),
+    } as Response);
+
+    vi.stubEnv('OPENCLI_BROWSER_COMMAND_TIMEOUT', '240');
+    try {
+      await sendCommand('navigate', { url: 'https://www.xiaohongshu.com' });
+      const envBody = JSON.parse(String(fetchMock.mock.calls[0][1]?.body)) as { timeout?: number };
+      expect(envBody.timeout).toBe(240);
+
+      // Explicit --timeout still takes precedence over the env var.
+      setDaemonCommandTimeoutSeconds(360);
+      await sendCommand('navigate', { url: 'https://www.xiaohongshu.com' });
+      const cliBody = JSON.parse(String(fetchMock.mock.calls[1][1]?.body)) as { timeout?: number };
+      expect(cliBody.timeout).toBe(360);
+    } finally {
+      setDaemonCommandTimeoutSeconds(null);
+      vi.unstubAllEnvs();
+    }
+  });
+
   it('client HTTP abort fires only after the daemon timer margin (timeout*1000 + 10s)', async () => {
     vi.useFakeTimers();
     try {
