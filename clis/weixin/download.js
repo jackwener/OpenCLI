@@ -6,6 +6,7 @@
  * Usage:
  *   opencli weixin download --url "https://mp.weixin.qq.com/s/xxx" --output ./weixin
  */
+import { createHash } from 'node:crypto';
 import { cli, Strategy } from '@jackwener/opencli/registry';
 import { downloadArticle } from '@jackwener/opencli/download/article-download';
 import { ArgumentError } from '@jackwener/opencli/errors';
@@ -126,18 +127,32 @@ export function extractWechatCreateTimeValue(htmlStr) {
         return '';
     return directValueMatch[1] || directValueMatch[2] || directValueMatch[3] || '';
 }
-/**
- * Extract the publish time from DOM text first, then fall back to numeric create_time values.
- */
-export function extractWechatPublishTime(publishTimeText, htmlStr) {
-    const normalizedPublishTime = (publishTimeText || '').trim();
-    if (normalizedPublishTime)
-        return normalizedPublishTime;
-    const rawCreateTime = extractWechatCreateTimeValue(htmlStr);
-    if (!/^\d{10}$|^\d{13}$/.test(rawCreateTime))
-        return '';
-    return formatWechatTimestamp(rawCreateTime);
+function wechatMinute(value) {
+    const parts = String(value ?? '').match(/^(\d{4})[-年](\d{1,2})[-月](\d{1,2})日?[ T]+(\d{1,2}):(\d{2})\b/);
+    if (!parts) return '';
+    const [, year, month, day, hour, minute] = parts;
+    return `${year}-${month.padStart(2, '0')}-${day.padStart(2, '0')}_${hour.padStart(2, '0')}-${minute}`;
 }
+
+/** Relative labels can include a clock time but still change from day to day. */
+export function extractWechatPublishTime(publishTimeText, htmlStr) {
+    const label = (publishTimeText || '').trim();
+    if (wechatMinute(label)) return label;
+    const raw = extractWechatCreateTimeValue(htmlStr);
+    if (/^\d{10}$|^\d{13}$/.test(raw)) return formatWechatTimestamp(raw) || label;
+    if (/^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(?::\d{2})?$/.test(raw)) return raw;
+    return label;
+}
+
+function untitledPostName(url, publishTime) {
+    const source = new URL(url);
+    source.hash = '';
+    // A short link identifies the article in its path. Long /s links need their query.
+    if (/^\/s\/[^/]+$/.test(source.pathname)) source.search = '';
+    const id = createHash('sha256').update(source.href).digest('hex').slice(0, 12);
+    return `${wechatMinute(publishTime) || 'Untitled'}_${id}`;
+}
+
 /**
  * Detect WeChat anti-bot / verification gate pages before we try to parse the article.
  */
@@ -164,39 +179,12 @@ export function pickFirstWechatMetaText(...candidates) {
  * Build a self-contained helper for execution inside page.evaluate().
  */
 export function buildExtractWechatPublishTimeJs() {
-    return `(${function extractWechatPublishTimeInPage(publishTimeText, htmlStr) {
-        function formatWechatTimestamp(rawTimestamp) {
-            const ts = Number.parseInt(rawTimestamp, 10);
-            if (!Number.isFinite(ts) || ts <= 0)
-                return '';
-            const timestampMs = rawTimestamp.length === 13 ? ts : ts * 1000;
-            const d = new Date(timestampMs);
-            const pad = (n) => String(n).padStart(2, '0');
-            const utc8 = new Date(d.getTime() + 8 * 3600 * 1000);
-            return (`${utc8.getUTCFullYear()}-` +
-                `${pad(utc8.getUTCMonth() + 1)}-` +
-                `${pad(utc8.getUTCDate())} ` +
-                `${pad(utc8.getUTCHours())}:` +
-                `${pad(utc8.getUTCMinutes())}:` +
-                `${pad(utc8.getUTCSeconds())}`);
-        }
-        function extractWechatCreateTimeValue(html) {
-            const jsDecodeMatch = html.match(/create_time\s*:\s*JsDecode\('([^']+)'\)(?=[\s,;}]|$)/);
-            if (jsDecodeMatch)
-                return jsDecodeMatch[1];
-            const directValueMatch = html.match(/create_time\s*[:=]\s*(?:"([^"]+)"|'([^']+)'|([0-9A-Za-z]+))(?=[\s,;}]|$)/);
-            if (!directValueMatch)
-                return '';
-            return directValueMatch[1] || directValueMatch[2] || directValueMatch[3] || '';
-        }
-        const normalizedPublishTime = (publishTimeText || '').trim();
-        if (normalizedPublishTime)
-            return normalizedPublishTime;
-        const rawCreateTime = extractWechatCreateTimeValue(htmlStr);
-        if (!/^\d{10}$|^\d{13}$/.test(rawCreateTime))
-            return '';
-        return formatWechatTimestamp(rawCreateTime);
-    }.toString()})`;
+    return `(() => {
+        const formatWechatTimestamp = ${formatWechatTimestamp.toString()};
+        const extractWechatCreateTimeValue = ${extractWechatCreateTimeValue.toString()};
+        const wechatMinute = ${wechatMinute.toString()};
+        return ${extractWechatPublishTime.toString()};
+    })()`;
 }
 /**
  * Build a self-contained access-issue detector for execution inside page.evaluate().
@@ -309,7 +297,7 @@ cli({
           '.rich_media_meta_nickname',
         );
 
-        // Publish time: prefer the rendered DOM text, then fall back to numeric create_time values.
+        // Prefer stable metadata when the rendered timestamp is relative.
         const publishTimeEl = document.querySelector('#publish_time');
         const extractWechatPublishTime = ${buildExtractWechatPublishTimeJs()};
         result.publishTime = extractWechatPublishTime(
@@ -388,7 +376,7 @@ cli({
                 }];
         }
         return downloadArticle({
-            title: data?.title || '',
+            title: data?.title?.trim() || untitledPostName(url, data?.publishTime),
             author: data?.author,
             publishTime: data?.publishTime,
             sourceUrl: url,

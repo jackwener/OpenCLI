@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-type Listener = (source: { tabId?: number }, method: string, params: any) => void;
+type Listener = (source: { tabId?: number }, method: string, params: unknown) => void;
 
 function createChromeMock() {
   const events: Listener[] = [];
@@ -16,14 +16,14 @@ function createChromeMock() {
   };
   const chrome = {
     tabs: {
-      get: vi.fn(async () => ({ id: 1, windowId: 1, url: 'https://www.facebook.com/' })),
+      get: vi.fn(async () => ({ id: 1, windowId: 1, url: 'https://example.test/' })),
       onRemoved: { addListener: vi.fn() },
       onUpdated: { addListener: vi.fn() },
     },
     debugger: debuggerApi,
     runtime: { id: 'opencli-test' },
   };
-  const fire = (method: string, params: any) => { for (const fn of events) fn({ tabId: 1 }, method, params); };
+  const fire = (method: string, params: unknown) => { for (const fn of events) fn({ tabId: 1 }, method, params); };
   return { chrome, debuggerApi, fire };
 }
 
@@ -39,80 +39,38 @@ describe('cdp native dialog detection', () => {
     expect(mock.debuggerApi.sendCommand).toHaveBeenCalledWith({ tabId: 1 }, 'Page.enable');
   });
 
-  it('fails page commands fast while a dialog is open, and recovers when it closes', async () => {
+  it('blocks the affected tab only, without reading dialog content or consenting to leave', async () => {
     const mock = createChromeMock();
     vi.stubGlobal('chrome', mock.chrome);
     const mod = await import('./cdp');
     mod.registerListeners();
     await mod.ensureAttached(1);
-
-    mock.fire('Page.javascriptDialogOpening', { type: 'beforeunload', message: '', url: 'https://www.facebook.com/' });
     mock.debuggerApi.sendCommand.mockClear();
+    mock.fire('Page.javascriptDialogOpening', { type: 'beforeunload', message: 'private', url: 'https://example.test/?private' });
 
-    await expect(mod.evaluate(1, 'document.title')).rejects.toThrow(/JavaScript dialog is open \(beforeunload: "Leave site\?"\)/);
-    await expect(mod.insertText(1, 'hi')).rejects.toThrow(/JavaScript dialog is open/);
-    // Neither the health probe nor the command reached the blocked page.
-    expect(mock.debuggerApi.sendCommand).not.toHaveBeenCalledWith({ tabId: 1 }, 'Runtime.evaluate', expect.anything(), expect.anything());
-
+    await expect(mod.evaluate(1, 'document.title')).rejects.toThrow(/^JavaScript dialog is open on tab 1[.]$/);
+    await expect(mod.insertText(1, 'hi')).rejects.toThrow(/JavaScript dialog/);
+    expect(mock.debuggerApi.sendCommand).not.toHaveBeenCalled();
+    await expect(mod.evaluate(2, 'document.title')).resolves.toBe('ok');
+    await mod.sendDebuggerCommand({ tabId: 1 }, 'Page.handleJavaScriptDialog', { accept: false });
+    expect(mock.debuggerApi.sendCommand).toHaveBeenCalledWith({ tabId: 1 }, 'Page.handleJavaScriptDialog', { accept: false });
     mock.fire('Page.javascriptDialogClosed', { result: false });
     await expect(mod.evaluate(1, 'document.title')).resolves.toBe('ok');
   });
 
-  it('accepts the beforeunload prompt raised while abandoning an owned page', async () => {
+  it('interrupts an already dispatched action without replaying it and forgets dialogs on detach', async () => {
     const mock = createChromeMock();
     vi.stubGlobal('chrome', mock.chrome);
     const mod = await import('./cdp');
     mod.registerListeners();
     await mod.ensureAttached(1);
-
-    let settled = false;
-    await mod.abandonPage(1, async () => {
-      // Chrome raises the prompt after the navigation call has returned.
-      setTimeout(() => {
-        mock.fire('Page.javascriptDialogOpening', { type: 'beforeunload', message: '', url: 'https://www.facebook.com/' });
-        settled = true;
-      }, 20);
-    }, async () => settled);
-
-    expect(mock.debuggerApi.sendCommand).toHaveBeenCalledWith(
-      { tabId: 1 }, 'Page.handleJavaScriptDialog', { accept: true },
-    );
-  });
-
-  it('re-attaches a detached tab before abandoning it, so its prompt is still answered', async () => {
-    const mock = createChromeMock();
-    vi.stubGlobal('chrome', mock.chrome);
-    const mod = await import('./cdp');
-    mod.registerListeners();
-    // No ensureAttached here: navigate had detached the debugger before release.
-
-    let settled = false;
-    await mod.abandonPage(1, async () => {
-      setTimeout(() => {
-        mock.fire('Page.javascriptDialogOpening', { type: 'beforeunload', message: '', url: 'https://www.facebook.com/' });
-        settled = true;
-      }, 20);
-    }, async () => settled);
-
-    expect(mock.debuggerApi.attach).toHaveBeenCalled();
-    expect(mock.debuggerApi.sendCommand).toHaveBeenCalledWith({ tabId: 1 }, 'Page.enable');
-    expect(mock.debuggerApi.sendCommand).toHaveBeenCalledWith(
-      { tabId: 1 }, 'Page.handleJavaScriptDialog', { accept: true },
-    );
-  });
-
-  it('never accepts a beforeunload prompt outside a release', async () => {
-    const mock = createChromeMock();
-    vi.stubGlobal('chrome', mock.chrome);
-    const mod = await import('./cdp');
-    mod.registerListeners();
-    await mod.ensureAttached(1);
-
-    mock.fire('Page.javascriptDialogOpening', { type: 'beforeunload', message: '', url: 'https://www.facebook.com/' });
-
-    expect(mock.debuggerApi.sendCommand).not.toHaveBeenCalledWith(
-      { tabId: 1 }, 'Page.handleJavaScriptDialog', expect.anything(),
-    );
-    expect(mod.getOpenDialog(1)?.type).toBe('beforeunload');
+    mock.debuggerApi.sendCommand.mockClear().mockImplementationOnce(async () => {
+      mock.fire('Page.javascriptDialogOpening', { type: 'confirm' });
+      return new Promise(resolve => setTimeout(() => resolve({}), 50));
+    });
+    await expect(mod.sendDebuggerCommand({ tabId: 1 }, 'Input.dispatchMouseEvent')).rejects.toMatchObject({ code: 'command_result_unknown', message: expect.stringContaining('outcome is unknown') });
+    expect(mock.debuggerApi.sendCommand).toHaveBeenCalledOnce();
+    await mod.detach(1);
+    await expect(mod.evaluate(1, 'document.title')).resolves.toBe('ok');
   });
 });

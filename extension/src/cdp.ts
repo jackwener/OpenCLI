@@ -6,7 +6,12 @@
  * tabs (resolveTabId in background.ts filters them).
  */
 
-const attached = new Set<number>();
+import { CommandFailure } from './protocol';
+
+// Each attachment has one signal for page-blocking commands. Store neither
+// the dialog text nor the URL. A fresh signal resumes work after dismissal.
+const attached = new Map<number, AbortController>();
+
 
 const tabFrameContexts = new Map<number, Map<string, number>>();
 const frameTargets = new Map<string, string>();
@@ -63,76 +68,6 @@ export type DownloadWaitResult = {
 
 const networkCaptures = new Map<number, NetworkCaptureState>();
 
-type OpenDialog = { type: string; message: string; url: string };
-
-/**
- * Native JavaScript dialogs (alert/confirm/prompt/beforeunload) block the page:
- * Runtime.evaluate on a blocked tab never returns. Chrome announces each one with
- * Page.javascriptDialogOpening, so page commands fail fast with a named error
- * instead of a 60s timeout, and a lease release can accept the beforeunload
- * prompt raised by its own navigation.
- */
-const openDialogs = new Map<number, OpenDialog>();
-const acceptBeforeUnload = new Set<number>();
-
-export function getOpenDialog(tabId: number): OpenDialog | undefined {
-  return openDialogs.get(tabId);
-}
-
-export function assertNoOpenDialog(tabId: number): void {
-  const dialog = openDialogs.get(tabId);
-  if (!dialog) return;
-  const text = dialog.type === 'beforeunload' ? 'Leave site?' : dialog.message;
-  throw new Error(
-    `JavaScript dialog is open (${dialog.type}: ${JSON.stringify(text)}) on ${dialog.url || `tab ${tabId}`}; the page is blocked until it is accepted or dismissed`,
-  );
-}
-
-async function acceptReleaseDialog(tabId: number, dialog: OpenDialog): Promise<void> {
-  console.warn(`[opencli] Accepting beforeunload prompt on released tab ${tabId} (${dialog.url})`);
-  try {
-    await sendDebuggerCommand({ tabId }, 'Page.handleJavaScriptDialog', { accept: true }, CDP_PROBE_TIMEOUT_MS);
-  } catch (err) {
-    console.warn(`[opencli] Could not accept beforeunload prompt on tab ${tabId}: ${err instanceof Error ? err.message : String(err)}`);
-  }
-}
-
-/**
- * Leave a page whose lease is over (navigate away or close), accepting the
- * beforeunload prompt that leaving raises. Only for tabs opencli owns: nobody is
- * working in them any more, and an unanswered prompt strands the tab. Waits for
- * `settled` so the prompt is still answered when Chrome raises it after `leave`
- * has already resolved. Call before detaching — a detached debugger sees no events.
- */
-export async function abandonPage(
-  tabId: number,
-  leave: () => Promise<void>,
-  settled: () => Promise<boolean>,
-  timeoutMs: number = 5_000,
-): Promise<void> {
-  acceptBeforeUnload.add(tabId);
-  try {
-    // A release can follow a detach (navigate detaches when no capture is armed),
-    // and a detached debugger never sees the prompt. Re-attach first; a tab that
-    // cannot be attached is left to `leave` as before.
-    await ensureAttached(tabId).catch((err) => {
-      console.warn(`[opencli] Releasing tab ${tabId} without a debugger: ${err instanceof Error ? err.message : String(err)}`);
-    });
-    const pending = openDialogs.get(tabId);
-    if (pending?.type === 'beforeunload') await acceptReleaseDialog(tabId, pending);
-    await leave();
-    const deadline = Date.now() + timeoutMs;
-    let done = await settled();
-    while (!done && Date.now() < deadline) {
-      await new Promise((resolve) => setTimeout(resolve, 100));
-      done = await settled();
-    }
-    if (!done) console.warn(`[opencli] Tab ${tabId} did not leave its page within ${timeoutMs}ms during release`);
-  } finally {
-    acceptBeforeUnload.delete(tabId);
-  }
-}
-
 /**
  * Default deadline for a single chrome.debugger command. chrome.debugger has
  * no timeout of its own: a page-blocking native dialog (alert/confirm/print/
@@ -155,25 +90,35 @@ export async function sendDebuggerCommand<T = unknown>(
   params?: Record<string, unknown>,
   timeoutMs: number = CDP_COMMAND_TIMEOUT_MS,
 ): Promise<T> {
+  const tabId = target.tabId;
+  const needsPage = method === 'Runtime.evaluate' || method === 'Runtime.callFunctionOn'
+    || method === 'DOM.setFileInputFiles' || method === 'Page.captureScreenshot' || method.startsWith('Input.');
+  const signal = tabId && needsPage ? attached.get(tabId)?.signal : undefined;
+  if (signal?.aborted) throw new CommandFailure('javascript_dialog_open', `JavaScript dialog is open on tab ${tabId}.`,
+    'Handle the dialog in the browser or use browser dialog accept or dismiss for this session.');
+
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const commandPromise = (params === undefined
-    ? chrome.debugger.sendCommand(target, method)
-    : chrome.debugger.sendCommand(target, method, params)) as Promise<T>;
-  // If the timeout wins the race, the command promise may still reject much
-  // later (e.g. debugger detach on tab close) — swallow that on a side branch
-  // so it never surfaces as an unhandled rejection in the service worker.
-  commandPromise.catch(() => {});
+  let interrupted: (() => void) | undefined;
   try {
-    return await Promise.race([
-      commandPromise,
-      new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new Error(
-          `CDP command ${method} timed out after ${Math.round(timeoutMs / 1000)}s — the page may be blocked by a native dialog (alert/confirm/print)`,
-        )), timeoutMs);
-      }),
-    ]);
+    return await new Promise<T>((resolve, reject) => {
+      if (signal) {
+        interrupted = () => reject(new CommandFailure('command_result_unknown',
+          'A native dialog interrupted the command. Its outcome is unknown.',
+          'Resolve the dialog on the same tab and verify the page state before retrying.'));
+        signal.addEventListener('abort', interrupted, { once: true });
+      }
+      timer = setTimeout(() => reject(new Error(
+        `CDP command ${method} timed out after ${Math.round(timeoutMs / 1000)}s — the page may be blocked by a native dialog (alert/confirm/print)`,
+      )), timeoutMs);
+      const request = params === undefined
+        ? chrome.debugger.sendCommand(target, method)
+        : chrome.debugger.sendCommand(target, method, params);
+      // A late debugger rejection is observed even after a timeout or dialog.
+      (request as Promise<T>).then(resolve, reject);
+    });
   } finally {
     if (timer !== undefined) clearTimeout(timer);
+    if (interrupted) signal?.removeEventListener('abort', interrupted);
   }
 }
 
@@ -200,9 +145,8 @@ export async function ensureAttached(tabId: number, aggressiveRetry: boolean = f
   }
 
   if (attached.has(tabId)) {
-    // A dialog blocks the page, not the debugger: the probe would time out and
-    // force a re-attach that forgets the dialog.
-    if (openDialogs.has(tabId)) return;
+    // Probing a blocked page would detach the very session needed to answer it.
+    if (attached.get(tabId)?.signal.aborted) return;
     // Verify the debugger is still actually attached by sending a harmless command
     try {
       await sendDebuggerCommand({ tabId }, 'Runtime.evaluate', {
@@ -210,6 +154,7 @@ export async function ensureAttached(tabId: number, aggressiveRetry: boolean = f
       }, CDP_PROBE_TIMEOUT_MS);
       return; // Still attached and working
     } catch {
+      if (attached.get(tabId)?.signal.aborted) return;
       // Stale cache entry — need to re-attach
       attached.delete(tabId);
     }
@@ -277,18 +222,13 @@ export async function ensureAttached(tabId: number, aggressiveRetry: boolean = f
       : '';
     throw new Error(`attach failed: ${lastError}${hint}`);
   }
-  attached.add(tabId);
+  attached.set(tabId, new AbortController());
+  await sendDebuggerCommand({ tabId }, 'Page.enable', undefined, CDP_PROBE_TIMEOUT_MS).catch(() => {});
 
   try {
     await sendDebuggerCommand({ tabId }, 'Runtime.enable');
   } catch {
     // Some pages may not need explicit enable
-  }
-  try {
-    // Page events carry javascriptDialogOpening/Closed (see openDialogs).
-    await sendDebuggerCommand({ tabId }, 'Page.enable');
-  } catch {
-    // Without Page events a dialog still surfaces, later, as a CDP timeout.
   }
 
   // Restore network capture that the re-attach (detach + onDetach) tore down.
@@ -320,7 +260,6 @@ export async function evaluate(
   // cache so the next attempt re-attaches.
   try {
     await ensureAttached(tabId, aggressiveRetry);
-    assertNoOpenDialog(tabId);
 
     const result = await sendDebuggerCommand({ tabId }, 'Runtime.evaluate', {
       expression,
@@ -692,7 +631,6 @@ export async function insertText(
   text: string,
 ): Promise<void> {
   await ensureAttached(tabId);
-  assertNoOpenDialog(tabId);
   await sendDebuggerCommand({ tabId }, 'Input.insertText', { text });
 }
 
@@ -745,7 +683,6 @@ export async function evaluateInFrame(
   timeoutMs: number = CDP_COMMAND_TIMEOUT_MS,
 ): Promise<unknown> {
   await ensureAttached(tabId, aggressiveRetry);
-  assertNoOpenDialog(tabId);
 
   await sendDebuggerCommand({ tabId }, 'Runtime.enable').catch(() => {});
 
@@ -912,7 +849,6 @@ export async function detach(tabId: number): Promise<void> {
   attached.delete(tabId);
   networkCaptures.delete(tabId);
   tabFrameContexts.delete(tabId);
-  openDialogs.delete(tabId);
   try { await chrome.debugger.detach({ tabId }); } catch { /* ignore */ }
 }
 
@@ -921,7 +857,6 @@ export function registerListeners(): void {
     attached.delete(tabId);
     networkCaptures.delete(tabId);
     tabFrameContexts.delete(tabId);
-    openDialogs.delete(tabId);
     clearFrameTargetsForTab(tabId);
   });
   chrome.debugger.onDetach.addListener((source) => {
@@ -929,23 +864,10 @@ export function registerListeners(): void {
       attached.delete(source.tabId);
       networkCaptures.delete(source.tabId);
       tabFrameContexts.delete(source.tabId);
-      openDialogs.delete(source.tabId);
       clearFrameTargetsForTab(source.tabId);
       return;
     }
     if (source.targetId) clearFrameTarget(source.targetId);
-  });
-  chrome.debugger.onEvent.addListener((source, method, params: any) => {
-    const tabId = source.tabId;
-    if (!tabId) return;
-    if (method === 'Page.javascriptDialogOpening') {
-      const dialog = { type: String(params?.type || 'alert'), message: String(params?.message || ''), url: String(params?.url || '') };
-      openDialogs.set(tabId, dialog);
-      console.warn(`[opencli] JavaScript dialog opened on tab ${tabId}: ${dialog.type} ${dialog.url}`);
-      if (dialog.type === 'beforeunload' && acceptBeforeUnload.has(tabId)) void acceptReleaseDialog(tabId, dialog);
-    } else if (method === 'Page.javascriptDialogClosed') {
-      openDialogs.delete(tabId);
-    }
   });
   // Invalidate attached cache when tab URL changes to non-debuggable
   chrome.tabs.onUpdated.addListener(async (tabId, info) => {
@@ -956,6 +878,14 @@ export function registerListeners(): void {
   chrome.debugger.onEvent.addListener(async (source, method, params) => {
     const tabId = source.tabId;
     if (!tabId) return;
+    if (method === 'Page.javascriptDialogOpening') {
+      attached.get(tabId)?.abort();
+      return;
+    }
+    if (method === 'Page.javascriptDialogClosed') {
+      if (attached.get(tabId)?.signal.aborted) attached.set(tabId, new AbortController());
+      return;
+    }
     const state = networkCaptures.get(tabId);
     if (!state) return;
     const eventParams = params as Record<string, any> | undefined;
