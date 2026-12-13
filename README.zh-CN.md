@@ -98,7 +98,7 @@ opencli doctor
 opencli profile list
 opencli profile rename <contextId> work
 opencli profile use work
-opencli --profile work browser main state
+opencli --profile work browser state --session main
 ```
 
 只有一个已连接的 profile 时，OpenCLI 会自动使用它。多个 profile 同时连接且未设置默认值时，OpenCLI 会提示你选择，不会自行猜测。
