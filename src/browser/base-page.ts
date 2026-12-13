@@ -9,6 +9,7 @@
  * getCookies, screenshot, tabs, etc.
  */
 
+import { requestTarget } from '../observation/redaction.js';
 import { DEFAULT_BROWSER_FETCH_TIMEOUT_MS } from '../constants.js';
 import type { BrowserCookie, BrowserEvaluateFunction, FetchJsonOptions, IPage, ScreenshotOptions, SnapshotOptions, WaitOptions } from '../types.js';
 import { generateSnapshotJs, getFormStateJs } from './dom-snapshot.js';
@@ -268,7 +269,7 @@ export abstract class BasePage implements IPage {
       error?: string;
     };
 
-    const targetUrl = result.url || url;
+    const targetUrl = requestTarget(result.url || url);
     if (result.error) {
       throw new CliError(
         'FETCH_ERROR',

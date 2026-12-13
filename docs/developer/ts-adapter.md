@@ -116,7 +116,7 @@ array, and `args` contains command arguments. `forEach: true` requires an array;
 an empty array produces `[]` without making requests. Use `forEach: false` to
 force a single request, for example to send an entire array as one JSON body.
 When omitted, OpenCLI infers batching from `item` or `index` references in URL
-template expressions. A literal `/items` path or `args.item` makes one request.
+template expressions. A literal `/items` path, `args.item`, object keys and local callback parameters make one request.
 
 Set `timeout` in seconds for each request, including reading the body. Defaults are
 30 seconds in Node and 15 seconds in the browser. The command deadline still applies.
@@ -124,8 +124,7 @@ Set `timeout` in seconds for each request, including reading the body. Defaults 
 Concurrency defaults to 5 and must be a positive integer. Results retain input
 order even if requests finish out of order. Batch HTTP or network failures occupy
 their result slot as `{ error: '...' }`; successful requests are not repeated.
-Body serialization completes before sending begins, so an undefined or
-unserializable body fails the whole batch before any requests are issued.
+OpenCLI serializes all bodies before dispatch. Undefined fields, nonfinite numbers and other values that cannot be represented as JSON fail the whole batch. Use an explicit `null` for a known empty value.
 Browser batches run in one evaluation and include the browser's credentials.
 
 ## Access Metadata

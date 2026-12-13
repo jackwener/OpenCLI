@@ -63,11 +63,11 @@ personal information visible on the page.
 - `src/pipeline/template.ts` — template expansion
 - `src/pipeline/transform.ts` — transform helpers
 - `src/pipeline/steps/` — concrete steps such as:
-  - `fetch` — each request has a deadline through body consumption (30 seconds in Node, 15 in the browser). An explicit step `timeout` in seconds overrides that request deadline within the outer command budget.
+  - `fetch` — each request has a deadline through body consumption (30 seconds in Node, 15 in the browser). An explicit step `timeout` in seconds overrides that request deadline within the outer command budget. Implicit batches use free row references in the URL. Both transports validate JSON bodies before dispatch and keep HTTP failures separate from successful JSON payloads.
   - `download` — HTTP timeouts apply while waiting for headers and between chunks. The pipeline accepts seconds and passes milliseconds to `httpDownload`. Each redirect starts a new request.
   - `browser`
   - `intercept`
-  - `tap` — the capture timeout (seconds) starts after the store action. Missing stores, actions, responses and selection paths fail the step. A captured JSON `null` is still a response.
+  - `tap` — one timeout in seconds covers the store action and capture. A timeout restores the page hooks but cannot cancel a dispatched action. Check the page before retrying. Missing stores, actions, responses and selection paths fail the step. A captured JSON `null` is still a response.
   - `transform`
 
 ### Adapter and Extension Surfaces

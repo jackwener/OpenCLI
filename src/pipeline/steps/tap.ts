@@ -33,6 +33,7 @@ export async function stepTap(
   data: unknown,
   args: Record<string, unknown>,
 ): Promise<unknown> {
+  if (!page) throw new ArgumentError('tap requires a browser page.');
   const cfg: TapParams = typeof params === 'object' && params !== null ? (params as TapParams) : {};
   const storeName = String(render(cfg.store ?? '', { args, data }));
   const actionName = String(render(cfg.action ?? '', { args, data }));
@@ -40,7 +41,8 @@ export async function stepTap(
   const timeout = cfg.timeout ?? 5;
   const selectPath = cfg.select ? String(render(cfg.select, { args, data })) : null;
   const framework = cfg.framework ?? null;
-  const actionArgs: unknown[] = cfg.args ?? [];
+  const actionArgs = cfg.args ?? [];
+  if (!Array.isArray(actionArgs)) throw new ArgumentError('tap: args must be an array.');
 
   if (!storeName || !actionName || !capturePattern) throw new CliError('TAP_MISSING_PARAMS', 'tap: store, action and capture are required');
   if (!Number.isFinite(timeout) || timeout <= 0 || timeout * 1000 > 2_147_483_647) {
@@ -52,14 +54,7 @@ export async function stepTap(
     ? selectPath.split('.').map((p: string) => `?.[${JSON.stringify(p)}]`).join('')
     : '';
 
-  // Serialize action arguments
-  const actionArgsRendered = actionArgs.map((a) => {
-    const rendered = render(a, { args, data });
-    return JSON.stringify(rendered);
-  });
-  const actionCall = actionArgsRendered.length
-    ? `store[${JSON.stringify(actionName)}](${actionArgsRendered.join(', ')})`
-    : `store[${JSON.stringify(actionName)}]()`;
+  const values = actionArgs.map(value => render(value, { args, data }));
 
   // Use shared interceptor generator for fetch/XHR patching
   const tap = generateTapInterceptorJs(JSON.stringify(capturePattern));
@@ -100,16 +95,18 @@ export async function stepTap(
             hint: 'Available: ' + Object.keys(store).filter(k => typeof store[k] === 'function' && !k.startsWith('$') && !k.startsWith('_')).join(', ') };
         }
 
-        // ── 3. Call store action ──
-        await ${actionCall};
-
-        // ── 4. Wait for network response ──
-        if (${tap.capturedVar} === undefined) {
-          let timer;
-          const timeoutPromise = new Promise(r => { timer = setTimeout(r, ${timeout} * 1000); });
-          try { await Promise.race([${tap.promiseVar}, timeoutPromise]); }
-          finally { clearTimeout(timer); }
-        }
+        // One deadline covers both the action and capture. A pending action
+        // cannot be cancelled, so a timeout must not suggest retrying it.
+        let timer;
+        let actionDone = false;
+        const deadline = new Promise(r => { timer = setTimeout(r, ${Math.ceil(timeout * 1000)}); });
+        try {
+          const action = store[${JSON.stringify(actionName)}](...JSON.parse(${JSON.stringify(JSON.stringify(values))}));
+          const ready = Promise.resolve(action).then(() => { actionDone = true; return ${tap.promiseVar}; });
+          await Promise.race([ready, deadline]);
+          if (!actionDone) return { ok: false, error: 'Store action timed out. Its outcome is unknown.',
+            hint: 'Do not retry until you verify the result on the page.' };
+        } finally { clearTimeout(timer); }
       } finally {
         // ── 5. Always restore originals ──
         ${tap.restorePatch}
@@ -124,7 +121,7 @@ export async function stepTap(
     }
   `;
 
-  const result = await page!.evaluate(js) as { ok: boolean; data?: unknown; error?: string; hint?: string };
+  const result = await page.evaluate(js) as { ok: boolean; data?: unknown; error?: string; hint?: string };
   if (!result?.ok) {
     throw new CommandExecutionError(`tap: ${result?.error ?? 'store action returned no result'}`, result?.hint);
   }

@@ -3,7 +3,7 @@
  */
 
 import vm from 'node:vm';
-import { tokenizer } from 'acorn';
+import { parse, tokenizer, type AnyNode, type Pattern } from 'acorn';
 
 export interface RenderContext {
   args?: Record<string, unknown>;
@@ -30,7 +30,7 @@ export function render(template: unknown, ctx: RenderContext): unknown {
     const inner = singleExpr[1];
     if (!inner.includes('${{')) return evalExpr(inner.trim(), ctx);
   }
-  return template.replace(/\$\{\{\s*(.*?)\s*\}\}/g, (_m, expr) => String(evalExpr(expr.trim(), ctx)));
+  return template.replace(/\$\{\{\s*([\s\S]*?)\s*\}\}/g, (_m, expr) => String(evalExpr(expr.trim(), ctx)));
 }
 
 export function evalExpr(expr: string, ctx: RenderContext): unknown {
@@ -216,10 +216,10 @@ export function resolvePath(pathStr: string, ctx: RenderContext): unknown {
   else if (rootName === 'item') { obj = item; rest = parts.slice(1); }
   else if (rootName === 'data') { obj = data; rest = parts.slice(1); }
   else if (rootName === 'root') { obj = root; rest = parts.slice(1); }
-  else if (rootName === 'index') return index;
+  else if (rootName === 'index') return parts.length === 1 ? index : null;
   else { obj = item; rest = parts; }
   for (const part of rest) {
-    if (isRecord(obj)) obj = obj[part];
+    if (isRecord(obj)) obj = Object.hasOwn(obj, part) ? obj[part] : undefined;
     else if (Array.isArray(obj) && /^\d+$/.test(part)) obj = obj[parseInt(part, 10)];
     else return null;
   }
@@ -228,79 +228,91 @@ export function resolvePath(pathStr: string, ctx: RenderContext): unknown {
 
 /**
  * Evaluate arbitrary JS expressions as a last-resort fallback.
- * Runs inside a `node:vm` sandbox with dynamic code generation disabled.
+ * Runs with dynamic code generation disabled. Pipeline code still needs to be trusted.
  *
- * Compiled functions are cached by expression string to avoid re-creating
- * VM contexts on every invocation — critical for loops where the same
- * expression is evaluated hundreds of times.
+ * Reuse compiled expressions across pipeline rows.
  */
 const FORBIDDEN_EXPR_PATTERNS = /\b(constructor|__proto__|prototype|globalThis|process|require|import|eval)\b/;
 
-/**
- * Cache serialized JSON strings (not parsed objects) by source reference.
- * Caching the parsed object would be unsafe: the VM sandbox could mutate it,
- * and the polluted version would leak to subsequent calls. By caching the
- * string and returning a fresh JSON.parse() each time, every evaluation gets
- * its own clean deep-copy while still avoiding redundant JSON.stringify()
- * for the same unchanged source object across loop iterations.
- */
-const _sanitizeCache = new WeakMap<object, string>();
-
-function sanitizeContext(obj: unknown): unknown {
-  if (obj === null || obj === undefined) return obj;
-  if (typeof obj !== 'object' && typeof obj !== 'function') return obj;
-  const objRef = obj as object;
-  const cached = _sanitizeCache.get(objRef);
-  if (cached !== undefined) return JSON.parse(cached);
+// A source object can change between calls. Cache compiled code, never its inputs.
+function serializeInput(obj: unknown): string | undefined {
   try {
-    // BigInt is non-serializable by default but is the most common cause of
-    // sanitizeContext failures (e.g. GraphQL 64-bit IDs). Coerce to string
-    // so callers see the value instead of a silent {}.
-    const jsonStr = JSON.stringify(obj, (_key, value) =>
-      typeof value === 'bigint' ? value.toString() : value,
-    );
-    _sanitizeCache.set(objRef, jsonStr);
-    return JSON.parse(jsonStr);
+    return JSON.stringify(obj, (_key, value) => typeof value === 'bigint' ? value.toString() : value);
   } catch (err) {
-    log.warn(
-      `[pipeline/template] sanitizeContext failed: ${err instanceof Error ? err.message : String(err)}. ` +
-      `Returning {} for this branch. Likely cause: circular reference, Symbol, or other non-serializable value in pipeline context.`,
-    );
-    return {};
+    log.warn(`[pipeline/template] Cannot serialize input: ${err instanceof Error ? err.message : String(err)}`);
+    return '{}';
   }
 }
 
-// Inspect identifiers once per compiled expression. A row property such as
-// item.data does not require copying the entire input array for every row.
-function sourceReads(expr: string) {
-  let data = false;
-  let root = false;
-  let row = false;
-  let property = false;
-  try {
-    for (const token of tokenizer(expr, { ecmaVersion: 'latest' })) {
-      const label = token.type.label;
-      if (!property && label === 'this') data = root = true;
-      if (!property && label === 'name') {
-        // Acorn decodes escaped identifiers but omits value from its Token type.
-        if (!('value' in token)) return { data: true, root: true, row: false };
-        if (token.value === 'globalThis') data = root = true;
-        if (token.value === 'item' || token.value === 'index') row = true;
-        if (token.value === 'data') data = true;
-        if (token.value === 'root') root = true;
-      }
-      property = label === '.' || label === '?.';
-    }
-  } catch {
-    // If V8 accepts syntax the tokenizer cannot classify, preserve both bindings.
-    return { data: true, root: true, row: false };
+// Only free references to item and index trigger implicit batches. Object keys,
+// member names and local bindings must never multiply a single POST.
+function bind(pattern: Pattern, names: Set<string>) {
+  switch (pattern.type) {
+    case 'Identifier': names.add(pattern.name); break;
+    case 'AssignmentPattern': bind(pattern.left, names); break;
+    case 'RestElement': bind(pattern.argument, names); break;
+    case 'ArrayPattern': for (const part of pattern.elements) if (part) bind(part, names); break;
+    case 'ObjectPattern':
+      for (const part of pattern.properties) bind(part.type === 'RestElement' ? part.argument : part.value as Pattern, names);
   }
-  return { data, root, row };
+}
+
+function sourceReads(expr: string) {
+  const reads = { data: false, root: false, row: false, writes: false };
+  function visit(node: AnyNode, locals: Set<string>) {
+    switch (node.type) {
+      case 'Identifier':
+        if (locals.has(node.name)) return;
+        if (node.name === 'data' || node.name === 'root') reads[node.name] = true;
+        if (node.name === 'item' || node.name === 'index') reads.row = true;
+        return;
+      case 'ThisExpression': reads.data = reads.root = true; return;
+      case 'MemberExpression':
+        visit(node.object, locals);
+        if (node.computed) visit(node.property, locals);
+        return;
+      case 'Property':
+        if (node.computed) visit(node.key, locals);
+        visit(node.value, locals);
+        return;
+      case 'ArrowFunctionExpression':
+      case 'FunctionExpression':
+      case 'FunctionDeclaration':
+        locals = new Set(locals);
+        if (node.id) bind(node.id, locals);
+        for (const param of node.params) bind(param, locals);
+        break;
+      case 'BlockStatement':
+        locals = new Set(locals);
+        for (const stmt of node.body) {
+          if (stmt.type === 'VariableDeclaration') for (const decl of stmt.declarations) bind(decl.id, locals);
+          if (stmt.type === 'FunctionDeclaration' && stmt.id) bind(stmt.id, locals);
+        }
+        break;
+      case 'CatchClause':
+        locals = new Set(locals);
+        if (node.param) bind(node.param, locals);
+        break;
+      case 'AssignmentExpression':
+      case 'UpdateExpression': reads.writes = true; break;
+    }
+    for (const value of Object.values(node)) {
+      for (const child of Array.isArray(value) ? value : [value]) {
+        if (child && typeof child.type === 'string') visit(child, locals);
+      }
+    }
+  }
+  try {
+    visit(parse(`(${expr})`, { ecmaVersion: 'latest' }), new Set());
+    return reads;
+  } catch {
+    return { data: true, root: true, row: false, writes: true };
+  }
 }
 
 /** Only the input expression is evaluated. Filter arguments are literal text. */
 export function referencesRow(template: string): boolean {
-  for (const [, expr] of template.matchAll(/\$\{\{\s*(.*?)\s*\}\}/g)) {
+  for (const [, expr] of template.matchAll(/\$\{\{\s*([\s\S]*?)\s*\}\}/g)) {
     if (sourceReads(splitTopLevel(expr, '|')[0]).row) return true;
   }
   return false;
@@ -322,81 +334,34 @@ function getOrCompileScript(expr: string) {
   return entry;
 }
 
-/**
- * Reusable VM sandbox context.
- *
- * vm.createContext() is expensive (~0.3ms per call) because it creates a new
- * V8 context with its own global object. In pipeline loops (map/filter over
- * hundreds of items), this adds up to significant overhead.
- *
- * Instead, we create the context once and mutate the sandbox properties
- * before each evaluation. This is safe because:
- *   1. Sandbox properties are sanitized (deep-copied) before assignment
- *   2. Scripts run with a 50ms timeout
- *   3. codeGeneration is disabled (no eval/Function inside the sandbox)
- */
-let _reusableSandbox: Record<string, unknown> | null = null;
-let _reusableContext: vm.Context | null = null;
-
-function getReusableContext(): { sandbox: Record<string, unknown>; context: vm.Context } {
-  if (_reusableSandbox && _reusableContext) {
-    return { sandbox: _reusableSandbox, context: _reusableContext };
-  }
-  _reusableSandbox = {
-    args: {},
-    item: {},
-    data: null,
-    root: null,
-    index: 0,
-    encodeURIComponent,
-    decodeURIComponent,
-    JSON,
-    Math,
-    Number,
-    String,
-    Boolean,
-    Array,
-    Date,
-  };
-  _reusableContext = vm.createContext(_reusableSandbox, {
-    codeGeneration: { strings: false, wasm: false },
-  });
-  return { sandbox: _reusableSandbox, context: _reusableContext };
+// Use the VM's own JSON parser and built-ins. Only serialized data crosses
+// into the realm, and expressions with explicit writes get a disposable realm.
+function createRealm() {
+  const context = vm.createContext(Object.create(null), { codeGeneration: { strings: false, wasm: false } });
+  const decode = vm.runInContext('JSON.parse', context) as (text: string) => unknown;
+  return { context, decode };
 }
-
-/** Properties that are part of the sandbox's initial shape and safe to keep. */
-const SANDBOX_WHITELIST = new Set([
-  'args', 'item', 'data', 'root', 'index',
-  'encodeURIComponent', 'decodeURIComponent',
-  'JSON', 'Math', 'Number', 'String', 'Boolean', 'Array', 'Date',
-]);
+let sharedRealm: ReturnType<typeof createRealm> | undefined;
 
 function evalJsExpr(expr: string, ctx: RenderContext): unknown {
-  // Guard against absurdly long expressions that could indicate injection.
-  if (expr.length > 2000) return undefined;
-
-  // Block obvious sandbox escape attempts.
-  if (FORBIDDEN_EXPR_PATTERNS.test(expr)) return undefined;
-
+  if (expr.length > 2000 || FORBIDDEN_EXPR_PATTERNS.test(expr)) return undefined;
   try {
     const { script, reads } = getOrCompileScript(expr);
-    const { sandbox, context } = getReusableContext();
-
-    // Clean non-whitelisted properties that a previous script may have added.
-    // Without this, `${{ x = 42 }}` would leak `x` into subsequent evaluations.
-    for (const key of Object.keys(sandbox)) {
-      if (!SANDBOX_WHITELIST.has(key)) {
-        delete sandbox[key];
-      }
+    const { context, decode } = reads.writes ? createRealm() : (sharedRealm ??= createRealm());
+    const copy = (input: unknown) => {
+      const json = serializeInput(input);
+      return json === undefined ? undefined : decode(json);
+    };
+    context.args = copy(ctx.args ?? {});
+    context.item = copy(ctx.item ?? {});
+    context.data = reads.data ? copy(ctx.data) : undefined;
+    context.root = reads.root ? copy(ctx.root) : undefined;
+    context.index = ctx.index ?? 0;
+    try {
+      return script.runInContext(context, { timeout: 50 });
+    } finally {
+      context.args = context.item = context.data = context.root = undefined;
     }
-
-    // Update mutable sandbox properties — sanitizeContext severs prototype chains.
-    sandbox.args = sanitizeContext(ctx.args ?? {});
-    sandbox.item = sanitizeContext(ctx.item ?? {});
-    sandbox.data = reads.data ? sanitizeContext(ctx.data) : undefined;
-    sandbox.root = reads.root ? sanitizeContext(ctx.root) : undefined;
-    sandbox.index = ctx.index ?? 0;
-    return script.runInContext(context, { timeout: 50 });
   } catch {
     return undefined;
   }

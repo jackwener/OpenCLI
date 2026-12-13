@@ -78,6 +78,32 @@ describe('stepTap', () => {
     expect((error as CliError).hint).toContain('other');
   });
 
+  it('bounds the action itself, restores the page and does not replay it', async () => {
+    let browser!: PageWindow;
+    let original!: PageWindow['fetch'];
+    let calls = 0;
+    const page = fakePage(win => {
+      browser = win;
+      original = win.fetch;
+      return { feed: { load: () => { calls++; return new Promise(() => {}); } } };
+    });
+    await expect(stepTap(page, { store: 'feed', action: 'load', capture: '/list', timeout: 0.03 }, null, {}))
+      .rejects.toMatchObject({ message: expect.stringMatching(/action.*timed out/i), hint: expect.stringMatching(/do not retry/i) });
+    expect(browser.fetch).toBe(original);
+    expect(calls).toBe(1);
+  }, 1500);
+
+  it('keeps a fetch replacement installed by the page during the action', async () => {
+    let browser!: PageWindow;
+    const replacement = async () => null;
+    const page = fakePage(win => {
+      browser = win;
+      return { feed: { load: async () => { await win.fetch('/list'); win.fetch = replacement; } } };
+    });
+    await stepTap(page, { store: 'feed', action: 'load', capture: '/list', timeout: 0.05 }, null, {});
+    expect(browser.fetch).toBe(replacement);
+  });
+
   it('fails when no matching response is captured', async () => {
     const page = fakePage(() => ({ notification: { load: () => undefined } }));
     const error = await stepTap(page, { store: 'notification', action: 'load', capture: '/you/', timeout: 0.01 }, null, {})
