@@ -406,6 +406,7 @@ export function generateSnapshotJs(opts: DomSnapshotOptions = {}): string {
 
   function isInteractive(el) {
     const tag = el.tagName.toLowerCase();
+    if (el.matches(':disabled, [aria-disabled="true"]')) return false;
     if (INTERACTIVE_TAGS.has(tag)) {
       // Skip labels that proxy via "for" to avoid double-activating external inputs
       if (tag === 'label') {
@@ -413,10 +414,6 @@ export function generateSnapshotJs(opts: DomSnapshotOptions = {}): string {
         // Detect labels that wrap form controls up to two levels deep (label > span > input)
         if (hasFormControlDescendant(el, 2)) return true;
       }
-      // Disabled native form controls are not actionable — exclude button /
-      // input / select / textarea alike (previously only button/input, so
-      // disabled selects & textareas leaked refs, notably in table cells).
-      if (el.disabled && (tag === 'button' || tag === 'input' || tag === 'select' || tag === 'textarea')) return false;
       return true;
     }
     // Span wrappers for UI components - check if they contain form controls
@@ -611,6 +608,9 @@ export function generateSnapshotJs(opts: DomSnapshotOptions = {}): string {
   function serializeTable(table, depth) {
     if (!MARKDOWN_TABLES) return false;
     try {
+      // Markdown is a lossy projection. Keep widgets in the normal walk so
+      // names, visibility, refs and compound metadata cannot drift apart.
+      if (table.querySelector('table, button, input, select, textarea, summary, [role], [tabindex], [contenteditable], [onclick], [onmousedown], [ontouchstart]')) return false;
       const rows = table.querySelectorAll('tr');
       if (rows.length === 0 || rows.length > 50) return false; // skip huge tables
       const grid = [];
@@ -630,22 +630,7 @@ export function generateSnapshotJs(opts: DomSnapshotOptions = {}): string {
               } catch { text = '[' + text + '](' + href + ')'; }
             }
           }
-          // Interactive form controls inside a cell were previously dropped —
-          // no ref, so click <N> / --role / --text could not locate them (#2056).
-          // Collect the outermost enabled controls now, but DEFER assignRef: it
-          // mutates shared ref state, and the gates below can still bail out into
-          // the generic walk, which would then re-assign and orphan these refs.
-          const controls = [];
-          const claimed = [];
-          for (const control of cell.querySelectorAll('button, input, select, textarea')) {
-            // isInteractive only rejects disabled button/input; guard here so a
-            // disabled <select> / <textarea> in a cell is not given a clickable ref.
-            if (!isInteractive(control) || control.disabled) continue;
-            if (claimed.some(c => c.contains(control))) continue;
-            claimed.push(control);
-            controls.push(control);
-          }
-          cells.push({ text, controls });
+          cells.push(text || '');
         }
         if (cells.length > 0) {
           grid.push(cells);
@@ -653,40 +638,25 @@ export function generateSnapshotJs(opts: DomSnapshotOptions = {}): string {
         }
       }
       if (grid.length < 2 || maxCols === 0) return false; // need at least header + 1 row
-      // The table is now committed to markdown rendering, so it is safe to claim
-      // refs. Walk the grid in document order (top-to-bottom, left-to-right) so
-      // the [N] indices stay monotonic with the surrounding tree, then fold the
-      // markers into each cell before column widths are measured.
-      let claimed = 0;
-      for (const row of grid) {
-        for (const cell of row) {
-          if (!cell.controls.length) continue;
-          const refMarks = cell.controls.map(control => '[' + assignRef(control) + ']');
-          cell.text = refMarks.join('') + (cell.text ? ' ' + cell.text : '');
-          claimed += cell.controls.length;
-        }
-      }
       // Pad rows to maxCols
-      for (const row of grid) { while (row.length < maxCols) row.push({ text: '', controls: [] }); }
+      for (const row of grid) { while (row.length < maxCols) row.push(''); }
       // Compute column widths
       const widths = [];
       for (let c = 0; c < maxCols; c++) {
         let w = 3;
-        for (const row of grid) { if (row[c].text.length > w) w = Math.min(row[c].text.length, 40); }
+        for (const row of grid) { if (row[c].length > w) w = Math.min(row[c].length, 40); }
         widths.push(w);
       }
       const indent = '  '.repeat(depth);
       const tableLines = [];
       // Header
-      tableLines.push(indent + '| ' + grid[0].map((c, i) => c.text.padEnd(widths[i])).join(' | ') + ' |');
+      tableLines.push(indent + '| ' + grid[0].map((c, i) => c.padEnd(widths[i])).join(' | ') + ' |');
       tableLines.push(indent + '| ' + widths.map(w => '-'.repeat(w)).join(' | ') + ' |');
       // Body
       for (let r = 1; r < grid.length; r++) {
-        tableLines.push(indent + '| ' + grid[r].map((c, i) => c.text.padEnd(widths[i])).join(' | ') + ' |');
+        tableLines.push(indent + '| ' + grid[r].map((c, i) => c.padEnd(widths[i])).join(' | ') + ' |');
       }
-      // Report interactivity so INTERACTIVE_ONLY ancestors don't prune these
-      // lines and orphan the refs we just claimed (#2056).
-      return { lines: tableLines, interactive: claimed > 0 };
+      return tableLines;
     } catch { return false; }
   }
 
@@ -701,32 +671,15 @@ export function generateSnapshotJs(opts: DomSnapshotOptions = {}): string {
   let iframeCount = 0;
   let crossOriginIndex = 0;
 
-  // Assign the next interactive ref to an element: annotate data-opencli-ref,
-  // record its fingerprint (stale-ref detection) and any compound contract,
-  // and return the index. Shared by the main walk and serializeTable so that
-  // interactive controls inside <table> cells get real, clickable refs.
-  function assignRef(el) {
-    interactiveIndex++;
-    if (ANNOTATE_REFS) el.setAttribute('data-opencli-ref', '' + interactiveIndex);
-    refIdentity['' + interactiveIndex] = {
-      tag: el.tagName.toLowerCase(),
-      role: el.getAttribute('role') || '',
-      text: (el.textContent || '').trim().slice(0, 30),
-      ariaLabel: el.getAttribute('aria-label') || '',
-      id: el.id || '',
-      testId: el.getAttribute('data-testid') || el.getAttribute('data-test') || '',
-    };
-    const compound = compoundInfoOf(el);
-    if (compound) compoundInfos['' + interactiveIndex] = compound;
-    return interactiveIndex;
-  }
-
   function walk(el, depth, parentPropagatingRect) {
     if (depth > MAX_DEPTH) return false;
     if (el.nodeType !== 1) return false;
 
     const tag = el.tagName.toLowerCase();
-    if (SKIP_TAGS.has(tag)) return false;
+    if (SKIP_TAGS.has(tag) || (tag === 'input' && el.type === 'hidden')) return false;
+    // A display:none subtree has zero area. Check its root before special
+    // serialization as well as before the generic walk.
+    if (!(tag === 'input' && el.type === 'file') && (el.hidden || !isVisibleByCSS(el))) return false;
     if (isAdElement(el)) return false;
 
     // SVG: emit tag, collapse children
@@ -746,15 +699,12 @@ export function generateSnapshotJs(opts: DomSnapshotOptions = {}): string {
 
     // Table: try markdown serialization before generic walk
     if (tag === 'table' && MARKDOWN_TABLES) {
-      const table = serializeTable(el, depth);
-      if (table) {
+      const tableLines = serializeTable(el, depth);
+      if (tableLines) {
         const indent = '  '.repeat(depth);
         lines.push(indent + '|table|');
-        for (const tl of table.lines) lines.push(tl);
-        // Return the table's interactivity WITHOUT re-descending into it: when
-        // cells claimed refs, ancestors must treat the subtree as interactive so
-        // INTERACTIVE_ONLY does not prune these lines and orphan those refs.
-        return table.interactive;
+        for (const tl of tableLines) lines.push(tl);
+        return false; // tables usually non-interactive
       }
       // Fall through to generic walk if markdown failed
     }
@@ -768,9 +718,6 @@ export function generateSnapshotJs(opts: DomSnapshotOptions = {}): string {
     let rect;
     try { rect = el.getBoundingClientRect(); } catch { return false; }
     const hasArea = rect.width > 0 && rect.height > 0;
-    if (hasArea && !isVisibleByCSS(el)) {
-      if (!(tag === 'input' && el.type === 'file')) return false;
-    }
 
     // \`interactive\` gets demoted below if bbox containment folds this node
     // into a propagating ancestor — using \`let\` so the dedup pass can mutate it.
@@ -871,8 +818,22 @@ export function generateSnapshotJs(opts: DomSnapshotOptions = {}): string {
 
     // Interactive index + data-ref + fingerprint
     if (interactive) {
-      const idx = assignRef(el);
-      line += isScrollable ? '|scroll[' + idx + ']|' : '[' + idx + ']';
+      interactiveIndex++;
+      if (ANNOTATE_REFS) el.setAttribute('data-opencli-ref', '' + interactiveIndex);
+      line += isScrollable ? '|scroll[' + interactiveIndex + ']|' : '[' + interactiveIndex + ']';
+      // Store fingerprint for stale-ref detection
+      refIdentity['' + interactiveIndex] = {
+        tag: tag,
+        role: el.getAttribute('role') || '',
+        text: (el.textContent || '').trim().slice(0, 30),
+        ariaLabel: el.getAttribute('aria-label') || '',
+        id: el.id || '',
+        testId: el.getAttribute('data-testid') || el.getAttribute('data-test') || '',
+      };
+      // Compound contract for date/select/file — captured per-ref so the
+      // sidecar maps one-to-one with the [N] tokens in the tree.
+      const compound = compoundInfoOf(el);
+      if (compound) compoundInfos['' + interactiveIndex] = compound;
     }
 
     // Tag + attributes
