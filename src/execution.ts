@@ -23,6 +23,7 @@ import {
 import type { IPage } from './types.js';
 import { pathToFileURL } from 'node:url';
 import * as crypto from 'node:crypto';
+import * as path from 'node:path';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import { executePipeline } from './pipeline/index.js';
@@ -35,12 +36,11 @@ import { acquireSiteSlot, clearDaemonRunContext, generateRunId, isUnknownOutcome
 import { emitHook, type HookContext } from './hooks.js';
 import { log } from './logger.js';
 import { ObservationSession, exportObservationSession, type ObservationExportResult, type ObservationExportStatus } from './observation/index.js';
+import { getUserClisDir } from './config-paths.js';
 import { resolveAdapterSourcePath } from './adapter-source.js';
 
-const _loadedModules = new Map<string, Promise<void>>();
-/** Track mtime of loaded user adapter files for hot-reload in daemon mode. */
-const _moduleMtimes = new Map<string, number>();
-const _userClisDir = `${os.homedir()}/.opencli/clis/`;
+const loadedModules = new Map<string, { mtimeMs?: number; promise: Promise<unknown> }>();
+let userModuleRevision = 0;
 
 type TraceMode = 'off' | 'on' | 'retain-on-failure';
 
@@ -97,6 +97,29 @@ export function coerceAndValidateArgs(cmdArgs: Arg[], kwargs: CommandArgs): Comm
   return result;
 }
 
+async function loadAdapterModule(modulePath: string): Promise<void> {
+  const isUserAdapter = modulePath.startsWith(getUserClisDir() + path.sep);
+  let entry = loadedModules.get(modulePath);
+  try {
+    const mtimeMs = isUserAdapter ? fs.statSync(modulePath).mtimeMs : undefined;
+    if (!entry || entry.mtimeMs !== mtimeMs) {
+      // Node caches ESM by URL. Reuse a load only for the same file revision.
+      const url = pathToFileURL(modulePath);
+      if (isUserAdapter) url.searchParams.set('opencli', String(++userModuleRevision));
+      entry = { mtimeMs, promise: import(url.href) };
+      loadedModules.set(modulePath, entry);
+    }
+    await entry.promise;
+  } catch (err) {
+    // An older failed import must not evict a newer in-flight revision.
+    if (loadedModules.get(modulePath) === entry) loadedModules.delete(modulePath);
+    throw adapterLoadError(
+      `Failed to load adapter module ${modulePath}: ${getErrorMessage(err)}`,
+      'Check that the adapter file exists and has no syntax errors.',
+    );
+  }
+}
+
 async function runCommand(
   cmd: CliCommand,
   page: IPage | null,
@@ -105,37 +128,7 @@ async function runCommand(
 ): Promise<unknown> {
   const internal = cmd as InternalCliCommand;
   if (internal._lazy && internal._modulePath) {
-    const modulePath = internal._modulePath;
-    // Hot-reload: if a user adapter's file has changed on disk, invalidate cache
-    const isUserAdapter = modulePath.startsWith(_userClisDir);
-    if (isUserAdapter && _loadedModules.has(modulePath)) {
-      try {
-        const stat = fs.statSync(modulePath);
-        const prevMtime = _moduleMtimes.get(modulePath);
-        if (prevMtime !== undefined && stat.mtimeMs !== prevMtime) {
-          _loadedModules.delete(modulePath);
-          _moduleMtimes.delete(modulePath);
-        }
-      } catch { /* file may have been deleted; let import below handle it */ }
-    }
-    if (!_loadedModules.has(modulePath)) {
-      const url = pathToFileURL(modulePath).href;
-      const importUrl = _moduleMtimes.has(modulePath) ? `${url}?t=${Date.now()}` : url;
-      const loadPromise = import(importUrl).then(
-        () => {
-          try { _moduleMtimes.set(modulePath, fs.statSync(modulePath).mtimeMs); } catch {}
-        },
-        (err) => {
-          _loadedModules.delete(modulePath);
-          throw adapterLoadError(
-            `Failed to load adapter module ${modulePath}: ${getErrorMessage(err)}`,
-            'Check that the adapter file exists and has no syntax errors.',
-          );
-        },
-      );
-      _loadedModules.set(modulePath, loadPromise);
-    }
-    await _loadedModules.get(modulePath);
+    await loadAdapterModule(internal._modulePath);
 
     const updated = getRegistry().get(fullName(cmd));
     if (updated?.func) {

@@ -1,3 +1,4 @@
+import { MODEL_PARSER } from './model-picker.js';
 import { cli, Strategy } from '@jackwener/opencli/registry';
 import { CommandExecutionError } from '@jackwener/opencli/errors';
 import { GEMINI_DOMAIN, ensureGeminiPage } from './utils.js';
@@ -105,54 +106,6 @@ function findModelPickerLogic() {
     `;
 }
 
-function modelParsingLogic() {
-    return `
-      /**
-       * Best-effort extraction of a canonical model id from display text.
-       * Handles patterns like "3.1 flash-lite", "3.5 flash", "3.1 pro",
-       * "2.5-flash-thinking", "gemini 3.0 pro experimental", and entries with
-       * trailing Chinese descriptions (e.g. "3.1 Flash-Lite 极速回答").
-       */
-      const canonicalModelId = (raw) => {
-        const text = normalize(raw);
-        if (!text) return '';
-
-        // Remove leading decorative characters (e.g. checkmark icons).
-        const cleaned = text.replace(/^[^a-z0-9]+/i, '').trim();
-
-        // Known model-version patterns: "X.Y variant" or "X.Y-variant".
-        const versionRe = /^((?:gemini[\\s-]*)?(\\d+(?:\\.\\d+)?)(?:[\\s-]+(flash|pro|lite|ultra|nano|thinking|experimental))(?:[\\s-]*(flash|pro|lite|ultra|nano|thinking|experimental))?)/i;
-        const match = cleaned.match(versionRe);
-        if (match) {
-          const version = match[2];
-          let variant = (match[3] || '').toLowerCase();
-          const extra = (match[4] || '').toLowerCase();
-          if (extra) variant = variant + '-' + extra;
-          return version + '-' + variant;
-        }
-
-        // Fallback: if the text contains a version number and a known keyword.
-        const fallbackRe = /(\\d+(?:\\.\\d+)?)\\s*(flash|pro|lite|ultra|nano|thinking|experimental)/i;
-        const fallbackMatch = cleaned.match(fallbackRe);
-        if (fallbackMatch) {
-          return fallbackMatch[1] + '-' + fallbackMatch[2].toLowerCase();
-        }
-
-        // For experimental / custom models: use a cleaned version of the label.
-
-        if (/^auto(?:$|\\s|adapts\\b)/i.test(cleaned)) return 'auto';
-        // Sublabels may be concatenated directly to the descriptive row title.
-        const codename = cleaned.match(/(\\d+(?:\\.\\d+)?)[\\s-]+([a-z]+)$/i);
-        if (codename) return codename[1] + '-' + codename[2];
-        if (/\\d+(?:\\.\\d+)?/.test(cleaned) && cleaned.length < 60) {
-          return cleaned.replace(/\\s+/g, '-').replace(/[^a-z0-9.-]/g, '');
-        }
-
-        return '';
-      };
-    `;
-}
-
 function thinkingExtractionLogic() {
     return `
       /**
@@ -246,43 +199,16 @@ function menuEnumerationLogic() {
     `;
 }
 
-function readMenuAndCloseLogic() {
+function readModelRows(close) {
     return `
-      const menuItems = findVisibleMenuItems();
-
-      // ── Parse models from menu items ──────────────────────────────────
-      const results = [];
-      const seen = new Set();
-
-      for (const item of menuItems) {
-        if (!item || (!(item instanceof HTMLElement) && !(item instanceof Element))) continue;
-        const itemText = (item.textContent || '').replace(/\\s+/g, ' ').trim();
-        const modelId = canonicalModelId(itemText);
-        if (!modelId) continue;
-        if (seen.has(modelId)) continue;
-        seen.add(modelId);
-
-        results.push({ model: modelId, thinkingValues: [] });
+      const ids = new Set();
+      for (const item of findVisibleMenuItems()) {
+        const id = canonicalModelId(item.textContent);
+        if (id) ids.add(id);
       }
-
-      // Guard: only thinking options, no model entries → bail out.
-      const hasModelEntries = results.some((r) => {
-        return r.model === 'auto' || /^\\d+(?:\\.\\d+)?-[a-z][a-z-]*$/.test(r.model);
-      });
-      if (!hasModelEntries) {
-        try { document.body.click(); } catch (_) {}
-        return [];
-      }
-
-      // Do not copy the thinking controls visible for the current Gemini UI
-      // selection onto every model row. They are not a reliable per-model
-      // capability matrix, so rows only report thinkingValues when a future UI
-      // exposes them directly on that model entry.
-
-      // ── Close the menu ────────────────────────────────────────────────
-      try { document.body.click(); } catch (_) {}
-
-      return results;
+      ${close ? 'document.body.click();' : ''}
+      // Thinking controls belong to the active selection, not all models.
+      return Array.from(ids, model => ({ model, thinkingValues: [] }));
     `;
 }
 
@@ -299,8 +225,7 @@ export function discoverModelsScript() {
     (() => {
       ${sharedHelpers()}
       ${findModelPickerLogic()}
-      ${modelParsingLogic()}
-      ${thinkingExtractionLogic()}
+      ${MODEL_PARSER}
       ${menuEnumerationLogic()}
 
       const picker = findModelPicker();
@@ -310,7 +235,7 @@ export function discoverModelsScript() {
       // event dispatch may not trigger React's event handlers.
       try { picker.click(); } catch (_) { throw new Error('Failed to click Gemini model picker button'); }
 
-      ${readMenuAndCloseLogic()}
+      ${readModelRows(true)}
     })()
     `;
 }
@@ -331,50 +256,20 @@ export function readMenuScript() {
     return `
     (() => {
       ${sharedHelpers()}
-      ${modelParsingLogic()}
-      ${thinkingExtractionLogic()}
+      ${MODEL_PARSER}
       ${menuEnumerationLogic()}
-      ${readMenuAndCloseLogic()}
+      ${readModelRows(true)}
     })()
     `;
 }
 
-/**
- * Script that reads model entries from an open menu (no thinking extraction,
- * no menu close).  Returns {models: [...], hasThinkingToggle: bool}.
- */
 export function readMenuModelsScript() {
-    return `
-    (() => {
+    return `(() => {
       ${sharedHelpers()}
-      ${modelParsingLogic()}
+      ${MODEL_PARSER}
       ${menuEnumerationLogic()}
-
-      const menuItems = findVisibleMenuItems();
-
-      const results = [];
-      const seen = new Set();
-
-      for (const item of menuItems) {
-        if (!item || (!(item instanceof HTMLElement) && !(item instanceof Element))) continue;
-        const itemText = (item.textContent || '').replace(/\\s+/g, ' ').trim();
-
-        const modelId = canonicalModelId(itemText);
-        if (!modelId) continue;
-        if (seen.has(modelId)) continue;
-        seen.add(modelId);
-
-        results.push({ model: modelId, thinkingValues: [] });
-      }
-
-      const hasModelEntries = results.some((r) => {
-        return r.model === 'auto' || /^\\d+(?:\\.\\d+)?-[a-z][a-z-]*$/.test(r.model);
-      });
-      if (!hasModelEntries) return [];
-
-      return results;
-    })()
-    `;
+      ${readModelRows(false)}
+    })()`;
 }
 
 /**

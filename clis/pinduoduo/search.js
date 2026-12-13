@@ -16,16 +16,10 @@
  * 已知边界：SSR 列表固定首屏 20 条，滚动加载的后续数据不写回该 store，因此 limit 上限 20。
  */
 import { cli, Strategy } from '@jackwener/opencli/registry';
-import { ArgumentError, AuthRequiredError, EmptyResultError } from '@jackwener/opencli/errors';
+import { ArgumentError, AuthRequiredError, CliError, CommandExecutionError, EmptyResultError } from '@jackwener/opencli/errors';
 
 const SEARCH_URL = 'https://mobile.yangkeduo.com/search_result.html';
 const SSR_PAGE_SIZE = 20;
-
-function clampInt(raw, fallback, min, max) {
-  const parsed = Number(raw);
-  if (!Number.isFinite(parsed)) return fallback;
-  return Math.max(min, Math.min(Math.floor(parsed), max));
-}
 
 function requireQuery(value) {
   const query = String(value ?? '').trim();
@@ -57,33 +51,45 @@ cli({
   navigateBefore: false,
   func: async (page, kwargs) => {
     const query = requireQuery(kwargs.query);
-    const limit = clampInt(kwargs.limit, 10, 1, SSR_PAGE_SIZE);
+    const limit = Number(kwargs.limit ?? 10);
+    if (!Number.isInteger(limit) || limit < 1 || limit > SSR_PAGE_SIZE) {
+      throw new ArgumentError(`limit 必须是 1 到 ${SSR_PAGE_SIZE} 之间的整数`, '拼多多 H5 搜索只返回首屏数据');
+    }
 
     await page.goto(`${SEARCH_URL}?search_key=${encodeURIComponent(query)}`);
-    await page.wait(3);
 
     const state = await page.evaluate(`(async () => {
       const read = () => {
+        if (location.hostname === 'mobile.yangkeduo.com') {
+          const title = document.title.trim();
+          if (/^(?:安全验证|滑块验证|验证码|访问验证)(?:\\s*[-—_]\\s*拼多多)?$/.test(title)) {
+            return { blocked: true };
+          }
+          if (location.pathname === '/login.html' || /^登录(?:\\s*[-—_]\\s*拼多多)?$/.test(title)) {
+            return { hasLogin: false };
+          }
+        }
         const store = window.rawData && window.rawData.stores && window.rawData.stores.store;
         if (!store || !store.data) return null;
-        const ssr = store.data.ssrListData;
-        const ssrList = ssr && Array.isArray(ssr.list) && ssr.list.length ? ssr.list : null;
-        const init = store.initialState;
-        const initList = init && Array.isArray(init.list) ? init.list : [];
-        return { hasLogin: store.data.hasLogin, list: ssrList || initList };
+        if (store.data.hasLogin === false) return { hasLogin: false };
+        const ssr = store.data.ssrListData?.list;
+        const initial = store.initialState?.list;
+        const list = Array.isArray(ssr) && ssr.length ? ssr : Array.isArray(initial) ? initial : ssr;
+        return Array.isArray(list) ? { hasLogin: store.data.hasLogin, list } : null;
       };
       for (let i = 0; i < 40; i++) {
         const s = read();
-        // 明确未登录时不再等列表，直接交给调用方报登录错误。
-        if (s && s.hasLogin === false) return s;
-        if (s && s.list.length) return s;
+        if (s && (s.blocked || s.hasLogin === false || s.list.length)) return s;
         await new Promise(r => setTimeout(r, 500));
       }
       return read();
     })()`);
 
+    if (state?.blocked) {
+      throw new CliError('SECURITY_BLOCK', '拼多多搜索需要安全验证', '请在浏览器中自行完成验证，再重试搜索');
+    }
     if (!state) {
-      throw new EmptyResultError('pinduoduo search', '搜索页没渲染出 window.rawData，可能被风控或页面结构已变');
+      throw new CommandExecutionError('拼多多搜索页未加载有效的商品列表', '请在浏览器中检查登录状态和验证提示，再重试搜索');
     }
     if (state.hasLogin === false) {
       throw new AuthRequiredError(
@@ -93,7 +99,7 @@ cli({
       );
     }
     if (!state.list.length) {
-      throw new EmptyResultError(`pinduoduo search "${query}"`, '没搜到结果，或首屏数据还没渲染完');
+      throw new EmptyResultError(`pinduoduo search "${query}"`, '首屏没有搜索结果');
     }
 
     return state.list.slice(0, limit).map((item, i) => ({
@@ -110,4 +116,4 @@ cli({
   },
 });
 
-export const __test__ = { clampInt, requireQuery, toYuan };
+export const __test__ = { requireQuery, toYuan };

@@ -1,3 +1,4 @@
+import { MODEL_ID, THINKING_LEVELS } from './model-picker.js';
 import { cli, Strategy } from '@jackwener/opencli/registry';
 import { ArgumentError, CommandExecutionError, TimeoutError } from '@jackwener/opencli/errors';
 import {
@@ -52,7 +53,7 @@ function validateAskModelValue(value) {
             'Use "opencli gemini models" to list available values.'
         );
     }
-    if (value === 'auto') return;
+    if (MODEL_ID.test(value)) return;
     // Reject short aliases like "pro", "flash", "flash-lite" that lack a version number.
     if (!/\d+/.test(value)) {
         throw new ArgumentError(
@@ -62,14 +63,11 @@ function validateAskModelValue(value) {
             'Use "opencli gemini models" to list available values.'
         );
     }
-    // Versioned variants and codenames support integer or dotted versions.
-    if (!/^\d+(?:\.\d+)?-[a-z][a-z-]*$/.test(value)) {
-        throw new ArgumentError(
-            '--model "' + value + '" is not a valid canonical model id. ' +
-            'Expected format: version-variant (e.g. "2.5-flash", "3.1-pro"). ' +
-            'Use "opencli gemini models" to list available values.'
-        );
-    }
+    throw new ArgumentError(
+        '--model "' + value + '" is not a valid canonical model id. ' +
+        'Expected format: version-variant (e.g. "2.5-flash", "3.1-pro"). ' +
+        'Use "opencli gemini models" to list available values.'
+    );
 }
 
 export const __test__ = {
@@ -120,7 +118,7 @@ export const askCommand = cli({
         if (hasThinking) {
             const thinkingRaw = String(kwargs.thinking ?? '').trim();
             const thinkingValue = thinkingRaw.toLowerCase();
-            if (!['low', 'medium', 'high', 'standard', 'extended'].includes(thinkingValue)) {
+            if (!Object.hasOwn(THINKING_LEVELS, thinkingValue)) {
                 throw new ArgumentError(
                     `--thinking must be 'low', 'medium', 'high', 'standard' or 'extended', got '${thinkingRaw}'`,
                     'Run `opencli gemini models` to see available thinking levels.',

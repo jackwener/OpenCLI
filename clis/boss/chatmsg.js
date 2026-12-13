@@ -2,7 +2,7 @@ import { cli, Strategy } from '@jackwener/opencli/registry';
 import { CommandExecutionError, EmptyResultError } from '@jackwener/opencli/errors';
 import {
     requirePage, navigateToChat, navigateToGeekChat,
-    bossFetch, findFriendByUid, findGeekFriendByUid,
+    bossRead, findFriendByUid, findGeekFriendByUid,
     fetchGeekHistoryMsg, readEncryptSystemId,
     assertOk, IDENTITY_MISMATCH_CODE,
     readPositiveInteger, readRequiredString,
@@ -43,7 +43,7 @@ async function bossChatMsg(page, kwargs, existingFriend) {
     const gid = friend.uid;
     const securityId = encodeURIComponent(friend.securityId);
     const msgUrl = `https://www.zhipin.com/wapi/zpchat/boss/historyMsg?gid=${gid}&securityId=${securityId}&page=${kwargs.page}&c=20&src=0`;
-    const msgData = await bossFetch(page, msgUrl);
+    const msgData = await bossRead(page, msgUrl);
     const messages = msgData.zpData?.messages ?? msgData.zpData?.historyMsgList;
     if (!Array.isArray(messages)) {
         throw new CommandExecutionError('Boss recruiter history response did not include a message list');

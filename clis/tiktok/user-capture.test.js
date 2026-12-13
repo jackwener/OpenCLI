@@ -3,6 +3,7 @@ import { JSDOM } from 'jsdom';
 import { getRegistry } from '@jackwener/opencli/registry';
 import { userCommand, parseProfileCapture } from './user.js';
 import { BROWSER_HELPERS } from './utils.js';
+import { followingCommand } from './following.js';
 import './auth.js';
 const doms = [];
 afterEach(() => { for (const dom of doms.splice(0)) dom.window.close(); });
@@ -76,12 +77,29 @@ describe('TikTok capture parsing', () => {
         expect(parseProfileCapture(entry([], false, { captureComplete: false }), 'sec-nasa')).toBeNull();
         expect(parseProfileCapture(entry([], false, { url: 'https://evil.invalid/api/post/item_list/?secUid=sec-nasa' }), 'sec-nasa')).toBeNull();
     });
+    it('keeps query parameters and upstream response text out of API errors', async () => {
+        const f = fixture();
+        f.dom.window.fetch = vi.fn(async () => ({ ok: false, status: 403, text: async () => 'private response' }));
+        await expect(f.dom.window.eval(`(async()=>{${BROWSER_HELPERS};return await fetchJson('/api/user/list/?msToken=fixture');})()`))
+            .rejects.toThrow(/^HTTP 403 from \/api\/user\/list\/$/);
+    });
     it('shared fetch helper rejects empty successful API bodies', async () => {
         const f = fixture(); f.dom.window.fetch = vi.fn(async () => ({ ok: true, text: async () => '' }));
         await expect(f.dom.window.eval(`(async()=>{${BROWSER_HELPERS};return await fetchJson('/api/user/detail/');})()`)).rejects.toThrow(/empty response/);
     });
 });
 describe('TikTok current identity', () => {
+    it('uses the live viewer for both following and whoami, even when viewing a different profile', async () => {
+        const f = fixture();
+        f.dom.window.__$UNIVERSAL_DATA$__ = { __DEFAULT_SCOPE__: { 'webapp.app-context': { user: { sec_uid: 'self', uniqueId: 'me' } } } };
+        f.dom.window.fetch = vi.fn(async () => ({ ok: true, text: async () => JSON.stringify({ userList: [{ user: { uniqueId: 'followed' } }] }) }));
+        expect(await followingCommand.func(f.page, { limit: 1 })).toMatchObject([{ username: 'followed' }]);
+        expect(f.dom.window.fetch).toHaveBeenCalledTimes(1);
+        const url = new URL(f.dom.window.fetch.mock.calls[0][0], f.dom.window.location.href);
+        expect(url.pathname).toBe('/api/user/list/');
+        expect(url.searchParams.get('secUid')).toBe('self');
+        expect(await getRegistry().get('tiktok/whoami').func(f.page)).toMatchObject({ sec_uid: 'self', username: 'me' });
+    });
     it('reads app-context user without owner flags', async () => {
         const f = fixture([], { __DEFAULT_SCOPE__: { 'webapp.app-context': { user: { secUid: 'self', uniqueId: 'me', nickName: 'Me' } }, 'webapp.user-detail': { userInfo: { user: { secUid: 'other', uniqueId: 'someone' } } } } });
         expect(await getRegistry().get('tiktok/whoami').func(f.page)).toMatchObject({ logged_in: true, sec_uid: 'self', username: 'me', nickname: 'Me' });

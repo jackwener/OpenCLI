@@ -39,8 +39,15 @@ vi.mock('./adapter-shadow.js', async () => {
   };
 });
 
+const {
+  mockIsAppManagedRuntime,
+} = vi.hoisted(() => ({
+  mockIsAppManagedRuntime: vi.fn(() => false),
+}));
+
 vi.mock('./update-check.js', () => ({
   getCachedLatestExtensionVersion: mockGetCachedLatestExtensionVersion,
+  isAppManagedRuntime: mockIsAppManagedRuntime,
 }));
 
 import { renderBrowserDoctorReport, runBrowserDoctor } from './doctor.js';
@@ -52,6 +59,7 @@ describe('doctor report rendering', () => {
     vi.clearAllMocks();
     mockFindShadowedUserAdapters.mockReturnValue([]);
     mockGetCachedLatestExtensionVersion.mockReturnValue(undefined);
+    mockIsAppManagedRuntime.mockReturnValue(false);
     // Doctor always runs a live daemon-to-extension command. Tests that want
     // connectivity to fail override this result.
     mockSendCommand.mockResolvedValue([]);
@@ -425,6 +433,33 @@ describe('doctor report rendering', () => {
     expect(report.profiles).toHaveLength(2);
     expect(report.issues).toEqual(expect.arrayContaining([
       expect.stringContaining('Multiple Chrome profiles are connected'),
+    ]));
+  });
+
+  it('uses OpenCLIApp update hint for incompatible extension when app-managed', async () => {
+    const status = {
+      state: 'ready' as const,
+      status: {
+        daemonVersion: '1.8.6',
+        extensionConnected: true,
+        extensionVersion: '2.0.0',
+        extensionCompatRange: '>=2.0.0',
+        pending: 0,
+      },
+    };
+    mockGetDaemonHealth.mockResolvedValue(status);
+    mockIsAppManagedRuntime.mockReturnValue(true);
+
+    const appReport = await runBrowserDoctor({ cliVersion: '1.8.6' });
+    expect(appReport.issues).toEqual(expect.arrayContaining([
+      expect.stringContaining('Update OpenCLIApp'),
+    ]));
+    expect(appReport.issues.join('\n')).not.toContain('Update the CLI: npm install -g @jackwener/opencli');
+
+    mockIsAppManagedRuntime.mockReturnValue(false);
+    const cliReport = await runBrowserDoctor({ cliVersion: '1.8.6' });
+    expect(cliReport.issues).toEqual(expect.arrayContaining([
+      expect.stringContaining('Update the CLI: npm install -g @jackwener/opencli'),
     ]));
   });
 });
