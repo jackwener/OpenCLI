@@ -31,6 +31,7 @@
  *   agents kept blowing turns on.
  */
 
+import { RENDERED_TEXT_JS } from './rendered-text.js';
 import { COMPOUND_INFO_JS } from './compound.js';
 
 // ─── Types ───────────────────────────────────────────────────────────
@@ -84,7 +85,8 @@ export function scrollToRefJs(ref: string): string {
         || document.querySelector('[data-ref="' + ref + '"]');
       if (!el) throw new Error('Element not found: ref=' + ref);
       el.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' });
-      return { scrolled: true, tag: el.tagName.toLowerCase(), text: (el.textContent || '').trim().slice(0, 80) };
+      ${RENDERED_TEXT_JS}
+      return { scrolled: true, tag: el.tagName.toLowerCase(), text: renderedText(el).slice(0, 80) };
     })()
   `.trim();
 }
@@ -96,6 +98,7 @@ export function scrollToRefJs(ref: string): string {
 export function getFormStateJs(): string {
   return `
     (() => {
+      ${RENDERED_TEXT_JS}
       const result = { forms: [], orphanFields: [] };
 
       // Collect all forms
@@ -138,7 +141,7 @@ export function getFormStateJs(): string {
         } else if (type === 'password') {
           value = el.value ? '••••' : '';
         } else if (el.isContentEditable) {
-          value = (el.textContent || '').trim().slice(0, 200);
+          value = renderedText(el).slice(0, 200);
         } else {
           value = (el.value || '').slice(0, 200);
         }
@@ -151,11 +154,11 @@ export function getFormStateJs(): string {
         // 2. associated <label>
         if (el.id) {
           const label = document.querySelector('label[for="' + el.id + '"]');
-          if (label) return label.textContent.trim().slice(0, 80);
+          if (label) return renderedText(label).slice(0, 80);
         }
         // 3. parent label
         const parentLabel = el.closest('label');
-        if (parentLabel) return parentLabel.textContent.trim().slice(0, 80);
+        if (parentLabel) return renderedText(parentLabel).slice(0, 80);
         // 4. placeholder
         return el.placeholder || null;
       }
@@ -206,6 +209,7 @@ export function generateSnapshotJs(opts: DomSnapshotOptions = {}): string {
   'use strict';
 
   ${COMPOUND_INFO_JS}
+  ${RENDERED_TEXT_JS}
 
   // ── Config ─────────────────────────────────────────────────────────
   const VIEWPORT_EXPAND = ${viewportExpand};
@@ -611,7 +615,7 @@ export function generateSnapshotJs(opts: DomSnapshotOptions = {}): string {
       for (const row of rows) {
         const cells = [];
         for (const cell of row.querySelectorAll('th, td')) {
-          let text = capText(cell.textContent || '');
+          let text = capText(renderedText(cell));
           // Include interactive elements in cells
           const links = cell.querySelectorAll('a[href]');
           if (links.length === 1 && text) {

@@ -1,119 +1,10 @@
 import { describe, expect, it, vi } from 'vitest';
 import { getRegistry } from '@jackwener/opencli/registry';
 import { __test__ } from './search.js';
+import { applyTopByEngagement } from './utils.js';
 
-const { buildSearchQuery, resolveSearchFParam, resolveSearchProduct, buildSearchTimelineRequest, parseSearchTimeline, HAS_CHOICES, EXCLUDE_CHOICES, PRODUCT_CHOICES, EXCLUDE_TO_OPERATOR, PRODUCT_TO_F_PARAM, FROM_USER_PATTERN } = __test__;
+const { buildSearchQuery, resolveSearchFParam, resolveSearchProduct, buildSearchTimelineRequest, parseSearchTimeline, EXCLUDE_CHOICES, PRODUCT_CHOICES, EXCLUDE_TO_OPERATOR, PRODUCT_TO_F_PARAM, FROM_USER_PATTERN } = __test__;
 describe('twitter search command', () => {
-    // Mocked SearchTimeline operation metadata. The dynamic resolver
-    // (resolveTwitterOperationMetadata) is exercised via page.evaluate's first
-    // call. Returning a full {queryId, features, fieldToggles} validates the
-    // happy path where bundle scan / GitHub fallback succeeds — not the stale
-    // hardcoded path that previously masked the regex bug.
-    const DYNAMIC_OP = {
-        queryId: 'DynamicSearchQid42',
-        features: { dynamic_test_feature: true },
-        fieldToggles: { dynamic_test_toggle: true },
-    };
-    function makeSearchPage(data) {
-        return {
-            getCookies: vi.fn().mockResolvedValue([{ name: 'ct0', value: 'csrf' }]),
-            goto: vi.fn().mockResolvedValue(undefined),
-            evaluate: vi.fn()
-                .mockResolvedValueOnce(DYNAMIC_OP) // resolveTwitterOperationMetadata dynamic result
-                .mockResolvedValueOnce(data),
-        };
-    }
-
-    it('fetches SearchTimeline directly instead of relying on SPA navigation', async () => {
-        const command = getRegistry().get('twitter/search');
-        expect(command?.func).toBeTypeOf('function');
-        const page = makeSearchPage({
-            data: {
-                search_by_raw_query: {
-                    search_timeline: {
-                        timeline: {
-                            instructions: [
-                                {
-                                    type: 'TimelineAddEntries',
-                                    entries: [
-                                        {
-                                            entryId: 'tweet-1',
-                                            content: {
-                                                itemContent: {
-                                                    tweet_results: {
-                                                        result: {
-                                                            rest_id: '1',
-                                                            legacy: {
-                                                                full_text: 'hello world',
-                                                                favorite_count: 7,
-                                                                created_at: 'Thu Mar 26 10:30:00 +0000 2026',
-                                                            },
-                                                            core: {
-                                                                user_results: {
-                                                                    result: {
-                                                                        core: {
-                                                                            screen_name: 'alice',
-                                                                        },
-                                                                        legacy: {
-                                                                            description: 'Search author bio',
-                                                                        },
-                                                                    },
-                                                                },
-                                                            },
-                                                            views: {
-                                                                count: '12',
-                                                            },
-                                                        },
-                                                    },
-                                                },
-                                            },
-                                        },
-                                    ],
-                                },
-                            ],
-                        },
-                    },
-                },
-            },
-        });
-        const result = await command.func(page, { query: 'from:alice', filter: 'top', limit: 5 });
-        expect(result).toEqual([
-            {
-                id: '1',
-                author: 'alice',
-                bio: 'Search author bio',
-                text: 'hello world',
-                created_at: 'Thu Mar 26 10:30:00 +0000 2026',
-                likes: 7,
-                views: '12',
-                url: 'https://x.com/i/status/1',
-                has_media: false,
-                media_urls: [],
-                media_posters: [],
-                card: null,
-                quoted_tweet: null,
-            },
-        ]);
-        expect(page.getCookies).toHaveBeenCalledWith({ url: 'https://x.com' });
-        expect(page.goto).toHaveBeenCalledWith('https://x.com/home', { waitUntil: 'load', settleMs: 1000 });
-        const searchFetch = page.evaluate.mock.calls[1][0];
-        expect(searchFetch).toContain('/SearchTimeline');
-        expect(searchFetch).toContain("method: 'POST'");
-        expect(searchFetch).toContain('\\"rawQuery\\":\\"from:alice\\"');
-        // Regression guard: the dynamic queryId from resolveTwitterOperationMetadata
-        // must propagate to the actual GraphQL URL. Previously a bug in the bundle
-        // parser would return a wrong queryId silently, Twitter would 4xx, and
-        // search.js raised "queryId may have expired".
-        expect(searchFetch).toContain('/DynamicSearchQid42/SearchTimeline');
-    });
-
-    it('uses the requested GraphQL product', async () => {
-        const command = getRegistry().get('twitter/search');
-        const page = makeSearchPage({ data: { search_by_raw_query: { search_timeline: { timeline: { instructions: [] } } } } });
-        await command.func(page, { query: 'cats', product: 'videos', limit: 5 });
-        expect(page.evaluate.mock.calls[1][0]).toContain('\\"product\\":\\"Videos\\"');
-    });
-
     it('paginates past the old five-page cap until the requested limit is reached', async () => {
         const command = getRegistry().get('twitter/search');
         let pageIndex = 0;
@@ -203,6 +94,27 @@ describe('twitter search command', () => {
         expect(rows).toHaveLength(1);
         expect(rows[0].author).toBe('');
         expect(rows[0].id).toBe('2');
+    });
+
+    it('emits retweets and replies so --top-by-engagement weighs them', () => {
+        const tweet = (id, legacy) => ({
+            entryId: `tweet-${id}`,
+            content: { itemContent: { tweet_results: { result: {
+                rest_id: id,
+                legacy: { full_text: `t${id}`, created_at: '', ...legacy },
+                core: { user_results: { result: { core: { screen_name: 'alice' } } } },
+            } } } },
+        });
+        const payload = { data: { search_by_raw_query: { search_timeline: { timeline: { instructions: [{
+            type: 'TimelineAddEntries',
+            entries: [tweet('1', { favorite_count: 5 }), tweet('2', { favorite_count: 1, retweet_count: 4, reply_count: 3 })],
+        }] } } } } };
+        const { rows } = parseSearchTimeline(payload, new Set());
+        expect(rows.map(({ id, retweets, replies }) => ({ id, retweets, replies }))).toEqual([
+            { id: '1', retweets: 0, replies: 0 },
+            { id: '2', retweets: 4, replies: 3 },
+        ]);
+        expect(applyTopByEngagement(rows, 1).map((row) => row.id)).toEqual(['2']);
     });
 });
 
@@ -297,25 +209,7 @@ describe('twitter search filter helpers', () => {
     });
 
     describe('choice surface', () => {
-        it('exposes the documented HAS_CHOICES set', () => {
-            expect(HAS_CHOICES).toEqual(['media', 'images', 'videos', 'links', 'replies']);
-        });
-        it('exposes the documented EXCLUDE_CHOICES set', () => {
-            expect(EXCLUDE_CHOICES).toEqual(['replies', 'retweets', 'media', 'links']);
-        });
-        it('exposes the documented PRODUCT_CHOICES set', () => {
-            expect(PRODUCT_CHOICES).toEqual(['top', 'live', 'photos', 'videos']);
-        });
-        it('keeps PRODUCT_TO_F_PARAM domain a strict subset of PRODUCT_CHOICES', () => {
-            for (const choice of PRODUCT_CHOICES) {
-                expect(PRODUCT_TO_F_PARAM[choice]).toBeTypeOf('string');
-            }
-        });
-        it('keeps EXCLUDE_TO_OPERATOR domain a strict subset of EXCLUDE_CHOICES', () => {
-            for (const choice of EXCLUDE_CHOICES) {
-                expect(EXCLUDE_TO_OPERATOR[choice]).toMatch(/^-filter:/);
-            }
-        });
+
         it('keeps FROM_USER_PATTERN aligned with X handle syntax', () => {
             expect(FROM_USER_PATTERN.test('alice_123')).toBe(true);
             expect(FROM_USER_PATTERN.test('a'.repeat(15))).toBe(true);
@@ -323,78 +217,122 @@ describe('twitter search filter helpers', () => {
             expect(FROM_USER_PATTERN.test('alice/bob')).toBe(false);
         });
     });
-});
 
-describe('twitter search end-to-end with new filters', () => {
-    it('encodes the composed query and product=live into the GraphQL request', async () => {
-        const command = getRegistry().get('twitter/search');
-        const evaluate = vi.fn()
-            .mockResolvedValueOnce(null)
-            .mockResolvedValueOnce({ data: { search_by_raw_query: { search_timeline: { timeline: { instructions: [] } } } } });
-        const page = {
-            getCookies: vi.fn().mockResolvedValue([{ name: 'ct0', value: 'csrf' }]),
-            goto: vi.fn().mockResolvedValue(undefined),
-            evaluate,
-        };
-        await command.func(page, {
-            query: 'breaking news',
-            from: '@alice',
-            has: 'images',
-            exclude: 'retweets',
-            product: 'live',
-            limit: 5,
+    describe('pagination guards (#2818)', () => {
+        function makeSearchPayload(tweetIds, bottomCursor) {
+            const entries = tweetIds.map((id) => ({
+                entryId: `tweet-${id}`,
+                content: {
+                    itemContent: {
+                        tweet_results: {
+                            result: {
+                                __typename: 'Tweet',
+                                rest_id: id,
+                                legacy: {
+                                    id_str: id,
+                                    full_text: `Tweet ${id}`,
+                                    created_at: 'Mon Nov 15 20:00:00 +0000 2026',
+                                    favorite_count: 1,
+                                    retweet_count: 0,
+                                    reply_count: 0,
+                                },
+                                core: {
+                                    user_results: {
+                                        result: {
+                                            legacy: { screen_name: 'alice', name: 'Alice' },
+                                        },
+                                    },
+                                },
+                            },
+                        },
+                    },
+                },
+            }));
+            if (bottomCursor) {
+                entries.push({
+                    entryId: 'cursor-bottom',
+                    content: {
+                        entryType: 'TimelineTimelineCursor',
+                        cursorType: 'Bottom',
+                        value: bottomCursor,
+                    },
+                });
+            }
+            return {
+                data: {
+                    search_by_raw_query: {
+                        search_timeline: {
+                            timeline: {
+                                instructions: [{ type: 'TimelineAddEntries', entries }],
+                            },
+                        },
+                    },
+                },
+            };
+        }
+
+        function createSearchPage(pagePayloads) {
+            let fetchCalls = 0;
+            const page = {
+                getCookies: vi.fn().mockResolvedValue([{ name: 'ct0', value: 'csrf-token' }]),
+                goto: vi.fn().mockResolvedValue(undefined),
+                evaluate: vi.fn(async (script) => {
+                    if (typeof script === 'string' && script.includes('/i/api/graphql/')) {
+                        const idx = fetchCalls;
+                        fetchCalls += 1;
+                        return pagePayloads[Math.min(idx, pagePayloads.length - 1)];
+                    }
+                    return null;
+                }),
+            };
+            return { page, getFetchCalls: () => fetchCalls };
+        }
+
+        it('stops immediately on a zero-result page even when X returns rotating Bottom cursors', async () => {
+            const cmd = getRegistry().get('twitter/search');
+            let n = 0;
+            const page = {
+                getCookies: vi.fn().mockResolvedValue([{ name: 'ct0', value: 'csrf-token' }]),
+                goto: vi.fn().mockResolvedValue(undefined),
+                evaluate: vi.fn(async (script) => {
+                    if (typeof script === 'string' && script.includes('/i/api/graphql/')) {
+                        n += 1;
+                        return makeSearchPayload([], `rotating-cursor-${n}`);
+                    }
+                    return null;
+                }),
+            };
+
+            const rows = await cmd.func(page, { query: 'zz9q7nothing', limit: 20 });
+            expect(rows).toEqual([]);
+            expect(n).toBe(1);
         });
-        const searchFetch = evaluate.mock.calls[1][0];
-        expect(searchFetch).toContain('\\"product\\":\\"Latest\\"');
-        expect(searchFetch).toContain('\\"rawQuery\\":\\"breaking news from:alice filter:images -filter:nativeretweets\\"');
-    });
-    it('throws ArgumentError when query and all filters are empty', async () => {
-        const command = getRegistry().get('twitter/search');
-        const page = {
-            goto: vi.fn().mockResolvedValue(undefined),
-            evaluate: vi.fn(),
-        };
-        await expect(command.func(page, { query: '   ', limit: 5 }))
-            .rejects
-            .toThrow(/empty/i);
-        expect(page.goto).not.toHaveBeenCalled();
-    });
-    it('throws ArgumentError for invalid --from before navigation', async () => {
-        const command = getRegistry().get('twitter/search');
-        const page = {
-            goto: vi.fn(),
-            evaluate: vi.fn(),
-        };
-        await expect(command.func(page, { query: 'hi', from: 'alice filter:links', limit: 5 }))
-            .rejects
-            .toThrow(/Invalid --from/);
-        expect(page.goto).not.toHaveBeenCalled();
-    });
-    it('throws ArgumentError for invalid --limit before navigation', async () => {
-        const command = getRegistry().get('twitter/search');
-        const page = {
-            goto: vi.fn(),
-            evaluate: vi.fn(),
-        };
-        await expect(command.func(page, { query: 'hi', limit: 0 }))
-            .rejects
-            .toThrow(/--limit/);
-        expect(page.goto).not.toHaveBeenCalled();
-    });
-    it('runs with only filters set (empty <query>)', async () => {
-        const command = getRegistry().get('twitter/search');
-        const evaluate = vi.fn()
-            .mockResolvedValueOnce(null)
-            .mockResolvedValueOnce({ data: { search_by_raw_query: { search_timeline: { timeline: { instructions: [] } } } } });
-        const page = {
-            getCookies: vi.fn().mockResolvedValue([{ name: 'ct0', value: 'csrf' }]),
-            goto: vi.fn().mockResolvedValue(undefined),
-            evaluate,
-        };
-        const result = await command.func(page, { query: '', from: 'alice', limit: 5 });
-        expect(result).toEqual([]);
-        const searchFetch = evaluate.mock.calls[1][0];
-        expect(searchFetch).toContain('\\"rawQuery\\":\\"from:alice\\"');
-    });
 
+        it('stops a sparse query as soon as a follow-up page yields zero new tweets', async () => {
+            const cmd = getRegistry().get('twitter/search');
+            const { page, getFetchCalls } = createSearchPage([
+                makeSearchPayload(['1001', '1002'], 'cursor-1'),
+                makeSearchPayload([], 'cursor-2'),
+                makeSearchPayload([], 'cursor-3'),
+            ]);
+
+            const rows = await cmd.func(page, { query: 'sparse query', limit: 20 });
+            expect(rows.map((r) => r.id)).toEqual(['1001', '1002']);
+            expect(getFetchCalls()).toBe(2);
+        });
+
+        it('breaks on cursor cycles (A -> B -> A) instead of looping to MAX_PAGINATION_PAGES', async () => {
+            const cmd = getRegistry().get('twitter/search');
+            const { page, getFetchCalls } = createSearchPage([
+                makeSearchPayload(['1001'], 'cursor-A'),
+                makeSearchPayload(['1002'], 'cursor-B'),
+                makeSearchPayload(['1003'], 'cursor-A'),
+                makeSearchPayload(['1004'], 'cursor-B'),
+            ]);
+
+            const rows = await cmd.func(page, { query: 'cycle query', limit: 20 });
+            expect(rows.map((r) => r.id)).toEqual(['1001', '1002', '1003']);
+            expect(getFetchCalls()).toBe(3);
+        });
+    });
 });

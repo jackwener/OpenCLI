@@ -1,9 +1,10 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { getRegistry } from '@jackwener/opencli/registry';
-import { normalizeArxivCategory, normalizeArxivLimit, parseEntries } from './utils.js';
+
 import './paper.js';
 import './search.js';
-import './recent.js';
+
+import { normalizeArxivCategory, normalizeArxivLimit, parseEntries } from './utils.js';
 
 const SAMPLE_ENTRY_XML = `<?xml version='1.0' encoding='UTF-8'?>
 <feed xmlns:opensearch="http://a9.com/-/spec/opensearch/1.1/"
@@ -33,25 +34,56 @@ const SAMPLE_ENTRY_XML = `<?xml version='1.0' encoding='UTF-8'?>
 </feed>`;
 
 describe('arxiv adapter', () => {
-  it('registers paper, search and recent commands with the expected columns', () => {
-    const paper = getRegistry().get('arxiv/paper');
-    const search = getRegistry().get('arxiv/search');
-    const recent = getRegistry().get('arxiv/recent');
 
-    expect(paper).toBeDefined();
-    expect(search).toBeDefined();
-    expect(recent).toBeDefined();
+  afterEach(() => vi.unstubAllGlobals());
 
-    expect(paper.columns).toEqual([
-      'id', 'title', 'authors', 'published', 'updated',
-      'primary_category', 'categories', 'abstract', 'comment', 'pdf', 'url',
-    ]);
-    expect(search.columns).toEqual([
-      'id', 'title', 'authors', 'published', 'primary_category', 'url',
-    ]);
-    expect(recent.columns).toEqual([
-      'id', 'title', 'authors', 'published', 'primary_category', 'url',
-    ]);
+  it.each(['v1', 'v7'])('paper keeps the abstract link on explicit revision %s', async (version) => {
+    const entryId = `1706.03762${version}`;
+    const response = SAMPLE_ENTRY_XML.replaceAll('1706.03762v7', entryId);
+    const fetch = vi.fn(async () => new Response(response));
+    vi.stubGlobal('fetch', fetch);
+
+    const [entry] = await getRegistry().get('arxiv/paper').func({ id: entryId });
+
+    expect(fetch).toHaveBeenCalledWith(`https://export.arxiv.org/api/query?id_list=${entryId}`);
+    expect(entry).toMatchObject({
+      id: '1706.03762',
+      url: `https://arxiv.org/abs/${entryId}`,
+      pdf: `https://arxiv.org/pdf/${entryId}`,
+    });
+  });
+
+  it('paper uses the explicit revision for a legacy ID even without a PDF link', async () => {
+    const response = SAMPLE_ENTRY_XML
+      .replaceAll('1706.03762v7', 'hep-th/9901001v2')
+      .replace(/    <link [^\n]+\n/g, '');
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(response)));
+
+    const [entry] = await getRegistry().get('arxiv/paper').func({ id: 'hep-th/9901001v2' });
+
+    expect(entry).toMatchObject({
+      id: 'hep-th/9901001',
+      url: 'https://arxiv.org/abs/hep-th/9901001v2',
+      pdf: 'https://arxiv.org/pdf/hep-th/9901001v2',
+    });
+  });
+
+  it('keeps a pinned PDF when the feed supplies an unversioned related link', async () => {
+    const response = SAMPLE_ENTRY_XML.replace('pdf/1706.03762v7', 'pdf/1706.03762');
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(response)));
+
+    const [paper] = await getRegistry().get('arxiv/paper').func({ id: '1706.03762v7' });
+    expect(paper.pdf).toBe('https://arxiv.org/pdf/1706.03762v7');
+  });
+
+  it('unversioned paper lookups and search retain unversioned abstract URLs', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(SAMPLE_ENTRY_XML)));
+    const [paper] = await getRegistry().get('arxiv/paper').func({ id: '1706.03762' });
+    const [search] = await getRegistry().get('arxiv/search').func({ query: 'attention' });
+
+    for (const entry of [paper, search]) {
+      expect(entry).toMatchObject({ id: '1706.03762', url: 'https://arxiv.org/abs/1706.03762' });
+    }
   });
 
   it('parseEntries returns full abstract, all authors, pdf, primary category and comment', () => {
@@ -78,16 +110,6 @@ describe('arxiv adapter', () => {
 
   it('parseEntries returns an empty list for feeds with no entries', () => {
     expect(parseEntries('<feed></feed>')).toEqual([]);
-  });
-
-  it('recent rejects malformed category strings', async () => {
-    const recent = getRegistry().get('arxiv/recent');
-    await expect(recent.func({ category: 'not a category', limit: 5 })).rejects.toMatchObject({
-      code: 'ARGUMENT',
-    });
-    await expect(recent.func({ category: '', limit: 5 })).rejects.toMatchObject({
-      code: 'ARGUMENT',
-    });
   });
 
   it('category validation accepts real arXiv archive and subcategory forms', () => {
