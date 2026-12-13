@@ -190,6 +190,52 @@ describe('download helpers', { retry: process.platform === 'win32' ? 2 : 0 }, ()
     expect(fs.readdirSync(tempDir)).toEqual(['file.txt']);
   });
 
+  it.each([false, true])('times out a stalled body without replacing an existing destination (%s)', async (existing) => {
+    const baseUrl = await startServer((_req, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/octet-stream' });
+      res.write('partial');
+      // Bound the pre-fix failure: without a body timeout this completes successfully.
+      const finish = setTimeout(() => res.end('late'), 2000);
+      res.once('close', () => clearTimeout(finish));
+    });
+    const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'opencli-dl-timeout-'));
+    tempDirs.push(tempDir);
+    const destPath = path.join(tempDir, 'file.bin');
+    if (existing) fs.writeFileSync(destPath, 'original');
+    let received = 0;
+
+    const result = await httpDownload(`${baseUrl}/stalled`, destPath, {
+      timeout: 500,
+      onProgress: (size) => { received = size; },
+    });
+
+    expect(result).toMatchObject({ success: false, size: 0, error: 'Download idle for 500 ms' });
+    expect(received).toBeGreaterThan(0);
+    expect(fs.readdirSync(tempDir)).toEqual(existing ? ['file.bin'] : []);
+    if (existing) expect(fs.readFileSync(destPath, 'utf8')).toBe('original');
+    else expect(fs.existsSync(destPath)).toBe(false);
+  });
+
+  it('allows a transfer to outlast its idle timeout while data keeps arriving', async () => {
+    const baseUrl = await startServer((_req, res) => {
+      res.write('start');
+      let chunks = 0;
+      const send = setInterval(() => {
+        if (++chunks === 8) res.end('end');
+        else res.write('.');
+      }, 100);
+      res.once('close', () => clearInterval(send));
+    });
+    const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'opencli-dl-progress-'));
+    tempDirs.push(dir);
+    const dest = path.join(dir, 'file.bin');
+
+    const result = await httpDownload(`${baseUrl}/steady`, dest, { timeout: 500 });
+
+    expect(result).toEqual({ success: true, size: 15 });
+    expect(fs.readFileSync(dest, 'utf8')).toBe('start.......end');
+  });
+
   it.skipIf(process.platform === 'win32')('writes the Netscape cookie file with 0o600 owner-only permissions', async () => {
     const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'opencli-dl-'));
     tempDirs.push(tempDir);

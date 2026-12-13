@@ -106,6 +106,7 @@ interface DownloadParams {
   filename?: string;
   concurrency?: number;
   skip_existing?: boolean;
+  /** HTTP idle timeout in seconds. */
   timeout?: number;
   use_ytdlp?: boolean;
   ytdlp_args?: unknown;
