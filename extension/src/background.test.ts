@@ -2097,6 +2097,30 @@ describe('background tab isolation', () => {
       return result;
     }
 
+    it('honors the profile grouping preference without modifying a same-name user group', async () => {
+      const { chrome, tabs, groups } = mock;
+      groups.push({ id: 77, windowId: 2, title: 'OpenCLI Browser', color: 'orange', collapsed: false });
+      tabs[1].groupId = 77;
+      await chrome.storage.local.set({ opencli_browser_tab_groups_enabled: false });
+      const mod = await import('./background');
+      for (const session of ['one', 'two']) {
+        expect(await command(mod, {
+          id: session, action: 'navigate', surface: 'browser', session, url: 'https://site.example',
+        })).toMatchObject({ ok: true });
+      }
+      expect(chrome.windows.create).toHaveBeenCalledTimes(1);
+      expect(chrome.tabs.group).not.toHaveBeenCalled();
+      expect(chrome.tabs.ungroup).not.toHaveBeenCalled();
+      expect(tabs[1].groupId).toBe(77);
+
+      await chrome.storage.local.set({ opencli_browser_tab_groups_enabled: true });
+      expect(await command(mod, {
+        id: 'three', action: 'navigate', surface: 'browser', session: 'three', url: 'https://other.example',
+      })).toMatchObject({ ok: true });
+      expect(chrome.tabs.group).toHaveBeenCalled();
+      expect(tabs[1].groupId).toBe(77);
+    });
+
     it('creates a fresh tab for another session when grouping is absent', async () => {
       const { chrome, tabs } = mock;
       Reflect.deleteProperty(chrome, 'tabGroups');

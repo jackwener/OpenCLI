@@ -954,6 +954,10 @@ async function ensureOwnedContainerGroupUnlocked(
   // Check inside the serialized operation so queued callers also skip the APIs
   // after the first failure. Keep the window ownership anchor in ungrouped mode.
   if (!tabGroupsAvailable) return null;
+  // Read the profile setting at the point of use. Disabling grouping never
+  // enumerates or dismantles existing groups, including identically named ones.
+  const key = 'opencli_browser_tab_groups_enabled';
+  if ((await chrome.storage.local.get(key))[key] === false) return null;
 
   try {
     const candidates = await collectOwnedGroupCandidates(role);
@@ -1058,7 +1062,11 @@ async function ensureOwnedContainerWindowUnlocked(
           initialTabId,
         };
       }
-      if (role === 'interactive' && tabGroupsAvailable) {
+      // A live owned lease anchors an ungrouped browser window. A remembered
+      // window ID alone cannot establish ownership after the last lease ends.
+      if (role === 'interactive' && ![...automationSessions.values()].some(session =>
+        session.owned && session.surface === 'browser' && session.windowId === windowId && session.preferredTabId !== null,
+      )) {
         container.windowId = null;
         container.groupId = null;
       } else {

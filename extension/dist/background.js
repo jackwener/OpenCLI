@@ -1771,6 +1771,8 @@ async function ensureOwnedContainerGroup(role, fallbackWindowId, tabIds) {
 }
 async function ensureOwnedContainerGroupUnlocked(role, fallbackWindowId, ids, retryMissingGroup = true) {
   if (!tabGroupsAvailable) return null;
+  const key = "opencli_browser_tab_groups_enabled";
+  if ((await chrome.storage.local.get(key))[key] === false) return null;
   try {
     const candidates = await collectOwnedGroupCandidates(role);
     const selected = selectOwnedContainerGroupCandidate(candidates);
@@ -1845,7 +1847,9 @@ async function ensureOwnedContainerWindowUnlocked(role, initialUrl, mode = "back
           initialTabId: initialTabId2
         };
       }
-      if (role === "interactive" && tabGroupsAvailable) {
+      if (role === "interactive" && ![...automationSessions.values()].some(
+        (session) => session.owned && session.surface === "browser" && session.windowId === windowId && session.preferredTabId !== null
+      )) {
         container.windowId = null;
         container.groupId = null;
       } else {
