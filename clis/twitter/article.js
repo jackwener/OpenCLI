@@ -214,6 +214,11 @@ cli({
               const imgUrl = mediaId == null ? null : mediaUrlById[String(mediaId)];
               const caption = String(entity.data?.caption || 'Image').replaceAll(']', '&#93;');
               if (imgUrl) parts.push('![' + caption + '](' + imgUrl + ')');
+            } else if (entity?.type === 'MARKDOWN') {
+              // Code blocks are stored as atomic MARKDOWN entities whose
+              // data.markdown already holds the fenced block.
+              const markdown = typeof entity.data?.markdown === 'string' ? entity.data.markdown.trim() : '';
+              if (markdown) parts.push(markdown);
             }
             continue;
           }

@@ -102,6 +102,9 @@ function parseDeviceFollow(payload, seen) {
     for (const entry of entries) {
         const hasTweetEntry = Boolean(entry?.content?.item?.content?.tweet?.id);
         if (!hasTweetEntry) {
+            // Only recognized navigation entries may omit the tweet identity.
+            const cursor = entry?.content?.operation?.cursor;
+            if (cursor?.cursorType === 'Top' || cursor?.cursorType === 'Bottom') continue;
             malformedEntries++;
             continue;
         }

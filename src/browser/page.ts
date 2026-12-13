@@ -124,7 +124,11 @@ export class Page extends CDPBasePage {
         ...this._cmdOpts(),
       };
       try {
-        await sendCommand('exec', combinedOpts);
+        // Only the bridge can distinguish a user cancellation from a transient
+        // debugger detach. A cached target is not proof of this navigation.
+        const confirmed = Number.isFinite(maxMs) && result.page && result.data && typeof result.data === 'object'
+          && 'timedOut' in result.data && result.data.timedOut === false;
+        await sendCommand('exec', confirmed ? { ...combinedOpts, navigationSettle: true } : combinedOpts);
       } catch (err) {
         const advice = classifyBrowserError(err);
         // Only settle-retry on target navigation (SPA client-side redirects).
@@ -363,6 +367,66 @@ export class Page extends CDPBasePage {
       cdpParams: params,
       ...this._cmdOpts(),
     });
+  }
+
+  async locatorClick(locator: {
+    css?: string;
+    role?: string;
+    name?: string;
+    label?: string;
+    text?: string;
+    testid?: string;
+    timeoutMs?: number;
+  }): Promise<{ matches_n: number; match_level: 'exact' | 'stable' | 'reidentified'; click_method?: 'cdp' | 'js' | 'ax' }> {
+    try {
+      const data = await sendCommand('interact', {
+        op: 'click',
+        locator: {
+          ...(locator.css ? { css: locator.css } : {}),
+          ...(locator.role ? { role: locator.role } : {}),
+          ...(locator.name ? { name: locator.name } : {}),
+          ...(locator.label ? { label: locator.label } : {}),
+          ...(locator.text ? { text: locator.text } : {}),
+          ...(locator.testid ? { testid: locator.testid } : {}),
+        },
+        ...(locator.timeoutMs ? { timeoutMs: locator.timeoutMs } : {}),
+        ...this._cmdOpts(),
+      }) as { matches_n?: number; match_level?: 'exact' | 'stable' | 'reidentified'; click_method?: 'cdp' | 'js' | 'ax' };
+      return {
+        matches_n: data.matches_n ?? 1,
+        match_level: data.match_level ?? 'exact',
+        click_method: data.click_method ?? 'cdp',
+      };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      if (!/unknown action/i.test(message)) throw err;
+      const hasSemantic = Boolean(locator.role || locator.name || locator.label || locator.text || locator.testid);
+      if (locator.css && !hasSemantic) {
+        const timeout = Math.max(200, Math.min(locator.timeoutMs ?? 8_000, 120_000));
+        const { waitForSelectorJs } = await import('./dom-helpers.js');
+        const found = await this.evaluate(waitForSelectorJs(locator.css, timeout));
+        if (!found) {
+          throw new Error(`Locator "${locator.css}" did not appear within ${timeout}ms`);
+        }
+        return this.click(locator.css);
+      }
+      const { buildSemanticLocatorWaitJs, isFindError } = await import('./find.js');
+      const waited = await this.evaluate(buildSemanticLocatorWaitJs({
+        role: locator.role,
+        name: locator.name,
+        label: locator.label,
+        text: locator.text,
+        testid: locator.testid,
+        timeoutMs: locator.timeoutMs,
+      }));
+      if (isFindError(waited) || (waited && typeof waited === 'object' && 'error' in (waited as object))) {
+        const error = (waited as { error: { message?: string } }).error;
+        throw new Error(error?.message ?? 'Locator failed');
+      }
+      const ref = String((waited as { entries?: Array<{ ref: number }> }).entries?.[0]?.ref ?? '');
+      if (!ref) throw new Error('Locator resolved without a ref');
+      return this.click(ref);
+    }
   }
 
   /** Precise click using DOM.getContentQuads/getBoxModel for inline elements */

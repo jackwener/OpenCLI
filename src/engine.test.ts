@@ -268,6 +268,41 @@ cli({
     }
   });
 
+  it('reloads edits to a lazy user adapter and never runs a deleted file from cache', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-lazy-user-'));
+    const clis = path.join(root, 'clis');
+    const file = path.join(clis, 'local-demo', 'read.js');
+    const command = { site: 'local-demo', name: 'read', access: 'read', browser: false, args: [] };
+    const write = (revision: number) => {
+      fs.writeFileSync(file, `
+import { cli } from '${pathToFileURL(path.resolve('src/registry.ts')).href}';
+cli({ ...${JSON.stringify(command)}, func: async () => ${revision} });
+`);
+      fs.utimesSync(file, 1_700_000_000, 1_700_000_000 + revision);
+    };
+    vi.stubEnv('OPENCLI_CONFIG_DIR', root);
+    try {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(path.join(root, 'cli-manifest.json'), JSON.stringify([
+        { ...command, modulePath: 'local-demo/read.js' },
+      ]));
+      write(1);
+      await discoverClis(clis);
+      const lazy = getRegistry().get('local-demo/read')!;
+      expect(await executeCommand(lazy, {})).toBe(1);
+      write(2);
+      expect(await executeCommand(lazy, {})).toBe(2);
+      fs.unlinkSync(file);
+      await expect(executeCommand(lazy, {})).rejects.toMatchObject({ code: 'ADAPTER_LOAD' });
+      write(3);
+      expect(await executeCommand(lazy, {})).toBe(3);
+    } finally {
+      vi.unstubAllEnvs();
+      getRegistry().delete('local-demo/read');
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it('falls back to filesystem discovery when the manifest is invalid', async () => {
     const tempBuildRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'opencli-manifest-fallback-'));
     const distDir = path.join(tempBuildRoot, 'dist');
@@ -560,6 +595,33 @@ cli({ site: 'peer-demo', name: 'host-link', description: 'host link test', strat
       expect(getRegistry().get('peer-demo/host-link')).toBeDefined();
     } finally {
       await fs.promises.rm(pluginRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('skips a plugin removed after the root scan without recreating it or dropping its sibling', async () => {
+    const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'opencli-plugin-race-'));
+    const gone = path.join(root, 'gone');
+    const other = path.join(root, 'other');
+    await fs.promises.mkdir(gone);
+    await fs.promises.mkdir(other);
+    await fs.promises.writeFile(path.join(other, 'hello.js'), `
+import { cli } from '@jackwener/opencli/registry';
+cli({ site: 'race-sibling', name: 'hello', description: 'Surviving plugin', access: 'read', browser: false, func: async () => [{ ok: true }] });
+`);
+    const read = fs.promises.readdir.bind(fs.promises);
+    const scan = vi.spyOn(fs.promises, 'readdir').mockImplementationOnce(async (dir, options) => {
+      const entries = await read(dir, options);
+      await fs.promises.rmdir(gone);
+      return entries;
+    });
+    try {
+      await discoverPlugins(root);
+      expect(fs.existsSync(gone)).toBe(false);
+      expect(getRegistry().get('race-sibling/hello')).toBeDefined();
+    } finally {
+      scan.mockRestore();
+      getRegistry().delete('race-sibling/hello');
+      await fs.promises.rm(root, { recursive: true, force: true });
     }
   });
 
