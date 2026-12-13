@@ -1854,12 +1854,11 @@ async function ensureOwnedContainerWindowUnlocked(role, initialUrl, mode = "back
     }
   }
   const startUrl = initialUrl && isSafeNavigationUrl(initialUrl) ? initialUrl : BLANK_PAGE;
+  const minimize = mode === "background" && (await chrome.runtime.getPlatformInfo?.().catch(() => void 0))?.os === "mac";
   const win = await chrome.windows.create({
     url: startUrl,
-    focused: mode === "foreground",
-    width: 1280,
-    height: 900,
-    type: "normal"
+    type: "normal",
+    ...minimize ? { state: "minimized" } : { focused: mode === "foreground", width: 1280, height: 900 }
   });
   container.windowId = win.id;
   await persistRuntimeState();
