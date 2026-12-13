@@ -9,7 +9,7 @@ function runExtract(html) {
         url: 'https://www.xiaohongshu.com/explore/69c131c9000000002800be4c?xsec_token=abc',
         runScripts: 'outside-only',
     });
-    return dom.window.eval(NOTE_EXTRACT_JS);
+    try { return dom.window.eval(NOTE_EXTRACT_JS); } finally { dom.window.close(); }
 }
 
 const RECOMMEND_FEED = `
@@ -94,6 +94,54 @@ describe('buildNoteUrl', () => {
 });
 describe('xiaohongshu note', () => {
     const command = getRegistry().get('xiaohongshu/note');
+
+    it('reads the selected carousel and detail metadata in one page evaluation', async () => {
+        const id = '69c131c9000000002800be4c';
+        const url = `https://www.xiaohongshu.com/explore/${id}?xsec_token=fixture`;
+        const cdn = 'https://sns-webpic.xhscdn.com/';
+        const html = notePage({ title: 'Post' }).replace('<div class="interact-container">', `
+          <video poster="${cdn}poster.jpg"><source src="${cdn}video.mp4"></video>
+          <time datetime="2026-12-01">Yesterday</time><span>IP属地：广东</span>
+          <div class="interact-container">`).replace('</body>', `
+          <div class="swiper-slide"><img src="${cdn}recommendation.jpg"></div></body>`);
+        const dom = new JSDOM(html, { url, runScripts: 'outside-only' });
+        const images = [cdn + 'first', cdn + 'second'];
+        const imageList = images.map(urlDefault => ({ urlDefault }));
+        dom.window.__INITIAL_STATE__ = { note: { noteDetailMap: { [id]: { note: { imageList } } } } };
+        const page = createPageMock(undefined);
+        page.evaluate.mockImplementation(script => dom.window.eval(script));
+        try {
+            const rows = await command.func(page, { 'note-id': url });
+            expect(rows.slice(6)).toEqual([
+                { field: 'images', value: images },
+                { field: 'has_video', value: true },
+                { field: 'video', value: cdn + 'video.mp4' },
+                { field: 'date', value: '2026-12-01' },
+                { field: 'location', value: '广东' },
+            ]);
+            expect(page.goto).toHaveBeenCalledExactlyOnceWith(url);
+            expect(page.evaluate).toHaveBeenCalledTimes(1);
+        } finally { dom.window.close(); }
+    });
+
+    it('keeps a poster-only video flag separate from a playable URL and ignores feed metadata', () => {
+        const html = notePage({ desc: 'IP属地：正文内容' }).replace('<div id="noteContainer">',
+            '<div id="noteContainer"><video poster="https://sns-webpic.xhscdn.com/poster"></video>')
+            .replace('</body>', '<div class="swiper-slide"><img src="https://sns-webpic.xhscdn.com/feed"></div><time datetime="2026-01-01"></time></body>');
+        const data = runExtract(html);
+        expect(data.hasVideo).toBe(true);
+        expect(data.media).toEqual([]);
+        expect(data.date).toBeFalsy();
+        expect(data.location).toBeFalsy();
+    });
+
+    it('rejects a different note before returning its metadata', async () => {
+        const page = createPageMock({ title: 'Other', author: 'Author', likes: '1', comments: '1', collects: '1',
+            pageUrl: 'https://www.xiaohongshu.com/explore/def456' });
+        await expect(command.func(page, {
+            'note-id': 'https://www.xiaohongshu.com/explore/abc123?xsec_token=fixture',
+        })).rejects.toMatchObject({ code: 'COMMAND_EXEC' });
+    });
 
     it('returns note content as field/value rows for signed full URLs', async () => {
         const page = createPageMock({
@@ -385,43 +433,6 @@ describe('xiaohongshu note', () => {
         expect(result.find((r) => r.field === 'tags')).toBeUndefined();
         expect(result).toHaveLength(6);
     });
-    it('appends images/video/date/location rows after the existing rows', async () => {
-        const page = createPageMock({
-            loginWall: false, notFound: false,
-            title: 'Media note', desc: 'Content', author: 'Author',
-            likes: '1', collects: '2', comments: '3', tags: ['#x'],
-            images: ['https://cdn.example/1.jpg', 'https://cdn.example/2.jpg'],
-            hasVideo: true, videoUrl: 'https://cdn.example/v.mp4', videoPoster: '',
-            date: '2026-12-01', location: '广东',
-        });
-        const result = (await command.func(page, {
-            'note-id': 'https://www.xiaohongshu.com/search_result/abc123?xsec_token=tok',
-        }));
-        expect(result.slice(0, 7).map((r) => r.field)).toEqual(
-            ['title', 'author', 'content', 'likes', 'collects', 'comments', 'tags'],
-        );
-        expect(result.find((r) => r.field === 'images').value)
-            .toBe('https://cdn.example/1.jpg, https://cdn.example/2.jpg');
-        expect(result.find((r) => r.field === 'video').value).toBe('https://cdn.example/v.mp4');
-        expect(result.find((r) => r.field === 'date').value).toBe('2026-12-01');
-        expect(result.find((r) => r.field === 'location').value).toBe('广东');
-    });
-    it('falls back to the video poster (then true) when no video URL is present', async () => {
-        const page = createPageMock({
-            loginWall: false, notFound: false,
-            title: 'Poster only', desc: 'Content', author: 'Author',
-            likes: '1', collects: '2', comments: '3', tags: [],
-            images: [], hasVideo: true, videoUrl: '', videoPoster: 'https://cdn.example/p.jpg',
-            date: '', location: '',
-        });
-        const result = (await command.func(page, {
-            'note-id': 'https://www.xiaohongshu.com/search_result/abc123?xsec_token=tok',
-        }));
-        expect(result.find((r) => r.field === 'video').value).toBe('https://cdn.example/p.jpg');
-        expect(result.find((r) => r.field === 'images')).toBeUndefined();
-        expect(result.find((r) => r.field === 'date')).toBeUndefined();
-        expect(result.find((r) => r.field === 'location')).toBeUndefined();
-    });
 });
 
 describe('NOTE_EXTRACT_JS', () => {
@@ -466,44 +477,5 @@ describe('NOTE_EXTRACT_JS', () => {
         expect(d.title).toBe('');
         expect(d.desc).toBe('');
         expect(d.author).toBe('作者');
-    });
-
-    it('extracts images, video, date and IP location from the detail panel (issue #2953)', () => {
-        const d = runExtract(`<!doctype html><html><body>
-          <div id="noteContainer">
-            <div class="swiper-slide"><img src="https://cdn.example/1.jpg"></div>
-            <div class="swiper-slide"><img src="https://cdn.example/2.jpg"></div>
-            <div class="swiper-slide"><img src="https://cdn.example/1.jpg"></div>
-            <video poster="https://cdn.example/poster.jpg"><source src="https://cdn.example/v.mp4"></video>
-            <div class="author-wrapper"><span class="username">作者</span></div>
-            <div id="detail-title">标题</div>
-            <div id="detail-desc">正文</div>
-            <span class="date" datetime="2026-12-01">2026-12-01 广东</span>
-            <span>IP属地：广东</span>
-            <div class="interact-container">
-              <span class="like-wrapper"><span class="count">10</span></span>
-              <span class="collect-wrapper"><span class="count">1</span></span>
-              <span class="chat-wrapper"><span class="count">15</span></span>
-            </div>
-          </div>
-          <div class="feeds-container">
-            <section class="note-item"><div class="swiper-slide"><img src="https://cdn.example/feed.jpg"></div></section>
-          </div>
-        </body></html>`);
-        expect(d.images).toEqual(['https://cdn.example/1.jpg', 'https://cdn.example/2.jpg']);
-        expect(d.hasVideo).toBe(true);
-        expect(d.videoUrl).toBe('https://cdn.example/v.mp4');
-        expect(d.videoPoster).toBe('https://cdn.example/poster.jpg');
-        expect(d.date).toBe('2026-12-01');
-        expect(d.location).toBe('广东');
-    });
-
-    it('reports no media fields for a plain text note', () => {
-        const d = runExtract(notePage({ title: '纯文本' }));
-        expect(d.images).toEqual([]);
-        expect(d.hasVideo).toBe(false);
-        expect(d.videoUrl).toBe('');
-        expect(d.date).toBe('');
-        expect(d.location).toBe('');
     });
 });
