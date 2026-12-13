@@ -7,12 +7,15 @@
  * 3. Captures the response matching the URL pattern
  * 4. Auto-cleans up interception in finally block
  * 5. Returns the captured data (optionally sub-selected)
+ *
+ * The IIFE resolves to `{ ok: true, data }` or `{ ok: false, error, hint }`;
+ * failures are thrown here so they never reach later steps as data.
  */
 
 import type { IPage } from '../../types.js';
 import { render } from '../template.js';
 import { generateTapInterceptorJs } from '../../interceptor.js';
-import { CliError } from '../../errors.js';
+import { ArgumentError, CliError, CommandExecutionError } from '../../errors.js';
 
 interface TapParams {
   store?: string;
@@ -39,7 +42,10 @@ export async function stepTap(
   const framework = cfg.framework ?? null;
   const actionArgs: unknown[] = cfg.args ?? [];
 
-  if (!storeName || !actionName) throw new CliError('TAP_MISSING_PARAMS', 'tap: store and action are required');
+  if (!storeName || !actionName || !capturePattern) throw new CliError('TAP_MISSING_PARAMS', 'tap: store, action and capture are required');
+  if (!Number.isFinite(timeout) || timeout <= 0 || timeout * 1000 > 2_147_483_647) {
+    throw new ArgumentError('tap: timeout must be a positive number of seconds within the timer range.');
+  }
 
   // Build select chain for the captured response
   const selectChain = selectPath
@@ -88,9 +94,9 @@ export async function stepTap(
           } catch {}
         }
 
-        if (!store) return { error: 'Store not found: ' + storeName, hint: 'Page may not be fully loaded or store name may be incorrect' };
+        if (!store) return { ok: false, error: 'Store not found: ' + storeName, hint: 'Page may not be fully loaded or store name may be incorrect' };
         if (typeof store[${JSON.stringify(actionName)}] !== 'function') {
-          return { error: 'Action not found: ' + ${JSON.stringify(actionName)} + ' on store ' + storeName,
+          return { ok: false, error: 'Action not found: ' + ${JSON.stringify(actionName)} + ' on store ' + storeName,
             hint: 'Available: ' + Object.keys(store).filter(k => typeof store[k] === 'function' && !k.startsWith('$') && !k.startsWith('_')).join(', ') };
         }
 
@@ -98,19 +104,29 @@ export async function stepTap(
         await ${actionCall};
 
         // ── 4. Wait for network response ──
-        if (!${tap.capturedVar}) {
-          const timeoutPromise = new Promise(r => setTimeout(r, ${timeout} * 1000));
-          await Promise.race([${tap.promiseVar}, timeoutPromise]);
+        if (${tap.capturedVar} === undefined) {
+          let timer;
+          const timeoutPromise = new Promise(r => { timer = setTimeout(r, ${timeout} * 1000); });
+          try { await Promise.race([${tap.promiseVar}, timeoutPromise]); }
+          finally { clearTimeout(timer); }
         }
       } finally {
         // ── 5. Always restore originals ──
         ${tap.restorePatch}
       }
 
-      if (!${tap.capturedVar}) return { error: 'No matching response captured for pattern: ' + capturePattern };
-      return ${tap.capturedVar}${selectChain} ?? ${tap.capturedVar};
+      if (${tap.capturedVar} === undefined) return { ok: false, error: 'No matching response captured for pattern: ' + capturePattern,
+        hint: 'Check the response URL pattern and the page session.' };
+      const data = ${tap.capturedVar}${selectChain};
+      if (data === undefined) return { ok: false, error: 'Missing response field: ' + ${JSON.stringify(selectPath)},
+        hint: 'Check the tap select path against the current response.' };
+      return { ok: true, data };
     }
   `;
 
-  return page!.evaluate(js);
+  const result = await page!.evaluate(js) as { ok: boolean; data?: unknown; error?: string; hint?: string };
+  if (!result?.ok) {
+    throw new CommandExecutionError(`tap: ${result?.error ?? 'store action returned no result'}`, result?.hint);
+  }
+  return result.data;
 }

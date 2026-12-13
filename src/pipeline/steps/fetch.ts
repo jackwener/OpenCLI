@@ -2,12 +2,15 @@
  * Pipeline step: fetch — HTTP API requests.
  */
 
+import { DEFAULT_BROWSER_FETCH_TIMEOUT_MS } from '../../constants.js';
 import { ArgumentError, CliError, getErrorMessage } from '../../errors.js';
 import { log } from '../../logger.js';
 import type { IPage } from '../../types.js';
-import { render, type RenderContext } from '../template.js';
+import { referencesRow, render, type RenderContext } from '../template.js';
 
 import { isRecord, mapConcurrent } from '../../utils.js';
+
+const DEFAULT_FETCH_TIMEOUT_MS = 30_000;
 
 interface FetchRequest {
   url: string;
@@ -43,7 +46,10 @@ function prepareRequest(
   let url = String(render(urlTemplate, ctx));
   if (Object.keys(renderedParams).length > 0) {
     const qs = new URLSearchParams(renderedParams).toString();
-    url = `${url}${url.includes('?') ? '&' : '?'}${qs}`;
+    const fragmentAt = url.indexOf('#');
+    const base = fragmentAt < 0 ? url : url.slice(0, fragmentAt);
+    const fragment = fragmentAt < 0 ? '' : url.slice(fragmentAt);
+    url = `${base}${base.includes('?') ? '&' : '?'}${qs}${fragment}`;
   }
 
   const request: FetchRequest = { url, method, headers: renderedHeaders };
@@ -65,17 +71,25 @@ function prepareRequest(
 }
 
 /** Single URL fetch helper. Browser fetchJson accepts JSON values, Node accepts bytes. */
-async function fetchSingle(page: IPage | null, request: FetchRequest): Promise<unknown> {
+async function fetchSingle(page: IPage | null, request: FetchRequest, timeoutMs?: number): Promise<unknown> {
   const { url, method, headers, body } = request;
   if (page === null) {
-    const resp = await fetch(url, { method, headers, ...(body !== undefined ? { body } : {}) });
-    if (!resp.ok) {
-      throw new CliError('FETCH_ERROR', `HTTP ${resp.status} ${resp.statusText} from ${url}`);
+    const signal = AbortSignal.timeout(timeoutMs ?? DEFAULT_FETCH_TIMEOUT_MS);
+    try {
+      const resp = await fetch(url, { method, headers, ...(body !== undefined ? { body } : {}), signal });
+      if (!resp.ok) {
+        await resp.body?.cancel().catch(() => {});
+        throw new CliError('FETCH_ERROR', `HTTP ${resp.status} ${resp.statusText} from ${url}`);
+      }
+      return await resp.json();
+    } catch (error) {
+      if (!signal.aborted) throw error;
+      throw new CliError('FETCH_ERROR', 'Fetch timed out before the response completed.',
+        'Check the endpoint or increase the fetch step timeout in seconds.');
     }
-    return resp.json();
   }
 
-  return page.fetchJson(url, { method, headers, ...(body !== undefined ? { body: JSON.parse(body) } : {}) });
+  return page.fetchJson(url, { method, headers, ...(timeoutMs !== undefined ? { timeoutMs } : {}), ...(body !== undefined ? { body: JSON.parse(body) } : {}) });
 }
 
 /**
@@ -84,7 +98,7 @@ async function fetchSingle(page: IPage | null, request: FetchRequest): Promise<u
  * inside the V8 engine and returning results as one JSON array.
  */
 async function fetchBatchInBrowser(
-  page: IPage, requests: FetchRequest[], concurrency: number,
+  page: IPage, requests: FetchRequest[], concurrency: number, timeoutMs = DEFAULT_BROWSER_FETCH_TIMEOUT_MS,
 ): Promise<unknown[]> {
   return (await page.evaluate(`
     async () => {
@@ -100,7 +114,7 @@ async function fetchBatchInBrowser(
           const { url, method, headers, body } = requests[i];
           try {
             const resp = await fetch(url, {
-              method, headers, credentials: "include",
+              method, headers, credentials: "include", signal: AbortSignal.timeout(${timeoutMs}),
               ...(body !== undefined ? { body } : {}),
             });
             if (!resp.ok) {
@@ -136,9 +150,17 @@ export async function stepFetch(page: IPage | null, params: unknown, data: unkno
     throw new ArgumentError('Fetch forEach requires array data from the preceding step.');
   }
 
+  let timeoutMs: number | undefined;
+  if (paramObject.timeout !== undefined) {
+    const seconds = paramObject.timeout;
+    if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds <= 0 || seconds * 1000 > 2_147_483_647) {
+      throw new ArgumentError('Fetch timeout must be a positive number of seconds within the timer range.');
+    }
+    timeoutMs = Math.ceil(seconds * 1000);
+  }
+
   // Explicit batching also supports fixed endpoints with per-item JSON bodies.
-  const forEach = paramObject.forEach ?? urlTemplate.includes('item');
-  if (Array.isArray(data) && forEach) {
+  if (Array.isArray(data) && (paramObject.forEach ?? referencesRow(urlTemplate))) {
     const concurrency = typeof paramObject.concurrency === 'number' ? paramObject.concurrency : 5;
     if (!Number.isInteger(concurrency) || concurrency < 1) {
       throw new ArgumentError(`Concurrency limit must be a positive integer. Received: "${String(concurrency)}"`);
@@ -150,7 +172,7 @@ export async function stepFetch(page: IPage | null, params: unknown, data: unkno
 
     // BATCH IPC: if browser is available, batch all fetches into a single evaluate() call
     if (page !== null) {
-      const results = await fetchBatchInBrowser(page, requests, concurrency);
+      const results = await fetchBatchInBrowser(page, requests, concurrency, timeoutMs);
       for (let i = 0; i < results.length; i++) {
         const r = results[i];
         if (r && typeof r === 'object' && 'error' in r) {
@@ -163,7 +185,7 @@ export async function stepFetch(page: IPage | null, params: unknown, data: unkno
     // Non-browser: use concurrent pool (already optimized)
     return mapConcurrent(requests, concurrency, async (request) => {
       try {
-        return await fetchSingle(null, request);
+        return await fetchSingle(null, request, timeoutMs);
       } catch (error) {
         const message = getErrorMessage(error);
         log.warn(`Batch fetch failed for ${request.url}: ${message}`);
@@ -171,5 +193,5 @@ export async function stepFetch(page: IPage | null, params: unknown, data: unkno
       }
     });
   }
-  return fetchSingle(page, prepareRequest(urlTemplate, method, paramObject, { args, data }));
+  return fetchSingle(page, prepareRequest(urlTemplate, method, paramObject, { args, data }), timeoutMs);
 }
