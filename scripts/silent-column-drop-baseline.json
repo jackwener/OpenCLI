@@ -465,19 +465,6 @@
     ]
   },
   {
-    "command": "jd/item",
-    "file": "clis/jd/item.js",
-    "missing": [
-      "hasProductMarker",
-      "hasSecurityChallenge",
-      "href",
-      "isLoginPage",
-      "isProductPage",
-      "looksBlocked",
-      "onExpectedItemUrl"
-    ]
-  },
-  {
     "command": "jianyu/search",
     "file": "clis/jianyu/search.js",
     "missing": [
@@ -499,14 +486,6 @@
       "detail_reason",
       "notice_id",
       "source_id"
-    ]
-  },
-  {
-    "command": "jike/notifications",
-    "file": "clis/jike/notifications.js",
-    "missing": [
-      "actionType",
-      "fromUser"
     ]
   },
   {
@@ -603,15 +582,6 @@
     "file": "clis/twitter/bookmarks.js",
     "missing": [
       "name"
-    ]
-  },
-  {
-    "command": "twitter/list-remove",
-    "file": "clis/twitter/list-remove.js",
-    "missing": [
-      "method",
-      "ts",
-      "url"
     ]
   },
   {
@@ -759,14 +729,6 @@
       "seller_score",
       "seller_url",
       "status"
-    ]
-  },
-  {
-    "command": "xianyu/search",
-    "file": "clis/xianyu/search.js",
-    "missing": [
-      "extra",
-      "original_price"
     ]
   },
   {

@@ -219,13 +219,11 @@ export function generateStealthJs(): string {
         _disguise(_PatchedFunction, 'Function');
         try { window.Function = _PatchedFunction; } catch {}
 
-        // Patch eval to strip debugger
-        const _origEval = window.eval;
-        const _patchedEval = function(code) {
-          return _origEval.call(this, _cleanDebugger(code));
-        };
-        _disguise(_patchedEval, 'eval');
-        try { window.eval = _patchedEval; } catch {}
+        // NOTE: window.eval is intentionally NOT patched. Replacing the global
+        // eval with a wrapper turns every direct eval(code) in page scripts into
+        // an indirect eval, which runs in global scope and breaks access to the
+        // caller's lexical bindings (e.g. CJS/UMD loaders using local exports).
+        // The Function patch above already strips debugger where it matters.
       } catch {}
 
       // 9. Console method fingerprinting defense
