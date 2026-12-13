@@ -60,8 +60,8 @@ For desktop use, start with **OpenCLIApp**. It bundles the OpenCLI runtime,
 keeps the managed `opencli` command installed, and gives you a system tray UI
 for setup, diagnostics, updates, browser-login keepalive, and Web → Markdown.
 
-**Option A — OpenCLIApp (open source in [`app/`](./app), recommended for macOS / Windows):**
-Download the latest app from <https://opencli.info/download> (or build from source in [`app/`](./app)), install it, then
+**Option A — OpenCLIApp (open source in [`app/`](https://github.com/jackwener/OpenCLI/tree/main/app), recommended for macOS / Windows):**
+Download the latest app from <https://opencli.info/download> (or build from source in [`app/`](https://github.com/jackwener/OpenCLI/tree/main/app)), install it, then
 open the app once to complete the guided setup for the `opencli` command,
 Browser Bridge (Chrome, Edge, Brave, Arc, Chromium), and agent skills.
 
@@ -264,7 +264,7 @@ When the site you need is not yet covered, use the `opencli-adapter-author` skil
 | **huodongxing** | `events` |
 | **midjourney** | `login` `whoami` `settings` `quota` `generate` `describe` `history` `status` `action` `download` |
 
-Curated highlights — **[→ see all 100+ supported sites & commands](./docs/adapters/index.md)** (douyin / weibo / spotify / 1688 / quark / nowcoder / google-scholar / hupu / xianyu / weread / weread-official / xiaoyuzhou / Chess.com / and more).
+Curated highlights — **[→ see all 100+ supported sites & commands](https://github.com/jackwener/OpenCLI/blob/main/docs/adapters/index.md)** (douyin / weibo / spotify / 1688 / quark / nowcoder / google-scholar / hupu / xianyu / weread / weread-official / xiaoyuzhou / Chess.com / and more).
 
 ## Download Support
 
@@ -341,7 +341,7 @@ See [Plugins Guide](./docs/guide/plugins.md) for creating your own plugin.
 
 ## Testing
 
-See **[TESTING.md](./TESTING.md)** for how to run and write tests.
+See **[TESTING.md](https://github.com/jackwener/OpenCLI/blob/main/TESTING.md)** for how to run and write tests.
 
 ## Troubleshooting
 

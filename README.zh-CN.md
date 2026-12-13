@@ -61,8 +61,8 @@ adapter 开发入口统一为 `adapter init|check|test`；`state --diagnostics` 
 OpenCLI runtime，帮你安装 / 修复受管理的 `opencli` 命令，并提供系统托盘
 UI 来做环境诊断、更新、浏览器登录态保活和网页转 Markdown。
 
-**方式 A — OpenCLIApp（已在 [`app/`](./app) 开源，macOS / Windows 推荐）：**
-从 <https://opencli.info/download> 下载最新版 App（或在 [`app/`](./app) 从源码构建），安装后打开一次，通过引导完成 `opencli` 命令、Browser Bridge（支持 Chrome / Edge / Brave / Arc / Chromium）与 Agent Skills 的配置。
+**方式 A — OpenCLIApp（已在 [`app/`](https://github.com/jackwener/OpenCLI/tree/main/app) 开源，macOS / Windows 推荐）：**
+从 <https://opencli.info/download> 下载最新版 App（或在 [`app/`](https://github.com/jackwener/OpenCLI/tree/main/app) 从源码构建），安装后打开一次，通过引导完成 `opencli` 命令、Browser Bridge（支持 Chrome / Edge / Brave / Arc / Chromium）与 Agent Skills 的配置。
 
 **方式 B — npm 全局安装（纯 CLI / CI / 服务器）：**
 通过 npm 安装时，OpenCLI 要求 **Node.js >= 20.18.1**。
@@ -227,7 +227,7 @@ Browser Bridge daemon 与扩展的通信端口固定为 `localhost:19825`，不�
 | **huodongxing** | `events` |
 | **midjourney** | `login` `whoami` `settings` `quota` `generate` `describe` `history` `status` `action` `download` |
 
-精选清单 — **[→ 查看全部 100+ 站点和命令](./docs/adapters/index.md)**（小红书 / B站 / 知乎 / Twitter / Reddit / 抖音 / 微博 / 微信读书 / 小宇宙 / 1688 / 夸克 / Spotify / 牛客 / arxiv / Chess.com / Bilibili / 等）。
+精选清单 — **[→ 查看全部 100+ 站点和命令](https://github.com/jackwener/OpenCLI/blob/main/docs/adapters/index.md)**（小红书 / B站 / 知乎 / Twitter / Reddit / 抖音 / 微博 / 微信读书 / 小宇宙 / 1688 / 夸克 / Spotify / 牛客 / arxiv / Chess.com / Bilibili / 等）。
 
 ## 下载支持
 
