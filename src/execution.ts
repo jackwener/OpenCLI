@@ -32,7 +32,8 @@ import { shouldUseBrowserSession } from './capabilityRouting.js';
 import { getBrowserFactory, browserSession, runWithTimeout, DEFAULT_BROWSER_COMMAND_TIMEOUT, type BrowserWindowMode } from './runtime.js';
 import { profileRouteParams, resolveProfileSelection } from './browser/profile.js';
 import { SLOT_WAIT_DEFAULT_MS, MAX_SLOT_DELAY_MS, parseSlotPolicy, type SlotPolicy } from './site-slots.js';
-import { acquireSiteSlot, clearDaemonRunContext, generateRunId, isUnknownOutcomeError, releaseSiteSessionLease, setDaemonCommandTimeoutSeconds, setDaemonRunContext } from './browser/daemon-client.js';
+import { isUnknownOutcomeError, shouldPreservePage } from './browser/errors.js';
+import { acquireSiteSlot, clearDaemonRunContext, generateRunId, releaseSiteSessionLease, setDaemonCommandTimeoutSeconds, setDaemonRunContext } from './browser/daemon-client.js';
 import { emitHook, type HookContext } from './hooks.js';
 import { log } from './logger.js';
 import { ObservationSession, exportObservationSession, type ObservationExportResult, type ObservationExportStatus } from './observation/index.js';
@@ -416,10 +417,11 @@ export async function executeCommand(
               exportTraceArtifact(observation, 'failure', err, opts.onTraceExport);
             }
           }
-          // Release the tab lease on failure too — without this, the lease lingers
-          // until the extension's idle timer fires (unreliable on Windows where
-          // MV3 service workers may be suspended before setTimeout triggers).
-          if (!keepTab) await page.closeWindow?.().catch(() => {});
+          // Only the session owner may close the page. An elapsed CLI timeout
+          // does not cancel the adapter or resolve an outstanding browser action.
+          if (!keepTab && commandSettled && !shouldPreservePage(err)) {
+            await page.closeWindow?.().catch(() => {});
+          }
           throw err;
         }
       }, { session, ...profileRouting, windowMode, surface: 'adapter', siteSession });

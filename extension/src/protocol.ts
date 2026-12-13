@@ -127,6 +127,8 @@ export interface Result {
   /** Error message on failure */
   error?: string;
   /** Stable machine-readable error code on failure */
+  /** command_expired precedes dispatch. evaluation_failed denotes a page exception
+   * whose message must never be interpreted as a transport retry signal. */
   errorCode?: string;
   /** Optional recovery hint for agent-facing CLI output */
   errorHint?: string;

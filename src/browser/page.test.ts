@@ -19,6 +19,9 @@ vi.mock('../logger.js', () => ({
 }));
 
 import { Page } from './page.js';
+import { stepFetch } from '../pipeline/steps/fetch.js';
+import { stepTap } from '../pipeline/steps/tap.js';
+import { stepEvaluate } from '../pipeline/steps/browser.js';
 
 describe('Page.getCurrentUrl', () => {
   beforeEach(() => {
@@ -629,5 +632,20 @@ describe('daemon-backed native input visibility', () => {
     const page = new Page('unavailable-session');
     await expect(page.nativeKeyPress('Enter')).rejects.toMatchObject({ code: 'COMMAND_EXEC' });
     expect(sendCommandMock.mock.calls.some(([action]) => action === 'cdp')).toBe(false);
+  });
+});
+
+describe('browser dispatch count', () => {
+  it.each(['post', 'batch', 'tap', 'script'])('does not repeat %s after document invalidation', async kind => {
+    const page = new Page('test');
+    const error = Object.assign(new Error('Inspected target navigated or closed'), { code: 'target_navigated' });
+    sendCommandMock.mockReset().mockRejectedValue(error);
+    const invoke = () => {
+      if (kind === 'tap') return stepTap(page, { store: 'feed', action: 'load', capture: '/list' }, null, {});
+      if (kind === 'script') return stepEvaluate(page, 'doWork()', null, {});
+      return stepFetch(page, { method: 'POST', url: '/api', forEach: kind === 'batch', body: { a: 1 } }, [1, 2], {});
+    };
+    await expect(invoke()).rejects.toThrow();
+    expect(sendCommandMock).toHaveBeenCalledTimes(1);
   });
 });

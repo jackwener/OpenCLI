@@ -1517,7 +1517,8 @@ describe('background tab isolation', () => {
     ['cancelled during redirect', 1, false],
     ['different document', 1, false],
     ['lease replaced', 1, false],
-    ['deadline expired', 1, false],
+    ['deadline expired', 0, false],
+    ['pending navigation', 0, false],
     ['target changed', 1, false],
     ['target lost during recovery', 2, false],
     ['page closed', 1, false],
@@ -1530,6 +1531,7 @@ describe('background tab isolation', () => {
     const key = browserKey('test');
     mod.__test__.setSession(key, { windowId: 1, owned: true, preferredTabId: 1 });
     let evaluations = 0;
+    if (scenario === 'pending navigation') Object.assign(tabs[0], { pendingUrl: 'https://next.example' });
     chrome.debugger.sendCommand = vi.fn(async (target, method, params) => {
       if (method !== 'Runtime.evaluate' || params.expression !== 'document.readyState') return {};
       expect(target).toEqual({ tabId: 1 });
@@ -1561,9 +1563,27 @@ describe('background tab isolation', () => {
     expect(evaluations).toBe(attempts);
     expect(result.ok).toBe(ok);
     if (ok) expect(result).toMatchObject({ page: 'target-1', data: 'complete' });
+    else if (scenario === 'deadline expired') expect(result.errorCode).toBe('command_expired');
+    else if (scenario === 'pending navigation') expect(result.errorCode).toBe('stale_page');
     else if (scenario !== 'unrelated detach message') expect(result.errorCode).toBe('detached_mid_command');
     expect(update).not.toHaveBeenCalled();
     expect(create).not.toHaveBeenCalled();
+  });
+
+  it('keeps a page exception distinct from a debugger attach failure', async () => {
+    const { chrome } = createChromeMock();
+    vi.stubGlobal('chrome', chrome);
+    const mod = await import('./background');
+    const key = browserKey('test');
+    mod.__test__.setSession(key, { windowId: 1, owned: true, preferredTabId: 1 });
+    chrome.debugger.sendCommand = vi.fn(async (_, method, params) => {
+      if (method === 'Runtime.evaluate' && params.expression === 'doWork()') {
+        return { exceptionDetails: { text: 'attach failed: document action' } };
+      }
+      return {};
+    });
+    const result = await mod.__test__.handleExec({ id: 'eval', action: 'exec', code: 'doWork()', page: 'target-1' }, key);
+    expect(result).toMatchObject({ ok: false, errorCode: 'evaluation_failed', error: 'attach failed: document action' });
   });
 
   it('can execute concurrently on two pages in the same session', async () => {

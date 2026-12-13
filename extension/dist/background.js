@@ -185,6 +185,15 @@ async function sendDebuggerCommand(target, method, params, timeoutMs = CDP_COMMA
       const request = params === void 0 ? chrome.debugger.sendCommand(target, method) : chrome.debugger.sendCommand(target, method, params);
       request.then(resolve, reject);
     });
+  } catch (error) {
+    if (method === "Runtime.evaluate" && error instanceof Error && /Execution context was destroyed/i.test(error.message)) {
+      throw new CommandFailure(
+        "command_result_unknown",
+        "The execution context was destroyed during evaluation.",
+        "Verify the result on the page before trying again."
+      );
+    }
+    throw error;
   } finally {
     if (timer !== void 0) clearTimeout(timer);
     if (interrupted) signal?.removeEventListener("abort", interrupted);
@@ -277,20 +286,27 @@ async function ensureAttached(tabId, aggressiveRetry = false) {
     }
   }
 }
+function remainingBudget(expiresAt) {
+  const remaining = expiresAt - Date.now();
+  if (remaining <= 0) throw new CommandFailure("command_expired", "Command expired before dispatch.");
+  return remaining;
+}
 async function evaluate(tabId, expression, aggressiveRetry = false, timeoutMs = CDP_COMMAND_TIMEOUT_MS) {
   try {
+    const expiresAt = Date.now() + timeoutMs;
     await ensureAttached(tabId, aggressiveRetry);
     const result = await sendDebuggerCommand({ tabId }, "Runtime.evaluate", {
       expression,
       returnByValue: true,
       awaitPromise: true
-    }, timeoutMs);
+    }, remainingBudget(expiresAt));
     if (result.exceptionDetails) {
       const errMsg = result.exceptionDetails.exception?.description || result.exceptionDetails.text || "Eval error";
-      throw new Error(errMsg);
+      throw new CommandFailure("evaluation_failed", errMsg);
     }
     return result.result?.value;
   } catch (e) {
+    if (e instanceof CommandFailure) throw e;
     const msg = e instanceof Error ? e.message : String(e);
     if (msg.includes("Detached") || msg.includes("Debugger is not attached") || msg.includes("Target closed")) {
       attached.delete(tabId);
@@ -548,9 +564,10 @@ async function resolveFrameTargetId(tabId, frameId, targetUrl) {
   throw new Error(`No iframe target found for frame ${frameId}${targetUrl ? ` (${targetUrl})` : ""}. Candidates: ${candidates || "none"}`);
 }
 async function sendCommandInFrameTarget(tabId, frameId, method, params = {}, aggressiveRetry = false, timeoutMs = CDP_COMMAND_TIMEOUT_MS, targetUrl) {
+  const expiresAt = Date.now() + timeoutMs;
   const targetId = await ensureFrameTarget(tabId, frameId, aggressiveRetry, targetUrl);
   const target = { targetId };
-  return sendDebuggerCommand(target, method, params, timeoutMs);
+  return sendDebuggerCommand(target, method, params, remainingBudget(expiresAt));
 }
 async function insertText(tabId, text) {
   await ensureAttached(tabId);
@@ -595,8 +612,9 @@ async function getFrameTree(tabId) {
   return sendDebuggerCommand({ tabId }, "Page.getFrameTree");
 }
 async function evaluateInFrame(tabId, expression, frameId, aggressiveRetry = false, timeoutMs = CDP_COMMAND_TIMEOUT_MS) {
+  const expiresAt = Date.now() + timeoutMs;
   await ensureAttached(tabId, aggressiveRetry);
-  await sendDebuggerCommand({ tabId }, "Runtime.enable").catch(() => {
+  await sendDebuggerCommand({ tabId }, "Runtime.enable", void 0, remainingBudget(expiresAt)).catch(() => {
   });
   const contexts = tabFrameContexts.get(tabId);
   const contextId = contexts?.get(frameId);
@@ -607,29 +625,30 @@ async function evaluateInFrame(tabId, expression, frameId, aggressiveRetry = fal
         contextId,
         returnByValue: true,
         awaitPromise: true
-      }, timeoutMs);
+      }, remainingBudget(expiresAt));
       if (result2.exceptionDetails) {
         const errMsg = result2.exceptionDetails.exception?.description || result2.exceptionDetails.text || "Eval error";
-        throw new Error(errMsg);
+        throw new CommandFailure("evaluation_failed", errMsg);
       }
       return result2.result?.value;
     } catch (err) {
+      if (err instanceof CommandFailure) throw err;
       const msg = String(err?.message || err);
-      if (!/Cannot find context|context with specified id|Execution context was destroyed/i.test(msg)) {
+      if (!/Cannot find context with specified id/i.test(msg)) {
         throw err;
       }
       contexts?.delete(frameId);
     }
   }
-  await sendCommandInFrameTarget(tabId, frameId, "Runtime.enable", {}, aggressiveRetry, timeoutMs).catch(() => void 0);
+  await sendCommandInFrameTarget(tabId, frameId, "Runtime.enable", {}, aggressiveRetry, remainingBudget(expiresAt)).catch(() => void 0);
   const result = await sendCommandInFrameTarget(tabId, frameId, "Runtime.evaluate", {
     expression,
     returnByValue: true,
     awaitPromise: true
-  }, aggressiveRetry, timeoutMs);
+  }, aggressiveRetry, remainingBudget(expiresAt));
   if (result.exceptionDetails) {
     const errMsg = result.exceptionDetails.exception?.description || result.exceptionDetails.text || "Eval error";
-    throw new Error(errMsg);
+    throw new CommandFailure("evaluation_failed", errMsg);
   }
   return result.result?.value;
 }
@@ -2075,6 +2094,9 @@ async function fetchDaemonVersion() {
   }
 }
 async function handleCommand(cmd) {
+  if (cmd.deadlineAt != null && cmd.deadlineAt > 0 && cmd.deadlineAt <= Date.now()) {
+    return errorResult(cmd.id, new CommandFailure("command_expired", "Command expired before dispatch."));
+  }
   if (cmd.action === "chrome-describe" || cmd.action === "chrome-call") {
     try {
       if (cmd.action === "chrome-describe") return { id: cmd.id, ok: true, data: await describeChrome(cmd.chromeMethod) };
@@ -2363,7 +2385,9 @@ async function listAutomationWebTabs(leaseKey) {
 }
 function commandCdpTimeoutMs(cmd) {
   if (typeof cmd.deadlineAt === "number" && cmd.deadlineAt > 0) {
-    return Math.max(1e4, cmd.deadlineAt - Date.now() - 5e3);
+    const remaining = cmd.deadlineAt - Date.now();
+    if (remaining <= 0) throw new CommandFailure("command_expired", "Command expired before dispatch.");
+    return Math.max(1, remaining - Math.min(5e3, Math.floor(remaining / 5)));
   }
   if (typeof cmd.timeout === "number" && cmd.timeout > 0) {
     return Math.max(1e4, cmd.timeout * 1e3 - 5e3);
@@ -2394,7 +2418,7 @@ async function settleAfterNavigation(cmd, leaseKey, tabId, code) {
     return true;
   };
   const initial = await chrome.tabs.get(tabId);
-  if (!matchesLease(initial)) throw new CommandFailure("stale_page", "Navigation target is no longer available.");
+  if (!matchesLease(initial) || initial.pendingUrl) throw new CommandFailure("stale_page", "Navigation target is no longer available.");
   const url = initial.url;
   const run = () => evaluateAsync(tabId, code, getSurfaceFromKey(leaseKey) === "browser", commandCdpTimeoutMs(cmd));
   let cancellation;

@@ -123,6 +123,13 @@ Interactive grouping is optional. The profile preference `opencli_browser_tab_gr
 
 Browser Bridge creates new owned background windows minimized on macOS. Chromium ignores minimization when `focused: false` is present, so that creation path omits focus and bounds. Reused containers and user-bound windows keep their state on background requests.
 
+Browser commands use one absolute deadline across queueing and attachment.
+Only typed pre-dispatch failures authorize a new transport attempt. Page exceptions
+carry `evaluation_failed` even if the message resembles a debugger error. Pipeline
+step retries apply only to `wait` and `snapshot`. Scripts, store actions and
+non-GET/HEAD browser fetches use `evaluateOnce`. Interrupted actions and open
+dialogs preserve the page for verification.
+
 ### Direct CDP mode
 
 Site adapters use `OPENCLI_CDP_ENDPOINT` to talk directly to a Chrome debugging endpoint.

@@ -6,6 +6,7 @@ import { requestTarget } from '../../observation/redaction.js';
 import { DEFAULT_BROWSER_FETCH_TIMEOUT_MS, DEFAULT_FETCH_TIMEOUT_MS } from '../../constants.js';
 import { ArgumentError, CliError, getErrorMessage } from '../../errors.js';
 import { log } from '../../logger.js';
+import { evaluateOnce } from '../../browser/utils.js';
 import type { IPage } from '../../types.js';
 import { referencesRow, render, type RenderContext } from '../template.js';
 
@@ -103,7 +104,8 @@ async function fetchSingle(page: IPage | null, request: FetchRequest, timeoutMs?
 async function fetchBatchInBrowser(
   page: IPage, requests: FetchRequest[], concurrency: number, timeoutMs = DEFAULT_BROWSER_FETCH_TIMEOUT_MS,
 ): Promise<unknown[]> {
-  const results = await page.evaluate<Array<{ value: unknown } | { error: string; http?: boolean }>>(`
+  type BatchEntry = { value: unknown } | { error: string; http?: boolean };
+  const source = `
     async () => {
       const requests = JSON.parse(${JSON.stringify(JSON.stringify(requests))});
       const concurrency = ${concurrency};
@@ -137,7 +139,10 @@ async function fetchBatchInBrowser(
       await Promise.all(workers);
       return results;
     }
-  `);
+  `;
+  const results = ['GET', 'HEAD'].includes(requests[0].method)
+    ? await page.evaluate<BatchEntry[]>(source)
+    : await evaluateOnce<BatchEntry[]>(page, source);
   return results.map((entry, index) => {
     if ('value' in entry) return entry.value;
     const target = requestTarget(requests[index].url);

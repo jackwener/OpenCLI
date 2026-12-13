@@ -1365,6 +1365,9 @@ async function fetchDaemonVersion(): Promise<string | null> {
 // ─── Command dispatcher ─────────────────────────────────────────────
 
 async function handleCommand(cmd: Command): Promise<Result> {
+  if (cmd.deadlineAt != null && cmd.deadlineAt > 0 && cmd.deadlineAt <= Date.now()) {
+    return errorResult(cmd.id, new CommandFailure('command_expired', 'Command expired before dispatch.'));
+  }
   // Native browser resources do not belong to a page session or idle timer.
   if (cmd.action === 'chrome-describe' || cmd.action === 'chrome-call') {
     try {
@@ -1727,7 +1730,10 @@ async function listAutomationWebTabs(leaseKey: string): Promise<chrome.tabs.Tab[
  */
 function commandCdpTimeoutMs(cmd: Command): number | undefined {
   if (typeof cmd.deadlineAt === 'number' && cmd.deadlineAt > 0) {
-    return Math.max(10_000, cmd.deadlineAt - Date.now() - 5_000);
+    const remaining = cmd.deadlineAt - Date.now();
+    if (remaining <= 0) throw new CommandFailure('command_expired', 'Command expired before dispatch.');
+    // Reserve reply time without extending a short absolute deadline.
+    return Math.max(1, remaining - Math.min(5_000, Math.floor(remaining / 5)));
   }
   if (typeof cmd.timeout === 'number' && cmd.timeout > 0) {
     return Math.max(10_000, cmd.timeout * 1000 - 5_000);
@@ -1774,7 +1780,7 @@ async function settleAfterNavigation(cmd: Command, leaseKey: string, tabId: numb
     return true;
   };
   const initial = await chrome.tabs.get(tabId);
-  if (!matchesLease(initial)) throw new CommandFailure('stale_page', 'Navigation target is no longer available.');
+  if (!matchesLease(initial) || initial.pendingUrl) throw new CommandFailure('stale_page', 'Navigation target is no longer available.');
   const url = initial.url;
   const run = () => executor.evaluateAsync(tabId, code, getSurfaceFromKey(leaseKey) === 'browser', commandCdpTimeoutMs(cmd));
   let cancellation: Result | undefined;
