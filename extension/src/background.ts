@@ -1806,11 +1806,64 @@ function errorResult(id: string, err: unknown): Result {
   return { id, ok: false, error: message, ...(errorCode ? { errorCode } : {}) };
 }
 
+// Recheck the live debugger target instead of the identity cache. Never fall
+// back to another tab or create a lease while recovering a detached setup.
+async function settleAfterNavigation(cmd: Command, leaseKey: string, tabId: number, code: string): Promise<Result> {
+  const session = automationSessions.get(leaseKey);
+  const matchesLease = (tab: chrome.tabs.Tab) => {
+    if (!session || automationSessions.get(leaseKey) !== session || tab.windowId !== session.windowId
+      || !isDebuggableUrl(tab.url) || (session.preferredTabId !== null && session.preferredTabId !== tabId)) return false;
+    assertBoundTabIdentity(leaseKey, session, tab);
+    return true;
+  };
+  const initial = await chrome.tabs.get(tabId);
+  if (!matchesLease(initial)) throw new CommandFailure('stale_page', 'Navigation target is no longer available.');
+  const url = initial.url;
+  const run = () => executor.evaluateAsync(tabId, code, getSurfaceFromKey(leaseKey) === 'browser', commandCdpTimeoutMs(cmd));
+  let cancellation: Result | undefined;
+  const onDetach = (source: chrome.debugger.Debuggee, reason: string) => {
+    if (reason === 'canceled_by_user' && (source.tabId === tabId || source.targetId === cmd.page)) {
+      cancellation = { id: cmd.id, ok: false, errorCode: 'detached_mid_command', error: 'Debugger cancelled by the user.' };
+    }
+  };
+  const stillCurrent = async () => {
+    const [tab, targets] = await Promise.all([chrome.tabs.get(tabId), chrome.debugger.getTargets()]);
+    if (cancellation || !url || tab.url !== url || tab.pendingUrl || !matchesLease(tab)
+      || (cmd.deadlineAt != null && Date.now() >= cmd.deadlineAt)) return false;
+    return targets.some(t => t.type === 'page' && t.tabId === tabId && t.id === cmd.page);
+  };
+  chrome.debugger.onDetach.addListener(onDetach);
+  try {
+    const data = await run();
+    return cancellation ?? pageScopedResult(cmd.id, tabId, data);
+  } catch (err) {
+    // Cancellation takes precedence even if Chrome also reports a redirect.
+    if (cancellation) return cancellation;
+    const failure = errorResult(cmd.id, err);
+    if (failure.errorCode !== 'detached_mid_command') return failure;
+    try {
+      if (!await stillCurrent()) return cancellation ?? failure;
+      const data = await run();
+      if (await stillCurrent()) return { id: cmd.id, ok: true, data, page: cmd.page };
+    } catch {
+      // Keep the original non-retryable outcome. A fresh transport or page
+      // retry here could mask a lost target or turn this into an unbounded loop.
+    }
+    return cancellation ?? failure;
+  } finally {
+    chrome.debugger.onDetach.removeListener(onDetach);
+  }
+}
+
 async function handleExec(cmd: Command, leaseKey: string): Promise<Result> {
   if (!cmd.code) return { id: cmd.id, ok: false, error: 'Missing code' };
-  const cmdTabId = await resolveCommandTabId(cmd);
-  const tabId = await resolveTabId(cmdTabId, leaseKey);
   try {
+    const cmdTabId = await resolveCommandTabId(cmd);
+    if (cmd.navigationSettle === true) {
+      if (cmdTabId === undefined || cmd.frameIndex != null) throw new CommandFailure('stale_page', 'Expected the navigation target.');
+      return await settleAfterNavigation(cmd, leaseKey, cmdTabId, cmd.code);
+    }
+    const tabId = await resolveTabId(cmdTabId, leaseKey);
     const aggressive = getSurfaceFromKey(leaseKey) === 'browser';
     if (cmd.frameIndex != null) {
       const tree = await executor.getFrameTree(tabId);
