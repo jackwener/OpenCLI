@@ -67,7 +67,7 @@ personal information visible on the page.
   - `download` — HTTP timeouts apply while waiting for headers and between chunks. The pipeline accepts seconds and passes milliseconds to `httpDownload`. Each redirect starts a new request.
   - `browser`
   - `intercept`
-  - `tap`
+  - `tap` — the capture timeout (seconds) starts after the store action. Missing stores, actions, responses and selection paths fail the step. A captured JSON `null` is still a response.
   - `transform`
 
 ### Adapter and Extension Surfaces
