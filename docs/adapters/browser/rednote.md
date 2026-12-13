@@ -14,7 +14,7 @@ Rednote is the international mirror of Xiaohongshu. Logged-in users outside main
 | `opencli rednote user` | Get public notes from a user profile |
 | `opencli rednote feed` | Home feed (reads the hydrated Pinia store) |
 | `opencli rednote notifications` | Notifications (`--type mentions|likes|connections`) |
-| `opencli rednote download` | Download images and videos from a note |
+| `opencli rednote download` | Download the ordered images and one highest-resolution video from a note without forwarding browser cookies |
 
 ## Usage Examples
 
