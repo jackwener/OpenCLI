@@ -2353,27 +2353,25 @@ async function handleSetFileInput(cmd: Command, leaseKey: string): Promise<Resul
   }
   const cmdTabId = await resolveCommandTabId(cmd);
   const tabId = await resolveTabId(cmdTabId, leaseKey);
-  // Chrome answers DOM.setFileInputFiles with -32000 "Not allowed" when the
-  // extension lacks "Allow access to file URLs". Undefined = state unknown.
-  const fileAccess = await chrome.extension?.isAllowedFileSchemeAccess?.().catch(() => undefined);
-  if (fileAccess === false) return errorResult(cmd.id, fileAccessFailure());
   try {
     await executor.setFileInputFiles(tabId, cmd.files, cmd.selector);
     return pageScopedResult(cmd.id, tabId, { count: cmd.files.length });
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-    if (fileAccess === undefined && message.includes('Not allowed')) return errorResult(cmd.id, fileAccessFailure());
+    // Some Chromium versions accept intercepted chooser uploads without file URL
+    // access. Diagnose a denial only after the actual upload failed, without replay.
+    if (message === 'Not allowed' || /"message"\s*:\s*"Not allowed"/.test(message)) {
+      const allowed = await chrome.extension?.isAllowedFileSchemeAccess?.().catch(() => undefined);
+      if (allowed === false) {
+        return errorResult(cmd.id, new CommandFailure(
+          'file_access_denied',
+          'Not allowed: Chrome denied file selection and file URL access is disabled.',
+          'If you trust this extension with local files, open chrome://extensions, choose OpenCLI → Details and enable "Allow access to file URLs".',
+        ));
+      }
+    }
     return errorResult(cmd.id, err);
   }
-}
-
-// Message keeps "Not allowed" so adapters that fall back to DataTransfer on it still do.
-function fileAccessFailure(): CommandFailure {
-  return new CommandFailure(
-    'file_access_denied',
-    'Not allowed: Chrome blocked setting files on the file input because the OpenCLI extension cannot read local files.',
-    'Open chrome://extensions, click Details on OpenCLI, turn on "Allow access to file URLs", then retry.',
-  );
 }
 
 async function handleInsertText(cmd: Command, leaseKey: string): Promise<Result> {

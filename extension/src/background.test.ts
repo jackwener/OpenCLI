@@ -548,15 +548,27 @@ describe('background tab isolation', () => {
       return { result, setFileInputFiles };
     }
 
-    it('fails fast with an actionable hint when file access is off', async () => {
-      const { result, setFileInputFiles } = await upload(async () => false);
-      expect(result).toMatchObject(fileAccessFailure);
-      expect(setFileInputFiles).not.toHaveBeenCalled();
+    it('preserves successful uploads even if file URL access is disabled', async () => {
+      const probe = vi.fn(async () => false);
+      const { result } = await upload(probe);
+      expect(result.ok).toBe(true);
+      expect(probe).not.toHaveBeenCalled();
     });
 
-    it('maps CDP "Not allowed" to the same hint when file access cannot be read', async () => {
-      const { result } = await upload(undefined, new Error('{"code":-32000,"message":"Not allowed"}'));
+    it('explains a denied file operation when file access is off', async () => {
+      const { result, setFileInputFiles } = await upload(async () => false, new Error('{"code":-32000,"message":"Not allowed"}'));
       expect(result).toMatchObject(fileAccessFailure);
+      expect(setFileInputFiles).toHaveBeenCalledTimes(1);
+    });
+
+    it('preserves a denial when the permission is unknown', async () => {
+      const denied = new Error('{"code":-32000,"message":"Not allowed"}');
+      expect((await upload(undefined, denied)).result.error).toBe(denied.message);
+    });
+
+    it('preserves a selector failure regardless of the permission', async () => {
+      const unrelated = new Error('No element found matching selector');
+      expect((await upload(async () => false, unrelated)).result.error).toBe(unrelated.message);
     });
 
     it('keeps the original CDP error when file access is on', async () => {
