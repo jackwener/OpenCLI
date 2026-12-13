@@ -370,16 +370,24 @@ describe('chatgpt deep research result extraction', () => {
         )).toThrow(CommandExecutionError);
     });
 
-    it('typed-fails malformed source rows instead of silently dropping them', () => {
-        const payload = makeDeepResearchPayload();
-        const widget = JSON.parse(payload.mapping.report_node.message.metadata.chatgpt_sdk.widget_state);
-        widget.report_message.metadata.search_result_groups = [
-            { entries: [{ title: 'Source without URL' }] },
-        ];
-        payload.mapping.report_node.message.metadata.chatgpt_sdk.widget_state = JSON.stringify(widget);
+    it('keeps the completed report and valid sources when a source has no URL', () => {
+        const report = makeDeepResearchReport();
+        const payload = makeDeepResearchPayload(report);
+        const sdk = payload.mapping.report_node.message.metadata.chatgpt_sdk;
+        const widget = JSON.parse(sdk.widget_state);
+        widget.report_message.metadata.search_result_groups[0].entries.unshift({ title: 'Source without URL' });
+        sdk.widget_state = JSON.stringify(widget);
 
-        expect(() => __test__.extractDeepResearchFromConversationPayload(payload))
-            .toThrow(CommandExecutionError);
+        expect(__test__.extractDeepResearchFromConversationPayload(payload)).toMatchObject({
+            status: 'completed',
+            report,
+            sources: [
+                { title: 'Reference A', url: 'https://example.com/a' },
+                { title: 'Matched B', url: 'https://example.com/b' },
+                { title: '', url: 'https://example.com/c' },
+                { title: 'Reference D', url: 'https://example.com/d' },
+            ],
+        });
     });
 
     it('typed-fails malformed conversation payloads instead of treating them as empty reports', () => {
@@ -1365,8 +1373,10 @@ describe('chatgpt current model detection', () => {
 
 describe('chatgpt current tool detection', () => {
     it.each([
+        ['深入研究', { tool: 'deep-research', label: 'Deep Research' }],
         ['深度研究', { tool: 'deep-research', label: 'Deep Research' }],
         ['Deep Research', { tool: 'deep-research', label: 'Deep Research' }],
+        ['網頁搜尋', { tool: 'web-search', label: 'Web Search' }],
         ['网页搜索', { tool: 'web-search', label: 'Web Search' }],
         ['搜索', { tool: 'web-search', label: 'Web Search' }],
         ['Web Search', { tool: 'web-search', label: 'Web Search' }],
@@ -1458,8 +1468,77 @@ describe('chatgpt send selectors', () => {
         ]));
         expect(__test__.SEND_BUTTON_SELECTOR).toBe('button[data-testid="send-button"]:not([disabled])');
         expect(__test__.SEND_BUTTON_FALLBACK_SELECTORS).toContain('#composer-submit-button:not([disabled])');
-        expect(__test__.SEND_BUTTON_LABELS).toEqual(expect.arrayContaining(['Send prompt', 'Send message', 'Send', '发送', '发送消息', '发送提示']));
+        expect(__test__.SEND_BUTTON_LABELS).toEqual(expect.arrayContaining(['Send prompt', 'Send message', 'Send', '发送', '发送消息', '发送提示', 'Envoyer']));
         expect(__test__.CLOSE_SIDEBAR_LABELS).toEqual(expect.arrayContaining(['Close sidebar', '关闭边栏']));
+    });
+
+    function createSendDomPage(html) {
+        const dom = new JSDOM(html, { url: 'https://chatgpt.com/', runScripts: 'outside-only' });
+        dom.window.HTMLElement.prototype.scrollIntoView = () => { };
+        dom.window.document.execCommand = () => true;
+        for (const el of dom.window.document.querySelectorAll('div, button')) {
+            el.getBoundingClientRect = () => ({ width: 40, height: 40, left: 0, top: 0, right: 40, bottom: 40 });
+        }
+        const clicked = [];
+        dom.window.document.querySelectorAll('button').forEach((btn) => {
+            btn.addEventListener('click', (e) => {
+                e.preventDefault();
+                clicked.push(btn.getAttribute('aria-label') || btn.getAttribute('data-testid'));
+            });
+        });
+        return {
+            clicked,
+            page: {
+                wait: vi.fn().mockResolvedValue(undefined),
+                nativeClick: vi.fn().mockResolvedValue(undefined),
+                nativeType: vi.fn().mockResolvedValue(undefined),
+                evaluate: vi.fn((script) => Promise.resolve(dom.window.eval(String(script)))),
+            },
+        };
+    }
+
+    it('clicks French aria-label="Envoyer" button without data-testid/id in real JSDOM', async () => {
+        const { clicked, page } = createSendDomPage(`
+            <!doctype html>
+            <form data-chatgpt-composer>
+                <div id="prompt-textarea" class="ProseMirror" contenteditable="true" role="textbox"><p>Bonjour</p></div>
+                <button type="button" aria-label="Ajouter des fichiers et plus encore">+</button>
+                <button type="button" aria-label="Sélectionner le modèle ChatGPT">GPT</button>
+                <button type="button" aria-label="Dicter">Mic</button>
+                <button type="button" aria-label="Envoyer">Up</button>
+            </form>
+        `);
+
+        await expect(sendChatGPTMessage(page, 'Bonjour')).resolves.toBe(true);
+        expect(clicked).toEqual(['Envoyer']);
+    });
+
+    it('falls back to unambiguous explicit button[type="submit"] inside composer form for any locale while excluding stop/voice controls', async () => {
+        const { clicked, page } = createSendDomPage(`
+            <!doctype html>
+            <form data-chatgpt-composer>
+                <div id="prompt-textarea" class="ProseMirror" contenteditable="true" role="textbox"><p>Привет</p></div>
+                <button type="button" aria-label="Прикрепить файл">+</button>
+                <button type="submit" data-testid="voice-button" aria-label="Voice">Mic</button>
+                <button type="submit" aria-label="Отправить">↑</button>
+            </form>
+        `);
+
+        await expect(sendChatGPTMessage(page, 'Привет')).resolves.toBe(true);
+        expect(clicked).toEqual(['Отправить']);
+    });
+
+    it('does not treat a streaming stop button as the send button', async () => {
+        const { clicked, page } = createSendDomPage(`
+            <!doctype html>
+            <form data-chatgpt-composer>
+                <div id="prompt-textarea" class="ProseMirror" contenteditable="true" role="textbox"><p>hello</p></div>
+                <button type="submit" data-testid="stop-button" aria-label="Arrêter la diffusion">Stop</button>
+            </form>
+        `);
+
+        await expect(sendChatGPTMessage(page, 'hello')).resolves.toBe(false);
+        expect(clicked).toEqual([]);
     });
 });
 
@@ -2075,7 +2154,7 @@ describe('chatgpt project file upload helper', () => {
         expect(sourcesTab.dataset.clicked).toBe('true');
     });
 
-    it('projects file upload uses dialog file input selectors and waits for filename confirmation', async () => {
+    it.each(['No element found', 'Page.fileChooserOpened not received within 5s'])('project upload falls back on %s and waits for filename confirmation', async (message) => {
         const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-chatgpt-'));
         tempDirs.push(dir);
         const filePath = path.join(dir, 'report.pdf');
@@ -2085,7 +2164,7 @@ describe('chatgpt project file upload helper', () => {
             goto: vi.fn().mockResolvedValue(undefined),
             wait: vi.fn().mockResolvedValue(undefined),
             nativeType: vi.fn(),
-            setFileInput: vi.fn().mockRejectedValue(new Error('No element found')),
+            setFileInput: vi.fn().mockRejectedValue(new Error(message)),
             evaluate: vi.fn((script) => {
                 const s = String(script);
                 // getPageState returns a specific object

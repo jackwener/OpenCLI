@@ -2,7 +2,7 @@
  * BOSS直聘 stats — job statistics overview.
  */
 import { cli, Strategy } from '@jackwener/opencli/registry';
-import { requirePage, navigateToChat, bossFetch, fetchFriendList, verbose } from './utils.js';
+import { requirePage, navigateToChat, bossRead, fetchFriendList, verbose } from './utils.js';
 cli({
     site: 'boss',
     name: 'stats',
@@ -22,9 +22,9 @@ cli({
         const filterJobId = kwargs['job-id'] || '';
         await navigateToChat(page);
         // Get job list
-        const jobData = await bossFetch(page, 'https://www.zhipin.com/wapi/zpjob/job/chatted/jobList');
+        const jobData = await bossRead(page, 'https://www.zhipin.com/wapi/zpjob/job/chatted/jobList');
         // Get total chat stats (non-critical, allow failure)
-        const chatStats = await bossFetch(page, 'https://www.zhipin.com/wapi/zpchat/chatHelper/statistics', {
+        const chatStats = await bossRead(page, 'https://www.zhipin.com/wapi/zpchat/chatHelper/statistics', {
             allowNonZero: true,
         });
         const totalFriends = chatStats.zpData?.totalFriendCount || 0;
