@@ -67,11 +67,24 @@ describe('idle container ownership', () => {
     chromeMock.tabs.query.mockResolvedValueOnce([...tabs]).mockResolvedValueOnce([...tabs, { id: 71, windowId: 7 }]);
     await expect(findIdleWindow('interactive', new Set())).resolves.toBeNull();
   });
+  it.each(['duplicate', 'mixed'])('preserves the marker if the window becomes %s before consumption', async kind => {
+    const candidate = await findIdleWindow('interactive', new Set());
+    expect(candidate?.tabId).toBe(70);
+    tabs.push(kind === 'duplicate' ? { ...tabs[0], id: 80, windowId: 8 } : { id: 71, windowId: 7, url: 'about:blank' });
+    await expect(consumeIdlePlaceholder('interactive', tabs[0], 7)).rejects.toThrow('changed');
+    expect(storage[KEY]).toBe(token);
+  });
+  it('does not mint a marker while the tab is navigating', async () => {
+    tabs[0].pendingUrl = 'https://user.example';
+    await expect(parkIdleTab('interactive', 70, 7)).resolves.toBeNull();
+    expect(chromeMock.storage.local.set).not.toHaveBeenCalled();
+  });
   it('rotates the marker and consumes it before reuse', async () => {
     const url = await parkIdleTab('interactive', 70, 7);
     expect(url).toMatch(/^chrome-extension:\/\/opencli\/idle.html#[a-f0-9-]{36}$/);
     expect(url).not.toBe(marker);
-    await consumeIdlePlaceholder('interactive', { ...tabs[0], url }, 7);
+    tabs[0].url = url;
+    await consumeIdlePlaceholder('interactive', tabs[0], 7);
     await expect(idlePlaceholderUrl('interactive')).resolves.toBeNull();
   });
   it('does not mint a recovery marker for mixed windows', async () => {

@@ -119,7 +119,7 @@ retry policies.
 
 The extension observes native JavaScript dialogs per debugger attachment. A known dialog blocks new page input and evaluation with `javascript_dialog_open`. A dialog that interrupts a dispatched command returns `command_result_unknown`, so the caller must check the page before retrying. Explicit dialog commands stay available. The bridge never accepts a dialog on its own.
 
-Interactive grouping is optional. The profile preference `opencli_browser_tab_groups_enabled` defaults to true. An active owned lease or a verified idle marker anchors an ungrouped window. Group names alone never prove ownership.
+Interactive grouping is optional. The profile preference `opencli_browser_tab_groups_enabled` defaults to true. An active owned lease or a verified idle marker anchors an ungrouped window. A window or group can place a new tab. Only a newly created window's initial tab or a verified, unreserved idle marker may be reused by a new lease. Cleanup leaves shared, moved and navigating pages untouched. Failure to park a tab never authorizes deletion.
 
 Browser Bridge creates new owned background windows minimized on macOS. Chromium ignores minimization when `focused: false` is present, so that creation path omits focus and bounds. Reused containers and user-bound windows keep their state on background requests.
 
