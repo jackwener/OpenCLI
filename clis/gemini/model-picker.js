@@ -1,3 +1,5 @@
+import { evaluateOnce } from '@jackwener/opencli/browser/utils';
+
 // Discovery, selection and verification must agree on one round-trippable id.
 export const MODEL_ID = /^(?:auto|\d+(?:\.\d+)?-[a-z]+(?:-[a-z]+)*)$/;
 export const THINKING_LEVELS = {
@@ -45,3 +47,23 @@ export const MODEL_PARSER = `
         return '';
       };
 `;
+
+// The caller has opened the picker. Close any remaining menu even on a failed
+// read, without hiding the original failure if the tab disappears during cleanup.
+export async function withOpenModelMenu(page, operation) {
+    const dismiss = async () => evaluateOnce(page, `(() => {
+        const menus = document.querySelectorAll('[role="menu"], [role="listbox"], gem-menu, gem-menu-item');
+        if (Array.from(menus).some(menu => !menu.closest('[hidden], [aria-hidden="true"]') && menu.getBoundingClientRect().width > 0)) {
+            document.body.click();
+        }
+    })()`);
+    let result;
+    try {
+        result = await operation();
+    } catch (error) {
+        await dismiss().catch(() => {});
+        throw error;
+    }
+    await dismiss();
+    return result;
+}

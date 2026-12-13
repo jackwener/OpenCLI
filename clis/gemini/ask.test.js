@@ -59,26 +59,6 @@ vi.mock('./utils.js', async () => {
     };
 });
 
-// Mock models.js — stub the split discovery script functions.
-const modelsMock = vi.hoisted(() => ({
-    pickModelPickerScript: vi.fn().mockReturnValue('__PICKER_SCRIPT__'),
-    readMenuModelsScript: vi.fn().mockReturnValue('__READ_MODELS_SCRIPT__'),
-    clickThinkingToggleScript: vi.fn().mockReturnValue('__TOGGLE_SCRIPT__'),
-    extractThinkingScript: vi.fn().mockReturnValue('__EXTRACT_THINKING_SCRIPT__'),
-}));
-vi.mock('./models.js', () => ({
-    pickModelPickerScript: modelsMock.pickModelPickerScript,
-    readMenuModelsScript: modelsMock.readMenuModelsScript,
-    clickThinkingToggleScript: modelsMock.clickThinkingToggleScript,
-    extractThinkingScript: modelsMock.extractThinkingScript,
-    __test__: {
-        pickModelPickerScript: modelsMock.pickModelPickerScript,
-        readMenuModelsScript: modelsMock.readMenuModelsScript,
-        clickThinkingToggleScript: modelsMock.clickThinkingToggleScript,
-        extractThinkingScript: modelsMock.extractThinkingScript,
-    },
-}));
-
 import { askCommand, __test__ } from './ask.js';
 
 const { validateAskModelValue } = __test__;
@@ -482,6 +462,14 @@ describe('gemini ask orchestration', () => {
         await expect(
             askCommand.func(page, { prompt: 'hello', model: '2.5-flash', timeout: 10, new: 'false' })
         ).rejects.toBeInstanceOf(CommandExecutionError);
+    });
+
+    it('closes the model menu after invalid discovery without switching models', async () => {
+        const page = createPageMock();
+        setupDiscoveryNonArray(page);
+        await expect(askCommand.func(page, { prompt: 'hello', model: '2.5-pro', timeout: 20 })).rejects.toBeInstanceOf(CommandExecutionError);
+        expect(page.evaluate).toHaveBeenLastCalledWith(expect.stringContaining('document.body.click'));
+        expect(mocks.selectGeminiModel).not.toHaveBeenCalled();
     });
 
     it('typed-fails malformed Browser Bridge envelopes during model discovery', async () => {
@@ -971,6 +959,7 @@ describe('gemini ask thinking selection', () => {
         expect(err.hint).toContain("standard");
         expect(err.hint).not.toContain("extended");
 
+        expect(mocks.selectGeminiModel).not.toHaveBeenCalled();
         expect(mocks.selectGeminiThinking).not.toHaveBeenCalled();
         expect(mocks.readGeminiSnapshot).not.toHaveBeenCalled();
     });

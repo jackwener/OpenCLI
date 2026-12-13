@@ -696,6 +696,16 @@ describe('getCurrentGeminiModelScript — picker detection parity', () => {
 });
 
 describe('Gemini model/thinking selection Browser Bridge envelopes', () => {
+    it.each(['model', 'thinking'])('dismisses the menu on an interrupted %s selection', async kind => {
+        const page = createPageMock();
+        const error = new Error('interrupted');
+        page.evaluate.mockResolvedValueOnce('https://gemini.google.com/app')
+            .mockResolvedValueOnce({ ok: true }).mockRejectedValueOnce(error);
+        const action = kind === 'model' ? selectGeminiModel(page, '2.5-pro') : selectGeminiThinking(page, 'low');
+        await expect(action).rejects.toBe(error);
+        expect(page.evaluate).toHaveBeenCalledTimes(4);
+        expect(page.evaluate).toHaveBeenLastCalledWith(expect.stringContaining('document.body.click'));
+    });
     it('unwraps envelopes while selecting a thinking level', async () => {
         const page = createPageMock();
         vi.mocked(page.evaluate)
@@ -703,6 +713,7 @@ describe('Gemini model/thinking selection Browser Bridge envelopes', () => {
             .mockResolvedValueOnce({ session: 'site:gemini', data: { ok: true } })
             .mockResolvedValueOnce({ session: 'site:gemini', data: true })
             .mockResolvedValueOnce({ session: 'site:gemini', data: 'Extended' })
+            .mockResolvedValueOnce(null)
             .mockResolvedValueOnce({ session: 'site:gemini', data: { ok: true } })
             .mockResolvedValueOnce({ session: 'site:gemini', data: true })
             .mockResolvedValueOnce({ session: 'site:gemini', data: 'Extended' })
@@ -711,7 +722,7 @@ describe('Gemini model/thinking selection Browser Bridge envelopes', () => {
         const result = await selectGeminiThinking(page, 'extended');
 
         expect(result).toBe('Extended');
-        expect(page.evaluate).toHaveBeenCalledTimes(8);
+        expect(page.evaluate).toHaveBeenCalledTimes(9);
     });
 
     it('unwraps envelopes while selecting a model', async () => {
@@ -720,12 +731,13 @@ describe('Gemini model/thinking selection Browser Bridge envelopes', () => {
             .mockResolvedValueOnce('https://gemini.google.com/app')
             .mockResolvedValueOnce({ session: 'site:gemini', data: { ok: true } })
             .mockResolvedValueOnce({ session: 'site:gemini', data: { ok: true } })
+            .mockResolvedValueOnce(null)
             .mockResolvedValueOnce('https://gemini.google.com/app')
             .mockResolvedValueOnce('2.5-flash');
 
         await expect(selectGeminiModel(page, '2.5-flash')).resolves.toBeUndefined();
 
-        expect(page.evaluate).toHaveBeenCalledTimes(5);
+        expect(page.evaluate).toHaveBeenCalledTimes(6);
     });
 
     it('typed-fails when model selection read-back does not match the requested model', async () => {
@@ -734,6 +746,7 @@ describe('Gemini model/thinking selection Browser Bridge envelopes', () => {
             .mockResolvedValueOnce('https://gemini.google.com/app')
             .mockResolvedValueOnce({ session: 'site:gemini', data: { ok: true } })
             .mockResolvedValueOnce({ session: 'site:gemini', data: { ok: true } })
+            .mockResolvedValueOnce(null)
             .mockResolvedValueOnce('https://gemini.google.com/app')
             .mockResolvedValueOnce('2.5-pro');
 
