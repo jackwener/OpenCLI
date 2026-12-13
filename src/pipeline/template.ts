@@ -42,7 +42,7 @@ export function evalExpr(expr: string, ctx: RenderContext): unknown {
 
   // ── Pipe filters: expr | filter1(arg) | filter2 ──
   // Only top-level operators separate filters; quoted/regex/nested pipes belong to JS.
-  const pipeSegments = expr.includes('|') ? splitPipeSegments(expr) : [expr];
+  const pipeSegments = expr.includes('|') ? splitTopLevel(expr, '|') : [expr];
   if (pipeSegments.length > 1) {
     let result = evalExpr(pipeSegments[0], ctx);
     for (let i = 1; i < pipeSegments.length; i++) {
@@ -69,10 +69,13 @@ export function evalExpr(expr: string, ctx: RenderContext): unknown {
   return evalJsExpr(expr, { args, item, data, root, index });
 }
 
-function splitPipeSegments(expr: string): string[] {
-  if (!/['"`()[\]{}\/]/.test(expr)) {
-    return expr.split(/(?<!\|)\|(?!\|)/).map(s => s.trim());
-  }
+function splitTopLevel(expr: string, delimiter: '|' | ','): string[] {
+  const splitBare = () => {
+    if (delimiter === '|') return expr.split(/(?<!\|)\|(?!\|)/).map(s => s.trim());
+    const comma = expr.indexOf(',');
+    return comma < 0 ? [expr] : [expr.slice(0, comma).trim(), expr.slice(comma + 1).trim()];
+  };
+  if (!/['"`()\[\]{}\/]/.test(expr)) return splitBare();
   const segments: string[] = [];
   let start = 0;
   let depth = 0;
@@ -81,17 +84,36 @@ function splitPipeSegments(expr: string): string[] {
       const label = token.type.label;
       if (label === '(' || label === '[' || label === '{' || label === '${') depth++;
       else if (label === ')' || label === ']' || label === '}') depth--;
-      else if (label === '|' && depth === 0) {
+      else if (label === delimiter && depth === 0) {
         segments.push(expr.slice(start, token.start).trim());
         start = token.end;
+        if (delimiter === ',') break; // replace takes the entire remainder as its second argument.
       }
     }
   } catch {
     // Keep legacy non-JavaScript filter arguments, such as the bare slash in join(/).
-    return expr.split(/(?<!\|)\|(?!\|)/).map(s => s.trim());
+    return splitBare();
   }
   segments.push(expr.slice(start).trim());
   return segments;
+}
+
+// Split before decoding so an encoded slash cannot introduce a path separator.
+function getFilenamePath(value: string): string {
+  if (!/^[a-z][a-z\d+.-]*:\/\//i.test(value)) return value;
+  let segment: string;
+  try {
+    const pathname = new URL(value).pathname.replace(/\/+$/, '');
+    segment = pathname.slice(pathname.lastIndexOf('/') + 1);
+  } catch {
+    return value;
+  }
+  try {
+    const decoded = decodeURIComponent(segment);
+    return /[/\\\0]/.test(decoded) ? segment : decoded;
+  } catch {
+    return segment;
+  }
 }
 
 /**
@@ -116,7 +138,7 @@ function applyFilter(filterExpr: string, value: unknown): unknown {
       return value;
     }
     case 'join':
-      return Array.isArray(value) ? value.join(filterArg || ', ') : value;
+      return Array.isArray(value) ? value.join(rawArgs === undefined ? ', ' : filterArg) : value;
     case 'upper':
       return typeof value === 'string' ? value.toUpperCase() : value;
     case 'lower':
@@ -128,9 +150,9 @@ function applyFilter(filterExpr: string, value: unknown): unknown {
       return typeof value === 'string' && value.length > n ? `${value.slice(0, n)}...` : value;
     }
     case 'replace': {
-      if (typeof value !== 'string') return value;
-      const parts = rawArgs?.split(',').map(s => s.trim().replace(/^['"]|['"]$/g, '')) ?? [];
-      return parts.length >= 2 ? value.replaceAll(parts[0], parts[1]) : value;
+      if (typeof value !== 'string' || rawArgs === undefined) return value;
+      const [from, to] = splitTopLevel(rawArgs, ',').map(s => s.replace(/^['"]|['"]$/g, ''));
+      return to === undefined ? value : value.replaceAll(from, to);
     }
     case 'keys':
       return value && typeof value === 'object' ? Object.keys(value) : value;
@@ -159,15 +181,17 @@ function applyFilter(filterExpr: string, value: unknown): unknown {
     case 'ext': {
       // Extract file extension from URL or path
       if (typeof value !== 'string') return value;
-      const lastDot = value.lastIndexOf('.');
-      const lastSlash = Math.max(value.lastIndexOf('/'), value.lastIndexOf('\\'));
-      return lastDot > lastSlash ? value.slice(lastDot) : '';
+      const filenamePath = getFilenamePath(value);
+      const lastDot = filenamePath.lastIndexOf('.');
+      const lastSlash = Math.max(filenamePath.lastIndexOf('/'), filenamePath.lastIndexOf('\\'));
+      return lastDot > lastSlash ? filenamePath.slice(lastDot) : '';
     }
     case 'basename': {
       // Extract filename from URL or path
       if (typeof value !== 'string') return value;
-      const parts = value.split(/[/\\]/);
-      return parts[parts.length - 1] || value;
+      const filenamePath = getFilenamePath(value);
+      const parts = filenamePath.split(/[/\\]/);
+      return parts[parts.length - 1] || filenamePath;
     }
     case 'urlencode':
       return typeof value === 'string' ? encodeURIComponent(value) : value;
@@ -213,15 +237,6 @@ export function resolvePath(pathStr: string, ctx: RenderContext): unknown {
 const FORBIDDEN_EXPR_PATTERNS = /\b(constructor|__proto__|prototype|globalThis|process|require|import|eval)\b/;
 
 /**
- * Deep-copy plain data to sever prototype chains, preventing sandbox escape
- * via `args.constructor.constructor('return process')()` etc.
- *
- * Uses a WeakMap cache keyed by object reference: when the same object
- * (e.g. `args` or `data`) is passed repeatedly across loop iterations,
- * the expensive JSON round-trip is performed only once. The WeakMap
- * lets entries be GC'd when the source object is no longer referenced.
- */
-/**
  * Cache serialized JSON strings (not parsed objects) by source reference.
  * Caching the parsed object would be unsafe: the VM sandbox could mutate it,
  * and the polluted version would leak to subsequent calls. By caching the
@@ -255,23 +270,45 @@ function sanitizeContext(obj: unknown): unknown {
   }
 }
 
-/** LRU-bounded cache for compiled VM scripts — prevents unbounded memory growth. */
+// Inspect identifiers once per compiled expression. A row property such as
+// item.data does not require copying the entire input array for every row.
+function sourceReads(expr: string) {
+  let data = false;
+  let root = false;
+  let property = false;
+  try {
+    for (const token of tokenizer(expr, { ecmaVersion: 'latest' })) {
+      const label = token.type.label;
+      if (!property && label === 'this') return { data: true, root: true };
+      if (!property && label === 'name') {
+        // Acorn decodes escaped identifiers but omits value from its Token type.
+        if (!('value' in token) || token.value === 'globalThis') return { data: true, root: true };
+        if (token.value === 'data') data = true;
+        if (token.value === 'root') root = true;
+      }
+      property = label === '.' || label === '?.';
+    }
+  } catch {
+    // If V8 accepts syntax the tokenizer cannot classify, preserve both bindings.
+    return { data: true, root: true };
+  }
+  return { data, root };
+}
+
 const MAX_VM_CACHE_SIZE = 256;
-const _vmCache = new Map<string, vm.Script>();
+const _vmCache = new Map<string, { script: vm.Script; reads: ReturnType<typeof sourceReads> }>();
 
-function getOrCompileScript(expr: string): vm.Script {
-  let script = _vmCache.get(expr);
-  if (script) return script;
+function getOrCompileScript(expr: string) {
+  const cached = _vmCache.get(expr);
+  if (cached) return cached;
 
-  // Evict oldest entry when cache is full
+  const entry = { script: new vm.Script(`(${expr})`), reads: sourceReads(expr) };
   if (_vmCache.size >= MAX_VM_CACHE_SIZE) {
     const firstKey = _vmCache.keys().next().value;
     if (firstKey !== undefined) _vmCache.delete(firstKey);
   }
-
-  script = new vm.Script(`(${expr})`);
-  _vmCache.set(expr, script);
-  return script;
+  _vmCache.set(expr, entry);
+  return entry;
 }
 
 /**
@@ -331,7 +368,7 @@ function evalJsExpr(expr: string, ctx: RenderContext): unknown {
   if (FORBIDDEN_EXPR_PATTERNS.test(expr)) return undefined;
 
   try {
-    const script = getOrCompileScript(expr);
+    const { script, reads } = getOrCompileScript(expr);
     const { sandbox, context } = getReusableContext();
 
     // Clean non-whitelisted properties that a previous script may have added.
@@ -345,8 +382,8 @@ function evalJsExpr(expr: string, ctx: RenderContext): unknown {
     // Update mutable sandbox properties — sanitizeContext severs prototype chains.
     sandbox.args = sanitizeContext(ctx.args ?? {});
     sandbox.item = sanitizeContext(ctx.item ?? {});
-    sandbox.data = sanitizeContext(ctx.data);
-    sandbox.root = sanitizeContext(ctx.root);
+    sandbox.data = reads.data ? sanitizeContext(ctx.data) : undefined;
+    sandbox.root = reads.root ? sanitizeContext(ctx.root) : undefined;
     sandbox.index = ctx.index ?? 0;
     return script.runInContext(context, { timeout: 50 });
   } catch {

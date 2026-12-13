@@ -105,10 +105,44 @@ describe('jd search command', () => {
         });
     });
 
-    it('still returns [] for a genuine zero-result search page', async () => {
+    it('reports EMPTY_RESULT for a genuine zero-result search page', async () => {
         installDom('<html><head><title>英发 - 商品搜索 - 京东</title></head><body>抱歉，没有找到相关的商品 你好，请登录</body></html>', SEARCH_URL);
         const page = createDomPage();
-        await expect(command.func(page, { query: '英发游泳板', limit: 5 })).resolves.toEqual([]);
+        await expect(command.func(page, { query: '英发游泳板', limit: 5 })).rejects.toMatchObject({ code: 'EMPTY_RESULT' });
+    });
+
+    it.each([
+        ['https://plogin.m.jd.com/login/login', 'AUTH_REQUIRED'],
+        ['https://safe.jd.com/verify', 'SECURITY_BLOCK'],
+    ])('detects the JD redirect at %s without a rendered title', async (url, code) => {
+        installDom('<body></body>', url);
+        const page = createDomPage();
+        await expect(command.func(page, { query: '鞋' })).rejects.toMatchObject({ code });
+        expect(page.goto).toHaveBeenCalledTimes(1);
+    });
+
+    it.each(['', '<div data-sku="1001">loading</div>'])('reports a failed extraction after the bounded retry (%s)', async html => {
+        installDom('<body>' + html + '</body>', SEARCH_URL);
+        const page = createDomPage();
+        await expect(command.func(page, { query: '鞋' })).rejects.toMatchObject({ code: 'COMMAND_EXEC' });
+        expect(page.goto).toHaveBeenCalledTimes(2);
+    });
+
+    it('keeps the query out of gate detection', () => {
+        installDom('<body></body>', 'https://search.jd.com/Search?keyword=captcha&next=passport.jd.com');
+        expect(detectJdGate()).toMatchObject({ isLoginPage: false, hasSecurityChallenge: false });
+    });
+
+    it.each(['3万+人复购', '带票10万+好评', '好评率99%', '已售3万+1万+人复购99%好评品牌超级店'])(
+        'separates adjacent shop badges from the shop name (%s)', badge => {
+            expect(extractShopFromCardText('键盘 ¥138.16' + badge + '银轴官方旗舰店')).toBe('银轴官方旗舰店');
+        },
+    );
+
+    it('rejects unsupported limits before loading the page', async () => {
+        const page = createDomPage();
+        await expect(command.func(page, { query: '鞋', limit: 31 })).rejects.toMatchObject({ code: 'ARGUMENT' });
+        expect(page.goto).not.toHaveBeenCalled();
     });
 
     it('extracts product rows from a populated results page', async () => {
@@ -215,7 +249,7 @@ describe('jd search command', () => {
     it('does not retry a genuine zero-result search page', async () => {
         installDom('<html><head><title>英发 - 商品搜索 - 京东</title></head><body>抱歉，没有找到相关的商品</body></html>', SEARCH_URL);
         const page = createDomPage();
-        await expect(command.func(page, { query: '不存在的商品xyz', limit: 5 })).resolves.toEqual([]);
+        await expect(command.func(page, { query: '不存在的商品xyz', limit: 5 })).rejects.toMatchObject({ code: 'EMPTY_RESULT' });
         expect(page.goto).toHaveBeenCalledTimes(1);
     });
 });

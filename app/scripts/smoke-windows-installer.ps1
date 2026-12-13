@@ -82,9 +82,11 @@ function Resolve-InstalledAppExe($Entry) {
   throw "NSIS completed but the installed OpenCLIApp executable could not be resolved."
 }
 
-function Invoke-Uninstaller($Entry) {
+function Invoke-Uninstaller($Entry, [string]$InstalledAppExe, [bool]$Strict) {
   if (-not $Entry) {
-    Write-Warning "OpenCLIApp uninstall registry entry was not found; the disposable host may retain the test install."
+    $Message = "OpenCLIApp uninstall registry entry was not found; the disposable host may retain the test install."
+    if ($Strict) { throw $Message }
+    Write-Warning $Message
     return
   }
   $Command = Get-PropertyValue $Entry "QuietUninstallString"
@@ -92,7 +94,9 @@ function Invoke-Uninstaller($Entry) {
     $Command = Get-PropertyValue $Entry "UninstallString"
   }
   if (-not $Command) {
-    Write-Warning "OpenCLIApp uninstall registry entry has no uninstall command."
+    $Message = "OpenCLIApp uninstall registry entry has no uninstall command."
+    if ($Strict) { throw $Message }
+    Write-Warning $Message
     return
   }
 
@@ -103,7 +107,9 @@ function Invoke-Uninstaller($Entry) {
   } else {
     $Match = [regex]::Match($Command, '^\s*(\S+)\s*(.*)$')
     if (-not $Match.Success) {
-      Write-Warning "Could not parse OpenCLIApp uninstall command: $Command"
+      $Message = "Could not parse OpenCLIApp uninstall command: $Command"
+      if ($Strict) { throw $Message }
+      Write-Warning $Message
       return
     }
     $Uninstaller = $Match.Groups[1].Value
@@ -113,24 +119,45 @@ function Invoke-Uninstaller($Entry) {
     $Arguments = "$Arguments /S".Trim()
   }
   if (-not (Test-Path -LiteralPath $Uninstaller -PathType Leaf)) {
-    Write-Warning "OpenCLIApp uninstaller does not exist at $Uninstaller"
+    $Message = "OpenCLIApp uninstaller does not exist at $Uninstaller"
+    if ($Strict) { throw $Message }
+    Write-Warning $Message
     return
   }
   Write-Host "==> $Uninstaller $Arguments"
   $Process = Start-Process -FilePath $Uninstaller -ArgumentList $Arguments -Wait -PassThru
   if ($Process.ExitCode -ne 0) {
-    Write-Warning "OpenCLIApp uninstaller exited with code $($Process.ExitCode)."
+    $Message = "OpenCLIApp uninstaller exited with code $($Process.ExitCode)."
+    if ($Strict) { throw $Message }
+    Write-Warning $Message
+    return
+  }
+  if ($InstalledAppExe) {
+    # NSIS silent uninstaller spawns a detached copy from %TEMP% to delete
+    # its own directory, so wait briefly for the installed executable to vanish.
+    $CleanupDeadline = (Get-Date).AddSeconds(15)
+    while ((Test-Path -LiteralPath $InstalledAppExe) -and (Get-Date) -lt $CleanupDeadline) {
+      Start-Sleep -Milliseconds 500
+    }
+    if (Test-Path -LiteralPath $InstalledAppExe) {
+      $Message = "OpenCLIApp executable still exists after silent uninstall: $InstalledAppExe"
+      if ($Strict) { throw $Message }
+      Write-Warning $Message
+    }
   }
 }
 
 if (-not $Installer) {
   $Package = Get-Content -LiteralPath (Join-Path $Root "package.json") -Raw | ConvertFrom-Json
-  $Installer = Join-Path $Root "src-tauri\target\release\bundle\nsis\OpenCLIApp_$($Package.version)_x64-setup.exe"
+  $WinArch = if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64" -or [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq "Arm64") { "arm64" } else { "x64" }
+  $Installer = Join-Path $Root "src-tauri\target\release\bundle\nsis\OpenCLIApp_$($Package.version)_${WinArch}-setup.exe"
 }
 $ResolvedInstaller = (Resolve-Path -LiteralPath $Installer).Path
 Assert-File $ResolvedInstaller "Missing NSIS installer at $ResolvedInstaller"
 
 $InstalledEntry = $null
+$InstalledAppExe = $null
+$SmokePassed = $false
 try {
   Write-Host "==> $ResolvedInstaller /S"
   $InstallProcess = Start-Process -FilePath $ResolvedInstaller -ArgumentList "/S" -Wait -PassThru
@@ -159,10 +186,11 @@ try {
     $SmokeArguments["ValidateCliInstallBranches"] = $true
   }
   & (Join-Path $PSScriptRoot "smoke-windows-install.ps1") @SmokeArguments
+  $SmokePassed = $true
   Write-Host "Windows NSIS install and installed-app smoke validation passed."
 } finally {
   if (-not $InstalledEntry) {
     $InstalledEntry = Get-OpenCliAppUninstallEntry
   }
-  Invoke-Uninstaller $InstalledEntry
+  Invoke-Uninstaller $InstalledEntry $InstalledAppExe $SmokePassed
 }

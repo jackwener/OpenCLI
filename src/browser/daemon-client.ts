@@ -231,6 +231,8 @@ export interface DaemonCommand extends Partial<SlotPolicy> {
   /** Target page identity (targetId). Cross-layer contract with the extension. */
   page?: string;
   code?: string;
+  /** Internal idempotent setup after a confirmed navigate. Never set for user scripts. */
+  navigationSettle?: boolean;
   chromeMethod?: string;
   chromeArgs?: unknown[];
   session?: string;

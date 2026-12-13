@@ -196,7 +196,7 @@ function createChromeMock() {
       attach: vi.fn(),
       detach: vi.fn(),
       sendCommand: vi.fn(),
-      onDetach: { addListener: vi.fn() } as Listener<(source: { tabId?: number }) => void>,
+      onDetach: { addListener: vi.fn(), removeListener: vi.fn() } as Listener<(source: { tabId?: number }, reason: string) => void>,
       onEvent: { addListener: vi.fn() } as Listener<(source: any, method: string, params: any) => void>,
     },
     windows: {
@@ -1422,6 +1422,63 @@ describe('background tab isolation', () => {
     });
 
     expect(firstWs.sent.some((entry) => entry.includes('stale-command'))).toBe(false);
+  });
+
+  it.each([
+    ['transient', 2, true],
+    ['second failure', 2, false],
+    ['user cancellation', 1, false],
+    ['target cancellation', 1, false],
+    ['cancelled during redirect', 1, false],
+    ['different document', 1, false],
+    ['lease replaced', 1, false],
+    ['deadline expired', 1, false],
+    ['target changed', 1, false],
+    ['target lost during recovery', 2, false],
+    ['page closed', 1, false],
+    ['unmarked exec', 1, false],
+    ['unrelated detach message', 1, false],
+  ] as const)('guards post-navigation setup after a detach (%s)', async (scenario, attempts, ok) => {
+    const { chrome, tabs, update, create } = createChromeMock();
+    vi.stubGlobal('chrome', chrome);
+    const mod = await import('./background');
+    const key = browserKey('test');
+    mod.__test__.setSession(key, { windowId: 1, owned: true, preferredTabId: 1 });
+    let evaluations = 0;
+    chrome.debugger.sendCommand = vi.fn(async (target, method, params) => {
+      if (method !== 'Runtime.evaluate' || params.expression !== 'document.readyState') return {};
+      expect(target).toEqual({ tabId: 1 });
+      evaluations++;
+      if (evaluations === 1) {
+        if (scenario === 'target changed') chrome.debugger.getTargets.mockResolvedValue([]);
+        if (scenario === 'different document') tabs[0].url = 'https://another.example/';
+        if (scenario === 'lease replaced') mod.__test__.setSession(key, { windowId: 1, owned: true, preferredTabId: 1 });
+        if (scenario === 'page closed') tabs.shift();
+        if (scenario === 'user cancellation' || scenario === 'target cancellation' || scenario === 'cancelled during redirect') {
+          for (const [listener] of chrome.debugger.onDetach.addListener.mock.calls) {
+            listener(scenario === 'target cancellation' ? { targetId: 'target-1' } : { tabId: 1 }, 'canceled_by_user');
+          }
+          if (scenario === 'cancelled during redirect') throw new Error('Inspected target navigated or closed');
+        }
+        if (scenario === 'unrelated detach message') throw new Error('Detached iframe');
+        throw new Error('Detached while handling command.');
+      }
+      if (scenario === 'second failure') throw new Error('Detached while handling command.');
+      if (scenario === 'target lost during recovery') chrome.debugger.getTargets.mockResolvedValue([]);
+      return { result: { value: 'complete' } };
+    });
+    const request = {
+      id: 'setup', action: 'exec' as const, session: 'test', surface: 'browser' as const,
+      page: 'target-1', code: 'document.readyState', navigationSettle: scenario !== 'unmarked exec',
+      deadlineAt: scenario === 'deadline expired' ? Date.now() - 1 : undefined,
+    };
+    const result = await mod.__test__.handleExec(request, key);
+    expect(evaluations).toBe(attempts);
+    expect(result.ok).toBe(ok);
+    if (ok) expect(result).toMatchObject({ page: 'target-1', data: 'complete' });
+    else if (scenario !== 'unrelated detach message') expect(result.errorCode).toBe('detached_mid_command');
+    expect(update).not.toHaveBeenCalled();
+    expect(create).not.toHaveBeenCalled();
   });
 
   it('can execute concurrently on two pages in the same session', async () => {

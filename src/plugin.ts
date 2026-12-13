@@ -812,7 +812,7 @@ function installSinglePlugin(
   const pluginName = manifest?.name ?? name;
   const targetDir = managedPluginPath(pluginsDir(), pluginName);
 
-  if (fs.existsSync(targetDir)) {
+  if (pathExistsSync(targetDir)) {
     throw new PluginError(`Plugin "${pluginName}" is already installed at ${targetDir}`, 'Use "opencli plugin uninstall" first, or pick a different name.');
   }
 
@@ -858,7 +858,7 @@ function installLocalPlugin(localPath: string, name: string): string {
   const pluginName = manifest?.name ?? name;
   const targetDir = managedPluginPath(pluginsDir(), pluginName);
 
-  if (fs.existsSync(targetDir)) {
+  if (pathExistsSync(targetDir)) {
     throw new PluginError(`Plugin "${pluginName}" is already installed at ${targetDir}`, 'Use "opencli plugin uninstall" first, or pick a different name.');
   }
 
@@ -1122,8 +1122,10 @@ function updateStandaloneLockEntry(
  */
 export function uninstallPlugin(name: string): void {
   const targetDir = managedPluginPath(pluginsDir(), name);
-  if (!fs.existsSync(targetDir)) {
-    throw new Error(`Plugin "${name}" is not installed.`);
+  // An installed link can outlive its target. Inspect the entry itself once.
+  const entry = fs.lstatSync(targetDir, { throwIfNoEntry: false });
+  if (!entry) {
+    throw new PluginError(`Plugin "${name}" is not installed.`, 'Run "opencli plugin list" to check installed names.');
   }
 
   const lock = readLockFile();
@@ -1133,10 +1135,7 @@ export function uninstallPlugin(name: string): void {
     ? managedPluginPath(getMonoreposDir(), lockEntry.source.repoName)
     : undefined;
 
-  // Check if this is a symlink (monorepo sub-plugin)
-  const isSymlink = isSymlinkSync(targetDir);
-
-  if (isSymlink) {
+  if (entry.isSymbolicLink()) {
     // Remove symlink only (not the actual directory)
     fs.unlinkSync(targetDir);
   } else {
