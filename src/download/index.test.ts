@@ -3,7 +3,7 @@ import * as http from 'node:http';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { exportCookiesToNetscape, formatCookieHeader, httpDownload, resolveRedirectUrl } from './index.js';
+import { detectContentType, exportCookiesToNetscape, formatCookieHeader, httpDownload, requiresYtdlp, resolveRedirectUrl } from './index.js';
 
 const servers: http.Server[] = [];
 const tempDirs: string[] = [];
@@ -133,6 +133,43 @@ describe('download helpers', { retry: process.platform === 'win32' ? 2 : 0 }, ()
     expect(fs.readFileSync(destPath, 'utf8')).toBe('ok');
   });
 
+  it.each(['complete', 'disconnect'])('isolates concurrent downloads when the second response will %s', async (outcome) => {
+    let finishFirst: (() => void) | undefined;
+    const baseUrl = await startServer((req, res) => {
+      if (req.url === '/first') {
+        res.write('first-');
+        finishFirst = () => res.end('complete');
+      } else if (outcome === 'complete') {
+        res.end('second-complete');
+      } else {
+        req.socket.destroy();
+      }
+    });
+    const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'opencli-dl-concurrent-'));
+    tempDirs.push(tempDir);
+    const destPath = path.join(tempDir, 'file.txt');
+    const first = httpDownload(`${baseUrl}/first`, destPath);
+
+    let second;
+    try {
+      // Let the first response reach disk, then complete the second while it is open.
+      await vi.waitFor(() => {
+        expect(fs.readdirSync(tempDir).some((file) => fs.statSync(path.join(tempDir, file)).size > 0)).toBe(true);
+      });
+      second = await httpDownload(`${baseUrl}/second`, destPath);
+      if (outcome === 'complete') expect(fs.readFileSync(destPath, 'utf8')).toBe('second-complete');
+      else expect(fs.existsSync(destPath)).toBe(false);
+    } finally {
+      finishFirst?.();
+    }
+
+    expect(await first).toEqual({ success: true, size: 14 });
+    if (outcome === 'complete') expect(second).toEqual({ success: true, size: 15 });
+    else expect(second).toMatchObject({ success: false, size: 0, error: expect.any(String) });
+    expect(fs.readFileSync(destPath, 'utf8')).toBe('first-complete');
+    expect(fs.readdirSync(tempDir)).toEqual(['file.txt']);
+  });
+
   it.skipIf(process.platform === 'win32')('writes the Netscape cookie file with 0o600 owner-only permissions', async () => {
     const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'opencli-dl-'));
     tempDirs.push(tempDir);
@@ -159,5 +196,42 @@ describe('download helpers', { retry: process.platform === 'win32' ? 2 : 0 }, ()
     const mode = fs.statSync(cookiesPath).mode & 0o777;
     expect(mode).toBe(0o600);
     expect(fs.readFileSync(cookiesPath, 'utf8')).toContain('sid\tsecret');
+  });
+});
+
+describe('video-platform host detection', () => {
+  it('matches real video-platform hosts (host or subdomain)', () => {
+    for (const url of [
+      'https://www.youtube.com/watch?v=abc',
+      'https://youtu.be/abc',
+      'https://m.bilibili.com/video/BV1xx',
+      'https://twitter.com/u/status/1',
+      'https://x.com/u/status/1',
+      'https://www.tiktok.com/@u/video/1',
+      'https://vimeo.com/12345',
+      'https://www.twitch.tv/u',
+    ]) {
+      expect(requiresYtdlp(url)).toBe(true);
+      expect(detectContentType(url)).toBe('video');
+    }
+  });
+
+  it('does not match hosts that merely end with a token or carry it in the path', () => {
+    // netflix.com / max.com / phoenix.com all *contain* the substring "x.com";
+    // the path-only token "youtu.be-guide" must not match either.
+    for (const url of [
+      'https://netflix.com/watch/123',
+      'https://www.phoenix.com/a.zip',
+      'https://max.com/movie',
+      'https://cdn.site.com/youtu.be-guide.bin',
+      'https://notx.com/a',
+    ]) {
+      expect(requiresYtdlp(url)).toBe(false);
+      expect(detectContentType(url)).not.toBe('video');
+    }
+  });
+
+  it('returns false for an unparseable URL instead of throwing', () => {
+    expect(requiresYtdlp('not a url')).toBe(false);
   });
 });

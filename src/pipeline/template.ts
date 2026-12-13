@@ -3,6 +3,7 @@
  */
 
 import vm from 'node:vm';
+import { tokenizer } from 'acorn';
 
 export interface RenderContext {
   args?: Record<string, unknown>;
@@ -13,6 +14,7 @@ export interface RenderContext {
 }
 
 import { isRecord } from '../utils.js';
+import { log } from '../logger.js';
 
 export function render(template: unknown, ctx: RenderContext): unknown {
   if (typeof template !== 'string') return template;
@@ -39,8 +41,8 @@ export function evalExpr(expr: string, ctx: RenderContext): unknown {
   const index = ctx.index ?? 0;
 
   // ── Pipe filters: expr | filter1(arg) | filter2 ──
-  // Split on single | (not ||) so "item.a || item.b | upper" works correctly.
-  const pipeSegments = expr.split(/(?<!\|)\|(?!\|)/).map(s => s.trim());
+  // Only top-level operators separate filters; quoted/regex/nested pipes belong to JS.
+  const pipeSegments = expr.includes('|') ? splitTopLevel(expr, '|') : [expr];
   if (pipeSegments.length > 1) {
     let result = evalExpr(pipeSegments[0], ctx);
     for (let i = 1; i < pipeSegments.length; i++) {
@@ -49,9 +51,11 @@ export function evalExpr(expr: string, ctx: RenderContext): unknown {
     return result;
   }
 
-  // Fast path: quoted string literal — skip VM overhead
-  const strLit = expr.match(/^(['"])(.*)\1$/);
-  if (strLit) return strLit[2];
+  // Fast path: quoted string literal — skip VM overhead.
+  // The body must not contain its own quote or a backslash, otherwise
+  // `'a' + item.x + 'b'` would be returned verbatim instead of evaluated.
+  const strLit = expr.match(/^'([^'\\]*)'$|^"([^"\\]*)"$/);
+  if (strLit) return strLit[1] ?? strLit[2];
 
   // Fast path: numeric literal
   if (/^\d+(\.\d+)?$/.test(expr)) return Number(expr);
@@ -63,6 +67,35 @@ export function evalExpr(expr: string, ctx: RenderContext): unknown {
   // Fallback: evaluate as JS in a sandboxed VM.
   // Handles ||, ??, arithmetic, ternary, method calls, etc. natively.
   return evalJsExpr(expr, { args, item, data, root, index });
+}
+
+function splitTopLevel(expr: string, delimiter: '|' | ','): string[] {
+  const splitBare = () => {
+    if (delimiter === '|') return expr.split(/(?<!\|)\|(?!\|)/).map(s => s.trim());
+    const comma = expr.indexOf(',');
+    return comma < 0 ? [expr] : [expr.slice(0, comma).trim(), expr.slice(comma + 1).trim()];
+  };
+  if (!/['"`()\[\]{}\/]/.test(expr)) return splitBare();
+  const segments: string[] = [];
+  let start = 0;
+  let depth = 0;
+  try {
+    for (const token of tokenizer(expr, { ecmaVersion: 'latest' })) {
+      const label = token.type.label;
+      if (label === '(' || label === '[' || label === '{' || label === '${') depth++;
+      else if (label === ')' || label === ']' || label === '}') depth--;
+      else if (label === delimiter && depth === 0) {
+        segments.push(expr.slice(start, token.start).trim());
+        start = token.end;
+        if (delimiter === ',') break; // replace takes the entire remainder as its second argument.
+      }
+    }
+  } catch {
+    // Keep legacy non-JavaScript filter arguments, such as the bare slash in join(/).
+    return splitBare();
+  }
+  segments.push(expr.slice(start).trim());
+  return segments;
 }
 
 /**
@@ -99,17 +132,9 @@ function applyFilter(filterExpr: string, value: unknown): unknown {
       return typeof value === 'string' && value.length > n ? `${value.slice(0, n)}...` : value;
     }
     case 'replace': {
-      if (typeof value !== 'string') return value;
-      if (rawArgs == null) return value;
-      // Split on the FIRST comma only so the replacement value may contain commas,
-      // e.g. replace('a', 'x,y') -> 'x,y'. (A literal comma needle is unsupported by
-      // design: the comma is the argument separator.)
-      const ci = rawArgs.indexOf(',');
-      if (ci === -1) return value;
-      const strip = (s: string) => s.trim().replace(/^['"]|['"]$/g, '');
-      const oldVal = strip(rawArgs.slice(0, ci));
-      const newVal = strip(rawArgs.slice(ci + 1));
-      return value.replaceAll(oldVal, newVal);
+      if (typeof value !== 'string' || rawArgs === undefined) return value;
+      const [from, to] = splitTopLevel(rawArgs, ',').map(s => s.replace(/^['"]|['"]$/g, ''));
+      return to === undefined ? value : value.replaceAll(from, to);
     }
     case 'keys':
       return value && typeof value === 'object' ? Object.keys(value) : value;
@@ -217,10 +242,19 @@ function sanitizeContext(obj: unknown): unknown {
   const cached = _sanitizeCache.get(objRef);
   if (cached !== undefined) return JSON.parse(cached);
   try {
-    const jsonStr = JSON.stringify(obj);
+    // BigInt is non-serializable by default but is the most common cause of
+    // sanitizeContext failures (e.g. GraphQL 64-bit IDs). Coerce to string
+    // so callers see the value instead of a silent {}.
+    const jsonStr = JSON.stringify(obj, (_key, value) =>
+      typeof value === 'bigint' ? value.toString() : value,
+    );
     _sanitizeCache.set(objRef, jsonStr);
     return JSON.parse(jsonStr);
-  } catch {
+  } catch (err) {
+    log.warn(
+      `[pipeline/template] sanitizeContext failed: ${err instanceof Error ? err.message : String(err)}. ` +
+      `Returning {} for this branch. Likely cause: circular reference, Symbol, or other non-serializable value in pipeline context.`,
+    );
     return {};
   }
 }

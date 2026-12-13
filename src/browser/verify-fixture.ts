@@ -1,5 +1,5 @@
 /**
- * Verify fixture: structural expectations for `opencli browser verify` output.
+ * Verify fixture: structural expectations for `opencli adapter test` output.
  *
  * The adapter-author skill runbook says every published adapter must write a
  * fixture under `~/.opencli/sites/<site>/verify/<command>.json` so later verify
@@ -28,8 +28,8 @@
  *   }
  */
 import * as fs from 'node:fs';
-import * as os from 'node:os';
 import * as path from 'node:path';
+import { getOpenCliConfigDir } from '../config-paths.js';
 
 export type FixtureExpect = {
   rowCount?: { min?: number; max?: number };
@@ -108,7 +108,7 @@ const ID_SHAPED_KEY_PATTERNS = [
 ];
 
 export function fixturePath(site: string, command: string): string {
-  return path.join(os.homedir(), '.opencli', 'sites', site, 'verify', `${command}.json`);
+  return path.join(getOpenCliConfigDir(), 'sites', site, 'verify', `${command}.json`);
 }
 
 export function loadFixture(site: string, command: string): Fixture | null {

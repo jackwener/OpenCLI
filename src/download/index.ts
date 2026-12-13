@@ -2,7 +2,8 @@
  * Download utilities: HTTP downloads, yt-dlp wrapper, format conversion.
  */
 
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
@@ -10,8 +11,6 @@ import { Readable, Transform } from 'node:stream';
 import type { ReadableStream as WebReadableStream } from 'node:stream/web';
 import { pipeline } from 'node:stream/promises';
 import { URL } from 'node:url';
-import type { ProgressBar } from './progress.js';
-import { isBinaryInstalled } from '../external.js';
 import type { BrowserCookie } from '../types.js';
 import { getErrorMessage } from '../errors.js';
 import { fetchWithNodeNetwork } from '../node-network.js';
@@ -25,6 +24,16 @@ export interface DownloadOptions {
   timeout?: number;
   onProgress?: (received: number, total: number) => void;
   maxRedirects?: number;
+  /** Include the final response MIME type in the result. */
+  includeContentType?: boolean;
+}
+
+export interface HttpDownloadResult {
+  success: boolean;
+  size: number;
+  error?: string;
+  contentType?: string;
+  finalUrl?: string;
 }
 
 export interface YtdlpOptions {
@@ -37,7 +46,12 @@ export interface YtdlpOptions {
 
 /** Check if yt-dlp is available in PATH. */
 export function checkYtdlp(): boolean {
-  return isBinaryInstalled('yt-dlp');
+  try {
+    execFileSync(os.platform() === 'win32' ? 'where' : 'which', ['yt-dlp'], { stdio: 'ignore' });
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /** Domains that host video content and can be downloaded via yt-dlp. */
@@ -45,6 +59,26 @@ const VIDEO_PLATFORM_DOMAINS = [
   'youtube.com', 'youtu.be', 'bilibili.com', 'twitter.com',
   'x.com', 'tiktok.com', 'vimeo.com', 'twitch.tv',
 ];
+
+/**
+ * Whether a URL's host is a known video platform.
+ *
+ * Matches on the parsed hostname with a domain boundary (exact host or a
+ * subdomain) rather than a raw substring of the whole URL. A plain
+ * `url.includes('x.com')` wrongly classifies `netflix.com`, `max.com`, etc.
+ * (and any URL whose path merely contains a token like `youtu.be`) as a
+ * video platform, routing ordinary files to yt-dlp and mislabelling content
+ * types. Mirrors the host-boundary check used in execution.ts.
+ */
+function isVideoPlatformUrl(url: string): boolean {
+  let host: string;
+  try {
+    host = new URL(url).hostname.toLowerCase();
+  } catch {
+    return false;
+  }
+  return VIDEO_PLATFORM_DOMAINS.some((d) => host === d || host.endsWith(`.${d}`));
+}
 
 const IMAGE_EXTENSIONS = new Set(['.jpg', '.jpeg', '.png', '.gif', '.webp', '.svg', '.ico', '.bmp', '.avif']);
 const VIDEO_EXTENSIONS = new Set(['.mp4', '.webm', '.avi', '.mov', '.mkv', '.flv', '.m3u8', '.ts']);
@@ -60,12 +94,11 @@ export function detectContentType(url: string, contentType?: string): 'image' | 
     if (contentType.startsWith('text/') || contentType.includes('json') || contentType.includes('xml')) return 'document';
   }
 
-  const urlLower = url.toLowerCase();
   const ext = path.extname(new URL(url).pathname).toLowerCase();
 
   if (IMAGE_EXTENSIONS.has(ext)) return 'image';
   if (VIDEO_EXTENSIONS.has(ext)) return 'video';
-  if (VIDEO_PLATFORM_DOMAINS.some(d => urlLower.includes(d))) return 'video';
+  if (isVideoPlatformUrl(url)) return 'video';
   if (DOC_EXTENSIONS.has(ext)) return 'document';
   return 'binary';
 }
@@ -74,8 +107,7 @@ export function detectContentType(url: string, contentType?: string): 'image' | 
  * Check if URL requires yt-dlp for download.
  */
 export function requiresYtdlp(url: string): boolean {
-  const urlLower = url.toLowerCase();
-  return VIDEO_PLATFORM_DOMAINS.some(d => urlLower.includes(d));
+  return isVideoPlatformUrl(url);
 }
 
 /**
@@ -86,8 +118,10 @@ export async function httpDownload(
   destPath: string,
   options: DownloadOptions = {},
   redirectCount = 0,
-): Promise<{ success: boolean; size: number; error?: string }> {
-  const { cookies, headers = {}, timeout = 30000, onProgress, maxRedirects = 10 } = options;
+): Promise<HttpDownloadResult> {
+  const {
+    cookies, headers = {}, timeout = 30000, onProgress, maxRedirects = 10, includeContentType = false,
+  } = options;
 
   const requestHeaders: Record<string, string> = {
     'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36',
@@ -98,7 +132,8 @@ export async function httpDownload(
     requestHeaders['Cookie'] = cookies;
   }
 
-  const tempPath = `${destPath}.tmp`;
+  // Keep each in-flight download isolated, including its failure cleanup.
+  const tempPath = path.join(path.dirname(destPath), `.opencli-download-${randomUUID()}.tmp`);
 
   const cleanupTempFile = async () => {
     try {
@@ -166,7 +201,15 @@ export async function httpDownload(
         fs.createWriteStream(tempPath),
       );
       await fs.promises.rename(tempPath, destPath);
-      return { success: true, size: received };
+      const contentType = includeContentType
+        ? response.headers.get('content-type')?.split(';', 1)[0]?.trim().toLowerCase()
+        : undefined;
+      return {
+        success: true,
+        size: received,
+        ...(includeContentType && { finalUrl: url }),
+        ...(contentType && { contentType }),
+      };
     } catch (err) {
       await cleanupTempFile();
       return { success: false, size: 0, error: getErrorMessage(err) };
@@ -311,7 +354,9 @@ export async function ytdlpDownload(
     });
 
     proc.on('close', (code) => {
-      if (code === 0 && fs.existsSync(destPath)) {
+      if (code !== 0) {
+        resolve({ success: false, size: 0, error: errorOutput.slice(0, 200) || `Exit code ${code}` });
+      } else if (fs.existsSync(destPath)) {
         const stats = fs.statSync(destPath);
         resolve({ success: true, size: stats.size });
       } else {
