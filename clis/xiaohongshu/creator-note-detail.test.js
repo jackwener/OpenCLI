@@ -1,3 +1,4 @@
+import { JSDOM } from 'jsdom';
 import { describe, expect, it, vi } from 'vitest';
 
 import { fetchCreatorNoteDetailRows, appendAudienceRows, appendTrendRows, parseCreatorNoteDetailDomData, parseCreatorNoteDetailText } from './creator-note-detail.js';
@@ -7,7 +8,7 @@ describe('xiaohongshu creator-note-detail', () => {
     it.each([id, `${detail}?source=dashboard&noteId=${id}`])('uses only the note ID from %s', async input => {
         const page = {
             goto: vi.fn(), wait: vi.fn(),
-            evaluate: async () => ({ sections: [{ title: '基础数据', metrics: [{ label: '曝光数', value: '10' }] }] }),
+            evaluate: async js => js.includes('function observeCreator') ? 'ready' : ({ sections: [{ title: '基础数据', metrics: [{ label: '曝光数', value: '10' }] }] }),
         };
         const rows = await fetchCreatorNoteDetailRows(page, input);
         expect(rows[0]).toMatchObject({ metric: 'note_id', value: id });
@@ -22,6 +23,55 @@ describe('xiaohongshu creator-note-detail', () => {
         await expect(fetchCreatorNoteDetailRows(page, input)).rejects.toMatchObject({ code: 'ARGUMENT' });
         expect(page.goto).not.toHaveBeenCalled();
     });
+    it('does not install a hook or change the history on a login redirect', async () => {
+        const dom = new JSDOM('', { url: 'https://creator.xiaohongshu.com/login', runScripts: 'outside-only' });
+        const fetch = dom.window.fetch = vi.fn();
+        const page = { goto: vi.fn(), wait: vi.fn(), evaluate: async js => dom.window.eval(js) };
+        try {
+            await expect(fetchCreatorNoteDetailRows(page, id)).rejects.toMatchObject({ code: 'AUTH_REQUIRED' });
+            expect(dom.window.location.pathname).toBe('/login');
+            expect(dom.window.fetch).toBe(fetch);
+        } finally { dom.window.close(); }
+    });
+
+    it('ignores a different note and restores hooks after a scoped XHR capture', async () => {
+        const dom = new JSDOM('', { url: 'https://creator.xiaohongshu.com/statistics', runScripts: 'outside-only' });
+        const { window } = dom;
+        class FakeRequest extends window.EventTarget {
+            open(_method, url) { this.responseURL = url; }
+            send() {
+                this.status = 200;
+                this.responseText = this.responseURL.endsWith(id) ? '{"data":{"gender":[]}}' : 'unrelated';
+                this.dispatchEvent(new window.Event('load'));
+            }
+        }
+        window.XMLHttpRequest = FakeRequest;
+        const open = FakeRequest.prototype.open;
+        const fetch = window.fetch = vi.fn();
+        window.addEventListener('popstate', () => {
+            for (const value of ['bbbbbbbbbbbbbbbbbbbbbbbb', id]) {
+                const xhr = new window.XMLHttpRequest();
+                xhr.open('GET', '/api/galaxy/creator/datacenter/note/audience/source/detail?note_id=' + value);
+                xhr.send();
+            }
+        });
+        const captures = [];
+        const page = { goto: vi.fn(), wait: vi.fn(), evaluate: async source => {
+            if (source.includes('.shell-container')) return { sections: [{ title: '基础数据', metrics: [{ label: '曝光数', value: '10' }] }] };
+            const value = await window.eval(source);
+            captures.push(JSON.stringify(value));
+            return value;
+        } };
+        try {
+            await expect(fetchCreatorNoteDetailRows(page, id)).resolves.toContainEqual(expect.objectContaining({ metric: '曝光数' }));
+            expect(captures.join('')).toContain('gender');
+            expect(captures.join('')).not.toContain('unrelated');
+            expect(window.XMLHttpRequest).toBe(FakeRequest);
+            expect(FakeRequest.prototype.open).toBe(open);
+            expect(window.fetch).toBe(fetch);
+        } finally { dom.window.close(); }
+    });
+
     it('parses note detail page text into info and metric rows', () => {
         const bodyText = `笔记数据详情
 示例内容复盘
@@ -195,4 +245,19 @@ describe('xiaohongshu creator-note-detail', () => {
         ]);
     });
 
+});
+
+it('stops when the selected Creator Center note changes while waiting', async () => {
+    const dom = new JSDOM('', { url: 'https://creator.xiaohongshu.com/statistics', runScripts: 'outside-only' });
+    dom.window.fetch = vi.fn();
+    const page = {
+        goto: vi.fn(),
+        wait: () => dom.window.history.replaceState({}, '', '?noteId=bbbbbbbbbbbbbbbbbbbbbbbb'),
+        evaluate: async source => source.includes('.shell-container')
+            ? { sections: [{ title: '基础数据', metrics: [{ label: '曝光数', value: '10' }] }] }
+            : dom.window.eval(source),
+    };
+    try {
+        await expect(fetchCreatorNoteDetailRows(page, '6954f5e3000000001f0079f9')).rejects.toMatchObject({ code: 'COMMAND_EXEC' });
+    } finally { dom.window.close(); }
 });

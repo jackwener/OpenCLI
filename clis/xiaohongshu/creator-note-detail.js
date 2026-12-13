@@ -9,7 +9,8 @@
  * Requires: logged into creator.xiaohongshu.com in Chrome.
  */
 import { cli, Strategy } from '@jackwener/opencli/registry';
-import { CommandExecutionError, EmptyResultError } from '@jackwener/opencli/errors';
+import { AuthRequiredError, CommandExecutionError, EmptyResultError } from '@jackwener/opencli/errors';
+import { withCreatorCapture } from './creator-capture.js';
 import { creatorNoteId } from './note-helpers.js';
 const NOTE_DETAIL_DATETIME_RE = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/;
 const NOTE_DETAIL_METRICS = [
@@ -252,20 +253,6 @@ const DETAIL_API_ENDPOINTS = [
 ];
 const CAPTURE_POLL_ATTEMPTS = 20;
 const CAPTURE_POLL_INTERVAL_S = 0.5;
-function detailApiEndpointForUrl(url) {
-    if (!url)
-        return null;
-    try {
-        const parsed = new URL(String(url), 'https://creator.xiaohongshu.com');
-        return DETAIL_API_ENDPOINTS.find((endpoint) => parsed.pathname === endpoint.suffix) ?? null;
-    }
-    catch {
-        return null;
-    }
-}
-function findCapturedUrl(captureMap, suffix) {
-    return Object.keys(captureMap).find((url) => detailApiEndpointForUrl(url)?.suffix === suffix);
-}
 function isPlainObject(value) {
     return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
@@ -303,6 +290,7 @@ function parseCapturedJson(capture, endpoint) {
     if (!capture || typeof capture !== 'object') {
         throw new CommandExecutionError(`xiaohongshu creator-note-detail: malformed capture for ${suffix}`);
     }
+    if (capture.status === 401) throw new AuthRequiredError('creator.xiaohongshu.com');
     if (capture.ok !== true) {
         throw new CommandExecutionError(`xiaohongshu creator-note-detail: signed API ${suffix} returned HTTP ${capture.status ?? 'non-2xx'}`);
     }
@@ -318,103 +306,28 @@ function parseCapturedJson(capture, endpoint) {
         throw new CommandExecutionError(`xiaohongshu creator-note-detail: signed API ${suffix} returned invalid JSON or payload shape`);
     }
 }
-// Capture the dashboard's signed datacenter/note responses on window.__xhsCapture
-// since a direct fetch() from page.evaluate bypasses the x-s signing and gets 406.
-async function installXhsFetchCaptureHook(page) {
-    await page.evaluate(`(() => {
-    const targetPaths = ${JSON.stringify(DETAIL_API_ENDPOINTS.map((endpoint) => endpoint.suffix))};
-    const shouldCapture = (url) => {
-      try {
-        return targetPaths.includes(new URL(String(url), window.location.origin).pathname);
-      } catch (_) {
-        return false;
-      }
-    };
-    // Reset the buffer every call so stale captures from a previous run on
-    // the same tab cannot leak into the current navigation's harvest.
-    window.__xhsCapture = {};
-    if (window.__xhsCaptureInstalled) return;
-    window.__xhsCaptureInstalled = true;
-    const origFetch = window.fetch;
-    window.fetch = async function(...args) {
-      const resp = await origFetch.apply(this, args);
-      try {
-        const url = typeof args[0] === 'string' ? args[0] : (args[0] && args[0].url) || '';
-        if (shouldCapture(url)) {
-          resp.clone().text().then((body) => {
-            try { window.__xhsCapture[url] = { status: resp.status, ok: resp.ok, body }; } catch (_) {}
-          }).catch(() => {});
-        }
-      } catch (_) {}
-      return resp;
-    };
-    const OrigXHR = window.XMLHttpRequest;
-    function HookedXHR() {
-      const xhr = new OrigXHR();
-      const origOpen = xhr.open;
-      let capturedUrl = '';
-      xhr.open = function(method, url, ...rest) {
-        capturedUrl = url;
-        return origOpen.call(this, method, url, ...rest);
-      };
-      xhr.addEventListener('load', () => {
-        try {
-          if (shouldCapture(capturedUrl)) {
-            window.__xhsCapture[capturedUrl] = { status: xhr.status, ok: xhr.status >= 200 && xhr.status < 300, body: xhr.responseText };
-          }
-        } catch (_) {}
-      });
-      return xhr;
-    }
-    HookedXHR.prototype = OrigXHR.prototype;
-    // Preserve readyState constants (UNSENT / OPENED / HEADERS_RECEIVED / LOADING / DONE)
-    // since dashboard code may read XMLHttpRequest.DONE etc against the constructor.
-    for (const key of ['UNSENT', 'OPENED', 'HEADERS_RECEIVED', 'LOADING', 'DONE']) {
-      if (key in OrigXHR) HookedXHR[key] = OrigXHR[key];
-    }
-    window.XMLHttpRequest = HookedXHR;
-  })()`);
-}
 async function captureNoteDetailPayload(page, noteId) {
-    await installXhsFetchCaptureHook(page);
-    // SPA-navigate inside the dashboard so the React router re-fires the
-    // signed datacenter/note/* requests under our hook. A second page.goto
-    // would wipe the hook before the first auto-fetch can land.
-    await page.evaluate(`(() => {
-    const target = '/statistics/note-detail?noteId=' + ${JSON.stringify(noteId)};
-    history.pushState({}, '', target);
-    window.dispatchEvent(new PopStateEvent('popstate'));
-  })()`);
-    const wantedSuffixes = DETAIL_API_ENDPOINTS.map((endpoint) => endpoint.suffix);
-    let captureMap = {};
-    for (let i = 0; i < CAPTURE_POLL_ATTEMPTS; i++) {
-        await page.wait(CAPTURE_POLL_INTERVAL_S);
-        let raw;
-        try {
-            raw = await page.evaluate('JSON.stringify(window.__xhsCapture || {})');
-            captureMap = typeof raw === 'string' ? JSON.parse(raw) : {};
+    const paths = DETAIL_API_ENDPOINTS.map(endpoint => endpoint.suffix);
+    return withCreatorCapture(page, paths, noteId, async read => {
+        let map;
+        for (let i = 0; i < CAPTURE_POLL_ATTEMPTS; i++) {
+            await page.wait(CAPTURE_POLL_INTERVAL_S);
+            map = await read();
+            if (paths.every(path => Object.hasOwn(map, path))) break;
         }
-        catch {
-            throw new CommandExecutionError('xiaohongshu creator-note-detail: failed to read signed datacenter/note capture buffer');
+        const payload = {};
+        for (const endpoint of DETAIL_API_ENDPOINTS) {
+            if (Object.hasOwn(map, endpoint.suffix)) {
+                payload[endpoint.key] = parseCapturedJson(map[endpoint.suffix], endpoint);
+            }
         }
-        if (!captureMap || typeof captureMap !== 'object' || Array.isArray(captureMap)) {
-            throw new CommandExecutionError('xiaohongshu creator-note-detail: malformed signed datacenter/note capture buffer');
-        }
-        const captured = wantedSuffixes.filter((suffix) => findCapturedUrl(captureMap, suffix));
-        if (captured.length === wantedSuffixes.length)
-            break;
-    }
-    const payload = {};
-    for (const endpoint of DETAIL_API_ENDPOINTS) {
-        const matchUrl = findCapturedUrl(captureMap, endpoint.suffix);
-        if (!matchUrl)
-            continue;
-        payload[endpoint.key] = parseCapturedJson(captureMap[matchUrl], endpoint);
-    }
-    return Object.keys(payload).length > 0 ? payload : null;
+        return payload;
+    });
 }
-async function captureNoteDetailDomData(page) {
+async function captureNoteDetailDomData(page, noteId) {
     const result = await page.evaluate(`() => {
+    if (location.origin !== 'https://creator.xiaohongshu.com' || location.pathname !== '/statistics/note-detail'
+        || new URLSearchParams(location.search).getAll('noteId').join() !== ${JSON.stringify(noteId)}) return null;
     const norm = (value) => (value || '').trim();
     const sections = Array.from(document.querySelectorAll('.shell-container')).map((container) => {
       const containerText = norm(container.innerText);
@@ -435,25 +348,20 @@ async function captureNoteDetailDomData(page) {
       title: norm(document.querySelector('.note-title')?.innerText),
       infoText: norm(document.querySelector('.note-info-content')?.innerText),
       sections,
+      text: sections.length ? '' : document.body.innerText,
     };
   }`);
     if (!result || typeof result !== 'object')
-        return null;
+        throw new CommandExecutionError('Creator Center changed pages while reading the note.');
     return result;
 }
 export async function fetchCreatorNoteDetailRows(page, input) {
     const noteId = creatorNoteId(input);
-    // Land on the dashboard root first so the React app boots before the
-    // note-specific signed APIs fire. captureNoteDetailPayload then installs
-    // the fetch+XHR hook and SPA-navigates to /statistics/note-detail under
-    // it, which is what surfaces the audience / trend rows.
-    await page.goto('https://creator.xiaohongshu.com/statistics');
     const apiPayload = await captureNoteDetailPayload(page, noteId);
-    const domData = await captureNoteDetailDomData(page).catch(() => null);
+    const domData = await captureNoteDetailDomData(page, noteId);
     let rows = parseCreatorNoteDetailDomData(domData, noteId);
     if (rows.length === 0) {
-        const bodyText = await page.evaluate('() => document.body.innerText');
-        rows = parseCreatorNoteDetailText(typeof bodyText === 'string' ? bodyText : '', noteId);
+        rows = parseCreatorNoteDetailText(domData.text || '', noteId);
     }
     appendTrendRows(rows, apiPayload ?? undefined);
     appendAudienceRows(rows, apiPayload ?? undefined);

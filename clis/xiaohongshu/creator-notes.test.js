@@ -166,8 +166,7 @@ describe('xiaohongshu creator-notes', () => {
         };
         const page = createPageMock(undefined);
         page.evaluate = vi.fn()
-            .mockResolvedValueOnce(undefined)
-            .mockResolvedValueOnce(undefined)
+            .mockResolvedValueOnce('ready')
             .mockResolvedValueOnce(JSON.stringify(captureMap))
             .mockResolvedValueOnce(false);
 
@@ -223,7 +222,8 @@ describe('xiaohongshu creator-notes', () => {
             if (source.includes('function extractNoteManagerCards')) {
                 return Function('document', `return ${source}`)(dom.window.document);
             }
-            if (source.includes('window.__xhsCapture ||')) return '{}';
+            if (source.includes('function observeCreator')) return 'ready';
+            if (source.includes('__opencliCreatorCapture.records')) return {};
             if (source.includes("'HTTP ' + resp.status")) return { error: 'HTTP 406' };
             return undefined;
         });
@@ -247,4 +247,67 @@ describe('xiaohongshu creator-notes', () => {
         }
     });
 
+});
+
+describe('Creator Center capture lifetime and identity', () => {
+    const id = '6954f5e3000000001f0079f9';
+    const listPath = '/api/galaxy/creator/datacenter/note/analyze/list';
+    const command = getRegistry().get('xiaohongshu/creator-notes');
+    it('does not accept a different host, a nested path or a query containing the endpoint', () => {
+        const entry = { ok: true, body: JSON.stringify({ data: { note_infos: [{ id }] } }) };
+        for (const key of ['https://other.test' + listPath, listPath + '/extra', '/redirect?next=' + listPath]) {
+            expect(__test__.harvestAnalyzeListCaptures({ [key]: entry }).items).toEqual([]);
+        }
+    });
+    it('does not build an unreadable detail link from an invalid captured ID', () => {
+        const data = { note_infos: [{ id: 'abc' }] };
+        expect(() => __test__.harvestAnalyzeListCaptures({ [listPath]: { ok: true, body: JSON.stringify({ data }) } }))
+            .toThrow(CommandExecutionError);
+    });
+    it('keeps missing card metrics in their original positions', () => {
+        const dom = new JSDOM('<div class="note-card"><span class="note-card__stat">0</span><span class="note-card__stat">—</span><span class="note-card__stat">8</span><span class="note-card__stat">1.2万</span></div>', { runScripts: 'outside-only' });
+        try {
+            expect(dom.window.eval(__test__.EXTRACT_NOTE_MANAGER_CARDS_JS)[0].metrics).toEqual([0, null, 8, '1.2万']);
+        } finally { dom.window.close(); }
+    });
+    it.each([0, -2, 1.2])('rejects an invalid limit %s before touching a tab', async limit => {
+        const page = createPageMock();
+        await expect(command.func(page, { limit })).rejects.toMatchObject({ code: 'ARGUMENT' });
+        expect(page.goto).not.toHaveBeenCalled();
+    });
+
+    it.each([false, true])('restores the page hooks and keeps unrelated data in the browser (broken=%s)', async broken => {
+        const dom = new JSDOM('', { url: 'https://creator.xiaohongshu.com/statistics', runScripts: 'outside-only' });
+        const { window } = dom;
+        const originalXhr = window.XMLHttpRequest;
+        const originalOpen = originalXhr.prototype.open;
+        const fetch = window.fetch = vi.fn(async url => ({
+            ok: true, status: 200, clone() { return this; },
+            text: async () => JSON.stringify({ data: {
+                total: broken ? 4 : 1, note_infos: [{ id, title: url.includes('/unrelated') ? 'UNRELATED' : 'Post', read_count: 0 }],
+            } }),
+        }));
+        const reads = [];
+        window.addEventListener('popstate', () => {
+            void window.fetch('/api/galaxy/unrelated');
+            void window.fetch(listPath + '?page_num=1&signed=private_fixture');
+        });
+        const page = {
+            goto: vi.fn(), wait: () => new Promise(resolve => setImmediate(resolve)),
+            evaluate: async source => {
+                const data = await window.eval(source);
+                reads.push(JSON.stringify(data));
+                return data;
+            },
+        };
+        try {
+            const pending = command.func(page, { limit: 4 });
+            if (broken) await expect(pending).rejects.toMatchObject({ code: 'COMMAND_EXEC' });
+            else await expect(pending).resolves.toMatchObject([{ id, title: 'Post', views: 0, likes: null }]);
+            expect(window.fetch).toBe(fetch);
+            expect(window.XMLHttpRequest).toBe(originalXhr);
+            expect(originalXhr.prototype.open).toBe(originalOpen);
+            expect(reads.join('')).not.toMatch(/UNRELATED|private_fixture/);
+        } finally { dom.window.close(); }
+    });
 });
