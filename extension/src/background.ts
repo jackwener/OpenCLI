@@ -332,6 +332,10 @@ const CONTAINER_TAB_GROUP_TITLE: Record<OwnedWindowRole, string> = {
 };
 const OWNED_TAB_GROUP_COLOR: chrome.tabGroups.ColorEnum = 'orange';
 let leaseMutationQueue: Promise<void> = Promise.resolve();
+// Opera can expose group IDs that tabGroups.update cannot use.
+// A failure is scoped to this worker. A later restart can probe support again.
+let tabGroupsAvailable = [chrome.tabs.group, chrome.tabs.ungroup, chrome.tabGroups?.get,
+  chrome.tabGroups?.query, chrome.tabGroups?.update].every(method => typeof method === 'function');
 const ownedContainers: Record<OwnedWindowRole, {
   windowId: number | null;
   groupId: number | null;
@@ -883,7 +887,7 @@ async function createOwnedGroup(
   role: OwnedWindowRole,
   windowId: number,
   ids: number[],
-): Promise<OwnedContainerGroup> {
+): Promise<OwnedContainerGroup | null> {
   if (ids.length === 0) throw new Error(`Cannot create ${role} tab group without tabs`);
   await ensureTabsInWindow(ids, windowId);
   const groupId = await chrome.tabs.group({ tabIds: ids, createProperties: { windowId } });
@@ -896,11 +900,23 @@ async function createOwnedGroup(
   // on failure or the recorded id dangles.
   if (role === 'interactive') interactiveGroupLedger.add(groupId);
   await persistRuntimeState();
-  const group = await chrome.tabGroups.update(groupId, {
-    color: OWNED_TAB_GROUP_COLOR,
-    title: CONTAINER_TAB_GROUP_TITLE[role],
-    collapsed: false,
-  });
+  let group: chrome.tabGroups.TabGroup;
+  try {
+    group = await chrome.tabGroups.update(groupId, {
+      color: OWNED_TAB_GROUP_COLOR,
+      title: CONTAINER_TAB_GROUP_TITLE[role],
+      collapsed: false,
+    });
+  } catch (err) {
+    // Opera can reject the id tabs.group just returned. Missing older groups
+    // elsewhere are ordinary races and must leave browser capabilities intact.
+    if (!isMissingTabGroupError(err)) throw err;
+    tabGroupsAvailable = false;
+    ownedContainers[role].groupId = null;
+    interactiveGroupLedger.delete(groupId);
+    await persistRuntimeState();
+    return null;
+  }
   updateOwnedSessionWindowForTabs(role, ids, group.windowId);
   return { id: group.id, windowId: group.windowId, title: group.title };
 }
@@ -933,7 +949,12 @@ async function ensureOwnedContainerGroupUnlocked(
   role: OwnedWindowRole,
   fallbackWindowId: number | null,
   ids: number[],
+  retryMissingGroup = true,
 ): Promise<OwnedContainerGroup | null> {
+  // Check inside the serialized operation so queued callers also skip the APIs
+  // after the first failure. Keep the window ownership anchor in ungrouped mode.
+  if (!tabGroupsAvailable) return null;
+
   try {
     const candidates = await collectOwnedGroupCandidates(role);
     const selected = selectOwnedContainerGroupCandidate(candidates);
@@ -957,7 +978,7 @@ async function ensureOwnedContainerGroupUnlocked(
         interactiveGroupLedger.add(canonical.id);
         await persistRuntimeState();
       }
-    } else {
+    } else if (tabGroupsAvailable) {
       ownedContainers[role].groupId = null;
       if (fallbackWindowId === null) {
         const idleWindow = role === 'interactive' && ids.length === 0
@@ -969,6 +990,11 @@ async function ensureOwnedContainerGroupUnlocked(
     return canonical;
   } catch (err) {
     console.warn(`[opencli] Failed to ensure ${role} tab group: ${err instanceof Error ? err.message : String(err)}`);
+    if (isMissingTabGroupError(err)) {
+      if (retryMissingGroup) return ensureOwnedContainerGroupUnlocked(role, fallbackWindowId, ids, false);
+      ownedContainers[role].groupId = null;
+      return null;
+    }
     throw err;
   }
 }
@@ -1002,7 +1028,7 @@ async function ensureOwnedContainerWindowUnlocked(
   mode: WindowMode = 'background',
 ): Promise<OwnedWindow> {
   const container = ownedContainers[role];
-  const idle = await findIdleWindow(role, getReservedIdleTabs());
+  const idle = await findIdleWindow(role, getReservedIdleTabs(), tabGroupsAvailable);
   if (idle && (container.windowId === null || container.windowId === idle.windowId)) {
     container.windowId = idle.windowId;
     container.groupId = idle.groupId;
@@ -1032,12 +1058,14 @@ async function ensureOwnedContainerWindowUnlocked(
           initialTabId,
         };
       }
-      if (role === 'interactive') {
+      if (role === 'interactive' && tabGroupsAvailable) {
         container.windowId = null;
         container.groupId = null;
       } else {
         await focusOwnedWindowIfRequested(windowId, mode);
-        const initialTabId = await findReusableOwnedContainerTab(windowId, null);
+        // Without groups, only the verified idle path above can identify a
+        // reusable browser tab. An extra blank tab may belong to the user.
+        const initialTabId = role === 'automation' ? await findReusableOwnedContainerTab(windowId, null) : undefined;
         return {
           windowId,
           initialTabId,
@@ -2306,7 +2334,7 @@ async function handleCloseWindow(cmd: Command, leaseKey: string): Promise<Result
         // Only touch the lease's tab, even if the user added pages to its window.
         // Ungroup first so Chrome does not save the closing automation group.
         const tab = await chrome.tabs.get(tabId);
-        if (tab.groupId !== undefined && tab.groupId !== chrome.tabGroups.TAB_GROUP_ID_NONE) {
+        if (tabGroupsAvailable && tab.groupId !== undefined && tab.groupId !== chrome.tabGroups.TAB_GROUP_ID_NONE) {
           await chrome.tabs.ungroup(tabId);
         }
         await safeDetach(tabId);
@@ -2434,7 +2462,7 @@ async function releaseLease(leaseKey: string, reason: string = 'released'): Prom
           if (role === 'interactive' && idleUrl !== null) {
             const currentTab = tab.groupId !== undefined ? tab : await chrome.tabs.get(parkedTabId);
             const activeGroupId =
-              currentTab.groupId !== undefined && currentTab.groupId !== chrome.tabGroups.TAB_GROUP_ID_NONE
+              tabGroupsAvailable && currentTab.groupId !== undefined && currentTab.groupId !== chrome.tabGroups.TAB_GROUP_ID_NONE
                 ? currentTab.groupId
                 : null;
             const dissolvedGroupId = activeGroupId ?? ownedContainers.interactive.groupId;

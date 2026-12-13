@@ -38,7 +38,7 @@ export interface IdleWindow {
   groupId: number | null;
 }
 
-export async function findIdleWindow(role: OwnedWindowRole, reservedTabs: Set<number>): Promise<IdleWindow | null> {
+export async function findIdleWindow(role: OwnedWindowRole, reservedTabs: Set<number>, allowGroups = true): Promise<IdleWindow | null> {
   const url = await idlePlaceholderUrl(role);
   if (!url) return null;
   const tabs = (await chrome.tabs.query({})).filter(tab => tab.url === url || tab.pendingUrl === url);
@@ -53,7 +53,7 @@ export async function findIdleWindow(role: OwnedWindowRole, reservedTabs: Set<nu
   let groupId: number | null = null;
   const current = windowTabs[0];
   if (current.groupId !== undefined && current.groupId !== -1) {
-    if (role === 'automation') return null;
+    if (role === 'automation' || !allowGroups) return null;
     const group = await chrome.tabGroups.get(current.groupId);
     if (group.windowId !== tab.windowId) return null;
     groupId = group.id;
