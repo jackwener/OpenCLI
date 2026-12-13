@@ -325,6 +325,14 @@ export const DETAIL_COLUMNS = [
 // The page returns job records only. jobsToListRows owns the output contract.
 export const READ_SEARCH_RESULTS = String.raw`(async () => {
     const text = el => (el?.innerText ?? el?.textContent ?? '').trim();
+    const visible = card => {
+        if (card.closest('[hidden], [inert], [aria-hidden="true"]')) return false;
+        for (let node = card; node; node = node.parentElement) {
+            const style = getComputedStyle(node);
+            if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+        }
+        return true;
+    };
     const readCard = card => {
         const link = card.querySelector('h2 a[href*="/jobs/"]');
         const href = new URL(link.href, location.href);
@@ -348,11 +356,13 @@ export const READ_SEARCH_RESULTS = String.raw`(async () => {
     for (let i = 0; i <= 30; i++) {
         if (/\/(ab\/account-security\/login|nx\/login)/.test(location.pathname)) return { onLogin: true };
         if (document.title.toLowerCase().includes('just a moment') || document.querySelector('[id^="cf-"]')) return { challenge: true };
+        if (location.origin !== 'https://www.upwork.com' || !/^\/nx\/search\/jobs\/?$/.test(location.pathname)) return { redirected: true };
         const jobs = window.__NUXT__?.state?.jobsSearch?.jobs;
-        if (Array.isArray(jobs)) return { ready: true, jobs };
+        if (Array.isArray(jobs) && jobs.length) return { ready: true, jobs };
         const cards = Array.from(document.querySelectorAll('article:has(h2 a[href*="/jobs/"])'))
-            .filter(card => !card.closest('[hidden], [aria-hidden="true"]'));
+            .filter(visible);
         if (cards.length) return { ready: true, jobs: cards.map(readCard) };
+        if (Array.isArray(jobs)) return { ready: true, jobs };
         if (i < 30) await new Promise(resolve => setTimeout(resolve, 500));
     }
     return { ready: false };

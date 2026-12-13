@@ -140,13 +140,15 @@ function batchViewThreadRows(body) {
   // Legacy /bv payloads (19 top-level fields) carried the thread rows at
   // body[2]. Current Gmail appends a 20th field: a list of tagged sections
   // where a section of the form [2, <thread wrappers>, ...] holds the rows.
-  if (Array.isArray(body[2]) && body[2].length > 0) return body[2];
+  if (body[2] != null && !Array.isArray(body[2])) throw new CommandExecutionError('Gmail batch-view returned malformed thread rows');
+  if (body[2]?.length) return body[2];
   if (body.length === 19) return [];
   if (!Array.isArray(body[19])) {
     throw new CommandExecutionError('Gmail batch-view returned malformed sections');
   }
   return body[19].flatMap(section => {
-    if (section?.[0] !== 2) return [];
+    if (!Array.isArray(section) || !Number.isInteger(section[0])) throw new CommandExecutionError('Gmail batch-view returned a malformed section tag');
+    if (section[0] !== 2) return [];
     if (!Array.isArray(section[1])) {
       throw new CommandExecutionError('Gmail batch-view returned a malformed thread section');
     }
@@ -163,7 +165,10 @@ export function parseBatchView(body) {
       throw new CommandExecutionError(`Gmail batch-view returned a malformed thread at index ${index}`);
     }
     const threadId = cleanString(record[3]).replace(/^#/, '');
-    const messages = Array.isArray(record[4]) ? record[4] : [];
+    const messages = record[4];
+    if (!Array.isArray(messages) || messages.some(message => !Array.isArray(message))) {
+      throw new CommandExecutionError(`Gmail batch-view returned malformed messages at index ${index}`);
+    }
     const latest = messages.at(-1);
     const sender = senderFromSummary(latest);
     if (!threadId) throw new CommandExecutionError(`Gmail batch-view returned a thread without an id at index ${index}`);
