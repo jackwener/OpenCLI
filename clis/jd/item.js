@@ -5,7 +5,8 @@
  * 用法: opencli jd item 100291143898
  */
 import { cli, Strategy } from '@jackwener/opencli/registry';
-import { AuthRequiredError, CommandExecutionError } from '@jackwener/opencli/errors';
+import { CommandExecutionError } from '@jackwener/opencli/errors';
+import { detectJdGate, detectJdPageState, jdGateError } from './page-state.js';
 function normalizePositiveInt(value, fallback) {
     const n = Number(value);
     return Number.isFinite(n) && n >= 0 ? Math.floor(n) : fallback;
@@ -518,28 +519,6 @@ function extractSpecs() {
     }
     return specs;
 }
-function detectJdPageState(expectedSku) {
-    const href = location.href;
-    const title = document.title || '';
-    const bodyText = document.body?.innerText || document.body?.textContent || '';
-    const hasProductMarker = Boolean(document.querySelector('.product-title, .sku-title, #spec-list, #J-detail, #SPXQ-title, [class*="_gallery_"]'));
-    const text = `${title}\n${bodyText}`;
-    const isLoginPage = /passport\.jd\.com|\/login\.aspx/.test(href) || /京东-欢迎登录|京东登录/.test(title);
-    const hasSecurityChallenge = /risk_handler|安全验证|安全校验|完成安全验证|滑块|captcha|访问过于频繁|验证中心|京东验证/.test(`${href}\n${text}`);
-    const loginOnlyWithoutProduct = /请登录|登录/.test(text) && !hasProductMarker;
-    const looksBlocked = isLoginPage || hasSecurityChallenge || loginOnlyWithoutProduct;
-    const onExpectedItemUrl = new RegExp(`item\.jd\.com/${expectedSku}\.html`).test(href);
-    return {
-        href,
-        title,
-        isProductPage: hasProductMarker && onExpectedItemUrl && !looksBlocked,
-        hasProductMarker,
-        onExpectedItemUrl,
-        looksBlocked,
-        isLoginPage,
-        hasSecurityChallenge,
-    };
-}
 cli({
     site: 'jd',
     name: 'item',
@@ -561,21 +540,24 @@ cli({
             help: '图片数量上限（默认200）',
         },
     ],
-    columns: ['title', 'price', 'shop', 'specs', 'mainImages', 'detailImages'],
+    columns: ['title', 'price', 'shop', 'specs', 'mainImages', 'detailImages', 'totalImages', 'pageState'],
     func: async (page, kwargs) => {
         const sku = normalizeJdSkuInput(kwargs.sku);
         const maxImages = normalizePositiveInt(kwargs.images, 200);
         const url = `https://item.jd.com/${sku}.html`;
         const currentHref = await page.evaluate(`location.href`).catch(() => '');
-        if (!currentHref.includes(`item.jd.com/${sku}.html`)) {
+        if (currentHref.split(/[?#]/, 1)[0] !== url) {
             await page.goto(url, { waitUntil: 'load' });
             await page.wait(2);
         }
         const initialState = await page.evaluate(`(() => {
+          const detectJdGate = ${detectJdGate.toString()};
           const detectJdPageState = ${detectJdPageState.toString()};
-          return detectJdPageState(${JSON.stringify(sku)});
-        })()`).catch(() => null);
-        if (!initialState?.looksBlocked) {
+          return detectJdPageState(${JSON.stringify(sku)}, detectJdGate());
+        })()`);
+        const initialError = jdGateError(initialState, 'JD item');
+        if (initialError) throw initialError;
+        if (maxImages > 0) {
             await page.evaluate(`
               (async () => {
                 const scrollJdDetailIntoView = ${scrollJdDetailIntoView.toString()};
@@ -650,8 +632,10 @@ cli({
         const fetchJdPrice = ${fetchJdPrice.toString()};
         const extractSpecsFromText = ${extractSpecsFromText.toString()};
         const extractSpecs = ${extractSpecs.toString()};
+        const detectJdGate = ${detectJdGate.toString()};
         const detectJdPageState = ${detectJdPageState.toString()};
-        const pageState = detectJdPageState(${JSON.stringify(sku)});
+        const pageState = detectJdPageState(${JSON.stringify(sku)}, detectJdGate());
+        if (!pageState.isProductPage) return { pageState, error: 'JD product page was not loaded' };
         const normalizePriceText = ${normalizePriceText.toString()};
         const extractPriceFromDom = ${extractPriceFromDom.toString()};
         const apiPrice = await fetchJdPrice(${JSON.stringify(sku)});
@@ -671,26 +655,18 @@ cli({
         const srcs = allImgs.map(img => img.src).filter(Boolean);
 
         const mainImages = extractMainImages(maxImg);
-        const detailImages = await extractDetailImagesFromPage(maxImg, ${JSON.stringify(sku)});
+        const detailImages = maxImg === 0 ? [] : await extractDetailImagesFromPage(maxImg, ${JSON.stringify(sku)});
         const specs = extractSpecs();
 
-        const result = { title, price, shop, specs, mainImages, detailImages, totalImages: new Set(srcs).size, pageState };
-        if (!pageState.isProductPage) {
-          result.error = pageState.looksBlocked
-            ? 'JD page is blocked by login/security verification'
-            : 'JD product page was not loaded';
-          result.pageState = pageState;
-        }
-        return result;
+        return { title, price, shop, specs, mainImages, detailImages, totalImages: new Set(srcs).size, pageState };
       })()
     `);
-        if (data?.error) {
-            if (data?.pageState?.looksBlocked) {
-                throw new AuthRequiredError('item.jd.com', data.error);
-            }
-            throw new CommandExecutionError(data.error);
+        const gateError = jdGateError(data?.pageState, 'JD item');
+        if (gateError) throw gateError;
+        if (data?.error || !data?.pageState?.isProductPage) {
+            throw new CommandExecutionError(data?.error || 'JD product page was not loaded');
         }
-        if (maxImages > 0 && data?.pageState?.isProductPage && (!Array.isArray(data.detailImages) || data.detailImages.length === 0)) {
+        if (maxImages > 0 && (!Array.isArray(data.detailImages) || data.detailImages.length === 0)) {
             throw new CommandExecutionError('JD item detail images were not found', 'The product page loaded, but no detail images were detected from DOM, scripts, frames, page data, or WareGraphic fallback.');
         }
         return [data];
@@ -726,5 +702,5 @@ export const __test__ = {
     extractPriceFromDom,
     extractSpecsFromText,
     extractSpecs,
-    detectJdPageState,
+    detectJdPageState: (expectedSku) => detectJdPageState(expectedSku, detectJdGate()),
 };

@@ -17,12 +17,13 @@
  * Lifecycle:
  *   - Auto-spawned by opencli on first browser command
  *   - Persistent — stays alive until explicit shutdown, SIGTERM, or uninstall
- *   - Listens on localhost:19825
+ *   - Listens on 127.0.0.1:19825 (plus [::1]:19825 for legacy `localhost` clients)
  */
 
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import { createServer as createNetServer } from 'node:net';
 import { WebSocketServer, WebSocket, type RawData } from 'ws';
-import { DEFAULT_DAEMON_PORT, isIgnorableDaemonPortEnv, unsupportedDaemonPortEnvMessage } from './constants.js';
+import { DAEMON_HOST, DEFAULT_DAEMON_PORT, isIgnorableDaemonPortEnv, unsupportedDaemonPortEnvMessage } from './constants.js';
 import { EXIT_CODES } from './errors.js';
 import { log } from './logger.js';
 import { PKG_VERSION } from './version.js';
@@ -42,6 +43,7 @@ import {
   buildSessionBusyFailure,
   getSessionLeaseKey,
   isSessionLeaseCommand,
+  parsePidFromCommandId,
 } from './session-lease.js';
 import { SLOT_WAIT_DEFAULT_MS, SiteSlotScheduler, SlotAdmission, parseSlotPolicy, validSlotWaitMs } from './site-slots.js';
 
@@ -85,6 +87,7 @@ type PendingEntry = {
    */
   leaseKey?: string;
   runId?: string;
+  activityKey?: string;
 };
 const pending = new Map<string, PendingEntry>();
 
@@ -93,6 +96,40 @@ const pending = new Map<string, PendingEntry>();
 // Chrome tab as a still-running command. Stale leases self-expire (see
 // session-lease.ts).
 const sessionLeases = new SessionLeaseRegistry();
+type TrackedSessionClient = {
+  pid: number | null;
+  command: string;
+  lastActivityAt: number;
+};
+const SESSION_ACTIVITY_TTL_MS = 24 * 60 * 60 * 1000;
+const MAX_SESSION_ACTIVITY_ENTRIES = 500;
+const sessionActivity = new Map<string, TrackedSessionClient>();
+
+function recordSessionActivity(key: string, entry: TrackedSessionClient): void {
+  // Refresh insertion order so eviction always drops the oldest idle entries.
+  sessionActivity.delete(key);
+  sessionActivity.set(key, entry);
+  if (sessionActivity.size <= MAX_SESSION_ACTIVITY_ENTRIES) return;
+  for (const [k, tracked] of sessionActivity) {
+    if (entry.lastActivityAt - tracked.lastActivityAt > SESSION_ACTIVITY_TTL_MS || sessionActivity.size > MAX_SESSION_ACTIVITY_ENTRIES) {
+      sessionActivity.delete(k);
+    }
+    if (sessionActivity.size <= MAX_SESSION_ACTIVITY_ENTRIES) break;
+  }
+}
+
+function listSessionActivity(now: number) {
+  const out: Array<{ key: string; pid: number | null; command: string; lastActivityAt: number; inFlight: boolean }> = [];
+  for (const [key, tracked] of sessionActivity) {
+    if (now - tracked.lastActivityAt > SESSION_ACTIVITY_TTL_MS) {
+      sessionActivity.delete(key);
+      continue;
+    }
+    const inFlight = [...pending.values()].some((entry) => entry.activityKey === key);
+    out.push({ key, ...tracked, inFlight });
+  }
+  return out;
+}
 
 // Per-(contextId, site) slot pools with a cancellable admission queue
 // (site-slots.ts). A queued slot-acquire is an open HTTP request.
@@ -333,6 +370,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       profiles,
       pending: pending.size,
       sessionLeases: sessionLeases.list(Date.now(), runHasPendingWork),
+      sessionActivity: listSessionActivity(Date.now()),
       siteSlots: slotAdmission.list(),
       commandResultUnknown: commandResultUnknownCount,
       memoryMB: Math.round(mem.rss / 1024 / 1024 * 10) / 10,
@@ -489,6 +527,32 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
         return;
       }
 
+      let activityKey: string | undefined;
+      if (
+        body.action !== 'sessions' &&
+        typeof body.session === 'string' &&
+        body.session.trim().length > 0
+      ) {
+        const surface = body.surface === 'adapter' ? 'adapter' : 'browser';
+        activityKey = getSessionLeaseKey(route.connection!.contextId, surface, body.session.trim());
+        if (body.action === 'close-window' || body.action === 'close-owned-tab') {
+          sessionActivity.delete(activityKey);
+          activityKey = undefined;
+        } else {
+          const clientId = typeof body.runId === 'string' && body.runId
+            ? body.runId
+            : (typeof body.id === 'string' ? body.id : '');
+          const commandLabel = typeof body.command === 'string' && body.command
+            ? body.command
+            : (typeof body.action === 'string' ? body.action : 'unknown');
+          recordSessionActivity(activityKey, {
+            pid: clientId ? parsePidFromCommandId(clientId) : null,
+            command: commandLabel,
+            lastActivityAt: Date.now(),
+          });
+        }
+      }
+
       const result = await new Promise<unknown>((resolve, reject) => {
         const timer = setTimeout(() => {
           const entry = pending.get(body.id);
@@ -509,6 +573,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
           ...(leaseKey && leaseRunId ? { leaseKey, runId: leaseRunId } : {}),
           // Slot holders (reads included) stay alive while an exec is in flight.
           ...(!leaseKey && typeof body.runId === 'string' && body.runId ? { runId: body.runId } : {}),
+          ...(activityKey ? { activityKey } : {}),
         };
         pending.set(body.id, entry);
         const failBeforeDispatch = (err: unknown) => {
@@ -645,8 +710,24 @@ wss.on('connection', (ws: WebSocket) => {
 
 // ─── Start ───────────────────────────────────────────────────────────
 
-httpServer.listen(PORT, '127.0.0.1', () => {
-  log.info(`[daemon] Listening on http://127.0.0.1:${PORT}`);
+// Browser Bridge extensions up to 1.0.26 dial `ws://localhost`, which
+// IPv6-preferring hosts resolve to ::1 first (#2690). Accept the IPv6 loopback
+// too and hand its sockets to the same HTTP server, so routing, the WebSocket
+// upgrade and the security checks stay single-sourced. Strictly `::1`, never
+// `::` (that would listen on every interface). Best effort: a host without
+// IPv6, or a foreign listener on [::1]:PORT, must not take the daemon down.
+const ipv6LoopbackServer = createNetServer((socket) => httpServer.emit('connection', socket));
+ipv6LoopbackServer.on('error', (err: NodeJS.ErrnoException) => {
+  log.warn(`[daemon] Not listening on [::1]:${PORT} (${err.code ?? err.message}); IPv4 loopback only.`);
+});
+
+httpServer.listen(PORT, DAEMON_HOST, () => {
+  log.info(`[daemon] Listening on http://${DAEMON_HOST}:${PORT}`);
+  // Only after the authoritative IPv4 bind succeeded: if another daemon owns
+  // the port, the EADDRINUSE handler below exits before touching ::1.
+  ipv6LoopbackServer.listen(PORT, '::1', () => {
+    log.info(`[daemon] Also listening on http://[::1]:${PORT}`);
+  });
 });
 
 httpServer.on('error', (err: NodeJS.ErrnoException) => {
@@ -681,6 +762,7 @@ function shutdown(): void {
   }
   pending.clear();
   for (const profile of extensionProfiles.values()) profile.ws.close();
+  if (ipv6LoopbackServer.listening) ipv6LoopbackServer.close();
   // Let the rejection responses flush before exiting — a synchronous
   // process.exit() would kill the queued microtasks that write them.
   httpServer.close(() => process.exit(EXIT_CODES.SUCCESS));
