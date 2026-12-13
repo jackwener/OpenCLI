@@ -1,6 +1,6 @@
-import { CommandExecutionError } from '@jackwener/opencli/errors';
+import { ArgumentError, CommandExecutionError, EmptyResultError } from '@jackwener/opencli/errors';
 import { cli, Strategy } from '@jackwener/opencli/registry';
-import { clampInt, requireNonEmptyQuery } from '../_shared/common.js';
+import { requireNonEmptyQuery } from '../_shared/common.js';
 import { detectJdGate, jdGateError } from './page-state.js';
 
 const SHOP_SUFFIX_PATTERN = '(?:京东自营旗舰店|官方旗舰店|京东自营|旗舰店|专卖店|自营店)';
@@ -16,10 +16,12 @@ export function extractShopFromCardText(text) {
     // Prefer the segment after the last price token so store words in titles
     // and secondary subsidy prices don't pollute shop matching.
     const priceIdx = normalized.lastIndexOf('¥');
-    const tail = priceIdx >= 0 ? normalized.slice(priceIdx).replace(/^¥[\d,.]+/, '') : normalized;
+    // The next badge can start with a digit, with no space after the price.
+    const tail = priceIdx >= 0 ? normalized.slice(priceIdx).replace(/^¥[\d,]+(?:\.\d{1,2})?/, '') : normalized;
     const cleaned = tail
         .replace(/已售\s*\d+(?:\.\d+)?[万千百十]?\+?/g, '\n')
-        .replace(/\d+(?:\.\d+)?[万千百十]?\+?\s*(?:条?评价|人(?:加购|付款|购买|收藏|已买))/g, '\n')
+        .replace(/(?:\d+(?:\.\d+)?[万千百十]?\+?|[万千百十]?\+)\s*(?:条?评价|人(?:加购|付款|购买|收藏|已买|复购)|%?好评)/g, '\n')
+        .replace(/好评率\s*\d+(?:\.\d+)?%|品牌超级店/g, '\n')
         .replace(/\d+天(?:加购|销量|热销|好评)?(?:飙升|增长)\d+(?:\.\d+)?倍/g, '\n')
         .replace(/(?:飙升|增长)\d+(?:\.\d+)?倍/g, '\n')
         .replace(/(?:每?满\d+减\d+|立减\d+(?:\.\d+)?元?|券后¥?[\d.]+|补贴[\d.]+元?|\d+期免息)/g, '\n')
@@ -148,7 +150,10 @@ cli({
     columns: ['rank', 'title', 'price', 'shop', 'sku', 'url'],
     navigateBefore: false,
     func: async (page, kwargs) => {
-        const limit = clampInt(kwargs.limit, 10, 1, 30);
+        const limit = Number(kwargs.limit ?? 10);
+        if (!Number.isInteger(limit) || limit < 1 || limit > 30) {
+            throw new ArgumentError('limit must be an integer from 1 to 30', 'Use --limit 10 for the first ten products.');
+        }
         const query = requireNonEmptyQuery(kwargs.query);
         const searchUrl = `https://search.jd.com/Search?keyword=${encodeURIComponent(query)}&enc=utf-8`;
 
@@ -157,15 +162,15 @@ cli({
         for (let attempt = 0; attempt < 2; attempt += 1) {
             await page.goto(searchUrl);
             const readiness = await pollSearchPageReady(page);
-            if (!readiness || typeof readiness !== 'object') {
-                throw new CommandExecutionError(`Unexpected JD search readiness payload: ${JSON.stringify(readiness)}`);
+            if (!Number.isInteger(readiness?.count) || readiness.count < 0) {
+                throw new CommandExecutionError('Invalid JD search readiness response.', 'Check the search page in your browser.');
             }
             const readyGateError = jdGateError(readiness.gate, 'JD search');
             if (readyGateError) throw readyGateError;
 
             if (readiness.count === 0) {
-                if (readiness.isGenuineEmpty || attempt === 1) {
-                    return [];
+                if (readiness.isGenuineEmpty) {
+                    throw new EmptyResultError('jd search', 'JD reported no matching products. Try another search term.');
                 }
                 continue;
             }
@@ -177,13 +182,14 @@ cli({
             const gateError = jdGateError(data?.gate, 'JD search');
             if (gateError) throw gateError;
             if (!Array.isArray(data?.items)) {
-                throw new CommandExecutionError(`Unexpected JD search payload: ${JSON.stringify(data)}`);
+                throw new CommandExecutionError('Invalid JD search response.', 'Check the search page in your browser.');
             }
-            if (data.items.length > 0 || attempt === 1) {
-                return data.items;
-            }
+            if (data.items.length > 0) return data.items;
         }
-        return [];
+        throw new CommandExecutionError(
+            'JD search did not render readable product cards after two attempts.',
+            'Check the page in your browser. If products are visible, report the changed card layout.',
+        );
     },
 });
 

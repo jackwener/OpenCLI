@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
   Download,
@@ -11,6 +11,7 @@ import {
   Search,
   X,
 } from 'lucide-react';
+import { toast } from 'sonner';
 import { EmptyState } from '@/components/shared/empty-state';
 import { Alert } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
@@ -31,7 +32,7 @@ function highlightMatches(text: string, query: string) {
   const tokens = query
     .trim()
     .split(/\s+/)
-    .filter((tok) => tok.length >= 2)
+    .filter((tok) => tok.length >= 2 || /[\u3400-\u9FFF\uF900-\uFAFF]/.test(tok))
     .slice(0, 6);
   if (tokens.length === 0) return text;
   const escaped = tokens.map((tok) => tok.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
@@ -74,6 +75,7 @@ export function AccountDetailView({
   const [loadingMore, setLoadingMore] = useState(false);
   const [hasMore, setHasMore] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
+  const requestIdRef = useRef(0);
 
   useEffect(() => {
     const id = window.setTimeout(() => setDebouncedSearch(search.trim()), 200);
@@ -82,6 +84,7 @@ export function AccountDetailView({
 
   const loadPage = useCallback(
     async (offset: number, append: boolean) => {
+      const reqId = ++requestIdRef.current;
       if (append) setLoadingMore(true);
       else setLoading(true);
       setErrorMsg('');
@@ -92,13 +95,21 @@ export function AccountDetailView({
           limit: PAGE_SIZE,
           offset,
         });
-        setPosts((prev) => (append ? [...prev, ...res.posts] : res.posts));
+        if (reqId !== requestIdRef.current) return;
+        setPosts((prev) => {
+          if (!append) return res.posts;
+          const seen = new Set(prev.map((post) => post.id));
+          return [...prev, ...res.posts.filter((post) => !seen.has(post.id))];
+        });
         setHasMore(res.posts.length === PAGE_SIZE);
       } catch (error) {
+        if (reqId !== requestIdRef.current) return;
         setErrorMsg(formatError(error));
       } finally {
-        setLoading(false);
-        setLoadingMore(false);
+        if (reqId === requestIdRef.current) {
+          setLoading(false);
+          setLoadingMore(false);
+        }
       }
     },
     [account.handle, debouncedSearch],
@@ -217,7 +228,11 @@ export function AccountDetailView({
                 {post.url && (
                   <button
                     type="button"
-                    onClick={() => void tauri.openExternalUrl(post.url)}
+                    onClick={() =>
+                      void tauri
+                        .openExternalUrl(post.url)
+                        .catch((err) => toast.error(formatError(err)))
+                    }
                     className="inline-flex items-center gap-1 text-primary hover:underline cursor-pointer"
                   >
                     <span>{t('archiveDetailOpenPost')}</span>
@@ -234,6 +249,7 @@ export function AccountDetailView({
                 variant="outline"
                 size="sm"
                 loading={loadingMore}
+                disabled={loading}
                 onClick={() => void loadPage(posts.length, true)}
               >
                 {t('archiveDetailLoadMore')}

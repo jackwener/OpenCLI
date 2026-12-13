@@ -60,8 +60,8 @@ For desktop use, start with **OpenCLIApp**. It bundles the OpenCLI runtime,
 keeps the managed `opencli` command installed, and gives you a system tray UI
 for setup, diagnostics, updates, browser-login keepalive, and Web → Markdown.
 
-**Option A — OpenCLIApp (open source in [`app/`](./app), recommended for macOS / Windows):**
-Download the latest app from <https://opencli.info/download> (or build from source in [`app/`](./app)), install it, then
+**Option A — OpenCLIApp (open source in [`app/`](https://github.com/jackwener/OpenCLI/tree/main/app), recommended for macOS / Windows):**
+Download the latest app from <https://opencli.info/download> (or build from source in [`app/`](https://github.com/jackwener/OpenCLI/tree/main/app)), install it, then
 open the app once to complete the guided setup for the `opencli` command,
 Browser Bridge (Chrome, Edge, Brave, Arc, Chromium), and agent skills.
 
@@ -99,7 +99,7 @@ Each Chrome profile runs its own OpenCLI extension instance. If you use multiple
 opencli profile list
 opencli profile rename <contextId> work
 opencli profile use work
-opencli --profile work browser main state
+opencli --profile work browser state --session main
 ```
 
 With only one connected profile, OpenCLI uses it automatically. With multiple connected profiles and no default, OpenCLI asks you to choose instead of guessing.
@@ -216,12 +216,14 @@ Available browser commands include `open`, `state`, `click`, `type`, `fill`, `se
 
 When the site you need is not yet covered, use the `opencli-adapter-author` skill end-to-end:
 
-1. **Recon** the site and pick a pattern (SPA / SSR / JSONP / Token / Streaming).
-2. **Discover** the right endpoint — network inspection, initial state, bundle search, token trace, or interceptor fallback.
+1. **Inspect** the site with `opencli browser open https://example.com --session research` and `opencli browser state --diagnostics --session research`, then pick a pattern (SPA / SSR / JSONP / Token / Streaming).
+2. **Discover** the right endpoint — use `opencli browser network --session research` for captured requests or add `--static` for candidates from loaded scripts. Inspect initial state, bundles, or token flow as needed.
 3. **Pick auth** — `PUBLIC` / `COOKIE` / `INTERCEPT` / `UI` / `LOCAL`.
 4. **Decode** response fields and design output columns.
-5. `opencli browser recon analyze <url>` → `opencli browser recon init <site>/<name>` → write adapter → `opencli browser recon verify <site>/<name>`.
-6. Site knowledge persists to `~/.opencli/sites/<site>/` so the next adapter for the same site starts from context.
+5. `opencli adapter init <site>/<name>` → write adapter → `opencli adapter check <site>/<name>` → `opencli adapter test <site>/<name>` (pass required command arguments with `--args`).
+6. Keep reusable site notes and verification fixtures when they help future work.
+
+`adapter check` validates definitions without executing the adapter. `adapter test` runs the command and optionally compares an existing fixture. Write adapters can change account data.
 
 ## Configuration
 
@@ -246,7 +248,7 @@ When the site you need is not yet covered, use the `opencli-adapter-author` skil
 
 | Site | Commands |
 |------|----------|
-| **xiaohongshu** | `search` `ask` `note` `comments` `feed` `user` `download` `publish` `follow` `unfollow` `notifications` `creator-notes` `creator-notes-summary` `creator-note-detail` `creator-profile` `creator-stats` |
+| **xiaohongshu** | `search` `ask` `note` `comments` `feed` `user` `saved` `liked` `download` `publish` `follow` `unfollow` `notifications` `creator-notes` `creator-notes-summary` `creator-note-detail` `creator-profile` `creator-stats` |
 | **bilibili** | `hot` `search` `history` `feed` `ranking` `download` `comments` `dynamic` `favorite` `following` `follow` `unfollow` `me` `subtitle` `summary` `video` `user-videos` `creator-stats` |
 | **zhihu** | `hot` `search` `question` `download` `follow` `like` `favorite` `comment` `answer` |
 | **hackernews** | `top` `new` `best` `ask` `show` `jobs` `search` `user` |
@@ -264,7 +266,7 @@ When the site you need is not yet covered, use the `opencli-adapter-author` skil
 | **huodongxing** | `events` |
 | **midjourney** | `login` `whoami` `settings` `quota` `generate` `describe` `history` `status` `action` `download` |
 
-Curated highlights — **[→ see all 100+ supported sites & commands](./docs/adapters/index.md)** (douyin / weibo / spotify / 1688 / quark / nowcoder / google-scholar / hupu / xianyu / weread / weread-official / xiaoyuzhou / Chess.com / and more).
+Curated highlights — **[→ see all 100+ supported sites & commands](https://github.com/jackwener/OpenCLI/blob/main/docs/adapters/index.md)** (douyin / weibo / spotify / 1688 / quark / nowcoder / google-scholar / hupu / xianyu / weread / weread-official / xiaoyuzhou / Chess.com / and more).
 
 ## Download Support
 
@@ -341,7 +343,7 @@ See [Plugins Guide](./docs/guide/plugins.md) for creating your own plugin.
 
 ## Testing
 
-See **[TESTING.md](./TESTING.md)** for how to run and write tests.
+See **[TESTING.md](https://github.com/jackwener/OpenCLI/blob/main/TESTING.md)** for how to run and write tests.
 
 ## Troubleshooting
 

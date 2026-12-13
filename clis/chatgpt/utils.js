@@ -74,8 +74,8 @@ function debugChatGPTModel(message) {
 }
 
 const CHATGPT_TOOL_OPTIONS = {
-    'deep-research': { label: 'Deep Research', labels: ['深度研究', 'Deep Research'] },
-    'web-search': { label: 'Web Search', labels: ['网页搜索', '搜索', 'Web Search', 'Search'] },
+    'deep-research': { label: 'Deep Research', labels: ['深入研究', '深度研究', 'Deep Research'] },
+    'web-search': { label: 'Web Search', labels: ['網頁搜尋', '网页搜索', '搜索', 'Web Search', 'Search'] },
 };
 export const CHATGPT_TOOL_CHOICES = Object.keys(CHATGPT_TOOL_OPTIONS);
 
@@ -1502,13 +1502,9 @@ function extractDeepResearchSourcesFromReportMessage(reportMessage) {
             throw new CommandExecutionError(`Malformed ChatGPT Deep Research ${label}: expected object source row.`);
         }
         const rawUrl = String(source.url || source.href || source.safe_url || '').trim();
+        // Some references are text-only. They are not links, but the report is still valid.
+        if (!rawUrl) return;
         const title = String(source.title || source.name || source.text || '').trim();
-        if (!rawUrl) {
-            if (title || source.matched_text || source.metadata) {
-                throw new CommandExecutionError(`Malformed ChatGPT Deep Research ${label}: missing source URL.`);
-            }
-            return;
-        }
         if (!/^https?:\/\//i.test(rawUrl)) {
             throw new CommandExecutionError(`Malformed ChatGPT Deep Research ${label}: invalid source URL.`);
         }

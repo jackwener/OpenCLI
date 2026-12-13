@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArrowRight,
   Download,
@@ -9,6 +9,7 @@ import {
   Repeat2,
   Trash2,
 } from 'lucide-react';
+import { toast } from 'sonner';
 import { Alert } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -46,8 +47,10 @@ export function AccountCard({
   const [previewPosts, setPreviewPosts] = useState<AccountArchivePost[]>([]);
   const [previewLoading, setPreviewLoading] = useState(true);
   const [previewError, setPreviewError] = useState('');
+  const previewReqIdRef = useRef(0);
 
   const loadPreview = useCallback(async () => {
+    const reqId = ++previewReqIdRef.current;
     setPreviewLoading(true);
     setPreviewError('');
     try {
@@ -56,11 +59,15 @@ export function AccountCard({
         limit: 3,
         offset: 0,
       });
+      if (reqId !== previewReqIdRef.current) return;
       setPreviewPosts(res.posts);
     } catch (error) {
+      if (reqId !== previewReqIdRef.current) return;
       setPreviewError(formatError(error));
     } finally {
-      setPreviewLoading(false);
+      if (reqId === previewReqIdRef.current) {
+        setPreviewLoading(false);
+      }
     }
   }, [account.handle]);
 
@@ -171,7 +178,13 @@ export function AccountCard({
                     {post.url && (
                       <button
                         type="button"
-                        onClick={() => void tauri.openExternalUrl(post.url)}
+                        aria-label={t('archiveDetailOpenPost')}
+                        title={t('archiveDetailOpenPost')}
+                        onClick={() =>
+                          void tauri
+                            .openExternalUrl(post.url)
+                            .catch((err) => toast.error(formatError(err)))
+                        }
                         className="inline-flex items-center gap-1 text-primary hover:underline cursor-pointer"
                       >
                         <ExternalLink className="size-3" />
