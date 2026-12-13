@@ -91,6 +91,15 @@ describe('evalExpr', () => {
   it('supports a quoted pipe as a join separator in a rendered template', () => {
     expect(render("tags: ${{ item.tags | join('|') }}", { item: { tags: ['a', 'b'] } })).toBe('tags: a|b');
   });
+  it.each([
+    ["replace('a','x,y')", 'a a', 'x,y x,y'],
+    ["replace(',', ';')", 'a,b,c', 'a;b;c'],
+    ['replace("x,y", "a,b") | upper', 'x,y!', 'A,B!'],
+    ["replace('x,y')", 'x,y', 'x,y'],
+    ['replace(a,b)', 'a', 'b'],
+  ])('respects argument boundaries in %s', (filter, x, expected) => {
+    expect(evalExpr('item.x | ' + filter, { item: { x } })).toBe(expected);
+  });
   it('chains filters whose arguments contain pipes', () => {
     expect(evalExpr("item.title | replace('|', '-') | upper", { item: { title: 'a|b' } })).toBe('A-B');
   });

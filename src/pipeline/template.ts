@@ -42,7 +42,7 @@ export function evalExpr(expr: string, ctx: RenderContext): unknown {
 
   // ── Pipe filters: expr | filter1(arg) | filter2 ──
   // Only top-level operators separate filters; quoted/regex/nested pipes belong to JS.
-  const pipeSegments = expr.includes('|') ? splitPipeSegments(expr) : [expr];
+  const pipeSegments = expr.includes('|') ? splitTopLevel(expr, '|') : [expr];
   if (pipeSegments.length > 1) {
     let result = evalExpr(pipeSegments[0], ctx);
     for (let i = 1; i < pipeSegments.length; i++) {
@@ -69,10 +69,13 @@ export function evalExpr(expr: string, ctx: RenderContext): unknown {
   return evalJsExpr(expr, { args, item, data, root, index });
 }
 
-function splitPipeSegments(expr: string): string[] {
-  if (!/['"`()[\]{}\/]/.test(expr)) {
-    return expr.split(/(?<!\|)\|(?!\|)/).map(s => s.trim());
-  }
+function splitTopLevel(expr: string, delimiter: '|' | ','): string[] {
+  const splitBare = () => {
+    if (delimiter === '|') return expr.split(/(?<!\|)\|(?!\|)/).map(s => s.trim());
+    const comma = expr.indexOf(',');
+    return comma < 0 ? [expr] : [expr.slice(0, comma).trim(), expr.slice(comma + 1).trim()];
+  };
+  if (!/['"`()\[\]{}\/]/.test(expr)) return splitBare();
   const segments: string[] = [];
   let start = 0;
   let depth = 0;
@@ -81,14 +84,15 @@ function splitPipeSegments(expr: string): string[] {
       const label = token.type.label;
       if (label === '(' || label === '[' || label === '{' || label === '${') depth++;
       else if (label === ')' || label === ']' || label === '}') depth--;
-      else if (label === '|' && depth === 0) {
+      else if (label === delimiter && depth === 0) {
         segments.push(expr.slice(start, token.start).trim());
         start = token.end;
+        if (delimiter === ',') break; // replace takes the entire remainder as its second argument.
       }
     }
   } catch {
     // Keep legacy non-JavaScript filter arguments, such as the bare slash in join(/).
-    return expr.split(/(?<!\|)\|(?!\|)/).map(s => s.trim());
+    return splitBare();
   }
   segments.push(expr.slice(start).trim());
   return segments;
@@ -128,9 +132,9 @@ function applyFilter(filterExpr: string, value: unknown): unknown {
       return typeof value === 'string' && value.length > n ? `${value.slice(0, n)}...` : value;
     }
     case 'replace': {
-      if (typeof value !== 'string') return value;
-      const parts = rawArgs?.split(',').map(s => s.trim().replace(/^['"]|['"]$/g, '')) ?? [];
-      return parts.length >= 2 ? value.replaceAll(parts[0], parts[1]) : value;
+      if (typeof value !== 'string' || rawArgs === undefined) return value;
+      const [from, to] = splitTopLevel(rawArgs, ',').map(s => s.replace(/^['"]|['"]$/g, ''));
+      return to === undefined ? value : value.replaceAll(from, to);
     }
     case 'keys':
       return value && typeof value === 'object' ? Object.keys(value) : value;
