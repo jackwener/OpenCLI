@@ -57,6 +57,23 @@ describe('xiaohongshu creator-stats', () => {
         });
     });
 
+    it('keeps real zeros distinct from missing metrics and prefers the current bucket', async () => {
+        const command = getRegistry().get('xiaohongshu/creator-stats');
+        const rows = await command.func(pageWithBodies([{
+            data: { set_seven: { view_count: 0 }, seven: periodStats(99) },
+        }]), { period: 'seven' });
+        expect(rows[0].total).toBe(0);
+        expect(rows[1].total).toBeNull();
+    });
+
+    it.each([{ data: { set_seven: {} } }, { data: { set_seven: 'invalid' } }, { error: 'HTTP 500' }])(
+        'rejects malformed or failed responses with a typed error', async (response) => {
+            const command = getRegistry().get('xiaohongshu/creator-stats');
+            await expect(command.func(pageWithBodies([response]), { period: 'seven' }))
+                .rejects.toMatchObject({ code: 'COMMAND_EXEC' });
+        },
+    );
+
     it('keeps compatibility with the older unprefixed response buckets', async () => {
         const command = getRegistry().get('xiaohongshu/creator-stats');
         const page = pageWithBodies([{ data: { seven: periodStats(70) } }]);
