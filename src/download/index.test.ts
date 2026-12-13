@@ -3,7 +3,7 @@ import * as http from 'node:http';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { detectContentType, exportCookiesToNetscape, formatCookieHeader, httpDownload, requiresYtdlp, resolveRedirectUrl, sanitizeFilename } from './index.js';
+import { detectContentType, exportCookiesToNetscape, formatCookieHeader, generateFilename, httpDownload, requiresYtdlp, resolveRedirectUrl, sanitizeFilename } from './index.js';
 
 const servers: http.Server[] = [];
 const tempDirs: string[] = [];
@@ -282,6 +282,15 @@ describe('sanitizeFilename', () => {
     }
     expect(sanitizeFilename('console')).toBe('console');
     expect(sanitizeFilename('COM10')).toBe('COM10');
+  });
+
+  it('validates the final segment after shortening it', () => {
+    expect(sanitizeFilename('..hidden', 2)).toBe('');
+    expect(sanitizeFilename('file.name', 5)).toBe('file');
+    expect(sanitizeFilename('CONSOLE', 3)).toHaveLength(3);
+    expect(sanitizeFilename('CONSOLE', 3)).not.toBe('CON');
+    expect(sanitizeFilename('abc', 0)).toBe('');
+    expect(generateFilename('https://example.org/...', 0)).toBe('example.org_1.bin');
   });
 
   it('honours maxLength without splitting a surrogate pair', () => {

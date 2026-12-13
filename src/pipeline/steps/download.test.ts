@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import * as fs from 'node:fs';
 import type { IPage } from '../../types.js';
 
 const { mockHttpDownload, mockYtdlpDownload, mockExportCookiesToNetscape } = vi.hoisted(() => ({
@@ -94,9 +95,10 @@ describe('stepDownload', () => {
     );
   });
 
-  it('falls back to a URL-derived name when a filename template sanitizes to empty', async () => {
+  it('falls back to a URL-derived name when a filename template sanitizes to empty', async ({ onTestFinished }) => {
     const page = createMockPage(vi.fn().mockResolvedValue([]));
-    const dir = path.join(os.tmpdir(), 'opencli-download-empty-name');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-download-empty-name-'));
+    onTestFinished(() => fs.rmSync(dir, { recursive: true, force: true }));
 
     await stepDownload(
       page,

@@ -410,38 +410,22 @@ export async function saveDocument(
   }
 }
 
-/** Windows device names are reserved even when an extension is appended. */
-const WINDOWS_RESERVED_NAME = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$/i;
+// Windows reserves these names even with an extension.
+const WINDOWS_RESERVED_NAME = /^(con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/i;
 
-/**
- * Sanitize a single path segment so it is safe on every supported platform.
- *
- * Replacing forbidden characters is not enough: the result is passed to
- * `path.join()` and to `fs`, so it must also be a name that resolves to
- * itself.
- * - An empty result collapses to the parent directory. Callers that build a
- *   path segment directly must supply their own fallback (`|| 'untitled'`,
- *   `|| generateFilename(...)`); this function returns `''` in that case by
- *   contract, because some callers prefer a prefix-based fallback name.
- * - `.` and `..` resolve to the output directory and its parent, escaping
- *   the requested destination.
- * - Windows silently drops trailing dots and spaces, so `Hello.` was
- *   reported in `saved` but written as `Hello`.
- * - `CON`, `NUL`, `COM1`, … address devices instead of files, even with an
- *   extension, so the download was silently discarded.
- */
+/** Return one usable path segment, or '' so the caller can choose a fallback. */
 export function sanitizeFilename(name: string, maxLength: number = 200): string {
+  if (maxLength <= 0) return '';
   const cleaned = name
-    .replace(/[<>:"/\\|?*\x00-\x1f]/g, '_') // Remove invalid chars
-    .replace(/\s+/g, '_') // Replace spaces with underscores
-    .replace(/_+/g, '_') // Collapse multiple underscores
-    .replace(/^_|_$/g, '') // Trim underscores
-    .replace(/\.+$/, ''); // Windows strips trailing dots from created files
-  const limited = cleaned.slice(0, Math.max(1, maxLength));
-  // Never leave half of a surrogate pair: some filesystems reject it.
-  const safe = /[\uD800-\uDBFF]$/.test(limited) ? limited.slice(0, -1) : limited;
-  if (!safe) return '';
-  return WINDOWS_RESERVED_NAME.test(safe) ? `_${safe}` : safe;
+    .replace(/[<>:"/\\|?*\x00-\x1f\s]+/g, '_')
+    .replace(/_+/g, '_')
+    .replace(/^_|_$/g, '');
+  // Shortening can itself create a device name, a dot segment or half a surrogate.
+  const shorten = (value: string) => value.slice(0, maxLength)
+    .replace(/[\uD800-\uDBFF]$/, '')
+    .replace(/\.+$/, '');
+  const safe = shorten(cleaned);
+  return WINDOWS_RESERVED_NAME.test(safe) ? shorten(`_${safe}`) : safe;
 }
 
 /**
@@ -454,7 +438,8 @@ export function generateFilename(url: string, index: number, extension?: string)
     const basename = path.basename(pathname);
 
     if (basename && basename !== '/' && basename.includes('.')) {
-      return sanitizeFilename(basename);
+      const filename = sanitizeFilename(basename);
+      if (filename) return filename;
     }
 
     // Generate from hostname and index
@@ -463,7 +448,7 @@ export function generateFilename(url: string, index: number, extension?: string)
     return sanitizeFilename(`${hostname}_${index + 1}${ext}`);
   } catch {
     const ext = extension || '.bin';
-    return `download_${index + 1}${ext}`;
+    return sanitizeFilename(`download_${index + 1}${ext}`);
   }
 }
 

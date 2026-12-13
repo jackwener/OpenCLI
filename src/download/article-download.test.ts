@@ -419,8 +419,9 @@ describe('downloadArticle', () => {
 
 describe('downloadArticle output paths', () => {
   it.each(['..', '.', '???'])('keeps a %s title inside the output directory', async (title) => {
-    const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'opencli-article-path-'));
-    tempDirs.push(tempDir);
+    const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'opencli-article-path-'));
+    tempDirs.push(root);
+    const tempDir = path.join(root, 'out');
 
     const result = await downloadArticle({ title, contentHtml: '<p>body</p>' }, {
       output: tempDir,
@@ -430,20 +431,24 @@ describe('downloadArticle output paths', () => {
     expect(result[0].status).toBe('success');
     expect(fs.existsSync(result[0].saved)).toBe(true);
     // Never the output directory itself or its parent.
-    expect(path.dirname(result[0].saved)).toBe(path.join(tempDir, 'untitled'));
-    expect(fs.readdirSync(tempDir)).toEqual(['untitled']);
+    const folder = path.dirname(result[0].saved);
+    expect(path.dirname(folder)).toBe(tempDir);
+    expect(path.basename(folder)).toMatch(/^untitled-/);
+    expect(fs.readdirSync(tempDir)).toEqual([path.basename(folder)]);
   });
 
-  it('writes punctuation-only titles to a named file instead of a bare .md', async () => {
+  it('keeps distinct punctuation-only articles and gives each a stable fallback name', async () => {
     const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'opencli-article-dupe-'));
     tempDirs.push(tempDir);
 
     const first = await downloadArticle({ title: '???', contentHtml: '<p>first</p>' }, { output: tempDir, downloadImages: false });
     const second = await downloadArticle({ title: '***', contentHtml: '<p>second</p>' }, { output: tempDir, downloadImages: false });
 
-    expect(first[0].saved).toBe(path.join(tempDir, 'untitled', 'untitled.md'));
-    expect(second[0].saved).toBe(first[0].saved);
-    expect(fs.existsSync(path.join(tempDir, '.md'))).toBe(false);
-    expect(fs.readFileSync(first[0].saved, 'utf8')).toContain('second');
+    const again = await downloadArticle({ title: '???', contentHtml: '<p>first</p>' }, { output: tempDir, downloadImages: false });
+
+    expect(first[0].saved).not.toBe(second[0].saved);
+    expect(again[0].saved).toBe(first[0].saved);
+    expect(fs.readFileSync(first[0].saved, 'utf8')).toContain('first');
+    expect(fs.readFileSync(second[0].saved, 'utf8')).toContain('second');
   });
 });
