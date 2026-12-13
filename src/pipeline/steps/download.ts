@@ -10,7 +10,6 @@
 
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import * as os from 'node:os';
 import type { IPage } from '../../types.js';
 import { render } from '../template.js';
 import { getErrorMessage } from '../../errors.js';
@@ -107,6 +106,7 @@ interface DownloadParams {
   filename?: string;
   concurrency?: number;
   skip_existing?: boolean;
+  /** HTTP idle timeout in seconds. */
   timeout?: number;
   use_ytdlp?: boolean;
   ytdlp_args?: unknown;
@@ -215,7 +215,10 @@ export async function stepDownload(
     } else {
       filename = generateFilename(url, index);
     }
-    filename = sanitizeFilename(filename);
+    // A sanitized name can be empty (a template that renders to only
+    // punctuation). `path.join(dir, '')` is `dir` itself, so fall back to a
+    // URL-derived name rather than trying to write to the directory.
+    filename = sanitizeFilename(filename) || generateFilename(url, index);
 
     const destPath = path.join(dir, filename);
 

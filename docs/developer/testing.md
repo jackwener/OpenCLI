@@ -1,255 +1,93 @@
 # Testing Guide
 
-> 面向开发者和 AI Agent 的测试参考手册。
+测试配置以 `vitest.config.ts` 和 `package.json` 为准；不要维护容易过期的测试数量清单。
 
-## 目录
+## 测试职责
 
-- [测试架构](#测试架构)
-- [当前覆盖范围](#当前覆盖范围)
-- [本地运行测试](#本地运行测试)
-- [如何添加新测试](#如何添加新测试)
-- [CI/CD 流水线](#cicd-流水线)
-- [浏览器模式](#浏览器模式)
-- [站点兼容性](#站点兼容性)
+| Project | 位置 | 负责验证 |
+|---|---|---|
+| `unit` | `src/**/*.test.ts` | 核心逻辑、参数、输出、runtime 与错误分类 |
+| `extension` | `extension/src/**/*.test.ts` | 使用 mocked Chrome APIs 的 extension 行为 |
+| `adapter` | `clis/**/*.test.{ts,js}` | 站点解析、数据归一化、站点特有错误与 command wiring |
+| `e2e-fixed-port` | `tests/e2e/browser-tabs.test.ts`、`daemon-transport.test.ts` | 真实 daemon 与模拟 extension 的协议；串行运行 |
+| `e2e` | `tests/e2e/` 中配置启用的文件 | 默认只跑离线 CLI、管理命令与 auth contract；真实站点和 GitHub plugin 测试需显式启用 |
+| `smoke` | `tests/smoke/` | 公开 API 与命令注册健康检查，无需 Chrome |
 
----
+## 本地验证
 
-## 测试架构
-
-测试分为三层，全部使用 **vitest** 运行：
-
-```text
-tests/
-├── e2e/                           # E2E 集成测试（子进程运行真实 CLI）
-│   ├── helpers.ts                 # runCli() / parseJsonOutput() 共享工具
-│   ├── public-commands.test.ts    # 公开 API 命令
-│   ├── browser-public.test.ts     # 浏览器命令（公开数据）
-│   ├── browser-auth.test.ts       # 需登录命令（graceful failure）
-│   ├── management.test.ts         # 管理命令（list / validate / verify / help）
-│   └── output-formats.test.ts     # 输出格式校验
-├── smoke/
-│   └── api-health.test.ts         # 外部 API、adapter 定义、命令注册健康检查
-src/
-├── **/*.test.ts                   # 核心单元测试（`unit` project）
-clis/
-└── **/*.test.{ts,js}              # adapter tests（`adapter` project）
-```
-
-| 层 | 位置 | 当前文件数 | 运行方式 | 用途 |
-|---|---|---:|---|---|
-| 单元测试 | `src/**/*.test.ts`（排除 `clis/**`） | - | `npm test` | 内部模块、pipeline、runtime |
-| Adapter 测试 | `clis/**/*.test.{ts,js}` | - | `npm test` / `npm run test:adapter` | adapter 命令与数据归一化 |
-| E2E 测试 | `tests/e2e/*.test.ts` | 5 | `npx vitest run tests/e2e/` | 真实 CLI 命令执行 |
-| 烟雾测试 | `tests/smoke/*.test.ts` | 1 | `npx vitest run tests/smoke/` | 外部 API 与注册完整性 |
-
----
-
-## 当前覆盖范围
-
-### 单元测试与 Adapter 测试
-
-| 领域 | 文件 |
-|---|---|
-| 核心运行时与输出 | `src/browser.test.ts`, `src/browser/dom-snapshot.test.ts`, `src/build-manifest.test.ts`, `src/capabilityRouting.test.ts`, `src/doctor.test.ts`, `src/engine.test.ts`, `src/interceptor.test.ts`, `src/output.test.ts`, `src/plugin.test.ts`, `src/registry.test.ts`, `src/snapshotFormatter.test.ts` |
-| pipeline 与下载 | `src/download/index.test.ts`, `src/pipeline/executor.test.ts`, `src/pipeline/template.test.ts`, `src/pipeline/transform.test.ts` |
-| 聚焦 adapter 逻辑 | `clis/zhihu/download.test.ts`, `clis/twitter/timeline.test.ts`, `clis/reddit/read.test.ts`, `clis/bilibili/dynamic.test.ts` |
-
-这些测试覆盖的重点包括：
-
-- Browser Bridge、DOM snapshot、interceptor、capability routing
-- manifest 生成、命令发现、插件安装与注册表
-- 输出格式渲染与 snapshot formatting
-- pipeline 模板求值、执行器与变换步骤
-- 各站点 adapter 的数据归一化、参数处理与容错逻辑
-
-### E2E 测试（5 个文件）
-
-| 文件 | 当前覆盖范围 |
-|---|---|
-| `tests/e2e/public-commands.test.ts` | `bloomberg`、`apple-podcasts`、`hackernews`、`v2ex`、`xiaoyuzhou`、`google suggest` 等公开命令 |
-| `tests/e2e/browser-public.test.ts` | `bbc`、`bloomberg`、`bilibili`、`weibo`、`zhihu`、`reddit`、`twitter`、`xueqiu`、`reuters`、`youtube`、`smzdm`、`boss`、`ctrip`、`coupang`、`xiaohongshu`、`google`、`yahoo-finance`、`v2ex daily` |
-| `tests/e2e/browser-auth.test.ts` | `bilibili`、`twitter`、`v2ex`、`xueqiu`、`linux-do`、`xiaohongshu` 的需登录命令 graceful failure |
-| `tests/e2e/management.test.ts` | `list`、`validate`、`verify`、`--version`、`--help`、unknown command |
-| `tests/e2e/output-formats.test.ts` | `json` / `yaml` / `csv` / `md` 输出格式校验 |
-
-### 烟雾测试（1 个文件）
-
-| 文件 | 当前覆盖范围 |
-|---|---|
-| `tests/smoke/api-health.test.ts` | `hackernews`、`v2ex` 公开 API 可用性，`validate` 全量 adapter 校验，以及命令注册表基础完整性 |
-
-### 快速核对命令
-
-需要刷新测试清单时，直接以仓库文件为准：
+先跑改动对应的测试；共享逻辑或跨模块改动再扩大范围。
 
 ```bash
-find src -name '*.test.ts' | sort
-find tests/e2e -name '*.test.ts' | sort
-find tests/smoke -name '*.test.ts' | sort
-```
+npm ci
+npm run build
 
----
-
-## 本地运行测试
-
-### 前置条件
-
-```bash
-npm ci                # 安装依赖
-npm run build         # 编译（E2E / smoke 测试需要 dist/src/main.js）
-```
-
-### 运行命令
-
-```bash
-# 默认本地测试口径（unit + extension + adapter）
+# 默认：unit + extension + adapter，不调用真实站点 E2E
 npm test
 
-# 只跑 adapter project
-npm run test:adapter
+# 目标文件
+npx vitest run --project adapter clis/ctrip/auth.test.js
 
-# 全部 E2E 测试（会真实调用外部 API / 浏览器）
-npx vitest run tests/e2e/
+# 真实 CLI + 隔离的站点 fixture，无需登录或 Chrome
+npx vitest run --project e2e tests/e2e/auth-contract.test.ts tests/e2e/management.test.ts
 
-# 全部 smoke 测试
-npx vitest run tests/smoke/
+# 离线 CLI 与 daemon contract（固定端口测试会重启 daemon）
+npm run test:e2e
 
-# 单个测试文件
-npx vitest run clis/apple-podcasts/commands.test.ts
-npx vitest run tests/e2e/management.test.ts
+# 少量严格的真实公开 API 检查
+npx vitest run --project smoke
 
-# 全部测试
-npx vitest run
-
-# watch 模式（开发时推荐）
-npx vitest src/
+# 所有默认启用的 projects，包含公开 API smoke
+npm run test:all
 ```
 
-### 浏览器命令本地测试须知
+`npm run build` 已包含 TypeScript 检查。只需要类型反馈时可单独运行 `npm run typecheck`。
+E2E 运行构建后的 CLI，修改源码后先重新 build。
+`e2e-fixed-port` 使用固定端口，运行前确认不会与正在使用的 daemon 冲突。
 
-- opencli 通过 Browser Bridge 扩展连接已运行的 Chrome 浏览器
-- E2E 测试通过 `tests/e2e/helpers.ts` 里的 `runCli()` 调用已构建的 `dist/src/main.js`
-- `browser-public.test.ts` 使用 `tryBrowserCommand()`，站点反爬或地域限制导致空数据时会 warn + pass
-- `browser-auth.test.ts` 验证 **graceful failure**，重点是不 crash、不 hang、错误信息可控
-- 如需测试完整登录态，保持 Chrome 登录态并安装 Browser Bridge 扩展，再手动运行对应测试
-- 对依赖具体 host 页面上下文的 browser adapter，除了单测外，还应手动验证真实命令，并把必要的 target host 约束写进 adapter docs / troubleshooting
-- 对会主动导航页面的 browser commands，手动验证时优先串行执行；多个 CLI 进程同时连到同一个 CDP target 可能互相覆盖导航，制造假的 adapter 故障
+## 如何避免重复测试
 
----
+- 共享 helper 的完整边界矩阵放在 helper 所在层；各 command 保留必要 wiring 验证。
+- Adapter test 覆盖站点 response shape 和解析边界；E2E 保留代表性的成功、typed error、exit code 与跨层连接验证，不复制整套解析矩阵。
+- CLI 输出格式入口统一放在 `tests/e2e/management.test.ts`；具体格式渲染逻辑放在 `src/output.test.ts`。
+- 不逐 command 抄录 columns、strategy、默认值做静态断言；manifest 一致性、全量 `validate` 与 column lint 统一负责声明检查。站点测试应调用行为；特有的 session/navigation contract 仍可保留。
+- 相同 test body 如果调用不同 command，并不自动构成重复。
+- 不添加“非零退出时只要有文字就通过”的 auth test：未知命令和程序崩溃也能满足这种断言。应检查具体错误类型、状态或输出内容。
+- 不为了验证 auth 自动执行创建、删除、发布或付费操作；使用隔离 fixture 验证这些分支。
 
-## 如何添加新测试
+## 浏览器与真实站点
 
-### 新增 Adapter（如 `clis/producthunt/trending.ts`）
+`browser-public.test.ts` 等真实站点测试依赖网络、站点状态和可用的 Browser Bridge。
+部分测试允许站点限制导致的空数据，因此不能把这些通过结果视为完整登录流程已验证。
+Auth 的确定性 CLI contract 在 `auth-contract.test.ts`，站点特有判断在 adapter tests。
 
-1. 根据 adapter 类型，在对应测试文件补一个 `it()` block
+可选测试通过环境变量启用：
 
-```typescript
-// 如果 browser: false（公开 API）→ tests/e2e/public-commands.test.ts
-it('producthunt trending returns data', async () => {
-  const { stdout, code } = await runCli(['producthunt', 'trending', '--limit', '3', '-f', 'json']);
-  expect(code).toBe(0);
-  const data = parseJsonOutput(stdout);
-  expect(Array.isArray(data)).toBe(true);
-  expect(data.length).toBeGreaterThanOrEqual(1);
-  expect(data[0]).toHaveProperty('title');
-}, 30_000);
+```bash
+# 手动运行真实站点、文章下载与 GitHub plugin 测试
+OPENCLI_E2E=1 npm run test:e2e
+
+# 真实 Chrome + extension contract
+OPENCLI_AX_E2E=1 npx vitest run --project e2e tests/e2e/browser-ax-chrome.test.ts
+
+# 站点槽位池（OPENCLI_SITE_SLOTS）：真实 daemon + extension + 隔离浏览器，本地 fixture；需先停掉占用 19825 的 daemon。
+# 品牌版 Google Chrome 会忽略 --load-extension，需用 CHROME_PATH 指向 Chromium / Chrome for Testing
+# 本地有界面时窗口可能被其他窗口遮挡、被系统标记为 hidden，渲染断言会不稳定，建议加 OPENCLI_E2E_HEADLESS=1
+OPENCLI_E2E_HEADLESS=1 CHROME_PATH=/path/to/chrome-for-testing OPENCLI_AX_E2E=1 npx vitest run --project e2e tests/e2e/site-slots-chrome.test.ts
 ```
 
-```typescript
-// 如果 browser: true 但可公开访问 → tests/e2e/browser-public.test.ts
-it('producthunt trending returns data', async () => {
-  const data = await tryBrowserCommand(['producthunt', 'trending', '--limit', '3', '-f', 'json']);
-  expectDataOrSkip(data, 'producthunt trending');
-}, 60_000);
-```
+真实登录问题还应使用已登录浏览器，手动执行对应的只读命令验证。
 
-```typescript
-// 如果 browser: true 且需登录 → tests/e2e/browser-auth.test.ts
-it('producthunt me fails gracefully without login', async () => {
-  await expectGracefulAuthFailure(['producthunt', 'me', '-f', 'json'], 'producthunt me');
-}, 60_000);
-```
+## CI 分工
 
-### 新增管理命令（如 `opencli export`）
-
-在 `tests/e2e/management.test.ts` 添加测试；如果新命令会影响输出格式，也同步补 `tests/e2e/output-formats.test.ts`。
-
-### 新增内部模块
-
-在对应源码旁创建 `*.test.ts`，优先和被测模块放在同一目录下，便于发现与维护。
-
-### 决策流程图
-
-```text
-新增功能 → 是内部模块？ → 是 → src/ 下加 *.test.ts
-                ↓ 否
-         是 CLI 命令？ → browser: false? → tests/e2e/public-commands.test.ts
-                              ↓ true
-                        公开数据？ → tests/e2e/browser-public.test.ts
-                              ↓ 需登录
-                        tests/e2e/browser-auth.test.ts
-```
-
----
-
-## CI/CD 流水线
-
-### `ci.yml`
-
-| Job | 触发条件 | 内容 |
+| Workflow / job | 频率 | 覆盖 |
 |---|---|---|
-| `build` | push/PR 到 `main`,`dev` | `tsc --noEmit` + `npm run build` |
-| `unit-test` | push/PR 到 `main`,`dev` | Node `22` 运行 `unit + extension` tests，按 `2` shard 并行 |
-| `adapter-test` | push/PR 到 `main`,`dev` | Node `22` 单独运行 `adapter` project |
-| `smoke-test` | `schedule` 或 `workflow_dispatch` | 安装真实 Chrome，`xvfb-run` 执行 `tests/smoke/` |
+| CI / build | PR、main/dev push、每周、手动 | Linux build、lint、manifest 与全部离线 CLI E2E；每周/手动再跑三 OS build |
+| CI / unit-test | 同上 | Linux 两个 shard 跑完整 unit + extension + adapter；每周/手动额外跑 macOS/Windows core tests |
+| CI / bun-test | 每周、手动 | Bun runtime compatibility |
+| CI / smoke-test | 每周、手动 | 四个公开 API family 的代表性 endpoint；非零退出即失败 |
+| E2E Headed Chrome | 匹配路径的 main/dev push、release tag、每日、手动 | 三 OS 的 CLI tab/daemon contract；Linux 真实 extension，不重复整套站点 E2E |
 
-### `e2e-headed.yml`
+Bun compatibility 不再作为每次 PR 的 gate；相关 runtime 改动应在本地额外运行 `npm run test:bun`。
+CI 的精确触发条件与命令以 `.github/workflows/` 为准。
 
-| Job | 触发条件 | 内容 |
-|---|---|---|
-| `e2e-headed` | push/PR 到 `main`,`dev`，或手动触发 | 安装真实 Chrome，`xvfb-run` 执行 `tests/e2e/` |
-
-E2E 与 smoke 都使用 `./.github/actions/setup-chrome` 准备真实 Chrome。
-
-### Sharding
-
-CI 里的 `unit-test` job 使用 vitest shard，只切 `unit + extension`，避免和独立的 `adapter-test` job 重复：
-
-::: v-pre
-```yaml
-strategy:
-  matrix:
-    shard: [1, 2]
-steps:
-  - run: npx vitest run --project unit --project extension --reporter=verbose --shard=${{ matrix.shard }}/2
-```
-:::
-
----
-
-## 浏览器模式
-
-opencli 通过 Browser Bridge 扩展连接浏览器：
-
-| 条件 | 模式 | 使用场景 |
-|---|---|---|
-| 扩展已安装 / 已连接 | Extension 模式 | 本地用户，连接已登录的 Chrome |
-| 无扩展 token | CLI 自行拉起浏览器 | CI、无登录态或纯自动化场景 |
-
-CI 通过 `./.github/actions/setup-chrome` 准备真实 Chrome，再直接执行测试。
-
----
-
-## 站点兼容性
-
-GitHub Actions 的美国 runner 上，部分站点会因为地域限制、登录要求或反爬而返回空数据。当前 E2E 对这些场景采用 warn + pass 策略，避免偶发站点限制把整条 CI 打红。
-
-| 站点 | CI 表现 | 常见原因 |
-|---|---|---|
-| `hackernews`、`bbc`、`v2ex`、`bloomberg` | 通常返回数据 | 公开接口或公开页面 |
-| `yahoo-finance`、`google` | 通常返回数据 | 页面公开，但仍可能受限流影响 |
-| `bilibili`、`zhihu`、`weibo`、`xiaohongshu`、`xueqiu` | 容易空数据 | 地域限制、反爬、登录要求 |
-| `reddit`、`twitter`、`youtube` | 容易空数据 | 登录态、cookie、机器人检测 |
-| `smzdm`、`boss`、`ctrip`、`coupang`、`linux-do` | 结果波动较大 | 地域限制、风控或页面结构变动 |
-
-> 如果需要更稳定的浏览器 E2E 结果，优先使用具备目标站点网络可达性的 self-hosted runner。
+跨平台 core/build 回归改由每周或手动检查，可能比每次 push 更晚发现。真实站点宽覆盖改为 opt-in；默认 CI 不证明所有网站当前可用。

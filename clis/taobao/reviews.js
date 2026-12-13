@@ -1,8 +1,10 @@
+import { assertTaobaoPageUsable } from './page-state.js';
 import { cli, Strategy } from '@jackwener/opencli/registry';
 import { clampInt, normalizeNumericId } from '../_shared/common.js';
 cli({
     site: 'taobao',
     name: 'reviews',
+    access: 'read',
     description: '淘宝商品评价',
     domain: 'item.taobao.com',
     strategy: Strategy.COOKIE,
@@ -19,6 +21,7 @@ cli({
         await page.wait(2);
         await page.evaluate(`location.href = ${JSON.stringify(`https://item.taobao.com/item.htm?id=${itemId}`)}`);
         await page.wait(6);
+        await assertTaobaoPageUsable(page);
         const data = await page.evaluate(`
       (async () => {
         const normalize = v => (v || '').replace(/\\s+/g, ' ').trim();

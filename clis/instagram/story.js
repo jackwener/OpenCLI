@@ -3,8 +3,8 @@ import * as path from 'node:path';
 import { ArgumentError, CommandExecutionError } from '@jackwener/opencli/errors';
 import { cli, Strategy } from '@jackwener/opencli/registry';
 import { publishStoryViaPrivateApi, resolveInstagramPrivatePublishConfig, } from './_shared/private-publish.js';
-import { resolveInstagramRuntimeInfo } from './_shared/runtime-info.js';
-const INSTAGRAM_HOME_URL = 'https://www.instagram.com/';
+import { resolveCurrentUserId, resolveInstagramRuntimeInfo } from './_shared/runtime-info.js';
+import { INSTAGRAM_HOME_URL } from './_shared/navigation.js';
 const SUPPORTED_STORY_IMAGE_EXTENSIONS = new Set(['.jpg', '.jpeg', '.png', '.webp']);
 const SUPPORTED_STORY_VIDEO_EXTENSIONS = new Set(['.mp4']);
 function requirePage(page) {
@@ -38,10 +38,6 @@ function normalizeStoryMediaItem(kwargs) {
         return { type: 'video', filePath: resolved };
     }
     throw new ArgumentError(`Unsupported story media format: ${ext}`, 'Supported formats: images (.jpg, .jpeg, .png, .webp) and videos (.mp4)');
-}
-async function resolveCurrentUserId(page) {
-    const cookies = await page.getCookies({ domain: 'instagram.com' });
-    return cookies.find((cookie) => cookie.name === 'ds_user_id')?.value || '';
 }
 async function resolveCurrentUsername(page, currentUserId = '') {
     if (!currentUserId)
@@ -82,13 +78,14 @@ function buildStorySuccessResult(mediaItem, url) {
 cli({
     site: 'instagram',
     name: 'story',
+    access: 'write',
     description: 'Post a single Instagram story image or video',
     domain: 'www.instagram.com',
     strategy: Strategy.UI,
     browser: true,
-    timeoutSeconds: 300,
     args: [
         { name: 'media', required: false, valueRequired: true, help: 'Path to a single story image or video file' },
+        { name: 'timeout', type: 'int', required: false, default: 300, help: 'Max seconds for the overall command (default: 300)' },
     ],
     columns: ['status', 'detail', 'url'],
     validateArgs: validateInstagramStoryArgs,

@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { Command } from 'commander';
 import type { CliCommand } from './registry.js';
-import { EmptyResultError, SelectorError } from './errors.js';
+import { attachTraceReceipt, EmptyResultError, selectorError } from './errors.js';
 
 const { mockExecuteCommand, mockRenderOutput } = vi.hoisted(() => ({
   mockExecuteCommand: vi.fn(),
@@ -25,7 +25,7 @@ import { registerCommandToProgram } from './commanderAdapter.js';
 describe('commanderAdapter arg passing', () => {
   const cmd: CliCommand = {
     site: 'paperreview',
-    name: 'submit',
+    name: 'submit', access: 'read',
     description: 'Submit a PDF',
     browser: false,
     args: [
@@ -42,6 +42,14 @@ describe('commanderAdapter arg passing', () => {
     mockRenderOutput.mockReset();
     delete process.env.OPENCLI_VERBOSE;
     process.exitCode = undefined;
+  });
+
+  it('rejects an unknown format before executing the command', async () => {
+    const program = new Command();
+    registerCommandToProgram(program.command('paperreview'), { ...cmd, access: 'write' });
+    await expect(program.parseAsync(['node', 'opencli', 'paperreview', 'submit', './paper.pdf', '-f', 'bogus']))
+      .rejects.toMatchObject({ code: 'ARGUMENT', exitCode: 2 });
+    expect(mockExecuteCommand).not.toHaveBeenCalled();
   });
 
   it('passes bool flag values through to executeCommand for coercion', async () => {
@@ -70,6 +78,35 @@ describe('commanderAdapter arg passing', () => {
     expect(kwargs['prepare-only']).toBe(true);
   });
 
+  it('passes option value sources through for adapters that need explicit-vs-default semantics', async () => {
+    const program = new Command();
+    const siteCmd = program.command('paperreview');
+    registerCommandToProgram(siteCmd, cmd);
+
+    await program.parseAsync(['node', 'opencli', 'paperreview', 'submit', './paper.pdf', '--prepare-only']);
+
+    expect(mockExecuteCommand).toHaveBeenCalled();
+    const kwargs = mockExecuteCommand.mock.calls[0][1];
+    expect(kwargs.__opencliOptionSources).toMatchObject({
+      'prepare-only': 'cli',
+    });
+  });
+
+  it('passes explicit trace mode to executeCommand', async () => {
+    const program = new Command();
+    const siteCmd = program.command('paperreview');
+    registerCommandToProgram(siteCmd, cmd);
+
+    await program.parseAsync(['node', 'opencli', 'paperreview', 'submit', './paper.pdf', '--trace', 'retain-on-failure']);
+
+    expect(mockExecuteCommand).toHaveBeenCalledWith(
+      expect.objectContaining({ site: 'paperreview', name: 'submit' }),
+      expect.objectContaining({ pdf: './paper.pdf' }),
+      false,
+      { prepared: true, trace: 'retain-on-failure' },
+    );
+  });
+
   it('rejects invalid bool values before calling executeCommand', async () => {
     const program = new Command();
     const siteCmd = program.command('paperreview');
@@ -85,7 +122,7 @@ describe('commanderAdapter arg passing', () => {
 describe('commanderAdapter boolean alias support', () => {
   const cmd: CliCommand = {
     site: 'reddit',
-    name: 'save',
+    name: 'save', access: 'read',
     description: 'Save a post',
     browser: false,
     args: [
@@ -132,7 +169,7 @@ describe('commanderAdapter boolean alias support', () => {
 describe('commanderAdapter value-required optional options', () => {
   const cmd: CliCommand = {
     site: 'instagram',
-    name: 'post',
+    name: 'post', access: 'read',
     description: 'Post to Instagram',
     browser: true,
     args: [
@@ -184,6 +221,7 @@ describe('commanderAdapter command aliases', () => {
   const cmd: CliCommand = {
     site: 'notebooklm',
     name: 'get',
+    access: 'read',
     aliases: ['metadata'],
     description: 'Get notebook metadata',
     browser: false,
@@ -226,7 +264,7 @@ describe('commanderAdapter validation preparation', () => {
 
     registerCommandToProgram(siteCmd, {
       site: 'test',
-      name: 'run',
+      name: 'run', access: 'read',
       description: 'Run test command',
       browser: false,
       args: [{ name: 'count', default: '1', help: 'Count' }],
@@ -249,7 +287,7 @@ describe('commanderAdapter validation preparation', () => {
 describe('commanderAdapter default formats', () => {
   const cmd: CliCommand = {
     site: 'gemini',
-    name: 'ask',
+    name: 'ask', access: 'read',
     description: 'Ask Gemini',
     browser: false,
     args: [],
@@ -266,7 +304,7 @@ describe('commanderAdapter default formats', () => {
     process.exitCode = undefined;
   });
 
-  it('uses the command defaultFormat when the user keeps the default table format', async () => {
+  it('defaults to JSON regardless of adapter presentation preferences', async () => {
     const program = new Command();
     const siteCmd = program.command('gemini');
     registerCommandToProgram(siteCmd, cmd);
@@ -275,8 +313,24 @@ describe('commanderAdapter default formats', () => {
 
     expect(mockRenderOutput).toHaveBeenCalledWith(
       [{ response: 'hello' }],
-      expect.objectContaining({ fmt: 'plain' }),
+      expect.objectContaining({ fmt: 'json' }),
     );
+  });
+
+  it('emits null for an empty adapter result', async () => {
+    mockExecuteCommand.mockResolvedValue(null);
+    const program = new Command();
+    registerCommandToProgram(program.command('gemini'), cmd);
+    await program.parseAsync(['node', 'opencli', 'gemini', 'ask']);
+    expect(mockRenderOutput).toHaveBeenCalledWith(null, expect.objectContaining({ fmt: 'json' }));
+  });
+
+  it('preserves an explicit raw stdout export without appending JSON', async () => {
+    mockExecuteCommand.mockResolvedValue(null);
+    const program = new Command();
+    registerCommandToProgram(program.command('gemini'), { ...cmd, args: [{ name: 'stdout', type: 'boolean', default: false }] });
+    await program.parseAsync(['node', 'opencli', 'gemini', 'ask', '--stdout', 'true']);
+    expect(mockRenderOutput).not.toHaveBeenCalled();
   });
 
   it('respects an explicit user format over the command defaultFormat', async () => {
@@ -296,7 +350,7 @@ describe('commanderAdapter default formats', () => {
 describe('commanderAdapter error envelope output', () => {
   const cmd: CliCommand = {
     site: 'xiaohongshu',
-    name: 'note',
+    name: 'note', access: 'read',
     description: 'Read one note',
     browser: false,
     args: [
@@ -312,12 +366,12 @@ describe('commanderAdapter error envelope output', () => {
     process.exitCode = undefined;
   });
 
-  it('outputs YAML error envelope with adapter hint to stderr', async () => {
+  it('outputs JSON error envelope with adapter hint to stdout', async () => {
     const program = new Command();
     const siteCmd = program.command('xiaohongshu');
     registerCommandToProgram(siteCmd, cmd);
 
-    const stderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    const stderrSpy = vi.spyOn(console, 'log').mockImplementation(() => undefined);
     mockExecuteCommand.mockRejectedValueOnce(
       new EmptyResultError(
         'xiaohongshu/note',
@@ -328,29 +382,93 @@ describe('commanderAdapter error envelope output', () => {
     await program.parseAsync(['node', 'opencli', 'xiaohongshu', 'note', '69ca3927000000001a020fd5']);
 
     const output = stderrSpy.mock.calls.map(c => String(c[0])).join('');
-    expect(output).toContain('ok: false');
-    expect(output).toContain('code: EMPTY_RESULT');
+    expect(output).toContain('"ok":false');
+    expect(output).toContain('"code":"EMPTY_RESULT"');
     expect(output).toContain('xsec_token');
 
     stderrSpy.mockRestore();
   });
 
-  it('outputs YAML error envelope for selector errors', async () => {
+  it('outputs JSON error envelope for selector errors', async () => {
     const program = new Command();
     const siteCmd = program.command('xiaohongshu');
     registerCommandToProgram(siteCmd, cmd);
 
-    const stderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    const stderrSpy = vi.spyOn(console, 'log').mockImplementation(() => undefined);
     mockExecuteCommand.mockRejectedValueOnce(
-      new SelectorError('.note-title', 'The note title selector no longer matches the current page.'),
+      selectorError('.note-title', 'The note title selector no longer matches the current page.'),
     );
 
     await program.parseAsync(['node', 'opencli', 'xiaohongshu', 'note', '69ca3927000000001a020fd5']);
 
     const output = stderrSpy.mock.calls.map(c => String(c[0])).join('');
-    expect(output).toContain('ok: false');
-    expect(output).toContain('code: SELECTOR');
+    expect(output).toContain('"ok":false');
+    expect(output).toContain('"code":"SELECTOR"');
     expect(output).toContain('selector no longer matches');
+
+    stderrSpy.mockRestore();
+  });
+
+  it('does not add an AutoFix rerun hint when trace is already enabled', async () => {
+    const program = new Command();
+    const siteCmd = program.command('xiaohongshu');
+    registerCommandToProgram(siteCmd, cmd);
+
+    const stderrSpy = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    mockExecuteCommand.mockRejectedValueOnce(selectorError('.note-title'));
+
+    await program.parseAsync([
+      'node',
+      'opencli',
+      'xiaohongshu',
+      'note',
+      '69ca3927000000001a020fd5',
+      '--trace',
+      'retain-on-failure',
+    ]);
+
+    const output = stderrSpy.mock.calls.map(c => String(c[0])).join('');
+    expect(output).toContain('"code":"SELECTOR"');
+    expect(output).not.toContain('AutoFix: re-run');
+
+    stderrSpy.mockRestore();
+  });
+
+  it('includes trace metadata from the error envelope when execution attached it', async () => {
+    const program = new Command();
+    const siteCmd = program.command('xiaohongshu');
+    registerCommandToProgram(siteCmd, cmd);
+
+    const stderrSpy = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    const err = selectorError('.note-title');
+    attachTraceReceipt(err, {
+      schemaVersion: 1,
+      opencliVersion: '1.7.8',
+      traceId: 'trace-1',
+      traceDir: '/tmp/opencli/profiles/default/traces/trace-1',
+      summaryPath: '/tmp/opencli/profiles/default/traces/trace-1/summary.md',
+      receiptPath: '/tmp/opencli/profiles/default/traces/trace-1/receipt.json',
+      status: 'failure',
+      createdAt: '2026-05-03T00:00:00.000Z',
+      error: { code: 'SELECTOR', message: 'Could not find element: .note-title' },
+    });
+    mockExecuteCommand.mockRejectedValueOnce(err);
+
+    await program.parseAsync([
+      'node',
+      'opencli',
+      'xiaohongshu',
+      'note',
+      '69ca3927000000001a020fd5',
+      '--trace',
+      'retain-on-failure',
+    ]);
+
+    const output = stderrSpy.mock.calls.map(c => String(c[0])).join('');
+    expect(JSON.parse(output).trace.traceId).toBe('trace-1');
+    expect(output).toContain('/tmp/opencli/profiles/default/traces/trace-1');
+    expect(output).toContain('/tmp/opencli/profiles/default/traces/trace-1/summary.md');
+    expect(output).toContain('/tmp/opencli/profiles/default/traces/trace-1/receipt.json');
 
     stderrSpy.mockRestore();
   });

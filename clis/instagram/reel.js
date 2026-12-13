@@ -5,21 +5,14 @@ import { Page as BrowserPage } from '@jackwener/opencli/browser/page';
 import { cli, Strategy } from '@jackwener/opencli/registry';
 import { ArgumentError, AuthRequiredError, CommandExecutionError } from '@jackwener/opencli/errors';
 import { buildClickActionJs, buildEnsureComposerOpenJs, buildInspectUploadStageJs, } from './post.js';
-import { resolveInstagramRuntimeInfo } from './_shared/runtime-info.js';
-const INSTAGRAM_HOME_URL = 'https://www.instagram.com/';
+import { resolveCurrentUserId, resolveInstagramRuntimeInfo } from './_shared/runtime-info.js';
+import { INSTAGRAM_HOME_URL, gotoInstagramHome } from './_shared/navigation.js';
 const SUPPORTED_VIDEO_EXTENSIONS = new Set(['.mp4']);
 const INSTAGRAM_REEL_TIMEOUT_SECONDS = 600;
 function requirePage(page) {
     if (!page)
         throw new CommandExecutionError('Browser session required for instagram reel');
     return page;
-}
-async function gotoInstagramHome(page, forceReload = false) {
-    if (forceReload) {
-        await page.goto(`${INSTAGRAM_HOME_URL}?__opencli_reset=${Date.now()}`);
-        await page.wait({ time: 1 });
-    }
-    await page.goto(INSTAGRAM_HOME_URL);
 }
 function validateVideoPath(input) {
     const resolved = path.resolve(String(input || '').trim());
@@ -634,10 +627,6 @@ async function waitForPublishSuccess(page) {
     }
     throw new CommandExecutionError('Instagram reel share confirmation did not appear');
 }
-async function resolveCurrentUserId(page) {
-    const cookies = await page.getCookies({ domain: 'instagram.com' });
-    return cookies.find((cookie) => cookie.name === 'ds_user_id')?.value || '';
-}
 async function resolveProfileUrl(page, currentUserId = '') {
     if (currentUserId) {
         const runtimeInfo = await resolveInstagramRuntimeInfo(page);
@@ -732,14 +721,15 @@ async function resolveLatestReelUrl(page, existingPaths) {
 cli({
     site: 'instagram',
     name: 'reel',
+    access: 'write',
     description: 'Post an Instagram reel video',
     domain: 'www.instagram.com',
     strategy: Strategy.UI,
     browser: true,
-    timeoutSeconds: INSTAGRAM_REEL_TIMEOUT_SECONDS,
     args: [
         { name: 'video', required: false, valueRequired: true, help: 'Path to a single .mp4 video file' },
         { name: 'content', positional: true, required: false, help: 'Caption text' },
+        { name: 'timeout', type: 'int', required: false, default: INSTAGRAM_REEL_TIMEOUT_SECONDS, help: `Max seconds for the overall command (default: ${INSTAGRAM_REEL_TIMEOUT_SECONDS})` },
     ],
     columns: ['status', 'detail', 'url'],
     validateArgs: validateInstagramReelArgs,

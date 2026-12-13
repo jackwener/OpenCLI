@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
+import { JSDOM } from 'jsdom';
+import { CommandExecutionError } from '@jackwener/opencli/errors';
 import { getRegistry } from '@jackwener/opencli/registry';
-import { parseCreatorNoteIdsFromHtml, parseCreatorNotesText } from './creator-notes.js';
+import { __test__, parseCreatorNoteIdsFromHtml, parseCreatorNotesText } from './creator-notes.js';
 import './creator-notes.js';
 function createPageMock(evaluateResult, interceptedRequests = []) {
     const evaluate = Array.isArray(evaluateResult)
@@ -82,102 +84,7 @@ describe('xiaohongshu creator-notes', () => {
             },
         ]);
     });
-    it('reads body text and returns ranked rows', async () => {
-        const cmd = getRegistry().get('xiaohongshu/creator-notes');
-        expect(cmd?.func).toBeTypeOf('function');
-        const page = createPageMock([
-            undefined,
-            {
-                text: `示例笔记
-发布于 2026年03月19日 12:00
-10
-2
-3
-4
-5
-权限设置`,
-                html: '&quot;noteId&quot;:&quot;aaaaaaaaaaaaaaaaaaaaaaaa&quot;',
-            },
-        ]);
-        const result = await cmd.func(page, { limit: 1 });
-        expect(page.evaluate.mock.calls.at(-1)?.[0]).toBe('() => ({ text: document.body.innerText, html: document.body.innerHTML })');
-        expect(result).toEqual([
-            {
-                rank: 1,
-                id: 'aaaaaaaaaaaaaaaaaaaaaaaa',
-                title: '示例笔记',
-                date: '2026年03月19日 12:00',
-                views: 10,
-                likes: 3,
-                collects: 4,
-                comments: 2,
-                url: 'https://creator.xiaohongshu.com/statistics/note-detail?noteId=aaaaaaaaaaaaaaaaaaaaaaaa',
-            },
-        ]);
-    });
-    it('prefers note card dom data when the analyze api is unavailable', async () => {
-        const cmd = getRegistry().get('xiaohongshu/creator-notes');
-        expect(cmd?.func).toBeTypeOf('function');
-        const page = createPageMock([
-            undefined,
-            [
-                {
-                    id: 'bbbbbbbbbbbbbbbbbbbbbbbb',
-                    title: '测试笔记一',
-                    date: '2025年12月04日 19:45',
-                    metrics: [148284, 319, 2280, 466, 33],
-                },
-            ],
-        ]);
-        const result = await cmd.func(page, { limit: 1 });
-        expect(result).toEqual([
-            {
-                rank: 1,
-                id: 'bbbbbbbbbbbbbbbbbbbbbbbb',
-                title: '测试笔记一',
-                date: '2025年12月04日 19:45',
-                views: 148284,
-                likes: 2280,
-                collects: 466,
-                comments: 319,
-                url: 'https://creator.xiaohongshu.com/statistics/note-detail?noteId=bbbbbbbbbbbbbbbbbbbbbbbb',
-            },
-        ]);
-    });
-    it('prefers the creator analyze API and preserves note ids', async () => {
-        const cmd = getRegistry().get('xiaohongshu/creator-notes');
-        expect(cmd?.func).toBeTypeOf('function');
-        const page = createPageMock(undefined, [{
-                data: {
-                    note_infos: [
-                        {
-                            id: 'cccccccccccccccccccccccc',
-                            title: '示例内容复盘',
-                            post_time: new Date('2026-03-18T20:01:00+08:00').getTime(),
-                            read_count: 521,
-                            like_count: 18,
-                            fav_count: 10,
-                            comment_count: 7,
-                        },
-                    ],
-                },
-            }]);
-        const result = await cmd.func(page, { limit: 1 });
-        expect(page.installInterceptor.mock.calls[0][0]).toContain('/api/galaxy/creator/datacenter/note/analyze/list');
-        expect(result).toEqual([
-            {
-                rank: 1,
-                id: 'cccccccccccccccccccccccc',
-                title: '示例内容复盘',
-                date: '2026年03月18日 20:01',
-                views: 521,
-                likes: 18,
-                collects: 10,
-                comments: 7,
-                url: 'https://creator.xiaohongshu.com/statistics/note-detail?noteId=cccccccccccccccccccccccc',
-            },
-        ]);
-    });
+
     it('extracts note ids from creator note-manager html', () => {
         const html = `
       <div>&quot;noteId&quot;:&quot;aaaaaaaaaaaaaaaaaaaaaaaa&quot;</div>
@@ -189,4 +96,155 @@ describe('xiaohongshu creator-notes', () => {
             'dddddddddddddddddddddddd',
         ]);
     });
+    it('harvests captured analyze pages in page order and dedupes note ids', () => {
+        const captureMap = {
+            '/api/galaxy/creator/datacenter/note/analyze/list?type=0&page_size=10&page_num=2': {
+                ok: true,
+                body: JSON.stringify({
+                    data: {
+                        total: 3,
+                        note_infos: [
+                            { id: 'bbbbbbbbbbbbbbbbbbbbbbbb', title: 'page 2' },
+                            { id: 'aaaaaaaaaaaaaaaaaaaaaaaa', title: 'duplicate from page 2' },
+                        ],
+                    },
+                }),
+            },
+            '/api/galaxy/creator/datacenter/note/analyze/list?type=0&page_size=10&page_num=1': {
+                ok: true,
+                body: JSON.stringify({
+                    data: {
+                        total: 3,
+                        note_infos: [
+                            { id: 'aaaaaaaaaaaaaaaaaaaaaaaa', title: 'page 1' },
+                        ],
+                    },
+                }),
+            },
+        };
+        expect(__test__.harvestAnalyzeListCaptures(captureMap)).toEqual({
+            total: 3,
+            items: [
+                { id: 'aaaaaaaaaaaaaaaaaaaaaaaa', title: 'page 1' },
+                { id: 'bbbbbbbbbbbbbbbbbbbbbbbb', title: 'page 2' },
+            ],
+        });
+    });
+    it('treats incomplete captured pagination as fallback-needed instead of partial success', () => {
+        const firstPageItems = Array.from({ length: 10 }, (_, index) => ({
+            id: String(index).padStart(24, '0'),
+        }));
+        expect(__test__.isAnalyzeCaptureComplete(firstPageItems, 25, 20)).toBe(false);
+        expect(__test__.isAnalyzeCaptureComplete(firstPageItems, 25, 10)).toBe(true);
+        expect(__test__.isAnalyzeCaptureComplete(firstPageItems, 0, 20)).toBe(true);
+    });
+    it('unwraps browser bridge capture-map envelopes', () => {
+        const captureMap = {
+            '/api/galaxy/creator/datacenter/note/analyze/list?page_num=1': {
+                ok: true,
+                body: '{"data":{"total":0,"note_infos":[]}}',
+            },
+        };
+        expect(__test__.parseCaptureMapPayload({ session: 'site:xiaohongshu', data: JSON.stringify(captureMap) })).toEqual(captureMap);
+        expect(__test__.parseCaptureMapPayload({ session: 'site:xiaohongshu', data: captureMap })).toEqual(captureMap);
+    });
+    it('does not fall back to partial DOM rows when captured total proves pagination is incomplete', async () => {
+        const cmd = getRegistry().get('xiaohongshu/creator-notes');
+        const captureMap = {
+            '/api/galaxy/creator/datacenter/note/analyze/list?type=0&page_size=10&page_num=1': {
+                ok: true,
+                body: JSON.stringify({
+                    data: {
+                        total: 25,
+                        note_infos: Array.from({ length: 10 }, (_, index) => ({
+                            id: String(index).padStart(24, '0'),
+                            title: `note ${index}`,
+                        })),
+                    },
+                }),
+            },
+        };
+        const page = createPageMock(undefined);
+        page.evaluate = vi.fn()
+            .mockResolvedValueOnce(undefined)
+            .mockResolvedValueOnce(undefined)
+            .mockResolvedValueOnce(JSON.stringify(captureMap))
+            .mockResolvedValueOnce(false);
+
+        await expect(cmd.func(page, { limit: 20 })).rejects.toBeInstanceOf(CommandExecutionError);
+    });
+
+    const impression = (id) => `{"noteId":"${id}","type":"normal"}`.replace(/"/g, '&quot;');
+    // Sanitized shape of the current note-manager card (#2707).
+    const CURRENT_CARD_HTML = `
+      <div class="note-card" data-impression="${impression('6954f5e3000000001f0079f9')}">
+        <div class="note-card__cover"><img src=""></div>
+        <div class="note-card__info">
+          <div class="note-card__title">冬日穿搭分享</div>
+          <div class="note-card__time">发布于 2026年01月01日 10:30</div>
+          <div class="note-card__stats">
+            <span class="note-card__stat"><i></i>40104</span>
+            <span class="note-card__stat"><i></i>2430</span>
+            <span class="note-card__stat"><i></i>692</span>
+            <span class="note-card__stat"><i></i>511</span>
+            <span class="note-card__stat"><i></i>37</span>
+          </div>
+        </div>
+      </div>`;
+    const LEGACY_CARD_HTML = `
+      <div class="note" data-impression="${impression('69a1b2c3000000001f00aaaa')}">
+        <div class="title">旧版卡片</div>
+        <div class="time_status">发布于 2025年12月31日 08:00</div>
+        <div class="icon_list"><span class="icon">10</span><span class="icon">2</span><span class="icon">3</span><span class="icon">4</span><span class="icon">0</span></div>
+      </div>`;
+    function extractCardsFrom(html) {
+        const dom = new JSDOM(`<body>${html}</body>`, { url: 'https://creator.xiaohongshu.com/new/note-manager' });
+        try {
+            return Function('document', `return ${__test__.EXTRACT_NOTE_MANAGER_CARDS_JS}`)(dom.window.document);
+        }
+        finally {
+            dom.window.close();
+        }
+    }
+
+    it.each([
+        ['current .note-card', CURRENT_CARD_HTML, { id: '6954f5e3000000001f0079f9', title: '冬日穿搭分享', date: '2026年01月01日 10:30', metrics: [40104, 2430, 692, 511, 37] }],
+        ['legacy div.note', LEGACY_CARD_HTML, { id: '69a1b2c3000000001f00aaaa', title: '旧版卡片', date: '2025年12月31日 08:00', metrics: [10, 2, 3, 4, 0] }],
+    ])('extracts note-manager cards from the %s render', (_name, html, expected) => {
+        expect(extractCardsFrom(html)).toEqual([expected]);
+    });
+
+    it('returns rows from current note-manager cards when capture and direct API both fail', async () => {
+        const cmd = getRegistry().get('xiaohongshu/creator-notes');
+        const dom = new JSDOM(`<body>${CURRENT_CARD_HTML}</body>`, { url: 'https://creator.xiaohongshu.com/new/note-manager' });
+        const page = createPageMock(undefined);
+        page.evaluate = vi.fn(async (script) => {
+            const source = String(script);
+            if (source.includes('function extractNoteManagerCards')) {
+                return Function('document', `return ${source}`)(dom.window.document);
+            }
+            if (source.includes('window.__xhsCapture ||')) return '{}';
+            if (source.includes("'HTTP ' + resp.status")) return { error: 'HTTP 406' };
+            return undefined;
+        });
+        try {
+            const rows = await cmd.func(page, { limit: 5 });
+            expect(page.goto).toHaveBeenLastCalledWith('https://creator.xiaohongshu.com/new/note-manager');
+            expect(rows).toEqual([{
+                rank: 1,
+                id: '6954f5e3000000001f0079f9',
+                title: '冬日穿搭分享',
+                date: '2026年01月01日 10:30',
+                views: 40104,
+                likes: 692,
+                collects: 511,
+                comments: 2430,
+                url: 'https://creator.xiaohongshu.com/statistics/note-detail?noteId=6954f5e3000000001f0079f9',
+            }]);
+        }
+        finally {
+            dom.window.close();
+        }
+    });
+
 });

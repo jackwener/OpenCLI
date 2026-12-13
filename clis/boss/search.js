@@ -2,7 +2,8 @@
  * BOSS直聘 job search — browser cookie API.
  */
 import { cli, Strategy } from '@jackwener/opencli/registry';
-import { requirePage, navigateTo, bossFetch, verbose } from './utils.js';
+import { ArgumentError, CommandExecutionError, EmptyResultError } from '@jackwener/opencli/errors';
+import { assertOk, readPositiveInteger, requirePage, navigateTo, verbose } from './utils.js';
 /** City name → BOSS Zhipin city code mapping */
 const CITY_CODES = {
     '全国': '100010000', '北京': '101010100', '上海': '101020100',
@@ -22,8 +23,16 @@ const CITY_CODES = {
     '香港': '101320100',
 };
 const EXP_MAP = {
-    '不限': '0', '在校/应届': '108', '应届': '108', '1年以内': '101',
-    '1-3年': '102', '3-5年': '103', '5-10年': '104', '10年以上': '105',
+    '不限': '0',
+    '在校/应届': '108',
+    '在校生(实习)': '108', '在校生': '108', '在校': '108',
+    '应届生(校招)': '102', '应届生': '102', '应届': '102',
+    '经验不限': '101',
+    '1年以内': '103',
+    '1-3年': '104',
+    '3-5年': '105',
+    '5-10年': '106',
+    '10年以上': '107',
 };
 const DEGREE_MAP = {
     '不限': '0', '初中及以下': '209', '中专/中技': '208', '高中': '206',
@@ -38,6 +47,10 @@ const INDUSTRY_MAP = {
     '人工智能': '100901', '大数据': '100902', '金融': '100101',
     '教育培训': '100200', '医疗健康': '100300',
 };
+const JOB_TYPE_MAP = {
+    '不限': '0', '全职': '1901', '实习': '1902', '兼职': '1903',
+};
+const JOB_TYPE_CODES = new Set(Object.values(JOB_TYPE_MAP));
 function resolveCity(input) {
     if (!input)
         return '101010100';
@@ -49,7 +62,7 @@ function resolveCity(input) {
         if (name.includes(input))
             return code;
     }
-    return '101010100';
+    throw new ArgumentError(`Invalid BOSS city: ${input}`, 'Use a supported city name or a numeric BOSS city code');
 }
 function resolveMap(input, map) {
     if (!input)
@@ -62,37 +75,89 @@ function resolveMap(input, map) {
     }
     return input;
 }
+function resolveJobType(input) {
+    if (!input)
+        return '';
+    if (JOB_TYPE_MAP[input] !== undefined)
+        return JOB_TYPE_MAP[input];
+    if (JOB_TYPE_CODES.has(input))
+        return input;
+    throw new ArgumentError(`Invalid jobType: ${input}`, 'Use one of: 全职, 兼职, 实习, 不限');
+}
+function formatBossOnline(value) {
+    if (value === true)
+        return 'Y';
+    if (value === false)
+        return 'N';
+    return '';
+}
+async function captureJobList(page, url) {
+    if (typeof page.startNetworkCapture !== 'function' ||
+        typeof page.readNetworkCapture !== 'function' ||
+        !await page.startNetworkCapture('joblist.json')) {
+        throw new CommandExecutionError('BOSS search requires CDP network capture');
+    }
+    await page.readNetworkCapture();
+    for (let attempt = 0; attempt < 2; attempt++) {
+        const separator = url.includes('?') ? '&' : '?';
+        await navigateTo(page, `${url}${separator}_opencli=${Date.now()}`, 5);
+        await page.wait(1);
+        const captures = await page.readNetworkCapture();
+        for (const entry of Array.isArray(captures) ? captures : []) {
+            if (!String(entry?.url || '').includes('joblist.json') ||
+                Number(entry?.responseStatus || 0) !== 200 ||
+                typeof entry?.responsePreview !== 'string') {
+                continue;
+            }
+            let payload;
+            try {
+                payload = JSON.parse(entry.responsePreview);
+            } catch {
+                continue;
+            }
+            if (payload && typeof payload === 'object' && 'code' in payload && payload.code !== 0) {
+                assertOk(payload, 'BOSS search failed');
+            }
+            if (Array.isArray(payload?.zpData?.jobList)) return payload;
+        }
+    }
+    throw new CommandExecutionError('BOSS search page did not expose its job-list response');
+}
 cli({
     site: 'boss',
     name: 'search',
-    description: 'BOSS直聘搜索职位',
+    access: 'read',
+    description: 'BOSS直聘搜索职位（不带关键词时返回为你推荐职位）',
     domain: 'www.zhipin.com',
-    strategy: Strategy.COOKIE,
+    strategy: Strategy.INTERCEPT,
     navigateBefore: false,
     browser: true,
+    defaultWindowMode: 'background',
+    siteSession: 'persistent',
     args: [
-        { name: 'query', required: true, positional: true, help: 'Search keyword (e.g. AI agent, 前端)' },
+        { name: 'query', positional: true, help: 'Search keyword (optional, empty = recommended jobs)' },
         { name: 'city', default: '北京', help: 'City name or code (e.g. 杭州, 上海, 101010100)' },
-        { name: 'experience', default: '', help: 'Experience: 应届/1年以内/1-3年/3-5年/5-10年/10年以上' },
+        { name: 'experience', default: '', help: 'Experience: 在校生(实习)/应届生(校招)/经验不限/1年以内/1-3年/3-5年/5-10年/10年以上' },
         { name: 'degree', default: '', help: 'Degree: 大专/本科/硕士/博士' },
         { name: 'salary', default: '', help: 'Salary: 3K以下/3-5K/5-10K/10-15K/15-20K/20-30K/30-50K/50K以上' },
         { name: 'industry', default: '', help: 'Industry code or name (e.g. 100020, 互联网)' },
+        { name: 'jobType', default: '', help: 'Job type: 全职/兼职/实习（不传=不限，混合校招与实习）' },
         { name: 'page', type: 'int', default: 1, help: 'Page number' },
         { name: 'limit', type: 'int', default: 15, help: 'Number of results' },
     ],
-    columns: ['name', 'salary', 'company', 'area', 'experience', 'degree', 'skills', 'boss', 'security_id', 'url'],
+    columns: ['name', 'salary', 'company', 'area', 'experience', 'degree', 'skills', 'boss', 'bossOnline', 'security_id', 'url'],
     func: async (page, kwargs) => {
         requirePage(page);
+        const query = String(kwargs.query ?? '').trim();
         const cityCode = resolveCity(kwargs.city);
         verbose('Navigating to set referrer context...');
-        await navigateTo(page, `https://www.zhipin.com/web/geek/job?query=${encodeURIComponent(kwargs.query)}&city=${cityCode}`);
-        await new Promise(r => setTimeout(r, 1000));
         const expVal = resolveMap(kwargs.experience, EXP_MAP);
         const degreeVal = resolveMap(kwargs.degree, DEGREE_MAP);
         const salaryVal = resolveMap(kwargs.salary, SALARY_MAP);
         const industryVal = resolveMap(kwargs.industry, INDUSTRY_MAP);
-        const limit = kwargs.limit || 15;
-        let currentPage = kwargs.page || 1;
+        const jobTypeVal = resolveJobType(kwargs.jobType);
+        const limit = readPositiveInteger(kwargs.limit, 'limit', 15, 100);
+        let currentPage = readPositiveInteger(kwargs.page, 'page', 1);
         let allJobs = [];
         const seenIds = new Set();
         while (allJobs.length < limit) {
@@ -100,11 +165,9 @@ cli({
                 await new Promise(r => setTimeout(r, 1000 + Math.random() * 2000));
             }
             const qs = new URLSearchParams({
-                scene: '1',
-                query: kwargs.query,
+                query,
                 city: cityCode,
                 page: String(currentPage),
-                pageSize: '15',
             });
             if (expVal)
                 qs.set('experience', expVal);
@@ -114,9 +177,11 @@ cli({
                 qs.set('salary', salaryVal);
             if (industryVal)
                 qs.set('industry', industryVal);
-            const targetUrl = `https://www.zhipin.com/wapi/zpgeek/search/joblist.json?${qs.toString()}`;
-            verbose(`Fetching page ${currentPage}... (current jobs: ${allJobs.length})`);
-            const data = await bossFetch(page, targetUrl);
+            if (jobTypeVal)
+                qs.set('jobType', jobTypeVal);
+            const targetUrl = `https://www.zhipin.com/web/geek/jobs?${qs.toString()}`;
+            verbose(`Capturing page ${currentPage}... (current jobs: ${allJobs.length})`);
+            const data = await captureJobList(page, targetUrl);
             const zpData = data.zpData || {};
             const batch = zpData.jobList || [];
             if (batch.length === 0)
@@ -135,7 +200,8 @@ cli({
                     degree: j.jobDegree,
                     skills: (j.skills || []).join(','),
                     boss: j.bossName + ' · ' + j.bossTitle,
-                    security_id: j.securityId || '',
+                    bossOnline: formatBossOnline(j.bossOnline),
+                    security_id: j.encryptJobId || '',
                     url: 'https://www.zhipin.com/job_detail/' + j.encryptJobId + '.html',
                 });
                 addedInBatch++;
@@ -150,6 +216,16 @@ cli({
                 break;
             currentPage++;
         }
+        if (allJobs.length === 0) {
+            throw new EmptyResultError('boss search', query ? `No BOSS jobs found for "${query}"` : 'BOSS returned no recommended jobs');
+        }
         return allJobs;
     },
 });
+export const __test__ = {
+    EXP_MAP,
+    resolveCity,
+    resolveMap,
+    resolveJobType,
+    formatBossOnline,
+};

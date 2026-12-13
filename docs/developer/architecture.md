@@ -1,103 +1,171 @@
 # Architecture
 
-OpenCLI is built on a **Dual-Engine Architecture** that supports both declarative pipelines and programmatic TypeScript adapters.
+OpenCLI is a command surface that sits on top of four major subsystems:
 
-## High-Level Architecture
+1. command discovery and registry
+2. execution and formatting
+3. browser / daemon / CDP connectivity
+4. adapter and plugin integration
 
-```
-┌─────────────────────────────────────────────────────┐
-│                     opencli CLI                      │
-│              (Commander.js entry point)               │
-├─────────────────────────────────────────────────────┤
-│                   Engine Layer                        │
-│  ┌──────────────┐  ┌──────────────┐  ┌────────────┐ │
-│  │   Registry   │  │   Dynamic    │  │   Output   │ │
-│  │  (commands)  │  │   Loader     │  │ Formatter  │ │
-│  └──────────────┘  └──────────────┘  └────────────┘ │
-├─────────────────────────────────────────────────────┤
-│                 Adapter Layer                         │
-│  ┌─────────────────┐  ┌──────────────────────────┐  │
-│  │    Pipeline     │  │  TypeScript Adapters     │  │
-│  │  (declarative)  │  │  (browser/desktop/AI)    │  │
-│  └─────────────────┘  └──────────────────────────┘  │
-├─────────────────────────────────────────────────────┤
-│              Connection Layer                         │
-│  ┌─────────────────┐  ┌──────────────────────────┐  │
-│  │ Browser Bridge  │  │  CDP (Chrome DevTools)   │  │
-│  │ (Extension+WS)  │  │  (Electron apps)         │  │
-│  └─────────────────┘  └──────────────────────────┘  │
-└─────────────────────────────────────────────────────┘
+## Runtime Shape
+
+```text
+opencli CLI
+  ├─ command discovery / registry
+  ├─ execution / output
+  ├─ browser runtime
+  │   ├─ Browser Bridge extension
+  │   ├─ local daemon
+  │   └─ direct CDP path
+  ├─ adapter loading
+  │   ├─ built-in site adapters
+  │   ├─ generated adapters
+  │   └─ pipeline-backed adapters
+  └─ plugin loading
 ```
 
 ## Core Modules
 
-### Registry (`src/registry.ts`)
-Central command registry. All adapters register their commands via the `cli()` function with metadata: site, name, description, domain, strategy, args, columns.
+### CLI Surface
 
-### Discovery (`src/discovery.ts`)
-CLI discovery and manifest loading. Discovers commands from TypeScript adapter files, parses pipelines, and registers them into the central registry.
+- `src/main.ts` — process entrypoint
+- `src/cli.ts` — top-level command tree and built-in command groups
+- `src/completion.ts` / `src/completion-fast.ts` — shell completion
 
-### Execution (`src/execution.ts`)
-Command execution: argument validation, lazy loading of adapter modules, and executing the appropriate handler function.
+### Discovery, Registry, Execution
 
-### Commander Adapter (`src/commanderAdapter.ts`)
-Bridges the Registry commands to Commander.js subcommands. Handles positional args, named options, browser session wiring, and output formatting. Isolates all Commander-specific logic so the core is framework-agnostic.
+- `src/discovery.ts` — discovers built-in adapters, generated adapters, plugins, and manifests
+- `src/registry.ts` — central command registry
+- `src/registry-api.ts` — adapter-facing registration helpers
+- `src/execution.ts` — argument validation, lazy loading, and command execution
+- `src/commanderAdapter.ts` — bridges registry metadata into Commander subcommands
+- `src/output.ts` — `table`, `json`, `yaml`, `md`, `csv` formatting
+- `src/serialization.ts` — registry and manifest serialization helpers
 
-### Browser (`src/browser.ts`)
-Manages connections to Chrome via the Browser Bridge WebSocket daemon. Handles JSON-RPC messaging, tab management, and extension/standalone mode switching.
+### Browser and Runtime
 
-### Pipeline (`src/pipeline/`)
-The pipeline engine. Processes declarative steps:
-- **fetch** — HTTP requests with cookie/header strategies
-- **map** — Data transformation with template expressions
-- **limit** — Result truncation
-- **filter** — Conditional filtering
-- **download** — Media download support
+- `src/runtime.ts` — shared command runtime and target resolution
+- `src/daemon.ts` — lifecycle and bridge behavior for the local daemon
+- `src/doctor.ts` — browser bridge diagnostics
+- `src/observation/` — trace artifacts, redaction, and structured runtime evidence
+- `src/interceptor.ts` — interception helpers for browser-backed strategies
+- `src/browser/` — Browser Bridge connection and browser-side primitives
 
-### Output (`src/output.ts`)
-Unified output formatting: `table`, `json`, `yaml`, `md`, `csv`.
+Browser Bridge and direct CDP evaluate the same rendered-text helper for
+`browser get text`, find previews, ambiguous target suggestions and scroll receipts.
+`browser get text --raw` explicitly requests DOM `textContent`, which may include
+sensitive data in scripts and hidden nodes. Rendered text can still contain
+personal information visible on the page.
 
-## Authentication Strategies
+### Pipeline Engine
 
-OpenCLI uses a 3-tier authentication strategy:
+- `src/pipeline/executor.ts` — pipeline execution
+- `src/pipeline/template.ts` — template expansion
+- `src/pipeline/transform.ts` — transform helpers
+- `src/pipeline/steps/` — concrete steps such as:
+  - `fetch` — each request has a deadline through body consumption (30 seconds in Node, 15 in the browser). An explicit step `timeout` in seconds overrides that request deadline within the outer command budget.
+  - `download` — HTTP timeouts apply while waiting for headers and between chunks. The pipeline accepts seconds and passes milliseconds to `httpDownload`. Each redirect starts a new request.
+  - `browser`
+  - `intercept`
+  - `tap` — the capture timeout (seconds) starts after the store action. Missing stores, actions, responses and selection paths fail the step. A captured JSON `null` is still a response.
+  - `transform`
 
-| Strategy | How It Works | When to Use |
-|----------|-------------|-------------|
-| `public` | Direct HTTP fetch, no auth | Public APIs (HackerNews, BBC) |
-| `cookie` | Reuse Chrome cookies via Browser Bridge | Logged-in sites (Bilibili, Zhihu) |
-| `header` | Custom auth headers | API-key based services |
-| `intercept` | Network request interception | GraphQL/XHR capture (Twitter) |
-| `ui` | DOM interaction via accessibility snapshot | Desktop apps, write operations |
+### Adapter and Extension Surfaces
 
-## Directory Structure
+- `clis/` — built-in site adapters
+- `src/plugin.ts` / `src/plugin-manifest.ts` / `src/plugin-scaffold.ts` — plugin install, metadata, scaffold
 
+## Command Sources
+
+OpenCLI merges commands from multiple places into one registry:
+
+| Source | Location | Examples |
+|---|---|---|
+| Built-in adapters | `clis/` | `twitter`, `bilibili`, `reddit`, `chatgpt` |
+| Generated / local adapters | `~/.opencli/clis/` | user-authored adapters |
+| Plugins | `~/.opencli/plugins/` | community-contributed commands |
+
+The user sees one unified command tree through `opencli list`.
+
+## Connectivity Modes
+
+### Browser Bridge mode
+
+Primary path for browser-backed commands:
+
+```text
+opencli process
+  ↔ local daemon
+  ↔ Browser Bridge extension
+  ↔ logged-in Chrome / Chromium
 ```
-src/
-├── main.ts              # Entry point
-├── cli.ts               # Commander.js CLI setup + built-in commands
-├── commanderAdapter.ts  # Registry → Commander bridge
-├── discovery.ts         # CLI discovery, manifest loading
-├── execution.ts         # Arg validation, command execution
-├── registry.ts          # Command registry
-├── serialization.ts     # Command serialization helpers
-├── runtime.ts           # Browser session & timeout management
-├── browser/             # Browser Bridge connection
-├── output.ts            # Output formatting
-├── doctor.ts            # Diagnostic tool
-├── pipeline/            # Pipeline engine
-│   ├── runner.ts
-│   ├── template.ts
-│   ├── transform.ts
-│   └── steps/
-│       ├── fetch.ts
-│       ├── map.ts
-│       ├── limit.ts
-│       ├── filter.ts
-│       └── download.ts
-└── clis/                # Site adapters
-    ├── twitter/
-    ├── reddit/
-    ├── bilibili/
-    ├── cursor/
-    └── ...
-```
+
+This path is used for:
+
+- cookie-backed websites
+- browser automation primitives
+- interactive browser verification
+
+After a confirmed navigation, `Page.goto` marks only its internal idempotent
+setup with `navigationSettle`. The bridge can repeat that setup once on
+`detached_mid_command`. It checks the live debugger target, lease, URL,
+deadline and user cancellation before and after recovery. The daemon forwards
+the optional flag unchanged. Older bridges ignore it and return the original
+failure. Navigation, user scripts and write operations keep their existing
+retry policies.
+
+### Direct CDP mode
+
+Site adapters use `OPENCLI_CDP_ENDPOINT` to talk directly to a Chrome debugging endpoint.
+The `browser` group requires Browser Bridge session and tab identities. With a CDP endpoint set, it exits with `cdp_endpoint_unsupported` before connecting to the extension browser.
+
+Typical uses:
+
+- remote Chrome
+- headless Chrome
+
+## Authentication / Access Strategies
+
+OpenCLI currently uses these access strategies:
+
+| Strategy | Purpose |
+|---|---|
+| `public` | direct fetch with no login |
+| `cookie` | reuse browser session cookies |
+| `intercept` | capture the app's own network responses |
+| `ui` | DOM / accessibility driven interaction |
+
+The key distinction is operational:
+
+- `public` favors direct network access
+- `cookie`, `intercept`, `ui` depend on a live browser surface
+
+## High-Risk Change Zones
+
+Changes in these files usually affect broad command behavior:
+
+- `src/cli.ts`
+- `src/commanderAdapter.ts`
+- `src/discovery.ts`
+- `src/execution.ts`
+- `src/runtime.ts`
+- `src/daemon.ts`
+- `src/plugin.ts`
+- `src/pipeline/**`
+
+These areas deserve targeted tests first, then broader validation when the change crosses module boundaries.
+
+## Mental Model
+
+The simplest accurate model is:
+
+1. OpenCLI discovers command definitions.
+2. It registers them into one command registry.
+3. It resolves each invocation through execution + runtime.
+4. It reaches the target through one of:
+   - network fetch
+   - Browser Bridge
+   - direct CDP
+5. It formats the result into a stable output surface.
+
+That is the architecture to preserve when refactoring.

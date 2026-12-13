@@ -82,6 +82,40 @@ describe('evalExpr', () => {
   it('handles || combined with pipe filter', () => {
     expect(evalExpr("item.a || item.b | upper", { item: { b: 'hello' } })).toBe('HELLO');
   });
+  it.each(["'a|b'", '"a|b"', '`a|${item.suffix}`'])('preserves pipes in the string expression %s', (expr) => {
+    expect(evalExpr(expr, { item: { suffix: 'b' } })).toBe('a|b');
+  });
+  it('preserves escaped quotes before literal pipes', () => {
+    expect(evalExpr("'a\\'|b' | upper", {})).toBe("A'|B");
+  });
+  it('supports a quoted pipe as a join separator in a rendered template', () => {
+    expect(render("tags: ${{ item.tags | join('|') }}", { item: { tags: ['a', 'b'] } })).toBe('tags: a|b');
+  });
+  it.each([
+    ["replace('a','x,y')", 'a a', 'x,y x,y'],
+    ["replace(',', ';')", 'a,b,c', 'a;b;c'],
+    ['replace("x,y", "a,b") | upper', 'x,y!', 'A,B!'],
+    ["replace('x,y')", 'x,y', 'x,y'],
+    ['replace(a,b)', 'a', 'b'],
+  ])('respects argument boundaries in %s', (filter, x, expected) => {
+    expect(evalExpr('item.x | ' + filter, { item: { x } })).toBe(expected);
+  });
+  it('chains filters whose arguments contain pipes', () => {
+    expect(evalExpr("item.title | replace('|', '-') | upper", { item: { title: 'a|b' } })).toBe('A-B');
+  });
+  it('keeps nested bitwise OR inside the JavaScript expression', () => {
+    expect(evalExpr('(item.mask | 1)', { item: { mask: 2 } })).toBe(3);
+  });
+  it('preserves regular expression alternatives', () => {
+    expect(evalExpr('/a|b/.test(item.title)', { item: { title: 'b' } })).toBe(true);
+    expect(evalExpr('/a|b/.test(item.title)', { item: { title: 'c' } })).toBe(false);
+  });
+  it('allows a quoted pipe fallback before an outer filter', () => {
+    expect(evalExpr("(item.title || 'a|b') | upper", { item: {} })).toBe('A|B');
+  });
+  it('retains legacy unquoted slash filter arguments', () => {
+    expect(evalExpr('item.parts | join(/)', { item: { parts: ['a', 'b'] } })).toBe('a/b');
+  });
   it('resolves simple path', () => {
     expect(evalExpr('item.title', { item: { title: 'Test' } })).toBe('Test');
   });
@@ -94,11 +128,30 @@ describe('evalExpr', () => {
   it('evaluates method calls on values', () => {
     expect(evalExpr("args.username.startsWith('@') ? args.username : '@' + args.username", { args: { username: 'alice' } })).toBe('@alice');
   });
+  it('returns a plain quoted string literal', () => {
+    expect(evalExpr("'hello'", {})).toBe('hello');
+    expect(evalExpr('"it\'s"', {})).toBe("it's");
+  });
+  it('evaluates expressions that start and end with a quote', () => {
+    expect(evalExpr("'@' + item.name + '!'", { item: { name: 'alice' } })).toBe('@alice!');
+    expect(evalExpr("'a' === 'b'", {})).toBe(false);
+    expect(evalExpr("'it\\'s'", {})).toBe("it's");
+  });
   it('rejects constructor-based sandbox escapes', () => {
     expect(evalExpr("args['cons' + 'tructor']['constructor']('return process')()", { args: {} })).toBeUndefined();
   });
   it('applies join filter', () => {
     expect(evalExpr('item.tags | join(,)', { item: { tags: ['a', 'b', 'c'] } })).toBe('a,b,c');
+  });
+
+  it.each(["''", '""'])('preserves an explicit empty join separator %s', (separator) => {
+    expect(render('${{ item.parts | join(' + separator + ') }}', {
+      item: { parts: ['https://example.com/', 'article/', '123'] },
+    })).toBe('https://example.com/article/123');
+  });
+
+  it('uses the default separator when join has no argument', () => {
+    expect(evalExpr('item.tags | join', { item: { tags: ['a', 'b'] } })).toBe('a, b');
   });
   it('applies upper filter', () => {
     expect(evalExpr('item.name | upper', { item: { name: 'hello' } })).toBe('HELLO');
@@ -114,6 +167,32 @@ describe('evalExpr', () => {
   });
   it('applies length filter', () => {
     expect(evalExpr('item.items | length', { item: { items: [1, 2, 3] } })).toBe(3);
+  });
+  it.each([
+    ['https://cdn.example/images/photo.jpg?token=a.b#preview', 'photo.jpg', '.jpg'],
+    ['https://cdn.example/images/photo.jpg?next=/other/file.png', 'photo.jpg', '.jpg'],
+    ['https://cdn.example/images/photo.jpg#preview/other.png', 'photo.jpg', '.jpg'],
+    ['https://cdn.example/download?format=.json', 'download', ''],
+    ['file:///tmp/report.pdf?version=2#page=1', 'report.pdf', '.pdf'],
+    ['https://example.com/图片/中文 名.jpg', '中文 名.jpg', '.jpg'],
+    ['https://example.com/%E5%9B%BE%E7%89%87%2Ejpg', '图片.jpg', '.jpg'],
+    ['https://example.com/report.pdf/?next=/file.txt', 'report.pdf', '.pdf'],
+    ['https://example.com/?download=1', '', ''],
+    ['https://example.com/a%2Fb%5Cc.jpg', 'a%2Fb%5Cc.jpg', '.jpg'],
+    ['https://example.com/bad%zz.txt', 'bad%zz.txt', '.txt'],
+  ])('extracts filenames from the pathname of %s', (url, basename, ext) => {
+    expect(evalExpr('item.url | basename', { item: { url } })).toBe(basename);
+    expect(evalExpr('item.url | ext', { item: { url } })).toBe(ext);
+  });
+  it.each([
+    ['/tmp/report.pdf', 'report.pdf', '.pdf'],
+    [String.raw`C:\reports\report.pdf`, 'report.pdf', '.pdf'],
+    ['report?draft#1.txt', 'report?draft#1.txt', '.txt'],
+    ['archive.tar.gz', 'archive.tar.gz', '.gz'],
+    ['README', 'README', ''],
+  ])('preserves filename filters for the local path %s', (url, basename, ext) => {
+    expect(evalExpr('item.url | basename', { item: { url } })).toBe(basename);
+    expect(evalExpr('item.url | ext', { item: { url } })).toBe(ext);
   });
   it('applies json filter to strings with quotes', () => {
     expect(evalExpr('args.keyword | json', { args: { keyword: "O'Reilly" } })).toBe('"O\'Reilly"');
@@ -143,6 +222,9 @@ describe('render', () => {
   });
   it('renders URL template', () => {
     expect(render('https://api.example.com/search?q=${{ args.keyword }}', { args: { keyword: 'test' } })).toBe('https://api.example.com/search?q=test');
+  });
+  it('renders full expressions that concatenate quoted strings', () => {
+    expect(render("${{ 'https://x.com/' + item.id + '/' }}", { item: { id: 42 } })).toBe('https://x.com/42/');
   });
   it('renders inline helper expressions', () => {
     expect(render('https://example.com/search?q=${{ encodeURIComponent(args.keyword) }}', { args: { keyword: 'hello world' } })).toBe('https://example.com/search?q=hello%20world');
@@ -176,5 +258,48 @@ describe('normalizeEvaluateSource', () => {
   });
   it('handles empty string', () => {
     expect(normalizeEvaluateSource('')).toBe('() => undefined');
+  });
+});
+
+describe('sanitizeContext (via VM sandbox path)', () => {
+  it('coerces BigInt fields to string instead of silently dropping the branch', () => {
+    // Previously a BigInt anywhere in args would make JSON.stringify throw and
+    // sanitizeContext returned {}, so any reference to args.id in the JS
+    // sandbox would resolve to undefined. We now serialize BigInt as string
+    // so the value survives the sandbox copy.
+    const id = BigInt('9007199254740993'); // > Number.MAX_SAFE_INTEGER
+    const ctx = { args: { id } };
+    // Use an expression that forces evalJsExpr (not the resolvePath fast path)
+    // so it goes through sanitizeContext + VM sandbox.
+    expect(evalExpr('String(args.id)', ctx)).toBe('9007199254740993');
+  });
+
+  it('does not crash on circular references (returns {} after warning)', () => {
+    // Circular refs still can't be safely round-tripped; verify the
+    // fallback is the empty-object path, not a crash.
+    const args: Record<string, unknown> = { keep: 'me' };
+    args.self = args;
+    const ctx = { args };
+    // The expression must not throw even if the args object has a cycle.
+    expect(() => evalExpr('args.keep || "fallback"', ctx)).not.toThrow();
+  });
+
+  it('leaves unused source collections untouched even for a row property named data', () => {
+    let reads = 0;
+    const source = [{ get n() { reads++; return 7; } }];
+    const ctx = { item: { data: 3 }, index: 4, data: source, root: source };
+    expect(evalExpr('index + 1', ctx)).toBe(5);
+    expect(evalExpr('Number(item.data)', ctx)).toBe(3);
+    expect(reads).toBe(0);
+    expect(evalExpr('data[0].n + root.length', ctx)).toBe(8);
+  });
+
+  it('keeps indirect and escaped source reads isolated across VM evaluations', () => {
+    const ctx = { data: [{ n: 7 }], root: [1, 2] };
+    expect(evalExpr('this["data"][0].n + this.root.length', ctx)).toBe(9);
+    expect(evalExpr('d\\u0061ta[0].n + r\\u006fot.length', ctx)).toBe(9);
+    expect(evalExpr('data[0].n++', ctx)).toBe(7);
+    expect(evalExpr('data[0].n++', ctx)).toBe(7);
+    expect(ctx.data[0].n).toBe(7);
   });
 });

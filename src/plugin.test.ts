@@ -39,11 +39,14 @@ const {
   _installLocalPlugin,
   _isLocalPluginSource,
   _moveDir,
+  _beginReplaceDir,
   _resolvePluginSource,
   _resolveStoredPluginSource,
   _toStoredPluginSource,
   _toLocalPluginSource,
 } = pluginModule;
+
+const dirSymlinkType: fs.symlink.Type = process.platform === 'win32' ? 'junction' : 'dir';
 
 describe('parseSource', () => {
   it('parses github:user/repo format', () => {
@@ -434,7 +437,7 @@ describe('listPlugins', () => {
 
   it('lists installed plugins', () => {
     fs.mkdirSync(testDir, { recursive: true });
-    fs.writeFileSync(path.join(testDir, 'hello.js'), 'cli({ site: "test", name: "hello" })');
+    fs.writeFileSync(path.join(testDir, 'hello.js'), 'cli({ site: "test", name: "hello", access: "read" })');
 
     const plugins = listPlugins();
     const found = plugins.find(p => p.name === '__test-list-plugin__');
@@ -444,7 +447,7 @@ describe('listPlugins', () => {
 
   it('includes version metadata from the lock file', () => {
     fs.mkdirSync(testDir, { recursive: true });
-    fs.writeFileSync(path.join(testDir, 'hello.js'), 'cli({ site: "test", name: "hello" })');
+    fs.writeFileSync(path.join(testDir, 'hello.js'), 'cli({ site: "test", name: "hello", access: "read" })');
 
     const lock = _readLockFile();
     lock['__test-list-plugin__'] = {
@@ -474,10 +477,10 @@ describe('listPlugins', () => {
     const linkPath = path.join(PLUGINS_DIR, '__test-list-plugin__');
 
     fs.mkdirSync(PLUGINS_DIR, { recursive: true });
-    fs.writeFileSync(path.join(localTarget, 'hello.js'), 'cli({ site: "test", name: "hello" })');
+    fs.writeFileSync(path.join(localTarget, 'hello.js'), 'cli({ site: "test", name: "hello", access: "read" })');
     try { fs.unlinkSync(linkPath); } catch {}
     try { fs.rmSync(linkPath, { recursive: true, force: true }); } catch {}
-    fs.symlinkSync(localTarget, linkPath, 'dir');
+    fs.symlinkSync(localTarget, linkPath, dirSymlinkType);
 
     const lock = _readLockFile();
     lock['__test-list-plugin__'] = {
@@ -507,7 +510,7 @@ describe('uninstallPlugin', () => {
 
   it('removes plugin directory', () => {
     fs.mkdirSync(testDir, { recursive: true });
-    fs.writeFileSync(path.join(testDir, 'test.js'), 'cli({ site: "test", name: "test" })');
+    fs.writeFileSync(path.join(testDir, 'test.js'), 'cli({ site: "test", name: "test", access: "read" })');
 
     uninstallPlugin('__test-uninstall__');
     expect(fs.existsSync(testDir)).toBe(false);
@@ -515,7 +518,7 @@ describe('uninstallPlugin', () => {
 
   it('removes lock entry on uninstall', () => {
     fs.mkdirSync(testDir, { recursive: true });
-    fs.writeFileSync(path.join(testDir, 'test.js'), 'cli({ site: "test", name: "test" })');
+    fs.writeFileSync(path.join(testDir, 'test.js'), 'cli({ site: "test", name: "test", access: "read" })');
 
     const lock = _readLockFile();
     lock['__test-uninstall__'] = {
@@ -544,8 +547,8 @@ describe('updatePlugin', () => {
     const linkPath = path.join(PLUGINS_DIR, '__test-local-update__');
 
     fs.mkdirSync(PLUGINS_DIR, { recursive: true });
-    fs.writeFileSync(path.join(localTarget, 'hello.js'), 'cli({ site: "test", name: "hello" })');
-    fs.symlinkSync(localTarget, linkPath, 'dir');
+    fs.writeFileSync(path.join(localTarget, 'hello.js'), 'cli({ site: "test", name: "hello", access: "read" })');
+    fs.symlinkSync(localTarget, linkPath, dirSymlinkType);
 
     const lock = _readLockFile();
     lock['__test-local-update__'] = {
@@ -613,6 +616,23 @@ describe('installDependencies', () => {
 
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
+
+  it('runs npm install with --ignore-scripts so untrusted lifecycle scripts cannot execute (#1753)', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-plugin-scripts-'));
+    const pluginDir = path.join(tmpDir, 'plugin-c');
+    fs.mkdirSync(pluginDir, { recursive: true });
+    fs.writeFileSync(path.join(pluginDir, 'package.json'), JSON.stringify({ name: 'plugin-c' }));
+
+    _installDependencies(pluginDir);
+
+    expect(mockExecFileSync).toHaveBeenCalledTimes(1);
+    const [bin, args] = mockExecFileSync.mock.calls[0];
+    expect(bin).toBe('npm');
+    expect(args).toContain('install');
+    expect(args).toContain('--ignore-scripts');
+
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
 });
 
 describe('postInstallMonorepoLifecycle', () => {
@@ -630,11 +650,33 @@ describe('postInstallMonorepoLifecycle', () => {
       private: true,
       workspaces: ['packages/*'],
     }));
-    fs.writeFileSync(path.join(subDir, 'hello.js'), 'cli({ site: "test", name: "hello" })');
+    fs.writeFileSync(path.join(subDir, 'hello.js'), 'cli({ site: "test", name: "hello", access: "read" })');
   });
 
   afterEach(() => {
     fs.rmSync(repoDir, { recursive: true, force: true });
+  });
+
+  it('links the host package at the monorepo root for shared helpers', async () => {
+    const sharedDir = path.join(repoDir, 'packages', 'shared');
+    const sharedFile = path.join(sharedDir, 'errors.js');
+    fs.mkdirSync(sharedDir, { recursive: true });
+    fs.writeFileSync(
+      sharedFile,
+      "import { ArgumentError } from '@jackwener/opencli/errors';\nexport { ArgumentError };\n",
+    );
+
+    _postInstallMonorepoLifecycle(repoDir, [subDir]);
+
+    const hostLink = path.join(repoDir, 'node_modules', '@jackwener', 'opencli');
+    expect(fs.realpathSync(hostLink)).toBe(_resolveHostOpencliRoot());
+    const shared = await import(pathToFileURL(sharedFile).href);
+    expect(shared.ArgumentError.name).toBe('ArgumentError');
+  });
+
+  it('rejects an unusable shared host link before publishing the monorepo', () => {
+    fs.writeFileSync(path.join(repoDir, 'node_modules'), 'not a directory');
+    expect(() => _postInstallMonorepoLifecycle(repoDir, [subDir])).toThrow('Failed to link the host');
   });
 
   it('installs dependencies at the monorepo root and skips sub-plugins without own dependencies', () => {
@@ -679,9 +721,9 @@ describe('updateAllPlugins', () => {
     fs.mkdirSync(testDirA, { recursive: true });
     fs.mkdirSync(testDirB, { recursive: true });
     fs.mkdirSync(testDirC, { recursive: true });
-    fs.writeFileSync(path.join(testDirA, 'cmd.js'), 'cli({ site: "a", name: "cmd" })');
-    fs.writeFileSync(path.join(testDirB, 'cmd.js'), 'cli({ site: "b", name: "cmd" })');
-    fs.writeFileSync(path.join(testDirC, 'cmd.js'), 'cli({ site: "c", name: "cmd" })');
+    fs.writeFileSync(path.join(testDirA, 'cmd.js'), 'cli({ site: "a", name: "cmd", access: "read" })');
+    fs.writeFileSync(path.join(testDirB, 'cmd.js'), 'cli({ site: "b", name: "cmd", access: "read" })');
+    fs.writeFileSync(path.join(testDirC, 'cmd.js'), 'cli({ site: "c", name: "cmd", access: "read" })');
 
     const lock = _readLockFile();
     lock['plugin-a'] = {
@@ -720,7 +762,7 @@ describe('updateAllPlugins', () => {
         const cloneUrl = String(args[3]);
         const cloneDir = String(args[4]);
         fs.mkdirSync(cloneDir, { recursive: true });
-        fs.writeFileSync(path.join(cloneDir, 'cmd.js'), 'cli({ site: "test", name: "hello" })');
+        fs.writeFileSync(path.join(cloneDir, 'cmd.js'), 'cli({ site: "test", name: "hello", access: "read" })');
         if (cloneUrl.includes('plugin-b')) {
           fs.writeFileSync(path.join(cloneDir, 'package.json'), JSON.stringify({ name: 'plugin-b' }));
         }
@@ -804,7 +846,7 @@ describe('isSymlinkSync', () => {
     const target = path.join(tmpDir, 'target');
     const link = path.join(tmpDir, 'link');
     fs.mkdirSync(target);
-    fs.symlinkSync(target, link, 'dir');
+    fs.symlinkSync(target, link, dirSymlinkType);
     expect(_isSymlinkSync(link)).toBe(true);
   });
 
@@ -825,10 +867,10 @@ describe('monorepo uninstall with symlink', () => {
 
     const subDir = path.join(monoDir, 'packages', 'sub');
     fs.mkdirSync(subDir, { recursive: true });
-    fs.writeFileSync(path.join(subDir, 'cmd.js'), 'cli({ site: "test", name: "cmd" })');
+    fs.writeFileSync(path.join(subDir, 'cmd.js'), 'cli({ site: "test", name: "cmd", access: "read" })');
 
     fs.mkdirSync(PLUGINS_DIR, { recursive: true });
-    fs.symlinkSync(subDir, pluginDir, 'dir');
+    fs.symlinkSync(subDir, pluginDir, dirSymlinkType);
 
     const lock = _readLockFile();
     lock['__test-mono-sub__'] = {
@@ -894,11 +936,11 @@ describe('listPlugins with monorepo metadata', () => {
 
   beforeEach(() => {
     fs.mkdirSync(testSymlinkTarget, { recursive: true });
-    fs.writeFileSync(path.join(testSymlinkTarget, 'hello.js'), 'cli({ site: "test", name: "hello" })');
+    fs.writeFileSync(path.join(testSymlinkTarget, 'hello.js'), 'cli({ site: "test", name: "hello", access: "read" })');
 
     fs.mkdirSync(PLUGINS_DIR, { recursive: true });
     try { fs.unlinkSync(testLink); } catch {}
-    fs.symlinkSync(testSymlinkTarget, testLink, 'dir');
+    fs.symlinkSync(testSymlinkTarget, testLink, dirSymlinkType);
 
     const lock = _readLockFile();
     lock['__test-mono-list__'] = {
@@ -938,7 +980,7 @@ describe('installLocalPlugin', () => {
 
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-local-install-'));
-    fs.writeFileSync(path.join(tmpDir, 'hello.js'), 'cli({ site: "test", name: "hello" })');
+    fs.writeFileSync(path.join(tmpDir, 'hello.js'), 'cli({ site: "test", name: "hello", access: "read" })');
   });
 
   afterEach(() => {
@@ -1076,7 +1118,7 @@ describe('installPlugin transactional staging', () => {
       if (cmd === 'git' && Array.isArray(args) && args[0] === 'clone') {
         const cloneDir = String(args[args.length - 1]);
         fs.mkdirSync(cloneDir, { recursive: true });
-        fs.writeFileSync(path.join(cloneDir, 'hello.js'), 'cli({ site: "test", name: "hello" })');
+        fs.writeFileSync(path.join(cloneDir, 'hello.js'), 'cli({ site: "test", name: "hello", access: "read" })');
         fs.writeFileSync(path.join(cloneDir, 'package.json'), JSON.stringify({ name: standaloneName }));
         return '';
       }
@@ -1109,7 +1151,7 @@ describe('installPlugin transactional staging', () => {
             alpha: { path: 'packages/alpha' },
           },
         }));
-        fs.writeFileSync(path.join(alphaDir, 'hello.js'), 'cli({ site: "test", name: "hello" })');
+        fs.writeFileSync(path.join(alphaDir, 'hello.js'), 'cli({ site: "test", name: "hello", access: "read" })');
         return '';
       }
       if (cmd === 'npm' && Array.isArray(args) && args[0] === 'install') {
@@ -1162,7 +1204,7 @@ describe('installPlugin with existing monorepo', () => {
         [pluginName]: { path: `packages/${pluginName}` },
       },
     }));
-    fs.writeFileSync(path.join(subDir, 'hello.js'), 'cli({ site: "test", name: "hello" })');
+    fs.writeFileSync(path.join(subDir, 'hello.js'), 'cli({ site: "test", name: "hello", access: "read" })');
 
     mockExecFileSync.mockImplementation((cmd, args) => {
       if (cmd === 'git' && Array.isArray(args) && args[0] === 'clone') {
@@ -1218,7 +1260,7 @@ describe('updatePlugin transactional staging', () => {
 
   it('keeps the existing standalone plugin when staged update preparation fails', () => {
     fs.mkdirSync(standaloneDir, { recursive: true });
-    fs.writeFileSync(path.join(standaloneDir, 'old.js'), 'cli({ site: "old", name: "old" })');
+    fs.writeFileSync(path.join(standaloneDir, 'old.js'), 'cli({ site: "old", name: "old", access: "read" })');
 
     const lock = _readLockFile();
     lock[standaloneName] = {
@@ -1235,7 +1277,7 @@ describe('updatePlugin transactional staging', () => {
       if (cmd === 'git' && Array.isArray(args) && args[0] === 'clone') {
         const cloneDir = String(args[4]);
         fs.mkdirSync(cloneDir, { recursive: true });
-        fs.writeFileSync(path.join(cloneDir, 'hello.js'), 'cli({ site: "test", name: "hello" })');
+        fs.writeFileSync(path.join(cloneDir, 'hello.js'), 'cli({ site: "test", name: "hello", access: "read" })');
         fs.writeFileSync(path.join(cloneDir, 'package.json'), JSON.stringify({ name: standaloneName }));
         return '';
       }
@@ -1257,9 +1299,9 @@ describe('updatePlugin transactional staging', () => {
   it('keeps the existing monorepo repo and link when staged update preparation fails', () => {
     const subDir = path.join(monorepoRepoDir, 'packages', monorepoPluginName);
     fs.mkdirSync(subDir, { recursive: true });
-    fs.writeFileSync(path.join(subDir, 'old.js'), 'cli({ site: "old", name: "old" })');
+    fs.writeFileSync(path.join(subDir, 'old.js'), 'cli({ site: "old", name: "old", access: "read" })');
     fs.mkdirSync(PLUGINS_DIR, { recursive: true });
-    fs.symlinkSync(subDir, monorepoLink, 'dir');
+    fs.symlinkSync(subDir, monorepoLink, dirSymlinkType);
 
     const lock = _readLockFile();
     lock[monorepoPluginName] = {
@@ -1288,7 +1330,7 @@ describe('updatePlugin transactional staging', () => {
             [monorepoPluginName]: { path: `packages/${monorepoPluginName}` },
           },
         }));
-        fs.writeFileSync(path.join(alphaDir, 'hello.js'), 'cli({ site: "test", name: "hello" })');
+        fs.writeFileSync(path.join(alphaDir, 'hello.js'), 'cli({ site: "test", name: "hello", access: "read" })');
         return '';
       }
       if (cmd === 'npm' && Array.isArray(args) && args[0] === 'install') {
@@ -1310,9 +1352,9 @@ describe('updatePlugin transactional staging', () => {
   it('relinks monorepo plugins when the updated manifest moves their subPath', () => {
     const oldSubDir = path.join(monorepoRepoDir, 'packages', 'old-alpha');
     fs.mkdirSync(oldSubDir, { recursive: true });
-    fs.writeFileSync(path.join(oldSubDir, 'old.js'), 'cli({ site: "old", name: "old" })');
+    fs.writeFileSync(path.join(oldSubDir, 'old.js'), 'cli({ site: "old", name: "old", access: "read" })');
     fs.mkdirSync(PLUGINS_DIR, { recursive: true });
-    fs.symlinkSync(oldSubDir, monorepoLink, 'dir');
+    fs.symlinkSync(oldSubDir, monorepoLink, dirSymlinkType);
 
     const lock = _readLockFile();
     lock[monorepoPluginName] = {
@@ -1337,7 +1379,7 @@ describe('updatePlugin transactional staging', () => {
             [monorepoPluginName]: { path: 'packages/moved-alpha' },
           },
         }));
-        fs.writeFileSync(path.join(movedDir, 'hello.js'), 'cli({ site: "test", name: "hello" })');
+        fs.writeFileSync(path.join(movedDir, 'hello.js'), 'cli({ site: "test", name: "hello", access: "read" })');
         return '';
       }
       if (cmd === 'git' && Array.isArray(args) && args[0] === 'rev-parse' && args[1] === 'HEAD') {
@@ -1359,9 +1401,9 @@ describe('updatePlugin transactional staging', () => {
   it('rejects monorepo updates whose manifest path escapes the repo root', () => {
     const oldSubDir = path.join(monorepoRepoDir, 'packages', 'old-alpha');
     fs.mkdirSync(oldSubDir, { recursive: true });
-    fs.writeFileSync(path.join(oldSubDir, 'old.js'), 'cli({ site: "old", name: "old" })');
+    fs.writeFileSync(path.join(oldSubDir, 'old.js'), 'cli({ site: "old", name: "old", access: "read" })');
     fs.mkdirSync(PLUGINS_DIR, { recursive: true });
-    fs.symlinkSync(oldSubDir, monorepoLink, 'dir');
+    fs.symlinkSync(oldSubDir, monorepoLink, dirSymlinkType);
 
     const lock = _readLockFile();
     lock[monorepoPluginName] = {
@@ -1404,7 +1446,7 @@ describe('updatePlugin transactional staging', () => {
   it('rolls back the monorepo repo swap when relinking fails', () => {
     const oldSubDir = path.join(monorepoRepoDir, 'packages', 'old-alpha');
     fs.mkdirSync(oldSubDir, { recursive: true });
-    fs.writeFileSync(path.join(oldSubDir, 'old.js'), 'cli({ site: "old", name: "old" })');
+    fs.writeFileSync(path.join(oldSubDir, 'old.js'), 'cli({ site: "old", name: "old", access: "read" })');
     fs.mkdirSync(monorepoLink, { recursive: true });
     fs.writeFileSync(path.join(monorepoLink, 'blocker.txt'), 'not a symlink');
 
@@ -1431,7 +1473,7 @@ describe('updatePlugin transactional staging', () => {
             [monorepoPluginName]: { path: 'packages/moved-alpha' },
           },
         }));
-        fs.writeFileSync(path.join(movedDir, 'hello.js'), 'cli({ site: "test", name: "hello" })');
+        fs.writeFileSync(path.join(movedDir, 'hello.js'), 'cli({ site: "test", name: "hello", access: "read" })');
         return '';
       }
       if (cmd === 'git' && Array.isArray(args) && args[0] === 'rev-parse' && args[1] === 'HEAD') {
@@ -1448,5 +1490,126 @@ describe('updatePlugin transactional staging', () => {
       kind: 'monorepo',
       subPath: 'packages/old-alpha',
     });
+  });
+});
+
+describe('Windows transient rename retry (#2940)', () => {
+  const errno = (code: string, message: string): NodeJS.ErrnoException => {
+    const err = new Error(message) as NodeJS.ErrnoException;
+    err.code = code;
+    return err;
+  };
+
+  it.each(['EPERM', 'EBUSY', 'EACCES'] as const)(
+    'retries transient Windows %s errors with bounded backoff and succeeds once unlocked',
+    (code) => {
+      let calls = 0;
+      const sleeps: number[] = [];
+      const renameSync = vi.fn(() => {
+        calls += 1;
+        if (calls <= 2) throw errno(code, `${code}: transient lock`);
+      });
+
+      _moveDir('a', 'b', { ...fs, renameSync }, {
+        platform: 'win32',
+        sleepMs: (ms) => sleeps.push(ms),
+      });
+
+      expect(renameSync).toHaveBeenCalledTimes(3);
+      expect(sleeps).toEqual([50, 100]);
+    },
+  );
+
+  it('rethrows after exhausting the bounded retry schedule on Windows', () => {
+    const sleeps: number[] = [];
+    const renameSync = vi.fn(() => {
+      throw errno('EPERM', 'still locked');
+    });
+
+    expect(() => _moveDir('a', 'b', { ...fs, renameSync }, {
+      platform: 'win32',
+      sleepMs: (ms) => sleeps.push(ms),
+    })).toThrow('still locked');
+
+    expect(renameSync).toHaveBeenCalledTimes(4);
+    expect(sleeps).toEqual([50, 100, 200]);
+  });
+
+  it('never retries EPERM on POSIX platforms', () => {
+    const sleeps: number[] = [];
+    const renameSync = vi.fn(() => {
+      throw errno('EPERM', 'posix permission denied');
+    });
+
+    expect(() => _moveDir('a', 'b', { ...fs, renameSync }, {
+      platform: 'linux',
+      sleepMs: (ms) => sleeps.push(ms),
+    })).toThrow('posix permission denied');
+
+    expect(renameSync).toHaveBeenCalledTimes(1);
+    expect(sleeps).toEqual([]);
+  });
+
+  it('falls straight through to EXDEV copy+remove in moveDir without sleeping on Windows', () => {
+    const sleeps: number[] = [];
+    const renameSync = vi.fn(() => {
+      throw errno('EXDEV', 'cross-device link');
+    });
+    const cpSync = vi.fn();
+    const rmSync = vi.fn();
+
+    _moveDir('/tmp/src', '/home/dest', { renameSync, cpSync, rmSync }, {
+      platform: 'win32',
+      sleepMs: (ms) => sleeps.push(ms),
+    });
+
+    expect(renameSync).toHaveBeenCalledTimes(1);
+    expect(cpSync).toHaveBeenCalledWith('/tmp/src', '/home/dest', { recursive: true });
+    expect(rmSync).toHaveBeenCalledWith('/tmp/src', { recursive: true, force: true });
+    expect(sleeps).toEqual([]);
+  });
+
+  it('recovers transactional beginReplaceDir swaps and rollbacks from transient Windows EPERM', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-replace-retry-'));
+    try {
+      const staging = path.join(root, 'staging');
+      const dest = path.join(root, 'dest');
+      fs.mkdirSync(staging, { recursive: true });
+      fs.mkdirSync(dest, { recursive: true });
+      fs.writeFileSync(path.join(staging, 'v.txt'), 'new');
+      fs.writeFileSync(path.join(dest, 'v.txt'), 'old');
+
+      let failBackupOnce = true;
+      let failRestoreOnce = true;
+      const sleeps: number[] = [];
+      const wrappedFs = {
+        ...fs,
+        renameSync: (from: fs.PathLike, to: fs.PathLike) => {
+          const fromStr = String(from);
+          const toStr = String(to);
+          if (failBackupOnce && fromStr === dest && toStr.includes('.bak-')) {
+            failBackupOnce = false;
+            throw errno('EPERM', 'antivirus handle lock on dest');
+          }
+          if (failRestoreOnce && fromStr.includes('.bak-') && toStr === dest) {
+            failRestoreOnce = false;
+            throw errno('EBUSY', 'transient handle lock on rollback');
+          }
+          fs.renameSync(from, to);
+        },
+      };
+
+      const handle = _beginReplaceDir(staging, dest, wrappedFs, {
+        platform: 'win32',
+        sleepMs: (ms) => sleeps.push(ms),
+      });
+      expect(fs.readFileSync(path.join(dest, 'v.txt'), 'utf-8')).toBe('new');
+
+      handle.rollback();
+      expect(fs.readFileSync(path.join(dest, 'v.txt'), 'utf-8')).toBe('old');
+      expect(sleeps).toEqual([50, 50]);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
   });
 });

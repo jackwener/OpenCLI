@@ -1,46 +1,41 @@
-/**
- * CLI commands for daemon lifecycle:
- *   opencli daemon status — show daemon state
- *   opencli daemon stop   — graceful shutdown
- */
-
-import { styleText } from 'node:util';
-import { fetchDaemonStatus, requestDaemonShutdown } from '../browser/daemon-client.js';
-import { formatDuration } from '../download/progress.js';
-import { log } from '../logger.js';
+/** Structured daemon lifecycle commands. */
+import { fetchDaemonStatus, requestDaemonShutdown } from '../browser/daemon-transport.js';
+import { restartDaemon } from '../browser/daemon-lifecycle.js';
+import { isDaemonStale } from '../browser/daemon-version.js';
+import { emitFailure, emitResult } from '../command-output.js';
+import { PKG_VERSION } from '../version.js';
 
 export async function daemonStatus(): Promise<void> {
   const status = await fetchDaemonStatus();
-  if (!status) {
-    console.log(`Daemon: ${styleText('dim', 'not running')}`);
-    return;
-  }
-
-  const extensionLabel = !status.extensionConnected
-    ? styleText('yellow', 'disconnected')
-    : status.extensionVersion
-      ? `${styleText('green', 'connected')} ${styleText('dim', `(v${status.extensionVersion})`)}`
-      : `${styleText('yellow', 'connected')} ${styleText('dim', '(version unknown)')}`;
-
-  console.log(`Daemon: ${styleText('green', 'running')} (PID ${status.pid})`);
-  console.log(`Uptime: ${formatDuration(Math.round(status.uptime * 1000))}`);
-  console.log(`Extension: ${extensionLabel}`);
-  console.log(`Memory: ${status.memoryMB} MB`);
-  console.log(`Port: ${status.port}`);
+  emitResult(status ? {
+    ...status,
+    running: true,
+    stale: isDaemonStale(status, PKG_VERSION),
+    ...(status.profileRequired || status.profileDisconnected
+      ? { hint: 'Select a connected profile with opencli profile use <name>.' } : {}),
+  } : { running: false });
 }
 
 export async function daemonStop(): Promise<void> {
   const status = await fetchDaemonStatus();
-  if (!status) {
-    log.info('Daemon is not running.');
+  if (!status) { emitResult({ running: false, stopped: false }); return; }
+  if (!await requestDaemonShutdown()) {
+    emitFailure({ code: 'daemon_stop_failed', message: 'Failed to stop daemon.' });
     return;
   }
+  emitResult({ running: false, stopped: true });
+}
 
-  const ok = await requestDaemonShutdown();
-  if (ok) {
-    log.success('Daemon stopped.');
-  } else {
-    log.error('Failed to stop daemon.');
-    process.exitCode = 1;
+export async function daemonRestart(): Promise<void> {
+  const result = await restartDaemon();
+  if (!result.stopped) {
+    emitFailure({ code: 'daemon_stop_failed', message: 'Failed to stop daemon before restart.' });
+    return;
   }
+  if (!result.status) {
+    emitFailure({ code: 'outcome_unknown', message: 'Daemon restart timed out before the new daemon reported status.',
+      hint: 'Read opencli daemon status before retrying.' });
+    return;
+  }
+  emitResult({ action: result.previousStatus ? 'restarted' : 'started', status: result.status });
 }

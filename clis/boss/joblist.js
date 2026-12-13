@@ -2,10 +2,11 @@
  * BOSS直聘 job list — list my published jobs via boss API.
  */
 import { cli, Strategy } from '@jackwener/opencli/registry';
-import { requirePage, navigateToChat, bossFetch, verbose } from './utils.js';
+import { requirePage, navigateToChat, bossRead, verbose } from './utils.js';
 cli({
     site: 'boss',
     name: 'joblist',
+    access: 'read',
     description: 'BOSS直聘查看我发布的职位列表',
     domain: 'www.zhipin.com',
     strategy: Strategy.COOKIE,
@@ -17,7 +18,7 @@ cli({
         requirePage(page);
         verbose('Fetching job list...');
         await navigateToChat(page);
-        const data = await bossFetch(page, 'https://www.zhipin.com/wapi/zpjob/job/chatted/jobList');
+        const data = await bossRead(page, 'https://www.zhipin.com/wapi/zpjob/job/chatted/jobList');
         const jobs = data.zpData || [];
         return jobs.map((j) => ({
             job_name: j.jobName || '',

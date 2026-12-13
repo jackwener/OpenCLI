@@ -40,6 +40,7 @@ cli({
   description: 'Trending posts on MySite',
   domain: 'www.mysite.com',
   strategy: Strategy.PUBLIC,
+  access: 'read',
   browser: false,
   args: [
     { name: 'query', positional: true, required: true, help: 'Search keyword' },
@@ -60,6 +61,12 @@ cli({
 ```
 
 See [`hackernews/top.js`](clis/hackernews/top.js) for a real example.
+
+The `fetch` step also supports JSON request bodies and explicit per-item batches.
+Use `method: 'POST'` with `body` for GraphQL or JSON APIs; nested body fields can
+reference `${{ args.query }}`, `${{ data }}`, or `${{ item.id }}` in a batch.
+See [Pipeline JSON requests](./docs/developer/ts-adapter.md#pipeline-json-requests)
+for complete examples, concurrency behavior, and validation rules.
 
 ### func() Adapter (For complex browser interactions)
 
@@ -84,14 +91,12 @@ cli({
     const { query, limit = 10 } = kwargs;
     await page.goto('https://www.mysite.com');
 
-    const data = await page.evaluate(`
-      (async () => {
-        const res = await fetch('/api/search?q=${encodeURIComponent(query)}', {
-          credentials: 'include'
-        });
-        return (await res.json()).results;
-      })()
-    `);
+    const data = await page.evaluate(async (q: string) => {
+      const res = await fetch('/api/search?q=' + encodeURIComponent(q), {
+        credentials: 'include'
+      });
+      return (await res.json()).results;
+    }, query);
 
     return data.slice(0, Number(limit)).map((item: any) => ({
       title: item.title,
@@ -102,13 +107,13 @@ cli({
 });
 ```
 
-Install the [`opencli-adapter-author` skill](./skills/opencli-adapter-author/SKILL.md) if you need the full adapter workflow — recon → API discovery → field decoding → `opencli browser verify`.
+Install the [`opencli-adapter-author` skill](./skills/opencli-adapter-author/SKILL.md) if you need the full adapter workflow — browser inspection → API discovery → field decoding → `opencli adapter check` and `opencli adapter test`.
 
 ### Validate Your Adapter
 
 ```bash
 # Validate adapter
-opencli validate
+opencli adapter check
 
 # Test your command
 opencli <site> <command> --limit 3 -f json
@@ -187,7 +192,7 @@ Common scopes: site name (`twitter`, `reddit`) or module name (`browser`, `pipel
    npx tsc --noEmit           # Type check
    npm test                   # Default local gate: unit + extension + adapter
    npm run test:adapter       # Adapter-only project (optional while iterating on adapters)
-   opencli validate           # Adapter validation
+   opencli adapter check      # Adapter definition validation
    ```
 4. Commit using conventional commit format
 5. Push and open a PR

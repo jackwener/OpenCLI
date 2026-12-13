@@ -1,11 +1,73 @@
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
-import { __test__ } from './feed.js';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { AuthRequiredError, CommandExecutionError, LoginWallError } from '@jackwener/opencli/errors';
+import { fetchLinuxDoJson, __test__ } from './feed.js';
 describe('linux-do feed metadata resolution', () => {
     afterEach(() => {
         __test__.resetMetadataCaches();
+    });
+
+    it('executes the browser sniffer for an HTML 403 response', async () => {
+        const page = {
+            evaluate: vi.fn((source) => new Function('fetch', `return ${source}`)(vi.fn().mockResolvedValue({
+                status: 403,
+                ok: false,
+                url: 'https://linux.do/latest.json',
+                headers: { get: () => 'text/html; charset=utf-8' },
+                text: async () => '<html><title>Access denied</title>',
+            }))),
+        };
+        await expect(fetchLinuxDoJson(page, '/latest.json', { skipNavigate: true }))
+            .rejects.toBeInstanceOf(LoginWallError);
+    });
+
+    it('maps a valid browser JSON envelope and uses the shared response sniffer', async () => {
+        const page = {
+            evaluate: vi.fn().mockResolvedValue({ kind: 'ok', data: { topic_list: { topics: [] } } }),
+        };
+        await expect(fetchLinuxDoJson(page, '/latest.json', { skipNavigate: true }))
+            .resolves.toEqual({ topic_list: { topics: [] } });
+        expect(page.evaluate.mock.calls[0][0]).toContain('fetchJsonOrLoginWall');
+    });
+
+    it('distinguishes login walls, auth responses, rate limits, and bridge failures', async () => {
+        const loginWall = {
+            kind: 'login-wall',
+            sentinel: {
+                __loginWall: true,
+                status: 403,
+                url: 'https://linux.do/latest.json',
+                contentType: 'text/html',
+                bodyPreview: '<html><title>Access denied</title>',
+            },
+        };
+        await expect(fetchLinuxDoJson({ evaluate: vi.fn().mockResolvedValue(loginWall) }, '/latest.json', { skipNavigate: true }))
+            .rejects.toBeInstanceOf(LoginWallError);
+        await expect(fetchLinuxDoJson({ evaluate: vi.fn().mockResolvedValue({ kind: 'http', status: 403 }) }, '/latest.json', { skipNavigate: true }))
+            .rejects.toBeInstanceOf(AuthRequiredError);
+        await expect(fetchLinuxDoJson({ evaluate: vi.fn().mockResolvedValue({ kind: 'http', status: 429 }) }, '/latest.json', { skipNavigate: true }))
+            .rejects.toMatchObject({ hint: expect.stringContaining('Stop retrying') });
+        await expect(fetchLinuxDoJson({ evaluate: vi.fn().mockResolvedValue({ kind: 'http', status: 'bad' }) }, '/latest.json', { skipNavigate: true }))
+            .rejects.toThrow('non-numeric HTTP status');
+        await expect(fetchLinuxDoJson({ evaluate: vi.fn().mockResolvedValue({ kind: 'exception', detail: 'bridge failed' }) }, '/latest.json', { skipNavigate: true }))
+            .rejects.toBeInstanceOf(CommandExecutionError);
+    });
+    it('builds the replacement URL for legacy latest', async () => {
+        const request = await __test__.resolveFeedRequest(null, {
+            view: 'latest',
+            limit: 20,
+        });
+        expect(request.url).toBe('/latest.json?per_page=20');
+    });
+    it('builds the replacement URL for legacy hot weekly', async () => {
+        const request = await __test__.resolveFeedRequest(null, {
+            view: 'top',
+            period: 'weekly',
+            limit: 20,
+        });
+        expect(request.url).toBe('/top.json?per_page=20&period=weekly');
     });
     it('prefers live tag metadata over the bundled snapshot', async () => {
         __test__.setLiveMetadataForTests({
@@ -85,6 +147,26 @@ describe('linux-do feed metadata resolution', () => {
             limit: 20,
         });
         expect(request.url).toBe('/c/parent/fresh-child/11.json?per_page=20');
+    });
+    it('builds the replacement URL for legacy category id', async () => {
+        __test__.setLiveMetadataForTests({
+            categories: [
+                {
+                    id: 4,
+                    name: '开发调优',
+                    description: '',
+                    slug: 'develop',
+                    parentCategoryId: null,
+                    parent: null,
+                },
+            ],
+        });
+        const request = await __test__.resolveFeedRequest(null, {
+            category: '4',
+            view: 'latest',
+            limit: 20,
+        });
+        expect(request.url).toBe('/c/develop/4.json?per_page=20');
     });
     it('falls back to cached metadata when live metadata is unavailable', async () => {
         const cacheDir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-linux-do-cache-'));

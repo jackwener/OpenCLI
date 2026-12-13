@@ -63,7 +63,7 @@ function getTranscriptLinesScript() {
       const stopLines = new Set([
         '豆包',
         '新对话',
-        '内容由豆包 AI 生成',
+        '内容由豆包 AI 生成，请仔细甄别',
         'AI 创作',
         '云盘',
         '更多',
@@ -75,6 +75,8 @@ function getTranscriptLinesScript() {
         'PPT 生成',
         '图像生成',
         '帮我写作',
+        '请仔细甄别',
+        '下载电脑版',
       ]);
 
       const noisyPatterns = [
@@ -88,7 +90,7 @@ function getTranscriptLinesScript() {
 
       const transcriptText = clean(root.innerText || root.textContent || '')
         .replace(/新对话/g, '\\n')
-        .replace(/内容由豆包 AI 生成/g, '\\n')
+        .replace(/内容由豆包 AI 生成，请仔细甄别/g, '\\n')
         .replace(/在此处拖放文件/g, '\\n')
         .replace(/文件数量：[^\\n]*/g, '')
         .replace(/文件类型：[^\\n]*/g, '');
@@ -144,12 +146,35 @@ function getTurnsScript() {
         if (
           root.matches('[data-testid="send_message"], [class*="send-message"]')
           || root.querySelector('[data-testid="send_message"], [class*="send-message"]')
+          || root.matches('[class*="bg-g-send-msg-bubble"]')
+          ||
+          root.querySelector('[class*="bg-g-send-msg-bubble"]')
+          || root.querySelector('[data-foundation-type="send-message-action-bar"]')
         ) {
           return 'User';
         }
         if (
           root.matches('[data-testid="receive_message"], [data-testid*="receive_message"], [class*="receive-message"]')
           || root.querySelector('[data-testid="receive_message"], [data-testid*="receive_message"], [class*="receive-message"]')
+          || root.matches('[class*="bg-g-receive-msg-bubble"]')
+          ||
+          root.querySelector('[class*="bg-g-receive-msg-bubble"]')
+          || root.querySelector('[data-foundation-type="receive-message-action-bar"]')
+        ) {
+          return 'Assistant';
+        }
+        // 2026-05 Doubao DOM refactor: no more receive-message / bg-g-receive-msg-bubble
+        // markers on assistant turns. Wrappers are now [class*="inner-item-"] /
+        // [class*="top-item-"] and the only reliable assistant signal is the
+        // .flow-markdown-body / .md-box-root content container WITHOUT any
+        // send-bubble marker.
+        if (
+          (root.matches('[class*="inner-item-"], [class*="top-item-"]')
+            || root.closest('[class*="inner-item-"], [class*="top-item-"]'))
+          && (root.matches('.flow-markdown-body, .md-box-root, [class*="md-box-root"]')
+            || root.querySelector('.flow-markdown-body, .md-box-root, [class*="md-box-root"]'))
+          && !root.matches('[class*="bg-g-send-msg-bubble"]')
+          && !root.querySelector('[class*="bg-g-send-msg-bubble"]')
         ) {
           return 'Assistant';
         }
@@ -163,6 +188,12 @@ function getTurnsScript() {
         '[data-testid*="message_content"]',
         '[class*="message-text"]',
         '[class*="message-content"]',
+        '[class*="bg-g-send-msg-bubble"]',
+        '[class*="bg-g-receive-msg-bubble"]',
+        '.flow-markdown-body',
+        '.md-box-root',
+        '[class*="md-box-root"]',
+        '[class*="bubble"]',
       ];
       const messageImageSelector = messageTextSelectors.map((s) => s + ' img').join(', ');
 
@@ -205,14 +236,37 @@ function getTurnsScript() {
         return text ? text + '\\n' + imageLines.join('\\n') : imageLines.join('\\n');
       };
 
-      const messageList = document.querySelector('[data-testid="message-list"]');
-      if (!messageList) return [];
+      const itemSelectors = [
+        // 2026-05 Doubao DOM refactor wrappers (prepended; outer ones win via
+        // ancestor-keep dedup below).
+        '[class*="inner-item-"]',
+        '[class*="top-item-"]',
+        '[class*="item-kDun2N"]',
+        '[data-testid="union_message"]',
+        '[data-testid="message-block-container"]',
+        '[data-message-id]',
+        '[class*="bg-g-send-msg-bubble"]',
+        '[class*="bg-g-receive-msg-bubble"]',
+      ];
 
-      const unionRoots = Array.from(messageList.querySelectorAll('[data-testid="union_message"]'))
+      const messageLists = Array.from(document.querySelectorAll('[class*="message-list-"], .container-PvPoAn, .scroll-view-OEiNXD, [data-testid="message-list"]'))
         .filter((el) => isVisible(el));
-      const blockRoots = Array.from(messageList.querySelectorAll('[data-testid="message-block-container"]'))
-        .filter((el) => isVisible(el) && !el.closest('[data-testid="union_message"]'));
-      const roots = (unionRoots.length > 0 ? unionRoots : blockRoots)
+      if (messageLists.length === 0) return [];
+
+      const allRoots = [];
+      const seen = new Set();
+      for (const messageList of messageLists) {
+        for (const sel of itemSelectors) {
+          messageList.querySelectorAll(sel).forEach((el) => {
+            if (!seen.has(el)) {
+              seen.add(el);
+              allRoots.push(el);
+            }
+          });
+        }
+      }
+      const roots = allRoots
+        .filter((el) => isVisible(el) && !el.closest('script, style, noscript'))
         .filter((el, index, items) => !items.some((other, otherIndex) => otherIndex !== index && other.contains(el)));
 
       const turns = roots
@@ -230,11 +284,11 @@ function getTurnsScript() {
       });
 
       const deduped = [];
-      const seen = new Set();
+      const dedupedSeen = new Set();
       for (const turn of turns) {
         const key = turn.role + '::' + turn.text;
-        if (seen.has(key)) continue;
-        seen.add(key);
+        if (dedupedSeen.has(key)) continue;
+        dedupedSeen.add(key);
         deduped.push({ Role: turn.role, Text: turn.text });
       }
 
@@ -377,12 +431,24 @@ function fillComposerScript(text) {
 function detectDoubaoVerificationScript() {
     return `
     (() => {
+      // Preloaded verification frames can have layout boxes even when hidden.
+      // Compact code inputs and dialogs do not share the iframe size threshold.
       const isVisible = (el) => {
         if (!(el instanceof HTMLElement)) return false;
-        const style = window.getComputedStyle(el);
-        if (style.display === 'none' || style.visibility === 'hidden') return false;
         const rect = el.getBoundingClientRect();
-        return rect.width > 0 && rect.height > 0;
+        if (rect.width <= 0 || rect.height <= 0) return false;
+        if (el instanceof HTMLIFrameElement && (rect.width < 20 || rect.height < 20)) return false;
+        const vw = window.innerWidth || document.documentElement.clientWidth || 0;
+        const vh = window.innerHeight || document.documentElement.clientHeight || 0;
+        if (rect.right <= 0 || rect.bottom <= 0) return false;
+        if (vw && rect.left >= vw) return false;
+        if (vh && rect.top >= vh) return false;
+        for (let cur = el; cur instanceof HTMLElement; cur = cur.parentElement) {
+          const style = window.getComputedStyle(cur);
+          if (style.display === 'none' || style.visibility === 'hidden') return false;
+          if (parseFloat(style.opacity || '1') === 0) return false;
+        }
+        return true;
       };
 
       const challengeSelectors = [
@@ -392,7 +458,7 @@ function detectDoubaoVerificationScript() {
         'input[aria-label*="验证码"]',
       ];
       const selectorMatch = challengeSelectors.find((selector) => {
-        return Array.from(document.querySelectorAll(selector)).some((node) => isVisible(node));
+        return Array.from(document.querySelectorAll(selector)).some(isVisible);
       });
       if (selectorMatch) {
         return { detected: true, reason: selectorMatch };
@@ -421,6 +487,16 @@ function clickSendButtonScript() {
     return `
     (() => {
       ${buildDoubaoComposerLocatorScript()}
+      const directSendButton = document.querySelector('button#flow-end-msg-send');
+      if (directSendButton instanceof HTMLElement && isVisible(directSendButton)) {
+        const disabled = directSendButton.getAttribute('disabled') !== null
+          || directSendButton.getAttribute('aria-disabled') === 'true';
+        if (!disabled) {
+          directSendButton.click();
+          return true;
+        }
+      }
+
       const composer = findComposer();
       if (!(composer instanceof HTMLElement)) return false;
 
@@ -1076,6 +1152,8 @@ export const __test__ = {
     clickSendButtonScript,
     composerStateScript,
     detectDoubaoVerificationScript,
+    getTurnsScript,
+    getTranscriptLinesScript,
 };
 export async function startNewDoubaoChat(page) {
     await ensureDoubaoChatPage(page);

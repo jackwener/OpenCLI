@@ -88,6 +88,7 @@ cli({
   site: '${name}',
   name: 'hello',
   description: 'A sample pipeline command',
+  access: 'read',
   strategy: Strategy.PUBLIC,
   browser: false,
   columns: ['greeting'],
@@ -112,13 +113,14 @@ cli({
   site: '${name}',
   name: 'greet',
   description: 'Greet someone by name',
+  access: 'read',
   strategy: Strategy.PUBLIC,
   browser: false,
   args: [
     { name: 'name', positional: true, required: true, help: 'Name to greet' },
   ],
   columns: ['greeting'],
-  func: async (_page, kwargs) => [{ greeting: \`Hello, \${String(kwargs.name ?? 'World')}!\` }],
+  func: async (kwargs) => [{ greeting: \`Hello, \${String(kwargs.name ?? 'World')}!\` }],
 });
 `;
   writeFile(targetDir, 'greet.ts', tsContent);

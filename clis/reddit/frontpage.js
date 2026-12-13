@@ -1,7 +1,9 @@
 import { cli, Strategy } from '@jackwener/opencli/registry';
+import { extractRedditMedia, fetchRedditListing } from './api.js';
 cli({
     site: 'reddit',
     name: 'frontpage',
+    access: 'read',
     description: 'Reddit Frontpage / r/all',
     domain: 'reddit.com',
     strategy: Strategy.COOKIE,
@@ -9,23 +11,19 @@ cli({
     args: [
         { name: 'limit', type: 'int', default: 15 },
     ],
-    columns: ['title', 'subreddit', 'author', 'upvotes', 'comments', 'url'],
-    pipeline: [
-        { navigate: 'https://www.reddit.com' },
-        { evaluate: `(async () => {
-  const res = await fetch('/r/all.json?limit=\${{ args.limit }}', { credentials: 'include' });
-  const j = await res.json();
-  return j?.data?.children || [];
-})()
-` },
-        { map: {
-                title: '${{ item.data.title }}',
-                subreddit: '${{ item.data.subreddit_name_prefixed }}',
-                author: '${{ item.data.author }}',
-                upvotes: '${{ item.data.score }}',
-                comments: '${{ item.data.num_comments }}',
-                url: 'https://www.reddit.com${{ item.data.permalink }}',
-            } },
-        { limit: '${{ args.limit }}' },
-    ],
+    columns: ['title', 'subreddit', 'author', 'upvotes', 'comments', 'url', 'post_hint', 'url_overridden_by_dest', 'preview_image_url', 'gallery_urls'],
+    func: async (page, kwargs) => {
+        await page.goto('https://www.reddit.com');
+        const limit = kwargs.limit ?? 15;
+        const children = await fetchRedditListing(page, '/r/all.json?limit=' + limit + '&raw_json=1');
+        return children.slice(0, limit).map(c => ({
+            title: c.data.title,
+            subreddit: c.data.subreddit_name_prefixed,
+            author: c.data.author,
+            upvotes: c.data.score,
+            comments: c.data.num_comments,
+            url: 'https://www.reddit.com' + c.data.permalink,
+            ...extractRedditMedia(c.data),
+        }));
+    },
 });

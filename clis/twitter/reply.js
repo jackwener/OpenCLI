@@ -1,176 +1,89 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import * as os from 'node:os';
-import { CommandExecutionError } from '@jackwener/opencli/errors';
+import { CommandExecutionError, TimeoutError } from '@jackwener/opencli/errors';
 import { cli, Strategy } from '@jackwener/opencli/registry';
-const REPLY_FILE_INPUT_SELECTOR = 'input[type="file"][data-testid="fileInput"]';
-const SUPPORTED_IMAGE_EXTENSIONS = new Set([
-    '.jpg',
-    '.jpeg',
-    '.png',
-    '.gif',
-    '.webp',
-]);
-const MAX_IMAGE_SIZE_BYTES = 20 * 1024 * 1024; // 20 MB (Twitter allows 5MB images, 15MB GIFs)
-const CONTENT_TYPE_TO_EXTENSION = {
-    'image/jpeg': '.jpg',
-    'image/jpg': '.jpg',
-    'image/png': '.png',
-    'image/gif': '.gif',
-    'image/webp': '.webp',
-};
-function resolveImagePath(imagePath) {
-    const absPath = path.resolve(imagePath);
-    if (!fs.existsSync(absPath)) {
-        throw new Error(`Image file not found: ${absPath}`);
-    }
-    const ext = path.extname(absPath).toLowerCase();
-    if (!SUPPORTED_IMAGE_EXTENSIONS.has(ext)) {
-        throw new Error(`Unsupported image format "${ext}". Supported: jpg, jpeg, png, gif, webp`);
-    }
-    const stat = fs.statSync(absPath);
-    if (stat.size > MAX_IMAGE_SIZE_BYTES) {
-        throw new Error(`Image too large: ${(stat.size / 1024 / 1024).toFixed(1)} MB (max ${MAX_IMAGE_SIZE_BYTES / 1024 / 1024} MB)`);
-    }
-    return absPath;
-}
-function extractTweetId(url) {
-    let pathname = '';
-    try {
-        pathname = new URL(url).pathname;
-    }
-    catch {
-        throw new Error(`Invalid tweet URL: ${url}`);
-    }
-    const match = pathname.match(/\/status\/(\d+)/);
-    if (!match?.[1]) {
-        throw new Error(`Could not extract tweet ID from URL: ${url}`);
-    }
-    return match[1];
-}
-function buildReplyComposerUrl(url) {
-    return `https://x.com/compose/post?in_reply_to=${extractTweetId(url)}`;
-}
-function resolveImageExtension(url, contentType) {
-    const normalizedContentType = (contentType || '').split(';')[0].trim().toLowerCase();
-    if (normalizedContentType && CONTENT_TYPE_TO_EXTENSION[normalizedContentType]) {
-        return CONTENT_TYPE_TO_EXTENSION[normalizedContentType];
-    }
-    try {
-        const pathname = new URL(url).pathname;
-        const ext = path.extname(pathname).toLowerCase();
-        if (SUPPORTED_IMAGE_EXTENSIONS.has(ext))
-            return ext;
-    }
-    catch {
-        // Fall through to the final error below.
-    }
-    throw new Error(`Unsupported remote image format "${normalizedContentType || 'unknown'}". ` +
-        'Supported: jpg, jpeg, png, gif, webp');
-}
-async function downloadRemoteImage(imageUrl) {
-    let parsed;
-    try {
-        parsed = new URL(imageUrl);
-    }
-    catch {
-        throw new Error(`Invalid image URL: ${imageUrl}`);
-    }
-    if (!/^https?:$/.test(parsed.protocol)) {
-        throw new Error(`Unsupported image URL protocol: ${parsed.protocol}`);
-    }
-    const response = await fetch(imageUrl);
-    if (!response.ok) {
-        throw new Error(`Image download failed: HTTP ${response.status}`);
-    }
-    const contentLength = Number(response.headers.get('content-length') || '0');
-    if (contentLength > MAX_IMAGE_SIZE_BYTES) {
-        throw new Error(`Image too large: ${(contentLength / 1024 / 1024).toFixed(1)} MB (max ${MAX_IMAGE_SIZE_BYTES / 1024 / 1024} MB)`);
-    }
-    const ext = resolveImageExtension(imageUrl, response.headers.get('content-type'));
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-twitter-reply-'));
-    const tmpPath = path.join(tmpDir, `image${ext}`);
-    const buffer = Buffer.from(await response.arrayBuffer());
-    if (buffer.byteLength > MAX_IMAGE_SIZE_BYTES) {
-        fs.rmSync(tmpDir, { recursive: true, force: true });
-        throw new Error(`Image too large: ${(buffer.byteLength / 1024 / 1024).toFixed(1)} MB (max ${MAX_IMAGE_SIZE_BYTES / 1024 / 1024} MB)`);
-    }
-    fs.writeFileSync(tmpPath, buffer);
-    return tmpPath;
-}
-async function attachReplyImage(page, absImagePath) {
-    let uploaded = false;
-    if (page.setFileInput) {
-        try {
-            await page.setFileInput([absImagePath], REPLY_FILE_INPUT_SELECTOR);
-            uploaded = true;
-        }
-        catch (err) {
-            const msg = err instanceof Error ? err.message : String(err);
-            if (!msg.includes('Unknown action') && !msg.includes('not supported')) {
-                throw new Error(`Image upload failed: ${msg}`);
-            }
-            // setFileInput not supported by extension — fall through to base64 fallback
-        }
-    }
-    if (!uploaded) {
-        const ext = path.extname(absImagePath).toLowerCase();
-        const mimeType = ext === '.png'
-            ? 'image/png'
-            : ext === '.gif'
-                ? 'image/gif'
-                : ext === '.webp'
-                    ? 'image/webp'
-                    : 'image/jpeg';
-        const base64 = fs.readFileSync(absImagePath).toString('base64');
-        if (base64.length > 500_000) {
-            console.warn(`[warn] Image base64 payload is ${(base64.length / 1024 / 1024).toFixed(1)}MB. ` +
-                'This may fail with the browser bridge. Update the extension to v1.6+ for CDP-based upload, ' +
-                'or compress the image before attaching.');
-        }
-        const upload = await page.evaluate(`
-      (() => {
-        const input = document.querySelector(${JSON.stringify(REPLY_FILE_INPUT_SELECTOR)});
-        if (!input) return { ok: false, error: 'No file input found on page' };
+import { parseTweetUrl, unwrapBrowserResult } from './shared.js';
+import {
+    COMPOSER_FILE_INPUT_SELECTOR,
+    attachComposerImage,
+    buildTwitterToastClassifierSource,
+    downloadRemoteImage,
+    resolveImagePath,
+} from './utils.js';
 
-        const binary = atob(${JSON.stringify(base64)});
-        const bytes = new Uint8Array(binary.length);
-        for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+const COMPOSER_SELECTOR = '[data-testid="tweetTextarea_0"]';
+const SUBMIT_POLL_MS = 500;
+const SUBMIT_TIMEOUT_MS = 15_000;
 
-        const dt = new DataTransfer();
-        const blob = new Blob([bytes], { type: ${JSON.stringify(mimeType)} });
-        dt.items.add(new File([blob], ${JSON.stringify(path.basename(absImagePath))}, { type: ${JSON.stringify(mimeType)} }));
+function buildReplyComposerUrl(rawUrl) {
+    // Replaces the legacy local extractTweetId which used `/\/status\/(\d+)/`
+    // (silent: matched `/status/1234567` on substring `/status/123` and
+    // accepted any host). parseTweetUrl bubbles ArgumentError on
+    // malformed/off-domain inputs.
+    const target = parseTweetUrl(rawUrl);
+    return `https://x.com/compose/post?in_reply_to=${target.id}`;
+}
 
-        Object.defineProperty(input, 'files', { value: dt.files, writable: false });
-        input.dispatchEvent(new Event('change', { bubbles: true }));
-        input.dispatchEvent(new Event('input', { bubbles: true }));
+function isPromiseCollectedError(err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return msg.includes('Promise was collected');
+}
+
+function requireReplyActionResult(value, context) {
+    const result = unwrapBrowserResult(value);
+    if (!result || typeof result !== 'object' || Array.isArray(result) || typeof result.ok !== 'boolean') {
+        throw new CommandExecutionError(`${context} returned a malformed result.`);
+    }
+    if (Object.prototype.hasOwnProperty.call(result, 'message') && result.message != null && typeof result.message !== 'string') {
+        throw new CommandExecutionError(`${context} returned a malformed message.`);
+    }
+    if (Object.prototype.hasOwnProperty.call(result, 'url') && result.url != null && typeof result.url !== 'string') {
+        throw new CommandExecutionError(`${context} returned a malformed status url.`);
+    }
+    return result;
+}
+
+function validateReplyStatusUrl(result) {
+    if (!result.url) return;
+    let url;
+    try {
+        url = new URL(result.url);
+    } catch {
+        throw new CommandExecutionError('Twitter reply completion returned a malformed status url.');
+    }
+    const hostname = url.hostname.toLowerCase().replace(/^www\./, '');
+    const match = url.pathname.match(/^\/([^/]+)\/status\/(\d+)\/?$/);
+    if (!['x.com', 'twitter.com', 'mobile.twitter.com'].includes(hostname) || !match) {
+        throw new CommandExecutionError('Twitter reply completion returned a malformed status url.');
+    }
+}
+
+async function openReplyComposer(page, rawUrl) {
+    await page.goto(buildReplyComposerUrl(rawUrl), { waitUntil: 'load', settleMs: 2500 });
+    try {
+        await page.wait({ selector: COMPOSER_SELECTOR, timeout: 15 });
         return { ok: true };
-      })()
-    `);
-        if (!upload?.ok) {
-            throw new Error(`Image upload failed: ${upload?.error ?? 'unknown error'}`);
-        }
-    }
-    await page.wait(2);
-    const uploadState = await page.evaluate(`
-    (() => {
-      const previewCount = document.querySelectorAll(
-        '[data-testid="attachments"] img, [data-testid="attachments"] video, [data-testid="tweetPhoto"]'
-      ).length;
-      const hasMedia = previewCount > 0
-        || !!document.querySelector('[data-testid="attachments"]')
-        || !!Array.from(document.querySelectorAll('button,[role="button"]')).find((el) =>
-          /remove media|remove image|remove/i.test((el.getAttribute('aria-label') || '') + ' ' + (el.textContent || ''))
-        );
-      return { ok: hasMedia, previewCount };
-    })()
-  `);
-    if (!uploadState?.ok) {
-        throw new Error('Image upload failed: preview did not appear.');
+    } catch {
+        // X sometimes leaves /compose/post?in_reply_to=<id> on the Home
+        // timeline behind a loading dialog. Fall back to the canonical tweet
+        // page and click the visible Reply action there.
+        await page.goto(rawUrl, { waitUntil: 'load', settleMs: 2500 });
+        const clicked = requireReplyActionResult(await page.evaluate(`(() => {
+            const visible = (el) => !!el && (el.offsetParent !== null || el.getClientRects().length > 0);
+            const buttons = Array.from(document.querySelectorAll('[data-testid="reply"]'));
+            const btn = buttons.find((el) => visible(el) && !el.disabled && el.getAttribute('aria-disabled') !== 'true');
+            if (!btn) return { ok: false, message: 'Could not find the reply button on the target tweet.' };
+            btn.click();
+            return { ok: true };
+        })()`), 'Twitter target reply click');
+        if (!clicked?.ok) return clicked;
+        await page.wait({ selector: COMPOSER_SELECTOR, timeout: 15 });
+        return { ok: true };
     }
 }
-async function submitReply(page, text) {
-    return page.evaluate(`(async () => {
+
+async function insertReplyText(page, text) {
+    return requireReplyActionResult(await page.evaluate(`(async () => {
       try {
           const visible = (el) => !!el && (el.offsetParent !== null || el.getClientRects().length > 0);
           const boxes = Array.from(document.querySelectorAll('[data-testid="tweetTextarea_0"]'));
@@ -194,25 +107,118 @@ async function submitReply(page, text) {
           }
 
           await new Promise(r => setTimeout(r, 1000));
-
-          const buttons = Array.from(
-              document.querySelectorAll('[data-testid="tweetButton"], [data-testid="tweetButtonInline"]')
-          );
-          const btn = buttons.find((el) => visible(el) && !el.disabled);
-          if (!btn) {
-              return { ok: false, message: 'Reply button is disabled or not found.' };
+          const normalize = s => String(s || '').replace(/\\u00a0/g, ' ').replace(/\\s+/g, ' ').trim();
+          const actual = box.innerText || box.textContent || '';
+          if (!normalize(actual).includes(normalize(textToInsert))) {
+              return { ok: false, message: 'Could not verify reply text in the composer after typing.', actualText: actual };
           }
-
-          btn.click();
-          return { ok: true, message: 'Reply posted successfully.' };
+          return { ok: true };
       } catch (e) {
           return { ok: false, message: e.toString() };
       }
-  })()`);
+  })()`), 'Twitter reply text insertion');
 }
+
+async function clickReplyButton(page) {
+    const iterations = Math.ceil(SUBMIT_TIMEOUT_MS / SUBMIT_POLL_MS);
+    return requireReplyActionResult(await page.evaluate(`(async () => {
+      try {
+          const visible = (el) => !!el && (el.offsetParent !== null || el.getClientRects().length > 0);
+          for (let i = 0; i < ${JSON.stringify(iterations)}; i++) {
+              const buttons = Array.from(
+                  document.querySelectorAll('[data-testid="tweetButton"], [data-testid="tweetButtonInline"]')
+              );
+              const btn = buttons.find((el) => visible(el) && !el.disabled && el.getAttribute('aria-disabled') !== 'true');
+              if (btn) {
+                  for (const toast of Array.from(document.querySelectorAll('[role="alert"], [data-testid="toast"]'))) {
+                      if (visible(toast)) toast.setAttribute('data-opencli-before-reply-toast', 'true');
+                  }
+                  btn.click();
+                  return { ok: true };
+              }
+              await new Promise(r => setTimeout(r, ${JSON.stringify(SUBMIT_POLL_MS)}));
+          }
+          return { ok: false, message: 'Reply button is disabled or not found.' };
+      } catch (e) {
+          return { ok: false, message: e.toString() };
+      }
+  })()`), 'Twitter reply click');
+}
+
+async function detectReplySent(page, targetTweetId = null) {
+    const result = requireReplyActionResult(await page.evaluate(`(() => {
+        const visible = (el) => !!el && (el.offsetParent !== null || el.getClientRects().length > 0);
+        ${buildTwitterToastClassifierSource(targetTweetId)}
+        const toasts = Array.from(document.querySelectorAll('[role="alert"], [data-testid="toast"]'))
+            .filter((el) => visible(el) && !el.hasAttribute('data-opencli-before-reply-toast'));
+        const classified = __twClassifySubmitToasts(toasts);
+        if (classified?.kind !== 'success') return { ok: false };
+        return {
+            ok: true,
+            message: 'Reply posted successfully.',
+            ...(classified.url ? { url: classified.url } : {}),
+        };
+    })()`), 'Twitter reply success recovery');
+    validateReplyStatusUrl(result);
+    return result;
+}
+
+async function waitForReplySent(page, text, targetTweetId = null) {
+    const iterations = Math.ceil(SUBMIT_TIMEOUT_MS / SUBMIT_POLL_MS);
+    try {
+        const result = requireReplyActionResult(await page.evaluate(`(async () => {
+            const visible = (el) => !!el && (el.offsetParent !== null || el.getClientRects().length > 0);
+            ${buildTwitterToastClassifierSource(targetTweetId)}
+            for (let i = 0; i < ${JSON.stringify(iterations)}; i++) {
+                await new Promise(r => setTimeout(r, ${JSON.stringify(SUBMIT_POLL_MS)}));
+                const toasts = Array.from(document.querySelectorAll('[role="alert"], [data-testid="toast"]'))
+                    .filter((el) => visible(el) && !el.hasAttribute('data-opencli-before-reply-toast'));
+                const classified = __twClassifySubmitToasts(toasts);
+                if (classified?.kind === 'error') return { ok: false, message: classified.message || 'Reply failed to post.' };
+                if (classified?.kind === 'success') {
+                    return {
+                        ok: true,
+                        message: 'Reply posted successfully.',
+                        ...(classified.url ? { url: classified.url } : {}),
+                    };
+                }
+
+                // Composer disappearance or text clearing alone can happen after
+                // modal rewrites or failed submits. Require a fresh success toast.
+            }
+            return { ok: false, unconfirmed: true, message: 'Reply submission did not complete before timeout.' };
+        })()`), 'Twitter reply completion');
+        validateReplyStatusUrl(result);
+        return result;
+    } catch (err) {
+        // X may route the SPA immediately after click, making CDP collect the
+        // polling promise even though the reply was submitted. If the page now
+        // shows the success toast, report success instead of a false negative.
+        if (!isPromiseCollectedError(err)) throw err;
+        await page.wait(2);
+        const recovered = await detectReplySent(page, targetTweetId);
+        if (recovered?.ok) return recovered;
+        throw err;
+    }
+}
+
+async function submitReply(page, text, targetTweetId = null) {
+    const typed = await insertReplyText(page, text);
+    if (!typed?.ok) return typed;
+    let clicked;
+    try {
+        clicked = await clickReplyButton(page);
+    } catch (err) {
+        if (!isPromiseCollectedError(err)) throw err;
+    }
+    if (clicked && !clicked.ok) return clicked;
+    return waitForReplySent(page, text, targetTweetId);
+}
+
 cli({
     site: 'twitter',
     name: 'reply',
+    access: 'write',
     description: 'Reply to a specific tweet, optionally with a local or remote image',
     domain: 'x.com',
     strategy: Strategy.UI, // Uses the UI directly to input and click post
@@ -223,43 +229,52 @@ cli({
         { name: 'image', help: 'Optional local image path to attach to the reply' },
         { name: 'image-url', help: 'Optional remote image URL to download and attach to the reply' },
     ],
-    columns: ['status', 'message', 'text'],
+    columns: ['status', 'message', 'text', 'url'],
     func: async (page, kwargs) => {
         if (!page)
             throw new CommandExecutionError('Browser session required for twitter reply');
         if (kwargs.image && kwargs['image-url']) {
-            throw new Error('Use either --image or --image-url, not both.');
+            throw new CommandExecutionError('Use either --image or --image-url, not both.');
         }
         let localImagePath;
         let cleanupDir;
         try {
             if (kwargs.image) {
                 localImagePath = resolveImagePath(kwargs.image);
+            } else if (kwargs['image-url']) {
+                const downloaded = await downloadRemoteImage(kwargs['image-url']);
+                localImagePath = downloaded.absPath;
+                cleanupDir = downloaded.cleanupDir;
             }
-            else if (kwargs['image-url']) {
-                localImagePath = await downloadRemoteImage(kwargs['image-url']);
-                cleanupDir = path.dirname(localImagePath);
+            // Dedicated composer is normally more reliable than the inline
+            // tweet page reply box, but X occasionally leaves that route on the
+            // Home timeline behind a loading dialog. openReplyComposer falls
+            // back to the target tweet's visible Reply action.
+            const target = parseTweetUrl(kwargs.url);
+            const composer = await openReplyComposer(page, kwargs.url);
+            if (!composer?.ok) {
+                throw new CommandExecutionError(composer?.message ?? 'Could not open the reply composer.', 'Open the tweet in the browser and check whether the reply box is available.');
             }
-            // Dedicated composer is more reliable than the inline tweet page reply box.
-            await page.goto(buildReplyComposerUrl(kwargs.url), { waitUntil: 'load', settleMs: 2500 });
-            await page.wait({ selector: '[data-testid="tweetTextarea_0"]', timeout: 15 });
             if (localImagePath) {
-                await page.wait({ selector: REPLY_FILE_INPUT_SELECTOR, timeout: 20 });
-                await attachReplyImage(page, localImagePath);
+                await page.wait({ selector: COMPOSER_FILE_INPUT_SELECTOR, timeout: 20 });
+                await attachComposerImage(page, localImagePath);
             }
-            const result = await submitReply(page, kwargs.text);
-            if (result.ok) {
-                await page.wait(3); // Wait for network submission to complete
+            const result = await submitReply(page, kwargs.text, target.id);
+            if (result.unconfirmed) {
+                throw new TimeoutError('twitter reply', SUBMIT_TIMEOUT_MS / 1000, `${result.message} Check the tweet before retrying; the reply may already be live.`);
+            }
+            if (!result.ok) {
+                throw new CommandExecutionError(result.message, 'Nothing was posted. Open the tweet in the browser and retry.');
             }
             return [{
-                    status: result.ok ? 'success' : 'failed',
+                    status: 'success',
                     message: result.message,
                     text: kwargs.text,
+                    ...(result.url ? { url: result.url } : {}),
                     ...(kwargs.image ? { image: kwargs.image } : {}),
                     ...(kwargs['image-url'] ? { 'image-url': kwargs['image-url'] } : {}),
                 }];
-        }
-        finally {
+        } finally {
             if (cleanupDir) {
                 fs.rmSync(cleanupDir, { recursive: true, force: true });
             }
@@ -268,8 +283,5 @@ cli({
 });
 export const __test__ = {
     buildReplyComposerUrl,
-    downloadRemoteImage,
-    extractTweetId,
-    resolveImageExtension,
-    resolveImagePath,
+    isPromiseCollectedError,
 };

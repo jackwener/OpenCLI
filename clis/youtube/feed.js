@@ -8,13 +8,14 @@ import { CommandExecutionError, EmptyResultError } from '@jackwener/opencli/erro
 cli({
     site: 'youtube',
     name: 'feed',
+    access: 'read',
     description: 'Get YouTube homepage recommended videos',
     domain: 'www.youtube.com',
     strategy: Strategy.COOKIE,
     args: [
         { name: 'limit', type: 'int', default: 20, help: 'Max videos to return (default 20, max 100)' },
     ],
-    columns: ['rank', 'title', 'channel', 'views', 'duration', 'published', 'url'],
+    columns: ['rank', 'title', 'channel', 'channel_avatar', 'video_id', 'views', 'duration', 'published', 'url'],
     func: async (page, kwargs) => {
         const limit = Math.min(kwargs.limit || 20, 100);
         await page.goto('https://www.youtube.com');
@@ -42,26 +43,36 @@ cli({
                 if (b.thumbnailBadgeViewModel?.text) duration = b.thumbnailBadgeViewModel.text;
               }
             }
+            // Channel avatar: lockup keeps it under decoratedAvatarViewModel.
+            // Sources are smallest-first, so the last one is the largest.
+            const lockupAvatars = meta?.image?.decoratedAvatarViewModel?.avatar
+              ?.avatarViewModel?.image?.sources || [];
             return {
               title: meta?.title?.content || '',
               channel: parts[0] || '',
+              channel_avatar: lockupAvatars[lockupAvatars.length - 1]?.url || '',
               views: parts[1] || '',
               duration,
               published: parts[2] || '',
-              videoId: lvm.contentId,
+              video_id: lvm.contentId,
             };
           }
 
           // Legacy videoRenderer format
           const v = item.richItemRenderer?.content?.videoRenderer || item.videoRenderer;
           if (v?.videoId) {
+            // Legacy renderer keeps the avatar under channelThumbnailSupportedRenderers
+            // (smallest-first, so the last thumbnail is the largest).
+            const rendererAvatars = v.channelThumbnailSupportedRenderers
+              ?.channelThumbnailWithLinkRenderer?.thumbnail?.thumbnails || [];
             return {
               title: v.title?.runs?.[0]?.text || '',
               channel: v.ownerText?.runs?.[0]?.text || v.shortBylineText?.runs?.[0]?.text || '',
+              channel_avatar: rendererAvatars[rendererAvatars.length - 1]?.url || '',
               views: v.viewCountText?.simpleText || v.shortViewCountText?.simpleText || '',
               duration: v.lengthText?.simpleText || '',
               published: v.publishedTimeText?.simpleText || '',
-              videoId: v.videoId,
+              video_id: v.videoId,
             };
           }
           return null;
@@ -74,8 +85,8 @@ cli({
         for (const item of richContents) {
           if (videos.length >= limit) break;
           const v = extractFromItem(item);
-          if (v?.videoId) {
-            videos.push({ rank: videos.length + 1, ...v, url: 'https://www.youtube.com/watch?v=' + v.videoId });
+          if (v?.video_id) {
+            videos.push({ rank: videos.length + 1, ...v, url: 'https://www.youtube.com/watch?v=' + v.video_id });
           }
         }
 
@@ -97,8 +108,8 @@ cli({
             for (const item of newItems) {
               if (videos.length >= limit) break;
               const v = extractFromItem(item);
-              if (v?.videoId) {
-                videos.push({ rank: videos.length + 1, ...v, url: 'https://www.youtube.com/watch?v=' + v.videoId });
+              if (v?.video_id) {
+                videos.push({ rank: videos.length + 1, ...v, url: 'https://www.youtube.com/watch?v=' + v.video_id });
               }
             }
             contItem = newItems[newItems.length - 1];
