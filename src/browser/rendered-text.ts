@@ -5,7 +5,8 @@ export const RENDERED_TEXT_JS = `
     if (node.closest?.('script, style, noscript, template, [hidden]')) return false;
     for (; node; node = node.parentElement) {
       if (node.checkVisibility?.({ visibilityProperty: true, opacityProperty: true, contentVisibilityAuto: true })) return true;
-      const style = node.ownerDocument.defaultView.getComputedStyle(node);
+      const style = node.ownerDocument?.defaultView?.getComputedStyle(node);
+      if (!style) return false;
       // display:contents has no box of its own but its children still render.
       if (node.checkVisibility && style.display !== 'contents') return false;
       if (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse'
