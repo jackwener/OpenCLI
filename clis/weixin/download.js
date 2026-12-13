@@ -9,7 +9,7 @@
 import { createHash } from 'node:crypto';
 import { cli, Strategy } from '@jackwener/opencli/registry';
 import { downloadArticle } from '@jackwener/opencli/download/article-download';
-import { ArgumentError } from '@jackwener/opencli/errors';
+import { ArgumentError, CommandExecutionError } from '@jackwener/opencli/errors';
 // ============================================================
 // URL Normalization
 // ============================================================
@@ -144,12 +144,28 @@ export function extractWechatPublishTime(publishTimeText, htmlStr) {
     return label;
 }
 
+// Short links identify a post in the path. Keep only the stable article
+// parameters from long links, never the session or share tracking fields.
+function articleUrl(value) {
+    if (!URL.canParse(value)) return null;
+    const url = new URL(value);
+    if (url.origin !== 'https://mp.weixin.qq.com' || url.username || url.password) return null;
+    const short = url.pathname.match(/^\/s\/([A-Za-z0-9_-]+)\/?$/);
+    if (short) return `${url.origin}/s/${short[1]}`;
+    if (!/^\/s\/?$/.test(url.pathname)) return null;
+    const result = new URL('/s', url.origin);
+    for (const key of ['__biz', 'mid', 'idx', 'sn']) {
+        const values = url.searchParams.getAll(key);
+        if (key === 'sn' && !values.length) continue;
+        const pattern = key === 'idx' || key === 'mid' ? /^\d+$/ : /^[a-zA-Z0-9_+/=-]+$/;
+        if (values.length !== 1 || !pattern.test(values[0])) return null;
+        result.searchParams.set(key, values[0]);
+    }
+    return result.href;
+}
+
 function untitledPostName(url, publishTime) {
-    const source = new URL(url);
-    source.hash = '';
-    // A short link identifies the article in its path. Long /s links need their query.
-    if (/^\/s\/[^/]+$/.test(source.pathname)) source.search = '';
-    const id = createHash('sha256').update(source.href).digest('hex').slice(0, 12);
+    const id = createHash('sha256').update(url).digest('hex').slice(0, 12);
     return `${wechatMinute(publishTime) || 'Untitled'}_${id}`;
 }
 
@@ -246,17 +262,15 @@ cli({
     ],
     columns: ['title', 'author', 'publish_time', 'status', 'size', 'saved'],
     func: async (page, kwargs) => {
-        const rawUrl = kwargs.url;
-        const url = normalizeWechatUrl(rawUrl);
-        if (!url.startsWith('https://mp.weixin.qq.com/')) {
-            return [{ title: 'Error', author: '-', publish_time: '-', status: 'invalid URL', size: '-', saved: '-' }];
-        }
+        const link = normalizeWechatUrl(kwargs.url);
+        const url = articleUrl(link);
+        if (!url) throw new ArgumentError('Expected a WeChat article link at https://mp.weixin.qq.com/s');
         const verificationTimeoutS = Number(kwargs['verification-timeout'] ?? 15);
         if (!Number.isInteger(verificationTimeoutS) || verificationTimeoutS < 0 || verificationTimeoutS > 120) {
             throw new ArgumentError('--verification-timeout must be an integer between 0 and 120 seconds');
         }
         // Navigate and wait for content to load
-        await page.goto(url);
+        await page.goto(link);
         await page.wait(5);
         // Extract article data in browser context. WeChat's verification gate
         // normally clears itself after a few seconds (#2045), so wait through it
@@ -265,6 +279,7 @@ cli({
             () => page.evaluate(`
       (() => {
         const result = {
+          sourceUrl: (${articleUrl.toString()})(location.href),
           title: '',
           author: '',
           publishTime: '',
@@ -313,8 +328,10 @@ cli({
         if (result.errorHint) return result;
 
         // Content processing
-        const contentEl = document.querySelector('#js_content');
-        if (!contentEl) return result;
+        const content = document.querySelector('#js_content');
+        if (!content) return result;
+        // An inert copy prevents DOM mutations and lazy image requests on the live page.
+        const contentEl = document.implementation.createHTMLDocument().importNode(content, true);
 
         // Fix lazy-loaded images: data-src -> src
         contentEl.querySelectorAll('img').forEach(img => {
@@ -337,7 +354,7 @@ cli({
           if (lines.length === 0) lines.push(el.textContent);
           const placeholder = 'CODEBLOCK-PLACEHOLDER-' + codeBlocks.length;
           codeBlocks.push({ lang, code: lines.join('\\n') });
-          const p = document.createElement('p');
+          const p = contentEl.ownerDocument.createElement('p');
           p.textContent = placeholder;
           el.replaceWith(p);
         });
@@ -374,6 +391,9 @@ cli({
                     size: '-',
                     saved: '-',
                 }];
+        }
+        if (data?.contentHtml && data.sourceUrl !== url) {
+            throw new CommandExecutionError('Loaded WeChat article does not match the requested link', 'Open the intended article in Chrome and retry with its current URL');
         }
         return downloadArticle({
             title: data?.title?.trim() || untitledPostName(url, data?.publishTime),

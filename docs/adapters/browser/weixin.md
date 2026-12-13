@@ -53,7 +53,7 @@ opencli weixin create-sticker --images ./1.png,./2.png,./3.png --title "贴图�
 - `summary` — result-page snippet, when available
 - `publish_time` — time text rendered by Sogou, such as `27分钟前` or `2小时前`
 
-Use `weixin download` with the corresponding `mp.weixin.qq.com` article URL when you need Markdown content extraction.
+`weixin download` accepts a short `mp.weixin.qq.com/s/<slug>` link or a long `/s` link with `__biz`, `mid` and `idx`. It checks the loaded article before saving. Only the article link and its stable identifiers appear in the Markdown attribution. Verification and tracking parameters stay out of the file.
 
 Downloads to `<output>/<article-title>/`:
 - `<article-title>.md` — Markdown with frontmatter (title, author, publish time, source URL)
