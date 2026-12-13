@@ -3,9 +3,8 @@
  * opencli — Make any website your CLI. AI-powered.
  */
 
-// Ensure standard system paths are available for child processes.
-// Some environments (GUI apps, cron, IDE terminals) launch with a minimal PATH
-// that excludes /usr/local/bin, /usr/sbin, etc., causing external CLIs to fail.
+// GUI apps and cron can start with a minimal PATH. Keep standard system paths
+// available for media helpers such as yt-dlp and ffmpeg.
 if (process.platform !== 'win32') {
   const std = ['/usr/local/bin', '/usr/bin', '/bin', '/usr/sbin', '/sbin'];
   const cur = new Set((process.env.PATH ?? '').split(':').filter(Boolean));
@@ -18,6 +17,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getCompletionsFromManifest, hasAllManifests, printCompletionScriptFast } from './completion-fast.js';
+import { getUserClisDir } from './config-paths.js';
 import { findPackageRoot, getCliManifestPath } from './package-paths.js';
 import { PKG_VERSION } from './version.js';
 import { EXIT_CODES } from './errors.js';
@@ -28,31 +28,26 @@ const __filename = fileURLToPath(import.meta.url);
 // Adapters are JS-first and live at <package-root>/clis/.
 // Use findPackageRoot so the path works both in dev (src/main.ts) and prod (dist/src/main.js).
 const BUILTIN_CLIS = path.join(findPackageRoot(__filename), 'clis');
-const USER_CLIS = path.join(os.homedir(), '.opencli', 'clis');
+const USER_CLIS = getUserClisDir();
 
 // ── Ultra-fast path: lightweight commands bypass full discovery ──────────
 // These are high-frequency or trivial paths that must not pay the startup tax.
 const argv = process.argv.slice(2);
 
 if (typeof (globalThis as { Bun?: unknown }).Bun === 'undefined' && !isSupportedNodeVersion(process.version)) {
-  process.stderr.write(
-    [
-      `OpenCLI requires Node.js >= ${MIN_SUPPORTED_NODE_MAJOR}.0.0.`,
-      `Current runtime: ${process.version}`,
-      'Upgrade Node.js, then retry the same command.',
-      '',
-    ].join('\n'),
-  );
+  const { emitFailure } = await import('./command-output.js');
+  emitFailure({ code: 'CONFIG', message: `OpenCLI requires Node.js >= ${MIN_SUPPORTED_NODE_MAJOR}.0.0; current runtime: ${process.version}.`, hint: 'Upgrade Node.js, then retry.' }, EXIT_CODES.CONFIG_ERROR);
   process.exit(EXIT_CODES.CONFIG_ERROR);
 }
 
 if (!isIgnorableDaemonPortEnv(process.env.OPENCLI_DAEMON_PORT)) {
-  process.stderr.write(`error: ${unsupportedDaemonPortEnvMessage(process.env.OPENCLI_DAEMON_PORT)}\n`);
+  const { emitFailure } = await import('./command-output.js');
+  emitFailure({ code: 'CONFIG', message: unsupportedDaemonPortEnvMessage(process.env.OPENCLI_DAEMON_PORT) }, EXIT_CODES.CONFIG_ERROR);
   process.exit(EXIT_CODES.CONFIG_ERROR);
 }
 
 // Fast path: --version (only when it's the top-level intent, not passed to a subcommand)
-// e.g. `opencli --version` or `opencli -V`, but NOT `opencli gh --version`
+// e.g. `opencli --version` or `opencli -V`, but NOT `opencli browser --version`
 if (argv[0] === '--version' || argv[0] === '-V') {
   process.stdout.write(PKG_VERSION + '\n');
   process.exit(EXIT_CODES.SUCCESS);
@@ -78,7 +73,7 @@ if (getCompIdx !== -1) {
     const rest = process.argv.slice(getCompIdx + 1);
     let cursor: number | undefined;
     const words: string[] = [];
-    for (let i = 0; i < rest.length; i++) {
+    for (let i = 0;i < rest.length;i++) {
       if (rest[i] === '--cursor' && i + 1 < rest.length) {
         cursor = parseInt(rest[i + 1], 10);
         i++;
@@ -98,85 +93,86 @@ if (getCompIdx !== -1) {
 
 // ── Full startup path ───────────────────────────────────────────────────
 // Dynamic imports: these are deferred so the fast path above never pays the cost.
-const { discoverClis, discoverPlugins, ensureUserCliCompatShims, ensureUserAdapters } = await import('./discovery.js');
-const { getCompletions } = await import('./completion.js');
-const { runCli } = await import('./cli.js');
-const { emitHook } = await import('./hooks.js');
-const { installNodeNetwork } = await import('./node-network.js');
-const { registerUpdateNoticeOnExit, checkForUpdateBackground } = await import('./update-check.js');
-
-installNodeNetwork();
-
-// Parallelise independent startup I/O:
-//  - Built-in adapter discovery has no dependency on user-dir setup.
-//  - ensureUserCliCompatShims and ensureUserAdapters operate on different paths
-//    (~/.opencli/node_modules/ vs ~/.opencli/clis/ + adapter-manifest.json).
-//  - registerCommand() overwrites on name collision (see registry.ts), so
-//    user-CLI discovery MUST run after built-in discovery to preserve the
-//    intended override order (user adapters override built-in ones).
-//  - discoverPlugins runs last: plugins may override both built-in and user CLIs.
-const skipUserDiscovery = argv[0] === 'convention-audit';
-if (skipUserDiscovery) {
-  await discoverClis(BUILTIN_CLIS);
-} else {
-  const [, ,] = await Promise.all([
-    ensureUserCliCompatShims(),
-    ensureUserAdapters(),
-    discoverClis(BUILTIN_CLIS),
-  ]);
-  await discoverClis(USER_CLIS);
-  await discoverPlugins();
-}
-
-// Register exit hook: notice appears after command output (same as npm/gh/yarn)
-registerUpdateNoticeOnExit();
-// Kick off background fetch for next run (non-blocking)
-checkForUpdateBackground();
-
-// ── Fallback completion: manifest unavailable, use full registry ─────────
-if (getCompIdx !== -1) {
-  const rest = process.argv.slice(getCompIdx + 1);
-  let cursor: number | undefined;
-  const words: string[] = [];
-  for (let i = 0; i < rest.length; i++) {
-    if (rest[i] === '--cursor' && i + 1 < rest.length) {
-      cursor = parseInt(rest[i + 1], 10);
-      i++;
-    } else {
-      words.push(rest[i]);
-    }
-  }
-  if (cursor === undefined) cursor = words.length;
-  const candidates = getCompletions(words, cursor);
-  process.stdout.write(candidates.join('\n') + '\n');
-  process.exit(EXIT_CODES.SUCCESS);
-}
-
-// Rewrite `opencli browser <session> <subcommand> ...` so commander (which
-// can't combine a parent positional with subcommand dispatch) sees the internal
-// `--session <name>` flag form. Also refuses the retired `opencli browser
-// --session foo ...` user form with a friendly usage error.
-const { rewriteBrowserArgv, BrowserSessionArgvError, escapeLeadingDashPositional } = await import('./cli-argv-preprocess.js');
 try {
-  let rewritten = rewriteBrowserArgv(process.argv.slice(2));
-  // Insert a `--` separator before a required positional whose value starts
-  // with `-` (e.g. BOSS 直聘 securityId tokens; #1160). Skipped when the
-  // manifest is unavailable so the user-cli / dev paths still work.
+  const { discoverClis, discoverPlugins, ensureUserCliCompatShims, ensureUserAdapters } = await import('./discovery.js');
+  const { getCompletions } = await import('./completion.js');
+  const { runCli } = await import('./cli.js');
+  const { emitHook } = await import('./hooks.js');
+  const { installNodeNetwork } = await import('./node-network.js');
+  const { registerUpdateNoticeOnExit, checkForUpdateBackground } = await import('./update-check.js');
+
+  installNodeNetwork();
+
+  // Parallelise independent startup I/O:
+  //  - Built-in adapter discovery has no dependency on user-dir setup.
+  //  - ensureUserCliCompatShims and ensureUserAdapters operate on different paths
+  //    (~/.opencli/node_modules/ vs ~/.opencli/clis/ + adapter-manifest.json).
+  //  - registerCommand() overwrites on name collision (see registry.ts), so
+  //    user-CLI discovery MUST run after built-in discovery to preserve the
+  //    intended override order (user adapters override built-in ones).
+  //  - discoverPlugins runs last: plugins may override both built-in and user CLIs.
+  const skipUserDiscovery = argv[0] === 'convention-audit';
+  const { getRegistry, snapshotCanonicalCommands, stampDiscoveredOrigins } = await import('./registry.js');
+  if (skipUserDiscovery) {
+    await discoverClis(BUILTIN_CLIS);
+    stampDiscoveredOrigins(getRegistry(), new Map(), 'builtin');
+  } else {
+    const [, ,] = await Promise.all([
+      ensureUserCliCompatShims(),
+      ensureUserAdapters(),
+      discoverClis(BUILTIN_CLIS),
+    ]);
+    const registry = getRegistry();
+    stampDiscoveredOrigins(registry, new Map(), 'builtin');
+    const builtinCanonical = snapshotCanonicalCommands(registry);
+
+    await discoverClis(USER_CLIS);
+    stampDiscoveredOrigins(registry, builtinCanonical, 'user');
+
+    const beforePlugins = snapshotCanonicalCommands(registry);
+    await discoverPlugins();
+    stampDiscoveredOrigins(registry, beforePlugins, 'plugin');
+  }
+
+  // Register exit hook: notice appears after command output (same as npm/gh/yarn)
+  registerUpdateNoticeOnExit();
+  // Kick off background fetch for next run (non-blocking)
+  checkForUpdateBackground();
+
+  // ── Fallback completion: manifest unavailable, use full registry ─────────
+  if (getCompIdx !== -1) {
+    const rest = process.argv.slice(getCompIdx + 1);
+    let cursor: number | undefined;
+    const words: string[] = [];
+    for (let i = 0;i < rest.length;i++) {
+      if (rest[i] === '--cursor' && i + 1 < rest.length) {
+        cursor = parseInt(rest[i + 1], 10);
+        i++;
+      } else {
+        words.push(rest[i]);
+      }
+    }
+    if (cursor === undefined) cursor = words.length;
+    const candidates = getCompletions(words, cursor);
+    process.stdout.write(candidates.join('\n') + '\n');
+    process.exit(EXIT_CODES.SUCCESS);
+  }
+
+  // Preserve literal leading-dash adapter arguments; browser options are parsed by Commander.
+  const { escapeLeadingDashPositional } = await import('./cli-argv-preprocess.js');
   try {
     const manifestPath = getCliManifestPath(BUILTIN_CLIS);
     if (fs.existsSync(manifestPath)) {
       const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf-8'));
-      if (Array.isArray(manifest)) rewritten = escapeLeadingDashPositional(rewritten, manifest);
+      if (Array.isArray(manifest)) process.argv.splice(2, process.argv.length - 2,
+        ...escapeLeadingDashPositional(process.argv.slice(2), manifest));
     }
-  } catch { /* manifest unavailable; skip the dash escape */ }
-  process.argv.splice(2, process.argv.length - 2, ...rewritten);
-} catch (err) {
-  if (err instanceof BrowserSessionArgvError) {
-    process.stderr.write(`error: ${err.message}\n`);
-    process.exit(EXIT_CODES.GENERIC_ERROR);
-  }
-  throw err;
-}
+  } catch { /* manifest unavailable; parse the original arguments */ }
 
-await emitHook('onStartup', { command: '__startup__', args: {} });
-runCli(BUILTIN_CLIS, USER_CLIS);
+  await emitHook('onStartup', { command: '__startup__', args: {} });
+  await runCli(BUILTIN_CLIS, USER_CLIS);
+
+} catch (error) {
+  const { emitFailure } = await import('./command-output.js');
+  emitFailure(error);
+}

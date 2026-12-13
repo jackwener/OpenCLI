@@ -1,5 +1,5 @@
-import { describe, it, expect } from 'vitest';
-import { parseFeed, pickVoteCount, PRODUCTHUNT_CATEGORY_SLUGS } from './utils.js';
+import { afterEach, describe, it, expect, vi } from 'vitest';
+import { fetchFeed, parseFeed, pickVoteCount, PRODUCTHUNT_CATEGORY_SLUGS } from './utils.js';
 const SAMPLE_ATOM = `<?xml version="1.0" encoding="UTF-8"?>
 <feed xmlns="http://www.w3.org/2005/Atom">
   <title>Product Hunt</title>
@@ -20,6 +20,24 @@ const SAMPLE_ATOM = `<?xml version="1.0" encoding="UTF-8"?>
     <link rel="alternate" type="text/html" href="https://www.producthunt.com/products/dev-helper"/>
   </entry>
 </feed>`;
+describe('fetchFeed', () => {
+    afterEach(() => vi.unstubAllGlobals());
+    it('bounds the request and distinguishes an empty feed from a failed fetch', async () => {
+        const fetch = vi.fn()
+            .mockResolvedValueOnce(new Response('<feed></feed>'))
+            .mockResolvedValueOnce(new Response('', { status: 503 }))
+            .mockResolvedValueOnce(new Response('<html>sign in</html>'));
+        vi.stubGlobal('fetch', fetch);
+        await expect(fetchFeed()).resolves.toEqual([]);
+        expect(fetch.mock.calls[0][1].signal).toBeInstanceOf(AbortSignal);
+        await expect(fetchFeed()).rejects.toMatchObject({ code: 'COMMAND_EXEC', message: expect.stringContaining('503') });
+        await expect(fetchFeed()).rejects.toMatchObject({ code: 'COMMAND_EXEC' });
+    });
+    it('surfaces a stalled feed as a temporary timeout', async () => {
+        vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new DOMException('Timed out', 'TimeoutError')));
+        await expect(fetchFeed()).rejects.toMatchObject({ code: 'TIMEOUT', exitCode: 75 });
+    });
+});
 describe('parseFeed', () => {
     it('parses entries into ranked posts', () => {
         const posts = parseFeed(SAMPLE_ATOM);

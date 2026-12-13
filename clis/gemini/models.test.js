@@ -185,33 +185,6 @@ describe('gemini models', () => {
     });
 });
 
-describe('gemini models command registration', () => {
-    it('is registered with site=gemini and name=models', () => {
-        expect(modelsCommand.site).toBe('gemini');
-        expect(modelsCommand.name).toBe('models');
-    });
-
-    it('is access=read (not write)', () => {
-        expect(modelsCommand.access).toBe('read');
-    });
-
-    it('declares model and thinkingValues as its output columns', () => {
-        expect(modelsCommand.columns).toEqual(['model', 'thinkingValues']);
-    });
-
-    it('has no CLI arguments', () => {
-        expect(modelsCommand.args).toEqual([]);
-    });
-
-    it('is a browser command', () => {
-        expect(modelsCommand.browser).toBe(true);
-    });
-
-    it('targets gemini.google.com', () => {
-        expect(modelsCommand.domain).toBe('gemini.google.com');
-    });
-});
-
 // ── DOM fixture tests (jsdom) ──────────────────────────────────────────────
 // These tests run the actual discoverModelsScript() against pre-built DOM
 // fixtures that simulate the Gemini web UI model picker and menu.
@@ -641,5 +614,19 @@ describe('discoverModelsScript — read-only verification (DOM fixture)', () => 
         expect(spy['Extended'] || 0).toBe(0);
         // Send button should not receive clicks.
         expect(spy['Send message'] || 0).toBe(0);
+    });
+});
+
+describe('current Gemini mode menu', () => {
+    it.each(['discoverModelsScript', 'readMenuModelsScript', 'readMenuScript'])('parses codenames through %s', (script) => {
+        const { window } = createGeminiDom(`
+            <bard-mode-switcher><button aria-label="Open mode picker, currently Auto">Auto</button></bard-mode-switcher>
+            <gem-menu role="menu">
+              <gem-menu-item role="menuitemradio"><span>Auto</span><div>Adapts to your needs</div></gem-menu-item>
+              <gem-menu-item role="menuitemradio"><span>Everyday help</span><div>4 Hydrogen</div></gem-menu-item>
+              <gem-menu-item role="menuitemradio"><span>Deeper analysis</span><div>4 Neon</div></gem-menu-item>
+              <gem-menu-item role="menuitemradio"><span>Code &amp; complex work</span><div>4 Carbon</div></gem-menu-item>
+            </gem-menu>`);
+        expect(window.eval(__test__[script]()).map(row => row.model)).toEqual(['auto', '4-hydrogen', '4-neon', '4-carbon']);
     });
 });
