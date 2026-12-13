@@ -68,6 +68,14 @@ describe('arxiv adapter', () => {
     });
   });
 
+  it('keeps a pinned PDF when the feed supplies an unversioned related link', async () => {
+    const response = SAMPLE_ENTRY_XML.replace('pdf/1706.03762v7', 'pdf/1706.03762');
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(response)));
+
+    const [paper] = await getRegistry().get('arxiv/paper').func({ id: '1706.03762v7' });
+    expect(paper.pdf).toBe('https://arxiv.org/pdf/1706.03762v7');
+  });
+
   it('unversioned paper lookups and search retain unversioned abstract URLs', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => new Response(SAMPLE_ENTRY_XML)));
     const [paper] = await getRegistry().get('arxiv/paper').func({ id: '1706.03762' });

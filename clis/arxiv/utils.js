@@ -94,7 +94,8 @@ export function parseEntries(xml, { preserveVersion = false } = {}) {
         const versionedId = extract(e, 'id').replace(/^https?:\/\/arxiv\.org\/abs\//, '');
         const arxivId = versionedId.replace(/v\d+$/, '');
         const linkId = preserveVersion ? versionedId : arxivId;
-        const pdf = findLinkHref(e, 'related') || `https://arxiv.org/pdf/${linkId}`;
+        // A related link can point to the latest PDF even for a pinned lookup.
+        const pdf = (!preserveVersion && findLinkHref(e, 'related')) || `https://arxiv.org/pdf/${linkId}`;
         entries.push({
             id: arxivId,
             title: decodeEntities(extract(e, 'title').replace(/\s+/g, ' ')),
