@@ -9,6 +9,7 @@
  * getCookies, screenshot, tabs, etc.
  */
 
+import { evaluateOnce } from './utils.js';
 import { requestTarget } from '../observation/redaction.js';
 import { DEFAULT_BROWSER_FETCH_TIMEOUT_MS } from '../constants.js';
 import type { BrowserCookie, BrowserEvaluateFunction, FetchJsonOptions, IPage, ScreenshotOptions, SnapshotOptions, WaitOptions } from '../types.js';
@@ -195,7 +196,7 @@ export abstract class BasePage implements IPage {
    * Usage:
    *   page.evaluateWithArgs(`(async () => { return sym; })()`, { sym: userInput })
    */
-  async evaluateWithArgs(js: string, args: Record<string, unknown>): Promise<unknown> {
+  async evaluateWithArgs(js: string, args: Record<string, unknown>, once = false): Promise<unknown> {
     const declarations = Object.entries(args)
       .map(([key, value]) => {
         if (!/^[a-zA-Z_$][a-zA-Z0-9_$]*$/.test(key)) {
@@ -204,7 +205,8 @@ export abstract class BasePage implements IPage {
         return `const ${key} = ${JSON.stringify(value)};`;
       })
       .join('\n');
-    return this.evaluate(`{\n${declarations}\n${js}\n}`);
+    const source = `{\n${declarations}\n${js}\n}`;
+    return once ? evaluateOnce(this, source) : this.evaluate(source);
   }
 
   async fetchJson(url: string, opts: FetchJsonOptions = {}): Promise<unknown> {
@@ -259,7 +261,7 @@ export abstract class BasePage implements IPage {
           clearTimeout(timer);
         }
       })()
-    `, { request }) as {
+    `, { request }, !['GET', 'HEAD'].includes(request.method.toUpperCase())) as {
       ok?: boolean;
       status?: number;
       statusText?: string;

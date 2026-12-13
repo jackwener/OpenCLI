@@ -2,6 +2,14 @@
  * Utility functions for browser operations
  */
 
+import type { IPage } from '../types.js';
+
+/** Use the non-replaying transport for page code that can change state.
+ * Legacy IPage providers may have only a single evaluation method. */
+export function evaluateOnce<T = unknown>(page: Pick<IPage, 'evaluate' | 'evaluateOnce'>, js: string): Promise<T> {
+  return page.evaluateOnce ? page.evaluateOnce<T>(js) : page.evaluate<T>(js);
+}
+
 type EvaluateFunction = (...args: never[]) => unknown;
 
 function describeJsonError(err: unknown): string {

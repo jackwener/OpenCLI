@@ -1,11 +1,4 @@
 /**
- * Browser connection error helpers.
- *
- * Simplified — no more token/extension/CDP classification.
- * The daemon architecture has a single failure mode: daemon not reachable or extension not connected.
- */
-
-/**
  * Unified browser error classification.
  *
  * All transient error detection lives here — daemon-client, pipeline executor,
@@ -60,22 +53,52 @@ function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
+/** Error codes meaning the executor's outcome is genuinely unknown — never auto-retry. */
+const UNKNOWN_OUTCOME_CODES = new Set(['command_result_unknown', 'command_lost', 'result_evicted', 'detached_mid_command', 'cdp_timeout']);
+
+/**
+ * True when a thrown error carries an unknown-outcome code — the browser-side
+ * command may still be running even though the client gave up. Callers use this
+ * to decide whether it is safe to release a persistent site-session lease: it is
+ * not, because the still-running command keeps mutating the tab. Walks the cause
+ * chain so a wrapped `BrowserCommandError` is still recognized.
+ */
+export function isUnknownOutcomeError(err: unknown): boolean {
+  return hasBrowserErrorCode(err, UNKNOWN_OUTCOME_CODES);
+}
+
+const PRESERVE_PAGE_CODES = new Set([...UNKNOWN_OUTCOME_CODES, 'target_navigated', 'javascript_dialog_open']);
+
+/** A pending decision or interrupted action needs the original page for verification. */
+export function shouldPreservePage(err: unknown): boolean {
+  return hasBrowserErrorCode(err, PRESERVE_PAGE_CODES);
+}
+
+function hasBrowserErrorCode(err: unknown, codes: ReadonlySet<string>): boolean {
+  const seen = new Set<unknown>();
+  let current: unknown = err;
+  while (current && typeof current === 'object' && !seen.has(current)) {
+    seen.add(current);
+    const code = (current as { code?: unknown }).code;
+    if (typeof code === 'string' && codes.has(code)) return true;
+    current = (current as { cause?: unknown }).cause;
+  }
+  return false;
+}
+
 /**
  * Machine-readable error codes set by the extension at the failure site.
  * These are authoritative — the message-pattern tables below are only a
  * fallback for extensions that predate error codes.
  *
  * `detached_mid_command` and `cdp_timeout` are deliberately non-retryable:
- * both mean execution died MID-command, so a blind re-run could double-apply
- * a write. (The legacy pattern table still retries "Detached while handling
- * command" because old extensions cannot distinguish pre- from mid-execution.)
+ * the action may still have taken effect. Legacy message matching is only
+ * advice for replay-safe callers, never permission to dispatch a write again.
  */
 const ERROR_CODE_ADVICE: Record<string, RetryAdvice> = {
   attach_failed: { kind: 'extension-transient', retryable: true, delayMs: 1500 },
   tab_gone: { kind: 'extension-transient', retryable: true, delayMs: 1500 },
   target_navigated: { kind: 'target-navigation', retryable: true, delayMs: 200 },
-  detached_mid_command: { kind: 'non-retryable', retryable: false, delayMs: 0 },
-  cdp_timeout: { kind: 'non-retryable', retryable: false, delayMs: 0 },
 };
 
 /**
@@ -87,8 +110,11 @@ const ERROR_CODE_ADVICE: Record<string, RetryAdvice> = {
  */
 export function classifyBrowserError(err: unknown): RetryAdvice {
   const code = err && typeof err === 'object' ? (err as { code?: unknown }).code : undefined;
-  if (typeof code === 'string' && ERROR_CODE_ADVICE[code]) {
-    return ERROR_CODE_ADVICE[code];
+  if (typeof code === 'string' && code) {
+    // Unknown machine codes fail closed. A page exception may itself mention
+    // navigation or debugger errors, but its text is never retry authority.
+    return Object.hasOwn(ERROR_CODE_ADVICE, code) ? ERROR_CODE_ADVICE[code]
+      : { kind: 'non-retryable', retryable: false, delayMs: 0 };
   }
 
   const msg = errorMessage(err);

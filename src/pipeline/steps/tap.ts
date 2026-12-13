@@ -12,6 +12,7 @@
  * failures are thrown here so they never reach later steps as data.
  */
 
+import { evaluateOnce } from '../../browser/utils.js';
 import type { IPage } from '../../types.js';
 import { render } from '../template.js';
 import { generateTapInterceptorJs } from '../../interceptor.js';
@@ -104,7 +105,7 @@ export async function stepTap(
           const action = store[${JSON.stringify(actionName)}](...JSON.parse(${JSON.stringify(JSON.stringify(values))}));
           const ready = Promise.resolve(action).then(() => { actionDone = true; return ${tap.promiseVar}; });
           await Promise.race([ready, deadline]);
-          if (!actionDone) return { ok: false, error: 'Store action timed out. Its outcome is unknown.',
+          if (!actionDone) return { ok: false, unknownOutcome: true, error: 'Store action timed out. Its outcome is unknown.',
             hint: 'Do not retry until you verify the result on the page.' };
         } finally { clearTimeout(timer); }
       } finally {
@@ -121,7 +122,8 @@ export async function stepTap(
     }
   `;
 
-  const result = await page.evaluate(js) as { ok: boolean; data?: unknown; error?: string; hint?: string };
+  const result = await evaluateOnce<{ ok: boolean; data?: unknown; error?: string; hint?: string; unknownOutcome?: boolean }>(page, js);
+  if (result?.unknownOutcome) throw new CliError('command_result_unknown', `tap: ${result.error}`, result.hint);
   if (!result?.ok) {
     throw new CommandExecutionError(`tap: ${result?.error ?? 'store action returned no result'}`, result?.hint);
   }
