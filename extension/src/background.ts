@@ -9,7 +9,7 @@ declare const __OPENCLI_COMPAT_RANGE__: string;
 
 import { callChrome, describeChrome, ChromeApiError } from './chrome-api';
 import type { Command, Result } from './protocol';
-import { DAEMON_HOST, DAEMON_PORT, DAEMON_WS_URL, DAEMON_PING_URL } from './protocol';
+import { CommandFailure, DAEMON_HOST, DAEMON_PORT, DAEMON_WS_URL, DAEMON_PING_URL } from './protocol';
 import { findIdleInteractiveWindow, idlePlaceholderUrl, parkIdleInteractiveTab, consumeIdlePlaceholder } from './idle-container';
 import * as executor from './cdp';
 import { sendDebuggerCommand } from './cdp';
@@ -378,13 +378,6 @@ type StoredRegistry = {
   };
   leases: Record<string, StoredLease>;
 };
-
-class CommandFailure extends Error {
-  constructor(readonly code: string, message: string, readonly hint?: string) {
-    super(message);
-    this.name = 'CommandFailure';
-  }
-}
 
 /**
  * Per-session overrides set via command fields (idleTimeout / windowMode /

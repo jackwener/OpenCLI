@@ -150,3 +150,10 @@ export const DAEMON_PING_URL = `http://${DAEMON_HOST}:${DAEMON_PORT}/ping`;
 export const WS_RECONNECT_BASE_DELAY = 2000;
 /** Max reconnect delay (ms) — kept short since daemon is long-lived */
 export const WS_RECONNECT_MAX_DELAY = 5000;
+
+export class CommandFailure extends Error {
+  constructor(readonly code: string, message: string, readonly hint?: string) {
+    super(message);
+    this.name = 'CommandFailure';
+  }
+}
