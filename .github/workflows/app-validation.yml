@@ -7,12 +7,17 @@ on:
       - "app/**"
       - "package.json"
       - "package-lock.json"
+      - "scripts/clean-dist.cjs"
       - "scripts/prepare.cjs"
+      - "skills/opencli-*/**"
+      - "src/browser/daemon-version.ts"
+      - "src/build-manifest.ts"
+      - "src/commands/list.ts"
+      - "src/doctor.ts"
       - "src/main.ts"
+      - "src/manifest-types.ts"
       - "src/registry.ts"
       - "src/update-check.ts"
-      - "src/doctor.ts"
-      - "src/commands/list.ts"
   push:
     branches:
       - main
@@ -21,12 +26,17 @@ on:
       - "app/**"
       - "package.json"
       - "package-lock.json"
+      - "scripts/clean-dist.cjs"
       - "scripts/prepare.cjs"
+      - "skills/opencli-*/**"
+      - "src/browser/daemon-version.ts"
+      - "src/build-manifest.ts"
+      - "src/commands/list.ts"
+      - "src/doctor.ts"
       - "src/main.ts"
+      - "src/manifest-types.ts"
       - "src/registry.ts"
       - "src/update-check.ts"
-      - "src/doctor.ts"
-      - "src/commands/list.ts"
   workflow_dispatch:
 
 permissions:
@@ -72,11 +82,9 @@ jobs:
         working-directory: app
         run: npm run prepare:runtime-resources
 
-      - name: Frontend typecheck & build
+      - name: Frontend typecheck
         working-directory: app
-        run: |
-          npm run typecheck
-          npm run build:web
+        run: npm run typecheck
 
       - name: Rust tests
         working-directory: app

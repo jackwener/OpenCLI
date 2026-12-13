@@ -174,7 +174,10 @@ export function SystemPage({
 
             {updating && (
               <div className="space-y-1.5">
-                <Progress value={updateProgress?.percent ?? null} />
+                <Progress
+                  value={updateProgress?.percent ?? null}
+                  aria-label={t('downloadingUpdate')}
+                />
                 <div className="flex items-center justify-between text-[11px] font-mono tabular text-muted-foreground">
                   <span>
                     {updateProgress
@@ -287,7 +290,7 @@ export function SystemPage({
           <Button
             variant="destructive-soft"
             size="sm"
-            disabled={status?.environment.capabilities.privilegedUninstall === false}
+            disabled={!status || !status.environment.capabilities.privilegedUninstall}
             onClick={() => setUninstallOpen(true)}
           >
             <Trash2 className="size-3.5" />

@@ -6,10 +6,12 @@ MONOREPO_ROOT="$(cd "$ROOT/.." && pwd)"
 PKG_ARCH="${PKG_ARCH:-${BROWSERBRIDGE_PKG_ARCH:-$(uname -m | sed 's/x86_64/x64/;s/arm64/aarch64/')}}"
 case "$PKG_ARCH" in
   aarch64|arm64)
+    PKG_ARCH="aarch64"
     EXPECTED_LIPO_ARCH="arm64"
     CARGO_TARGET="aarch64-apple-darwin"
     ;;
   x64|x86_64)
+    PKG_ARCH="x64"
     EXPECTED_LIPO_ARCH="x86_64"
     CARGO_TARGET="x86_64-apple-darwin"
     ;;
@@ -22,7 +24,7 @@ esac
 HOST_ARCH="$(uname -m | sed 's/x86_64/x64/;s/arm64/aarch64/')"
 if [ -n "${1:-}" ]; then
   APP_PATH="$1"
-elif [ -d "$ROOT/src-tauri/target/$CARGO_TARGET/release/bundle/macos/OpenCLIApp.app" ]; then
+elif [ "$PKG_ARCH" != "$HOST_ARCH" ]; then
   APP_PATH="$ROOT/src-tauri/target/$CARGO_TARGET/release/bundle/macos/OpenCLIApp.app"
 else
   APP_PATH="$ROOT/src-tauri/target/release/bundle/macos/OpenCLIApp.app"
@@ -32,6 +34,9 @@ PKG_VERSION="${PKG_VERSION:-$(cd "$ROOT" && node -e "console.log(require('./pack
 PKG_PATH="${PKG_PATH:-$ROOT/src-tauri/target/release/bundle/pkg/OpenCLIApp_${PKG_VERSION}_${PKG_ARCH}.pkg}"
 PKG_EXPANDED="${PKG_EXPANDED:-$ROOT/target/validate-pkg-expanded}"
 REQUIRE_PKG="${REQUIRE_PKG:-0}"
+SMOKE_TMP_DIR=""
+PAYLOAD_LIST_FILE=""
+trap 'rm -rf "$SMOKE_TMP_DIR" "$PAYLOAD_LIST_FILE"' EXIT
 
 assert_payload_match() {
   payload_file="$1"
@@ -94,19 +99,19 @@ assert_app_embeds_frontend() {
     echo "app binary does not appear to embed the frontend index.html" >&2
     exit 65
   fi
-  if ! strings "$app_binary" | grep -q '/assets/.*\.js'; then
+  if ! strings "$app_binary" | grep -q '/assets/[A-Za-z0-9._-]*\.js'; then
     echo "app binary does not appear to embed frontend JS assets" >&2
     exit 65
   fi
-  if ! strings "$app_binary" | grep -q '/assets/SettingsApp-.*\.js'; then
+  if ! strings "$app_binary" | grep -q '/assets/SettingsApp-[A-Za-z0-9._-]*\.js'; then
     echo "app binary does not appear to embed Settings frontend assets" >&2
     exit 65
   fi
-  if ! strings "$app_binary" | grep -q '/assets/WizardApp-.*\.js'; then
+  if ! strings "$app_binary" | grep -q '/assets/WizardApp-[A-Za-z0-9._-]*\.js'; then
     echo "app binary does not appear to embed Wizard frontend assets" >&2
     exit 65
   fi
-  if ! strings "$app_binary" | grep -q '/assets/.*\.css'; then
+  if ! strings "$app_binary" | grep -q '/assets/[A-Za-z0-9._-]*\.css'; then
     echo "app binary does not appear to embed frontend CSS assets" >&2
     exit 65
   fi
@@ -148,7 +153,16 @@ assert_app_modern_webview_metadata() {
 
 assert_no_test_artifacts_in_runtime() {
   runtime_dir="$1/Contents/Resources/node_modules"
-  leaked_dirs="$(find "$runtime_dir" -type d \( -name test -o -name tests -o -name __tests__ -o -name __fixtures__ \) -print -quit 2>/dev/null || true)"
+  # __tests__ and __fixtures__ are forbidden everywhere; generic test/tests dirs are
+  # forbidden outside @jackwener/opencli's clis/ and skills/ trees.
+  leaked_strict="$(find "$runtime_dir" -type d \( -name __tests__ -o -name __fixtures__ \) -print -quit 2>/dev/null || true)"
+  if [ -n "$leaked_strict" ]; then
+    echo "bundled runtime contains unnecessary test/fixture directory: $leaked_strict" >&2
+    exit 66
+  fi
+  leaked_dirs="$(find "$runtime_dir" \
+    \( -path "$runtime_dir/@jackwener/opencli/clis" -o -path "$runtime_dir/@jackwener/opencli/skills" \) -prune -o \
+    -type d \( -name test -o -name tests \) -print -quit 2>/dev/null || true)"
   if [ -n "$leaked_dirs" ]; then
     echo "bundled runtime contains unnecessary test/fixture directory: $leaked_dirs" >&2
     exit 66
@@ -234,7 +248,6 @@ if [ "$PKG_ARCH" = "$HOST_ARCH" ]; then
     exit 67
   }
   SMOKE_TMP_DIR="$(mktemp -d)"
-  trap 'rm -rf "$SMOKE_TMP_DIR"' EXIT
   list_json="$(OPENCLI_CONFIG_DIR="$SMOKE_TMP_DIR" "$NODE_BIN" "$OPENCLI_ENTRY" list --limit 1 -f json)" || {
     echo "bundled OpenCLI failed to execute 'list --limit 1 -f json'" >&2
     exit 67

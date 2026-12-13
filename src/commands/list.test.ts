@@ -1,7 +1,10 @@
 import { Command } from 'commander';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
+import { ArgumentError } from '../errors.js';
 import { registerListCommand, serializeAdapterCatalog } from './list.js';
 import {
+  getRegistry,
+  registerCommand,
   snapshotCanonicalCommands,
   stampDiscoveredOrigins,
   Strategy,
@@ -75,13 +78,14 @@ describe('serializeAdapterCatalog', () => {
     });
   });
 
-  it('filters by site and query terms', () => {
+  it('filters by site, aliases, and query terms', () => {
     const commands: CliCommand[] = [
-      { site: 'alpha', name: 'one', description: 'First', access: 'read', browser: false, args: [] },
+      { site: 'alpha', name: 'one', aliases: ['first-alias'], description: 'First', access: 'read', browser: false, args: [] },
       { site: 'beta', name: 'two', description: 'Second', access: 'read', browser: false, args: [] },
     ];
     expect(serializeAdapterCatalog(commands, 'beta')).toHaveLength(1);
     expect(serializeAdapterCatalog(commands, undefined, 'first')).toHaveLength(1);
+    expect(serializeAdapterCatalog(commands, undefined, 'first-alias')).toHaveLength(1);
   });
 });
 
@@ -163,8 +167,64 @@ describe('stampDiscoveredOrigins', () => {
   });
 });
 
+describe('registerCommand alias/canonical collision handling', () => {
+  afterEach(() => {
+    getRegistry().clear();
+  });
+
+  it('preserves remaining aliases when a new canonical command collides with one alias', () => {
+    registerCommand({
+      site: 'guazi',
+      name: 'browse',
+      aliases: ['list', 'ls'],
+      description: 'Built-in guazi',
+      access: 'read',
+      browser: false,
+      args: [],
+    });
+    registerCommand({
+      site: 'guazi',
+      name: 'list',
+      description: 'User guazi list',
+      access: 'read',
+      browser: false,
+      args: [],
+    });
+
+    const registry = getRegistry();
+    expect(registry.get('guazi/browse')?.aliases).toEqual(['ls']);
+    expect(registry.get('guazi/ls')?.name).toBe('browse');
+    expect(registry.get('guazi/list')?.name).toBe('list');
+  });
+
+  it('removes shadowed canonical command aliases so --catalog does not leak shadowed builtins', () => {
+    registerCommand({
+      site: 'wttr',
+      name: 'current',
+      aliases: ['now'],
+      description: 'Built-in wttr',
+      access: 'read',
+      browser: false,
+      args: [],
+    });
+    registerCommand({
+      site: 'wttr',
+      name: 'local',
+      aliases: ['current'],
+      description: 'User wttr local',
+      access: 'read',
+      browser: false,
+      args: [],
+    });
+
+    const registry = getRegistry();
+    expect(registry.has('wttr/now')).toBe(false);
+    expect([...snapshotCanonicalCommands(registry).keys()]).toEqual(['wttr/local']);
+  });
+});
+
 describe('list --catalog argument validation', () => {
-  it('rejects --limit / --offset and tabular formats when --catalog is set', async () => {
+  it('rejects --limit / --offset and tabular formats with ArgumentError when --catalog is set', async () => {
     const build = () => {
       const program = new Command().exitOverride();
       registerListCommand(program);
@@ -173,10 +233,10 @@ describe('list --catalog argument validation', () => {
 
     await expect(
       build().parseAsync(['node', 'opencli', 'list', '--catalog', '--limit', '5']),
-    ).rejects.toThrow(/cannot be combined with --limit or --offset/);
+    ).rejects.toThrow(ArgumentError);
 
     await expect(
       build().parseAsync(['node', 'opencli', 'list', '--catalog', '-f', 'table']),
-    ).rejects.toThrow(/only supports structured formats/);
+    ).rejects.toThrow(ArgumentError);
   });
 });

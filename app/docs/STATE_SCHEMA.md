@@ -52,7 +52,7 @@ Paths:
 
 Owner: current user, mode 0644 where the platform exposes POSIX modes.
 
-Atomic snapshot written by the `dump_state_snapshot` Tauri command (writes to `.json.tmp` then renames). Wizard / diagnostics / external tooling can read this file directly without invoking IPC.
+Atomic snapshot written by the `dump_state_snapshot` Tauri command (writes to a unique `.state.json.<pid>.<seq>.tmp` then atomically renames). Wizard / diagnostics / external tooling can read this file directly without invoking IPC.
 
 ```jsonc
 {
@@ -108,11 +108,18 @@ Atomic snapshot written by the `dump_state_snapshot` Tauri command (writes to `.
     "chromeDetected": true,
     "chromePath": "/Applications/Google Chrome.app",
     "chromeVersion": "149.0.7827.102",
+    "detectedBrowsers": [],
+    "selectedBrowserId": null,
+    "customBrowserPath": null,
+    "activeBrowserId": "chrome",
+    "activeBrowserName": "Google Chrome",
+    "activeExtensionsUrl": "chrome://extensions",
     "daemonRunning": true,
-    "daemonVersion": "1.8.0",
+    "daemonVersion": "2.1.0",
     "daemonPort": 19825,
+    "daemonStartError": null,
     "extensionConnected": true,
-    "extensionVersion": "1.0.17",
+    "extensionVersion": "1.0.28",
     "profilesConnected": 1,
     "lastError": null
   },

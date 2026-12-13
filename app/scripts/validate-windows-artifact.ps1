@@ -85,9 +85,9 @@ function Assert-AppEmbedsFrontend($Path) {
   $RequiredPatterns = @(
     @{ Pattern = 'tauri://localhost'; Description = "Tauri's production app protocol" },
     @{ Pattern = '/index\.html'; Description = 'the frontend index.html' },
-    @{ Pattern = '/assets/SettingsApp-.*\.js'; Description = 'Settings frontend assets' },
-    @{ Pattern = '/assets/WizardApp-.*\.js'; Description = 'Wizard frontend assets' },
-    @{ Pattern = '/assets/.*\.css'; Description = 'frontend CSS assets' }
+    @{ Pattern = '/assets/SettingsApp-[A-Za-z0-9._-]+\.js'; Description = 'Settings frontend assets' },
+    @{ Pattern = '/assets/WizardApp-[A-Za-z0-9._-]+\.js'; Description = 'Wizard frontend assets' },
+    @{ Pattern = '/assets/[A-Za-z0-9._-]+\.css'; Description = 'frontend CSS assets' }
   )
   foreach ($Check in $RequiredPatterns) {
     if ($Ascii -notmatch $Check.Pattern) {
@@ -164,6 +164,14 @@ try {
   if (-not $ParsedList.ok -or -not $ParsedList.data -or @($ParsedList.data.commands).Count -ne 1 -or -not $ParsedList.data.commands[0].command) {
     throw "Bundled OpenCLI 'list --limit 1 -f json' returned unexpected payload: $ListJson"
   }
+  $CatalogJson = (& $NodeExe $OpenCliEntry list --catalog --site hackernews -f json) | Out-String
+  if ($LASTEXITCODE -ne 0) {
+    throw "Bundled OpenCLI 'list --catalog --site hackernews -f json' exited with code $LASTEXITCODE"
+  }
+  $ParsedCatalog = $CatalogJson | ConvertFrom-Json
+  if (-not $ParsedCatalog.ok -or @($ParsedCatalog.data).Count -eq 0 -or $ParsedCatalog.data[0].site -ne "hackernews" -or -not $ParsedCatalog.data[0].origin) {
+    throw "Bundled OpenCLI 'list --catalog --site hackernews -f json' returned unexpected payload: $CatalogJson"
+  }
 } finally {
   if ($null -eq $PrevConfigDir) {
     Remove-Item Env:OPENCLI_CONFIG_DIR -ErrorAction SilentlyContinue
@@ -191,8 +199,21 @@ foreach ($Package in $FrontendLeaks) {
   }
 }
 
+$ProtectedOpenCliPrefixes = @(
+  (Join-Path $RuntimeRoot "@jackwener\opencli\clis"),
+  (Join-Path $RuntimeRoot "@jackwener\opencli\skills")
+)
 $LeakedTestDir = Get-ChildItem -LiteralPath $RuntimeRoot -Recurse -Directory -ErrorAction SilentlyContinue |
-  Where-Object { $_.Name -in @("test", "tests", "__tests__", "__fixtures__") } |
+  Where-Object {
+    if ($_.Name -in @("__tests__", "__fixtures__")) { return $true }
+    if ($_.Name -notin @("test", "tests")) { return $false }
+    foreach ($Prefix in $ProtectedOpenCliPrefixes) {
+      if ($_.FullName -eq $Prefix -or $_.FullName.StartsWith("$Prefix\", [System.StringComparison]::OrdinalIgnoreCase)) {
+        return $false
+      }
+    }
+    return $true
+  } |
   Select-Object -First 1
 if ($LeakedTestDir) {
   throw "Test/fixture directory leaked into runtime resources: $($LeakedTestDir.FullName)"

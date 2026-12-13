@@ -13,7 +13,8 @@ export function WindowDragBar({
     <div
       data-tauri-drag-region
       onMouseDown={(event) => {
-        if (event.button !== 0 || !isTauriRuntime()) return;
+        // Only start dragging on primary single-click so macOS double-click-to-zoom works.
+        if (event.button !== 0 || event.detail !== 1 || !isTauriRuntime()) return;
         void getCurrentWindow().startDragging().catch(() => {});
       }}
       className={cn(

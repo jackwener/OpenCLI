@@ -7,7 +7,7 @@
 #
 # Usage:
 #   sudo /Applications/OpenCLIApp.app/Contents/Resources/uninstall.sh
-#       [--restore-cli-backup] [--remove-skills]
+#       [--restore-cli-backup] [--remove-skills] [--skip-app-kill]
 #
 # `--restore-cli-backup` opts in to restoring an earlier `/usr/local/bin/opencli`
 # from `/Library/Application Support/BrowserBridge/cli-backups/` (i.e., the
@@ -31,6 +31,7 @@
 #   2  another error during teardown
 
 set -u
+trap '' PIPE
 
 APP_NAME="OpenCLIApp"
 SUPPORT_NAME="BrowserBridge"
@@ -47,10 +48,12 @@ CLI_BACKUP_DIR="${SUPPORT_DIR_SYSTEM}/cli-backups"
 
 RESTORE_BACKUP=0
 REMOVE_SKILLS=0
+SKIP_APP_KILL=0
 for arg in "$@"; do
   case "${arg}" in
     --restore-cli-backup) RESTORE_BACKUP=1 ;;
     --remove-skills) REMOVE_SKILLS=1 ;;
+    --skip-app-kill) SKIP_APP_KILL=1 ;;
     -h | --help)
       sed -n '2,31p' "$0"
       exit 0
@@ -78,10 +81,13 @@ is_safe_real_dir() {
 
 echo "Uninstalling ${APP_NAME}…"
 
-# 0. Stop any running app process and bundled OpenCLI daemon before teardown.
-pkill -x opencli-app 2>/dev/null || true
+# 0. Stop any running app process (unless invoked in-app, where OpenCLIApp exits
+#    gracefully once osascript returns) and stop the bundled OpenCLI daemon.
+if [ "${SKIP_APP_KILL}" -eq 0 ]; then
+  pkill -x opencli-app 2>/dev/null || true
+fi
 if command -v curl >/dev/null 2>&1; then
-  curl -sS --max-time 2 -X POST "http://127.0.0.1:19825/shutdown" >/dev/null 2>&1 || true
+  curl -sS --max-time 2 -H "X-OpenCLI: 1" -X POST "http://127.0.0.1:19825/shutdown" >/dev/null 2>&1 || true
 fi
 
 # 1. Stop and remove the keep-awake LaunchDaemon (root-owned).
@@ -139,16 +145,17 @@ done
 #    @jackwener/opencli@latest` afterwards, and silently downgrading is
 #    worse than leaving the PATH empty for a few seconds. `--restore-cli-backup`
 #    opts in.
-KEEP_CLI_BACKUPS=0
-if [ -f "${CLI_PATH}" ]; then
-  if grep -qE "${SHIM_MARKER}|${LEGACY_SHIM_MARKER}" "${CLI_PATH}" 2>/dev/null; then
-    if [ "${RESTORE_BACKUP}" -eq 1 ] && [ -d "${CLI_BACKUP_DIR}" ]; then
+RESTORED_FROM_BACKUP=0
+if [ -f "${CLI_PATH}" ] || [ -L "${CLI_PATH}" ]; then
+  if [ -f "${CLI_PATH}" ] && grep -qE "${SHIM_MARKER}|${LEGACY_SHIM_MARKER}" "${CLI_PATH}" 2>/dev/null; then
+    if [ "${RESTORE_BACKUP}" -eq 1 ] && is_safe_real_dir "${CLI_BACKUP_DIR}"; then
       # shellcheck disable=SC2012
       latest="$(ls -t "${CLI_BACKUP_DIR}"/opencli.*.bak 2>/dev/null | head -n 1 || true)"
       if [ -n "${latest}" ] && { [ -L "${latest}" ] || [ -e "${latest}" ]; }; then
         step "Restoring previous opencli from ${latest}"
         rm -f "${CLI_PATH}"
         cp -pP "${latest}" "${CLI_PATH}"
+        RESTORED_FROM_BACKUP=1
       else
         step "--restore-cli-backup set but no backup found in ${CLI_BACKUP_DIR}; removing managed opencli shim"
         rm -f "${CLI_PATH}"
@@ -156,14 +163,32 @@ if [ -f "${CLI_PATH}" ]; then
     else
       step "Removing managed opencli shim"
       rm -f "${CLI_PATH}"
-      if [ -d "${CLI_BACKUP_DIR}" ] && [ -n "$(ls -A "${CLI_BACKUP_DIR}" 2>/dev/null || true)" ]; then
-        KEEP_CLI_BACKUPS=1
-        step "Pre-install backups preserved at ${CLI_BACKUP_DIR} (restore manually or copy back to ${CLI_PATH})"
-      fi
     fi
   else
     step "Leaving foreign /usr/local/bin/opencli in place (does not carry OpenCLIApp marker)"
   fi
+elif [ "${RESTORE_BACKUP}" -eq 1 ] && is_safe_real_dir "${CLI_BACKUP_DIR}"; then
+  # Allow --restore-cli-backup to work even if /usr/local/bin/opencli was already removed
+  # (e.g. on a second run of uninstall.sh).
+  # shellcheck disable=SC2012
+  latest="$(ls -t "${CLI_BACKUP_DIR}"/opencli.*.bak 2>/dev/null | head -n 1 || true)"
+  if [ -n "${latest}" ] && { [ -L "${latest}" ] || [ -e "${latest}" ]; }; then
+    step "Restoring previous opencli from ${latest}"
+    cp -pP "${latest}" "${CLI_PATH}"
+    RESTORED_FROM_BACKUP=1
+  else
+    step "--restore-cli-backup set but no backup found in ${CLI_BACKUP_DIR}"
+  fi
+fi
+
+# Preserve pre-install CLI backups unless --restore-cli-backup restored one,
+# regardless of whether /usr/local/bin/opencli was present, foreign, or already removed.
+KEEP_CLI_BACKUPS=0
+if [ "${RESTORE_BACKUP}" -eq 0 ] && is_safe_real_dir "${CLI_BACKUP_DIR}" && [ -n "$(ls -A "${CLI_BACKUP_DIR}" 2>/dev/null || true)" ]; then
+  KEEP_CLI_BACKUPS=1
+  step "Pre-install backups preserved at ${CLI_BACKUP_DIR} (restore manually or re-run with --restore-cli-backup)"
+elif [ "${RESTORE_BACKUP}" -eq 1 ] && [ "${RESTORED_FROM_BACKUP}" -eq 0 ] && is_safe_real_dir "${CLI_BACKUP_DIR}" && [ -n "$(ls -A "${CLI_BACKUP_DIR}" 2>/dev/null || true)" ]; then
+  KEEP_CLI_BACKUPS=1
 fi
 
 # 5. Remove system support directory + helper log (preserving cli-backups when

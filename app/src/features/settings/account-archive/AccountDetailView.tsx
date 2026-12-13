@@ -32,7 +32,7 @@ function highlightMatches(text: string, query: string) {
   const tokens = query
     .trim()
     .split(/\s+/)
-    .filter((tok) => tok.length >= 2)
+    .filter((tok) => tok.length >= 2 || /[\u3400-\u9FFF\uF900-\uFAFF]/.test(tok))
     .slice(0, 6);
   if (tokens.length === 0) return text;
   const escaped = tokens.map((tok) => tok.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
@@ -96,7 +96,11 @@ export function AccountDetailView({
           offset,
         });
         if (reqId !== requestIdRef.current) return;
-        setPosts((prev) => (append ? [...prev, ...res.posts] : res.posts));
+        setPosts((prev) => {
+          if (!append) return res.posts;
+          const seen = new Set(prev.map((post) => post.id));
+          return [...prev, ...res.posts.filter((post) => !seen.has(post.id))];
+        });
         setHasMore(res.posts.length === PAGE_SIZE);
       } catch (error) {
         if (reqId !== requestIdRef.current) return;

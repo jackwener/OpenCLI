@@ -54,6 +54,8 @@ rm -f "$INSTALLER" "$INSTALLER.sig"
 if [ "$USE_OFFICIAL_UPDATER" = "1" ]; then
   TAURI_CONFIG="$(cat "$RELEASE_CONF")"
   export TAURI_CONFIG
+else
+  unset TAURI_CONFIG || true
 fi
 export TAURI_ENV_TARGET_TRIPLE="$TARGET"
 
@@ -62,6 +64,9 @@ export TAURI_ENV_TARGET_TRIPLE="$TARGET"
   --release \
   --features custom-protocol \
   --bin opencli-app)
+
+# Avoid leaking TAURI_CONFIG into `tauri bundle`, which receives explicit `--config` overlays.
+unset TAURI_CONFIG || true
 
 set -- npx tauri bundle \
   --target "$TARGET" \

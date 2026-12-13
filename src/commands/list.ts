@@ -1,7 +1,8 @@
 import { Command, InvalidArgumentError } from 'commander';
+import { ArgumentError } from '../errors.js';
 import { normalizeOutputFormat } from '../output-format.js';
 import { render } from '../output.js';
-import { fullName, getRegistry, type CliCommand } from '../registry.js';
+import { fullName, getRegistry, snapshotCanonicalCommands, type CliCommand } from '../registry.js';
 
 function integer(value: string): number {
   if (!/^\d+$/.test(value)) throw new InvalidArgumentError('Expected a non-negative integer.');
@@ -17,7 +18,7 @@ export function serializeAdapterCatalog(adapters: Iterable<CliCommand>, siteFilt
     .filter(cmd => !siteFilter || cmd.site === siteFilter)
     .filter(cmd => {
       if (!terms.length) return true;
-      const hay = `${cmd.site} ${cmd.name} ${cmd.description ?? ''} ${cmd.domain ?? ''}`.toLowerCase();
+      const hay = `${cmd.site} ${cmd.name} ${(cmd.aliases ?? []).join(' ')} ${cmd.description ?? ''} ${cmd.domain ?? ''}`.toLowerCase();
       return terms.every(term => hay.includes(term));
     })
     .sort((a, b) => a.site.localeCompare(b.site) || a.name.localeCompare(b.name))
@@ -60,17 +61,25 @@ export function registerListCommand(program: Command): void {
     .action((query, opts, cmdObj: Command) => {
       if (opts.catalog) {
         if (cmdObj.getOptionValueSource('limit') === 'cli' || cmdObj.getOptionValueSource('offset') === 'cli') {
-          throw new InvalidArgumentError('--catalog emits the complete adapter catalog and cannot be combined with --limit or --offset.');
+          throw new ArgumentError(
+            '--catalog emits the complete adapter catalog and cannot be combined with --limit or --offset.',
+            'Remove --limit/--offset, or drop --catalog for paginated list output.',
+          );
         }
         if (opts.format !== 'json' && opts.format !== 'yaml') {
-          throw new InvalidArgumentError('--catalog only supports structured formats: json, yaml.');
+          throw new ArgumentError(
+            '--catalog only supports structured formats: json, yaml.',
+            'Re-run with -f json or -f yaml.',
+          );
         }
-        const entries = serializeAdapterCatalog(getRegistry().values(), opts.site, query);
+        const entries = serializeAdapterCatalog(snapshotCanonicalCommands(getRegistry()).values(), opts.site, query);
         render(entries, { fmt: opts.format, fmtExplicit: true });
         return;
       }
-      if (opts.limit < 1 || opts.limit > 100) throw new InvalidArgumentError('--limit must be between 1 and 100.');
-      const adapters = [...new Set(getRegistry().values())];
+      if (opts.limit < 1 || opts.limit > 100) {
+        throw new ArgumentError('--limit must be between 1 and 100.', 'Choose a --limit value from 1 to 100.');
+      }
+      const adapters = [...snapshotCanonicalCommands(getRegistry()).values()];
       const sites = new Set(adapters.map(cmd => cmd.site));
       const rows: Array<{ command: string; description: string; access?: string }> = adapters
         .filter(cmd => !opts.site || cmd.site === opts.site)

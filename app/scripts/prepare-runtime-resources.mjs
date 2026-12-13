@@ -209,8 +209,13 @@ async function fetchWithCheck(url, timeoutMs = 30_000) {
 
 async function writeFileAtomic(targetPath, data) {
   const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.tmp`;
-  await fs.writeFile(tmpPath, data);
-  await fs.rename(tmpPath, targetPath);
+  try {
+    await fs.writeFile(tmpPath, data);
+    await fs.rename(tmpPath, targetPath);
+  } catch (error) {
+    await fs.rm(tmpPath, { force: true }).catch(() => {});
+    throw error;
+  }
 }
 
 async function downloadAndVerifyNodeArchive(nodeVersion, spec) {
@@ -315,14 +320,14 @@ async function extractNodeBinaryFromArchive(archivePath, nodeVersion, spec, dest
 }
 
 /** Prune non-runtime test suites, fixtures, type definitions, and source maps (#2412). */
-const opencliProtectedSubdirs = [
+const STRICT_PRUNED_DIR_NAMES = new Set(['__tests__', '__fixtures__']);
+const opencliGenericProtectedSubdirs = [
   path.join(opencliPackageDir, 'clis'),
-  path.join(opencliPackageDir, 'dist'),
   path.join(opencliPackageDir, 'skills'),
 ];
 
-function isInsideProtectedOpencliTree(candidatePath) {
-  return opencliProtectedSubdirs.some(
+function isInsideGenericProtectedOpencliTree(candidatePath) {
+  return opencliGenericProtectedSubdirs.some(
     (protectedDir) =>
       candidatePath === protectedDir || candidatePath.startsWith(`${protectedDir}${path.sep}`),
   );
@@ -333,11 +338,15 @@ async function pruneNonRuntimeArtifacts(dir, stats = { files: 0, dirs: 0 }) {
   for (const entry of entries) {
     const entryPath = path.join(dir, entry.name);
     if (entry.isDirectory()) {
-      // Never prune OpenCLI's bundled skills/ directory, and never apply
-      // generic PRUNED_DIR_NAMES (like "test" or "example") inside OpenCLI's
-      // own clis/ or dist/ adapter trees.
-      if (entry.name === 'skills' && dir === opencliPackageDir) continue;
-      if (!isInsideProtectedOpencliTree(entryPath) && PRUNED_DIR_NAMES.has(entry.name)) {
+      // Never prune OpenCLI's bundled skills/ root, and never prune generic
+      // names (like "test" or "example") inside clis/ or skills/; still prune
+      // __tests__ / __fixtures__ everywhere so validators and pruner stay aligned.
+      if (STRICT_PRUNED_DIR_NAMES.has(entry.name)) {
+        await fs.rm(entryPath, { force: true, recursive: true });
+        stats.dirs += 1;
+        continue;
+      }
+      if (!isInsideGenericProtectedOpencliTree(entryPath) && PRUNED_DIR_NAMES.has(entry.name)) {
         await fs.rm(entryPath, { force: true, recursive: true });
         stats.dirs += 1;
         continue;
@@ -365,17 +374,6 @@ if (!(await exists(monorepoPkgPath))) {
   process.exit(65);
 }
 const monorepoPkg = JSON.parse(await fs.readFile(monorepoPkgPath, 'utf8'));
-
-// Ensure monorepo OpenCLI dist/ and cli-manifest.json are built before packing.
-const monorepoDistMain = path.join(monorepoRoot, 'dist', 'src', 'main.js');
-const monorepoManifest = path.join(monorepoRoot, 'cli-manifest.json');
-if (!(await exists(monorepoDistMain)) || !(await exists(monorepoManifest))) {
-  console.log('Building monorepo OpenCLI runtime before staging...');
-  const buildRes = runCommand('npm', ['run', 'build'], monorepoRoot);
-  if (buildRes.status !== 0) {
-    process.exit(buildRes.status ?? 1);
-  }
-}
 
 // 2. Stage clean runtime directory with monorepo OpenCLI production dependencies.
 await fs.rm(runtimeRoot, { force: true, recursive: true });
@@ -412,7 +410,7 @@ await fs.rm(packDir, { force: true, recursive: true });
 await fs.mkdir(packDir, { recursive: true });
 const packRes = runCommand(
   'npm',
-  ['pack', '--pack-destination', packDir],
+  ['pack', '--silent', '--pack-destination', packDir],
   monorepoRoot,
 );
 if (packRes.status !== 0) {
@@ -464,7 +462,22 @@ const executableCheck = targetPlatform === 'win32' ? constants.F_OK : constants.
 await assertFile(nodeBinary, `missing runtime Node binary in ${nodeBinary}`, executableCheck);
 await assertFile(opencliEntry, `missing OpenCLI runtime entry in ${opencliEntry}`);
 
+// Collect both direct AND transitive production dependencies of the monorepo
+// runtime so a shared transitive dep never triggers a false frontend-leak failure.
 const runtimeDepNames = new Set(Object.keys(monorepoPkg.dependencies ?? {}));
+const stagedLockPath = path.join(runtimeRoot, 'package-lock.json');
+if (await exists(stagedLockPath)) {
+  try {
+    const lockJson = JSON.parse(await fs.readFile(stagedLockPath, 'utf8'));
+    for (const [pkgPath, meta] of Object.entries(lockJson.packages ?? {})) {
+      if (!pkgPath.startsWith('node_modules/') || meta?.dev === true) continue;
+      const pkgName = pkgPath.slice('node_modules/'.length).split('node_modules/').pop();
+      if (pkgName) runtimeDepNames.add(pkgName);
+    }
+  } catch {
+    // Fall back to direct dependencies if lockfile cannot be parsed.
+  }
+}
 const frontendPackages = Array.from(
   new Set([
     ...LEGACY_FRONTEND_PACKAGES,

@@ -53,7 +53,10 @@ fi
 normalize_macos_app_metadata "$APP_PATH"
 
 echo "Signing nested Mach-O files..."
-find "$APP_PATH/Contents" -type f -perm -111 -print | while IFS= read -r file_path; do
+find "$APP_PATH/Contents" -type f \( -perm -111 -o -name '*.dylib' -o -name '*.so' -o -name '*.node' \) -print | while IFS= read -r file_path; do
+  if [ "$file_path" = "$APP_PATH/Contents/MacOS/opencli-app" ]; then
+    continue
+  fi
   if file "$file_path" | grep -q 'Mach-O'; then
     case "$file_path" in
       "$APP_PATH/Contents/Resources/node_modules/.bin/node"|"$APP_PATH/Contents/Resources/node_modules/node/bin/node")

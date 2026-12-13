@@ -38,6 +38,7 @@ export function KeepalivePage({ language, t }: { language: Language; t: T }) {
   const [loadingSites, setLoadingSites] = useState(true);
   const [sitesError, setSitesError] = useState('');
   const [togglingMaster, setTogglingMaster] = useState(false);
+  const [togglingSites, setTogglingSites] = useState<Set<string>>(() => new Set());
   const [refreshingSites, setRefreshingSites] = useState<Set<string>>(() => new Set());
 
   const loadSites = useCallback(async () => {
@@ -75,15 +76,24 @@ export function KeepalivePage({ language, t }: { language: Language; t: T }) {
       await refetchAuthRefresh();
     } catch (error) {
       toast.error(`${t('keepaliveScheduleTime')}: ${formatError(error)}`);
+      throw error;
     }
   }
 
   async function toggleSite(site: string, enabled: boolean) {
+    if (togglingSites.has(site)) return;
+    setTogglingSites((prev) => new Set(prev).add(site));
     try {
       await tauri.authRefreshSetSiteEnabled(site, enabled);
       await refetchAuthRefresh();
     } catch (error) {
       toast.error(`${site}: ${formatError(error)}`);
+    } finally {
+      setTogglingSites((prev) => {
+        const next = new Set(prev);
+        next.delete(site);
+        return next;
+      });
     }
   }
 
@@ -91,7 +101,6 @@ export function KeepalivePage({ language, t }: { language: Language; t: T }) {
     setRefreshingSites((prev) => new Set(prev).add(site));
     try {
       const nextState = await tauri.authRefreshRunSite(site);
-      await refetchAuthRefresh();
       const entry = nextState?.perSite?.[site];
       const st = entry?.status;
       if (st === 'not_logged_in') {
@@ -110,6 +119,8 @@ export function KeepalivePage({ language, t }: { language: Language; t: T }) {
     } catch (error) {
       toast.error(`${site}: ${formatError(error)}`);
     } finally {
+      // Refresh status even on error because Rust persists error state & failure count.
+      await refetchAuthRefresh().catch(() => {});
       setRefreshingSites((prev) => {
         const next = new Set(prev);
         next.delete(site);
@@ -177,7 +188,7 @@ export function KeepalivePage({ language, t }: { language: Language; t: T }) {
             <TimeInput
               value={config?.scheduleTime ?? '12:00'}
               disabled={!config?.enabled}
-              onChange={(next) => void updateScheduleTime(next)}
+              onChange={(next) => updateScheduleTime(next)}
               aria-label={t('keepaliveScheduleTime')}
             />
           </div>
@@ -256,7 +267,7 @@ export function KeepalivePage({ language, t }: { language: Language; t: T }) {
                     </Button>
                     <Switch
                       checked={enabled}
-                      disabled={!config?.enabled}
+                      disabled={!config?.enabled || togglingSites.has(site)}
                       onCheckedChange={(checked) => void toggleSite(site, checked)}
                       aria-label={site}
                     />

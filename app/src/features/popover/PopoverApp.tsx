@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   Copy,
   EyeOff,
@@ -76,11 +76,20 @@ export function PopoverApp() {
   const [togglingQuiet, setTogglingQuiet] = useState(false);
   const [togglingAwake, setTogglingAwake] = useState(false);
 
-  // Refresh whenever the tray popover is re-focused or becomes visible.
+  const lastFocusRefreshAtRef = useRef(0);
+
+  // Refresh whenever the tray popover is re-focused or becomes visible,
+  // coalescing back-to-back focus + visibilitychange events on tray click.
   useEffect(() => {
-    const onFocus = () => void refresh({ force: true });
+    const triggerRefresh = () => {
+      const now = Date.now();
+      if (now - lastFocusRefreshAtRef.current < 500) return;
+      lastFocusRefreshAtRef.current = now;
+      void refresh({ force: true });
+    };
+    const onFocus = () => triggerRefresh();
     const onVisibility = () => {
-      if (document.visibilityState === 'visible') void refresh({ force: true });
+      if (document.visibilityState === 'visible') triggerRefresh();
     };
     window.addEventListener('focus', onFocus);
     document.addEventListener('visibilitychange', onVisibility);

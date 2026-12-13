@@ -107,7 +107,6 @@ export function OverviewPage({ t }: { t: T }) {
     setSavingBrowser(true);
     try {
       await updateBrowserPrefs({ selectedBrowserId });
-      await refresh({ force: true });
       toast.success(t('browserPreferenceSaved'));
     } catch (error) {
       toast.error(formatError(error));
@@ -121,7 +120,6 @@ export function OverviewPage({ t }: { t: T }) {
     setSavingBrowser(true);
     try {
       await updateBrowserPrefs({ customBrowserPath: normalized });
-      await refresh({ force: true });
       toast.success(t('browserPreferenceSaved'));
     } catch (error) {
       toast.error(formatError(error));
@@ -132,10 +130,7 @@ export function OverviewPage({ t }: { t: T }) {
 
   async function openTarget(target: string, label: string) {
     try {
-      const res = await tauri.openBridgeTarget(target);
-      if (res && res.status === 'error') {
-        toast.error(`${label}: ${res.message}`);
-      }
+      await tauri.openBridgeTarget(target);
     } catch (error) {
       toast.error(`${label}: ${formatError(error)}`);
     }

@@ -74,16 +74,25 @@ export function applyAppearance(mode: ThemeMode, palette: ColorPalette): Appeara
 // Synchronously apply before React renders to prevent any un-themed frame.
 applyAppearance(readStoredTheme(), readStoredPalette());
 
+// Per-window token so async Tauri event self-echoes never revert rapid local toggles.
+const WINDOW_EVENT_SOURCE_ID =
+  typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+    ? crypto.randomUUID()
+    : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+
+type TaggedSettingsChangedPayload = SettingsChangedPayload & { sourceId?: string };
+
 function emitSettingsChanged(next: SettingsChangedPayload) {
+  const tagged: TaggedSettingsChangedPayload = { ...next, sourceId: WINDOW_EVENT_SOURCE_ID };
   if (isTauriRuntime()) {
-    void emit(SETTINGS_CHANGED_EVENT, next);
+    void emit(SETTINGS_CHANGED_EVENT, tagged).catch(() => {});
   }
-  window.dispatchEvent(new CustomEvent(SETTINGS_CHANGED_EVENT, { detail: next }));
+  window.dispatchEvent(new CustomEvent(SETTINGS_CHANGED_EVENT, { detail: tagged }));
 }
 
 function subscribeSettingsChanged(handler: (payload: SettingsChangedPayload) => void): () => void {
   const onDom = (e: Event) => {
-    const payload = (e as CustomEvent<SettingsChangedPayload>).detail;
+    const payload = (e as CustomEvent<TaggedSettingsChangedPayload>).detail;
     if (payload) handler(payload);
   };
   window.addEventListener(SETTINGS_CHANGED_EVENT, onDom);
@@ -91,12 +100,16 @@ function subscribeSettingsChanged(handler: (payload: SettingsChangedPayload) => 
   let cancelled = false;
   let unlistenTauri: (() => void) | null = null;
   if (isTauriRuntime()) {
-    void listen<SettingsChangedPayload>(SETTINGS_CHANGED_EVENT, (event) => {
-      if (event.payload) handler(event.payload);
-    }).then((fn) => {
-      if (cancelled) fn();
-      else unlistenTauri = fn;
-    });
+    void listen<TaggedSettingsChangedPayload>(SETTINGS_CHANGED_EVENT, (event) => {
+      const payload = event.payload;
+      if (!payload || payload.sourceId === WINDOW_EVENT_SOURCE_ID) return;
+      handler(payload);
+    })
+      .then((fn) => {
+        if (cancelled) fn();
+        else unlistenTauri = fn;
+      })
+      .catch(() => {});
   }
 
   return () => {

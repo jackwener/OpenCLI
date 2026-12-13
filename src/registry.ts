@@ -266,9 +266,19 @@ export function registerCommand(cmd: RawCliCommand): void {
   const normalized = normalizeCommand(cmd);
   const canonicalKey = fullName(normalized);
   const existing = _registry.get(canonicalKey);
-  if (existing?.aliases) {
-    for (const alias of existing.aliases) {
-      _registry.delete(`${existing.site}/${alias}`);
+  if (existing) {
+    if (fullName(existing) === canonicalKey) {
+      if (existing.aliases) {
+        for (const alias of existing.aliases) {
+          const aliasKey = `${existing.site}/${alias}`;
+          if (_registry.get(aliasKey) === existing) {
+            _registry.delete(aliasKey);
+          }
+        }
+      }
+    } else if (existing.aliases) {
+      const remaining = existing.aliases.filter(alias => `${existing.site}/${alias}` !== canonicalKey);
+      existing.aliases = remaining.length > 0 ? remaining : undefined;
     }
   }
 
@@ -276,7 +286,24 @@ export function registerCommand(cmd: RawCliCommand): void {
   normalized.aliases = aliases.length > 0 ? aliases : undefined;
   _registry.set(canonicalKey, normalized);
   for (const alias of aliases) {
-    _registry.set(`${normalized.site}/${alias}`, normalized);
+    const aliasKey = `${normalized.site}/${alias}`;
+    const prevAtAlias = _registry.get(aliasKey);
+    if (prevAtAlias && prevAtAlias !== normalized) {
+      if (fullName(prevAtAlias) === aliasKey) {
+        if (prevAtAlias.aliases) {
+          for (const prevAlias of prevAtAlias.aliases) {
+            const prevAliasKey = `${prevAtAlias.site}/${prevAlias}`;
+            if (_registry.get(prevAliasKey) === prevAtAlias) {
+              _registry.delete(prevAliasKey);
+            }
+          }
+        }
+      } else if (prevAtAlias.aliases) {
+        const remaining = prevAtAlias.aliases.filter(a => `${prevAtAlias.site}/${a}` !== aliasKey);
+        prevAtAlias.aliases = remaining.length > 0 ? remaining : undefined;
+      }
+    }
+    _registry.set(aliasKey, normalized);
   }
 }
 

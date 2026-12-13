@@ -93,6 +93,18 @@ pub fn normalize_browser_preferences(mut prefs: BrowserPreferences) -> BrowserPr
     prefs
 }
 
+#[cfg(windows)]
+fn normalize_windows_verbatim_path(path: PathBuf) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+        let bytes = stripped.as_bytes();
+        if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\' {
+            return PathBuf::from(stripped);
+        }
+    }
+    path
+}
+
 /// Validate a user-supplied custom browser path so arbitrary files, directories,
 /// or scripts cannot be persisted and later executed by `open_browser_bridge_target`.
 pub fn validate_custom_browser_path(raw: &str) -> Result<PathBuf, String> {
@@ -111,47 +123,55 @@ pub fn validate_custom_browser_path(raw: &str) -> Result<PathBuf, String> {
         return Err(format!("Custom browser path does not exist: {trimmed}"));
     }
 
+    // Canonicalize BEFORE checking extension / bundle structure so symlinks like
+    // `fake.app -> /tmp/not_an_app` or `fake.exe -> script.bat` cannot bypass validation
+    // or persist a canonical target that fails re-validation on next discovery.
+    let canonical = fs::canonicalize(&path)
+        .map_err(|e| format!("Failed to resolve custom browser path {trimmed}: {e}"))?;
+    #[cfg(windows)]
+    let canonical = normalize_windows_verbatim_path(canonical);
+
     #[cfg(target_os = "macos")]
     {
-        let is_app = path
+        let is_app = canonical
             .extension()
             .and_then(|e| e.to_str())
             .map(|e| e.eq_ignore_ascii_case("app"))
             .unwrap_or(false);
-        if !is_app || !path.is_dir() || !path.join("Contents/Info.plist").is_file() {
+        if !is_app || !canonical.is_dir() || !canonical.join("Contents/Info.plist").is_file() {
             return Err(
-                "Custom browser path on macOS must be a valid .app bundle containing Contents/Info.plist."
+                "Custom browser path on macOS must resolve to a valid .app bundle containing Contents/Info.plist."
                     .to_string(),
             );
         }
-        return Ok(fs::canonicalize(&path).unwrap_or(path));
+        return Ok(canonical);
     }
 
     #[cfg(windows)]
     {
-        let is_exe = path
+        let is_exe = canonical
             .extension()
             .and_then(|e| e.to_str())
             .map(|e| e.eq_ignore_ascii_case("exe"))
             .unwrap_or(false);
-        if !is_exe || !path.is_file() {
+        if !is_exe || !canonical.is_file() {
             return Err(
-                "Custom browser path on Windows must point to an existing .exe file.".to_string(),
+                "Custom browser path on Windows must resolve to an existing .exe file.".to_string(),
             );
         }
-        return Ok(fs::canonicalize(&path).unwrap_or(path));
+        return Ok(canonical);
     }
 
     #[cfg(all(not(target_os = "macos"), not(windows)))]
     {
         use std::os::unix::fs::PermissionsExt;
-        let meta = fs::metadata(&path).map_err(|e| e.to_string())?;
+        let meta = fs::metadata(&canonical).map_err(|e| e.to_string())?;
         if !meta.is_file() || (meta.permissions().mode() & 0o111) == 0 {
             return Err(
-                "Custom browser path must point to an existing executable file.".to_string(),
+                "Custom browser path must resolve to an existing executable file.".to_string(),
             );
         }
-        Ok(fs::canonicalize(&path).unwrap_or(path))
+        Ok(canonical)
     }
 }
 
@@ -292,8 +312,16 @@ fn version_cache() -> &'static Mutex<HashMap<PathBuf, (Option<SystemTime>, Optio
     VERSION_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BrowserDiscoveryCacheKey {
+    home: Option<PathBuf>,
+    env_browser: Option<String>,
+    env_chrome: Option<String>,
+    custom_browser_path: Option<String>,
+}
+
 struct BrowserDiscoveryCacheEntry {
-    key: String,
+    key: BrowserDiscoveryCacheKey,
     checked_at: Instant,
     browsers: Vec<DetectedBrowser>,
 }
@@ -637,11 +665,20 @@ fn infer_custom_browser_name(path: &Path) -> String {
         .unwrap_or_else(|| "Custom Browser".to_string())
 }
 
-fn discovery_cache_key(prefs: &BrowserPreferences) -> String {
-    let env_browser = std::env::var("OPENCLI_BROWSER_PATH").unwrap_or_default();
-    let env_chrome = std::env::var("OPENCLI_CHROME_PATH").unwrap_or_default();
-    let custom = prefs.custom_browser_path.as_deref().unwrap_or("");
-    format!("{env_browser}|{env_chrome}|{custom}")
+fn non_empty_env_var(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+fn discovery_cache_key(prefs: &BrowserPreferences, home: Option<&Path>) -> BrowserDiscoveryCacheKey {
+    BrowserDiscoveryCacheKey {
+        home: home.map(Path::to_path_buf),
+        env_browser: non_empty_env_var("OPENCLI_BROWSER_PATH"),
+        env_chrome: non_empty_env_var("OPENCLI_CHROME_PATH"),
+        custom_browser_path: prefs.custom_browser_path.clone(),
+    }
 }
 
 /// Cached wrapper around `detect_supported_browsers` with a 60s TTL so
@@ -652,7 +689,7 @@ pub fn detect_supported_browsers_cached(
     home: Option<&Path>,
     force_refresh: bool,
 ) -> Vec<DetectedBrowser> {
-    let key = discovery_cache_key(prefs);
+    let key = discovery_cache_key(prefs, home);
     if !force_refresh {
         if let Ok(cache) = browser_discovery_cache().lock() {
             if let Some(entry) = cache.as_ref() {
@@ -684,9 +721,8 @@ pub fn detect_supported_browsers(
     let mut seen_paths = HashSet::new();
 
     // 1. Custom browser override (env or persisted preference), strictly validated.
-    let custom_raw = std::env::var("OPENCLI_BROWSER_PATH")
-        .ok()
-        .or_else(|| std::env::var("OPENCLI_CHROME_PATH").ok())
+    let custom_raw = non_empty_env_var("OPENCLI_BROWSER_PATH")
+        .or_else(|| non_empty_env_var("OPENCLI_CHROME_PATH"))
         .or_else(|| prefs.custom_browser_path.clone());
     if let Some(raw) = custom_raw {
         if let Ok(validated) = validate_custom_browser_path(&raw) {
