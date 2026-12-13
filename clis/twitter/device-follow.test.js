@@ -182,6 +182,18 @@ describe('twitter device-follow', () => {
         expect(parsed.rows).toHaveLength(1);
     });
 
+    it('does not hide malformed cursor operations or discard a tweet alongside one', () => {
+        const withTweet = entry('1');
+        withTweet.content.operation = { cursor: { cursorType: 'Bottom', value: 'opaque' } };
+        const parsed = parseDeviceFollow(payload(
+            { '1': tweet('1', 'u1') },
+            { u1: user('u1', 'alice') },
+            [{ content: { operation: { cursor: {} } } }, withTweet],
+        ), new Set());
+        expect(parsed.malformedEntries).toBe(1);
+        expect(parsed.rows).toHaveLength(1);
+    });
+
     it('parseDeviceFollow tracks non-empty entries without tweet identity as parser drift', () => {
         const parsed = parseDeviceFollow(payload({}, {}, [nonTweetEntry()]), new Set());
         expect(parsed).toMatchObject({
