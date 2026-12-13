@@ -473,14 +473,6 @@
   },
   {
     "rule": "silent-clamp",
-    "command": "sinablog/search",
-    "file": "clis/sinablog/search.js",
-    "line": 51,
-    "text": "func: async (args) => searchSinaBlog(args.keyword, Math.max(1, Math.min(Number(args.limit) || 20, 50))),",
-    "occurrence": 0
-  },
-  {
-    "rule": "silent-clamp",
     "command": "sinafinance/news",
     "file": "clis/sinafinance/news.js",
     "line": 39,
@@ -581,14 +573,6 @@
     "file": "clis/stackoverflow/read.js",
     "line": 125,
     "text": "const pageSize = Math.min(SE_MAX_PAGE_SIZE, answers.length * commentsLimit);",
-    "occurrence": 0
-  },
-  {
-    "rule": "silent-clamp",
-    "command": "substack/search",
-    "file": "clis/substack/search.js",
-    "line": 74,
-    "text": "const limit = Math.max(1, Math.min(Number(args.limit) || 20, 50));",
     "occurrence": 0
   },
   {
