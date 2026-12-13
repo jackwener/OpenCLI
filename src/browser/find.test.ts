@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { JSDOM } from 'jsdom';
 import { resolveTargetJs } from './target-resolver.js';
-import { buildFindJs, buildSemanticFindJs, isFindError, type FindError, type FindResult } from './find.js';
+import { buildFindJs, buildSemanticFindJs, buildSemanticLocatorWaitJs, isFindError, type FindError, type FindResult } from './find.js';
 
 describe('isFindError', () => {
   it('narrows { error: ... } as FindError', () => {
@@ -57,6 +57,32 @@ describe('buildSemanticFindJs', () => {
         { nth: 0, ref: 1, tag: 'input', role: 'textbox' },
       ],
     });
+  });
+
+  it('locator wait returns a center rect for an already-visible unique match', async () => {
+    const js = buildSemanticLocatorWaitJs({ role: 'button', name: 'Save', timeoutMs: 400 });
+    const dom = new JSDOM('<button aria-label="Save now">Save</button>', { runScripts: 'outside-only', pretendToBeVisual: true });
+    pages.push(dom);
+    Object.defineProperty(dom.window.HTMLElement.prototype, 'getBoundingClientRect', {
+      value() { return { x: 10, y: 20, width: 80, height: 20, top: 20, left: 10, bottom: 40, right: 90, toJSON() { return this; } }; },
+    });
+    const result = await (dom.window as unknown as { eval: (code: string) => Promise<unknown> }).eval(js) as {
+      matches_n: number;
+      rect: { x: number; y: number };
+      ref: number;
+    };
+    expect(result.matches_n).toBe(1);
+    expect(result.rect).toMatchObject({ x: 50, y: 30 });
+    expect(result.ref).toBe(1);
+  });
+
+  it('locator wait times out when nothing matches', async () => {
+    const js = buildSemanticLocatorWaitJs({ role: 'button', name: 'Missing', timeoutMs: 250 });
+    const dom = new JSDOM('<p>empty</p>', { runScripts: 'outside-only', pretendToBeVisual: true });
+    pages.push(dom);
+    const result = await (dom.window as unknown as { eval: (code: string) => Promise<unknown> }).eval(js);
+    expect(isFindError(result)).toBe(true);
+    expect((result as FindError).error.code).toBe('locator_timeout');
   });
 });
 

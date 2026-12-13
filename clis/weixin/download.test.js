@@ -222,13 +222,13 @@ describe('weixin untitled article download', () => {
         output = undefined;
     });
 
-    async function downloadFixture({ slug = 'untitled-post', title = '', createTime = '2026-11-09 18:08:10', body = '<p>Untitled body</p>' } = {}) {
+    async function downloadFixture({ slug = 'untitled-post', title = '', publishTime = '11月9日', createTime = '2026-11-09 18:08:10', body = '<p>Untitled body</p>' } = {}) {
         output ??= fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-weixin-'));
         const dom = new JSDOM(`<html><body>
             <script>var create_time = "${createTime}";</script>
             <h1 id="activity-name">${title}</h1>
             <span id="js_name">Test account</span>
-            <span id="publish_time">11月9日</span>
+            <span id="publish_time">${publishTime}</span>
             ${body ? `<div id="js_content">${body}</div>` : ''}
         </body></html>`, { runScripts: 'outside-only' });
         const page = createWeixinPage(null);
@@ -274,6 +274,13 @@ describe('weixin untitled article download', () => {
         expect(first.status).toBe('success');
         expect(first.title).toMatch(/^Untitled_[a-f0-9]{12}$/);
         expect(first.saved).toBe(second.saved);
+    });
+
+    it('keeps the same path across shared links and changing date labels', async () => {
+        const first = await downloadFixture({ publishTime: '昨天 18:08', slug: 'same?scene=1#wechat_redirect' });
+        const second = await downloadFixture({ publishTime: '2026年11月9日 18:08', slug: 'same' });
+        expect(first.title).toMatch(/^2026-11-09_18-08_[a-f0-9]{12}$/);
+        expect(second.saved).toBe(first.saved);
     });
 
     it('treats a whitespace-only title as untitled', async () => {
