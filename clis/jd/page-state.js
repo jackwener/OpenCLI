@@ -46,10 +46,30 @@ export function jdGateError(gate, label) {
         return new AuthRequiredError('jd.com', `${label} was redirected to the JD login page (${describeLocation(gate.href)})`, 'Run `opencli jd login` (or log in to https://www.jd.com in the browser), then retry.');
     }
     if (gate?.isRateLimited) {
-        return new CliError('RATE_LIMITED', `${label} was rate-limited by JD (${describeLocation(gate.href)})`, 'Wait a moment before retrying JD search.');
+        return new CliError('RATE_LIMITED', `${label} was rate-limited by JD (${describeLocation(gate.href)})`, 'Wait a moment before retrying the JD command.');
     }
     if (gate?.hasSecurityChallenge) {
         return new CliError('SECURITY_BLOCK', `${label} is showing a JD security verification page (${describeLocation(gate.href)})`, 'Open the page in your browser, complete JD verification, then retry.');
     }
     return null;
+}
+
+// `gate` is detectJdGate()'s result, passed in because this function is
+// serialized into the page and cannot reach module imports there.
+export function detectJdPageState(expectedSku, gate) {
+    const { href, title, isLoginPage, isRateLimited, hasSecurityChallenge } = gate;
+    const hasProductMarker = Boolean(document.querySelector('.product-title, .sku-title, #spec-list, #J-detail, #SPXQ-title, [class*="_gallery_"]'));
+    const looksBlocked = isLoginPage || hasSecurityChallenge || isRateLimited;
+    const onExpectedItemUrl = href.split(/[?#]/, 1)[0] === `https://item.jd.com/${expectedSku}.html`;
+    return {
+        href: href.split(/[?#]/, 1)[0],
+        title,
+        isProductPage: hasProductMarker && onExpectedItemUrl && !looksBlocked,
+        hasProductMarker,
+        onExpectedItemUrl,
+        looksBlocked,
+        isLoginPage,
+        isRateLimited,
+        hasSecurityChallenge,
+    };
 }

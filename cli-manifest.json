@@ -17952,7 +17952,9 @@
       "shop",
       "specs",
       "mainImages",
-      "detailImages"
+      "detailImages",
+      "totalImages",
+      "pageState"
     ],
     "type": "js",
     "modulePath": "jd/item.js",

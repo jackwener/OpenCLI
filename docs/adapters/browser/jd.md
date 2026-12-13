@@ -12,7 +12,11 @@
 Use the `sku` from search as the argument to `jd item`. Search returns `EMPTY_RESULT`
 only when JD explicitly reports no matches. A page that still has no readable
 cards after one retry returns `COMMAND_EXEC`. Login, verification and rate
-limits stop the search immediately with `AUTH_REQUIRED`, `SECURITY_BLOCK` or `RATE_LIMITED`.
+limits stop both commands with `AUTH_REQUIRED`, `SECURITY_BLOCK` or `RATE_LIMITED`.
+
+`jd item --images 0` skips image scrolling and detail requests. The existing
+`totalImages` and `pageState` fields are also available in table output. The
+reported page URL excludes the query string and fragment.
 
 ## Usage Examples
 
