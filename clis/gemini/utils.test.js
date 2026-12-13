@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { JSDOM } from 'jsdom';
 import { CommandExecutionError } from '@jackwener/opencli/errors';
-import { __test__, collectGeminiTranscriptAdditions, getGeminiConversationList, getGeminiPageState, getGeminiVisibleTurns, pickGeminiDeepResearchExportUrl, readGeminiSnapshot, sanitizeGeminiResponseText, selectGeminiModel, selectGeminiThinking, sendGeminiMessage, } from './utils.js';
+import { __test__, collectGeminiTranscriptAdditions, getGeminiConversationList, getGeminiPageState, getGeminiVisibleTurns, openGeminiToolsMenu, pickGeminiDeepResearchExportUrl, readGeminiSnapshot, sanitizeGeminiResponseText, selectGeminiModel, selectGeminiThinking, sendGeminiMessage, } from './utils.js';
 function createPageMock() {
     return {
         goto: vi.fn().mockResolvedValue(undefined),
@@ -181,6 +181,61 @@ describe('gemini turn normalization', () => {
         ]);
     });
 });
+describe('gemini submit button selection', () => {
+    function runSubmitScript(labels) {
+        const buttons = labels.map((label) => `<button aria-label="${label}">${label}</button>`).join('');
+        const dom = new JSDOM(`<!doctype html><body><form><div class="ql-editor" contenteditable="true" role="textbox"></div>${buttons}</form></body>`, {
+            pretendToBeVisual: true,
+            runScripts: 'outside-only',
+        });
+        const { window } = dom;
+        // jsdom has no layout: the composer spans the row and every button sits at its right edge.
+        Object.defineProperty(window.HTMLElement.prototype, 'getBoundingClientRect', {
+            configurable: true,
+            value() {
+                return this.classList.contains('ql-editor')
+                    ? { width: 600, height: 40, top: 0, left: 0, right: 600, bottom: 40 }
+                    : { width: 40, height: 40, top: 0, left: 560, right: 600, bottom: 40 };
+            },
+        });
+        const clicked = [];
+        window.document.querySelectorAll('button').forEach((button) => {
+            button.addEventListener('click', () => clicked.push(button.getAttribute('aria-label')));
+        });
+        const method = window.eval(__test__.submitComposerScript());
+        return { method, clicked };
+    }
+    it('clicks the Spanish send button instead of the dictation button', () => {
+        expect(runSubmitScript(['Dictar', 'Enviar mensaje'])).toEqual({ method: 'button', clicked: ['Enviar mensaje'] });
+    });
+    it('clicks the English send button instead of the dictation button', () => {
+        expect(runSubmitScript(['Dictate', 'Send message'])).toEqual({ method: 'button', clicked: ['Send message'] });
+    });
+    it('does not click a Spanish tools or microphone button when no send button is present', () => {
+        expect(runSubmitScript(['Herramientas', 'Micrófono'])).toEqual({ method: 'enter', clicked: [] });
+    });
+});
+describe('gemini tools menu selection', () => {
+    it('opens the Korean upload and tools menu', async () => {
+        const dom = new JSDOM('<button aria-label="업로드 및 도구" aria-haspopup="menu" style="opacity: 1"></button>', {
+            url: 'https://gemini.google.com/app?hl=ko',
+            runScripts: 'outside-only',
+        });
+        const button = dom.window.document.querySelector('button');
+        vi.spyOn(button, 'getBoundingClientRect').mockReturnValue({ width: 40, height: 40 });
+        const clicked = vi.fn();
+        button.addEventListener('click', clicked);
+        const page = createPageMock();
+        page.evaluate.mockImplementation(async (script) => dom.window.eval(script));
+
+        try {
+            await expect(openGeminiToolsMenu(page)).resolves.toBe(true);
+            expect(clicked).toHaveBeenCalledOnce();
+        } finally {
+            dom.window.close();
+        }
+    });
+});
 describe('gemini evaluate result boundaries', () => {
     function runExpandRecentScript(buttonHtml) {
         const dom = new JSDOM(`<!doctype html><body>${buttonHtml}</body>`, {
@@ -217,6 +272,26 @@ describe('gemini evaluate result boundaries', () => {
         expect(runExpandRecentScript('<button aria-label="Recents" aria-expanded="false">Recents</button>')).toEqual({
             changed: true,
             clicks: 1,
+        });
+    });
+    it('finds the sidebar and chats toggles by data-test-id when labels are localized', () => {
+        expect(runExpandRecentScript('<button data-test-id="side-nav-sparkle-button" aria-expanded="false" aria-label="기본 메뉴"></button>')).toEqual({
+            changed: true,
+            clicks: 1,
+        });
+        expect(runExpandRecentScript('<div data-test-id="chats-expandable-section"><button data-test-id="expandable-section-toggle" aria-expanded="false">채팅</button></div>')).toEqual({
+            changed: true,
+            clicks: 1,
+        });
+        expect(runExpandRecentScript('<div data-test-id="chats-expandable-section"><button data-test-id="expandable-section-toggle" aria-expanded="true">채팅</button></div>')).toEqual({
+            changed: false,
+            clicks: 0,
+        });
+    });
+    it('trusts an expanded sidebar over a stale open label', () => {
+        expect(runExpandRecentScript('<button data-test-id="side-nav-sparkle-button" aria-expanded="true" aria-label="Open sidebar"></button>')).toEqual({
+            changed: false,
+            clicks: 0,
         });
     });
     it('unwraps Browser Bridge envelopes for conversation lists', async () => {
@@ -614,5 +689,35 @@ describe('Gemini model/thinking selection Browser Bridge envelopes', () => {
             .mockResolvedValueOnce('2.5-pro');
 
         await expect(selectGeminiModel(page, '2.5-flash')).rejects.toBeInstanceOf(CommandExecutionError);
+    });
+});
+describe('gemini Spanish UI reply handling', () => {
+    function readSnapshot(html) {
+        const dom = new JSDOM(`<!doctype html><body><main>${html}</main><div class="ql-editor" contenteditable="true" role="textbox"></div></body>`, {
+            pretendToBeVisual: true,
+            runScripts: 'outside-only',
+        });
+        const { window } = dom;
+        Object.defineProperty(window.HTMLElement.prototype, 'getBoundingClientRect', {
+            configurable: true,
+            value: () => ({ width: 100, height: 24, top: 0, left: 0, right: 100, bottom: 24 }),
+        });
+        return window.eval(__test__.readGeminiSnapshotScript());
+    }
+    it('detects the Spanish stop button as generating', () => {
+        expect(readSnapshot('<button aria-label="Detener respuesta">Detener respuesta</button>').isGenerating).toBe(true);
+        expect(readSnapshot('<button aria-label="Stop response">Stop response</button>').isGenerating).toBe(true);
+        expect(readSnapshot('<button aria-label="Enviar mensaje">Enviar mensaje</button>').isGenerating).toBe(false);
+    });
+    it('drops the Spanish disclaimer footer from replies', () => {
+        const footer = 'Gemini es una IA y puede cometer errores, incluso sobre personas. Tu privacidad y GeminiSe abre en una ventana nueva';
+        expect(sanitizeGeminiResponseText(`recibo["n"] = i\n${footer}`, 'otro prompt')).toBe('recibo["n"] = i');
+    });
+    it('drops the Spanish disclaimer footer from transcript lines', () => {
+        const dom = new JSDOM('<!doctype html><body><main>Hola\nGemini es una IA y puede cometer errores, incluso sobre personas.</main></body>', {
+            runScripts: 'outside-only',
+        });
+        const lines = dom.window.eval(`(${__test__.readGeminiSnapshotScript().trim()})`);
+        expect(lines.transcriptLines).toEqual(['Hola']);
     });
 });

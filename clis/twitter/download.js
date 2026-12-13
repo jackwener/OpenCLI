@@ -21,11 +21,13 @@ import {
     normalizeTwitterScreenName,
     extractMedia,
     parseTweetUrl,
+    buildTwitterArticleScopeSource,
 } from './shared.js';
 import { TWITTER_BEARER_TOKEN } from './utils.js';
 
 const USER_MEDIA_QUERY_ID = '9EovraBTXJYGSEQXZqlLmQ';
 const USER_BY_SCREEN_NAME_QUERY_ID = 'IGgvgiOx4QZndDHuD3x9TQ';
+const TWEET_DETAIL_QUERY_ID = 'nBS-WpgA6ZG0CyNHD517JQ';
 const MAX_PAGINATION_PAGES = 100;
 
 const USER_MEDIA_FEATURES = {
@@ -114,6 +116,91 @@ const USER_BY_SCREEN_NAME_OPERATION = {
     features: USER_BY_SCREEN_NAME_FEATURES,
     fieldToggles: USER_BY_SCREEN_NAME_FIELD_TOGGLES,
 };
+
+const TWEET_DETAIL_OPERATION = {
+    queryId: TWEET_DETAIL_QUERY_ID,
+    features: {
+        responsive_web_graphql_exclude_directive_enabled: true,
+        verified_phone_label_enabled: false,
+        creator_subscriptions_tweet_preview_api_enabled: true,
+        responsive_web_graphql_timeline_navigation_enabled: true,
+        responsive_web_graphql_skip_user_profile_image_extensions_enabled: false,
+        view_counts_everywhere_api_enabled: true,
+        longform_notetweets_consumption_enabled: true,
+        longform_notetweets_rich_text_read_enabled: true,
+        longform_notetweets_inline_media_enabled: true,
+        freedom_of_speech_not_reach_fetch_enabled: true,
+    },
+    fieldToggles: {
+        withArticleRichContentState: true,
+        withArticlePlainText: false,
+    },
+};
+
+function normalizeTweetDetailOperation(operation) {
+    if (typeof operation === 'string') {
+        return { queryId: operation, features: TWEET_DETAIL_OPERATION.features, fieldToggles: TWEET_DETAIL_OPERATION.fieldToggles };
+    }
+    return {
+        queryId: operation?.queryId || TWEET_DETAIL_QUERY_ID,
+        features: operation?.features || TWEET_DETAIL_OPERATION.features,
+        fieldToggles: operation?.fieldToggles || TWEET_DETAIL_OPERATION.fieldToggles,
+    };
+}
+
+function buildTweetDetailUrl(operation, tweetId) {
+    const normalized = normalizeTweetDetailOperation(operation);
+    const vars = {
+        focalTweetId: tweetId,
+        referrer: 'tweet',
+        with_rux_injections: false,
+        includePromotedContent: false,
+        rankingMode: 'Recency',
+        withCommunity: true,
+        withQuickPromoteEligibilityTweetFields: true,
+        withBirdwatchNotes: true,
+        withVoice: true,
+    };
+    return appendGraphqlParams(`/i/api/graphql/${normalized.queryId}/TweetDetail`, vars, normalized);
+}
+
+function parseTweetDetailMedia(data, targetTweetId) {
+    const root = data?.data || data;
+    const candidates = [];
+    const pushResult = (r) => {
+        if (!r) return;
+        const tw = r.tweet || r;
+        if (tw?.rest_id) candidates.push(tw);
+    };
+    pushResult(root?.tweetResult?.result);
+    const instructions = root?.threaded_conversation_with_injections_v2?.instructions
+        || root?.tweetResult?.result?.timeline?.instructions
+        || [];
+    for (const inst of instructions) {
+        for (const entry of inst.entries || []) {
+            const c = entry.content;
+            pushResult(c?.itemContent?.tweet_results?.result);
+            for (const item of c?.items || []) {
+                pushResult(item?.item?.itemContent?.tweet_results?.result);
+            }
+        }
+    }
+    const focal = candidates.find((tw) => String(tw.rest_id) === String(targetTweetId));
+    if (!focal) return { found: false, items: [] };
+    let media = extractMedia(focal.legacy || {});
+    if (!media.has_media) {
+        const rtRaw = focal.legacy?.retweeted_status_result?.result;
+        const rtTw = rtRaw?.tweet || rtRaw;
+        if (rtTw?.legacy) {
+            media = extractMedia(rtTw.legacy);
+        }
+    }
+    const items = [];
+    for (const url of media.media_urls || []) {
+        items.push({ type: classifyMediaUrl(url), url, tweet_id: String(targetTweetId) });
+    }
+    return { found: true, items };
+}
 
 function requireLimit(value) {
     const limit = Number(value ?? 10);
@@ -421,38 +508,91 @@ async function downloadUserMedia(page, username, limit, output) {
     });
 }
 
+async function fetchSingleTweetMediaGraphql(page, target, ct0) {
+    const operation = await resolveTwitterOperationMetadata(page, 'TweetDetail', TWEET_DETAIL_OPERATION);
+    const headers = JSON.stringify({
+        'Authorization': `Bearer ${decodeURIComponent(TWITTER_BEARER_TOKEN)}`,
+        'X-Csrf-Token': ct0,
+        'X-Twitter-Auth-Type': 'OAuth2Session',
+        'X-Twitter-Active-User': 'yes',
+    });
+    const url = buildTweetDetailUrl(operation, target.id);
+    const raw = unwrapBrowserResult(await page.evaluate(`async () => {
+      try {
+        const r = await fetch(${JSON.stringify(url)}, { headers: ${headers}, credentials: 'include' });
+        if (!r.ok) return { ok: false, status: r.status };
+        return { ok: true, payload: await r.json() };
+      } catch (err) {
+        return { ok: false, error: err?.message ?? String(err) };
+      }
+    }`));
+    if (!raw || typeof raw !== 'object') return { found: false, items: [] };
+    if (raw.ok === false) {
+        if (raw.status === 401 || raw.status === 403) {
+            throw new AuthRequiredError('x.com', `Twitter TweetDetail request failed (HTTP ${raw.status})`);
+        }
+        if (raw.status === 429) {
+            throw new CliError('RATE_LIMITED', 'Twitter rate-limited TweetDetail (HTTP 429).', 'Wait before retrying.');
+        }
+        return { found: false, items: [] };
+    }
+    if (raw.ok !== true || !raw.payload) return { found: false, items: [] };
+    const data = normalizeTwitterGraphqlPayload(raw.payload);
+    return parseTweetDetailMedia(data, target.id);
+}
+
 async function downloadSingleTweet(page, tweetUrl, output) {
-    const target = parseTweetUrl(tweetUrl);
+    const target = parseTweetUrl(tweetUrl, { allowMediaSuffix: true });
     await page.goto(target.url);
-    await page.wait(3);
-    const items = unwrapBrowserResult(await page.evaluate(`
-      (() => {
-        const out = [];
-        document.querySelectorAll('img[src*="pbs.twimg.com/media"]').forEach(img => {
-          let src = img.src || '';
-          src = src.replace(/&name=\\w+$/, '&name=large');
-          if (!src.includes('&name=')) src = src + '&name=large';
-          out.push({ type: 'image', url: src });
-        });
-        document.querySelectorAll('video').forEach(video => {
-          const src = video.src || '';
-          if (src) out.push({ type: 'video', url: src });
-        });
-        document.querySelectorAll('[data-testid="videoPlayer"]').forEach(player => {
-          const tweetLink = player.closest('article')?.querySelector('a[href*="/status/"]');
-          const href = tweetLink?.getAttribute('href') || '';
-          if (href) out.push({ type: 'video-tweet', url: 'https://x.com' + href });
-        });
-        return out;
-      })()
-    `));
+    const cookies = await page.getCookies({ domain: 'x.com' });
+    const ct0 = cookies.find((c) => c.name === 'ct0')?.value || null;
+
+    let items = null;
+    if (ct0) {
+        const gql = await fetchSingleTweetMediaGraphql(page, target, ct0);
+        if (gql.found) {
+            items = gql.items;
+        }
+    }
+
+    if (items === null) {
+        await page.wait(3);
+        items = unwrapBrowserResult(await page.evaluate(`
+          (() => {
+            ${buildTwitterArticleScopeSource(target.id)}
+            const root = findTargetArticle() || document;
+            const out = [];
+            root.querySelectorAll('img[src*="pbs.twimg.com/media"]').forEach(img => {
+              let src = img.src || '';
+              if (/([?&])name=\\w+/.test(src)) {
+                src = src.replace(/([?&])name=\\w+/, '$1name=large');
+              } else if (src) {
+                src = src + (src.includes('?') ? '&name=large' : '?name=large');
+              }
+              if (src) out.push({ type: 'image', url: src });
+            });
+            let hasDirectVideo = false;
+            root.querySelectorAll('video').forEach(video => {
+              const src = video.currentSrc || video.src || video.querySelector('source')?.src || '';
+              if (src && !src.startsWith('blob:')) {
+                hasDirectVideo = true;
+                out.push({ type: 'video', url: src });
+              }
+            });
+            if (!hasDirectVideo && root.querySelector('[data-testid="videoPlayer"], [data-testid="videoComponent"]')) {
+              out.push({ type: 'video-tweet', url: ${JSON.stringify(target.url)} });
+            }
+            return out;
+          })()
+        `));
+    }
+
     if (!Array.isArray(items)) {
         throw new CommandExecutionError('Twitter tweet media extraction returned malformed payload');
     }
     if (items.length === 0) {
         throw new EmptyResultError(`twitter download ${target.id}`, 'No media found in the tweet');
     }
-    const cookies = await page.getCookies({ domain: 'x.com' });
     const seen = new Set();
     const unique = items.filter((m) => {
         if (seen.has(m.url)) return false;
@@ -474,6 +614,8 @@ async function downloadSingleTweet(page, tweetUrl, output) {
 export const __test__ = {
     buildUserMediaUrl,
     buildUserByScreenNameUrl,
+    buildTweetDetailUrl,
+    parseTweetDetailMedia,
     parseUserMedia,
     classifyMediaUrl,
     requireLimit,
