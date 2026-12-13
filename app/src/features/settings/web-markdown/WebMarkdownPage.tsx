@@ -44,6 +44,28 @@ import {
 
 type T = (key: TranslationKey) => string;
 
+const DOMPURIFY_CONFIG = {
+  USE_PROFILES: { html: true },
+  FORBID_TAGS: ['style', 'form', 'input', 'button', 'textarea', 'select', 'iframe', 'object', 'embed'],
+  FORBID_ATTR: ['style'],
+  ALLOW_DATA_ATTR: false,
+};
+
+function sanitizeMarkdownHtml(rawHtml: string): string {
+  const clean = DOMPurify.sanitize(rawHtml, DOMPURIFY_CONFIG);
+  // Enforce privacy & lazy loading on external images without relying on global DOMPurify hooks.
+  const parser = new DOMParser();
+  const doc = parser.parseFromString(clean, 'text/html');
+  for (const img of doc.querySelectorAll('img')) {
+    img.setAttribute('referrerpolicy', 'no-referrer');
+    img.setAttribute('loading', 'lazy');
+  }
+  for (const anchor of doc.querySelectorAll('a[href]')) {
+    anchor.setAttribute('rel', 'noopener noreferrer');
+  }
+  return doc.body.innerHTML;
+}
+
 export function WebMarkdownPage({ t }: { t: T }) {
   const [url, setUrl] = useState('');
   const [advancedOpen, setAdvancedOpen] = useState(false);
@@ -62,6 +84,17 @@ export function WebMarkdownPage({ t }: { t: T }) {
 
   const activeRunIdRef = useRef<string | null>(null);
 
+  // Cancel any in-flight conversion when unmounting so Rust's 2-slot limit is never leaked.
+  useEffect(() => {
+    return () => {
+      const activeRunId = activeRunIdRef.current;
+      if (activeRunId) {
+        activeRunIdRef.current = null;
+        void tauri.webMarkdownCancel(activeRunId).catch(() => {});
+      }
+    };
+  }, []);
+
   // Debounced Markdown -> sanitized HTML rendering so streaming chunks stay snappy.
   useEffect(() => {
     if (!output) {
@@ -75,7 +108,7 @@ export function WebMarkdownPage({ t }: { t: T }) {
           try {
             const raw = await marked.parse(output, { async: true });
             if (!cancelled) {
-              setRenderedHtml(DOMPurify.sanitize(raw, { USE_PROFILES: { html: true } }));
+              setRenderedHtml(sanitizeMarkdownHtml(raw));
             }
           } catch {
             // Keep prior render on partial markdown chunk
@@ -122,7 +155,7 @@ export function WebMarkdownPage({ t }: { t: T }) {
     const parsedWait = waitSec.trim() ? Number(waitSec.trim()) : undefined;
     const wait =
       parsedWait !== undefined && Number.isFinite(parsedWait) && parsedWait >= 0
-        ? parsedWait
+        ? Math.min(60, Math.round(parsedWait))
         : undefined;
 
     setOutput('');
@@ -250,7 +283,7 @@ export function WebMarkdownPage({ t }: { t: T }) {
                     type="number"
                     min={0}
                     max={60}
-                    step={0.5}
+                    step={1}
                     value={waitSec}
                     disabled={running}
                     onChange={(e) => setWaitSec(e.target.value)}
@@ -342,6 +375,17 @@ export function WebMarkdownPage({ t }: { t: T }) {
               <ScrollArea className="h-[460px]">
                 <div
                   className="oc-md-preview p-5 selectable"
+                  onClick={(event) => {
+                    const anchor = (event.target as HTMLElement | null)?.closest('a[href]');
+                    if (!anchor) return;
+                    event.preventDefault();
+                    const href = anchor.getAttribute('href')?.trim() ?? '';
+                    if (/^https?:\/\//i.test(href)) {
+                      void tauri
+                        .openExternalUrl(href)
+                        .catch((err) => toast.error(formatError(err)));
+                    }
+                  }}
                   dangerouslySetInnerHTML={{ __html: renderedHtml }}
                 />
               </ScrollArea>

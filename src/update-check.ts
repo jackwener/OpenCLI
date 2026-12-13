@@ -103,10 +103,14 @@ function isCI(): boolean {
  * OpenCLIApp's built-in updater instead.
  */
 export function isAppManagedRuntime(env: NodeJS.ProcessEnv = process.env): boolean {
-  return Boolean(
-    (env.OPENCLI_MANAGED_BY_APP && env.OPENCLI_MANAGED_BY_APP !== '0' && env.OPENCLI_MANAGED_BY_APP !== 'false') ||
-    env.BROWSERBRIDGE_APP_ENDPOINT,
-  );
+  const explicit = env.OPENCLI_MANAGED_BY_APP?.trim().toLowerCase();
+  if (explicit) {
+    if (explicit === '0' || explicit === 'false' || explicit === 'no' || explicit === 'off') {
+      return false;
+    }
+    return true;
+  }
+  return Boolean(env.BROWSERBRIDGE_APP_ENDPOINT?.trim());
 }
 
 interface NoticeInputs {

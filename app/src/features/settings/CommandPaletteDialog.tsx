@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ClipboardCopy,
   EyeOff,
@@ -67,6 +67,7 @@ export function CommandPaletteDialog({
 }) {
   const [query, setQuery] = useState('');
   const [activeIndex, setActiveIndex] = useState(0);
+  const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
 
   useEffect(() => {
     if (open) {
@@ -210,21 +211,9 @@ export function CommandPaletteDialog({
       },
     ];
 
-    const cmdItems: PaletteItem[] = commands.slice(0, 200).map((cmd) => ({
-      id: `cmd:${cmd.site}/${cmd.name}`,
-      group: 'commands',
-      title: `opencli ${cmd.site} ${cmd.name}`,
-      subtitle: cmd.description,
-      keywords: `${cmd.site} ${cmd.name} ${cmd.domain ?? ''} ${cmd.description ?? ''}`,
-      site: cmd.site,
-      onSelect: () => onSelectCommand(cmd),
-    }));
-
-    return [...pages, ...actions, ...cmdItems];
+    return [...pages, ...actions];
   }, [
-    commands,
     onNavigate,
-    onSelectCommand,
     onRefreshStatus,
     onEnsureDaemon,
     onCopyDiagnostics,
@@ -238,20 +227,43 @@ export function CommandPaletteDialog({
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
     if (!q) {
-      return allItems.filter((item) => item.group !== 'commands').slice(0, 15);
+      return allItems.slice(0, 15);
     }
     const tokens = q.split(/\s+/).filter(Boolean);
-    return allItems
-      .filter((item) => {
-        const hay = `${item.title} ${item.subtitle ?? ''} ${item.keywords}`.toLowerCase();
-        return tokens.every((tok) => hay.includes(tok));
-      })
-      .slice(0, 30);
-  }, [allItems, query]);
+    const matches: PaletteItem[] = [];
+    for (const item of allItems) {
+      const hay = `${item.title} ${item.subtitle ?? ''} ${item.keywords}`.toLowerCase();
+      if (tokens.every((tok) => hay.includes(tok))) {
+        matches.push(item);
+        if (matches.length >= 30) return matches;
+      }
+    }
+    // Search across ALL OpenCLI commands before slicing so none are dropped.
+    for (const cmd of commands) {
+      const hay = `${cmd.site} ${cmd.name} ${cmd.domain ?? ''} ${cmd.description ?? ''}`.toLowerCase();
+      if (tokens.every((tok) => hay.includes(tok))) {
+        matches.push({
+          id: `cmd:${cmd.site}/${cmd.name}`,
+          group: 'commands',
+          title: `opencli ${cmd.site} ${cmd.name}`,
+          subtitle: cmd.description,
+          keywords: hay,
+          site: cmd.site,
+          onSelect: () => onSelectCommand(cmd),
+        });
+        if (matches.length >= 30) break;
+      }
+    }
+    return matches;
+  }, [allItems, commands, onSelectCommand, query]);
 
   useEffect(() => {
     setActiveIndex(0);
   }, [query]);
+
+  useEffect(() => {
+    itemRefs.current[activeIndex]?.scrollIntoView({ block: 'nearest' });
+  }, [activeIndex]);
 
   function runItem(item: PaletteItem | undefined) {
     if (!item) return;
@@ -322,6 +334,9 @@ export function CommandPaletteDialog({
                         return (
                           <button
                             key={item.id}
+                            ref={(el) => {
+                              itemRefs.current[globalIdx] = el;
+                            }}
                             type="button"
                             onMouseEnter={() => setActiveIndex(globalIdx)}
                             onClick={() => runItem(item)}

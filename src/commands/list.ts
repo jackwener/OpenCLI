@@ -27,6 +27,7 @@ export function serializeAdapterCatalog(adapters: Iterable<CliCommand>, siteFilt
       ...(cmd.aliases?.length ? { aliases: cmd.aliases } : {}),
       description: cmd.description ?? '',
       access: cmd.access,
+      ...(cmd.example ? { example: cmd.example } : {}),
       ...(cmd.domain ? { domain: cmd.domain } : {}),
       strategy: (cmd.strategy ?? 'public').toString().toLowerCase(),
       browser: cmd.browser ?? true,
@@ -40,7 +41,10 @@ export function serializeAdapterCatalog(adapters: Iterable<CliCommand>, siteFilt
         help: arg.help ?? '',
         ...(arg.choices ? { choices: arg.choices } : {}),
       })),
+      ...(cmd.columns?.length ? { columns: cmd.columns } : {}),
       ...(cmd.defaultFormat ? { defaultFormat: cmd.defaultFormat } : {}),
+      ...(cmd.siteSession ? { siteSession: cmd.siteSession } : {}),
+      ...(cmd.defaultWindowMode ? { defaultWindowMode: cmd.defaultWindowMode } : {}),
       origin: cmd.origin ?? 'builtin',
     }));
 }
@@ -53,8 +57,14 @@ export function registerListCommand(program: Command): void {
     .option('--limit <n>', 'Maximum results (1–100)', integer, 25)
     .option('--offset <n>', 'Start offset from the previous result', integer, 0)
     .option('-f, --format <fmt>', 'json, table, yaml, md, csv', normalizeOutputFormat, 'json')
-    .action((query, opts) => {
+    .action((query, opts, cmdObj: Command) => {
       if (opts.catalog) {
+        if (cmdObj.getOptionValueSource('limit') === 'cli' || cmdObj.getOptionValueSource('offset') === 'cli') {
+          throw new InvalidArgumentError('--catalog emits the complete adapter catalog and cannot be combined with --limit or --offset.');
+        }
+        if (opts.format !== 'json' && opts.format !== 'yaml') {
+          throw new InvalidArgumentError('--catalog only supports structured formats: json, yaml.');
+        }
         const entries = serializeAdapterCatalog(getRegistry().values(), opts.site, query);
         render(entries, { fmt: opts.format, fmtExplicit: true });
         return;

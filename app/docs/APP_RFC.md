@@ -424,7 +424,7 @@ Shim IPC must not be a remotely reachable unauthenticated port.
 Minimum:
 
 - Use a same-user Unix socket with filesystem permissions for macOS app/shim IPC.
-- On Windows, bind only `127.0.0.1` in the BrowserBridge reserved port range and discover the port through the per-user support directory.
+- On Windows, bind only `127.0.0.1` in the reserved port range (`19826..19835`), discover the port via `%LOCALAPPDATA%\BrowserBridge\server-port`, and require a per-launch 256-bit CSPRNG auth token (`%LOCALAPPDATA%\BrowserBridge\server-token`) on every protocol request.
 - Keep the existing OpenCLI daemon on its existing local port until app-level daemon unification is designed.
 - Extension connection uses a separate pairing token/protocol.
 - Diagnostics redact secrets.

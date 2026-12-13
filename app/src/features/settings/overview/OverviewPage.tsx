@@ -72,7 +72,7 @@ export function OverviewPage({ t }: { t: T }) {
     setInstallingCli(true);
     try {
       const result = await tauri.installCliShim(false);
-      if (result.kind === 'takeoverRequired') {
+      if (result.kind === 'takeoverConfirmationRequired') {
         setTakeoverOpen(true);
         return;
       }
@@ -85,13 +85,13 @@ export function OverviewPage({ t }: { t: T }) {
     }
   }
 
-  async function handleEnsureDaemon() {
+  async function handleEnsureDaemon(forceRestart = false) {
     setStartingDaemon(true);
     try {
-      const bridge = await tauri.ensureOpencliDaemon();
+      const bridge = await tauri.ensureOpencliDaemon(forceRestart);
       await refresh({ force: false });
       if (bridge.daemonRunning) {
-        toast.success(t('daemonStarted'));
+        toast.success(forceRestart ? t('daemonRestarted') : t('daemonStarted'));
       } else {
         toast.error(bridge.daemonStartError || t('daemonStartFailed'));
       }
@@ -188,7 +188,7 @@ export function OverviewPage({ t }: { t: T }) {
               <Button
                 size="sm"
                 loading={startingDaemon}
-                onClick={() => void handleEnsureDaemon()}
+                onClick={() => void handleEnsureDaemon(false)}
               >
                 {!startingDaemon && <Play className="size-3.5" />}
                 {startingDaemon ? t('startingDaemon') : t('startDaemon')}
@@ -323,7 +323,7 @@ export function OverviewPage({ t }: { t: T }) {
           />
           {status?.cli.duplicatePaths && status.cli.duplicatePaths.length > 0 && (
             <Alert variant="warning" className="mt-2">
-              <div className="font-medium">Other opencli binaries on PATH</div>
+              <div className="font-medium">{t('cliDuplicatesHeading')}</div>
               <div className="mt-1 space-y-0.5 font-mono text-[11px] text-muted-foreground break-all">
                 {status.cli.duplicatePaths.map((p) => (
                   <div key={p}>{p}</div>
@@ -354,7 +354,7 @@ export function OverviewPage({ t }: { t: T }) {
               variant={readiness.daemonRunning ? 'outline' : 'default'}
               size="sm"
               loading={startingDaemon}
-              onClick={() => void handleEnsureDaemon()}
+              onClick={() => void handleEnsureDaemon(readiness.daemonRunning)}
             >
               {!startingDaemon &&
                 (readiness.daemonRunning ? (

@@ -56,7 +56,9 @@ export function CliTakeoverDialog({
         <DialogBody className="space-y-2.5 text-xs">
           {status?.cli.activePath && (
             <div className="rounded-lg border border-border/80 bg-muted/45 px-3 py-2 space-y-1">
-              <div className="text-[11px] font-medium text-muted-foreground">Active CLI</div>
+              <div className="text-[11px] font-medium text-muted-foreground">
+                {t('cliActiveLabel')}
+              </div>
               <code className="block break-all font-mono text-[11.5px] text-foreground">
                 {status.cli.activePath}
               </code>
@@ -64,7 +66,9 @@ export function CliTakeoverDialog({
           )}
           {status?.cli.backupDir && (
             <div className="rounded-lg border border-border/80 bg-muted/45 px-3 py-2 space-y-1">
-              <div className="text-[11px] font-medium text-muted-foreground">Backup directory</div>
+              <div className="text-[11px] font-medium text-muted-foreground">
+                {t('cliBackupDirLabel')}
+              </div>
               <code className="block break-all font-mono text-[11.5px] text-foreground">
                 {status.cli.backupDir}
               </code>

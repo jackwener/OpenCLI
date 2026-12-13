@@ -1,54 +1,77 @@
+import { Command } from 'commander';
 import { describe, expect, it } from 'vitest';
-import { serializeAdapterCatalog } from './list.js';
-import { Strategy, type CliCommand } from '../registry.js';
+import { registerListCommand, serializeAdapterCatalog } from './list.js';
+import {
+  snapshotCanonicalCommands,
+  stampDiscoveredOrigins,
+  Strategy,
+  type CliCommand,
+} from '../registry.js';
 
 describe('serializeAdapterCatalog', () => {
-  it('serializes builtin, user, override, and plugin adapters with args and origin', () => {
-    const commands: CliCommand[] = [
-      {
-        site: 'wttr',
-        name: 'current',
-        description: 'Local override weather',
-        access: 'read',
-        browser: false,
-        strategy: Strategy.PUBLIC,
-        origin: 'override',
-        args: [
-          { name: 'city', type: 'str', positional: true, required: true, help: 'City name' },
-        ],
-      },
-      {
-        site: 'privateprobe',
-        name: 'ping',
-        description: 'Custom private adapter',
-        access: 'write',
-        browser: true,
-        domain: 'example.com',
-        strategy: Strategy.COOKIE,
-        origin: 'user',
-        args: [
-          { name: 'count', type: 'int', default: 1, help: 'Ping count' },
-        ],
-      },
-    ];
-
-    const result = serializeAdapterCatalog(commands);
-    expect(result).toHaveLength(2);
-    expect(result[0]).toMatchObject({
-      site: 'privateprobe',
-      name: 'ping',
-      access: 'write',
-      browser: true,
-      origin: 'user',
-      args: [{ name: 'count', type: 'int', default: 1, required: false, help: 'Ping count' }],
-    });
-    expect(result[1]).toMatchObject({
-      site: 'wttr',
-      name: 'current',
+  it('serializes builtin, user, override, and plugin adapters with args, example, and origin', () => {
+    const builtinCmd: CliCommand = {
+      site: 'hackernews',
+      name: 'top',
+      description: 'Top stories',
       access: 'read',
       browser: false,
+      example: 'opencli hackernews top --limit 10',
+      strategy: Strategy.PUBLIC,
+      origin: 'builtin',
+      args: [{ name: 'limit', type: 'int', default: 10, help: 'Story count' }],
+    };
+    const overrideCmd: CliCommand = {
+      site: 'wttr',
+      name: 'current',
+      aliases: ['now'],
+      description: 'Local override weather',
+      access: 'read',
+      browser: false,
+      example: 'opencli wttr current Tokyo',
+      strategy: Strategy.PUBLIC,
       origin: 'override',
       args: [{ name: 'city', type: 'str', positional: true, required: true, help: 'City name' }],
+    };
+    const userCmd: CliCommand = {
+      site: 'privateprobe',
+      name: 'ping',
+      description: 'Custom private adapter',
+      access: 'write',
+      browser: true,
+      domain: 'example.com',
+      strategy: Strategy.COOKIE,
+      origin: 'user',
+      args: [{ name: 'count', type: 'int', default: 1, help: 'Ping count' }],
+    };
+    const pluginCmd: CliCommand = {
+      site: 'acme',
+      name: 'tickets',
+      description: 'Plugin adapter',
+      access: 'read',
+      browser: false,
+      strategy: Strategy.PUBLIC,
+      origin: 'plugin',
+      args: [],
+    };
+
+    // Include duplicate alias reference to verify deduplication.
+    const result = serializeAdapterCatalog([overrideCmd, overrideCmd, userCmd, builtinCmd, pluginCmd]);
+    expect(result).toHaveLength(4);
+    expect(result.map(r => `${r.site}/${r.name}:${r.origin}`)).toEqual([
+      'acme/tickets:plugin',
+      'hackernews/top:builtin',
+      'privateprobe/ping:user',
+      'wttr/current:override',
+    ]);
+    expect(result[1]).toMatchObject({
+      example: 'opencli hackernews top --limit 10',
+      origin: 'builtin',
+    });
+    expect(result[3]).toMatchObject({
+      aliases: ['now'],
+      example: 'opencli wttr current Tokyo',
+      origin: 'override',
     });
   });
 
@@ -59,5 +82,101 @@ describe('serializeAdapterCatalog', () => {
     ];
     expect(serializeAdapterCatalog(commands, 'beta')).toHaveLength(1);
     expect(serializeAdapterCatalog(commands, undefined, 'first')).toHaveLength(1);
+  });
+});
+
+describe('stampDiscoveredOrigins', () => {
+  it('classifies canonical commands accurately even with added or colliding aliases', () => {
+    const registry = new Map<string, CliCommand>();
+
+    // Built-in phase: wttr/current and guazi/browse (with alias guazi/list)
+    const builtinWttr: CliCommand = {
+      site: 'wttr',
+      name: 'current',
+      description: 'Built-in wttr',
+      access: 'read',
+      browser: false,
+      args: [],
+    };
+    const builtinGuazi: CliCommand = {
+      site: 'guazi',
+      name: 'browse',
+      aliases: ['list'],
+      description: 'Built-in guazi',
+      access: 'read',
+      browser: false,
+      args: [],
+    };
+    registry.set('wttr/current', builtinWttr);
+    registry.set('guazi/browse', builtinGuazi);
+    registry.set('guazi/list', builtinGuazi);
+    stampDiscoveredOrigins(registry, new Map(), 'builtin');
+    const builtinCanonical = snapshotCanonicalCommands(registry);
+
+    // User phase:
+    // 1. Override wttr/current AND add brand-new alias wttr/now -> MUST stay 'override'
+    const overrideWttr: CliCommand = {
+      site: 'wttr',
+      name: 'current',
+      aliases: ['now'],
+      description: 'User override wttr',
+      access: 'read',
+      browser: false,
+      args: [],
+    };
+    registry.set('wttr/current', overrideWttr);
+    registry.set('wttr/now', overrideWttr);
+
+    // 2. Brand-new user command guazi/custom whose alias collides with built-in alias guazi/list -> MUST stay 'user'
+    const userGuazi: CliCommand = {
+      site: 'guazi',
+      name: 'custom',
+      aliases: ['list'],
+      description: 'Custom guazi command',
+      access: 'read',
+      browser: false,
+      args: [],
+    };
+    registry.set('guazi/custom', userGuazi);
+    registry.set('guazi/list', userGuazi);
+    stampDiscoveredOrigins(registry, builtinCanonical, 'user');
+
+    // Plugin phase
+    const beforePlugins = snapshotCanonicalCommands(registry);
+    const pluginCmd: CliCommand = {
+      site: 'acme',
+      name: 'search',
+      aliases: ['find'],
+      description: 'Plugin search',
+      access: 'read',
+      browser: false,
+      args: [],
+    };
+    registry.set('acme/search', pluginCmd);
+    registry.set('acme/find', pluginCmd);
+    stampDiscoveredOrigins(registry, beforePlugins, 'plugin');
+
+    expect(builtinGuazi.origin).toBe('builtin');
+    expect(overrideWttr.origin).toBe('override');
+    expect(userGuazi.origin).toBe('user');
+    expect(pluginCmd.origin).toBe('plugin');
+  });
+});
+
+describe('list --catalog argument validation', () => {
+  it('rejects --limit / --offset and tabular formats when --catalog is set', async () => {
+    const build = () => {
+      const program = new Command().exitOverride();
+      registerListCommand(program);
+      return program;
+    };
+
+    await expect(
+      build().parseAsync(['node', 'opencli', 'list', '--catalog', '--limit', '5']),
+    ).rejects.toThrow(/cannot be combined with --limit or --offset/);
+
+    await expect(
+      build().parseAsync(['node', 'opencli', 'list', '--catalog', '-f', 'table']),
+    ).rejects.toThrow(/only supports structured formats/);
   });
 });

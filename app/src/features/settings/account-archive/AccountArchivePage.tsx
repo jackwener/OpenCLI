@@ -45,7 +45,7 @@ export function AccountArchivePage({ language, t }: { language: Language; t: T }
     void loadAccounts();
   }, [loadAccounts]);
 
-  async function syncAccount(handle: string, limit = 200) {
+  async function syncAccount(handle: string, limit = 200): Promise<boolean> {
     setSyncingHandle(handle);
     try {
       const res = await tauri.accountArchiveSyncTwitter({ handle, limit });
@@ -57,8 +57,10 @@ export function AccountArchivePage({ language, t }: { language: Language; t: T }
       );
       setAddOpen(false);
       await loadAccounts();
+      return true;
     } catch (error) {
       toast.error(`${t('archiveSyncFailed')}: ${formatError(error)}`);
+      return false;
     } finally {
       setSyncingHandle(null);
     }

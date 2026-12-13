@@ -166,8 +166,9 @@
   }
 }
 
-/* Platform adaptations */
-:root[data-platform="windows"] [data-tauri-drag-region] {
+/* Platform adaptations — only hide the macOS titlebar drag strip on Windows,
+   never hide structural elements such as the sidebar brand header. */
+:root[data-platform="windows"] .oc-window-drag-bar {
   display: none;
 }
 
@@ -229,9 +230,23 @@
   animation: oc-caret-blink 1s steps(1) infinite;
 }
 
+@keyframes oc-progress-indeterminate {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(300%); }
+}
+
+.oc-progress-indeterminate[data-indeterminate] {
+  width: 34%;
+  animation: oc-progress-indeterminate 1.25s ease-in-out infinite;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .oc-terminal-running::after {
     animation: none;
+  }
+  .oc-progress-indeterminate[data-indeterminate] {
+    animation: none;
+    transform: translateX(100%);
   }
 }
 

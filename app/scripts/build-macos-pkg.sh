@@ -3,7 +3,6 @@ set -eu
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="OpenCLIApp"
-APP_PATH="${APP_PATH:-$ROOT/src-tauri/target/release/bundle/macos/${APP_NAME}.app}"
 VERSION="$(cd "$ROOT" && node -e "console.log(require('./package.json').version)")"
 IDENTIFIER="com.opencli.browserbridge"
 PKG_ROOT="$ROOT/target/pkg-root"
@@ -11,11 +10,39 @@ PKG_EXPANDED="$ROOT/target/pkg-expanded"
 PKG_SCRIPTS="$ROOT/target/pkg-scripts"
 PKG_COMPONENTS="$ROOT/target/pkg-components.plist"
 OUT_DIR="$ROOT/src-tauri/target/release/bundle/pkg"
-ARCH="${BROWSERBRIDGE_PKG_ARCH:-$(uname -m | sed 's/x86_64/x64/;s/arm64/aarch64/')}"
+HOST_ARCH="$(uname -m | sed 's/x86_64/x64/;s/arm64/aarch64/')"
+ARCH="${BROWSERBRIDGE_PKG_ARCH:-$HOST_ARCH}"
+case "$ARCH" in
+  aarch64|arm64)
+    ARCH="aarch64"
+    CARGO_TARGET="aarch64-apple-darwin"
+    ;;
+  x64|x86_64)
+    ARCH="x64"
+    CARGO_TARGET="x86_64-apple-darwin"
+    ;;
+  *)
+    echo "unsupported BROWSERBRIDGE_PKG_ARCH: $ARCH (expected aarch64 or x64)" >&2
+    exit 64
+    ;;
+esac
+
+if [ -n "${APP_PATH:-}" ]; then
+  : # explicit override
+elif [ "$ARCH" != "$HOST_ARCH" ] && [ -d "$ROOT/src-tauri/target/$CARGO_TARGET/release/bundle/macos/${APP_NAME}.app" ]; then
+  APP_PATH="$ROOT/src-tauri/target/$CARGO_TARGET/release/bundle/macos/${APP_NAME}.app"
+else
+  APP_PATH="$ROOT/src-tauri/target/release/bundle/macos/${APP_NAME}.app"
+fi
+
 PKG_PATH="$OUT_DIR/${APP_NAME}_${VERSION}_${ARCH}.pkg"
 RAW_PKG="$OUT_DIR/${APP_NAME}_${VERSION}_${ARCH}.raw.pkg"
 CLEAN_PKG="$OUT_DIR/${APP_NAME}_${VERSION}_${ARCH}.clean.pkg"
-HELPER_BIN="$ROOT/src-tauri/target/release/examples/keepawake-helper"
+if [ "$ARCH" != "$HOST_ARCH" ]; then
+  HELPER_BIN="$ROOT/src-tauri/target/$CARGO_TARGET/release/examples/keepawake-helper"
+else
+  HELPER_BIN="$ROOT/src-tauri/target/release/examples/keepawake-helper"
+fi
 HELPER_PLIST="$ROOT/src-tauri/resources/keepawake/com.opencli.browserbridge.keepawake.plist"
 WEB_DIST="$ROOT/dist"
 
@@ -33,15 +60,24 @@ clean_pkg_payload() {
 
   # pkgbuild on recent macOS serializes com.apple.provenance xattrs as
   # AppleDouble `._*` payload entries. Rebuild the cpio payload from the
-  # already-sanitized staging root so the installer contains only real files.
+  # already-sanitized staging root and filter AppleDouble entries out of the
+  # existing pkgbuild BOM so `--ownership recommended` uid/gid metadata
+  # (root:wheel for LaunchDaemons/PrivilegedHelperTools/usr/local/bin,
+  # root:admin for Applications) is preserved rather than overwritten with
+  # the build user's UID.
   (
     cd "$PKG_ROOT"
-    find . -print | LC_ALL=C sort | cpio -o --format odc --owner 0:80 2>/dev/null | gzip -c
+    find . -print | LC_ALL=C sort | cpio -o --format odc --owner 0:0 2>/dev/null | gzip -c
   ) >"$expanded/Payload"
-  mkbom "$PKG_ROOT" "$expanded/Bom"
+  if lsbom "$expanded/Bom" | grep -q '/\._'; then
+    lsbom "$expanded/Bom" | grep -v '/\._' >"$expanded/Bom.list"
+    mkbom -i "$expanded/Bom.list" "$expanded/Bom.clean"
+    mv "$expanded/Bom.clean" "$expanded/Bom"
+    rm -f "$expanded/Bom.list"
+  fi
   (
     cd "$PKG_SCRIPTS"
-    find . -print | LC_ALL=C sort | cpio -o --format odc --owner 0:80 2>/dev/null | gzip -c
+    find . -print | LC_ALL=C sort | cpio -o --format odc --owner 0:0 2>/dev/null | gzip -c
   ) >"$expanded/Scripts"
 
   rm -f "$output_pkg"
@@ -153,11 +189,26 @@ assert_developer_id_entitlements() {
 
 write_component_plist() {
   pkgbuild --analyze --root "$PKG_ROOT" "$PKG_COMPONENTS" >/dev/null
-  /usr/libexec/PlistBuddy -c 'Set :0:BundleIsRelocatable false' "$PKG_COMPONENTS"
+  /usr/libexec/PlistBuddy -c 'Set :0:BundleIsRelocatable false' "$PKG_COMPONENTS" 2>/dev/null || \
+    /usr/libexec/PlistBuddy -c 'Add :0:BundleIsRelocatable bool false' "$PKG_COMPONENTS"
   if [ "$(/usr/libexec/PlistBuddy -c 'Print :0:RootRelativeBundlePath' "$PKG_COMPONENTS")" != "Applications/OpenCLIApp.app" ]; then
     echo "unexpected pkg component bundle path" >&2
     plutil -p "$PKG_COMPONENTS" >&2
     exit 65
+  fi
+}
+
+normalize_unsigned_macos_app_metadata() {
+  app_path="$1"
+  info_plist="$app_path/Contents/Info.plist"
+  signing_details="$(codesign -dv --verbose=4 "$app_path" 2>&1 || true)"
+  if printf '%s\n' "$signing_details" | grep -q 'Authority=Developer ID Application'; then
+    # Never mutate a Developer ID signed bundle; sign-and-notarize.sh must normalize before signing.
+    return
+  fi
+  if /usr/libexec/PlistBuddy -c 'Print :LSRequiresCarbon' "$info_plist" >/dev/null 2>&1; then
+    /usr/libexec/PlistBuddy -c 'Delete :LSRequiresCarbon' "$info_plist"
+    codesign --force --sign - "$app_path" >/dev/null 2>&1 || true
   fi
 }
 
@@ -169,12 +220,17 @@ fi
 assert_frontend_dist
 assert_app_embeds_frontend "$APP_PATH"
 assert_app_icon_bundle "$APP_PATH"
+normalize_unsigned_macos_app_metadata "$APP_PATH"
 assert_app_modern_webview_metadata "$APP_PATH"
 assert_developer_id_entitlements "$APP_PATH"
 
 (
   cd "$ROOT/src-tauri"
-  cargo build --release --example keepawake-helper
+  if [ "$ARCH" != "$HOST_ARCH" ]; then
+    cargo build --release --features custom-protocol --target "$CARGO_TARGET" --example keepawake-helper
+  else
+    cargo build --release --features custom-protocol --example keepawake-helper
+  fi
 )
 
 rm -rf "$PKG_ROOT" "$PKG_SCRIPTS" "$PKG_COMPONENTS"
@@ -223,20 +279,18 @@ xattr -cr "$PKG_ROOT" "$PKG_SCRIPTS" 2>/dev/null || true
 find "$PKG_ROOT" "$PKG_SCRIPTS" \( -name '.DS_Store' -o -name '._*' \) -delete
 write_component_plist
 
-PKGBUILD_ARGS="
-  --root $PKG_ROOT
-  --scripts $PKG_SCRIPTS
-  --component-plist $PKG_COMPONENTS
-  --identifier $IDENTIFIER
-  --version $VERSION
-  --install-location /
-  --ownership recommended
-  --filter /\._[^/]*$
-  --filter /\.DS_Store$
-"
+set -- \
+  --root "$PKG_ROOT" \
+  --scripts "$PKG_SCRIPTS" \
+  --component-plist "$PKG_COMPONENTS" \
+  --identifier "$IDENTIFIER" \
+  --version "$VERSION" \
+  --install-location / \
+  --ownership recommended \
+  --filter '/\._[^/]*$' \
+  --filter '/\.DS_Store$'
 
-# shellcheck disable=SC2086
-COPYFILE_DISABLE=1 pkgbuild $PKGBUILD_ARGS "$RAW_PKG"
+COPYFILE_DISABLE=1 pkgbuild "$@" "$RAW_PKG"
 clean_pkg_payload "$RAW_PKG" "$CLEAN_PKG"
 
 if [ -n "${BROWSERBRIDGE_PKG_SIGNING_IDENTITY:-}" ]; then
