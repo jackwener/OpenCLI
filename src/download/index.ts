@@ -26,6 +26,8 @@ export interface DownloadOptions {
   timeout?: number;
   onProgress?: (received: number, total: number) => void;
   maxRedirects?: number;
+  /** Applied before the first HTTP request and each redirect, before adding any credentials. */
+  allowHttpUrl?: (url: string) => boolean;
   /** Include the final response MIME type in the result. */
   includeContentType?: boolean;
 }
@@ -159,6 +161,9 @@ export async function httpDownload(
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeout);
   try {
+    if (options.allowHttpUrl && !options.allowHttpUrl(url)) {
+      return { success: false, size: 0, error: 'Download URL is outside the allowed media sources' };
+    }
     const requestHeaders = new Headers(headers);
     if (!requestHeaders.has('user-agent')) {
       requestHeaders.set('User-Agent', 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36');

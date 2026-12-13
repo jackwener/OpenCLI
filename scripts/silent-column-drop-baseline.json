@@ -762,20 +762,6 @@
     ]
   },
   {
-    "command": "xiaohongshu/download",
-    "file": "clis/xiaohongshu/download.js",
-    "missing": [
-      "url"
-    ]
-  },
-  {
-    "command": "xiaohongshu/search",
-    "file": "clis/xiaohongshu/search.js",
-    "missing": [
-      "author_url"
-    ]
-  },
-  {
     "command": "xueqiu/comments",
     "file": "clis/xueqiu/comments.js",
     "missing": [

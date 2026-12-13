@@ -66,6 +66,7 @@ cli({
                 const filename = `${illustId}_p${i}${ext}`;
                 const destPath = path.join(outputDir, filename);
                 const result = await httpDownload(url, destPath, {
+                    allowHttpUrl: url => Boolean(parsePixivImageUrl(url, 'Pixiv image download')),
                     headers: { Referer: 'https://www.pixiv.net/' },
                     timeout: 60000,
                 });

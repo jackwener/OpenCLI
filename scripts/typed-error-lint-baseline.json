@@ -977,14 +977,6 @@
   },
   {
     "rule": "silent-sentinel",
-    "command": "xiaohongshu/download",
-    "file": "clis/xiaohongshu/download.js",
-    "line": 53,
-    "text": "result.author = authorEl?.textContent?.trim() || 'unknown';",
-    "occurrence": 0
-  },
-  {
-    "rule": "silent-sentinel",
     "command": "yollomi/edit",
     "file": "clis/yollomi/edit.js",
     "line": 54,

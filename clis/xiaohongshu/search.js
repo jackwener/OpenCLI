@@ -6,6 +6,7 @@
 import { cli, Strategy } from '@jackwener/opencli/registry';
 import { ArgumentError, AuthRequiredError, CliError, CommandExecutionError, EmptyResultError, TimeoutError } from '@jackwener/opencli/errors';
 import { log } from '@jackwener/opencli/logger';
+import { metricCount } from './note-helpers.js';
 import { PINIA_ACCESS_JS } from './pinia-helpers.js';
 import { unwrapEvaluateResult } from './shared.js';
 const CONTENT_WAIT_SECONDS = 20;
@@ -134,7 +135,7 @@ export function noteUrlInfo(url, webHost = '') {
     try {
         const parsed = new URL(url);
         const expectedHost = String(webHost || '').toLowerCase();
-        if (parsed.protocol !== 'https:' || (expectedHost && parsed.hostname.toLowerCase() !== expectedHost)) {
+        if (parsed.protocol !== 'https:' || parsed.username || parsed.password || parsed.port || (expectedHost && parsed.hostname.toLowerCase() !== expectedHost)) {
             return { key: '', signed: false };
         }
         const match = parsed.pathname.match(/^\/(?:search_result|explore|note)\/([0-9a-f]{24})\/?$/i);
@@ -236,17 +237,11 @@ export function stripXhsAuthorDateSuffix(value) {
 
 // Numeric zero is evidence. A generic .count may instead be the selected
 // sort metric and can never establish which field it belongs to.
-function searchCounts(info) {
-    const count = value => {
-        if (typeof value === 'number') return Number.isSafeInteger(value) && value >= 0 ? String(value) : '';
-        if (typeof value !== 'string') return '';
-        const text = value.trim();
-        return /^(?:\d+|\d{1,3}(?:,\d{3})+)(?:(?:\.\d+)?[万亿kKmMwW])?$/.test(text) ? text : '';
-    };
+function searchCounts(info, metricCount) {
     return {
-        likes: count(info?.likedCount ?? info?.liked_count),
-        collects: count(info?.collectedCount ?? info?.collected_count),
-        comments: count(info?.commentCount ?? info?.comment_count),
+        likes: metricCount(info?.likedCount ?? info?.liked_count),
+        collects: metricCount(info?.collectedCount ?? info?.collected_count),
+        comments: metricCount(info?.commentCount ?? info?.comment_count),
     };
 }
 
@@ -256,7 +251,7 @@ function extractSearchRows(webHost) {
             return '';
         try {
             const parsed = new URL(href, `https://${webHost}/`);
-            if (parsed.protocol !== 'https:' || parsed.hostname.toLowerCase() !== webHost.toLowerCase())
+            if (parsed.protocol !== 'https:' || parsed.username || parsed.password || parsed.port || parsed.hostname.toLowerCase() !== webHost.toLowerCase())
                 return '';
             return parsed.href;
         }
@@ -348,7 +343,7 @@ function isTrustedAuthorUrl(url, webHost) {
         return true;
     try {
         const parsed = new URL(url);
-        return parsed.protocol === 'https:' &&
+        return parsed.protocol === 'https:' && !parsed.username && !parsed.password && !parsed.port &&
             parsed.hostname.toLowerCase() === webHost.toLowerCase() &&
             /^\/user\/profile\/[^/]+\/?$/i.test(parsed.pathname);
     }
@@ -826,6 +821,12 @@ export function buildScrollUntilJs(targetCount, maxScrolls = 15) {
       })()
     `;
 }
+const SEARCH_CARD_HELPERS_JS = `
+    const searchCounts = info => (${searchCounts})(info, ${metricCount});
+    const stripXhsAuthorDateSuffix = ${stripXhsAuthorDateSuffix};
+    const extractSearchRows = ${extractSearchRows};
+`;
+
 /**
  * Build the search-result extraction IIFE. The web host is baked into the
  * `normalizeUrl` fallback so relative `/explore/...` hrefs resolve to a full
@@ -835,9 +836,7 @@ export function buildScrollUntilJs(targetCount, maxScrolls = 15) {
 export function buildSearchExtractJs(webHost) {
     return `
       (() => {
-        const searchCounts = ${searchCounts.toString()};
-        const stripXhsAuthorDateSuffix = ${stripXhsAuthorDateSuffix.toString()};
-        const extractSearchRows = ${extractSearchRows.toString()};
+        ${SEARCH_CARD_HELPERS_JS}
         return extractSearchRows(${JSON.stringify(webHost)});
       })()
     `;
@@ -943,9 +942,7 @@ export function buildScrollHarvestJs(webHost, targetCount, options = {}) {
         const query = ${JSON.stringify(options.query ?? null)};
         const noteUrlInfo = ${noteUrlInfo.toString()};
         const mergeHarvestedRow = ${mergeHarvestedRow.toString()};
-        const searchCounts = ${searchCounts.toString()};
-        const stripXhsAuthorDateSuffix = ${stripXhsAuthorDateSuffix.toString()};
-        const extractSearchRows = ${extractSearchRows.toString()};
+        ${SEARCH_CARD_HELPERS_JS}
         const usableRowCount = ${usableRowCount.toString()};
         const shouldStopScrolling = ${shouldStopScrolling.toString()};
         const isCollapsedRender = ${isCollapsedRender.toString()};
@@ -1150,7 +1147,7 @@ async function collectSearchHarvest(page, query, limit, requestedFilters, siteCo
         throw new CommandExecutionError(`Unexpected ${displayName} search wait payload shape.`);
     }
     if (requestedFilters.length > 0) {
-        requireFilterApplication(await page.evaluate(buildApplySearchFiltersJs(requestedFilters)));
+        requireFilterApplication(await (page.evaluateOnce ?? page.evaluate).call(page, buildApplySearchFiltersJs(requestedFilters)));
     }
     const harvestOptions = { ...harvestOptionsForLimit(limit), query };
     const harvest = requireHarvestPayload(await page.evaluate(buildScrollHarvestJs(webHost, limit, harvestOptions)), webHost);
@@ -1194,7 +1191,7 @@ async function openSearchResults(page, query, siteConfig = XHS_SEARCH_SITE) {
     const exploreUrl = webHost === XHS_SEARCH_SITE.webHost ? EXPLORE_URL : `https://${webHost}/explore`;
     const entryOpts = { includeLoginModal };
     await page.goto(exploreUrl);
-    const result = requireSearchEntry(await page.evaluate(buildInSiteSearchJs(query, entryOpts)), 'in-site search', siteConfig);
+    const result = requireSearchEntry(await (page.evaluateOnce ?? page.evaluate).call(page, buildInSiteSearchJs(query, entryOpts)), 'in-site search', siteConfig);
     if (result.status === 'ok') return;
     if (result.status !== 'layout') {
         throw new CommandExecutionError(`${displayName} in-site search failed: ${result.detail || 'unknown'}`);

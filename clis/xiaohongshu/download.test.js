@@ -38,6 +38,28 @@ describe('xiaohongshu download', () => {
         mockDownloadMedia.mockReset();
         mockDownloadMedia.mockResolvedValue([{ index: 1, type: 'video', status: 'success', size: '1 MB' }]);
     });
+    it.each(['https://www.xiaohongshu.com/explore', 'https://other.test/explore/69bc166f000000001a02069a',
+        'https://www.xiaohongshu.com/explore/69bc166f000000001a02069a/extra'])(
+        'does not borrow media after a redirect to %s', async url => {
+            const dom = new JSDOM('<div class="swiper-slide"><img src="https://sns-img-bd.xhscdn.com/feed.jpg"></div>',
+                { url, runScripts: 'outside-only' });
+            const page = createPageMock();
+            page.evaluate.mockImplementation(js => dom.window.eval(js));
+            try {
+                await expect(command.func(page, {
+                    'note-id': 'https://www.xiaohongshu.com/explore/69bc166f000000001a02069a?xsec_token=fixture',
+                })).rejects.toMatchObject({ code: 'COMMAND_EXEC' });
+                expect(mockDownloadMedia).not.toHaveBeenCalled();
+            } finally { dom.window.close(); }
+        },
+    );
+
+    it('does not name a download after a noncanonical short link result', async () => {
+        const page = createPageMock({ noteId: 'abc123', media: [{ type: 'image', url: 'https://sns-img-bd.xhscdn.com/cover' }] });
+        await expect(command.func(page, { 'note-id': 'https://xhslink.com/o/example' })).rejects.toMatchObject({ code: 'COMMAND_EXEC' });
+        expect(mockDownloadMedia).not.toHaveBeenCalled();
+    });
+
     it('preserves short links for navigation but uses canonical note id for output naming', async () => {
         const page = createPageMock({
             noteId: '69bc166f000000001a02069a',
@@ -56,7 +78,7 @@ describe('xiaohongshu download', () => {
     });
     it.each(['https://xhscdn.com.example.net/a', 'https://example.org/xhscdn', 'file:///a', 'https://a.xhscdn.com:8443/a'])(
         'rejects a forged page result before downloading %s', async url => {
-            const page = createPageMock({ noteId: 'abc123', media: [{ type: 'video', url }] });
+            const page = createPageMock({ noteId: '69bc166f000000001a02069a', media: [{ type: 'video', url }] });
             await expect(command.func(page, { 'note-id': 'https://xhslink.com/o/example' }))
                 .rejects.toBeInstanceOf(CommandExecutionError);
             expect(page.getCookies).not.toHaveBeenCalled();
@@ -78,7 +100,7 @@ describe('xiaohongshu download', () => {
     });
     it('uses canonical note id for signed user profile note URLs', async () => {
         const page = createPageMock({
-            noteId: '',
+            noteId: '69bc166f000000001a02069a',
             media: [{ type: 'image', url: 'https://ci.xiaohongshu.com/example.jpg' }],
         });
         const fullUrl = 'https://www.xiaohongshu.com/user/profile/user123/69bc166f000000001a02069a?xsec_token=abc&xsec_source=pc_user';

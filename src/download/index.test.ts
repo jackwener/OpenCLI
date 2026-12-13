@@ -66,6 +66,25 @@ describe('download helpers', { retry: process.platform === 'win32' ? 2 : 0 }, ()
     ]);
   });
 
+  it('applies an adapter URL check before each request, including redirects', async () => {
+    const requested: string[] = [];
+    const origin = await startServer((req, res) => {
+      requested.push(req.url!);
+      if (req.url === '/start') res.writeHead(302, { Location: '/other' });
+      res.end('data');
+    });
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-dl-'));
+    tempDirs.push(dir);
+    const target = path.join(dir, 'item');
+    const options = { allowHttpUrl: (url: string) => url === origin + '/start' };
+    const redirected = await httpDownload(origin + '/start', target, options);
+    const direct = await httpDownload(origin + '/other', target, options);
+    expect(requested).toEqual(['/start']);
+    expect(redirected.success).toBe(false);
+    expect(direct.success).toBe(false);
+    expect(fs.existsSync(target)).toBe(false);
+  });
+
   it('fails after exceeding the redirect limit', async () => {
     const baseUrl = await startServer((_req, res) => {
       res.statusCode = 302;

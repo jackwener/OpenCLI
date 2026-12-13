@@ -857,6 +857,17 @@ describe('xiaohongshu search', () => {
             vi.useRealTimers();
         }
     });
+    it('does not give the bridge permission to replay search submissions or chip clicks', async () => {
+        const page = createPageMock(['content', harvestPayload([{
+            title: 'Note', likes: '0', author: 'Writer', author_url: '',
+            url: 'https://www.xiaohongshu.com/explore/68e90be80000000004022e66',
+        }])]);
+        page.evaluateOnce = vi.fn(async () => ({ status: 'ok' }));
+        await getRegistry().get('xiaohongshu/search').func(page, { query: 'search', limit: 1, sort: 'latest' });
+        expect(page.evaluateOnce).toHaveBeenCalledWith(expect.stringContaining('search-icon'));
+        expect(page.evaluateOnce).toHaveBeenCalledWith(expect.stringContaining('const requestedFilters ='));
+    });
+
     it('filters out results with no title and respects the limit', async () => {
         const cmd = getRegistry().get('xiaohongshu/search');
         expect(cmd?.func).toBeTypeOf('function');
@@ -1328,6 +1339,9 @@ describe('noteKeyFromUrl', () => {
     it('returns an empty key when no supported note id is present', () => {
         expect(noteKeyFromUrl('https://www.xiaohongshu.com/user/profile/635a9c720000000018028b40')).toBe('');
         expect(noteKeyFromUrl('')).toBe('');
+    });
+    it.each(['user@www.xiaohongshu.com', 'www.xiaohongshu.com:8443'])('rejects untrusted search links on %s', host => {
+        expect(noteKeyFromUrl(`https://${host}/explore/68e90be80000000004022e66`, 'www.xiaohongshu.com')).toBe('');
     });
     it('binds note identity and signed-token provenance to the expected host', () => {
         const id = '68e90be80000000004022e66';

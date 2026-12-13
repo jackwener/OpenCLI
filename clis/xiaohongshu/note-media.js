@@ -1,3 +1,5 @@
+import { CommandExecutionError } from '@jackwener/opencli/errors';
+
 // Runs both in the page during selection and in Node before a download.
 // Do not trust page-provided schemes, credentials, ports or substring matches.
 export function mediaUrl(raw) {
@@ -5,6 +7,16 @@ export function mediaUrl(raw) {
     const url = new URL(raw);
     if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password || url.port) return '';
     return /(^|\.)(xhscdn|xiaohongshu|rednote)\.com$/i.test(url.hostname) ? url.href : '';
+}
+
+export function validatedNoteMedia(entries, displayName) {
+    return entries.map(item => {
+        const url = mediaUrl(item?.url);
+        if (!url || !['image', 'video'].includes(item.type)) {
+            throw new CommandExecutionError(`${displayName} returned an unsupported media source.`);
+        }
+        return { type: item.type, url };
+    });
 }
 
 // Self-contained page function. The note and download commands use the same

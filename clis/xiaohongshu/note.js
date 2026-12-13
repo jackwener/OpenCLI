@@ -8,7 +8,7 @@
 import { cli, Strategy } from '@jackwener/opencli/registry';
 import { AuthRequiredError, CliError, CommandExecutionError, EmptyResultError } from '@jackwener/opencli/errors';
 import { NOTE_MEDIA_JS, mediaUrl } from './note-media.js';
-import { parseNoteId, buildNoteUrl } from './note-helpers.js';
+import { parseNoteId, buildNoteUrl, metricCount } from './note-helpers.js';
 import { readXhsDetailPage } from './risk-control.js';
 /**
  * Host-agnostic IIFE that scrapes note title / author / counts / tags from a
@@ -48,15 +48,16 @@ export const NOTE_EXTRACT_JS = `
         // comment's like/reply buttons in the comment section, and
         // querySelector returns the FIRST match (a comment's count, not the
         // post's). The post's true counts live inside .interact-container.
-        const likeNode = document.querySelector('.interact-container .like-wrapper .count')
+        const panel = scope || document
+        const likeNode = panel.querySelector('.interact-container .like-wrapper .count')
         const likes = clean(likeNode)
         const likesPresent = Boolean(likeNode)
-        const collects = clean(document.querySelector('.interact-container .collect-wrapper .count'))
-        const comments = clean(document.querySelector('.interact-container .chat-wrapper .count'))
+        const collects = clean(panel.querySelector('.interact-container .collect-wrapper .count'))
+        const comments = clean(panel.querySelector('.interact-container .chat-wrapper .count'))
 
         // Try to extract tags/topics
         const tags = []
-        document.querySelectorAll('#detail-desc a.tag, #detail-desc a[href*="search_result"]').forEach(el => {
+        panel.querySelectorAll('#detail-desc a.tag, #detail-desc a[href*="search_result"]').forEach(el => {
           const t = (el.textContent || '').trim()
           if (t) tags.push(t)
         })
@@ -70,7 +71,7 @@ export const NOTE_EXTRACT_JS = `
         const label = clean(ip) || [...(scope?.children || [])]
           .filter(el => el.matches('span, p')).map(clean).find(text => /^IP属地[:：]/.test(text))
         const locationText = label?.replace(/^IP属地[:：]\\s*/, '')
-        return { pageUrl: location.href, securityBlock, loginWall, notFound, title, desc, author, likes, likesPresent,
+        return { pageUrl: location.origin + location.pathname, securityBlock, loginWall, notFound, title, desc, author, likes, likesPresent,
           collects, comments, tags, media, hasVideo, date, location: locationText }
       })()
     `;
@@ -95,15 +96,15 @@ const XHS_NOTE_SITE = {
 };
 function unloadedCounts(d) {
     const recognised = (field) => {
-        const val = String(d[field] || '').trim();
-        return /^\d/.test(val) || ZERO_LABEL_PATTERNS[field].test(val);
+        const val = d[field];
+        return metricCount(val) !== '' || ZERO_LABEL_PATTERNS[field].test(String(val ?? '').trim());
     };
     const missing = ['collects', 'comments'].filter((field) => !recognised(field));
     if (!recognised('likes') && (missing.length || d.likes || !d.likesPresent))
         missing.unshift('likes');
     return missing;
 }
-const countValue = (v) => /^\d/.test(v) ? v : '0';
+const countValue = (v) => metricCount(v) || '0';
 
 export async function runNote(page, kwargs, siteConfig = XHS_NOTE_SITE) {
     const {
@@ -146,9 +147,10 @@ export async function runNote(page, kwargs, siteConfig = XHS_NOTE_SITE) {
     const matchesNote = href => {
         if (!URL.canParse(href)) return false;
         const current = new URL(href);
-        return allowedHosts.includes(current.hostname) && parseNoteId(current.pathname) === noteId;
+        return current.protocol === 'https:' && !current.username && !current.password && !current.port
+            && allowedHosts.includes(current.hostname) && parseNoteId(current.pathname) === noteId;
     };
-    if (data.pageUrl !== undefined && !matchesNote(data.pageUrl)) {
+    if (!matchesNote(data.pageUrl)) {
         throw new CommandExecutionError('The page did not resolve to the requested note.');
     }
     const d = data;
