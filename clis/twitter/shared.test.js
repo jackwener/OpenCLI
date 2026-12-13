@@ -1,14 +1,16 @@
 import { describe, expect, it } from 'vitest';
 import { JSDOM } from 'jsdom';
-import { __test__ } from './shared.js';
+import { __test__, parseTwidUserId } from './shared.js';
 import { ArgumentError } from '@jackwener/opencli/errors';
 
 const {
     extractMedia,
+    extractAuthorAvatar,
     extractCard,
     extractQuotedTweet,
     parseTweetUrl,
     buildTwitterArticleScopeSource,
+    buildUserByScreenNameQueryUrl,
     unwrapBrowserResult,
     normalizeTwitterGraphqlPayload,
     normalizeTwitterScreenName,
@@ -40,6 +42,29 @@ function imgBinding(key, url) {
 }
 
 describe('twitter browser result helpers', () => {
+    it('builds the legacy queryId UserByScreenName URL contract', () => {
+        const url = new URL(buildUserByScreenNameQueryUrl('query_123', 'jack'), 'https://x.com');
+        expect(url.pathname).toBe('/i/api/graphql/query_123/UserByScreenName');
+        expect(JSON.parse(url.searchParams.get('variables'))).toEqual({
+            screen_name: 'jack',
+            withSafetyModeUserFields: true,
+        });
+        expect(JSON.parse(url.searchParams.get('features'))).toEqual({
+            hidden_profile_subscriptions_enabled: true,
+            rweb_tipjar_consumption_enabled: true,
+            responsive_web_graphql_exclude_directive_enabled: true,
+            verified_phone_label_enabled: false,
+            subscriptions_verification_info_is_identity_verified_enabled: true,
+            subscriptions_verification_info_verified_since_enabled: true,
+            highlights_tweets_tab_ui_enabled: true,
+            responsive_web_twitter_article_notes_tab_enabled: true,
+            subscriptions_feature_can_gift_premium: true,
+            creator_subscriptions_tweet_preview_api_enabled: true,
+            responsive_web_graphql_skip_user_profile_image_extensions_enabled: false,
+            responsive_web_graphql_timeline_navigation_enabled: true,
+        });
+    });
+
     it('unwraps Browser Bridge exec envelopes', () => {
         expect(unwrapBrowserResult({ session: 'site:twitter', data: '123' })).toBe('123');
         expect(unwrapBrowserResult({ data: { user: true } })).toEqual({ data: { user: true } });
@@ -258,6 +283,22 @@ describe('twitter parseTweetUrl', () => {
         });
     });
 
+    it('accepts and normalizes /photo/<n> and /video/<n> suffixes only when allowMediaSuffix is true', () => {
+        expect(parseTweetUrl('https://x.com/alice/status/2040254679301718161/video/1', { allowMediaSuffix: true })).toEqual({
+            id: '2040254679301718161',
+            url: 'https://x.com/alice/status/2040254679301718161',
+        });
+        expect(parseTweetUrl('https://x.com/alice/status/2040254679301718161/photo/2?s=20', { allowMediaSuffix: true })).toEqual({
+            id: '2040254679301718161',
+            url: 'https://x.com/alice/status/2040254679301718161?s=20',
+        });
+        expect(() => parseTweetUrl('https://x.com/alice/status/2040254679301718161/photo/1')).toThrow(ArgumentError);
+        expect(() => parseTweetUrl('https://x.com/alice/status/2040254679301718161/video/1')).toThrow(ArgumentError);
+        expect(() => parseTweetUrl('https://x.com/alice/status/2040254679301718161/analytics', { allowMediaSuffix: true })).toThrow(ArgumentError);
+        expect(() => parseTweetUrl('https://x.com/alice/status/2040254679301718161/photo/abc', { allowMediaSuffix: true })).toThrow(ArgumentError);
+        expect(() => parseTweetUrl('https://x.com/alice/status/2040254679301718161/video/1/extra', { allowMediaSuffix: true })).toThrow(ArgumentError);
+    });
+
     it('rejects non-https, off-domain, host-suffix, embedded, and path-suffix URLs', () => {
         const invalid = [
             'http://x.com/alice/status/2040254679301718161',
@@ -265,6 +306,7 @@ describe('twitter parseTweetUrl', () => {
             'https://x.com.evil.com/alice/status/2040254679301718161',
             'https://evil.com/?next=https://x.com/alice/status/2040254679301718161',
             'https://x.com/alice/status/2040254679301718161/photo/1',
+            'https://x.com/alice/status/2040254679301718161/analytics',
         ];
         for (const url of invalid) {
             expect(() => parseTweetUrl(url)).toThrow(ArgumentError);
@@ -379,12 +421,13 @@ describe('twitter buildTwitterArticleScopeSource', () => {
 
 describe('twitter extractMedia', () => {
     it('returns false + empty list when legacy has no media', () => {
-        expect(extractMedia({})).toEqual({ has_media: false, media_urls: [], media_posters: [] });
-        expect(extractMedia(undefined)).toEqual({ has_media: false, media_urls: [], media_posters: [] });
+        expect(extractMedia({})).toEqual({ has_media: false, media_urls: [], media_posters: [], media_durations: [] });
+        expect(extractMedia(undefined)).toEqual({ has_media: false, media_urls: [], media_posters: [], media_durations: [] });
         expect(extractMedia({ extended_entities: { media: [] } })).toEqual({
             has_media: false,
             media_urls: [],
             media_posters: [],
+            media_durations: [],
         });
     });
 
@@ -466,6 +509,7 @@ describe('twitter extractMedia', () => {
             has_media: true,
             media_urls: ['https://pbs.twimg.com/media/thumb.jpg'],
             media_posters: ['https://pbs.twimg.com/media/thumb.jpg'],
+            media_durations: [0],
         });
     });
 
@@ -481,7 +525,80 @@ describe('twitter extractMedia', () => {
             has_media: true,
             media_urls: ['https://pbs.twimg.com/media/c.jpg'],
             media_posters: ['https://pbs.twimg.com/media/c.jpg'],
+            media_durations: [0],
         });
+    });
+
+    it('picks the highest-bitrate mp4 variant, not the first one', () => {
+        const result = extractMedia({
+            extended_entities: {
+                media: [
+                    {
+                        type: 'video',
+                        media_url_https: 'https://pbs.twimg.com/media/thumb.jpg',
+                        video_info: {
+                            duration_millis: 30500,
+                            // X returns variants ascending by bitrate; 480x270 comes first.
+                            variants: [
+                                { content_type: 'video/mp4', bitrate: 288000, url: 'https://video.twimg.com/480x270.mp4' },
+                                { content_type: 'video/mp4', bitrate: 832000, url: 'https://video.twimg.com/640x360.mp4' },
+                                { content_type: 'application/x-mpegURL', url: 'https://video.twimg.com/x.m3u8' },
+                                { content_type: 'video/mp4', bitrate: 2176000, url: 'https://video.twimg.com/1280x720.mp4' },
+                            ],
+                        },
+                    },
+                ],
+            },
+        });
+        expect(result.media_urls).toEqual(['https://video.twimg.com/1280x720.mp4']);
+        expect(result.media_durations).toEqual([30500]);
+    });
+
+    it('reports media_durations index-aligned with media_urls (0 for photos)', () => {
+        const result = extractMedia({
+            extended_entities: {
+                media: [
+                    { type: 'photo', media_url_https: 'https://pbs.twimg.com/media/a.jpg' },
+                    {
+                        type: 'video',
+                        media_url_https: 'https://pbs.twimg.com/media/thumb.jpg',
+                        video_info: {
+                            duration_millis: 12345,
+                            variants: [{ content_type: 'video/mp4', bitrate: 832000, url: 'https://video.twimg.com/v.mp4' }],
+                        },
+                    },
+                    {
+                        // Video with no duration_millis: still aligned, reported as 0.
+                        type: 'animated_gif',
+                        media_url_https: 'https://pbs.twimg.com/tweet_video_thumb/g.jpg',
+                        video_info: {
+                            variants: [{ content_type: 'video/mp4', url: 'https://video.twimg.com/g.mp4' }],
+                        },
+                    },
+                ],
+            },
+        });
+        expect(result.media_urls).toHaveLength(3);
+        expect(result.media_durations).toEqual([0, 12345, 0]);
+    });
+});
+
+describe('twitter extractAuthorAvatar', () => {
+    it('upgrades the _normal suffix to _400x400', () => {
+        expect(extractAuthorAvatar({
+            legacy: { profile_image_url_https: 'https://pbs.twimg.com/profile_images/1/abc_normal.jpg' },
+        })).toBe('https://pbs.twimg.com/profile_images/1/abc_400x400.jpg');
+    });
+
+    it('reads the newer avatar.image_url shape', () => {
+        expect(extractAuthorAvatar({
+            avatar: { image_url: 'https://pbs.twimg.com/profile_images/1/abc_normal.png' },
+        })).toBe('https://pbs.twimg.com/profile_images/1/abc_400x400.png');
+    });
+
+    it('returns an empty string when the user object carries no avatar', () => {
+        expect(extractAuthorAvatar({})).toBe('');
+        expect(extractAuthorAvatar(undefined)).toBe('');
     });
 });
 
@@ -763,6 +880,7 @@ describe('twitter extractQuotedTweet', () => {
             has_media: false,
             media_urls: [],
             media_posters: [],
+            media_durations: [],
         });
     });
 
@@ -1007,6 +1125,20 @@ describe('describeTwitterApiError', () => {
             const msg = describeTwitterApiError('SearchTimeline', code);
             expect(msg).toMatch(/^HTTP \d+: /);
             expect(msg).toContain(`HTTP ${code}:`);
+        }
+    });
+});
+
+describe('parseTwidUserId', () => {
+    it('reads the rest_id from encoded, decoded and quoted twid values', () => {
+        expect(parseTwidUserId('u%3D1234567890')).toBe('1234567890');
+        expect(parseTwidUserId('u=1234567890')).toBe('1234567890');
+        expect(parseTwidUserId('"u%3D1234567890"')).toBe('1234567890');
+    });
+
+    it('rejects missing or malformed values', () => {
+        for (const value of [undefined, '', 'u%3D', 'u%3Dabc', 'x%3D123', 'u%3D123%26v%3D1', '%E0%A4%A']) {
+            expect(parseTwidUserId(value)).toBe('');
         }
     });
 });
