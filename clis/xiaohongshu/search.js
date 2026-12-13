@@ -559,7 +559,11 @@ function buildApplySearchFiltersJs(requestedFilters) {
             const currentTriggers = triggers();
             if (currentTriggers.length > 1) return { status: 'layout', detail: 'ambiguous_filter_trigger' };
             if (!clicked && currentTriggers.length === 1) {
-              currentTriggers[0].click();
+              const trigger = currentTriggers[0];
+              const labels = visibleMatches(trigger, ':scope > span').filter(el => text(el) === '筛选');
+              const targets = labels.length ? labels : visibleMatches(trigger, ':scope > .filter-icon');
+              if (targets.length !== 1) return { status: 'layout', detail: 'filter_trigger_target_not_found' };
+              targets[0].click();
               clicked = true;
             }
             await sleep(100);
@@ -618,13 +622,24 @@ function buildApplySearchFiltersJs(requestedFilters) {
 
           const clickedAt = Date.now();
           found.option.click();
+          // The AI layout can dismiss the panel on selection. Reopen it
+          // once to read back state, without ever replaying the chip click.
+          let reopened = false;
           let becameActive = false;
           while (Date.now() - clickedAt < 2500) {
             if (authBlocked()) return { status: 'auth', detail: 'login_wall' };
             if (locationBlocked()) return { status: 'location', detail: 'geolocation_denied' };
             const currentPanels = panels();
-            if (currentPanels.length === 1) {
-              found = findOption(currentPanels[0], request);
+            if (currentPanels.length > 1) return { status: 'layout', detail: 'ambiguous_filter_panel' };
+            let panel = currentPanels[0];
+            if (!panel && !reopened && Date.now() - clickedAt >= 300) {
+              reopened = true;
+              const opened = await openPanel();
+              if (opened.status !== 'ok') return opened;
+              panel = opened.panel;
+            }
+            if (panel) {
+              found = findOption(panel, request);
               if (found.status === 'ok' && isActive(found.option)) {
                 becameActive = true;
                 break;
@@ -656,9 +671,10 @@ function buildApplySearchFiltersJs(requestedFilters) {
           if (stableSamples < 3) {
             return { status: 'timeout', detail: request.group + '/' + request.option };
           }
-          const finalPanels = panels();
-          const finalFound = finalPanels.length === 1 ? findOption(finalPanels[0], request) : null;
-          if (!finalFound || finalFound.status !== 'ok' || !isActive(finalFound.option)) {
+          const finalPanel = await openPanel();
+          if (finalPanel.status !== 'ok') return finalPanel;
+          const finalFound = findOption(finalPanel.panel, request);
+          if (finalFound.status !== 'ok' || !isActive(finalFound.option)) {
             return { status: 'inactive', detail: request.group + '/' + request.option };
           }
         }
