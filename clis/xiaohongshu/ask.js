@@ -8,6 +8,7 @@
  */
 import { cli, Strategy } from '@jackwener/opencli/registry';
 import { ArgumentError, AuthRequiredError, CommandExecutionError, TimeoutError } from '@jackwener/opencli/errors';
+import { unwrapEvaluateResult } from './shared.js';
 
 const XHS_WEB_HOST = 'www.xiaohongshu.com';
 const ASK_COLUMNS = [
@@ -21,13 +22,6 @@ const ASK_COLUMNS = [
     'message_id',
     'conversation_id',
 ];
-
-export function unwrapEvaluateResult(payload) {
-    if (payload && !Array.isArray(payload) && typeof payload === 'object' && 'session' in payload && 'data' in payload) {
-        return payload.data;
-    }
-    return payload;
-}
 
 function parseBoundedInteger(raw, defaultValue, min, max, label) {
     const value = raw ?? defaultValue;
@@ -71,6 +65,26 @@ function firstNonEmpty(...values) {
         if (text) return text;
     }
     return '';
+}
+
+function parseCount(value) {
+    if (value === null || value === undefined || value === '') return null;
+    const toSafeCount = (number) => (
+        Number.isSafeInteger(number) && number >= 0 ? number : null
+    );
+    if (typeof value === 'number') return toSafeCount(value);
+    const text = String(value).trim();
+    const compact = text.match(/^(\d+(?:\.\d+)?)\s*(万|[wW]|亿)\+?$/);
+    if (compact) {
+        const number = Number(compact[1]);
+        const multiplier = compact[2] === '亿' ? 1e8 : 1e4;
+        return Number.isFinite(number) ? toSafeCount(Math.round(number * multiplier)) : null;
+    }
+    const plain = text.replace(/,/g, '').replace(/\+$/, '');
+    if (/^\d+$/.test(plain) && (text === plain || text === `${plain}+` || /^\d{1,3}(?:,\d{3})+\+?$/.test(text))) {
+        return toSafeCount(Number(plain));
+    }
+    return null;
 }
 
 function parseUrlMaybe(value) {
@@ -164,6 +178,14 @@ export function normalizeAskSource(source, index) {
         xsec_token: xsecToken,
         author: firstNonEmpty(source?.nickName, source?.nickname, source?.author, source?.userName),
     };
+    const noteType = firstNonEmpty(source?.noteType);
+    if (noteType) normalized.note_type = noteType;
+    const likeCount = parseCount(source?.like);
+    if (likeCount !== null) normalized.like_count = likeCount;
+    const userId = compactSingleLine(source?.userId);
+    if (userId) normalized.user_id = userId;
+    const publishedAt = compactSingleLine(source?.time);
+    if (publishedAt) normalized.published_at = publishedAt;
     const quote = extractQuote(source);
     if (quote) normalized.quote = quote;
     if (trustedLink?.href) normalized.deeplink = trustedLink.href;
@@ -231,6 +253,8 @@ export function buildAskEvaluateJs(query, timeoutSeconds, sourceLimit) {
           textLink: item?.textLink || '',
           link: item?.link || item?.imageList?.[0]?.link || '',
           url: item?.url || '',
+          like: item?.like ?? null,
+          time: item?.time || '',
         });
         try {
           if (!window.webpackChunkxhs_pc_web) {
@@ -239,7 +263,41 @@ export function buildAskEvaluateJs(query, timeoutSeconds, sourceLimit) {
           let webpackRequire;
           window.webpackChunkxhs_pc_web.push([[Date.now()], {}, (req) => { webpackRequire = req; }]);
           if (!webpackRequire) return { ok: false, error: 'webpack_require_unavailable', page_url: location.href };
-          const mod = webpackRequire(6404);
+          // Locate the conversation store module.
+          //
+          // A hardcoded webpack module id has no contract with the site: Xiaohongshu
+          // renumbers chunks on redeploys, and when it does, webpackRequire(<stale id>)
+          // throws "Cannot read properties of undefined (reading 'call')" from webpack's
+          // own runtime and every ask fails. That already happened once (6404 -> 32914).
+          //
+          // So: try known ids first (zero scan cost in the common case), then fall back
+          // to locating the module by what it *is* rather than by its number. The scan
+          // only calls .toString() on factory functions, which has no side effects; a
+          // candidate is executed only after its source matches the fingerprint.
+          const looksLikeConversationModule = (candidate) => (
+            candidate
+            && typeof candidate.t === 'function'
+            && candidate.G
+            && typeof candidate.G.AiChat === 'string'
+          );
+          let mod = null;
+          for (const knownId of [32914, 6404]) {
+            try {
+              const candidate = webpackRequire(knownId);
+              if (looksLikeConversationModule(candidate)) { mod = candidate; break; }
+            } catch { /* id absent from this build */ }
+          }
+          if (!mod) {
+            for (const id of Object.keys(webpackRequire.m || {})) {
+              let source = '';
+              try { source = webpackRequire.m[id].toString(); } catch { continue; }
+              if (!source.includes('createConversation') || !source.includes('sendMessage')) continue;
+              try {
+                const candidate = webpackRequire(id);
+                if (looksLikeConversationModule(candidate)) { mod = candidate; break; }
+              } catch { /* not loadable, keep looking */ }
+            }
+          }
           const useConversationStore = mod?.t;
           const scenes = mod?.G || { AiChat: 'aiChat' };
           if (typeof useConversationStore !== 'function') {
@@ -382,8 +440,25 @@ export const command = cli({
         const query = requirePrompt(kwargs?.query);
         const timeout = parseAskTimeout(kwargs?.timeout);
         const sourceLimit = parseAskLimit(kwargs?.['source-limit']);
-        const keyword = encodeURIComponent(query);
-        await page.goto(`https://${XHS_WEB_HOST}/search_result?keyword=${keyword}&source=web_search_result_notes`);
+        // Enter through 点点's own page, not search_result?keyword=<query>.
+        //
+        // Two reasons, both measured 2026-08-28 on a live logged-in session:
+        //
+        // 1. Cost. Loading search_result?keyword=... fires a real note search
+        //    (so.xiaohongshu.com/api/sns/web/v2/search/notes) before any chat happens —
+        //    a search request spent purely as a side effect of the URL chosen to reach
+        //    a chat store. /ai_chat serves the same conversation store and fires zero
+        //    search/notes for the whole page lifetime.
+        // 2. Risk control. #1224 documented that direct navigation to
+        //    search_result?keyword=... triggers Xiaohongshu's security verification in
+        //    the automation browser; xiaohongshu/search was reworked away from that
+        //    exact pattern. ask still used it.
+        //
+        // Controlled A/B, identical query ("清迈 咖啡馆 推荐"), same session, minutes apart:
+        //    search_result -> 1238 chars, 5 sources, 1x search/notes
+        //    /ai_chat      -> 1195 chars, 5 sources, 0x search/notes
+        // The navigation contributes nothing to answer quality or citation count.
+        await page.goto(`https://${XHS_WEB_HOST}/ai_chat`);
         await page.wait?.(1);
         const raw = unwrapEvaluateResult(await page.evaluate(buildAskEvaluateJs(query, timeout, sourceLimit)));
         if (!raw || typeof raw !== 'object') {

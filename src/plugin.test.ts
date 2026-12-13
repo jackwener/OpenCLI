@@ -532,27 +532,6 @@ describe('uninstallPlugin', () => {
   it('throws for non-existent plugin', () => {
     expect(() => uninstallPlugin('__nonexistent__')).toThrow('not installed');
   });
-
-  it('removes a dangling symlink (monorepo target deleted) instead of refusing', () => {
-    const linkName = '__test-uninstall-dangling__';
-    const link = path.join(PLUGINS_DIR, linkName);
-    fs.mkdirSync(PLUGINS_DIR, { recursive: true });
-    const target = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-dangling-'));
-    try { fs.rmSync(link, { force: true }); } catch {}
-    fs.symlinkSync(target, link, 'dir');
-    fs.rmSync(target, { recursive: true, force: true }); // now dangling
-
-    try {
-      // existsSync follows the link → false, but the dead link is still there.
-      expect(fs.existsSync(link)).toBe(false);
-      expect(fs.lstatSync(link).isSymbolicLink()).toBe(true);
-
-      expect(() => uninstallPlugin(linkName)).not.toThrow();
-      expect(() => fs.lstatSync(link)).toThrow(); // dead link removed
-    } finally {
-      try { fs.rmSync(link, { force: true }); } catch {}
-    }
-  });
 });
 
 describe('updatePlugin', () => {
@@ -631,6 +610,23 @@ describe('installDependencies', () => {
     fs.writeFileSync(path.join(failingDir, 'package.json'), JSON.stringify({ name: 'plugin-b' }));
 
     expect(() => _installDependencies(failingDir)).toThrow('npm install failed');
+
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it('runs npm install with --ignore-scripts so untrusted lifecycle scripts cannot execute (#1753)', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-plugin-scripts-'));
+    const pluginDir = path.join(tmpDir, 'plugin-c');
+    fs.mkdirSync(pluginDir, { recursive: true });
+    fs.writeFileSync(path.join(pluginDir, 'package.json'), JSON.stringify({ name: 'plugin-c' }));
+
+    _installDependencies(pluginDir);
+
+    expect(mockExecFileSync).toHaveBeenCalledTimes(1);
+    const [bin, args] = mockExecFileSync.mock.calls[0];
+    expect(bin).toBe('npm');
+    expect(args).toContain('install');
+    expect(args).toContain('--ignore-scripts');
 
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });

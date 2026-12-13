@@ -1,0 +1,88 @@
+#!/bin/sh
+set -eu
+
+CLI_PATH="/usr/local/bin/opencli"
+APP_BUNDLE="/Applications/OpenCLIApp.app"
+LEGACY_APP_BUNDLE="/Applications/BrowserBridge.app"
+APP_BINARY="$APP_BUNDLE/Contents/MacOS/opencli-app"
+KEEP_AWAKE_HELPER="/Library/PrivilegedHelperTools/com.opencli.browserbridge.keepawake"
+KEEP_AWAKE_PLIST="/Library/LaunchDaemons/com.opencli.browserbridge.keepawake.plist"
+RECEIPT_DIR="/Library/Application Support/BrowserBridge"
+RECEIPT_PATH="$RECEIPT_DIR/install-receipt.json"
+INSTALLED_AT="@$(date +%s)"
+PKG_VERSION="$(defaults read "$APP_BUNDLE/Contents/Info.plist" CFBundleShortVersionString 2>/dev/null || echo unknown)"
+
+restart_app_for_console_user() {
+  console_user="$(stat -f %Su /dev/console 2>/dev/null || true)"
+  if [ -z "$console_user" ] || [ "$console_user" = "root" ]; then
+    return 0
+  fi
+
+  console_uid="$(id -u "$console_user" 2>/dev/null || true)"
+  if [ -z "$console_uid" ]; then
+    return 0
+  fi
+
+  # A pkg install replaces files on disk, but a menu-bar app process keeps
+  # running the old binary until it is restarted. Restart it so users do not
+  # keep invoking stale updater/config code after installation.
+  pkill -x opencli-app 2>/dev/null || true
+  sleep 0.5
+  launchctl asuser "$console_uid" sudo -u "$console_user" \
+    open -na "$APP_BUNDLE" 2>/dev/null || true
+}
+
+if [ ! -x "$APP_BINARY" ]; then
+  echo "OpenCLIApp binary is missing or not executable: $APP_BINARY" >&2
+  echo "The package payload may have been relocated by macOS Installer; OpenCLIApp.pkg must be built with BundleIsRelocatable=false." >&2
+  exit 1
+fi
+
+if [ -d "$LEGACY_APP_BUNDLE" ] && [ "$LEGACY_APP_BUNDLE" != "$APP_BUNDLE" ]; then
+  rm -rf "$LEGACY_APP_BUNDLE"
+fi
+
+chmod 0755 "$CLI_PATH"
+
+if [ -f "$KEEP_AWAKE_HELPER" ]; then
+  chmod 0755 "$KEEP_AWAKE_HELPER" || echo "warning: failed to chmod keep-awake helper: $KEEP_AWAKE_HELPER" >&2
+else
+  echo "warning: keep-awake helper missing after install: $KEEP_AWAKE_HELPER" >&2
+fi
+
+if [ -f "$KEEP_AWAKE_PLIST" ]; then
+  chmod 0644 "$KEEP_AWAKE_PLIST" || echo "warning: failed to chmod keep-awake plist: $KEEP_AWAKE_PLIST" >&2
+else
+  echo "warning: keep-awake plist missing after install: $KEEP_AWAKE_PLIST" >&2
+fi
+
+mkdir -p "$RECEIPT_DIR"
+cat >"$RECEIPT_PATH" <<JSON
+{
+  "schemaVersion": 1,
+  "installedAt": "$INSTALLED_AT",
+  "installedBy": "pkg",
+  "pkgVersion": "$PKG_VERSION",
+  "shimPath": "$CLI_PATH",
+  "managedShimMarker": "OPENCLIAPP_MANAGED_SHIM"
+}
+JSON
+chmod 0644 "$RECEIPT_PATH"
+
+if [ -f "$KEEP_AWAKE_PLIST" ] && [ -x "$KEEP_AWAKE_HELPER" ]; then
+  launchctl bootstrap system "$KEEP_AWAKE_PLIST" 2>/dev/null || {
+    launchctl bootout system "$KEEP_AWAKE_PLIST" 2>/dev/null || true
+    launchctl bootstrap system "$KEEP_AWAKE_PLIST" 2>/dev/null || \
+      echo "warning: failed to bootstrap keep-awake helper" >&2
+  }
+  launchctl enable system/com.opencli.browserbridge.keepawake 2>/dev/null || \
+    echo "warning: failed to enable keep-awake helper" >&2
+  launchctl kickstart -k system/com.opencli.browserbridge.keepawake 2>/dev/null || \
+    echo "warning: failed to kickstart keep-awake helper" >&2
+else
+  echo "warning: skipping keep-awake helper bootstrap because payload files are not ready" >&2
+fi
+
+restart_app_for_console_user
+
+exit 0

@@ -3,19 +3,23 @@ import * as path from 'node:path';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({
+    ensureOnChatGPT: vi.fn(),
     getChatGPTVisibleImageUrls: vi.fn(),
     clearChatGPTDraft: vi.fn(),
     prepareChatGPTImagePaths: vi.fn(),
     sendChatGPTMessage: vi.fn(),
     uploadChatGPTImages: vi.fn(),
+    navigateToProject: vi.fn(),
     waitForChatGPTImages: vi.fn(),
     getChatGPTImageAssets: vi.fn(),
     saveBase64ToFile: vi.fn(),
 }));
 
 vi.mock('./utils.js', () => ({
+    ensureOnChatGPT: mocks.ensureOnChatGPT,
     clearChatGPTDraft: mocks.clearChatGPTDraft,
     getChatGPTVisibleImageUrls: mocks.getChatGPTVisibleImageUrls,
+    navigateToProject: mocks.navigateToProject,
     normalizeBooleanFlag: (value, fallback = false) => {
         if (typeof value === 'boolean') return value;
         if (value == null || value === '') return fallback;
@@ -51,11 +55,13 @@ function createPage() {
 
 beforeEach(() => {
     vi.restoreAllMocks();
+    mocks.ensureOnChatGPT.mockReset().mockResolvedValue(false);
     mocks.clearChatGPTDraft.mockReset().mockResolvedValue(undefined);
     mocks.prepareChatGPTImagePaths.mockReset().mockImplementation(async (paths) => ({ ok: true, paths }));
     mocks.getChatGPTVisibleImageUrls.mockReset().mockResolvedValue([]);
     mocks.sendChatGPTMessage.mockReset().mockResolvedValue(true);
     mocks.uploadChatGPTImages.mockReset().mockResolvedValue({ ok: true });
+    mocks.navigateToProject.mockReset().mockResolvedValue(undefined);
     mocks.waitForChatGPTImages.mockReset().mockResolvedValue(['https://images.example/generated.png']);
     mocks.getChatGPTImageAssets.mockReset().mockResolvedValue([{
         url: 'https://images.example/generated.png',
@@ -63,6 +69,14 @@ beforeEach(() => {
         mimeType: 'image/png',
     }]);
     mocks.saveBase64ToFile.mockReset().mockResolvedValue(undefined);
+});
+
+it('activates the owned session before navigating or sending an image prompt', async () => {
+    const page = createPage();
+    await imageCommand.func(page, { prompt: 'Synthetic icon', timeout: 10, sd: true });
+    expect(mocks.ensureOnChatGPT).toHaveBeenCalledWith(page);
+    expect(mocks.ensureOnChatGPT.mock.invocationCallOrder[0]).toBeLessThan(page.goto.mock.invocationCallOrder[0]);
+    expect(page.goto.mock.invocationCallOrder[0]).toBeLessThan(mocks.sendChatGPTMessage.mock.invocationCallOrder[0]);
 });
 
 describe('chatgpt image output paths', () => {
@@ -89,6 +103,22 @@ describe('chatgpt image output paths', () => {
 });
 
 describe('chatgpt image upload flow', () => {
+    it('starts image generation inside a specified project', async () => {
+        const page = createPage();
+        await imageCommand.func(page, {
+            prompt: 'cat in a lab',
+            project: '12345678',
+            op: '',
+            sd: true,
+            timeout: 240,
+        });
+
+        expect(mocks.navigateToProject).toHaveBeenCalledWith(page, '12345678');
+        expect(page.goto).not.toHaveBeenCalled();
+        expect(mocks.clearChatGPTDraft).toHaveBeenCalled();
+        expect(mocks.sendChatGPTMessage).toHaveBeenCalledWith(page, 'Generate an image of: cat in a lab');
+    });
+
     it('uploads local images before sending an edit prompt', async () => {
         mocks.prepareChatGPTImagePaths.mockResolvedValue({ ok: true, paths: ['/abs/cat.png', '/abs/dog.jpg'] });
         await imageCommand.func(createPage(), {
@@ -142,6 +172,13 @@ describe('chatgpt image upload flow', () => {
 });
 
 describe('chatgpt image failure contracts', () => {
+    it('returns the persisted URL after image rendering replaces a local draft ID', async () => {
+        const page = createPage();
+        page.evaluate.mockResolvedValueOnce('https://chatgpt.com/c/local-chatgpt%3Asynthetic').mockResolvedValue('https://chatgpt.com/c/persisted-image-test');
+        const rows = await imageCommand.func(page, { prompt: 'synthetic image', sd: true, timeout: 30 });
+        expect(rows[0].link).toBe('🔗 https://chatgpt.com/c/persisted-image-test');
+    });
+
     it('fails fast when the image prompt cannot be sent', async () => {
         mocks.sendChatGPTMessage.mockResolvedValue(false);
 

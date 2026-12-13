@@ -1,22 +1,35 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-const { mockGetDaemonHealth, mockConnect, mockClose, mockFindShadowedUserAdapters } = vi.hoisted(() => ({
+const {
+  mockGetDaemonHealth,
+  mockSendCommand,
+  mockSetDaemonCommandTimeoutSeconds,
+  mockFindShadowedUserAdapters,
+  mockGetCachedLatestExtensionVersion,
+} = vi.hoisted(() => ({
   mockGetDaemonHealth: vi.fn(),
-  mockConnect: vi.fn(),
-  mockClose: vi.fn(),
+  mockSendCommand: vi.fn(),
+  mockSetDaemonCommandTimeoutSeconds: vi.fn(),
   mockFindShadowedUserAdapters: vi.fn(),
+  mockGetCachedLatestExtensionVersion: vi.fn(),
 }));
 
-vi.mock('./browser/daemon-client.js', () => ({
-  getDaemonHealth: mockGetDaemonHealth,
-}));
+vi.mock('./browser/daemon-transport.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./browser/daemon-transport.js')>();
+  return {
+    ...actual,
+    getDaemonHealth: mockGetDaemonHealth,
+  };
+});
 
-vi.mock('./browser/index.js', () => ({
-  BrowserBridge: class {
-    connect = mockConnect;
-    close = mockClose;
-  },
-}));
+vi.mock('./browser/daemon-client.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./browser/daemon-client.js')>();
+  return {
+    ...actual,
+    sendCommand: mockSendCommand,
+    setDaemonCommandTimeoutSeconds: mockSetDaemonCommandTimeoutSeconds,
+  };
+});
 
 vi.mock('./adapter-shadow.js', async () => {
   const actual = await vi.importActual<typeof import('./adapter-shadow.js')>('./adapter-shadow.js');
@@ -26,6 +39,10 @@ vi.mock('./adapter-shadow.js', async () => {
   };
 });
 
+vi.mock('./update-check.js', () => ({
+  getCachedLatestExtensionVersion: mockGetCachedLatestExtensionVersion,
+}));
+
 import { renderBrowserDoctorReport, runBrowserDoctor } from './doctor.js';
 
 describe('doctor report rendering', () => {
@@ -34,12 +51,10 @@ describe('doctor report rendering', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     mockFindShadowedUserAdapters.mockReturnValue([]);
-    // Doctor always runs live connectivity. Tests that want connect to fail override.
-    mockConnect.mockResolvedValue({
-      evaluate: vi.fn().mockResolvedValue(2),
-      closeWindow: vi.fn().mockResolvedValue(undefined),
-    });
-    mockClose.mockResolvedValue(undefined);
+    mockGetCachedLatestExtensionVersion.mockReturnValue(undefined);
+    // Doctor always runs a live daemon-to-extension command. Tests that want
+    // connectivity to fail override this result.
+    mockSendCommand.mockResolvedValue([]);
   });
 
   it('renders OK-style report when daemon and extension connected', () => {
@@ -164,7 +179,7 @@ describe('doctor report rendering', () => {
   });
 
   it('reports daemon not running when connectivity fails and daemon stays stopped', async () => {
-    mockConnect.mockRejectedValueOnce(new Error('Could not start daemon'));
+    mockSendCommand.mockRejectedValueOnce(new Error('Could not start daemon'));
     mockGetDaemonHealth.mockResolvedValueOnce({ state: 'stopped', status: null });
 
     const report = await runBrowserDoctor();
@@ -175,6 +190,64 @@ describe('doctor report rendering', () => {
     expect(report.issues).toEqual(expect.arrayContaining([
       expect.stringContaining('Daemon is not running'),
     ]));
+  });
+
+  it('reports a stale default profile when it is not among the connected profiles', async () => {
+    const fs = await import('node:fs');
+    const os = await import('node:os');
+    const path = await import('node:path');
+    const configDir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-doctor-profile-'));
+    fs.writeFileSync(
+      path.join(configDir, 'browser-profiles.json'),
+      JSON.stringify({ version: 1, aliases: { work: 'zvypsyje' }, defaultContextId: 'zvypsyje' }),
+    );
+    vi.stubEnv('OPENCLI_CONFIG_DIR', configDir);
+    try {
+      mockGetDaemonHealth.mockResolvedValueOnce({
+        state: 'ready',
+        status: {
+          extensionConnected: true,
+          extensionVersion: '1.0.22',
+          profiles: [{ contextId: 'pavmrekj', extensionConnected: true }],
+        },
+      });
+
+      const report = await runBrowserDoctor();
+
+      expect(report.issues).toEqual(expect.arrayContaining([
+        expect.stringContaining('Default browser profile is stale: work (zvypsyje)'),
+      ]));
+      expect(report.issues.join('\n')).toContain('fall back to the only connected profile: pavmrekj');
+    } finally {
+      vi.unstubAllEnvs();
+      fs.rmSync(configDir, { recursive: true, force: true });
+    }
+  });
+
+  it('threads the configured default profile into the health read', async () => {
+    const fs = await import('node:fs');
+    const os = await import('node:os');
+    const path = await import('node:path');
+    const configDir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-doctor-profile-'));
+    fs.writeFileSync(
+      path.join(configDir, 'browser-profiles.json'),
+      JSON.stringify({ version: 1, aliases: {}, defaultContextId: 'zvypsyje' }),
+    );
+    vi.stubEnv('OPENCLI_CONFIG_DIR', configDir);
+    vi.stubEnv('OPENCLI_PROFILE', '');
+    try {
+      mockGetDaemonHealth.mockResolvedValueOnce({
+        state: 'ready',
+        status: { extensionConnected: true },
+      });
+
+      await runBrowserDoctor();
+
+      expect(mockGetDaemonHealth).toHaveBeenCalledWith({ preferredContextId: 'zvypsyje' });
+    } finally {
+      vi.unstubAllEnvs();
+      fs.rmSync(configDir, { recursive: true, force: true });
+    }
   });
 
   it('reports flapping when live check succeeds but final status shows extension disconnected', async () => {
@@ -203,24 +276,17 @@ describe('doctor report rendering', () => {
     ]));
   });
 
-  it('uses the fast default timeout for live connectivity checks', async () => {
-    let timeoutSeen: number | undefined;
-    const closeWindow = vi.fn().mockResolvedValue(undefined);
-    mockConnect.mockImplementationOnce(async (opts?: { timeout?: number; session?: string; surface?: string }) => {
-      timeoutSeen = opts?.timeout;
-      expect(opts?.session).toBe('__doctor__');
-      expect(opts?.surface).toBe('browser');
-      return {
-        evaluate: vi.fn().mockResolvedValue(2),
-        closeWindow,
-      };
-    });
+  it('uses a windowless extension command and the fast default timeout for live connectivity checks', async () => {
     mockGetDaemonHealth.mockResolvedValueOnce({ state: 'ready', status: { extensionConnected: true } });
 
     await runBrowserDoctor();
 
-    expect(timeoutSeen).toBe(8);
-    expect(closeWindow).toHaveBeenCalledTimes(1);
+    expect(mockSetDaemonCommandTimeoutSeconds.mock.calls).toEqual([[8], [null]]);
+    expect(mockSendCommand).toHaveBeenCalledWith('cookies', {
+      domain: 'opencli-probe.invalid',
+      session: '__doctor__',
+      surface: 'browser',
+    });
   });
 
   it('reports an issue when the extension is connected but does not report a version', async () => {
@@ -256,6 +322,58 @@ describe('doctor report rendering', () => {
     expect(report.daemonStale).toBe(true);
     expect(report.issues).toEqual(expect.arrayContaining([
       expect.stringContaining('Stale daemon detected: daemon v1.7.6 != CLI v1.7.9'),
+    ]));
+  });
+
+  it('warns when the connected extension predates command journal support', async () => {
+    mockGetDaemonHealth.mockResolvedValueOnce({
+      state: 'ready',
+      status: {
+        daemonVersion: '1.8.8',
+        extensionConnected: true,
+        extensionVersion: '1.0.21',
+        extensionCompatRange: '>=1.7.0',
+      },
+    });
+
+    const report = await runBrowserDoctor({ cliVersion: '1.8.8' });
+    const text = strip(renderBrowserDoctorReport(report));
+
+    expect(report.issues).toEqual(expect.arrayContaining([
+      expect.stringContaining('Extension v1.0.21 does not report command journal support'),
+    ]));
+    expect(text).toContain('[WARN] Extension: connected (v1.0.21)');
+    expect(text).not.toContain('Everything looks good!');
+  });
+
+  it('does not warn at the command journal compatibility floor', async () => {
+    mockGetDaemonHealth.mockResolvedValueOnce({
+      state: 'ready',
+      status: {
+        daemonVersion: '1.8.8',
+        extensionConnected: true,
+        extensionVersion: '1.0.22',
+        extensionCompatRange: '>=1.7.0',
+      },
+    });
+
+    const report = await runBrowserDoctor({ cliVersion: '1.8.8' });
+
+    expect(report.issues).not.toEqual(expect.arrayContaining([
+      expect.stringContaining('does not report command journal support'),
+    ]));
+  });
+
+  it('warns for legacy extension versions without the independent-version handshake', async () => {
+    mockGetDaemonHealth.mockResolvedValueOnce({
+      state: 'ready',
+      status: { daemonVersion: '1.8.8', extensionConnected: true, extensionVersion: '1.7.2' },
+    });
+
+    const report = await runBrowserDoctor({ cliVersion: '1.8.8' });
+
+    expect(report.issues).toEqual(expect.arrayContaining([
+      expect.stringContaining('Extension v1.7.2 does not report command journal support'),
     ]));
   });
 
@@ -300,7 +418,7 @@ describe('doctor report rendering', () => {
     mockGetDaemonHealth.mockResolvedValue(status);
     // Real connectivity would fail in profile-required state; force it here so
     // the test exercises the profile-required issue path, not the flaky path.
-    mockConnect.mockRejectedValueOnce(new Error('profile required'));
+    mockSendCommand.mockRejectedValueOnce(new Error('profile required'));
 
     const report = await runBrowserDoctor();
 
