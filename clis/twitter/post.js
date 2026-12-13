@@ -1,7 +1,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { cli, Strategy } from '@jackwener/opencli/registry';
-import { CommandExecutionError, TimeoutError } from '@jackwener/opencli/errors';
+import { AuthRequiredError, CommandExecutionError, TimeoutError } from '@jackwener/opencli/errors';
 import { unwrapBrowserResult } from './shared.js';
 import { buildTwitterToastClassifierSource, isRecoverableFileInputError } from './utils.js';
 
@@ -297,10 +297,38 @@ cli({
         const absPaths = kwargs.images ? validateImagePaths(String(kwargs.images)) : [];
         const text = String(kwargs.text ?? '');
 
+        // Fail fast when the browser session is not logged into X. This avoids a
+        // long composer timeout and gives an actionable connection/auth hint.
+        const cookies = await page.getCookies({ url: 'https://x.com' });
+        const ct0 = cookies.find((c) => c.name === 'ct0')?.value || null;
+        if (!ct0) {
+            throw new AuthRequiredError('x.com', 'Not logged into X/Twitter (missing ct0 cookie). Open x.com in your connected Chrome profile and log in, then retry.');
+        }
+
         // The current X standalone composer is /compose/post. It keeps a single,
         // visible composer and is the same route used by the reply command.
         await page.goto(COMPOSE_URL, { waitUntil: 'load', settleMs: 2500 });
-        await page.wait({ selector: '[data-testid="tweetTextarea_0"]', timeout: 15 });
+        try {
+            await page.wait({ selector: '[data-testid="tweetTextarea_0"]', timeout: 15 });
+        } catch (err) {
+            const loginState = await page.evaluate(`(() => {
+                const text = (document.body?.innerText || '').toLowerCase();
+                const hasLogin = !!document.querySelector('a[href="/login"], a[href="/i/flow/login"], [data-testid="loginButton"]');
+                const hasComposer = !!document.querySelector('[data-testid="tweetTextarea_0"]');
+                return { hasLogin, hasComposer, url: location.href, title: document.title || '', snippet: text.slice(0, 160) };
+            })()`).catch(() => null);
+
+            if (loginState && !loginState.hasComposer && loginState.hasLogin) {
+                throw new AuthRequiredError('x.com', 'X composer is not available because this browser session is not logged in. Log in on x.com in the connected profile, then retry.');
+            }
+
+            const detail = loginState?.url ? ` (current page: ${loginState.url})` : '';
+            const reason = err instanceof Error ? err.message : String(err);
+            throw new CommandExecutionError(
+                `Tweet composer did not load${detail}.`,
+                `Make sure the Browser Bridge is connected to a logged-in X session. Original error: ${reason}`
+            );
+        }
 
         // Attach media before inserting text. Uploading media after Draft.js has
         // text can re-render/reset the editor, causing image-only posts.

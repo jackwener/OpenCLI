@@ -1,6 +1,6 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { CommandExecutionError, TimeoutError } from '@jackwener/opencli/errors';
+import { AuthRequiredError, CommandExecutionError, TimeoutError } from '@jackwener/opencli/errors';
 import { cli, Strategy } from '@jackwener/opencli/registry';
 import { parseTweetUrl, unwrapBrowserResult } from './shared.js';
 import {
@@ -251,6 +251,15 @@ cli({
             // Home timeline behind a loading dialog. openReplyComposer falls
             // back to the target tweet's visible Reply action.
             const target = parseTweetUrl(kwargs.url);
+
+            // Fail fast on missing X auth so we don't burn time waiting for a
+            // composer that will never appear in a logged-out browser session.
+            const cookies = await page.getCookies({ url: 'https://x.com' });
+            const ct0 = cookies.find((c) => c.name === 'ct0')?.value || null;
+            if (!ct0) {
+                throw new AuthRequiredError('x.com', 'Not logged into X/Twitter (missing ct0 cookie). Open x.com in your connected Chrome profile and log in, then retry.');
+            }
+
             const composer = await openReplyComposer(page, kwargs.url);
             if (!composer?.ok) {
                 throw new CommandExecutionError(composer?.message ?? 'Could not open the reply composer.', 'Open the tweet in the browser and check whether the reply box is available.');
