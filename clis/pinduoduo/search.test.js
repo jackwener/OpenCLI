@@ -6,12 +6,9 @@ import './search.js';
 
 const SEARCH_URL = 'https://mobile.yangkeduo.com/search_result.html';
 
-const originalWindow = globalThis.window;
-const originalDocument = globalThis.document;
-
+const windows = [];
 afterEach(() => {
-  globalThis.window = originalWindow;
-  globalThis.document = originalDocument;
+  for (const win of windows.splice(0)) win.close();
 });
 
 /**
@@ -28,8 +25,7 @@ function pageWithRawData(rawData, url = SEARCH_URL) {
     callback();
     return 0;
   });
-  globalThis.window = dom.window;
-  globalThis.document = dom.window.document;
+  windows.push(dom.window);
   return {
     pollTimer,
     goto: vi.fn().mockResolvedValue(undefined),
@@ -44,18 +40,6 @@ function storeWith(dataOverrides, storeExtras = {}) {
 }
 
 describe('pinduoduo search helpers', () => {
-  it('clamps limit into the SSR first page', () => {
-    expect(__test__.clampInt(100, 10, 1, 20)).toBe(20);
-    expect(__test__.clampInt(0, 10, 1, 20)).toBe(1);
-    expect(__test__.clampInt('7', 10, 1, 20)).toBe(7);
-    expect(__test__.clampInt(7.9, 10, 1, 20)).toBe(7);
-  });
-
-  it('falls back for unusable limit values', () => {
-    expect(__test__.clampInt(undefined, 10, 1, 20)).toBe(10);
-    expect(__test__.clampInt('not-a-number', 10, 1, 20)).toBe(10);
-  });
-
   it('trims the query and rejects an empty one', () => {
     expect(__test__.requireQuery('  手机壳 ')).toBe('手机壳');
     expect(() => __test__.requireQuery('   ')).toThrow();
@@ -74,6 +58,12 @@ describe('pinduoduo search helpers', () => {
 
 describe('pinduoduo search page extraction', () => {
   const command = getRegistry().get('pinduoduo/search');
+
+  it.each([0, 21, 2.5, 'invalid'])('rejects unsupported limit %s before navigation', async limit => {
+    const page = pageWithRawData(undefined);
+    await expect(command.func(page, { query: '手机壳', limit })).rejects.toMatchObject({ code: 'ARGUMENT' });
+    expect(page.goto).not.toHaveBeenCalled();
+  });
 
   it('reads the SSR list in the page and maps displayed price apart from group price', async () => {
     const items = [
@@ -164,13 +154,12 @@ describe('pinduoduo search page extraction', () => {
 
   it('returns the login error without waiting for the list', async () => {
     const page = pageWithRawData(storeWith({ hasLogin: false, ssrListData: { list: [] } }));
-    const startedAt = Date.now();
 
     await expect(command.func(page, { query: '手机壳', limit: 1 })).rejects.toMatchObject({
       code: 'AUTH_REQUIRED',
     });
 
-    expect(Date.now() - startedAt).toBeLessThan(1000);
+    expect(page.pollTimer).not.toHaveBeenCalled();
     expect(page.evaluate).toHaveBeenCalledTimes(1);
   });
 
@@ -187,13 +176,18 @@ describe('pinduoduo search page extraction', () => {
     SEARCH_URL,
     'https://mobile.yangkeduo.com/other/login.html',
     'https://example.com/login.html',
-  ])('reports EMPTY_RESULT without rawData on %s', async url => {
+  ])('reports a page failure without rawData on %s', async url => {
     const page = pageWithRawData(undefined, url);
 
     await expect(command.func(page, { query: '手机壳', limit: 1 })).rejects.toMatchObject({
-      code: 'EMPTY_RESULT',
+      code: 'COMMAND_EXEC',
     });
-    expect(page.pollTimer).toHaveBeenCalledTimes(40);
+    expect(page.pollTimer).toHaveBeenCalled();
+  });
+
+  it('distinguishes an unhydrated store from an explicit empty list', async () => {
+    const page = pageWithRawData(storeWith({ hasLogin: true }));
+    await expect(command.func(page, { query: '手机壳', limit: 1 })).rejects.toMatchObject({ code: 'COMMAND_EXEC' });
   });
 
   it('reports EMPTY_RESULT for an empty results list while logged in', async () => {
