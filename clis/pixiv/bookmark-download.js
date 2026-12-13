@@ -73,6 +73,7 @@ async function commitIllustPlan(plan) {
     for (const file of plan.files) {
       const destination = path.join(staging, file.filename);
       const result = await httpDownload(file.url, destination, {
+        allowHttpUrl: url => Boolean(parsePixivImageUrl(url, 'Pixiv image download')),
         headers: { Referer: 'https://www.pixiv.net/' },
         timeout: 60000,
         includeContentType: true,

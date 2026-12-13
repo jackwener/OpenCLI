@@ -12,6 +12,7 @@ import * as path from 'node:path';
 import { ArgumentError, getErrorMessage } from '../errors.js';
 import {
   httpDownload,
+  type DownloadOptions,
   ytdlpDownload,
   sanitizeFilename,
 } from './index.js';
@@ -37,6 +38,8 @@ export interface MediaDownloadOptions {
   cookies?: string;
   /** Browser credentials scoped to the individual HTTP or yt-dlp URL */
   browserCookies?: BrowserCookie[];
+  /** Applies to direct HTTP transfers, including every redirect. */
+  allowHttpUrl?: DownloadOptions['allowHttpUrl'];
   /** HTTP idle timeout in ms (default: 30000 for images, 60000 for videos) */
   timeout?: number;
   /** File name prefix (default: 'download') */
@@ -120,6 +123,7 @@ export async function downloadMedia(
           result = await httpDownload(media.url, destPath, {
             cookies,
             browserCookies,
+            allowHttpUrl: options.allowHttpUrl,
             timeout: dlTimeout,
             onProgress: (received, total) => {
               if (progressBar) progressBar.update(received, total);

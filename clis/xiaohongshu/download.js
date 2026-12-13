@@ -7,21 +7,25 @@
  * Accepts a full xiaohongshu.com URL with xsec_token or an xhslink short link.
  */
 import { cli, Strategy } from '@jackwener/opencli/registry';
-import { NOTE_MEDIA_JS, mediaUrl } from './note-media.js';
+import { NOTE_MEDIA_JS, mediaUrl, validatedNoteMedia } from './note-media.js';
 import { downloadMedia } from '@jackwener/opencli/download/media-download';
 import { CommandExecutionError, EmptyResultError } from '@jackwener/opencli/errors';
 import { readXhsDetailPage } from './risk-control.js';
 import { buildNoteUrl, parseNoteId } from './note-helpers.js';
 
-export function buildDownloadExtractJs(noteId) {
-    const fallback = /^[a-f0-9]+$/i.test(noteId) ? noteId : '';
+export function buildDownloadExtractJs(noteId, cookieRoot = 'xiaohongshu.com') {
+    const expected = /^[a-f0-9]+$/i.test(noteId) ? noteId : '';
     return String.raw`(() => {
-        const current = (${parseNoteId})(location.pathname);
-        const noteId = /^[a-f0-9]+$/i.test(current) ? current : ${JSON.stringify(fallback)};
         const securityBlock = /安全限制|访问链接异常/.test(document.body?.innerText || '')
             || /website-login\/error|error_code=300017|error_code=300031/.test(location.href);
+        if (securityBlock) return { securityBlock };
+        const allowed = ${JSON.stringify(['https://' + cookieRoot, 'https://www.' + cookieRoot])};
+        const noteId = (${parseNoteId})(location.pathname);
+        const expected = ${JSON.stringify(expected)};
+        if (!allowed.includes(location.origin) || !/^[a-f0-9]{24}$/i.test(noteId)
+            || (expected && expected !== noteId)) return { noteId: '', media: [] };
         const root = document.querySelector('#noteContainer') || document;
-        return { noteId, securityBlock, media: securityBlock ? [] : ${NOTE_MEDIA_JS}(noteId, root) };
+        return { noteId, media: ${NOTE_MEDIA_JS}(noteId, root) };
     })()`;
 }
 
@@ -54,7 +58,7 @@ export async function runDownload(page, kwargs, siteConfig = XHS_DOWNLOAD_SITE) 
             cookieRoot,
             ...(signedUrlHint ? { signedUrlHint } : {}),
         }),
-        extractJs: buildDownloadExtractJs(noteId),
+        extractJs: buildDownloadExtractJs(noteId, cookieRoot),
         siteName: displayName,
         securityHelp: /^https?:\/\//.test(rawInput)
             ? 'The page may be temporarily restricted. Try again later or from a different session.'
@@ -65,26 +69,21 @@ export async function runDownload(page, kwargs, siteConfig = XHS_DOWNLOAD_SITE) 
     if (!data || typeof data !== 'object' || !Array.isArray(data.media)) {
         throw new CommandExecutionError(`${displayName} media extraction returned malformed payload.`);
     }
-    if (data.media.length === 0) {
-        throw new EmptyResultError(commandLabel, `No downloadable media found on this ${site === 'rednote' ? 'rednote ' : ''}note.`);
-    }
-    const resolvedNoteId = data.noteId || noteId;
-    if (typeof resolvedNoteId !== 'string' || !/^[a-f0-9]+$/i.test(resolvedNoteId)
+    const resolvedNoteId = data.noteId;
+    if (typeof resolvedNoteId !== 'string' || !/^[a-f0-9]{24}$/i.test(resolvedNoteId)
         || (/^[a-f0-9]+$/i.test(noteId) && resolvedNoteId !== noteId)) {
         throw new CommandExecutionError(`${displayName} did not resolve the requested note. Check the signed URL.`);
     }
+    if (data.media.length === 0) {
+        throw new EmptyResultError(commandLabel, `No downloadable media found on this ${site === 'rednote' ? 'rednote ' : ''}note.`);
+    }
     // CDN URLs carry their own authorization. Do not export the user's session.
-    const media = data.media.map(item => {
-        const url = mediaUrl(item?.url);
-        if (!url || !['image', 'video'].includes(item.type)) {
-            throw new CommandExecutionError(`${displayName} returned an unsupported media source.`);
-        }
-        return { type: item.type, url };
-    });
+    const media = validatedNoteMedia(data.media, displayName);
     return downloadMedia(media, {
         output,
         subdir: resolvedNoteId,
         filenamePrefix: resolvedNoteId,
+        allowHttpUrl: url => Boolean(mediaUrl(url)),
         timeout: 60000,
     });
 }

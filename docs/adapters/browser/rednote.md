@@ -41,6 +41,8 @@ opencli rednote download "https://www.rednote.com/search_result/<id>?xsec_token=
 `note` preserves the original field/value rows and appends available metadata in the same page read. `images` is an ordered array. `has_video` can be true even when there is no playable `video` URL. `date` and `location` come from the detail panel.
 
 > Note: `note`, `comments`, and `download` require a full signed rednote.com note URL with `xsec_token`. Bare note IDs and xhslink.com short links are not accepted because they cannot prove the rednote host/cookie identity before navigation.
+
+Signed note links must use HTTPS on the selected site's main host or its `www` host with a single nonempty `xsec_token`. A download verifies the final 24-character note ID before naming the files. Each media redirect must remain on a supported media host.
 > With `comments --with-replies`, `reply_to` is the direct reply target displayed by the page. Replies without an explicit `回复 <name>` marker target the enclosing top-level comment.
 
 ## Prerequisites

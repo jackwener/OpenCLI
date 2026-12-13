@@ -66,7 +66,7 @@ references, and interactive tables follow the same walk as other controls.
 - `src/pipeline/transform.ts` — transform helpers
 - `src/pipeline/steps/` — concrete steps such as:
   - `fetch` — each request has a deadline through body consumption (30 seconds in Node, 15 in the browser). An explicit step `timeout` in seconds overrides that request deadline within the outer command budget. Implicit batches use free row references in the URL. Both transports validate JSON bodies before dispatch and keep HTTP failures separate from successful JSON payloads.
-  - `download` — HTTP timeouts apply while waiting for headers and between chunks. The pipeline accepts seconds and passes milliseconds to `httpDownload`. Each redirect starts a new request.
+  - `download` — HTTP timeouts apply while waiting for headers and between chunks. The pipeline accepts seconds and passes milliseconds to `httpDownload`. Each redirect starts a new request. Direct HTTP media downloads can supply `allowHttpUrl` to check every destination before dispatch, including redirect targets.
     Browser cookies stay structured until the transport filters them by host, path, HTTPS and expiry. Origin changes permanently drop credentials for that redirect chain. Each yt-dlp process gets only its target's cookies in a private temporary directory, with no automatic browser profile import.
   - `browser`
   - `intercept`

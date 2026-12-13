@@ -34,9 +34,10 @@ function notePage({ title = '', desc = '正文在这里', author = '芭比 Q' } 
     </body></html>`;
 }
 function createPageMock(evaluateResult) {
+    const goto = vi.fn().mockResolvedValue(undefined);
     return {
-        goto: vi.fn().mockResolvedValue(undefined),
-        evaluate: vi.fn().mockResolvedValue(evaluateResult),
+        goto,
+        evaluate: vi.fn(async () => evaluateResult && ({ pageUrl: goto.mock.lastCall?.[0], ...evaluateResult })),
         snapshot: vi.fn().mockResolvedValue(undefined),
         click: vi.fn().mockResolvedValue(undefined),
         typeText: vi.fn().mockResolvedValue(undefined),
@@ -78,6 +79,15 @@ describe('parseNoteId', () => {
     });
 });
 describe('buildNoteUrl', () => {
+    it.each([
+        'https://user@www.xiaohongshu.com/explore/abc123',
+        'https://www.xiaohongshu.com:8443/explore/abc123',
+        'https://www.xiaohongshu.com/explore/abc123/extra',
+        'http://www.xiaohongshu.com/explore/abc123',
+        'https://www.xiaohongshu.com/explore/abc123?xsec_token=one&',
+    ])('rejects an ambiguous or untrusted signed note target %s', base => {
+        expect(() => buildNoteUrl(base + (base.endsWith('&') ? '' : '?') + 'xsec_token=fixture')).toThrow(/signed URL/);
+    });
     it('returns full URL as-is when given https URL', () => {
         const url = 'https://www.xiaohongshu.com/search_result/abc123?xsec_token=tok';
         expect(buildNoteUrl(url)).toBe(url);
@@ -94,6 +104,22 @@ describe('buildNoteUrl', () => {
 });
 describe('xiaohongshu note', () => {
     const command = getRegistry().get('xiaohongshu/note');
+
+    it('reads counts and tags only from the current note, without returning signed query parameters', () => {
+        const html = notePage({ title: 'Current' }).replace('<body>', `<body>
+          <div class="interact-container"><span class="like-wrapper"><span class="count">999</span></span></div>
+          <div id="detail-desc"><a class="tag">another note</a></div>`);
+        const data = runExtract(html);
+        expect(data.likes).toBe('10');
+        expect(data.tags).toEqual([]);
+        expect(data.pageUrl).toBe('https://www.xiaohongshu.com/explore/69c131c9000000002800be4c');
+    });
+
+    it('rejects partial count strings instead of publishing unrelated text', async () => {
+        const url = 'https://www.xiaohongshu.com/explore/69c131c9000000002800be4c?xsec_token=fixture';
+        const page = createPageMock({ pageUrl: url, title: 'Note', likes: '10 days', collects: '2', comments: '1' });
+        await expect(command.func(page, { 'note-id': url })).rejects.toMatchObject({ code: 'COUNTS_NOT_LOADED' });
+    });
 
     it('reads the selected carousel and detail metadata in one page evaluation', async () => {
         const id = '69c131c9000000002800be4c';
