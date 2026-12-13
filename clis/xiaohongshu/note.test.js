@@ -1,7 +1,38 @@
+import { JSDOM } from 'jsdom';
 import { describe, expect, it, vi } from 'vitest';
 import { getRegistry } from '@jackwener/opencli/registry';
 import { parseNoteId, buildNoteUrl } from './note-helpers.js';
-import './note.js';
+import { NOTE_EXTRACT_JS } from './note.js';
+
+function runExtract(html) {
+    const dom = new JSDOM(html, {
+        url: 'https://www.xiaohongshu.com/explore/69c131c9000000002800be4c?xsec_token=abc',
+        runScripts: 'outside-only',
+    });
+    return dom.window.eval(NOTE_EXTRACT_JS);
+}
+
+const RECOMMEND_FEED = `
+    <div class="feeds-container">
+      <section class="note-item"><a class="title"><span>不懂为什么...</span></a></section>
+      <section class="note-item"><a class="title"><span>另一篇推荐笔记</span></a></section>
+    </div>`;
+
+function notePage({ title = '', desc = '正文在这里', author = '芭比 Q' } = {}) {
+    return `<!doctype html><html><body>
+      <div id="noteContainer">
+        <div class="author-wrapper"><span class="username">${author}</span></div>
+        ${title ? `<div id="detail-title">${title}</div>` : ''}
+        <div id="detail-desc">${desc}</div>
+        <div class="interact-container">
+          <span class="like-wrapper"><span class="count">10</span></span>
+          <span class="collect-wrapper"><span class="count">1</span></span>
+          <span class="chat-wrapper"><span class="count">15</span></span>
+        </div>
+      </div>
+      ${RECOMMEND_FEED}
+    </body></html>`;
+}
 function createPageMock(evaluateResult) {
     return {
         goto: vi.fn().mockResolvedValue(undefined),
@@ -63,10 +94,7 @@ describe('buildNoteUrl', () => {
 });
 describe('xiaohongshu note', () => {
     const command = getRegistry().get('xiaohongshu/note');
-    it('is registered', () => {
-        expect(command).toBeDefined();
-        expect(command.func).toBeTypeOf('function');
-    });
+
     it('returns note content as field/value rows for signed full URLs', async () => {
         const page = createPageMock({
             loginWall: false,
@@ -223,6 +251,117 @@ describe('xiaohongshu note', () => {
         expect(result.find((r) => r.field === 'collects').value).toBe('0');
         expect(result.find((r) => r.field === 'comments').value).toBe('0');
     });
+    it('re-reads the interaction bar when the body renders before the counts', async () => {
+        const loaded = {
+            loginWall: false, notFound: false,
+            title: 'Late bar', desc: 'Body first', author: 'Author', tags: [],
+            pageUrl: 'https://www.xiaohongshu.com/search_result/abc123?xsec_token=tok',
+        };
+        const page = createPageMock(undefined);
+        page.evaluate
+            .mockResolvedValueOnce({ ...loaded, likes: '', collects: '', comments: '' })
+            .mockResolvedValueOnce({ ...loaded, likes: '', collects: '', comments: '' })
+            .mockResolvedValueOnce({ ...loaded, likes: '1.2万', collects: '98', comments: '45' });
+        const result = (await command.func(page, {
+            'note-id': 'https://www.xiaohongshu.com/search_result/abc123?xsec_token=tok',
+        }));
+        expect(page.goto).toHaveBeenCalledTimes(1);
+        expect(page.evaluate).toHaveBeenCalledTimes(3);
+        expect(result.find((r) => r.field === 'likes').value).toBe('1.2万');
+        expect(result.find((r) => r.field === 'collects').value).toBe('98');
+        expect(result.find((r) => r.field === 'comments').value).toBe('45');
+    });
+    it('does not re-read when every count is numeric or an explicit zero label', async () => {
+        const page = createPageMock({
+            loginWall: false, notFound: false,
+            title: 'New note', desc: 'Just posted', author: 'Author',
+            likes: '赞', collects: '3', comments: '评论', tags: [],
+        });
+        await command.func(page, { 'note-id': 'https://www.xiaohongshu.com/search_result/abc123?xsec_token=tok' });
+        expect(page.evaluate).toHaveBeenCalledTimes(1);
+    });
+    it('reads an empty like count as 0 once collects and comments have loaded', async () => {
+        // Live shape of a note with no interactions: the like .count span is
+        // empty while the other two render their labels.
+        const page = createPageMock({
+            loginWall: false, notFound: false,
+            title: '近期花絮', desc: 'Body', author: 'Author', likesPresent: true,
+            likes: '', collects: '收藏', comments: '评论', tags: [],
+        });
+        const result = (await command.func(page, {
+            'note-id': 'https://www.xiaohongshu.com/search_result/abc123?xsec_token=tok',
+        }));
+        expect(page.evaluate).toHaveBeenCalledTimes(1);
+        expect(result.find((r) => r.field === 'likes').value).toBe('0');
+        expect(result.find((r) => r.field === 'collects').value).toBe('0');
+        expect(result.find((r) => r.field === 'comments').value).toBe('0');
+    });
+    it('fails typed instead of reporting zeroes when the interaction bar never loads', async () => {
+        const page = createPageMock({
+            loginWall: false, notFound: false,
+            title: 'Stuck bar', desc: 'Body', author: 'Author',
+            pageUrl: 'https://www.xiaohongshu.com/search_result/abc123?xsec_token=tok',
+            likes: '', collects: '收藏', comments: '—', tags: [],
+        });
+        await expect(command.func(page, {
+            'note-id': 'https://www.xiaohongshu.com/search_result/abc123?xsec_token=tok',
+        })).rejects.toMatchObject({
+            code: 'COUNTS_NOT_LOADED',
+            message: expect.stringContaining('likes, comments'),
+        });
+        expect(page.evaluate).toHaveBeenCalledTimes(11);
+        expect(page.goto).toHaveBeenCalledTimes(1);
+    });
+    it.each([
+        [{ loginWall: true }, 'AUTH_REQUIRED'],
+        [{ securityBlock: true }, 'SECURITY_BLOCK'],
+        [{ notFound: true }, 'EMPTY_RESULT'],
+        [{ pageUrl: 'https://www.xiaohongshu.com/explore/def456' }, 'COMMAND_EXEC'],
+        [null, 'COMMAND_EXEC'],
+    ])('stops count polling on changed page state %j', async (change, code) => {
+        const url = 'https://www.xiaohongshu.com/explore/abc123?xsec_token=tok';
+        const initial = { pageUrl: url, title: 'Original', author: 'Author', likes: '', collects: '', comments: '' };
+        const fresh = change === null ? null : { ...initial, likes: '9', collects: '8', comments: '7', ...change };
+        const page = createPageMock(undefined);
+        page.evaluate.mockResolvedValueOnce(initial).mockResolvedValue(fresh);
+        await expect(command.func(page, { 'note-id': url })).rejects.toMatchObject({ code });
+        expect(page.evaluate).toHaveBeenCalledTimes(2);
+        expect(page.goto).toHaveBeenCalledTimes(1);
+    });
+
+    it.each(['', '25'])('reads hydrated DOM counts including like text %j', async (likes) => {
+        const url = 'https://www.xiaohongshu.com/explore/abc123?xsec_token=tok';
+        const dom = new JSDOM(notePage(), { url, runScripts: 'outside-only' });
+        const bar = dom.window.document.querySelector('.interact-container');
+        bar.querySelector('.like-wrapper .count').textContent = likes;
+        bar.remove();
+        const page = createPageMock(undefined);
+        let reads = 0;
+        page.evaluate.mockImplementation(script => {
+            if (++reads === 2) dom.window.document.querySelector('#noteContainer').append(bar);
+            return dom.window.eval(script);
+        });
+        try {
+            const rows = await command.func(page, { 'note-id': url });
+            expect(rows.find(row => row.field === 'likes').value).toBe(likes || '0');
+            expect(rows.find(row => row.field === 'comments').value).toBe('15');
+            expect(page.goto).toHaveBeenCalledTimes(1);
+            expect(reads).toBe(2);
+        } finally { dom.window.close(); }
+    });
+
+    it('does not infer zero likes from an absent like node', async () => {
+        const url = 'https://www.xiaohongshu.com/explore/abc123?xsec_token=tok';
+        const dom = new JSDOM(notePage().replace('<span class="like-wrapper"><span class="count">10</span></span>', ''), {
+            url, runScripts: 'outside-only',
+        });
+        const page = createPageMock(undefined);
+        page.evaluate.mockImplementation(script => dom.window.eval(script));
+        try {
+            await expect(command.func(page, { 'note-id': url })).rejects.toMatchObject({ code: 'COUNTS_NOT_LOADED' });
+        } finally { dom.window.close(); }
+    });
+
     it('scopes metric selectors to .interact-container to avoid matching comment like buttons', async () => {
         const page = createPageMock({
             loginWall: false, notFound: false,
@@ -245,5 +384,50 @@ describe('xiaohongshu note', () => {
         }));
         expect(result.find((r) => r.field === 'tags')).toBeUndefined();
         expect(result).toHaveLength(6);
+    });
+});
+
+describe('NOTE_EXTRACT_JS', () => {
+    it('reports an empty title for a note that has none, ignoring recommendation cards', () => {
+        const d = runExtract(notePage());
+        // Regression: the unscoped '#detail-title, .title' selector used to fall
+        // through to the recommendation feed and return '不懂为什么...' here.
+        expect(d.title).toBe('');
+        expect(d.desc).toBe('正文在这里');
+        expect(d.author).toBe('芭比 Q');
+        expect(d.likes).toBe('10');
+        expect(d.collects).toBe('1');
+        expect(d.comments).toBe('15');
+    });
+
+    it('still reads the note title when the note has one', () => {
+        const d = runExtract(notePage({ title: '尚界Z7实车体验' }));
+        expect(d.title).toBe('尚界Z7实车体验');
+        expect(d.author).toBe('芭比 Q');
+    });
+
+    it('falls back to document scope when #noteContainer is absent', () => {
+        const d = runExtract(`<!doctype html><html><body>
+          <div id="detail-title">老版布局</div>
+          <div id="detail-desc">正文</div>
+          <div class="author-wrapper"><span class="username">作者</span></div>
+        </body></html>`);
+        expect(d.title).toBe('老版布局');
+        expect(d.author).toBe('作者');
+    });
+
+    it('does not use document-level recommendation title or desc when #noteContainer is absent', () => {
+        const d = runExtract(`<!doctype html><html><body>
+          <div class="feeds-container">
+            <section class="note-item">
+              <a class="title"><span>推荐卡片标题</span></a>
+              <div class="desc">推荐卡片正文</div>
+            </section>
+          </div>
+          <div class="author-wrapper"><span class="username">作者</span></div>
+        </body></html>`);
+        expect(d.title).toBe('');
+        expect(d.desc).toBe('');
+        expect(d.author).toBe('作者');
     });
 });

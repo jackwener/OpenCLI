@@ -1,4 +1,4 @@
-import { CommandExecutionError } from '@jackwener/opencli/errors';
+import { CommandExecutionError, TimeoutError } from '@jackwener/opencli/errors';
 export const GEMINI_DOMAIN = 'gemini.google.com';
 export const GEMINI_APP_URL = 'https://gemini.google.com/app';
 export const GEMINI_DEEP_RESEARCH_DEFAULT_TOOL_LABELS = ['Deep Research', 'Deep research', '\u6df1\u5ea6\u7814\u7a76'];
@@ -22,6 +22,9 @@ const GEMINI_RESPONSE_NOISE_PATTERNS = [
     /Google Terms/gi,
     /Google Privacy Policy/gi,
     /Opens in a new window/gi,
+    /Gemini es una IA y puede cometer errores,? incluso sobre personas\.?/gi,
+    /Tu privacidad y Gemini/gi,
+    /Se abre en una ventana nueva/gi,
 ];
 const GEMINI_TRANSCRIPT_CHROME_MARKERS = ['gemini', '我的内容', '对话', 'google terms', 'google privacy policy'];
 const GEMINI_COMPOSER_SELECTORS = [
@@ -35,6 +38,32 @@ const GEMINI_COMPOSER_SELECTORS = [
 const GEMINI_COMPOSER_MARKER_ATTR = 'data-opencli-gemini-composer';
 const GEMINI_COMPOSER_PREPARE_ATTEMPTS = 4;
 const GEMINI_COMPOSER_PREPARE_WAIT_SECONDS = 1;
+function isObjectRecord(value) {
+    return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+function unwrapGeminiEvaluateResult(value, context) {
+    if (isObjectRecord(value) && Object.prototype.hasOwnProperty.call(value, 'session')) {
+        if (Object.prototype.hasOwnProperty.call(value, 'data')) {
+            return value.data;
+        }
+        throw new CommandExecutionError(`${context} returned a malformed Browser Bridge envelope`);
+    }
+    return value;
+}
+function requireGeminiArrayResult(value, context) {
+    const unwrapped = unwrapGeminiEvaluateResult(value, context);
+    if (!Array.isArray(unwrapped)) {
+        throw new CommandExecutionError(`${context} returned a malformed result`);
+    }
+    return unwrapped;
+}
+function requireGeminiObjectResult(value, context) {
+    const unwrapped = unwrapGeminiEvaluateResult(value, context);
+    if (!isObjectRecord(unwrapped)) {
+        throw new CommandExecutionError(`${context} returned a malformed result`);
+    }
+    return unwrapped;
+}
 function buildGeminiComposerLocatorScript() {
     const selectorsJson = JSON.stringify(GEMINI_COMPOSER_SELECTORS);
     const markerAttrJson = JSON.stringify(GEMINI_COMPOSER_MARKER_ATTR);
@@ -272,20 +301,26 @@ function getStateScript() {
     })()
   `;
 }
+/** Expression yielding whether the stop-response control is mounted. */
+function isGeneratingExpression() {
+    return `!!Array.from(document.querySelectorAll('button, [role="button"]')).find((node) => {
+        const text = (node.textContent || '').trim().toLowerCase();
+        const aria = (node.getAttribute('aria-label') || '').trim().toLowerCase();
+        return text === 'stop response'
+          || aria === 'stop response'
+          || text === 'detener respuesta'
+          || aria === 'detener respuesta'
+          || text === '停止回答'
+          || aria === '停止回答';
+      })`;
+}
 function readGeminiSnapshotScript() {
     return `
     (() => {
       ${buildGeminiComposerLocatorScript()}
       const composer = findComposer();
       const composerText = composer?.textContent?.replace(/\\u00a0/g, ' ').trim() || '';
-      const isGenerating = !!Array.from(document.querySelectorAll('button, [role="button"]')).find((node) => {
-        const text = (node.textContent || '').trim().toLowerCase();
-        const aria = (node.getAttribute('aria-label') || '').trim().toLowerCase();
-        return text === 'stop response'
-          || aria === 'stop response'
-          || text === '停止回答'
-          || aria === '停止回答';
-      });
+      const isGenerating = ${isGeneratingExpression()};
       const turns = ${getTurnsScript().trim()};
       const transcriptLines = ${getTranscriptLinesScript().trim()};
 
@@ -369,6 +404,7 @@ function getTranscriptLinesScript() {
         /^Google Terms$/,
         /^Google Privacy Policy$/,
         /^Gemini is AI and can make mistakes\.?$/,
+        /^Gemini es una IA y puede cometer errores/,
         /^and the$/,
         /^apply\.$/,
         /^Opens in a new window$/,
@@ -395,6 +431,73 @@ function getTurnsScript() {
         .replace(/\\n{3,}/g, '\\n\\n')
         .trim();
 
+      // Layout-independent text: Gemini lays out off-screen responses with zero
+      // height, so innerText is empty there even though the text is in the DOM.
+      // Plain textContent would glue paragraphs and list items together, so walk
+      // the tree and re-insert block breaks. The same node always yields the same
+      // text whether or not it is rendered, which keeps turn diffs stable while
+      // the conversation scrolls.
+      const BLOCK_TAGS = new Set(['ADDRESS', 'ARTICLE', 'ASIDE', 'BLOCKQUOTE', 'DD', 'DIV', 'DL', 'DT',
+        'FIGCAPTION', 'FIGURE', 'FOOTER', 'FORM', 'HEADER', 'HR', 'LI', 'MAIN', 'NAV', 'OL', 'SECTION',
+        'TABLE', 'TBODY', 'THEAD', 'TFOOT', 'TR', 'UL']);
+      const PARAGRAPH_TAGS = new Set(['P', 'PRE', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6']);
+      const SKIP_TAGS = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'BUTTON', 'MAT-ICON']);
+      const textOf = (root) => {
+        if (!root) return '';
+        let out = '';
+        const walk = (node, inPre) => {
+          if (node.nodeType === Node.TEXT_NODE) {
+            if (inPre) { out += node.nodeValue; return; }
+            const collapsed = node.nodeValue.replace(/\\s+/g, ' ');
+            out += (out === '' || out.endsWith('\\n')) ? collapsed.replace(/^ /, '') : collapsed;
+            return;
+          }
+          if (node.nodeType !== Node.ELEMENT_NODE) return;
+          const tag = node.tagName;
+          if (SKIP_TAGS.has(tag) || node.classList.contains('cdk-visually-hidden')) return;
+          if (tag === 'BR') { out += '\\n'; return; }
+          const pre = inPre || tag === 'PRE';
+          // Like innerText's "required line break count": adjacent block
+          // boundaries merge to the larger break instead of stacking.
+          const breaks = PARAGRAPH_TAGS.has(tag) ? 2 : BLOCK_TAGS.has(tag) ? 1 : 0;
+          const addBreak = () => {
+            if (!breaks || out === '') return;
+            out = out.replace(/ +$/, '');
+            const have = (out.match(/\\n*$/) || [''])[0].length;
+            if (breaks > have) out += '\\n'.repeat(breaks - have);
+          };
+          addBreak();
+          for (const child of node.childNodes) walk(child, pre);
+          addBreak();
+          if (tag === 'TD' || tag === 'TH') out += '\\t';
+        };
+        walk(root, false);
+        return clean(out.replace(/[ \\t]+\\n/g, '\\n'));
+      };
+
+      // Current Gemini web DOM groups each exchange in a conversation-container,
+      // with the prompt under user-query-container (query-text-line per line) and
+      // the answer under response-container (model-response-text). Reading those
+      // directly avoids the duplicate matches a broad message-class sweep produced.
+      const turns = [];
+      const containers = Array.from(document.querySelectorAll('.conversation-container'));
+      for (const container of containers) {
+        const userLines = Array.from(container.querySelectorAll('.query-text-line'))
+          .map(textOf)
+          .filter(Boolean);
+        const userText = userLines.length
+          ? userLines.join('\\n')
+          : textOf(container.querySelector('.query-text'));
+        if (userText) turns.push({ Role: 'User', Text: userText });
+
+        const responses = Array.from(container.querySelectorAll('.model-response-text'))
+          .map(textOf)
+          .filter(Boolean);
+        if (responses.length) turns.push({ Role: 'Assistant', Text: responses[responses.length - 1] });
+      }
+      if (turns.length > 0) return turns;
+
+      // Fallback for older layouts: broad selector sweep with role sniffing.
       const isVisible = (el) => {
         if (!(el instanceof HTMLElement)) return false;
         const style = window.getComputedStyle(el);
@@ -424,7 +527,7 @@ function getTurnsScript() {
           return 0;
         });
 
-      const turns = unique.map((el) => {
+      const legacy = unique.map((el) => {
         const text = clean(el.innerText || el.textContent || '');
         if (!text) return null;
 
@@ -442,11 +545,11 @@ function getTurnsScript() {
         return role ? { Role: role, Text: text } : null;
       }).filter(Boolean);
 
-      return turns;
+      return legacy;
     })()
   `;
 }
-function prepareComposerScript() {
+function prepareComposerScript(native = false) {
     return `
     (() => {
       ${buildGeminiComposerLocatorScript()}
@@ -461,11 +564,13 @@ function prepareComposerScript() {
         const selection = window.getSelection();
         const range = document.createRange();
         range.selectNodeContents(composer);
-        range.collapse(false);
+        // Native insertText replaces the selection without destroying Quill's
+        // paragraph nodes or desynchronizing its internal document state.
+        ${native ? '' : `range.collapse(false);`}
         selection?.removeAllRanges();
         selection?.addRange(range);
-        composer.textContent = '';
-        composer.dispatchEvent(new InputEvent('input', { bubbles: true, data: '', inputType: 'deleteContentBackward' }));
+        ${native ? '' : `composer.textContent = '';
+        composer.dispatchEvent(new InputEvent('input', { bubbles: true, data: '', inputType: 'deleteContentBackward' }));`}
       } catch (error) {
         return {
           ok: false,
@@ -567,8 +672,8 @@ function submitComposerScript() {
         });
       }
 
-      const excludedPattern = /main menu|主菜单|microphone|麦克风|upload|上传|mode|模式|tools|工具|settings|临时对话|new chat|新对话/i;
-      const submitPattern = /send|发送|submit|提交/i;
+      const excludedPattern = /main menu|主菜单|microphone|麦克风|upload|上传|mode|模式|tools|工具|settings|临时对话|new chat|新对话|dictar|dictate|micrófono|subidas|herramientas|modo|ajustes|conversación temporal|temporary chat|nueva conversación/i;
+      const submitPattern = /send|发送|傳送|submit|提交|enviar/i;
       let bestButton = null;
       let bestScore = -1;
 
@@ -658,7 +763,7 @@ function clickNewChatScript() {
 function openGeminiToolsMenuScript() {
     return `
     (() => {
-      const labels = ['tools', 'tool', 'mode', '研究', 'deep research', 'deep-research', '工具'];
+      const labels = ['tools', 'tool', 'mode', '研究', 'deep research', 'deep-research', '工具', '업로드 및 도구'];
       const normalize = (value) => (value || '').replace(/\\s+/g, ' ').trim().toLowerCase();
       const matchesLabel = (value) => {
         const text = normalize(value);
@@ -946,6 +1051,65 @@ function getGeminiConversationListScript() {
     })()
   `;
 }
+
+// Gemini collapses the sidebar's "最近" / "Recents" section by default, so the
+// /app/<id> conversation anchors are not present in the DOM (or are hidden)
+// until that section is expanded. The script below opens the sidebar if it is
+// collapsed and expands the Recents toggle, returning true if it likely
+// changed the DOM and the caller should retry extraction.
+function expandGeminiRecentScript() {
+    return `
+    (() => {
+      const normalize = (value) => String(value || '').replace(/\\s+/g, ' ').trim();
+      const isVisible = (el) => {
+        if (!(el instanceof HTMLElement)) return false;
+        if (el.hidden || el.closest('[hidden]')) return false;
+        const ariaHidden = (el.getAttribute('aria-hidden') || '').toLowerCase();
+        if (ariaHidden === 'true' || el.closest('[aria-hidden="true"]')) return false;
+        const style = window.getComputedStyle(el);
+        if (style.display === 'none' || style.visibility === 'hidden') return false;
+        if (Number(style.opacity) === 0) return false;
+        const rect = el.getBoundingClientRect();
+        return rect.width > 0 && rect.height > 0;
+      };
+      let changed = false;
+      const buttons = Array.from(document.querySelectorAll('button')).filter(isVisible);
+
+      // 1. Open the sidebar if it is collapsed (button only renders when closed).
+      const openSidebar = buttons.find((b) => {
+        const label = normalize(b.getAttribute('aria-label') || '');
+        const expanded = b.getAttribute('aria-expanded');
+        if (expanded === 'true') return false;
+        if (b.getAttribute('data-test-id') === 'side-nav-sparkle-button' && expanded === 'false') return true;
+        return /打开边栏|open sidebar|open navigation|展开边栏|사이드바 열기/i.test(label);
+      });
+      if (openSidebar) { openSidebar.click(); changed = true; }
+
+      // 2. Expand the "最近" / "Recents" toggle if it is currently collapsed.
+      const recentToggle = buttons.find((b) => {
+        const label = normalize(b.getAttribute('aria-label') || '');
+        const expanded = (b.getAttribute('aria-expanded') || '').toLowerCase();
+        const chatToggle = b.getAttribute('data-test-id') === 'expandable-section-toggle' && !!b.closest('[data-test-id="chats-expandable-section"]');
+        return (chatToggle || /最近|recent|최근/i.test(label)) && (
+          /展开|收起|expand|collapse|toggle|show|hide/i.test(label)
+          || expanded === 'false'
+          || expanded === 'true'
+        );
+      });
+      if (recentToggle) {
+        const label = normalize(recentToggle.getAttribute('aria-label') || '');
+        const expanded = (recentToggle.getAttribute('aria-expanded') || '').toLowerCase();
+        const explicitExpandLabel = /展开|显示|expand|show/i.test(label) && !/收起|collapse|hide/i.test(label);
+        if (expanded === 'false' || (expanded !== 'true' && explicitExpandLabel)) {
+          recentToggle.click();
+          changed = true;
+        }
+      }
+
+      return changed;
+    })()
+  `;
+}
 function clickGeminiConversationByTitleScript(query) {
     const normalizedQuery = normalizeGeminiTitle(query);
     return `
@@ -1006,6 +1170,22 @@ export async function ensureGeminiPage(page) {
         await page.goto(GEMINI_APP_URL, { waitUntil: 'load', settleMs: 2500 });
         await page.wait(1);
     }
+    // Reused adapter tabs can be inactive after another site ran. Gemini's
+    // response animation then stays pending even when the model has finished.
+    // tabs() is session-scoped; only activate this session's Gemini target.
+    if (typeof page.tabs === 'function' && typeof page.selectTab === 'function') {
+        const tabs = await page.tabs();
+        const candidates = Array.isArray(tabs) ? tabs.filter((tab) => {
+            try { return new URL(tab.url).hostname === GEMINI_DOMAIN; }
+            catch { return false; }
+        }) : [];
+        const targetId = page.getActivePage?.();
+        const target = candidates.find((tab) => tab.page === targetId)
+            ?? (candidates.length === 1 ? candidates[0] : null);
+        if (target?.active === false && typeof target.page === 'string') {
+            await page.selectTab(target.page);
+        }
+    }
 }
 export async function getCurrentGeminiUrl(page) {
     await ensureGeminiPage(page);
@@ -1043,7 +1223,7 @@ export async function waitForGeminiConfirmButton(page, labels, timeoutSeconds) {
 }
 export async function getGeminiPageState(page) {
     await ensureGeminiPage(page);
-    return await page.evaluate(getStateScript());
+    return requireGeminiObjectResult(await page.evaluate(getStateScript()), 'Gemini status');
 }
 export async function startNewGeminiChat(page) {
     await ensureGeminiPage(page);
@@ -1056,12 +1236,30 @@ export async function startNewGeminiChat(page) {
 }
 export async function getGeminiConversationList(page) {
     await ensureGeminiPage(page);
-    const raw = await page.evaluate(getGeminiConversationListScript());
-    if (!Array.isArray(raw))
-        return [];
-    return raw
-        .filter((item) => item && typeof item.title === 'string' && typeof item.url === 'string')
-        .map((item) => ({ Title: item.title, Url: item.url }));
+    let rows = [];
+    // Gemini collapses the sidebar "最近"/Recents section by default, hiding
+    // the conversation anchors. Retry extraction after expanding it.
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+        const raw = requireGeminiArrayResult(await page.evaluate(getGeminiConversationListScript()), 'Gemini conversation list');
+        rows = raw.flatMap((item) => {
+            if (!isObjectRecord(item) || typeof item.title !== 'string' || typeof item.url !== 'string') {
+                throw new CommandExecutionError('Gemini conversation list returned a malformed row');
+            }
+            if (!isGeminiConversationUrl(item.url))
+                return [];
+            return { Title: item.title, Url: item.url };
+        });
+        if (rows.length > 0)
+            break;
+        const changedRaw = unwrapGeminiEvaluateResult(await page.evaluate(expandGeminiRecentScript()), 'Gemini sidebar expand');
+        const changed = changedRaw === true;
+        // Give the React sidebar a moment to render the expanded anchors,
+        // longer on the first expansion (sidebar slide-in is async).
+        await page.wait(attempt === 0 ? 1.2 : 0.6);
+        if (!changed && attempt > 0)
+            break;
+    }
+    return rows;
 }
 export async function clickGeminiConversationByTitle(page, query) {
     await ensureGeminiPage(page);
@@ -1082,12 +1280,22 @@ export async function getGeminiVisibleTurns(page) {
 }
 async function getGeminiStructuredTurns(page) {
     await ensureGeminiPage(page);
-    const turns = collapseAdjacentGeminiTurns(await page.evaluate(getTurnsScript()));
+    const raw = requireGeminiArrayResult(await page.evaluate(getTurnsScript()), 'Gemini visible turns');
+    for (const turn of raw) {
+        if (!isObjectRecord(turn) || typeof turn.Role !== 'string' || typeof turn.Text !== 'string') {
+            throw new CommandExecutionError('Gemini visible turns returned a malformed row');
+        }
+    }
+    const turns = collapseAdjacentGeminiTurns(raw);
     return Array.isArray(turns) ? turns : [];
 }
 export async function getGeminiTranscriptLines(page) {
     await ensureGeminiPage(page);
-    return await page.evaluate(getTranscriptLinesScript());
+    const lines = requireGeminiArrayResult(await page.evaluate(getTranscriptLinesScript()), 'Gemini transcript lines');
+    if (!lines.every((line) => typeof line === 'string')) {
+        throw new CommandExecutionError('Gemini transcript lines returned a malformed row');
+    }
+    return lines;
 }
 export async function waitForGeminiTranscript(page, attempts = 5) {
     let lines = [];
@@ -1112,7 +1320,15 @@ export async function getLatestGeminiAssistantResponse(page) {
 }
 export async function readGeminiSnapshot(page) {
     await ensureGeminiPage(page);
-    return await page.evaluate(readGeminiSnapshotScript());
+    const snapshot = requireGeminiObjectResult(await page.evaluate(readGeminiSnapshotScript()), 'Gemini page snapshot');
+    if (!Array.isArray(snapshot.turns) ||
+        !Array.isArray(snapshot.transcriptLines) ||
+        typeof snapshot.composerHasText !== 'boolean' ||
+        typeof snapshot.isGenerating !== 'boolean' ||
+        typeof snapshot.structuredTurnsTrusted !== 'boolean') {
+        throw new CommandExecutionError('Gemini page snapshot returned a malformed result');
+    }
+    return snapshot;
 }
 function findLastUserTurnIndex(turns) {
     for (let index = turns.length - 1; index >= 0; index -= 1) {
@@ -1129,7 +1345,9 @@ export async function waitForGeminiSubmission(page, before, timeoutSeconds) {
     const preSendAssistantCount = before.turns.filter((turn) => turn.Role === 'Assistant').length;
     const maxPolls = Math.max(1, Math.ceil(timeoutSeconds));
     for (let index = 0; index < maxPolls; index += 1) {
-        await page.wait(index === 0 ? 0.5 : 1);
+        // Numeric wait() settles the DOM and may return after only 500ms.
+        // Explicit time waits preserve the caller's timeout during quiet reasoning.
+        await page.wait({ time: Math.min(1, timeoutSeconds - index) });
         const current = await readGeminiSnapshot(page);
         const structuredAppend = diffTrustedStructuredTurns(before, current);
         const transcriptDelta = diffTranscriptLines(before, current);
@@ -1169,7 +1387,7 @@ export async function sendGeminiMessage(page, text) {
     await ensureGeminiPage(page);
     let prepared;
     for (let attempt = 0; attempt < GEMINI_COMPOSER_PREPARE_ATTEMPTS; attempt += 1) {
-        prepared = await page.evaluate(prepareComposerScript());
+        prepared = await page.evaluate(prepareComposerScript(typeof page.nativeType === 'function'));
         if (prepared?.ok)
             break;
         if (attempt < GEMINI_COMPOSER_PREPARE_ATTEMPTS - 1)
@@ -1725,6 +1943,468 @@ export async function exportGeminiDeepResearchReport(page, timeoutSeconds = 120)
         : await getCurrentGeminiUrl(page);
     return pickGeminiDeepResearchExportUrl(urls, currentUrl);
 }
+// ── Thinking-level selection ─────────────────────────────────────────
+
+/**
+ * Browser evaluate script that opens the Gemini model-picker menu.
+ * Returns { ok: true } on success, { ok: false } on failure.
+ */
+function openModelPickerForThinkingScript() {
+    return `
+    (() => {
+      const isVisible = (el) => {
+        if (!(el instanceof HTMLElement)) return false;
+        if (el.hidden || el.closest('[hidden]')) return false;
+        const ariaHidden = el.getAttribute('aria-hidden');
+        if (ariaHidden && ariaHidden.toLowerCase() === 'true') return false;
+        if (el.closest('[aria-hidden="true"]')) return false;
+        const style = window.getComputedStyle(el);
+        if (style.display === 'none' || style.visibility === 'hidden') return false;
+        if (Number(style.opacity) === 0 || style.pointerEvents === 'none') return false;
+        const rect = el.getBoundingClientRect();
+        return rect.width > 0 && rect.height > 0;
+      };
+
+      const normalize = (value) => String(value || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+      const VERSION_LABEL_RE = /\\d+\\.\\d+/;
+
+      const MODE_SELECTOR_PATTERNS = [
+        /模式选择器/i,
+        /mode[\\s-]*selector/i,
+        /model[\\s-]*selector/i,
+        /model[\\s-]*picker/i,
+        /选择模型/i,
+        /select[\\s-]+model/i,
+        /choose[\\s-]+model/i,
+        /switch[\\s-]+model/i,
+        /change[\\s-]+model/i,
+      ];
+
+      const MODEL_VARIANT_RE = /^(?:gemini\\s+)?(flash|lite|pro|ultra|nano|flash-lite|flash[\\s-]*thinking)$/i;
+
+      const findModelPicker = () => {
+        const buttons = Array.from(
+          document.querySelectorAll('button, [role="button"]')
+        ).filter(isVisible);
+
+        // Method 1: Detect model/mode selector via aria-label patterns.
+        for (const button of buttons) {
+          const aria = normalize(button.getAttribute('aria-label') || '');
+          for (const pattern of MODE_SELECTOR_PATTERNS) {
+            if (pattern.test(aria)) return button;
+          }
+        }
+
+        // Method 2: Detect buttons whose text contains a model-version pattern.
+        const versionCandidates = buttons.filter((b) => {
+          const text = normalize(b.textContent || '') || normalize(b.getAttribute('aria-label') || '');
+          return VERSION_LABEL_RE.test(text) && text.length < 80;
+        });
+        versionCandidates.sort((a, b) => {
+          const aRect = a.getBoundingClientRect();
+          const bRect = b.getBoundingClientRect();
+          return aRect.top - bRect.top || aRect.left - bRect.left;
+        });
+        if (versionCandidates.length > 0) return versionCandidates[0];
+
+        // Method 3: Detect buttons showing a known model variant as their
+        // sole text (e.g. "Pro", "Flash", "Flash-Lite").
+        const variantCandidates = buttons.filter((b) => {
+          const text = normalize(b.textContent || '');
+          return MODEL_VARIANT_RE.test(text) && text.length < 30;
+        });
+        variantCandidates.sort((a, b) => {
+          const aRect = a.getBoundingClientRect();
+          const bRect = b.getBoundingClientRect();
+          return aRect.top - bRect.top || aRect.left - bRect.left;
+        });
+        if (variantCandidates.length > 0) return variantCandidates[0];
+
+        // Method 4: Fallback — look for any element with model-related attributes.
+        const attrEls = Array.from(
+          document.querySelectorAll('[data-model-selector], [aria-label*="model" i], [aria-label*="模式" i]')
+        ).filter(isVisible);
+        if (attrEls.length > 0) return attrEls[0];
+
+        return null;
+      };
+
+      const picker = findModelPicker();
+      if (!picker) return { ok: false, reason: 'Model picker not found' };
+
+      try {
+        picker.click();
+        return { ok: true };
+      } catch (_) {
+        return { ok: false, reason: 'Failed to click model picker' };
+      }
+    })()
+    `;
+}
+
+/**
+ * Browser evaluate script that clicks the "思考等级" / "Thinking level"
+ * toggle inside an already-open model-picker menu to expand thinking options.
+ * Returns true if the toggle was found and clicked.
+ */
+function clickThinkingToggleInMenuScript() {
+    return `
+    (() => {
+      const isVisible = (el) => {
+        if (!el) return false;
+        if (!(el instanceof HTMLElement) && !(el instanceof Element)) return false;
+        if (el.hidden || el.closest('[hidden]')) return false;
+        const style = window.getComputedStyle(el);
+        if (style.display === 'none' || style.visibility === 'hidden') return false;
+        const rect = el.getBoundingClientRect();
+        return rect.width > 0 && rect.height > 0;
+      };
+
+      const MENU_SELECTORS = [
+        '[role="menu"] [role="menuitem"]',
+        '[role="menu"] [role="menuitemradio"]',
+        '[role="listbox"] [role="option"]',
+        '[role="menu"] button',
+        '[role="listbox"] button',
+        '[role="menu"] li',
+        '[role="listbox"] li',
+        '[role="dialog"] [role="menuitem"]',
+        '[role="dialog"] [role="option"]',
+        '[aria-modal="true"] [role="menuitem"]',
+        '[aria-modal="true"] [role="option"]',
+        'gem-menu-item',
+        'GEM-MENU-ITEM',
+      ];
+
+      let menuItems = [];
+      for (const sel of MENU_SELECTORS) {
+        const items = Array.from(document.querySelectorAll(sel)).filter(isVisible);
+        if (items.length >= 2) { menuItems = items; break; }
+      }
+
+      if (menuItems.length === 0) {
+        const containers = Array.from(
+          document.querySelectorAll('[role="menu"], [role="listbox"], [role="dialog"], [aria-modal="true"]')
+        ).filter(isVisible);
+        for (const container of containers) {
+          const children = Array.from(
+            container.querySelectorAll('button, [role="button"], li, [role="menuitem"], [role="option"], gem-menu-item, GEM-MENU-ITEM, :not(script):not(style)')
+          ).filter(isVisible);
+          if (children.length >= 2) { menuItems = children; break; }
+        }
+      }
+
+      const thinkingToggle = menuItems.find((item) => {
+        const text = (item.textContent || '').replace(/\\s+/g, ' ').trim();
+        return /思考等级|thinking level|thinking mode/i.test(text);
+      });
+
+      if (thinkingToggle) {
+        try { thinkingToggle.click(); } catch (_) { return false; }
+        return true;
+      }
+      return false;
+    })()
+    `;
+}
+
+/**
+ * Browser evaluate script that selects a specific thinking level from an
+ * already-open model-picker menu (after the thinking section has been
+ * expanded).  Closes the menu after selection (or on failure).
+ *
+ * @param {string} thinkingValue - 'standard' or 'extended'
+ * @returns a function string for page.evaluate() that returns the matched
+ *          label text, or empty string on failure
+ */
+function selectThinkingInMenuScript(thinkingValue) {
+    const normalizedValue = String(thinkingValue || '').trim().toLowerCase();
+    if (!normalizedValue) return '(() => "")';
+    const labelMap = JSON.stringify({
+        standard: ['standard', '标准', '標準'],
+        extended: ['extended', '扩展', '擴展', '拡張'],
+    });
+    return `
+    (() => {
+      const LABEL_MAP = ${labelMap};
+      const candidateLabels = LABEL_MAP['${normalizedValue}'] || ['${normalizedValue}'];
+
+      const isVisible = (el) => {
+        if (!(el instanceof HTMLElement)) return false;
+        if (el.hidden || el.closest('[hidden]')) return false;
+        const ariaHidden = el.getAttribute('aria-hidden');
+        if (ariaHidden && ariaHidden.toLowerCase() === 'true') return false;
+        if (el.closest('[aria-hidden="true"]')) return false;
+        const style = window.getComputedStyle(el);
+        if (style.display === 'none' || style.visibility === 'hidden') return false;
+        if (Number(style.opacity) === 0 || style.pointerEvents === 'none') return false;
+        const rect = el.getBoundingClientRect();
+        return rect.width > 0 && rect.height > 0;
+      };
+
+      const normalize = (value) => String(value || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+
+      const textOf = (node) => [
+        node?.textContent || '',
+        node instanceof HTMLElement ? (node.innerText || '') : '',
+        node?.getAttribute?.('aria-label') || '',
+        node?.getAttribute?.('title') || '',
+        node?.getAttribute?.('data-tooltip') || '',
+      ].join(' ');
+
+      const matchesThinking = (node) => {
+        const combined = normalize(textOf(node));
+        if (!combined) return false;
+        return candidateLabels.some((label) => combined.includes(label));
+      };
+
+      // Search inside visible menu containers first.
+      const containers = Array.from(
+        document.querySelectorAll('[role="menu"], [role="listbox"], [role="dialog"], [aria-modal="true"]')
+      ).filter(isVisible);
+
+      const SELECTORS = [
+        'button', '[role="button"]', '[role="menuitem"]', '[role="menuitemradio"]',
+        '[role="option"]', '[role="radio"]', '[role="switch"]', 'li',
+      ];
+
+      let candidates = [];
+      for (const container of containers) {
+        for (const sel of SELECTORS) {
+          const nodes = Array.from(container.querySelectorAll(sel))
+            .filter((node) => isVisible(node) && matchesThinking(node));
+          candidates.push(...nodes);
+        }
+      }
+
+      // Fallback: search the entire page.
+      if (candidates.length === 0) {
+        for (const sel of SELECTORS) {
+          const nodes = Array.from(document.querySelectorAll(sel))
+            .filter((node) => isVisible(node) && matchesThinking(node));
+          candidates.push(...nodes);
+        }
+      }
+
+      if (candidates.length === 0) {
+        try { document.body.click(); } catch (_) {}
+        return '';
+      }
+
+      // Prefer exact match over substring.
+      candidates.sort((a, b) => {
+        const aText = normalize(textOf(a));
+        const bText = normalize(textOf(b));
+        const aExact = candidateLabels.some((l) => aText === l);
+        const bExact = candidateLabels.some((l) => bText === l);
+        if (aExact && !bExact) return -1;
+        if (!aExact && bExact) return 1;
+        return 0;
+      });
+
+      const target = candidates[0];
+      let matchedLabel = '';
+      try {
+        target.click();
+        matchedLabel = (target.textContent || '').trim();
+      } catch (_) {
+        try { document.body.click(); } catch (_) {}
+        return '';
+      }
+
+      // Close the menu after successful selection.
+      try { document.body.click(); } catch (_) {}
+
+      return matchedLabel;
+    })()
+    `;
+}
+
+/**
+ * Select a Gemini thinking level in the web UI.
+ *
+ * Multi-step approach matching modelsCommand.func:
+ *  1. Open the model-picker menu.
+ *  2. Wait for React to render the menu.
+ *  3. Click the "思考等级"/"Thinking level" toggle to expand thinking options.
+ *  4. Wait for the expanded items to render.
+ *  5. Select the requested thinking level.
+ *  6. Close the menu.
+ *
+ * @param {object} page - Puppeteer page object
+ * @param {string} thinkingValue - 'standard' or 'extended'
+ * @returns {Promise<string>} matched label text, or empty string on failure
+ */
+export async function selectGeminiThinking(page, thinkingValue) {
+    await ensureGeminiPage(page);
+
+    // Step 1: Open the picker menu.
+    const pickerRaw = await page.evaluate(openModelPickerForThinkingScript()).catch(() => null);
+    const pickerResult = unwrapGeminiEvaluateResult(pickerRaw, 'Gemini thinking model picker');
+    if (!pickerResult || !pickerResult.ok) return '';
+
+    // Step 2: Wait for React to render the menu.
+    await page.wait(0.8);
+
+    // Step 3: Click the thinking toggle to expand thinking options.
+    const toggleRaw = await page.evaluate(clickThinkingToggleInMenuScript()).catch(() => false);
+    const toggleClicked = unwrapGeminiEvaluateResult(toggleRaw, 'Gemini thinking toggle');
+
+    if (toggleClicked) {
+        // Step 4: Wait for the expanded thinking items to render.
+        await page.wait(0.5);
+    }
+
+    // Step 5: Select the requested thinking level (also closes the menu).
+    const matchedRaw = await page.evaluate(selectThinkingInMenuScript(thinkingValue)).catch(() => '');
+    const matched = unwrapGeminiEvaluateResult(matchedRaw, 'Gemini thinking selection');
+
+    if (typeof matched === 'string' && matched) {
+        await page.wait(0.3);
+        return matched;
+    }
+
+    return '';
+}
+
+// ── Current model detection ─────────────────────────────────────────
+
+/**
+ * Browser evaluate script that reads the currently selected model from the
+ * Gemini model-picker button and returns its canonical model ID.
+ *
+ * Uses the same canonicalModelId logic as discoverModelsScript so that
+ * the returned ID can be matched against discovered model entries.
+ *
+ * @returns a function string for page.evaluate()
+ */
+function getCurrentGeminiModelScript() {
+    return `
+    (() => {
+      const isVisible = (el) => {
+        if (!(el instanceof HTMLElement)) return false;
+        if (el.hidden || el.closest('[hidden]')) return false;
+        const ariaHidden = el.getAttribute('aria-hidden');
+        if (ariaHidden && ariaHidden.toLowerCase() === 'true') return false;
+        if (el.closest('[aria-hidden="true"]')) return false;
+        const style = window.getComputedStyle(el);
+        if (style.display === 'none' || style.visibility === 'hidden') return false;
+        if (Number(style.opacity) === 0 || style.pointerEvents === 'none') return false;
+        const rect = el.getBoundingClientRect();
+        return rect.width > 0 && rect.height > 0;
+      };
+
+      const normalize = (value) => String(value || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+
+      const VERSION_LABEL_RE = /\\d+\\.\\d+/;
+
+      const MODE_SELECTOR_PATTERNS = [
+        /模式选择器/i,
+        /mode[\\s-]*selector/i,
+        /model[\\s-]*selector/i,
+        /model[\\s-]*picker/i,
+        /选择模型/i,
+        /select[\\s-]+model/i,
+        /choose[\\s-]+model/i,
+        /switch[\\s-]+model/i,
+        /change[\\s-]+model/i,
+      ];
+
+      const MODEL_VARIANT_RE = /^(?:gemini\\s+)?(flash|lite|pro|ultra|nano|flash-lite|flash[\\s-]*thinking)$/i;
+
+      const findModelPicker = () => {
+        const buttons = Array.from(
+          document.querySelectorAll('button, [role="button"]')
+        ).filter(isVisible);
+
+        // Method 1: Detect model/mode selector via aria-label patterns.
+        for (const button of buttons) {
+          const aria = normalize(button.getAttribute('aria-label') || '');
+          for (const pattern of MODE_SELECTOR_PATTERNS) {
+            if (pattern.test(aria)) return button;
+          }
+        }
+
+        // Method 2: Detect buttons whose text contains a model-version pattern.
+        const versionCandidates = buttons.filter((b) => {
+          const text = normalize(b.textContent || '') || normalize(b.getAttribute('aria-label') || '');
+          return VERSION_LABEL_RE.test(text) && text.length < 80;
+        });
+        versionCandidates.sort((a, b) => {
+          const aRect = a.getBoundingClientRect();
+          const bRect = b.getBoundingClientRect();
+          return aRect.top - bRect.top || aRect.left - bRect.left;
+        });
+        if (versionCandidates.length > 0) return versionCandidates[0];
+
+        // Method 3: Detect buttons showing a known model variant as their
+        // sole text (e.g. "Pro", "Flash", "Flash-Lite").
+        const variantCandidates = buttons.filter((b) => {
+          const text = normalize(b.textContent || '');
+          return MODEL_VARIANT_RE.test(text) && text.length < 30;
+        });
+        variantCandidates.sort((a, b) => {
+          const aRect = a.getBoundingClientRect();
+          const bRect = b.getBoundingClientRect();
+          return aRect.top - bRect.top || aRect.left - bRect.left;
+        });
+        if (variantCandidates.length > 0) return variantCandidates[0];
+
+        // Method 4: Fallback — look for any element with model-related attributes.
+        const attrEls = Array.from(
+          document.querySelectorAll('[data-model-selector], [aria-label*="model" i], [aria-label*="模式" i]')
+        ).filter(isVisible);
+        if (attrEls.length > 0) return attrEls[0];
+
+        return null;
+      };
+
+      const canonicalModelId = (raw) => {
+        const text = normalize(raw);
+        if (!text) return '';
+        const cleaned = text.replace(/^[^a-z0-9]+/i, '').trim();
+        const versionRe = /^((?:gemini[\\s-]*)?(\\d+(?:\\.\\d+)?)(?:[\\s-]+(flash|pro|lite|ultra|nano|thinking|experimental))(?:[\\s-]*(flash|pro|lite|ultra|nano|thinking|experimental))?)/i;
+        const match = cleaned.match(versionRe);
+        if (match) {
+          const version = match[2];
+          let variant = (match[3] || '').toLowerCase();
+          const extra = (match[4] || '').toLowerCase();
+          if (extra) variant = variant + '-' + extra;
+          return version + '-' + variant;
+        }
+        const fallbackRe = /(\\d+(?:\\.\\d+)?)\\s*(flash|pro|lite|ultra|nano|thinking|experimental)/i;
+        const fallbackMatch = cleaned.match(fallbackRe);
+        if (fallbackMatch) {
+          return fallbackMatch[1] + '-' + fallbackMatch[2].toLowerCase();
+        }
+        if (/\\d+(?:\\.\\d+)?/.test(cleaned) && cleaned.length < 60) {
+          return cleaned.replace(/\\s+/g, '-').replace(/[^a-z0-9.-]/g, '');
+        }
+        return '';
+      };
+
+      const picker = findModelPicker();
+      if (!picker) return '';
+
+      const combined = normalize(picker.textContent || '') + ' ' + normalize(picker.getAttribute('aria-label') || '');
+      return canonicalModelId(combined);
+    })()
+    `;
+}
+
+/**
+ * Get the canonical ID of the currently selected Gemini model from the
+ * model-picker button in the web UI.
+ *
+ * @param {object} page - Puppeteer page object
+ * @returns {Promise<string>} canonical model ID, or empty string on failure
+ */
+export async function getCurrentGeminiModel(page) {
+    await ensureGeminiPage(page);
+    const modelId = await page.evaluate(getCurrentGeminiModelScript()).catch(() => '');
+    return typeof modelId === 'string' ? modelId : '';
+}
+
 export const __test__ = {
     GEMINI_COMPOSER_SELECTORS,
     GEMINI_COMPOSER_MARKER_ATTR,
@@ -1735,12 +2415,18 @@ export const __test__ = {
     hasGeminiTurnPrefix,
     readGeminiSnapshot,
     readGeminiSnapshotScript,
+    expandGeminiRecentScript,
     submitComposerScript,
     insertComposerTextFallbackScript,
+    openModelPickerForThinkingScript,
+    clickThinkingToggleInMenuScript,
+    selectThinkingInMenuScript,
+    selectGeminiModelScript,
+    getCurrentGeminiModelScript,
 };
 export async function getGeminiVisibleImageUrls(page) {
     await ensureGeminiPage(page);
-    return await page.evaluate(`
+    const result = await page.evaluate(`
     (() => {
       const isVisible = (el) => {
         if (!(el instanceof HTMLElement)) return false;
@@ -1761,6 +2447,10 @@ export async function getGeminiVisibleImageUrls(page) {
         const height = img.naturalHeight || img.height || 0;
         if (!src) continue;
         if (alt.includes('avatar') || alt.includes('logo') || alt.includes('icon')) continue;
+        // A placeholder still streaming its bytes reports complete false and
+        // naturalWidth 0 while laying out at full size, so the size gate below
+        // would accept it and the export step would save a blank frame (#2245).
+        if (!img.complete || !img.naturalWidth) continue;
         if (width < 128 && height < 128) continue;
         if (seen.has(src)) continue;
         seen.add(src);
@@ -1769,6 +2459,27 @@ export async function getGeminiVisibleImageUrls(page) {
       return urls;
     })()
   `);
+    const urls = requireGeminiArrayResult(result, 'Gemini image detection');
+    if (!urls.every((url) => typeof url === 'string')) {
+        throw new CommandExecutionError('Gemini image detection returned a malformed result');
+    }
+    return urls;
+}
+/** Cheap generation probe: the snapshot read walks the whole transcript. */
+export async function isGeminiGenerating(page) {
+    let result;
+    try {
+        result = await page.evaluate(`(() => ${isGeneratingExpression()})()`);
+    }
+    catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        throw new CommandExecutionError('Gemini generation probe failed', message);
+    }
+    const value = unwrapGeminiEvaluateResult(result, 'Gemini generation probe');
+    if (typeof value !== 'boolean') {
+        throw new CommandExecutionError('Gemini generation probe returned a malformed result');
+    }
+    return value;
 }
 export async function waitForGeminiImages(page, beforeUrls, timeoutSeconds) {
     const beforeSet = new Set(beforeUrls);
@@ -1776,8 +2487,23 @@ export async function waitForGeminiImages(page, beforeUrls, timeoutSeconds) {
     const maxPolls = Math.max(1, Math.ceil(timeoutSeconds / pollIntervalSeconds));
     let lastUrls = [];
     let stableCount = 0;
+    let stillGenerating = false;
     for (let index = 0; index < maxPolls; index += 1) {
         await page.wait(index === 0 ? 2 : pollIntervalSeconds);
+        // The text waits already gate on this signal; without it the image wait
+        // can settle on whatever is on screen mid-generation (#2245). An
+        // unreadable probe keeps the last known state so the deadline still
+        // reports the right typed error.
+        const generating = await isGeminiGenerating(page);
+        if (generating !== null)
+            stillGenerating = generating;
+        if (generating === true) {
+            lastUrls = [];
+            stableCount = 0;
+            continue;
+        }
+        if (stillGenerating)
+            continue;
         const urls = (await getGeminiVisibleImageUrls(page)).filter((url) => !beforeSet.has(url));
         if (urls.length === 0)
             continue;
@@ -1792,12 +2518,15 @@ export async function waitForGeminiImages(page, beforeUrls, timeoutSeconds) {
         if (stableCount >= 2 || index === maxPolls - 1)
             return lastUrls;
     }
+    if (stillGenerating) {
+        throw new TimeoutError('gemini image', timeoutSeconds, 'Gemini was still generating at the deadline. Re-run with a higher --timeout.');
+    }
     return lastUrls;
 }
 export async function exportGeminiImages(page, urls) {
     await ensureGeminiPage(page);
     const urlsJson = JSON.stringify(urls);
-    return await page.evaluate(`
+    const result = await page.evaluate(`
     (async (targetUrls) => {
       const blobToDataUrl = (blob) => new Promise((resolve, reject) => {
         const reader = new FileReader();
@@ -1839,11 +2568,13 @@ export async function exportGeminiImages(page, urls) {
           }
         } catch {}
 
-        if (!dataUrl && img instanceof HTMLImageElement) {
+        // drawImage silently draws nothing for an image whose bytes have not
+        // decoded, so redrawing one would export a blank PNG (#2245).
+        if (!dataUrl && img instanceof HTMLImageElement && img.complete && img.naturalWidth) {
           try {
             const canvas = document.createElement('canvas');
-            canvas.width = img.naturalWidth || img.width;
-            canvas.height = img.naturalHeight || img.height;
+            canvas.width = img.naturalWidth;
+            canvas.height = img.naturalHeight;
             const ctx = canvas.getContext('2d');
             if (ctx) {
               ctx.drawImage(img, 0, 0);
@@ -1853,7 +2584,10 @@ export async function exportGeminiImages(page, urls) {
           } catch {}
         }
 
-        if (dataUrl) {
+        // A failed fetch can still resolve, so require image bytes rather than
+        // any truthy string: an HTML error body reaches here as text/html, and
+        // an empty canvas export as a payload-less data URL (#2245).
+        if (/^data:[^;,]+;base64,[A-Za-z0-9+/]+=*$/.test(dataUrl) && String(mimeType).startsWith('image/')) {
           results.push({ url: String(targetUrl), dataUrl, mimeType, width, height });
         }
       }
@@ -1861,6 +2595,18 @@ export async function exportGeminiImages(page, urls) {
       return results;
     })(${urlsJson})
   `);
+    const assets = requireGeminiArrayResult(result, 'Gemini image export');
+    for (const asset of assets) {
+        if (!isObjectRecord(asset)
+            || typeof asset.url !== 'string'
+            || typeof asset.dataUrl !== 'string'
+            || !/^data:[^;,]+;base64,[A-Za-z0-9+/]+=*$/.test(asset.dataUrl)
+            || typeof asset.mimeType !== 'string'
+            || !asset.mimeType.startsWith('image/')) {
+            throw new CommandExecutionError('Gemini image export returned a malformed result');
+        }
+    }
+    return assets;
 }
 export async function waitForGeminiResponse(page, baseline, promptText, timeoutSeconds) {
     if (timeoutSeconds <= 0)
@@ -1903,7 +2649,8 @@ export async function waitForGeminiResponse(page, baseline, promptText, timeoutS
     let transcriptStableCount = 0;
     let transcriptMissCount = 0;
     for (let index = 0; index < maxPolls; index += 1) {
-        await page.wait(index === 0 ? 1 : 2);
+        // Do not count a DOM-stability wait as two seconds of response time.
+        await page.wait({ time: Math.min(2, timeoutSeconds - index * 2) });
         const current = await readGeminiSnapshot(page);
         const structuredCandidate = pickStructuredReplyCandidate(current);
         if (structuredCandidate) {
@@ -1935,4 +2682,170 @@ export async function waitForGeminiResponse(page, baseline, promptText, timeoutS
         }
     }
     return '';
+}
+
+/**
+ * Evaluate script that selects a specific Gemini model from the web UI
+ * model picker by canonical model id (e.g. "2.5-flash").
+ *
+ * Returns { ok: true } on success, or { ok: false, reason: "..." }
+ * when the picker or model item could not be found / clicked.
+ */
+/**
+ * Browser evaluate script that finds and clicks a model entry in an
+ * already-open Gemini model-picker menu.  Does NOT open the picker.
+ */
+function selectModelInMenuScript(modelId) {
+    return `
+    (() => {
+      const targetModelId = ${JSON.stringify(modelId)};
+      if (!targetModelId) return { ok: false, reason: 'No model id provided' };
+
+      const isVisible = (el) => {
+        if (!(el instanceof HTMLElement) && !(el instanceof Element)) return false;
+        if (el.hidden || el.closest('[hidden]')) return false;
+        const ariaHidden = el.getAttribute('aria-hidden');
+        if (ariaHidden && ariaHidden.toLowerCase() === 'true') return false;
+        if (el.closest('[aria-hidden="true"]')) return false;
+        const style = window.getComputedStyle(el);
+        if (style.display === 'none' || style.visibility === 'hidden') return false;
+        if (Number(style.opacity) === 0 || style.pointerEvents === 'none') return false;
+        const rect = el.getBoundingClientRect();
+        return rect.width > 0 && rect.height > 0;
+      };
+
+      const normalize = (value) => String(value || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+
+      const canonicalModelId = (raw) => {
+        const text = normalize(raw);
+        if (!text) return '';
+        const cleaned = text.replace(/^[^a-z0-9]+/i, '').trim();
+        const versionRe = /^((?:gemini[\\s-]*)?(\\d+(?:\\.\\d+)?)(?:[\\s-]+(flash|pro|lite|ultra|nano|thinking|experimental))(?:[\\s-]*(flash|pro|lite|ultra|nano|thinking|experimental))?)/i;
+        const match = cleaned.match(versionRe);
+        if (match) {
+          const version = match[2];
+          let variant = (match[3] || '').toLowerCase();
+          const extra = (match[4] || '').toLowerCase();
+          if (extra) variant = variant + '-' + extra;
+          return version + '-' + variant;
+        }
+        const fallbackRe = /(\\d+(?:\\.\\d+)?)\\s*(flash|pro|lite|ultra|nano|thinking|experimental)/i;
+        const fallbackMatch = cleaned.match(fallbackRe);
+        if (fallbackMatch) {
+          return fallbackMatch[1] + '-' + fallbackMatch[2].toLowerCase();
+        }
+        if (/\\d+(?:\\.\\d+)?/.test(cleaned) && cleaned.length < 60) {
+          return cleaned.replace(/\\s+/g, '-').replace(/[^a-z0-9.-]/g, '');
+        }
+        return '';
+      };
+
+      const MENU_SELECTORS = [
+        '[role="menu"] [role="menuitem"]',
+        '[role="menu"] [role="menuitemradio"]',
+        '[role="listbox"] [role="option"]',
+        '[role="menu"] button',
+        '[role="listbox"] button',
+        '[role="menu"] li',
+        '[role="listbox"] li',
+        '[role="dialog"] [role="menuitem"]',
+        '[role="dialog"] [role="option"]',
+        '[aria-modal="true"] [role="menuitem"]',
+        '[aria-modal="true"] [role="option"]',
+        'gem-menu-item',
+        'GEM-MENU-ITEM',
+      ];
+
+      let menuItems = [];
+      for (const sel of MENU_SELECTORS) {
+        const items = Array.from(document.querySelectorAll(sel)).filter(isVisible);
+        if (items.length >= 2) { menuItems = items; break; }
+      }
+
+      if (menuItems.length === 0) {
+        const containers = Array.from(
+          document.querySelectorAll('[role="menu"], [role="listbox"], [role="dialog"], [aria-modal="true"]')
+        ).filter(isVisible);
+        for (const container of containers) {
+          const children = Array.from(
+            container.querySelectorAll('button, [role="button"], li, [role="menuitem"], [role="option"], gem-menu-item, GEM-MENU-ITEM, :not(script):not(style)')
+          ).filter(isVisible);
+          if (children.length >= 2) { menuItems = children; break; }
+        }
+      }
+
+      let matched = null;
+      for (const item of menuItems) {
+        const id = canonicalModelId(item.textContent || '');
+        if (id === targetModelId) {
+          matched = item;
+          break;
+        }
+      }
+
+      if (!matched) {
+        try { document.body.click(); } catch (_) {}
+        return { ok: false, reason: 'Model "' + targetModelId + '" not found in picker menu' };
+      }
+
+      try {
+        matched.click();
+      } catch (_) {
+        try { document.body.click(); } catch (_) {}
+        return { ok: false, reason: 'Failed to click model menu item' };
+      }
+
+      return { ok: true };
+    })()
+    `;
+}
+
+/**
+ * Legacy wrapper kept for test compatibility — delegates to
+ * selectModelInMenuScript.  New callers should prefer the split
+ * openModelPickerForThinkingScript + selectModelInMenuScript
+ * pattern with an explicit page.wait between them.
+ */
+export function selectGeminiModelScript(modelId) {
+    return selectModelInMenuScript(modelId);
+}
+
+/**
+ * Select a Gemini model by canonical id (e.g. "2.5-flash") in the
+ * web UI model picker.  Opens the picker, waits for React, then clicks
+ * the matching entry.  Throws CommandExecutionError on failure.
+ */
+export async function selectGeminiModel(page, modelId) {
+    await ensureGeminiPage(page);
+
+    // Open the picker menu.
+    const pickerRaw = await page.evaluate(openModelPickerForThinkingScript());
+    const pickerResult = unwrapGeminiEvaluateResult(pickerRaw, 'Gemini model picker');
+    if (!pickerResult || !pickerResult.ok) {
+        throw new CommandExecutionError(
+            pickerResult?.reason || 'Failed to open model picker for model selection'
+        );
+    }
+
+    // Wait for React to render the menu.
+    await page.wait(0.8);
+
+    // Find and click the matching menu item.
+    const raw = await page.evaluate(selectModelInMenuScript(modelId));
+    const result = unwrapGeminiEvaluateResult(raw, 'Gemini model selection');
+    if (!result || !result.ok) {
+        throw new CommandExecutionError(
+            result?.reason || 'Failed to select Gemini model "' + modelId + '"'
+        );
+    }
+
+    await page.wait(0.5);
+    const selectedModelId = await getCurrentGeminiModel(page);
+    if (selectedModelId !== modelId) {
+        throw new CommandExecutionError(
+            selectedModelId
+                ? `Gemini model selection read-back returned "${selectedModelId}", expected "${modelId}"`
+                : `Gemini model selection did not expose selected model "${modelId}" after click`
+        );
+    }
 }

@@ -19,6 +19,8 @@ export const SUPPORTED_IMAGE_EXTENSIONS = new Set(['.jpg', '.jpeg', '.png', '.gi
 
 /** 20 MB hard cap. Twitter allows ~5MB images / 15MB GIFs; 20MB is a safety net. */
 export const MAX_IMAGE_SIZE_BYTES = 20 * 1024 * 1024;
+const MEDIA_UPLOAD_POLL_MS = 500;
+const MEDIA_UPLOAD_TIMEOUT_MS = 30_000;
 
 const CONTENT_TYPE_TO_EXTENSION = {
     'image/jpeg': '.jpg',
@@ -133,7 +135,7 @@ export async function attachComposerImage(page, absImagePath, fileInputSelector 
             uploaded = true;
         } catch (err) {
             const msg = err instanceof Error ? err.message : String(err);
-            if (!msg.includes('Unknown action') && !msg.includes('not supported')) {
+            if (!isRecoverableFileInputError(msg)) {
                 throw new Error(`Image upload failed: ${msg}`);
             }
             // setFileInput not supported by extension — fall through to base64 fallback.
@@ -167,7 +169,21 @@ export async function attachComposerImage(page, absImagePath, fileInputSelector 
         const blob = new Blob([bytes], { type: ${JSON.stringify(mimeType)} });
         dt.items.add(new File([blob], ${JSON.stringify(path.basename(absImagePath))}, { type: ${JSON.stringify(mimeType)} }));
 
-        Object.defineProperty(input, 'files', { value: dt.files, writable: false });
+        let assigned = false;
+        try {
+          Object.defineProperty(input, 'files', { value: dt.files, writable: false, configurable: true });
+          assigned = input.files && input.files.length > 0;
+        } catch(e) {
+          // files property not redefinable — use nativeInputValueSetter trick
+          try {
+            const nativeInputFileSetter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'files');
+            if (nativeInputFileSetter && nativeInputFileSetter.set) {
+              nativeInputFileSetter.set.call(input, dt.files);
+              assigned = input.files && input.files.length > 0;
+            }
+          } catch(e2) { /* ignore */ }
+        }
+        if (!assigned) return { ok: false, error: 'Could not assign files to input' };
         input.dispatchEvent(new Event('change', { bubbles: true }));
         input.dispatchEvent(new Event('input', { bubbles: true }));
         return { ok: true };
@@ -177,23 +193,42 @@ export async function attachComposerImage(page, absImagePath, fileInputSelector 
             throw new Error(`Image upload failed: ${upload?.error ?? 'unknown error'}`);
         }
     }
-    await page.wait(2);
-    const uploadState = await page.evaluate(`
-    (() => {
-      const previewCount = document.querySelectorAll(
-        '[data-testid="attachments"] img, [data-testid="attachments"] video, [data-testid="tweetPhoto"]'
-      ).length;
-      const hasMedia = previewCount > 0
-        || !!document.querySelector('[data-testid="attachments"]')
-        || !!Array.from(document.querySelectorAll('button,[role="button"]')).find((el) =>
-          /remove media|remove image|remove/i.test((el.getAttribute('aria-label') || '') + ' ' + (el.textContent || ''))
+    const uploadState = await waitForComposerMediaReady(page, 1);
+    if (!uploadState?.ok) {
+        throw new Error(uploadState?.message ?? 'Image upload failed: preview did not appear.');
+    }
+}
+
+export function isRecoverableFileInputError(error) {
+    const msg = error instanceof Error ? error.message : String(error);
+    return /unknown action|not supported|not[-\s]?allowed|notallowederror|fileChooserOpened not received within \d+s/i.test(msg);
+}
+
+export async function waitForComposerMediaReady(page, expectedCount = 1) {
+    const iterations = Math.ceil(MEDIA_UPLOAD_TIMEOUT_MS / MEDIA_UPLOAD_POLL_MS);
+    return page.evaluate(`
+    (async () => {
+      const expected = ${JSON.stringify(expectedCount)};
+      for (let i = 0; i < ${JSON.stringify(iterations)}; i++) {
+        await new Promise(r => setTimeout(r, ${JSON.stringify(MEDIA_UPLOAD_POLL_MS)}));
+        const previewCount = document.querySelectorAll(
+          '[data-testid="attachments"] img, [data-testid="attachments"] video, [data-testid="attachments"] [role="group"], [data-testid="tweetPhoto"]'
+        ).length;
+        const blobCount = document.querySelectorAll('img[src^="blob:"], video[src^="blob:"]').length;
+        const removeButtonCount = Array.from(document.querySelectorAll('button,[role="button"]')).filter((el) =>
+          /remove media|remove image|remove|编辑/i.test((el.getAttribute('aria-label') || '') + ' ' + (el.textContent || ''))
+        ).length;
+        const explicitPreviewCount = Math.max(
+          previewCount,
+          blobCount,
+          removeButtonCount,
+          document.querySelectorAll('[data-testid="media-upload-preview"], [data-testid="card.layoutLarge.media"]').length
         );
-      return { ok: hasMedia, previewCount };
+        if (explicitPreviewCount >= expected) return { ok: true, previewCount: explicitPreviewCount };
+      }
+      return { ok: false, message: 'Image upload timed out (${MEDIA_UPLOAD_TIMEOUT_MS / 1000}s).' };
     })()
   `);
-    if (!uploadState?.ok) {
-        throw new Error('Image upload failed: preview did not appear.');
-    }
 }
 
 // ── Engagement scoring (P3) ────────────────────────────────────────────
@@ -275,12 +310,54 @@ export function applyTopByEngagement(rows, topN) {
         .map(entry => entry.row);
 }
 
+export function buildTwitterToastClassifierSource(excludeTweetId = null) {
+    return `
+        const __twToastExcludeId = ${JSON.stringify(excludeTweetId ? String(excludeTweetId) : null)};
+        const statusUrl = (root) => {
+            if (!root || typeof root.querySelectorAll !== 'function') return {};
+            const links = Array.from(root.querySelectorAll('a[href*="/status/"]'));
+            for (const link of links) {
+                const href = link.href || link.getAttribute('href') || '';
+                if (!href) continue;
+                try {
+                    const url = new URL(href, window.location.origin);
+                    const hostname = url.hostname.toLowerCase().replace(/^www\\./, '');
+                    if (!['x.com', 'twitter.com', 'mobile.twitter.com'].includes(hostname)) continue;
+                    const match = url.pathname.match(/^\\/([^/]+)\\/status\\/(\\d+)\\/?$/);
+                    if (!match) continue;
+                    if (__twToastExcludeId && match[2] === __twToastExcludeId) continue;
+                    return { url: url.href, id: match[2] };
+                } catch {}
+            }
+            return {};
+        };
+        // Check error toasts BEFORE success signals so "Your post was not sent" can never match success.
+        const __twToastErrorRe = /failed|error|try again|not sent|not posted|could not|something went wrong|发送失败|发布失败|无法发送|无法发布|请重试|出错|發送失敗|發布失敗|送信できません|投稿できません|전송할 수 없|не удалось|ошибка|повторите|nicht gesendet|fehlgeschlagen|impossible d['’]envoyer|échec|no se pudo|errore|não foi possível|gönderilemedi/i;
+        const __twToastSuccessRe = /your post was sent|your tweet was sent|your reply was sent|post sent|tweet sent|posted successfully|已发送|已发布|已发出|发布成功|发送成功|已傳送|已發佈|ポストを送信|ツイートを送信|返信を送信|게시물이 전송|답글이 전송|пост отправлен|твит отправлен|ответ отправлен|опубликован|post wurde gesendet|tweet wurde gesendet|antwort wurde gesendet|votre post a été envoyé|votre réponse a été envoyée|se envió tu post|se envió tu respuesta|seu post foi enviado|sua resposta foi enviada|il tuo post è stato inviato|gönderin paylaşıldı/i;
+        const __twClassifySubmitToasts = (toasts) => {
+            const errorToast = toasts.find((el) => __twToastErrorRe.test(el.textContent || ''));
+            if (errorToast) return { kind: 'error', message: (errorToast.textContent || '').trim() };
+            // Language-agnostic structural confirmation: X's fresh success toast links to the new /status/<id>.
+            for (const toast of toasts) {
+                const status = statusUrl(toast);
+                if (status.url) return { kind: 'success', ...status };
+            }
+            const successToast = toasts.find((el) => __twToastSuccessRe.test(el.textContent || ''));
+            if (successToast) return { kind: 'success', ...statusUrl(successToast) };
+            return null;
+        };
+    `;
+}
+
 export const __test__ = {
     resolveImagePath,
     resolveImageExtension,
     downloadRemoteImage,
     attachComposerImage,
+    isRecoverableFileInputError,
+    waitForComposerMediaReady,
     computeEngagementScore,
     applyTopByEngagement,
+    buildTwitterToastClassifierSource,
     ENGAGEMENT_WEIGHTS,
 };

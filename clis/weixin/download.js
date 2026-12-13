@@ -6,25 +6,75 @@
  * Usage:
  *   opencli weixin download --url "https://mp.weixin.qq.com/s/xxx" --output ./weixin
  */
+import { createHash } from 'node:crypto';
 import { cli, Strategy } from '@jackwener/opencli/registry';
 import { downloadArticle } from '@jackwener/opencli/download/article-download';
+import { ArgumentError } from '@jackwener/opencli/errors';
 // ============================================================
 // URL Normalization
 // ============================================================
 /**
  * Normalize a pasted WeChat article URL.
  */
+// Wrapping quote characters to strip from a pasted URL. Covers ASCII plus
+// CJK typographic / smart quotes, which are common when users copy URLs from
+// Chinese-language environments (WeChat itself, macOS smart-quote
+// substitution, Word / Pages, …).
+//
+// Pairs:
+//   "  "         ASCII straight double
+//   '  '         ASCII straight single
+//   “  ”         curly double (U+201C / U+201D)
+//   ‘  ’         curly single (U+2018 / U+2019)
+//   「  」         CJK corner brackets (U+300C / U+300D)
+//   『  』         CJK white corner brackets (U+300E / U+300F)
+//   „  ‟         German-style double quotes (U+201E / U+201F)
+//   ‹  ›         single guillemets (U+2039 / U+203A)
+//   «  »         double guillemets (U+00AB / U+00BB)
+const WRAPPING_QUOTE_PAIRS = [
+    ['"', '"'],
+    ["'", "'"],
+    ['“', '”'],
+    ['‘', '’'],
+    ['「', '」'],
+    ['『', '』'],
+    ['„', '‟'],
+    ['‹', '›'],
+    ['«', '»'],
+];
+const LEADING_WRAP_CHARS = new Set(WRAPPING_QUOTE_PAIRS.map(([open]) => open).concat('<'));
+const TRAILING_WRAP_CHARS = new Set(WRAPPING_QUOTE_PAIRS.map(([, close]) => close).concat('>'));
+
+function stripBoundaryWrapChars(value) {
+    let s = value;
+    for (let i = 0; i < 4; i += 1) {
+        const before = s;
+        for (const [open, close] of WRAPPING_QUOTE_PAIRS) {
+            if (s.length >= 2 && s.startsWith(open) && s.endsWith(close)) {
+                s = s.slice(open.length, s.length - close.length).trim();
+                break;
+            }
+        }
+        while (s && LEADING_WRAP_CHARS.has(s[0])) {
+            s = s.slice(1).trimStart();
+        }
+        while (s && TRAILING_WRAP_CHARS.has(s[s.length - 1])) {
+            s = s.slice(0, -1).trimEnd();
+        }
+        if (s === before)
+            break;
+    }
+    return s;
+}
+
 export function normalizeWechatUrl(raw) {
     let s = (raw || '').trim();
     if (!s)
         return s;
-    // Strip wrapping quotes / angle brackets
-    if ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'"))) {
-        s = s.slice(1, -1).trim();
-    }
-    if (s.startsWith('<') && s.endsWith('>')) {
-        s = s.slice(1, -1).trim();
-    }
+    // Strip quote / angle-bracket characters only at the pasted boundary. This
+    // handles both paired wrappers ("<url>", "“url”") and common one-sided
+    // trailing punctuation ("url”") without touching encoded URL content.
+    s = stripBoundaryWrapChars(s);
     // Remove backslash escapes before URL-significant characters
     s = s.replace(/\\+([:/&?=#%])/g, '$1');
     // Decode HTML entities
@@ -77,18 +127,32 @@ export function extractWechatCreateTimeValue(htmlStr) {
         return '';
     return directValueMatch[1] || directValueMatch[2] || directValueMatch[3] || '';
 }
-/**
- * Extract the publish time from DOM text first, then fall back to numeric create_time values.
- */
-export function extractWechatPublishTime(publishTimeText, htmlStr) {
-    const normalizedPublishTime = (publishTimeText || '').trim();
-    if (normalizedPublishTime)
-        return normalizedPublishTime;
-    const rawCreateTime = extractWechatCreateTimeValue(htmlStr);
-    if (!/^\d{10}$|^\d{13}$/.test(rawCreateTime))
-        return '';
-    return formatWechatTimestamp(rawCreateTime);
+function wechatMinute(value) {
+    const parts = String(value ?? '').match(/^(\d{4})[-年](\d{1,2})[-月](\d{1,2})日?[ T]+(\d{1,2}):(\d{2})\b/);
+    if (!parts) return '';
+    const [, year, month, day, hour, minute] = parts;
+    return `${year}-${month.padStart(2, '0')}-${day.padStart(2, '0')}_${hour.padStart(2, '0')}-${minute}`;
 }
+
+/** Relative labels can include a clock time but still change from day to day. */
+export function extractWechatPublishTime(publishTimeText, htmlStr) {
+    const label = (publishTimeText || '').trim();
+    if (wechatMinute(label)) return label;
+    const raw = extractWechatCreateTimeValue(htmlStr);
+    if (/^\d{10}$|^\d{13}$/.test(raw)) return formatWechatTimestamp(raw) || label;
+    if (/^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(?::\d{2})?$/.test(raw)) return raw;
+    return label;
+}
+
+function untitledPostName(url, publishTime) {
+    const source = new URL(url);
+    source.hash = '';
+    // A short link identifies the article in its path. Long /s links need their query.
+    if (/^\/s\/[^/]+$/.test(source.pathname)) source.search = '';
+    const id = createHash('sha256').update(source.href).digest('hex').slice(0, 12);
+    return `${wechatMinute(publishTime) || 'Untitled'}_${id}`;
+}
+
 /**
  * Detect WeChat anti-bot / verification gate pages before we try to parse the article.
  */
@@ -115,39 +179,12 @@ export function pickFirstWechatMetaText(...candidates) {
  * Build a self-contained helper for execution inside page.evaluate().
  */
 export function buildExtractWechatPublishTimeJs() {
-    return `(${function extractWechatPublishTimeInPage(publishTimeText, htmlStr) {
-        function formatWechatTimestamp(rawTimestamp) {
-            const ts = Number.parseInt(rawTimestamp, 10);
-            if (!Number.isFinite(ts) || ts <= 0)
-                return '';
-            const timestampMs = rawTimestamp.length === 13 ? ts : ts * 1000;
-            const d = new Date(timestampMs);
-            const pad = (n) => String(n).padStart(2, '0');
-            const utc8 = new Date(d.getTime() + 8 * 3600 * 1000);
-            return (`${utc8.getUTCFullYear()}-` +
-                `${pad(utc8.getUTCMonth() + 1)}-` +
-                `${pad(utc8.getUTCDate())} ` +
-                `${pad(utc8.getUTCHours())}:` +
-                `${pad(utc8.getUTCMinutes())}:` +
-                `${pad(utc8.getUTCSeconds())}`);
-        }
-        function extractWechatCreateTimeValue(html) {
-            const jsDecodeMatch = html.match(/create_time\s*:\s*JsDecode\('([^']+)'\)(?=[\s,;}]|$)/);
-            if (jsDecodeMatch)
-                return jsDecodeMatch[1];
-            const directValueMatch = html.match(/create_time\s*[:=]\s*(?:"([^"]+)"|'([^']+)'|([0-9A-Za-z]+))(?=[\s,;}]|$)/);
-            if (!directValueMatch)
-                return '';
-            return directValueMatch[1] || directValueMatch[2] || directValueMatch[3] || '';
-        }
-        const normalizedPublishTime = (publishTimeText || '').trim();
-        if (normalizedPublishTime)
-            return normalizedPublishTime;
-        const rawCreateTime = extractWechatCreateTimeValue(htmlStr);
-        if (!/^\d{10}$|^\d{13}$/.test(rawCreateTime))
-            return '';
-        return formatWechatTimestamp(rawCreateTime);
-    }.toString()})`;
+    return `(() => {
+        const formatWechatTimestamp = ${formatWechatTimestamp.toString()};
+        const extractWechatCreateTimeValue = ${extractWechatCreateTimeValue.toString()};
+        const wechatMinute = ${wechatMinute.toString()};
+        return ${extractWechatPublishTime.toString()};
+    })()`;
 }
 /**
  * Build a self-contained access-issue detector for execution inside page.evaluate().
@@ -165,6 +202,32 @@ export function buildDetectWechatAccessIssueJs() {
         return '';
     }.toString()})`;
 }
+
+const WECHAT_VERIFICATION_TIMEOUT_MS = 15000;
+const WECHAT_VERIFICATION_POLL_INTERVAL_S = 1;
+
+/**
+ * WeChat's article captcha ("环境异常 / 完成验证后即可继续访问") normally clears
+ * itself after a few seconds: the page reloads into the article with no user
+ * interaction (#2045). Poll the extraction until the gate clears or the
+ * caller's time budget runs out instead of treating the first gate as terminal.
+ */
+export async function awaitWechatArticle(extract, wait, options = {}) {
+    const timeoutMs = options.timeoutMs ?? WECHAT_VERIFICATION_TIMEOUT_MS;
+    const pollIntervalS = options.pollIntervalS ?? WECHAT_VERIFICATION_POLL_INTERVAL_S;
+    let data = await extract();
+    if (data?.errorHint !== 'environment verification required')
+        return data;
+    const verification = data;
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+        await wait(Math.min(pollIntervalS, (deadline - Date.now()) / 1000));
+        data = await extract();
+        if (data?.errorHint === 'environment verification required') continue;
+        if (data?.errorHint || data?.contentHtml) return data;
+    }
+    return verification;
+}
 // ============================================================
 // CLI Registration
 // ============================================================
@@ -179,6 +242,7 @@ cli({
         { name: 'url', required: true, help: 'WeChat article URL (mp.weixin.qq.com/s/xxx)' },
         { name: 'output', default: './weixin-articles', help: 'Output directory' },
         { name: 'download-images', type: 'boolean', default: true, help: 'Download images locally' },
+        { name: 'verification-timeout', type: 'int', default: 15, help: 'Seconds to wait for the WeChat captcha to auto-resolve before failing (0 disables the wait)' },
     ],
     columns: ['title', 'author', 'publish_time', 'status', 'size', 'saved'],
     func: async (page, kwargs) => {
@@ -187,11 +251,18 @@ cli({
         if (!url.startsWith('https://mp.weixin.qq.com/')) {
             return [{ title: 'Error', author: '-', publish_time: '-', status: 'invalid URL', size: '-', saved: '-' }];
         }
+        const verificationTimeoutS = Number(kwargs['verification-timeout'] ?? 15);
+        if (!Number.isInteger(verificationTimeoutS) || verificationTimeoutS < 0 || verificationTimeoutS > 120) {
+            throw new ArgumentError('--verification-timeout must be an integer between 0 and 120 seconds');
+        }
         // Navigate and wait for content to load
         await page.goto(url);
         await page.wait(5);
-        // Extract article data in browser context
-        const data = await page.evaluate(`
+        // Extract article data in browser context. WeChat's verification gate
+        // normally clears itself after a few seconds (#2045), so wait through it
+        // (bounded by --verification-timeout) instead of failing on first sight.
+        const data = await awaitWechatArticle(
+            () => page.evaluate(`
       (() => {
         const result = {
           title: '',
@@ -226,7 +297,7 @@ cli({
           '.rich_media_meta_nickname',
         );
 
-        // Publish time: prefer the rendered DOM text, then fall back to numeric create_time values.
+        // Prefer stable metadata when the rendered timestamp is relative.
         const publishTimeEl = document.querySelector('#publish_time');
         const extractWechatPublishTime = ${buildExtractWechatPublishTimeJs()};
         result.publishTime = extractWechatPublishTime(
@@ -290,19 +361,22 @@ cli({
         result.contentHtml = contentEl.innerHTML;
         return result;
       })()
-    `);
+    `),
+            (seconds) => page.wait(seconds),
+            { timeoutMs: verificationTimeoutS * 1000 },
+        );
         if (data?.errorHint === 'environment verification required') {
             return [{
                     title: 'Error',
                     author: '-',
                     publish_time: '-',
-                    status: 'failed — verification required in WeChat browser page',
+                    status: `failed — WeChat verification did not clear within ${verificationTimeoutS}s; open the page in Chrome, complete verification, then retry`,
                     size: '-',
                     saved: '-',
                 }];
         }
         return downloadArticle({
-            title: data?.title || '',
+            title: data?.title?.trim() || untitledPostName(url, data?.publishTime),
             author: data?.author,
             publishTime: data?.publishTime,
             sourceUrl: url,
