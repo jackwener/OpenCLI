@@ -12,6 +12,25 @@ import { TargetError } from './browser/target-errors.js';
 import { PKG_VERSION } from './version.js';
 import { getSessionLeaseKey } from './session-lease.js';
 
+// Commands consult both the environment and the current user's profile on disk.
+// Isolate the whole CLI surface, including commands that set a different HOME.
+beforeEach(() => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-cli-'));
+  vi.stubEnv('HOME', home);
+  vi.stubEnv('USERPROFILE', home);
+  vi.stubEnv('OPENCLI_CONFIG_DIR', undefined);
+  const cache = path.join(home, 'cache');
+  fs.mkdirSync(cache);
+  vi.stubEnv('OPENCLI_CACHE_DIR', cache);
+  vi.stubEnv('OPENCLI_PROFILE', undefined);
+  vi.stubEnv('OPENCLI_CDP_ENDPOINT', undefined);
+  vi.stubEnv('OPENCLI_WINDOW', undefined);
+  return () => {
+    vi.unstubAllEnvs();
+    fs.rmSync(home, { recursive: true, force: true });
+  };
+});
+
 const {
   mockBrowserConnect,
   mockBrowserClose,
@@ -1098,12 +1117,10 @@ describe('browser tab targeting commands', () => {
 
   beforeEach(() => {
     process.exitCode = undefined;
-    process.env.OPENCLI_CACHE_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-browser-tab-state-'));
     consoleLogSpy.mockClear();
     stderrSpy.mockClear();
     mockBrowserConnect.mockClear();
     mockBrowserClose.mockReset().mockResolvedValue(undefined);
-    delete process.env.OPENCLI_WINDOW;
     mockBindTab.mockReset().mockResolvedValue({
       session: 'test',
       page: 'tab-2',
@@ -1504,10 +1521,6 @@ describe('browser tab targeting commands', () => {
     beforeEach(() => {
       vi.stubEnv('OPENCLI_CDP_ENDPOINT', 'http://127.0.0.1:9333');
       mockFetchDaemonStatus.mockResolvedValue(null);
-    });
-
-    afterEach(() => {
-      vi.unstubAllEnvs();
     });
 
     it.each([
@@ -1954,7 +1967,6 @@ describe('browser network command', () => {
 
   beforeEach(() => {
     process.exitCode = undefined;
-    process.env.OPENCLI_CACHE_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-browser-net-'));
     consoleLogSpy.mockClear();
     mockBrowserConnect.mockClear();
     mockBrowserClose.mockReset().mockResolvedValue(undefined);
@@ -2619,7 +2631,6 @@ describe('browser get html command', () => {
 
   beforeEach(() => {
     process.exitCode = undefined;
-    process.env.OPENCLI_CACHE_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-html-'));
     consoleLogSpy.mockClear();
     mockBrowserConnect.mockClear();
     mockBrowserClose.mockReset().mockResolvedValue(undefined);
@@ -2767,7 +2778,7 @@ describe('browser get html command', () => {
 // Each block spies console.log, mocks the IPage surface it touches, and
 // parses the last stringified call to inspect the JSON envelope — the
 // canonical agent-facing contract for the selector-first commands.
-function installSelectorFirstTestHarness(label: string, pageOverrides: () => Partial<IPage>) {
+function installSelectorFirstTestHarness(pageOverrides: () => Partial<IPage>) {
   const consoleLogSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
 
   function lastLogArg(): unknown {
@@ -2785,7 +2796,6 @@ function installSelectorFirstTestHarness(label: string, pageOverrides: () => Par
 
   beforeEach(() => {
     process.exitCode = undefined;
-    process.env.OPENCLI_CACHE_DIR = fs.mkdtempSync(path.join(os.tmpdir(), `opencli-${label}-`));
     consoleLogSpy.mockClear();
     mockBrowserConnect.mockClear();
     mockBrowserClose.mockReset().mockResolvedValue(undefined);
@@ -2803,7 +2813,7 @@ function installSelectorFirstTestHarness(label: string, pageOverrides: () => Par
 }
 
 describe('browser find command', () => {
-  const { lastJsonLog } = installSelectorFirstTestHarness('find', () => ({
+  const { lastJsonLog } = installSelectorFirstTestHarness(() => ({
     evaluate: vi.fn(),
   }));
 
@@ -2909,7 +2919,7 @@ describe('browser find command', () => {
 });
 
 describe('browser get text/value/attributes commands', () => {
-  const { lastJsonLog } = installSelectorFirstTestHarness('get-sel', () => ({
+  const { lastJsonLog } = installSelectorFirstTestHarness(() => ({
     evaluate: vi.fn(),
   }));
 
@@ -3048,7 +3058,7 @@ describe('browser get text/value/attributes commands', () => {
 });
 
 describe('browser click/type commands', () => {
-  const { lastJsonLog } = installSelectorFirstTestHarness('click-type', () => ({
+  const { lastJsonLog } = installSelectorFirstTestHarness(() => ({
     evaluate: vi.fn().mockResolvedValue(false),
     click: vi.fn().mockResolvedValue({ matches_n: 1, match_level: 'exact' }),
     dblClick: vi.fn().mockResolvedValue({ matches_n: 1, match_level: 'exact' }),
@@ -3164,7 +3174,7 @@ describe('browser click/type commands', () => {
   });
 
   it('upload: treats the first positional as a file when using semantic locator flags', async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-upload-semantic-'));
+    const dir = os.homedir();
     const file = path.join(dir, 'receipt.pdf');
     fs.writeFileSync(file, 'pdf');
     (browserState.page!.evaluate as any).mockResolvedValueOnce({
@@ -3404,7 +3414,7 @@ describe('browser click/type commands', () => {
   });
 
   it('upload: validates local files and delegates to page.uploadFiles', async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-upload-'));
+    const dir = os.homedir();
     const file = path.join(dir, 'receipt.pdf');
     fs.writeFileSync(file, 'pdf');
     (browserState.page!.uploadFiles as any).mockResolvedValueOnce({
@@ -3590,7 +3600,7 @@ describe('browser click/type commands', () => {
 });
 
 describe('browser select command', () => {
-  const { lastJsonLog } = installSelectorFirstTestHarness('select', () => ({
+  const { lastJsonLog } = installSelectorFirstTestHarness(() => ({
     evaluate: vi.fn(),
   }));
 
