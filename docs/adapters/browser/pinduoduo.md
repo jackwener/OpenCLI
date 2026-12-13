@@ -34,5 +34,6 @@ opencli pinduoduo search 保温杯 -f json
 
 ## Limits
 
-- Only the first server-rendered page is read, so `--limit` is capped at 20.
+- Only the first server-rendered page is read. `--limit` accepts integers from 1 to 20.
+- A login redirect returns `AUTH_REQUIRED`. If the page never exposes a list, the command returns `COMMAND_EXEC`. An explicit empty list returns `EMPTY_RESULT`.
 - Sorting and paging run through a client-side request with risk-control fields and are not supported.
