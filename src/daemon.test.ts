@@ -1,6 +1,13 @@
 import { describe, expect, it } from 'vitest';
 
 import {
+  isLoopbackHost,
+  isRemoteDaemonUrl,
+  resolveDaemonBindHost,
+  resolveDaemonToken,
+  resolveDaemonUrl,
+} from './constants.js';
+import {
   COMMAND_RESULT_UNKNOWN_CODE,
   COMMAND_RESULT_UNKNOWN_HINT,
   buildCommandDispatchFailure,
@@ -8,7 +15,10 @@ import {
   buildExtensionDisconnectFailure,
   commandResultUnknownMessage,
   getResponseCorsHeaders,
+  isAuthorizedBearerToken,
+  isAuthorizedWsRequest,
   resolveProfileRoute,
+  validateDaemonBindSecurity,
 } from './daemon-utils.js';
 
 describe('getResponseCorsHeaders', () => {
@@ -126,5 +136,49 @@ describe('daemon command dispatch', () => {
       status: 408,
       countAsCommandResultUnknown: true,
     });
+  });
+});
+
+describe('remote daemon config and token auth', () => {
+  it('identifies loopback hosts accurately', () => {
+    expect(isLoopbackHost('127.0.0.1')).toBe(true);
+    expect(isLoopbackHost('localhost')).toBe(true);
+    expect(isLoopbackHost('::1')).toBe(true);
+    expect(isLoopbackHost('[::1]')).toBe(true);
+    expect(isLoopbackHost('0.0.0.0')).toBe(false);
+    expect(isLoopbackHost('host.docker.internal')).toBe(false);
+  });
+
+  it('resolves bind host, token, and daemon URL with defaults and validation', () => {
+    expect(resolveDaemonBindHost(undefined)).toBe('127.0.0.1');
+    expect(resolveDaemonBindHost(' 0.0.0.0 ')).toBe('0.0.0.0');
+    expect(resolveDaemonToken('   ')).toBeUndefined();
+    expect(resolveDaemonToken(' secret ')).toBe('secret');
+    expect(resolveDaemonUrl(undefined)).toBe('http://127.0.0.1:19825');
+    expect(resolveDaemonUrl('http://host.docker.internal:19825/')).toBe('http://host.docker.internal:19825');
+    expect(() => resolveDaemonUrl('ws://host.docker.internal:19825')).toThrow(/protocol must be http: or https:/);
+    expect(() => resolveDaemonUrl('not a url')).toThrow(/Invalid OPENCLI_DAEMON_URL/);
+    expect(isRemoteDaemonUrl('http://127.0.0.1:19825')).toBe(false);
+    expect(isRemoteDaemonUrl('http://host.docker.internal:19825')).toBe(true);
+  });
+
+  it('requires OPENCLI_DAEMON_TOKEN when binding to a non-loopback host', () => {
+    expect(validateDaemonBindSecurity('127.0.0.1', undefined)).toEqual({ ok: true });
+    expect(validateDaemonBindSecurity('0.0.0.0', 'secret')).toEqual({ ok: true });
+    expect(validateDaemonBindSecurity('0.0.0.0', undefined)).toMatchObject({ ok: false });
+  });
+
+  it('verifies HTTP bearer tokens and WS upgrade requests', () => {
+    expect(isAuthorizedBearerToken(undefined, undefined)).toBe(true);
+    expect(isAuthorizedBearerToken(undefined, 'secret')).toBe(false);
+    expect(isAuthorizedBearerToken('Bearer wrong', 'secret')).toBe(false);
+    expect(isAuthorizedBearerToken('Bearer secret', 'secret')).toBe(true);
+    expect(isAuthorizedBearerToken('bearer secret', 'secret')).toBe(true);
+
+    expect(isAuthorizedWsRequest('/ext', undefined, undefined)).toBe(true);
+    expect(isAuthorizedWsRequest('/ext', undefined, 'secret')).toBe(false);
+    expect(isAuthorizedWsRequest('/ext?token=wrong', undefined, 'secret')).toBe(false);
+    expect(isAuthorizedWsRequest('/ext?token=secret', undefined, 'secret')).toBe(true);
+    expect(isAuthorizedWsRequest('/ext', 'Bearer secret', 'secret')).toBe(true);
   });
 });

@@ -1,3 +1,6 @@
+import { timingSafeEqual } from 'node:crypto';
+import { isLoopbackHost } from './constants.js';
+
 export const COMMAND_RESULT_UNKNOWN_CODE = 'command_result_unknown';
 
 export const COMMAND_RESULT_UNKNOWN_HINT =
@@ -123,5 +126,53 @@ export function getResponseCorsHeaders(pathname: string, origin?: string): Recor
   return {
     'Access-Control-Allow-Origin': origin,
     Vary: 'Origin',
+  };
+}
+
+function timingSafeTokenEqual(provided: string, expected: string): boolean {
+  const a = Buffer.from(provided, 'utf8');
+  const b = Buffer.from(expected, 'utf8');
+  if (a.length !== b.length) return false;
+  return timingSafeEqual(a, b);
+}
+
+/** Verify an HTTP `Authorization: Bearer <token>` header against the configured daemon token. */
+export function isAuthorizedBearerToken(authHeader: string | undefined, expectedToken: string | undefined): boolean {
+  if (!expectedToken) return true;
+  if (!authHeader) return false;
+  const match = authHeader.match(/^Bearer\s+(.+)$/i);
+  if (!match) return false;
+  return timingSafeTokenEqual(match[1].trim(), expectedToken);
+}
+
+/** Verify a WebSocket upgrade request via `Authorization: Bearer` header or `?token=` query param. */
+export function isAuthorizedWsRequest(
+  reqUrl: string | undefined,
+  authHeader: string | undefined,
+  expectedToken: string | undefined,
+): boolean {
+  if (!expectedToken) return true;
+  if (isAuthorizedBearerToken(authHeader, expectedToken)) return true;
+  if (!reqUrl) return false;
+  try {
+    const parsed = new URL(reqUrl, 'http://127.0.0.1');
+    const queryToken = parsed.searchParams.get('token');
+    if (!queryToken) return false;
+    return timingSafeTokenEqual(queryToken, expectedToken);
+  } catch {
+    return false;
+  }
+}
+
+/** Reject binding the daemon to a non-loopback interface without a shared token. */
+export function validateDaemonBindSecurity(
+  bindHost: string,
+  token: string | undefined,
+): { ok: true } | { ok: false; error: string } {
+  if (isLoopbackHost(bindHost) || token) return { ok: true };
+  return {
+    ok: false,
+    error: `Refusing to bind daemon to non-loopback host "${bindHost}" without OPENCLI_DAEMON_TOKEN. ` +
+      'Set OPENCLI_DAEMON_TOKEN=<secret> before starting the daemon.',
   };
 }
