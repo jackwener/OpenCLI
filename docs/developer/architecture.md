@@ -58,7 +58,7 @@ opencli CLI
 - `src/pipeline/transform.ts` — transform helpers
 - `src/pipeline/steps/` — concrete steps such as:
   - `fetch`
-  - `download`
+  - `download` — HTTP timeouts apply while waiting for headers and between chunks. The pipeline accepts seconds and passes milliseconds to `httpDownload`. Each redirect starts a new request.
   - `browser`
   - `intercept`
   - `tap`

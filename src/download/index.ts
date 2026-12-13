@@ -21,6 +21,7 @@ export type { BrowserCookie } from '../types.js';
 export interface DownloadOptions {
   cookies?: string;
   headers?: Record<string, string>;
+  /** Maximum idle time in milliseconds while waiting for headers or the next chunk. */
   timeout?: number;
   onProgress?: (received: number, total: number) => void;
   maxRedirects?: number;
@@ -151,7 +152,7 @@ export async function httpDownload(
       signal: controller.signal,
       redirect: 'manual',
     });
-    clearTimeout(timer);
+    timer.refresh();
 
     // Handle redirects before creating any file handles.
     if (response.status >= 300 && response.status < 400) {
@@ -187,37 +188,37 @@ export async function httpDownload(
     let received = 0;
     const progressStream = new Transform({
       transform(chunk, _encoding, callback) {
+        timer.refresh();
         received += chunk.length;
         if (onProgress) onProgress(received, totalSize);
         callback(null, chunk);
       },
     });
 
-    try {
-      await fs.promises.mkdir(path.dirname(destPath), { recursive: true });
-      await pipeline(
-        Readable.fromWeb(response.body as unknown as WebReadableStream),
-        progressStream,
-        fs.createWriteStream(tempPath),
-      );
-      await fs.promises.rename(tempPath, destPath);
-      const contentType = includeContentType
-        ? response.headers.get('content-type')?.split(';', 1)[0]?.trim().toLowerCase()
-        : undefined;
-      return {
-        success: true,
-        size: received,
-        ...(includeContentType && { finalUrl: url }),
-        ...(contentType && { contentType }),
-      };
-    } catch (err) {
-      await cleanupTempFile();
-      return { success: false, size: 0, error: getErrorMessage(err) };
-    }
-  } catch (err) {
+    await fs.promises.mkdir(path.dirname(destPath), { recursive: true });
+    await pipeline(
+      Readable.fromWeb(response.body as unknown as WebReadableStream),
+      progressStream,
+      fs.createWriteStream(tempPath),
+      { signal: controller.signal },
+    );
     clearTimeout(timer);
+    await fs.promises.rename(tempPath, destPath);
+    const contentType = includeContentType
+      ? response.headers.get('content-type')?.split(';', 1)[0]?.trim().toLowerCase()
+      : undefined;
+    return {
+      success: true,
+      size: received,
+      ...(includeContentType && { finalUrl: url }),
+      ...(contentType && { contentType }),
+    };
+  } catch (err) {
+    const error = controller.signal.aborted ? `Download idle for ${timeout} ms` : getErrorMessage(err);
     await cleanupTempFile();
-    return { success: false, size: 0, error: err instanceof Error ? err.message : String(err) };
+    return { success: false, size: 0, error };
+  } finally {
+    clearTimeout(timer);
   }
 }
 
