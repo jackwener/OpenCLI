@@ -89,6 +89,14 @@ const DAEMON_PORT = 19825;
 const DAEMON_HOST = "127.0.0.1";
 const DAEMON_WS_URL = `ws://${DAEMON_HOST}:${DAEMON_PORT}/ext`;
 const DAEMON_PING_URL = `http://${DAEMON_HOST}:${DAEMON_PORT}/ping`;
+class CommandFailure extends Error {
+  constructor(code, message, hint) {
+    super(message);
+    this.code = code;
+    this.hint = hint;
+    this.name = "CommandFailure";
+  }
+}
 
 function markerKey(role) {
   return `opencli_idle_${role}_v1`;
@@ -136,7 +144,7 @@ async function findIdleWindow(role, reservedTabs) {
   return { windowId: tab.windowId, tabId: tab.id, groupId };
 }
 
-const attached = /* @__PURE__ */ new Set();
+const attached = /* @__PURE__ */ new Map();
 const tabFrameContexts = /* @__PURE__ */ new Map();
 const frameTargets = /* @__PURE__ */ new Map();
 const frameTargetKeys = /* @__PURE__ */ new Map();
@@ -147,21 +155,35 @@ const networkCaptures = /* @__PURE__ */ new Map();
 const CDP_COMMAND_TIMEOUT_MS = 6e4;
 const CDP_PROBE_TIMEOUT_MS = 2e3;
 async function sendDebuggerCommand(target, method, params, timeoutMs = CDP_COMMAND_TIMEOUT_MS) {
+  const tabId = target.tabId;
+  const needsPage = method === "Runtime.evaluate" || method === "Runtime.callFunctionOn" || method === "DOM.setFileInputFiles" || method === "Page.captureScreenshot" || method.startsWith("Input.");
+  const signal = tabId && needsPage ? attached.get(tabId)?.signal : void 0;
+  if (signal?.aborted) throw new CommandFailure(
+    "javascript_dialog_open",
+    `JavaScript dialog is open on tab ${tabId}.`,
+    "Handle the dialog in the browser or use browser dialog accept or dismiss for this session."
+  );
   let timer;
-  const commandPromise = params === void 0 ? chrome.debugger.sendCommand(target, method) : chrome.debugger.sendCommand(target, method, params);
-  commandPromise.catch(() => {
-  });
+  let interrupted;
   try {
-    return await Promise.race([
-      commandPromise,
-      new Promise((_, reject) => {
-        timer = setTimeout(() => reject(new Error(
-          `CDP command ${method} timed out after ${Math.round(timeoutMs / 1e3)}s — the page may be blocked by a native dialog (alert/confirm/print)`
-        )), timeoutMs);
-      })
-    ]);
+    return await new Promise((resolve, reject) => {
+      if (signal) {
+        interrupted = () => reject(new CommandFailure(
+          "command_result_unknown",
+          "A native dialog interrupted the command. Its outcome is unknown.",
+          "Resolve the dialog on the same tab and verify the page state before retrying."
+        ));
+        signal.addEventListener("abort", interrupted, { once: true });
+      }
+      timer = setTimeout(() => reject(new Error(
+        `CDP command ${method} timed out after ${Math.round(timeoutMs / 1e3)}s — the page may be blocked by a native dialog (alert/confirm/print)`
+      )), timeoutMs);
+      const request = params === void 0 ? chrome.debugger.sendCommand(target, method) : chrome.debugger.sendCommand(target, method, params);
+      request.then(resolve, reject);
+    });
   } finally {
     if (timer !== void 0) clearTimeout(timer);
+    if (interrupted) signal?.removeEventListener("abort", interrupted);
   }
 }
 function isDebuggableUrl$1(url) {
@@ -181,6 +203,7 @@ async function ensureAttached(tabId, aggressiveRetry = false) {
     throw new Error(`Tab ${tabId} no longer exists`);
   }
   if (attached.has(tabId)) {
+    if (attached.get(tabId)?.signal.aborted) return;
     try {
       await sendDebuggerCommand({ tabId }, "Runtime.evaluate", {
         expression: "1",
@@ -188,6 +211,7 @@ async function ensureAttached(tabId, aggressiveRetry = false) {
       }, CDP_PROBE_TIMEOUT_MS);
       return;
     } catch {
+      if (attached.get(tabId)?.signal.aborted) return;
       attached.delete(tabId);
     }
   }
@@ -234,7 +258,9 @@ async function ensureAttached(tabId, aggressiveRetry = false) {
     const hint = lastError.includes("chrome-extension://") ? ". Tip: another Chrome extension may be interfering — try disabling other extensions" : "";
     throw new Error(`attach failed: ${lastError}${hint}`);
   }
-  attached.add(tabId);
+  attached.set(tabId, new AbortController());
+  await sendDebuggerCommand({ tabId }, "Page.enable", void 0, CDP_PROBE_TIMEOUT_MS).catch(() => {
+  });
   try {
     await sendDebuggerCommand({ tabId }, "Runtime.enable");
   } catch {
@@ -719,6 +745,14 @@ function registerListeners() {
   chrome.debugger.onEvent.addListener(async (source, method, params) => {
     const tabId = source.tabId;
     if (!tabId) return;
+    if (method === "Page.javascriptDialogOpening") {
+      attached.get(tabId)?.abort();
+      return;
+    }
+    if (method === "Page.javascriptDialogClosed") {
+      if (attached.get(tabId)?.signal.aborted) attached.set(tabId, new AbortController());
+      return;
+    }
     const state = networkCaptures.get(tabId);
     if (!state) return;
     const eventParams = params;
@@ -1303,14 +1337,6 @@ const ownedContainers = {
   automation: { windowId: null, groupId: null, promise: null, groupPromise: null }
 };
 const interactiveGroupLedger = /* @__PURE__ */ new Set();
-class CommandFailure extends Error {
-  constructor(code, message, hint) {
-    super(message);
-    this.code = code;
-    this.hint = hint;
-    this.name = "CommandFailure";
-  }
-}
 const sessionOverrides = /* @__PURE__ */ new Map();
 function setSessionOverride(key, patch) {
   sessionOverrides.set(key, { ...sessionOverrides.get(key), ...patch });

@@ -9,7 +9,7 @@ declare const __OPENCLI_COMPAT_RANGE__: string;
 
 import { callChrome, describeChrome, ChromeApiError } from './chrome-api';
 import type { Command, Result } from './protocol';
-import { DAEMON_HOST, DAEMON_PORT, DAEMON_WS_URL, DAEMON_PING_URL } from './protocol';
+import { CommandFailure, DAEMON_HOST, DAEMON_PORT, DAEMON_WS_URL, DAEMON_PING_URL } from './protocol';
 import { findIdleWindow, parkIdleTab, consumeIdlePlaceholder, type OwnedWindowRole } from './idle-container';
 import * as executor from './cdp';
 import { sendDebuggerCommand } from './cdp';
@@ -287,6 +287,7 @@ function scheduleReconnect(): void {
 type BrowserContextId = string;
 type LeaseOwnership = 'owned' | 'borrowed';
 type LeaseLifecycle = 'ephemeral' | 'persistent' | 'pinned';
+type OwnedWindow = { windowId: number; initialTabId?: number; idle?: boolean };
 type WindowRole = OwnedWindowRole | 'borrowed-user';
 type WindowMode = 'foreground' | 'background';
 type BrowserSurface = 'browser' | 'adapter';
@@ -334,7 +335,7 @@ let leaseMutationQueue: Promise<void> = Promise.resolve();
 const ownedContainers: Record<OwnedWindowRole, {
   windowId: number | null;
   groupId: number | null;
-  promise: Promise<{ windowId: number; initialTabId?: number; idle?: boolean }> | null;
+  promise: Promise<OwnedWindow> | null;
   groupPromise: Promise<OwnedContainerGroup | null> | null;
 }> = {
   interactive: { windowId: null, groupId: null, promise: null, groupPromise: null },
@@ -377,13 +378,6 @@ type StoredRegistry = {
   };
   leases: Record<string, StoredLease>;
 };
-
-class CommandFailure extends Error {
-  constructor(readonly code: string, message: string, readonly hint?: string) {
-    super(message);
-    this.name = 'CommandFailure';
-  }
-}
 
 /**
  * Per-session overrides set via command fields (idleTimeout / windowMode /
@@ -992,7 +986,7 @@ async function ensureOwnedContainerWindow(
   role: OwnedWindowRole,
   initialUrl?: string,
   mode: WindowMode = 'background',
-): Promise<{ windowId: number; initialTabId?: number; idle?: boolean }> {
+): Promise<OwnedWindow> {
   const container = ownedContainers[role];
   if (container.promise) return container.promise;
   container.promise = ensureOwnedContainerWindowUnlocked(role, initialUrl, mode)
@@ -1006,7 +1000,7 @@ async function ensureOwnedContainerWindowUnlocked(
   role: OwnedWindowRole,
   initialUrl?: string,
   mode: WindowMode = 'background',
-): Promise<{ windowId: number; initialTabId?: number; idle?: boolean }> {
+): Promise<OwnedWindow> {
   const container = ownedContainers[role];
   const idle = await findIdleWindow(role, getReservedIdleTabs());
   if (idle && (container.windowId === null || container.windowId === idle.windowId)) {
