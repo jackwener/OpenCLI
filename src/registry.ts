@@ -113,11 +113,11 @@ type RequiredCliOptions = {
 };
 
 type BrowserStrategy = Exclude<Strategy, Strategy.PUBLIC | Strategy.LOCAL>;
-type BrowserCliOptions = Partial<Omit<BrowserCliCommand, 'args' | 'description' | 'browser' | 'strategy'>> & RequiredCliOptions & (
+type BrowserCliOptions = Partial<Omit<BrowserCliCommand, 'args' | 'description' | 'browser' | 'strategy' | 'origin'>> & RequiredCliOptions & (
   | { browser: true; strategy?: Strategy }
   | { browser?: true; strategy?: BrowserStrategy }
 );
-type NonBrowserCliOptions = Partial<Omit<NonBrowserCliCommand, 'args' | 'description'>> & RequiredCliOptions & (
+type NonBrowserCliOptions = Partial<Omit<NonBrowserCliCommand, 'args' | 'description' | 'origin'>> & RequiredCliOptions & (
   | { browser: false }
   | { strategy: Strategy.PUBLIC | Strategy.LOCAL; browser?: false }
 );
@@ -165,6 +165,46 @@ export function getRegistry(): Map<string, CliCommand> {
 
 export function fullName(cmd: Pick<BaseCliCommand, 'site' | 'name'>): string {
   return `${cmd.site}/${cmd.name}`;
+}
+
+/**
+ * Snapshot canonical command entries (ignoring alias keys) so origin tagging
+ * is immune to added or colliding command aliases.
+ */
+export function snapshotCanonicalCommands(
+  registry: ReadonlyMap<string, CliCommand>,
+): Map<string, CliCommand> {
+  const snapshot = new Map<string, CliCommand>();
+  for (const [key, cmd] of registry.entries()) {
+    if (key === fullName(cmd)) snapshot.set(key, cmd);
+  }
+  return snapshot;
+}
+
+/**
+ * Stamp `origin` on commands added or replaced since `beforeSnapshot`.
+ * Evaluates strictly on canonical `site/name` keys so new aliases on an
+ * override never downgrade `'override'` to `'user'`, and user aliases
+ * colliding with built-in aliases never misclassify `'user'` as `'override'`.
+ */
+export function stampDiscoveredOrigins(
+  registry: ReadonlyMap<string, CliCommand>,
+  beforeSnapshot: ReadonlyMap<string, CliCommand>,
+  tier: 'builtin' | 'user' | 'plugin',
+): void {
+  for (const [key, cmd] of registry.entries()) {
+    if (key !== fullName(cmd)) continue;
+    if (tier === 'builtin') {
+      cmd.origin ??= 'builtin';
+      continue;
+    }
+    if (beforeSnapshot.get(key) === cmd) continue;
+    cmd.origin = tier === 'plugin'
+      ? 'plugin'
+      : beforeSnapshot.has(key)
+        ? 'override'
+        : 'user';
+  }
 }
 
 export function strategyLabel(cmd: CliCommand): string {

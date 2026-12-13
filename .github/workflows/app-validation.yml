@@ -6,6 +6,10 @@ on:
       - ".github/workflows/app-validation.yml"
       - "app/**"
       - "package.json"
+      - "package-lock.json"
+      - "scripts/prepare.cjs"
+      - "src/main.ts"
+      - "src/registry.ts"
       - "src/update-check.ts"
       - "src/doctor.ts"
       - "src/commands/list.ts"
@@ -15,6 +19,14 @@ on:
     paths:
       - ".github/workflows/app-validation.yml"
       - "app/**"
+      - "package.json"
+      - "package-lock.json"
+      - "scripts/prepare.cjs"
+      - "src/main.ts"
+      - "src/registry.ts"
+      - "src/update-check.ts"
+      - "src/doctor.ts"
+      - "src/commands/list.ts"
   workflow_dispatch:
 
 permissions:
@@ -38,6 +50,9 @@ jobs:
         with:
           node-version: 22
           cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            app/package-lock.json
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -49,7 +64,9 @@ jobs:
 
       - name: Install desktop app dependencies
         working-directory: app
-        run: npm ci
+        run: |
+          npm ci
+          npm audit --audit-level=high
 
       - name: Prepare bundled runtime resources
         working-directory: app
@@ -65,9 +82,15 @@ jobs:
         working-directory: app
         run: cargo test --manifest-path src-tauri/Cargo.toml --lib
 
-      - name: Build macOS app
+      - name: Build macOS app & pkg installer
         working-directory: app
-        run: npm run build
+        run: |
+          npx tauri build --features custom-protocol
+          npm run build:pkg
+
+      - name: Validate macOS app & pkg artifacts
+        working-directory: app
+        run: REQUIRE_PKG=1 ./scripts/validate-macos-artifact.sh
 
   windows:
     name: Windows desktop build, NSIS install, and smoke
@@ -82,6 +105,9 @@ jobs:
         with:
           node-version: 22
           cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            app/package-lock.json
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -93,11 +119,13 @@ jobs:
 
       - name: Install desktop app dependencies
         working-directory: app
-        run: npm ci
+        run: |
+          npm ci
+          npm audit --audit-level=high
 
       - name: Build and validate native Windows artifacts
         working-directory: app
-        run: npm run validate:windows
+        run: npm run validate:windows -- -SkipNpmCi
 
       - name: Install NSIS and smoke installed app
         working-directory: app
@@ -105,7 +133,7 @@ jobs:
         run: ./scripts/smoke-windows-installer.ps1 -DisposableHost -ValidateCliInstallBranches
 
       - name: Upload Windows installer
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: opencliapp-windows-installer
           path: app/src-tauri/target/release/bundle/nsis/*.exe

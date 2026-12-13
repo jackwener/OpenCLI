@@ -99,7 +99,10 @@ export function WizardApp({ onDismiss }: { onDismiss: () => void }) {
     setInstallingCli(true);
     setCliInstallError(null);
     try {
-      await tauri.installCliShim(true);
+      const res = await tauri.installCliShim(true);
+      if (res.kind === 'takeoverConfirmationRequired') {
+        setCliInstallError(res.message);
+      }
       await ctx.refresh({ force: true });
     } catch (error) {
       setCliInstallError(formatError(error));
@@ -145,10 +148,7 @@ export function WizardApp({ onDismiss }: { onDismiss: () => void }) {
 
   async function handleOpenExtensions() {
     try {
-      const res = await tauri.openBridgeTarget('browser-extensions');
-      if (res?.status === 'error') {
-        toast.error(res.message);
-      }
+      await tauri.openBridgeTarget('browser-extensions');
     } catch (error) {
       toast.error(formatError(error));
     }
@@ -347,16 +347,22 @@ export function WizardApp({ onDismiss }: { onDismiss: () => void }) {
             {skillsStatus && skillsStatus.targets.length > 0 && (
               <div className="flex flex-wrap items-center gap-2 px-4 py-2.5 text-xs text-muted-foreground">
                 {skillsStatus.targets.map((target) => {
-                  const totalReady = target.installed.length + target.linked.length + target.unmanaged.length;
+                  const totalManaged = target.installed.length + target.linked.length;
+                  const hasConflict = target.unmanaged.length > 0 && totalManaged === 0;
                   return (
-                    <Badge key={target.target} variant={totalReady > 0 ? 'success' : 'outline'}>
+                    <Badge
+                      key={target.target}
+                      variant={totalManaged > 0 ? 'success' : hasConflict ? 'warning' : 'outline'}
+                    >
                       {target.target === 'claude' ? t('skillsTargetClaude') : t('skillsTargetAgents')}
                       {' · '}
                       {target.linked.length > 0 && target.installed.length === 0
                         ? t('skillsStatusLinked').replace('{count}', String(target.linked.length))
-                        : totalReady > 0
-                          ? t('skillsStatusInstalled').replace('{count}', String(totalReady))
-                          : t('skillsStatusMissing').replace('{count}', String(target.missing.length))}
+                        : totalManaged > 0
+                          ? t('skillsStatusInstalled').replace('{count}', String(totalManaged))
+                          : hasConflict
+                            ? `${target.unmanaged.length} conflict`
+                            : t('skillsStatusMissing').replace('{count}', String(target.missing.length))}
                     </Badge>
                   );
                 })}

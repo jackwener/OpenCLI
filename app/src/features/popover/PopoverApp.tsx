@@ -73,6 +73,8 @@ export function PopoverApp() {
   const [copying, setCopying] = useState(false);
   const [openingSettings, setOpeningSettings] = useState(false);
   const [startingDaemon, setStartingDaemon] = useState(false);
+  const [togglingQuiet, setTogglingQuiet] = useState(false);
+  const [togglingAwake, setTogglingAwake] = useState(false);
 
   // Refresh whenever the tray popover is re-focused or becomes visible.
   useEffect(() => {
@@ -159,6 +161,7 @@ export function PopoverApp() {
           </Button>
         </header>
 
+        <div className="min-h-0 flex-1 overflow-y-auto space-y-2.5 pr-0.5">
         {statusError && (
           <Alert variant="danger" className="py-2 px-2.5 text-[11.5px]">
             {statusError}
@@ -226,12 +229,16 @@ export function PopoverApp() {
             </div>
             <Switch
               checked={quietMode}
+              disabled={togglingQuiet || !browserPrefs}
               aria-label={t('quietBrowserTitle')}
               onCheckedChange={async (checked) => {
+                setTogglingQuiet(true);
                 try {
                   await updateBrowserPrefs({ windowMode: checked ? 'background' : 'default' });
                 } catch (error) {
                   toast.error(`${t('quietBrowserTitle')}: ${formatError(error)}`);
+                } finally {
+                  setTogglingQuiet(false);
                 }
               }}
             />
@@ -264,13 +271,17 @@ export function PopoverApp() {
               {keepAwakeHelperInstalled ? (
                 <Switch
                   checked={keepAwakeEnabled}
+                  disabled={togglingAwake || !keepAwake}
                   aria-label={t('keepAwake')}
                   onCheckedChange={async (checked) => {
+                    setTogglingAwake(true);
                     try {
                       await tauri.keepAwakeSetEnabled(checked);
                       await refetchKeepAwake();
                     } catch (error) {
                       toast.error(`${t('keepAwake')}: ${formatError(error)}`);
+                    } finally {
+                      setTogglingAwake(false);
                     }
                   }}
                 />
@@ -280,6 +291,7 @@ export function PopoverApp() {
             </div>
           )}
         </Card>
+        </div>
 
         <div className="mt-auto">
           <Separator className="mb-2" />

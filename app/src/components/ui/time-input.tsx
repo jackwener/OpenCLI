@@ -1,3 +1,4 @@
+import { useEffect, useState } from 'react';
 import { cn } from '@/lib/cn';
 
 function normalizeTime(raw: string): string {
@@ -8,7 +9,7 @@ function normalizeTime(raw: string): string {
   return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
 }
 
-/** Lightweight 24h HH:mm input using native <input type="time">. */
+/** Lightweight 24h HH:mm input using native <input type="time"> with local draft state so typing/arrow-stepping never blurs. */
 export function TimeInput({
   value,
   onChange,
@@ -22,14 +23,37 @@ export function TimeInput({
   className?: string;
   'aria-label'?: string;
 }) {
+  const normalizedProp = normalizeTime(value);
+  const [draft, setDraft] = useState(normalizedProp);
+
+  useEffect(() => {
+    setDraft(normalizedProp);
+  }, [normalizedProp]);
+
+  function commit(raw: string) {
+    if (!raw) return;
+    const next = normalizeTime(raw);
+    setDraft(next);
+    if (next !== normalizedProp) {
+      onChange(next);
+    }
+  }
+
   return (
     <input
       type="time"
-      value={normalizeTime(value)}
+      value={draft}
       disabled={disabled}
       aria-label={ariaLabel}
       onChange={(e) => {
-        if (e.target.value) onChange(normalizeTime(e.target.value));
+        setDraft(e.target.value);
+      }}
+      onBlur={(e) => commit(e.target.value)}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter') {
+          commit(e.currentTarget.value);
+          e.currentTarget.blur();
+        }
       }}
       className={cn(
         'h-8 rounded-lg border border-input bg-background/75 px-2.5 font-mono text-xs tabular text-foreground transition-colors focus-visible:outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/25 disabled:cursor-not-allowed disabled:opacity-50',

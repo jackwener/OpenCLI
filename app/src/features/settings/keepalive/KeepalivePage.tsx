@@ -38,7 +38,6 @@ export function KeepalivePage({ language, t }: { language: Language; t: T }) {
   const [loadingSites, setLoadingSites] = useState(true);
   const [sitesError, setSitesError] = useState('');
   const [togglingMaster, setTogglingMaster] = useState(false);
-  const [updatingTime, setUpdatingTime] = useState(false);
   const [refreshingSites, setRefreshingSites] = useState<Set<string>>(() => new Set());
 
   const loadSites = useCallback(async () => {
@@ -71,14 +70,11 @@ export function KeepalivePage({ language, t }: { language: Language; t: T }) {
   }
 
   async function updateScheduleTime(nextTime: string) {
-    setUpdatingTime(true);
     try {
       await tauri.authRefreshSetScheduleTime(nextTime);
       await refetchAuthRefresh();
     } catch (error) {
       toast.error(`${t('keepaliveScheduleTime')}: ${formatError(error)}`);
-    } finally {
-      setUpdatingTime(false);
     }
   }
 
@@ -94,9 +90,23 @@ export function KeepalivePage({ language, t }: { language: Language; t: T }) {
   async function runSiteNow(site: string) {
     setRefreshingSites((prev) => new Set(prev).add(site));
     try {
-      await tauri.authRefreshRunSite(site);
+      const nextState = await tauri.authRefreshRunSite(site);
       await refetchAuthRefresh();
-      toast.success(`${site}: ${t('keepaliveStatusRefreshed')}`);
+      const entry = nextState?.perSite?.[site];
+      const st = entry?.status;
+      if (st === 'not_logged_in') {
+        toast.warning(`${site}: ${entry?.message || t('keepaliveStatusNotLoggedIn')}`);
+      } else if (st === 'error') {
+        toast.error(`${site}: ${entry?.message || t('keepaliveStatusError')}`);
+      } else if (st === 'unsupported') {
+        toast.info(`${site}: ${entry?.message || t('keepaliveStatusUnsupported')}`);
+      } else if (st === 'touched') {
+        toast.success(`${site}: ${t('keepaliveStatusTouched')}`);
+      } else if (st === 'refreshed') {
+        toast.success(`${site}: ${t('keepaliveStatusRefreshed')}`);
+      } else {
+        toast.info(`${site}: ${entry?.message || t('keepaliveStatusPending')}`);
+      }
     } catch (error) {
       toast.error(`${site}: ${formatError(error)}`);
     } finally {
@@ -166,7 +176,7 @@ export function KeepalivePage({ language, t }: { language: Language; t: T }) {
             </div>
             <TimeInput
               value={config?.scheduleTime ?? '12:00'}
-              disabled={!config?.enabled || updatingTime}
+              disabled={!config?.enabled}
               onChange={(next) => void updateScheduleTime(next)}
               aria-label={t('keepaliveScheduleTime')}
             />

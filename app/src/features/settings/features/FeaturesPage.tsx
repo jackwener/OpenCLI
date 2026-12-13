@@ -96,7 +96,13 @@ export function FeaturesPage({ language, t }: { language: Language; t: T }) {
     try {
       const next = await tauri.autostartSetEnabled(enabled);
       setAutostart(next);
-      toast.success(next.enabled ? t('launchAtLoginOn') : t('launchAtLoginOff'));
+      if (next.status === 'error') {
+        toast.error(next.message || `${t('launchAtLogin')}: error`);
+      } else if (next.status === 'enabled_pending') {
+        toast.warning(next.message || t('launchAtLoginPending'));
+      } else {
+        toast.success(next.enabled ? t('launchAtLoginOn') : t('launchAtLoginOff'));
+      }
     } catch (error) {
       toast.error(`${t('launchAtLogin')}: ${formatError(error)}`);
     } finally {
@@ -177,7 +183,12 @@ export function FeaturesPage({ language, t }: { language: Language; t: T }) {
           </div>
           <Switch
             checked={keepAwakeEnabled}
-            disabled={togglingAwake || !keepAwakeSupported || keepAwake?.helperInstalled === false}
+            disabled={
+              togglingAwake ||
+              !keepAwake ||
+              !keepAwakeSupported ||
+              keepAwake.helperInstalled === false
+            }
             onCheckedChange={(checked) => void toggleKeepAwake(checked)}
             aria-label={t('keepAwake')}
           />
@@ -236,11 +247,13 @@ export function FeaturesPage({ language, t }: { language: Language; t: T }) {
             aria-label={t('launchAtLogin')}
           />
         </CardHeader>
-        {autostartError && (
+        {(autostartError || autostart?.status === 'error') && (
           <CardContent className="pt-1">
             <Alert variant="warning">
               <div className="font-medium">{t('launchAtLoginLoadFailed')}</div>
-              <div className="mt-0.5 text-muted-foreground">{autostartError}</div>
+              <div className="mt-0.5 text-muted-foreground">
+                {autostartError || autostart?.message}
+              </div>
             </Alert>
           </CardContent>
         )}
