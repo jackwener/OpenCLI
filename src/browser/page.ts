@@ -11,11 +11,11 @@
 
 import type { BrowserCookie, BrowserDownloadWaitResult, BrowserEvaluateFunction, ScreenshotOptions } from '../types.js';
 import { sendCommand, sendCommandFull } from './daemon-client.js';
-import { buildEvaluateExpression } from './utils.js';
+import { buildEvaluateExpression, isUnsupportedBrowserAction } from './utils.js';
 import { saveBase64ToFile } from '../utils.js';
 import { generateStealthJs } from './stealth.js';
 import { waitForDomStableJs } from './dom-helpers.js';
-import { CDPBasePage, NativeInputVisibilityError } from './base-page.js';
+import { CDPBasePage } from './base-page.js';
 import { classifyBrowserError } from './errors.js';
 import { CommandExecutionError } from '../errors.js';
 import { log } from '../logger.js';
@@ -398,8 +398,7 @@ export class Page extends CDPBasePage {
         click_method: data.click_method ?? 'cdp',
       };
     } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      if (!/unknown action/i.test(message)) throw err;
+      if (!isUnsupportedBrowserAction(err, 'interact')) throw err;
       const hasSemantic = Boolean(locator.role || locator.name || locator.label || locator.text || locator.testid);
       if (locator.css && !hasSemantic) {
         const timeout = Math.max(200, Math.min(locator.timeoutMs ?? 8_000, 120_000));
@@ -436,7 +435,7 @@ export class Page extends CDPBasePage {
     const cssSelector = `[data-opencli-ref="${ref.replace(/"/g, '\\"')}"]`;
 
     // Scroll element into view first
-    await this.evaluate(`
+    await this.evaluateOnce(`
       (() => {
         const el = document.querySelector('[data-opencli-ref="' + ${safeRef} + '"]');
         if (el) el.scrollIntoView({ behavior: 'instant', block: 'center' });
@@ -444,54 +443,10 @@ export class Page extends CDPBasePage {
       })()
     `);
 
-    try {
-      // Find DOM node via CDP
-      const doc = await this.cdp('DOM.getDocument', {}) as { root: { nodeId: number } };
-      const result = await this.cdp('DOM.querySelectorAll', {
-        nodeId: doc.root.nodeId,
-        selector: cssSelector,
-      }) as { nodeIds: number[] };
+    const point = await this.elementCenter(cssSelector).catch(() => null);
+    if (point && await this.tryNativeClick(point.x, point.y)) return;
 
-      if (!result.nodeIds?.length) throw new Error('DOM node not found');
-
-      const nodeId = result.nodeIds[0];
-
-      // Try getContentQuads first (precise for inline elements)
-      try {
-        const quads = await this.cdp('DOM.getContentQuads', { nodeId }) as { quads: number[][] };
-        if (quads.quads?.length) {
-          const q = quads.quads[0];
-          const cx = (q[0] + q[2] + q[4] + q[6]) / 4;
-          const cy = (q[1] + q[3] + q[5] + q[7]) / 4;
-          await this.nativeClick(Math.round(cx), Math.round(cy));
-          return;
-        }
-      } catch (error) {
-        if (error instanceof NativeInputVisibilityError) throw error;
-        // Fall through for unsupported geometry lookup.
-      }
-
-      // Try getBoxModel
-      try {
-        const box = await this.cdp('DOM.getBoxModel', { nodeId }) as { model: { content: number[] } };
-        if (box.model?.content) {
-          const c = box.model.content;
-          const cx = (c[0] + c[2] + c[4] + c[6]) / 4;
-          const cy = (c[1] + c[3] + c[5] + c[7]) / 4;
-          await this.nativeClick(Math.round(cx), Math.round(cy));
-          return;
-        }
-      } catch (error) {
-        if (error instanceof NativeInputVisibilityError) throw error;
-        // Fall through for unsupported geometry lookup.
-      }
-    } catch (error) {
-      if (error instanceof NativeInputVisibilityError) throw error;
-      // Fall through for unsupported DOM lookup.
-    }
-
-    // Final fallback: regular click
-    await this.evaluate(`
+    await this.evaluateOnce(`
       (() => {
         const el = document.querySelector('[data-opencli-ref="' + ${safeRef} + '"]');
         if (!el) throw new Error('Element not found: ' + ${safeRef});
@@ -501,4 +456,15 @@ export class Page extends CDPBasePage {
     `);
   }
 
+  private async elementCenter(selector: string): Promise<{ x: number; y: number } | null> {
+    const { root } = await this.cdp('DOM.getDocument', {}) as { root: { nodeId: number } };
+    const { nodeIds } = await this.cdp('DOM.querySelectorAll', { nodeId: root.nodeId, selector }) as { nodeIds: number[] };
+    const nodeId = nodeIds?.[0];
+    if (!nodeId) return null;
+    const quads = await this.cdp('DOM.getContentQuads', { nodeId }).catch(() => null) as { quads?: unknown[] } | null;
+    const center = this.quadCenter(quads?.quads?.[0]);
+    if (center) return center;
+    const box = await this.cdp('DOM.getBoxModel', { nodeId }) as { model?: { content?: unknown[] } };
+    return this.quadCenter(box.model?.content);
+  }
 }

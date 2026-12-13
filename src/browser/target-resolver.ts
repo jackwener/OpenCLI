@@ -444,15 +444,8 @@ export function clickResolvedJs(opts: { skipScroll?: boolean } = {}): string {
       const el = window.__resolved;
       if (!el) throw new Error('No resolved element');
       if (${shouldScroll}) el.scrollIntoView({ behavior: 'instant', block: 'center' });
-      const rect = el.getBoundingClientRect();
-      const x = Math.round(rect.left + rect.width / 2);
-      const y = Math.round(rect.top + rect.height / 2);
-      try {
-        el.click();
-        return { status: 'clicked', x, y, w: Math.round(rect.width), h: Math.round(rect.height) };
-      } catch (e) {
-        return { status: 'js_failed', x, y, w: Math.round(rect.width), h: Math.round(rect.height), error: e.message };
-      }
+      el.click();
+      return { status: 'clicked' };
     })()
   `;
 }

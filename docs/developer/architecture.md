@@ -128,7 +128,10 @@ Only typed pre-dispatch failures authorize a new transport attempt. Page excepti
 carry `evaluation_failed` even if the message resembles a debugger error. Pipeline
 step retries apply only to `wait` and `snapshot`. Scripts, store actions and
 non-GET/HEAD browser fetches use `evaluateOnce`. Interrupted actions and open
-dialogs preserve the page for verification.
+dialogs preserve the page for verification. Native input may fall back to DOM
+events only before dispatch, when the capability is absent or an older bridge
+explicitly rejects the action. Geometry lookup and input dispatch are separate.
+A verified empty field can be filled again, but a changed value is preserved.
 
 ### Direct CDP mode
 
