@@ -15,12 +15,13 @@ afterEach(() => {
  * Runs the adapter's real page-side source inside a jsdom window, so the extraction code
  * itself is exercised instead of a mocked return value.
  */
-function pageWithRawData(rawData, url = SEARCH_URL) {
+function pageWithRawData(rawData, url = SEARCH_URL, title = '') {
   const dom = new JSDOM('<!doctype html><html><body><div id="main"></div></body></html>', {
     url,
     runScripts: 'outside-only',
   });
   dom.window.rawData = rawData;
+  dom.window.document.title = title;
   const pollTimer = vi.spyOn(dom.window, 'setTimeout').mockImplementation(callback => {
     callback();
     return 0;
@@ -161,6 +162,20 @@ describe('pinduoduo search page extraction', () => {
 
     expect(page.pollTimer).not.toHaveBeenCalled();
     expect(page.evaluate).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['安全验证', 'SECURITY_BLOCK'],
+    ['登录 - 拼多多', 'AUTH_REQUIRED'],
+  ])('reports %s without waiting for a product list', async (title, code) => {
+    const page = pageWithRawData(undefined, SEARCH_URL, title);
+    await expect(command.func(page, { query: '手机壳' })).rejects.toMatchObject({ code });
+    expect(page.pollTimer).not.toHaveBeenCalled();
+  });
+
+  it('does not classify a product search term as a verification page', async () => {
+    const page = pageWithRawData(storeWith({ hasLogin: true, ssrListData: { list: [{ goodsID: 1 }] } }), SEARCH_URL, '安全验证器 手机配件');
+    expect(await command.func(page, { query: '安全验证器' })).toMatchObject([{ goods_id: '1' }]);
   });
 
   it('reports AUTH_REQUIRED without polling when redirected to the Pinduoduo login page', async () => {
