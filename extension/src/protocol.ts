@@ -36,6 +36,8 @@ export interface Command {
   page?: string;
   /** JS code to evaluate in page context (exec action) */
   code?: string;
+  /** Internal idempotent setup after a confirmed navigate. Never set for user scripts. */
+  navigationSettle?: boolean;
   chromeMethod?: string;
   chromeArgs?: unknown[];
   /** Browser session name for tab/page continuity. */

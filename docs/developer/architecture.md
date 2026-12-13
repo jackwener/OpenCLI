@@ -106,6 +106,14 @@ This path is used for:
 - browser automation primitives
 - interactive browser verification
 
+After a confirmed navigation, `Page.goto` marks only its internal idempotent
+setup with `navigationSettle`. The bridge can repeat that setup once on
+`detached_mid_command`. It checks the live debugger target, lease, URL,
+deadline and user cancellation before and after recovery. The daemon forwards
+the optional flag unchanged. Older bridges ignore it and return the original
+failure. Navigation, user scripts and write operations keep their existing
+retry policies.
+
 ### Direct CDP mode
 
 Used when OpenCLI talks directly to a Chrome debugging endpoint through `OPENCLI_CDP_ENDPOINT`.
