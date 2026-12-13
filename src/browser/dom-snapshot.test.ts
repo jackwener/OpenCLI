@@ -57,6 +57,21 @@ describe('scroll and form scripts', () => {
     expect(JSON.stringify(state)).not.toMatch(/secret|private/);
   });
 
+  it('masks passwords regardless of source casing and ignores hidden form subtrees', () => {
+    const dom = page(`<form><input type="PassWord" value="PASSWORD_MARKER">
+      <div style="display:none"><input value="PRIVATE_MARKER"></div></form>`);
+    for (const script of [getFormStateJs(), generateSnapshotJs({ paintOrderCheck: false })]) {
+      const output = JSON.stringify(dom.window.eval(script));
+      expect(output).toContain('••••');
+      expect(output).not.toContain('_MARKER');
+    }
+  });
+
+  it('resolves native labels for IDs containing selector punctuation', () => {
+    const dom = page(`<label for='name"1'>Name</label><input id='name"1'>`);
+    expect(dom.window.eval(getFormStateJs())).toMatchObject({ orphanFields: [{ label: 'Name' }] });
+  });
+
   it('emits search controls and compound information in a snapshot', () => {
     const dom = page('<label><input type="search" placeholder="Search"></label><input type="date" value="2026-10-16"><script>private_script</script>');
     const snapshot = dom.window.eval(generateSnapshotJs());
@@ -90,6 +105,41 @@ describe('interactive tables', () => {
     expect(output).toContain('YYYY-MM-DD');
     expect(output).not.toMatch(/private-id|Private action/);
     expect(window.document.querySelector('fieldset input[data-opencli-ref], :disabled[data-opencli-ref], [aria-disabled][data-opencli-ref], [hidden] [data-opencli-ref]')).toBeNull();
+  });
+
+  it('preserves links and framework controls rather than flattening them into a markdown table', () => {
+    const dom = page(`<table><tr><th>Report</th></tr><tr><td><a href="/file">Open</a></td></tr></table>
+      <table><tr><th>Other</th></tr><tr><td id="action">Edit</td></tr></table>`);
+    const { window } = dom;
+    const action = window.document.getElementById('action')!;
+    Object.assign(action, { _vei: { onClick() {} } });
+    const output = window.eval(generateSnapshotJs({ paintOrderCheck: false }));
+    for (const el of [window.document.querySelector('a')!, action]) {
+      const ref = el.getAttribute('data-opencli-ref');
+      expect(ref).toBeTruthy();
+      expect(window.__opencli_ref_identity[ref!].tag).toBe(el.localName);
+      expect(output).toContain('[' + ref + ']');
+    }
+  });
+
+  it('does not leak CSS-hidden table rows or split text on a literal pipe', () => {
+    const dom = page(`<table><tr><th>Name</th></tr><tr><td>Alpha|Beta</td></tr>
+      <tr style="display:none"><td>HIDDEN_MARKER</td></tr></table>`);
+    const output = dom.window.eval(generateSnapshotJs({ paintOrderCheck: false }));
+    expect(output).not.toContain('HIDDEN_MARKER');
+    expect(output).toContain('Alpha\\|Beta');
+  });
+
+  it('does not leave a hidden ref shadowing a visible control after a fresh snapshot', () => {
+    const dom = page('<button id="old">Before</button><button id="live">After</button>');
+    const { window } = dom;
+    const snapshot = () => window.eval(generateSnapshotJs({ paintOrderCheck: false }));
+    snapshot();
+    window.document.getElementById('old')!.hidden = true;
+    snapshot();
+    const matches = window.document.querySelectorAll('[data-opencli-ref="1"]');
+    expect(Array.from(matches, node => node.id)).toEqual(['live']);
+    expect(window.__opencli_ref_identity['1'].id).toBe('live');
   });
 
   it('keeps static tables compact and single-row controls addressable', () => {
