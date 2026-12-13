@@ -107,11 +107,45 @@
       font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
       font-size: 11px;
     }
+    .star-banner {
+      margin-top: 10px;
+      padding: 8px 10px;
+      border-radius: 8px;
+      border: 1px solid #e6e8ec;
+      background: #f8fafc;
+      display: none;
+      align-items: center;
+      gap: 8px;
+      font-size: 11px;
+      color: #424245;
+    }
+    .star-banner.visible { display: flex; }
+    .star-banner-link {
+      flex: 1;
+      color: #1d1d1f;
+      text-decoration: none;
+      font-weight: 500;
+    }
+    .star-banner-link:hover { color: #007aff; }
+    .star-banner-dismiss {
+      background: transparent;
+      border: none;
+      color: #86868b;
+      font-size: 14px;
+      line-height: 1;
+      cursor: pointer;
+      padding: 2px 4px;
+    }
+    .star-banner-dismiss:hover { color: #1d1d1f; }
     .footer {
       margin-top: 12px;
       text-align: center;
       font-size: 11px;
       color: #86868b;
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      gap: 6px;
     }
     .footer a { color: #007aff; text-decoration: none; }
     .footer a:hover { text-decoration: underline; }
@@ -138,8 +172,14 @@
       The extension connects automatically when you run any <code>opencli</code> command.
     </div>
   </div>
+  <div class="star-banner" id="starBanner">
+    <a class="star-banner-link" id="starBannerLink" href="https://github.com/jackwener/OpenCLI" target="_blank" rel="noopener noreferrer">★ Enjoying OpenCLI? Star us on GitHub</a>
+    <button type="button" class="star-banner-dismiss" id="starBannerDismiss" title="Dismiss" aria-label="Dismiss">&times;</button>
+  </div>
   <div class="footer">
-    <a href="https://github.com/jackwener/opencli" target="_blank">Documentation</a>
+    <a href="https://github.com/jackwener/OpenCLI" target="_blank" rel="noopener noreferrer">Documentation</a>
+    <span>·</span>
+    <a href="https://github.com/jackwener/OpenCLI" target="_blank" rel="noopener noreferrer">★ Star on GitHub</a>
   </div>
   <script src="popup.js"></script>
 </body>

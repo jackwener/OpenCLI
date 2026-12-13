@@ -1,4 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { ArgumentError, CliError } from '../../errors.js';
 import type { IPage } from '../../types.js';
 import { stepFetch } from './fetch.js';
@@ -9,6 +11,82 @@ afterEach(() => {
 });
 
 describe('stepFetch', () => {
+  it('sends query parameters to the HTTP server when the URL has a fragment', async () => {
+    const server = createServer((request, response) => {
+      response.setHeader('Content-Type', 'application/json');
+      response.end(JSON.stringify({ url: request.url }));
+    });
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(0, '127.0.0.1', resolve);
+    });
+    try {
+      const port = (server.address() as AddressInfo).port;
+      await expect(stepFetch(null, {
+        url: `http://127.0.0.1:${port}/search?existing=1#details`,
+        params: { q: 'a&b' },
+      }, null, {})).resolves.toEqual({ url: '/search?existing=1&q=a%26b' });
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+    }
+  });
+
+  it.each(['headers', 'body'])('bounds the wait for stalled response %s', async stage => {
+    const server = createServer((_req, res) => {
+      if (stage === 'body') res.write('{"unfinished":');
+    });
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(0, '127.0.0.1', resolve);
+    });
+    try {
+      const port = (server.address() as AddressInfo).port;
+      await expect(stepFetch(null, {
+        url: `http://127.0.0.1:${port}/slow`,
+        timeout: 0.2,
+      }, null, {})).rejects.toMatchObject({ code: 'FETCH_ERROR', message: expect.stringMatching(/time|response/i) });
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+    }
+  }, 5000);
+
+  it.each([0, Infinity, 2_147_484, '1'])('rejects invalid timeout %j before dispatch', async timeout => {
+    const fetch = vi.fn();
+    vi.stubGlobal('fetch', fetch);
+    await expect(stepFetch(null, { url: '/x', timeout }, null, {})).rejects.toBeInstanceOf(ArgumentError);
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it('applies the configured timeout to both browser paths', async () => {
+    const fetchJson = vi.fn();
+    const page = { fetchJson, evaluate: (js: string) => Function(`return (${js})`)()() } as unknown as IPage;
+    const request = vi.fn().mockResolvedValue({ ok: true, json: async () => 1 });
+    vi.stubGlobal('fetch', request);
+    await stepFetch(page, { url: '/x', timeout: 0.125 }, null, {});
+    expect(fetchJson).toHaveBeenCalledWith('/x', expect.objectContaining({ timeoutMs: 125 }));
+    await stepFetch(page, { url: '/x', timeout: 0.125, forEach: true }, [1, 2], {});
+    const signals = request.mock.calls.map(([, opts]) => opts.signal);
+    expect(signals).toEqual([expect.any(AbortSignal), expect.any(AbortSignal)]);
+    expect(signals[0]).not.toBe(signals[1]);
+  });
+
+  it.each([
+    ['/search#details?view=1', '/search?q=a%26b#details?view=1'],
+    ['/search?existing=1#details', '/search?existing=1&q=a%26b#details'],
+  ])('keeps browser query parameters before the fragment in %s', async (suffix, expected) => {
+    const fetchJson = vi.fn().mockResolvedValue({ ok: true });
+    const page = { fetchJson } as unknown as IPage;
+    await stepFetch(page, {
+      url: `https://api.example.com${suffix}`,
+      params: { q: 'a&b' },
+    }, null, {});
+    expect(fetchJson).toHaveBeenCalledWith(`https://api.example.com${expected}`, {
+      method: 'GET', headers: {},
+    });
+  });
+
   // W1 + W4: non-browser single fetch throws CliError with FETCH_ERROR code and full message
   it('throws CliError with FETCH_ERROR code on non-ok responses without a browser session', async () => {
     const jsonMock = vi.fn().mockResolvedValue({ error: 'rate limited' });
@@ -46,6 +124,24 @@ describe('stepFetch', () => {
     });
   });
 
+  it.each([
+    ['/items', ['/items']],
+    ['/${{ args.item }}', ['/fixed']],
+    ['/${{ args.items }}', ['/fixed']],
+    ['/${{ args?.index }}', ['/42']],
+    ["/${{ 'item' }}", ['/item']],
+    ['/${{ item.id }}', ['/a', '/b']],
+    ['/page/${{ index + 1 }}', ['/page/1', '/page/2']],
+    ['/${{ item.id | upper }}', ['/A', '/B']],
+  ] as const)('infers per-row requests only from URL bindings in %s', async (path, expected) => {
+    const request = vi.fn(async (_url: string) => ({ ok: true, json: async () => 'ok' }));
+    vi.stubGlobal('fetch', request);
+    const result = await stepFetch(null, { url: 'https://example.com' + path },
+      [{ id: 'a' }, { id: 'b' }], { item: 'fixed', items: 'fixed', index: 42 });
+    expect(request.mock.calls.map(([url]) => new URL(url).pathname)).toEqual(expected);
+    expect(result).toEqual(expected.length === 1 ? 'ok' : ['ok', 'ok']);
+  });
+
   it('returns per-item HTTP errors for batch fetches without a browser session', async () => {
     const jsonMock = vi.fn().mockResolvedValue({ error: 'upstream unavailable' });
     const fetchMock = vi.fn().mockResolvedValue({
@@ -65,6 +161,24 @@ describe('stepFetch', () => {
       { error: 'HTTP 503 Service Unavailable from https://api.example.com/items/1' },
     ]);
     expect(jsonMock).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['/items', ['/items']],
+    ['/${{ args.item }}', ['/fixed']],
+    ['/${{ args.items }}', ['/fixed']],
+    ['/${{ args?.index }}', ['/42']],
+    ["/${{ 'item' }}", ['/item']],
+    ['/${{ item.id }}', ['/a', '/b']],
+    ['/page/${{ index + 1 }}', ['/page/1', '/page/2']],
+    ['/${{ item.id | upper }}', ['/A', '/B']],
+  ] as const)('infers per-row requests only from URL bindings in %s', async (path, expected) => {
+    const request = vi.fn(async (_url: string) => ({ ok: true, json: async () => 'ok' }));
+    vi.stubGlobal('fetch', request);
+    const result = await stepFetch(null, { url: 'https://example.com' + path },
+      [{ id: 'a' }, { id: 'b' }], { item: 'fixed', items: 'fixed', index: 42 });
+    expect(request.mock.calls.map(([url]) => new URL(url).pathname)).toEqual(expected);
+    expect(result).toEqual(expected.length === 1 ? 'ok' : ['ok', 'ok']);
   });
 
   it('returns per-item HTTP errors for batch browser fetches', async () => {

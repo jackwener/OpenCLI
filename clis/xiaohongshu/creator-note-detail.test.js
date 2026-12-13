@@ -1,7 +1,27 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
-import { appendAudienceRows, appendTrendRows, parseCreatorNoteDetailDomData, parseCreatorNoteDetailText } from './creator-note-detail.js';
+import { fetchCreatorNoteDetailRows, appendAudienceRows, appendTrendRows, parseCreatorNoteDetailDomData, parseCreatorNoteDetailText } from './creator-note-detail.js';
 describe('xiaohongshu creator-note-detail', () => {
+    const id = '6954f5e3000000001f0079f9';
+    const detail = 'https://creator.xiaohongshu.com/statistics/note-detail';
+    it.each([id, `${detail}?source=dashboard&noteId=${id}`])('uses only the note ID from %s', async input => {
+        const page = {
+            goto: vi.fn(), wait: vi.fn(),
+            evaluate: async () => ({ sections: [{ title: '基础数据', metrics: [{ label: '曝光数', value: '10' }] }] }),
+        };
+        const rows = await fetchCreatorNoteDetailRows(page, input);
+        expect(rows[0]).toMatchObject({ metric: 'note_id', value: id });
+        expect(page.goto).toHaveBeenCalledWith('https://creator.xiaohongshu.com/statistics');
+    });
+    it.each([
+        `${detail}?noteId=${id}&noteId=${id}`, `${detail}?noteId=${id}%26extra`,
+        `https://creator.xiaohongshu.com.example/statistics/note-detail?noteId=${id}`,
+        `https://creator.xiaohongshu.com/other?noteId=${id}`, 'bad-id',
+    ])('rejects malformed or unrelated input before navigation: %s', async input => {
+        const page = { goto: vi.fn() };
+        await expect(fetchCreatorNoteDetailRows(page, input)).rejects.toMatchObject({ code: 'ARGUMENT' });
+        expect(page.goto).not.toHaveBeenCalled();
+    });
     it('parses note detail page text into info and metric rows', () => {
         const bodyText = `笔记数据详情
 示例内容复盘

@@ -214,4 +214,52 @@ describe('twitter article command', () => {
             }),
         ]);
     });
+
+    it('renders atomic MARKDOWN entities (code blocks) instead of dropping them', async () => {
+        const command = getRegistry().get('twitter/article');
+        const page = createPageWithEvaluateResults([
+            null,
+            undefined,
+        ]);
+        page.evaluate.mockImplementationOnce(() => Promise.resolve(null));
+        page.evaluate.mockImplementationOnce(async (script) => evaluateArticleFetchScript(script, validArticlePayload({
+            tweet: {
+                article: {
+                    article_results: {
+                        result: {
+                            title: 'Article with code',
+                            content_state: {
+                                blocks: [
+                                    { type: 'unstyled', text: 'before' },
+                                    { type: 'atomic', text: ' ', entityRanges: [{ key: 3, offset: 0, length: 1 }] },
+                                    { type: 'atomic', text: ' ', entityRanges: [{ key: 4, offset: 0, length: 1 }] },
+                                    { type: 'unstyled', text: 'after' },
+                                ],
+                                entityMap: [
+                                    {
+                                        key: '3',
+                                        value: {
+                                            type: 'MARKDOWN',
+                                            mutability: 'Mutable',
+                                            data: {
+                                                entityKey: '13e980ca-8194-41d6-aa47-3b69bacfa982',
+                                                markdown: '\n```text\nline one\nline two\n```\n',
+                                            },
+                                        },
+                                    },
+                                    { key: '4', value: { type: 'MARKDOWN', data: { markdown: '   ' } } },
+                                ],
+                            },
+                        },
+                    },
+                },
+            },
+        })));
+
+        await expect(command.func(page, { 'tweet-id': '1234567890' })).resolves.toEqual([
+            expect.objectContaining({
+                content: 'before\n\n```text\nline one\nline two\n```\n\nafter',
+            }),
+        ]);
+    });
 });

@@ -31,6 +31,7 @@
  *   agents kept blowing turns on.
  */
 
+import { RENDERED_TEXT_JS } from './rendered-text.js';
 import { COMPOUND_INFO_JS } from './compound.js';
 
 // ─── Types ───────────────────────────────────────────────────────────
@@ -84,7 +85,8 @@ export function scrollToRefJs(ref: string): string {
         || document.querySelector('[data-ref="' + ref + '"]');
       if (!el) throw new Error('Element not found: ref=' + ref);
       el.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' });
-      return { scrolled: true, tag: el.tagName.toLowerCase(), text: (el.textContent || '').trim().slice(0, 80) };
+      ${RENDERED_TEXT_JS}
+      return { scrolled: true, tag: el.tagName.toLowerCase(), text: renderedText(el).slice(0, 80) };
     })()
   `.trim();
 }
@@ -96,6 +98,7 @@ export function scrollToRefJs(ref: string): string {
 export function getFormStateJs(): string {
   return `
     (() => {
+      ${RENDERED_TEXT_JS}
       const result = { forms: [], orphanFields: [] };
 
       // Collect all forms
@@ -138,7 +141,7 @@ export function getFormStateJs(): string {
         } else if (type === 'password') {
           value = el.value ? '••••' : '';
         } else if (el.isContentEditable) {
-          value = (el.textContent || '').trim().slice(0, 200);
+          value = renderedText(el).slice(0, 200);
         } else {
           value = (el.value || '').slice(0, 200);
         }
@@ -151,11 +154,11 @@ export function getFormStateJs(): string {
         // 2. associated <label>
         if (el.id) {
           const label = document.querySelector('label[for="' + el.id + '"]');
-          if (label) return label.textContent.trim().slice(0, 80);
+          if (label) return renderedText(label).slice(0, 80);
         }
         // 3. parent label
         const parentLabel = el.closest('label');
-        if (parentLabel) return parentLabel.textContent.trim().slice(0, 80);
+        if (parentLabel) return renderedText(parentLabel).slice(0, 80);
         // 4. placeholder
         return el.placeholder || null;
       }
@@ -206,6 +209,7 @@ export function generateSnapshotJs(opts: DomSnapshotOptions = {}): string {
   'use strict';
 
   ${COMPOUND_INFO_JS}
+  ${RENDERED_TEXT_JS}
 
   // ── Config ─────────────────────────────────────────────────────────
   const VIEWPORT_EXPAND = ${viewportExpand};
@@ -402,6 +406,7 @@ export function generateSnapshotJs(opts: DomSnapshotOptions = {}): string {
 
   function isInteractive(el) {
     const tag = el.tagName.toLowerCase();
+    if (el.matches(':disabled, [aria-disabled="true"]')) return false;
     if (INTERACTIVE_TAGS.has(tag)) {
       // Skip labels that proxy via "for" to avoid double-activating external inputs
       if (tag === 'label') {
@@ -409,7 +414,6 @@ export function generateSnapshotJs(opts: DomSnapshotOptions = {}): string {
         // Detect labels that wrap form controls up to two levels deep (label > span > input)
         if (hasFormControlDescendant(el, 2)) return true;
       }
-      if (el.disabled && (tag === 'button' || tag === 'input')) return false;
       return true;
     }
     // Span wrappers for UI components - check if they contain form controls
@@ -604,6 +608,9 @@ export function generateSnapshotJs(opts: DomSnapshotOptions = {}): string {
   function serializeTable(table, depth) {
     if (!MARKDOWN_TABLES) return false;
     try {
+      // Markdown is a lossy projection. Keep widgets in the normal walk so
+      // names, visibility, refs and compound metadata cannot drift apart.
+      if (table.querySelector('table, button, input, select, textarea, summary, [role], [tabindex], [contenteditable], [onclick], [onmousedown], [ontouchstart]')) return false;
       const rows = table.querySelectorAll('tr');
       if (rows.length === 0 || rows.length > 50) return false; // skip huge tables
       const grid = [];
@@ -611,7 +618,7 @@ export function generateSnapshotJs(opts: DomSnapshotOptions = {}): string {
       for (const row of rows) {
         const cells = [];
         for (const cell of row.querySelectorAll('th, td')) {
-          let text = capText(cell.textContent || '');
+          let text = capText(renderedText(cell));
           // Include interactive elements in cells
           const links = cell.querySelectorAll('a[href]');
           if (links.length === 1 && text) {
@@ -669,7 +676,10 @@ export function generateSnapshotJs(opts: DomSnapshotOptions = {}): string {
     if (el.nodeType !== 1) return false;
 
     const tag = el.tagName.toLowerCase();
-    if (SKIP_TAGS.has(tag)) return false;
+    if (SKIP_TAGS.has(tag) || (tag === 'input' && el.type === 'hidden')) return false;
+    // A display:none subtree has zero area. Check its root before special
+    // serialization as well as before the generic walk.
+    if (!(tag === 'input' && el.type === 'file') && (el.hidden || !isVisibleByCSS(el))) return false;
     if (isAdElement(el)) return false;
 
     // SVG: emit tag, collapse children
@@ -708,9 +718,6 @@ export function generateSnapshotJs(opts: DomSnapshotOptions = {}): string {
     let rect;
     try { rect = el.getBoundingClientRect(); } catch { return false; }
     const hasArea = rect.width > 0 && rect.height > 0;
-    if (hasArea && !isVisibleByCSS(el)) {
-      if (!(tag === 'input' && el.type === 'file')) return false;
-    }
 
     // \`interactive\` gets demoted below if bbox containment folds this node
     // into a propagating ancestor — using \`let\` so the dedup pass can mutate it.

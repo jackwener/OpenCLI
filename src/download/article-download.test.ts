@@ -37,6 +37,24 @@ async function runAndRead(
 }
 
 describe('downloadArticle', () => {
+  it.each(['$&', '$`', "$'", '$$'])(
+    'preserves replacement token %s literally in restored code blocks', async (token) => {
+      const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'opencli-article-code-'));
+      tempDirs.push(tempDir);
+      const code = `console.log("${token}");`;
+      const result = await downloadArticle({
+        title: 'Literal code',
+        contentHtml: '<p>before</p><p>CODEBLOCK-PLACEHOLDER-0</p><p>after</p>',
+        codeBlocks: [{ lang: 'javascript', code }],
+      }, { output: tempDir, downloadImages: false });
+      const markdown = fs.readFileSync(result[0].saved, 'utf8');
+      expect(markdown).toContain('```javascript\n' + code + '\n```');
+      expect(markdown).not.toContain('CODEBLOCK-PLACEHOLDER-0');
+      expect(markdown.match(/before/g)).toHaveLength(1);
+      expect(markdown.match(/after/g)).toHaveLength(1);
+    },
+  );
+
   it('returns the saved markdown file path on success', async () => {
     const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'opencli-article-'));
     tempDirs.push(tempDir);
@@ -396,5 +414,41 @@ describe('downloadArticle', () => {
         process.stdout.write = originalWrite;
       }
     });
+  });
+});
+
+describe('downloadArticle output paths', () => {
+  it.each(['..', '.', '???'])('keeps a %s title inside the output directory', async (title) => {
+    const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'opencli-article-path-'));
+    tempDirs.push(root);
+    const tempDir = path.join(root, 'out');
+
+    const result = await downloadArticle({ title, contentHtml: '<p>body</p>' }, {
+      output: tempDir,
+      downloadImages: false,
+    });
+
+    expect(result[0].status).toBe('success');
+    expect(fs.existsSync(result[0].saved)).toBe(true);
+    // Never the output directory itself or its parent.
+    const folder = path.dirname(result[0].saved);
+    expect(path.dirname(folder)).toBe(tempDir);
+    expect(path.basename(folder)).toMatch(/^untitled-/);
+    expect(fs.readdirSync(tempDir)).toEqual([path.basename(folder)]);
+  });
+
+  it('keeps distinct punctuation-only articles and gives each a stable fallback name', async () => {
+    const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'opencli-article-dupe-'));
+    tempDirs.push(tempDir);
+
+    const first = await downloadArticle({ title: '???', contentHtml: '<p>first</p>' }, { output: tempDir, downloadImages: false });
+    const second = await downloadArticle({ title: '***', contentHtml: '<p>second</p>' }, { output: tempDir, downloadImages: false });
+
+    const again = await downloadArticle({ title: '???', contentHtml: '<p>first</p>' }, { output: tempDir, downloadImages: false });
+
+    expect(first[0].saved).not.toBe(second[0].saved);
+    expect(again[0].saved).toBe(first[0].saved);
+    expect(fs.readFileSync(first[0].saved, 'utf8')).toContain('first');
+    expect(fs.readFileSync(second[0].saved, 'utf8')).toContain('second');
   });
 });

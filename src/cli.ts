@@ -133,12 +133,23 @@ export function createProgram(BUILTIN_CLIS: string, USER_CLIS: string): Command 
   program
     .command('doctor')
     .description('Diagnose opencli browser bridge connectivity')
+    .addOption(new Option('-f, --format <fmt>', 'Diagnostic output').choices(['json', 'yaml', 'plain']).default('json'))
+    .option('--strict', 'Exit non-zero if the diagnostic report contains issues')
     .option('-v, --verbose', 'Debug output')
     .action(async (opts) => {
       applyVerbose(opts);
-      const { runBrowserDoctor } = await import('./doctor.js');
+      const { runBrowserDoctor, renderBrowserDoctorReport } = await import('./doctor.js');
       const report = await runBrowserDoctor({ cliVersion: PKG_VERSION });
-      emitResult(report);
+      if (opts.strict && !report.ok) {
+        emitFailure({ code: 'doctor_issues', message: 'OpenCLI diagnostics found issues.', details: report }, EXIT_CODES.GENERIC_ERROR);
+        return;
+      }
+      if (opts.format === 'plain') console.log(renderBrowserDoctorReport(report));
+      else renderOutput(report, { fmt: opts.format });
+      if (report.ok) {
+        const { maybePrintStarHint } = await import('./star-prompt.js');
+        maybePrintStarHint();
+      }
     });
 
   program
