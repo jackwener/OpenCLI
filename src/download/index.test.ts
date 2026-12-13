@@ -136,6 +136,52 @@ describe('download helpers', { retry: process.platform === 'win32' ? 2 : 0 }, ()
     expect(fs.readFileSync(destPath, 'utf8')).toBe('ok');
   });
 
+  it('scopes the first request and recomputes cookie paths on a same-origin redirect', async () => {
+    const seen: unknown[] = [];
+    const server = await startServer((req, res) => {
+      seen.push(req.headers.cookie);
+      if (req.url === '/private/file') res.writeHead(302, { location: '/privately' });
+      res.end('ok');
+    });
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-scope-'));
+    tempDirs.push(dir);
+    const base = { name: 'root', value: 'ok', domain: '127.0.0.1' };
+    const result = await httpDownload(server + '/private/file', path.join(dir, 'file'), {
+      cookies: 'raw=legacy',
+      headers: { cookie: 'also=legacy' },
+      browserCookies: [
+        { ...base, name: 'private', path: '/private' }, base,
+        { ...base, name: 'secure', secure: true },
+        { ...base, name: 'expired', expirationDate: 1 },
+        { ...base, name: 'other', domain: 'cdn.example' },
+      ],
+    });
+    expect(result.success).toBe(true);
+    expect(seen).toEqual(['private=ok; root=ok', 'root=ok']);
+  });
+
+  it('drops credentials on a port change, including a redirect back to the first origin', async () => {
+    const seen: unknown[] = [];
+    const record = ({ headers }: http.IncomingMessage) => seen.push([headers.cookie, headers.authorization]);
+    const first = await startServer((req, res) => {
+      record(req);
+      if (req.url === '/start') res.writeHead(302, { location: second });
+      res.end('ok');
+    });
+    const second = await startServer((req, res) => {
+      record(req);
+      res.writeHead(302, { location: first + '/end' });
+      res.end();
+    });
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-scope-'));
+    tempDirs.push(dir);
+    const result = await httpDownload(first + '/start', path.join(dir, 'file'), {
+      cookies: 'a=b', headers: { aUtHoRiZaTiOn: 'example' },
+    });
+    expect(result.success).toBe(true);
+    expect(seen).toEqual([['a=b', 'example'], [undefined, undefined], [undefined, undefined]]);
+  });
+
   it('bypasses proxy settings for loopback downloads', async () => {
     vi.stubEnv('HTTP_PROXY', 'http://127.0.0.1:9');
 

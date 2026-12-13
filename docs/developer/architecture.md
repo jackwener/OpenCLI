@@ -65,6 +65,7 @@ personal information visible on the page.
 - `src/pipeline/steps/` — concrete steps such as:
   - `fetch` — each request has a deadline through body consumption (30 seconds in Node, 15 in the browser). An explicit step `timeout` in seconds overrides that request deadline within the outer command budget.
   - `download` — HTTP timeouts apply while waiting for headers and between chunks. The pipeline accepts seconds and passes milliseconds to `httpDownload`. Each redirect starts a new request.
+    Browser cookies stay structured until the transport filters them by host, path, HTTPS and expiry. Origin changes permanently drop credentials for that redirect chain. Each yt-dlp process gets only its target's cookies in a private temporary directory, with no automatic browser profile import.
   - `browser`
   - `intercept`
   - `tap` — the capture timeout (seconds) starts after the store action. Missing stores, actions, responses and selection paths fail the step. A captured JSON `null` is still a response.
