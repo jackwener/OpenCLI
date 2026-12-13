@@ -117,6 +117,8 @@ retry policies.
 ### Direct CDP mode
 
 Site adapters use `OPENCLI_CDP_ENDPOINT` to talk directly to a Chrome debugging endpoint.
+Browser Bridge creates new owned background windows minimized on macOS. Chromium ignores minimization when `focused: false` is present, so that creation path omits focus and bounds. Reused containers and user-bound windows keep their state on background requests.
+
 The `browser` group requires Browser Bridge session and tab identities. With a CDP endpoint set, it exits with `cdp_endpoint_unsupported` before connecting to the extension browser.
 
 Typical uses:

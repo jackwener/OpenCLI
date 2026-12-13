@@ -2050,8 +2050,9 @@ describe('background tab isolation', () => {
     expect(chrome.tabGroups.update).not.toHaveBeenCalled();
   });
 
-  it('keeps browser groups while adapter sessions stay ungrouped in separate owned windows', async () => {
+  it.each(['mac', 'win'])('keeps foreground and background creation separate on %s', async os => {
     const { chrome, tabs, groups } = createChromeMock();
+    Object.assign(chrome.runtime, { getPlatformInfo: async () => ({ os }) });
     let nextWindowId = 20;
     let nextTabId = 200;
     chrome.windows.create = vi.fn(async ({ url, focused, width, height, type, state }: any) => {
@@ -2083,10 +2084,11 @@ describe('background tab isolation', () => {
       height: 900,
       type: 'normal',
     });
+    const background = os === 'mac'
+      ? { state: 'minimized' }
+      : { focused: false, width: 1280, height: 900 };
     expect(chrome.windows.create).toHaveBeenNthCalledWith(2, {
-      url: 'about:blank',
-      state: 'minimized',
-      type: 'normal',
+      url: 'about:blank', type: 'normal', ...background,
     });
     expect(groups).toEqual([
       expect.objectContaining({ windowId: 20, title: 'OpenCLI Browser' }),

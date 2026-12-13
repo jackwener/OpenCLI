@@ -1828,18 +1828,12 @@ async function ensureOwnedContainerWindowUnlocked(role, initialUrl, mode = "back
     }
   }
   const startUrl = initialUrl && isSafeNavigationUrl(initialUrl) ? initialUrl : BLANK_PAGE;
-  const createData = mode === "background" ? {
+  const minimize = mode === "background" && (await chrome.runtime.getPlatformInfo?.().catch(() => void 0))?.os === "mac";
+  const win = await chrome.windows.create({
     url: startUrl,
-    state: "minimized",
-    type: "normal"
-  } : {
-    url: startUrl,
-    focused: true,
-    width: 1280,
-    height: 900,
-    type: "normal"
-  };
-  const win = await chrome.windows.create(createData);
+    type: "normal",
+    ...minimize ? { state: "minimized" } : { focused: mode === "foreground", width: 1280, height: 900 }
+  });
   container.windowId = win.id;
   await persistRuntimeState();
   console.log(`[opencli] Created owned ${role} window ${container.windowId} (start=${startUrl})`);
