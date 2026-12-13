@@ -8,10 +8,7 @@ function productSnapshot(itemId, mode, state) {
     if (state !== 'ok') return state;
     const url = new URL(location.href);
     const tmall = url.hostname === 'detail.tmall.com';
-    if ((!tmall && url.hostname !== 'item.taobao.com') || url.pathname !== '/item.htm'
-        || url.searchParams.getAll('id').length !== 1 || url.searchParams.get('id') !== itemId) return { error: 'identity' };
     const res = window.__ICE_APP_CONTEXT__?.loaderData?.home?.data?.res;
-    if (res && String(res.item?.itemId) !== itemId) return { error: 'identity' };
 
     const clean = value => typeof value === 'string' || typeof value === 'number'
         ? String(value).replace(/\s+/g, ' ').trim() : '';
@@ -121,19 +118,21 @@ function productSnapshot(itemId, mode, state) {
     return { rows };
 }
 
-export async function readTaobaoProduct(page, id, mode) {
+export async function openTaobaoProduct(page, id) {
     const itemId = normalizeNumericId(id, 'id', '827563850178');
     await page.goto('https://www.taobao.com');
     await page.wait(2);
     await page.evaluate(`location.href = ${JSON.stringify(`https://item.taobao.com/item.htm?id=${itemId}`)}`);
     await page.wait(6);
+    return itemId;
+}
+
+export async function readTaobaoProduct(page, id, mode) {
+    const itemId = await openTaobaoProduct(page, id);
     const result = await page.evaluate(
-        `(${productSnapshot.toString()})(${JSON.stringify(itemId)}, ${JSON.stringify(mode)}, (${taobaoPageState.toString()})())`,
+        `(${productSnapshot.toString()})(${JSON.stringify(itemId)}, ${JSON.stringify(mode)}, (${taobaoPageState.toString()})(${JSON.stringify(itemId)}))`,
     );
     if (typeof result === 'string') requireTaobaoPageState(result);
-    if (result?.error === 'identity') {
-        throw new CommandExecutionError('Taobao opened a different product or page.', 'Check the item ID and the page in your browser.');
-    }
     if (!Array.isArray(result?.rows) || (mode === 'detail' && !result.rows.length)) {
         throw new CommandExecutionError(`Could not read the Taobao ${mode} data.`,
             'Check that the item has loaded. If it is visible, report the changed product layout.');
