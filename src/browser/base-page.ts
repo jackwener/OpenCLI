@@ -9,6 +9,7 @@
  * getCookies, screenshot, tabs, etc.
  */
 
+import { DEFAULT_BROWSER_FETCH_TIMEOUT_MS } from '../constants.js';
 import type { BrowserCookie, BrowserEvaluateFunction, FetchJsonOptions, IPage, ScreenshotOptions, SnapshotOptions, WaitOptions } from '../types.js';
 import { generateSnapshotJs, getFormStateJs } from './dom-snapshot.js';
 import { buildAxSnapshotFromTrees, findAxRefReplacement, type AxSnapshotTree, type BrowserRef } from './ax-snapshot.js';
@@ -212,7 +213,7 @@ export abstract class BasePage implements IPage {
       headers: opts.headers ?? {},
       body: opts.body,
       hasBody: opts.body !== undefined,
-      timeoutMs: opts.timeoutMs ?? 15_000,
+      timeoutMs: opts.timeoutMs ?? DEFAULT_BROWSER_FETCH_TIMEOUT_MS,
     };
 
     const result = await this.evaluateWithArgs(`

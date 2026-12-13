@@ -275,14 +275,17 @@ function sanitizeContext(obj: unknown): unknown {
 function sourceReads(expr: string) {
   let data = false;
   let root = false;
+  let row = false;
   let property = false;
   try {
     for (const token of tokenizer(expr, { ecmaVersion: 'latest' })) {
       const label = token.type.label;
-      if (!property && label === 'this') return { data: true, root: true };
+      if (!property && label === 'this') data = root = true;
       if (!property && label === 'name') {
         // Acorn decodes escaped identifiers but omits value from its Token type.
-        if (!('value' in token) || token.value === 'globalThis') return { data: true, root: true };
+        if (!('value' in token)) return { data: true, root: true, row: false };
+        if (token.value === 'globalThis') data = root = true;
+        if (token.value === 'item' || token.value === 'index') row = true;
         if (token.value === 'data') data = true;
         if (token.value === 'root') root = true;
       }
@@ -290,9 +293,17 @@ function sourceReads(expr: string) {
     }
   } catch {
     // If V8 accepts syntax the tokenizer cannot classify, preserve both bindings.
-    return { data: true, root: true };
+    return { data: true, root: true, row: false };
   }
-  return { data, root };
+  return { data, root, row };
+}
+
+/** Only the input expression is evaluated. Filter arguments are literal text. */
+export function referencesRow(template: string): boolean {
+  for (const [, expr] of template.matchAll(/\$\{\{\s*(.*?)\s*\}\}/g)) {
+    if (sourceReads(splitTopLevel(expr, '|')[0]).row) return true;
+  }
+  return false;
 }
 
 const MAX_VM_CACHE_SIZE = 256;
