@@ -9,7 +9,7 @@
  * getCookies, screenshot, tabs, etc.
  */
 
-import { evaluateOnce } from './utils.js';
+import { evaluateOnce, isUnsupportedBrowserAction, tryNativeInput } from './utils.js';
 import { requestTarget } from '../observation/redaction.js';
 import { DEFAULT_BROWSER_FETCH_TIMEOUT_MS } from '../constants.js';
 import type { BrowserCookie, BrowserEvaluateFunction, FetchJsonOptions, IPage, ScreenshotOptions, SnapshotOptions, WaitOptions } from '../types.js';
@@ -346,22 +346,8 @@ export abstract class BasePage implements IPage {
 
     // JS fallback: el.click() dispatches straight on __resolved, bypassing the
     // occluding overlay (also covers older backends / zero-rect targets).
-    const result = await this.evaluate(clickResolvedJs({ skipScroll: nativeScrolled })) as
-      | string
-      | { status: string; x?: number; y?: number; w?: number; h?: number; error?: string }
-      | null;
-
-    if (typeof result === 'string' || result == null) return { ...resolved, click_method: 'js', ...meta };
-
-    if (result.status === 'clicked') return { ...resolved, click_method: 'js', ...meta };
-
-    // JS click failed — try CDP native click if coordinates available
-    if (result.x != null && result.y != null) {
-      const success = await this.tryNativeClick(result.x, result.y);
-      if (success) return { ...resolved, click_method: 'cdp', ...meta };
-    }
-
-    throw new Error(`Click failed: ${result.error ?? 'JS click and CDP fallback both failed'}`);
+    await evaluateOnce(this, clickResolvedJs({ skipScroll: nativeScrolled }));
+    return { ...resolved, click_method: 'js', ...meta };
   }
 
   protected async assertNativeInputVisible(): Promise<void> {
@@ -375,41 +361,24 @@ export abstract class BasePage implements IPage {
   protected async tryNativeClick(x: number, y: number): Promise<boolean> {
     const nativeClick = (this as IPage).nativeClick;
     if (typeof nativeClick !== 'function') return false;
-    try {
-      await nativeClick.call(this, x, y);
-      return true;
-    } catch (error) {
-      if (error instanceof NativeInputVisibilityError) throw error;
-      return false;
-    }
+    return tryNativeInput(() => nativeClick.call(this, x, y));
   }
 
   protected async tryNativeMouseMove(x: number, y: number): Promise<boolean> {
     const cdp = (this as IPage).cdp;
     if (typeof cdp !== 'function') return false;
     await this.assertNativeInputVisible();
-    try {
-      await cdp.call(this, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x, y });
-      return true;
-    } catch {
-      return false;
-    }
+    return tryNativeInput(() => cdp.call(this, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x, y }));
   }
 
   protected async tryNativeDoubleClick(x: number, y: number): Promise<boolean> {
     const cdp = (this as IPage).cdp;
-    if (typeof cdp !== 'function') return false;
-    await this.assertNativeInputVisible();
-    try {
-      await cdp.call(this, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x, y });
-      await cdp.call(this, 'Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', clickCount: 1 });
-      await cdp.call(this, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', clickCount: 1 });
-      await cdp.call(this, 'Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', clickCount: 2 });
-      await cdp.call(this, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', clickCount: 2 });
-      return true;
-    } catch {
-      return false;
+    if (!cdp || !await this.tryNativeMouseMove(x, y)) return false;
+    for (const clickCount of [1, 2]) {
+      await cdp.call(this, 'Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', clickCount });
+      await cdp.call(this, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', clickCount });
     }
+    return true;
   }
 
   protected async tryNativeDrag(from: { x: number; y: number }, to: { x: number; y: number }): Promise<boolean> {
@@ -418,34 +387,21 @@ export abstract class BasePage implements IPage {
     await this.assertNativeInputVisible();
     const midX = Math.round((from.x + to.x) / 2);
     const midY = Math.round((from.y + to.y) / 2);
-    try {
-      await cdp.call(this, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: from.x, y: from.y });
-      await cdp.call(this, 'Input.dispatchMouseEvent', { type: 'mousePressed', x: from.x, y: from.y, button: 'left', clickCount: 1 });
-      await cdp.call(this, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: midX, y: midY, button: 'left', buttons: 1 });
-      await cdp.call(this, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: to.x, y: to.y, button: 'left', buttons: 1 });
-      await cdp.call(this, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x: to.x, y: to.y, button: 'left', clickCount: 1 });
-      return true;
-    } catch {
-      return false;
-    }
+    await cdp.call(this, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: from.x, y: from.y });
+    await cdp.call(this, 'Input.dispatchMouseEvent', { type: 'mousePressed', x: from.x, y: from.y, button: 'left', clickCount: 1 });
+    await cdp.call(this, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: midX, y: midY, button: 'left', buttons: 1 });
+    await cdp.call(this, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: to.x, y: to.y, button: 'left', buttons: 1 });
+    await cdp.call(this, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x: to.x, y: to.y, button: 'left', clickCount: 1 });
+    return true;
   }
 
   protected async tryClickAxRef(ref: string): Promise<ResolveSuccess | null> {
     if (!/^\d+$/.test(ref)) return null;
     const entry = this._axRefs.get(ref);
     if (!entry) return null;
-    const nativeClick = (this as IPage).nativeClick;
-    if (typeof nativeClick !== 'function') return null;
-
     const resolved = await this.resolveAxRefPoint(entry);
-    if (!resolved) return null;
-    try {
-      await nativeClick.call(this, resolved.x, resolved.y);
-      return { matches_n: 1, match_level: resolved.matchLevel, click_method: 'ax' };
-    } catch (error) {
-      if (error instanceof NativeInputVisibilityError) throw error;
-      return null;
-    }
+    if (!resolved || !await this.tryNativeClick(resolved.x, resolved.y)) return null;
+    return { matches_n: 1, match_level: resolved.matchLevel, click_method: 'ax' };
   }
 
   private async resolveAxRefPoint(entry: BrowserRef): Promise<{ x: number; y: number; matchLevel: TargetMatchLevel } | null> {
@@ -482,7 +438,11 @@ export abstract class BasePage implements IPage {
       : Array.isArray(result?.model?.border) && result.model.border.length >= 8
         ? result.model.border
         : null;
-    if (!quad) return null;
+    return this.quadCenter(quad);
+  }
+
+  protected quadCenter(quad: unknown): { x: number; y: number } | null {
+    if (!Array.isArray(quad) || quad.length < 8) return null;
     const nums = quad.slice(0, 8).map((value) => typeof value === 'number' ? value : Number(value));
     if (nums.some((value) => !Number.isFinite(value))) return null;
     return {
@@ -493,37 +453,15 @@ export abstract class BasePage implements IPage {
 
   /** Uses native CDP text insertion when the concrete page exposes it. */
   protected async tryNativeType(text: string): Promise<boolean> {
-    const nativeType = (this as IPage).nativeType;
-    if (typeof nativeType === 'function') {
-      try {
-        await nativeType.call(this, text);
-        return true;
-      } catch {
-        // Fall through to the older dedicated insertText primitive if present.
-      }
-    }
-
-    const insertText = (this as IPage).insertText;
-    if (typeof insertText !== 'function') return false;
-    try {
-      await insertText.call(this, text);
-      return true;
-    } catch {
-      return false;
-    }
+    const { nativeType, insertText } = this as IPage;
+    if (nativeType && await tryNativeInput(() => nativeType.call(this, text))) return true;
+    return !!insertText && tryNativeInput(() => insertText.call(this, text), 'insert-text');
   }
 
-  /** Uses native CDP key events when the concrete page exposes them. */
   protected async tryNativeKeyPress(key: string, modifiers: string[]): Promise<boolean> {
     const nativeKeyPress = (this as IPage).nativeKeyPress;
     if (typeof nativeKeyPress !== 'function') return false;
-    try {
-      await nativeKeyPress.call(this, key, modifiers);
-      return true;
-    } catch (error) {
-      if (error instanceof NativeInputVisibilityError) throw error;
-      return false;
-    }
+    return tryNativeInput(() => nativeKeyPress.call(this, key, modifiers));
   }
 
   protected async isResolvedFocused(): Promise<boolean> {
@@ -598,32 +536,18 @@ export abstract class BasePage implements IPage {
     }
   }
 
+  private async prepareNativeType(): Promise<boolean> {
+    const skipScroll = await this.tryCdpOnResolvedElement('DOM.scrollIntoViewIfNeeded');
+    const skipFocus = await this.tryCdpOnResolvedElement('DOM.focus');
+    const result = await evaluateOnce<{ ok?: boolean } | null>(this, prepareNativeTypeResolvedJs({ skipScroll, skipFocus }));
+    return result?.ok === true;
+  }
+
   async typeText(ref: string, text: string, opts: ResolveOptions = {}): Promise<ResolveSuccess> {
     const resolved = await runResolve(this, ref, opts);
-    let typed = false;
-    let nativeScrolled = false;
-    let nativeFocused = false;
-
-    if (typeof (this as IPage).nativeType === 'function' || typeof (this as IPage).insertText === 'function') {
-      try {
-        nativeScrolled = await this.tryCdpOnResolvedElement('DOM.scrollIntoViewIfNeeded');
-        nativeFocused = await this.tryCdpOnResolvedElement('DOM.focus');
-        const preparation = await this.evaluate(prepareNativeTypeResolvedJs({
-          skipScroll: nativeScrolled,
-          skipFocus: nativeFocused,
-        })) as
-          | { ok?: boolean; mode?: string; reason?: string }
-          | null;
-        typed = preparation?.ok === true && await this.tryNativeType(text);
-      } catch {
-        // Native input is a reliability upgrade, not the only path. Preserve
-        // the existing DOM setter fallback if preparation fails.
-      }
-    }
-
-    if (!typed) {
-      await this.evaluate(typeResolvedJs(text));
-    }
+    const page = this as IPage;
+    if ((page.nativeType || page.insertText) && await this.prepareNativeType() && await this.tryNativeType(text)) return resolved;
+    await evaluateOnce(this, typeResolvedJs(text));
     return resolved;
   }
 
@@ -635,7 +559,7 @@ export abstract class BasePage implements IPage {
       | null;
     if (rect?.visible === true && await this.tryNativeMouseMove(rect.x, rect.y)) return resolved;
 
-    await this.evaluate(`
+    await evaluateOnce(this, `
       (() => {
         const el = window.__resolved;
         if (!el) throw new Error('No resolved element');
@@ -661,7 +585,7 @@ export abstract class BasePage implements IPage {
     const resolved = await runResolve(this, ref, opts);
     let focused = await this.tryCdpOnResolvedElement('DOM.focus') && await this.isResolvedFocused();
     if (!focused) {
-      focused = await this.evaluate(`
+      focused = await evaluateOnce(this, `
         (() => {
           const el = window.__resolved;
           if (!el || typeof el.focus !== 'function') return false;
@@ -681,7 +605,7 @@ export abstract class BasePage implements IPage {
       | null;
     if (rect?.visible === true && await this.tryNativeDoubleClick(rect.x, rect.y)) return resolved;
 
-    await this.evaluate(`
+    await evaluateOnce(this, `
       (() => {
         const el = window.__resolved;
         if (!el) throw new Error('No resolved element');
@@ -991,24 +915,7 @@ export abstract class BasePage implements IPage {
 
   async fillText(ref: string, text: string, opts: ResolveOptions = {}): Promise<FillTextResult> {
     const resolved = await runResolve(this, ref, opts);
-    let nativeScrolled = false;
-    let nativeFocused = false;
-
-    try {
-      nativeScrolled = await this.tryCdpOnResolvedElement('DOM.scrollIntoViewIfNeeded');
-      nativeFocused = await this.tryCdpOnResolvedElement('DOM.focus');
-    } catch {
-      // CDP focus/scroll is best-effort; DOM preparation below remains authoritative.
-    }
-
-    const preparation = await this.evaluate(prepareNativeTypeResolvedJs({
-      skipScroll: nativeScrolled,
-      skipFocus: nativeFocused,
-    })) as
-      | { ok?: boolean; mode?: string; reason?: string; tag?: string }
-      | null;
-
-    if (preparation?.ok !== true) {
+    if (!await this.prepareNativeType()) {
       throw new TargetError({
         code: 'not_editable',
         message: `Target "${ref}" is not a fillable input, textarea, or contenteditable element.`,
@@ -1018,12 +925,12 @@ export abstract class BasePage implements IPage {
 
     const usedNativeInput = await this.tryNativeType(text);
     if (!usedNativeInput) {
-      await this.evaluate(typeResolvedJs(text));
+      await evaluateOnce(this, typeResolvedJs(text));
     }
 
     let verification = await this.evaluate(verifyFilledResolvedJs(text)) as FillResolvedResult | null;
-    if (usedNativeInput && verification?.ok !== true) {
-      await this.evaluate(typeResolvedJs(text));
+    if (usedNativeInput && text !== '' && verification?.ok === false && 'actual' in verification && verification.actual === '') {
+      await evaluateOnce(this, typeResolvedJs(text));
       verification = await this.evaluate(verifyFilledResolvedJs(text)) as FillResolvedResult | null;
     }
     const actual = verification && 'actual' in verification ? verification.actual : '';
@@ -1043,7 +950,7 @@ export abstract class BasePage implements IPage {
   async pressKey(key: string): Promise<void> {
     const parsed = parseKeyChord(key);
     if (!await this.tryNativeKeyPress(parsed.key, parsed.modifiers)) {
-      await this.evaluate(pressKeyJs(parsed.key, parsed.modifiers));
+      await evaluateOnce(this, pressKeyJs(parsed.key, parsed.modifiers));
     }
   }
 
@@ -1273,6 +1180,17 @@ export abstract class CDPBasePage extends BasePage {
     });
   }
 
+  // Once the first event is acknowledged, an extension change mid-sequence
+  // cannot turn a partially delivered gesture into a safe fallback.
+  private async continueInput(method: string, params: Record<string, unknown>): Promise<void> {
+    try {
+      await this.cdp(method, params);
+    } catch (error) {
+      if (!isUnsupportedBrowserAction(error)) throw error;
+      throw new CommandExecutionError('Native input was interrupted.', 'Inspect the page before retrying.');
+    }
+  }
+
   async nativeClick(x: number, y: number): Promise<void> {
     await this.assertNativeInputVisible();
     await this.cdp('Input.dispatchMouseEvent', {
@@ -1280,14 +1198,14 @@ export abstract class CDPBasePage extends BasePage {
       x,
       y,
     });
-    await this.cdp('Input.dispatchMouseEvent', {
+    await this.continueInput('Input.dispatchMouseEvent', {
       type: 'mousePressed',
       x,
       y,
       button: 'left',
       clickCount: 1,
     });
-    await this.cdp('Input.dispatchMouseEvent', {
+    await this.continueInput('Input.dispatchMouseEvent', {
       type: 'mouseReleased',
       x,
       y,
@@ -1308,7 +1226,7 @@ export abstract class CDPBasePage extends BasePage {
     // keypress phase as a real key press (#2751).
     const { keyDown, keyUp } = cdpKeyPressEvents(key, modifierFlags);
     await this.cdp('Input.dispatchKeyEvent', keyDown);
-    await this.cdp('Input.dispatchKeyEvent', keyUp);
+    await this.continueInput('Input.dispatchKeyEvent', keyUp);
   }
 }
 

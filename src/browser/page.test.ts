@@ -649,3 +649,34 @@ describe('browser dispatch count', () => {
     expect(sendCommandMock).toHaveBeenCalledTimes(1);
   });
 });
+
+describe('bridge action fallback', () => {
+  it('does not try a second geometry method after dispatching a quad click', async () => {
+    const page = new Page('test-once');
+    sendCommandMock.mockReset().mockResolvedValue('visible');
+    const error = Object.assign(new Error('detached'), { code: 'detached_mid_command' });
+    vi.spyOn(page, 'cdp').mockResolvedValueOnce({ root: { nodeId: 1 } })
+      .mockResolvedValueOnce({ nodeIds: [1] }).mockResolvedValueOnce({ quads: [[1, 1, 2, 1, 2, 2, 1, 2]] })
+      .mockResolvedValueOnce({ model: { content: [1, 1, 2, 1, 2, 2, 1, 2] } });
+    const click = vi.spyOn(page, 'nativeClick').mockRejectedValueOnce(error).mockResolvedValue(undefined);
+    await expect(page.clickWithQuads('1')).rejects.toBe(error);
+    expect(click).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not replay a DOM key event after target navigation', async () => {
+    const page = new Page('test-once');
+    const error = Object.assign(new Error('navigation'), { code: 'target_navigated' });
+    sendCommandMock.mockReset().mockRejectedValueOnce(error).mockResolvedValue('done');
+    vi.spyOn(page, 'nativeKeyPress').mockRejectedValueOnce(new Error('Unknown action: cdp'));
+    await expect(page.pressKey('Enter')).rejects.toBe(error);
+    expect(sendCommandMock).toHaveBeenCalledTimes(1);
+  });
+});
+
+it('does not mistake a page exception for an unsupported bridge action', async () => {
+  const page = new Page('test-once');
+  const error = Object.assign(new Error('Unknown action: interact'), { code: 'evaluation_failed' });
+  sendCommandMock.mockReset().mockRejectedValueOnce(error).mockResolvedValue(false);
+  await expect(page.locatorClick({ css: '#submit' })).rejects.toBe(error);
+  expect(sendCommandMock).toHaveBeenCalledTimes(1);
+});
