@@ -168,6 +168,32 @@ describe('evalExpr', () => {
   it('applies length filter', () => {
     expect(evalExpr('item.items | length', { item: { items: [1, 2, 3] } })).toBe(3);
   });
+  it.each([
+    ['https://cdn.example/images/photo.jpg?token=a.b#preview', 'photo.jpg', '.jpg'],
+    ['https://cdn.example/images/photo.jpg?next=/other/file.png', 'photo.jpg', '.jpg'],
+    ['https://cdn.example/images/photo.jpg#preview/other.png', 'photo.jpg', '.jpg'],
+    ['https://cdn.example/download?format=.json', 'download', ''],
+    ['file:///tmp/report.pdf?version=2#page=1', 'report.pdf', '.pdf'],
+    ['https://example.com/图片/中文 名.jpg', '中文 名.jpg', '.jpg'],
+    ['https://example.com/%E5%9B%BE%E7%89%87%2Ejpg', '图片.jpg', '.jpg'],
+    ['https://example.com/report.pdf/?next=/file.txt', 'report.pdf', '.pdf'],
+    ['https://example.com/?download=1', '', ''],
+    ['https://example.com/a%2Fb%5Cc.jpg', 'a%2Fb%5Cc.jpg', '.jpg'],
+    ['https://example.com/bad%zz.txt', 'bad%zz.txt', '.txt'],
+  ])('extracts filenames from the pathname of %s', (url, basename, ext) => {
+    expect(evalExpr('item.url | basename', { item: { url } })).toBe(basename);
+    expect(evalExpr('item.url | ext', { item: { url } })).toBe(ext);
+  });
+  it.each([
+    ['/tmp/report.pdf', 'report.pdf', '.pdf'],
+    [String.raw`C:\reports\report.pdf`, 'report.pdf', '.pdf'],
+    ['report?draft#1.txt', 'report?draft#1.txt', '.txt'],
+    ['archive.tar.gz', 'archive.tar.gz', '.gz'],
+    ['README', 'README', ''],
+  ])('preserves filename filters for the local path %s', (url, basename, ext) => {
+    expect(evalExpr('item.url | basename', { item: { url } })).toBe(basename);
+    expect(evalExpr('item.url | ext', { item: { url } })).toBe(ext);
+  });
   it('applies json filter to strings with quotes', () => {
     expect(evalExpr('args.keyword | json', { args: { keyword: "O'Reilly" } })).toBe('"O\'Reilly"');
   });
