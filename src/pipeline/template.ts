@@ -94,6 +94,24 @@ function splitPipeSegments(expr: string): string[] {
   return segments;
 }
 
+// Split before decoding so an encoded slash cannot introduce a path separator.
+function getFilenamePath(value: string): string {
+  if (!/^[a-z][a-z\d+.-]*:\/\//i.test(value)) return value;
+  let segment: string;
+  try {
+    const pathname = new URL(value).pathname.replace(/\/+$/, '');
+    segment = pathname.slice(pathname.lastIndexOf('/') + 1);
+  } catch {
+    return value;
+  }
+  try {
+    const decoded = decodeURIComponent(segment);
+    return /[/\\\0]/.test(decoded) ? segment : decoded;
+  } catch {
+    return segment;
+  }
+}
+
 /**
  * Apply a named filter to a value.
  * Supported filters:
@@ -159,15 +177,17 @@ function applyFilter(filterExpr: string, value: unknown): unknown {
     case 'ext': {
       // Extract file extension from URL or path
       if (typeof value !== 'string') return value;
-      const lastDot = value.lastIndexOf('.');
-      const lastSlash = Math.max(value.lastIndexOf('/'), value.lastIndexOf('\\'));
-      return lastDot > lastSlash ? value.slice(lastDot) : '';
+      const filenamePath = getFilenamePath(value);
+      const lastDot = filenamePath.lastIndexOf('.');
+      const lastSlash = Math.max(filenamePath.lastIndexOf('/'), filenamePath.lastIndexOf('\\'));
+      return lastDot > lastSlash ? filenamePath.slice(lastDot) : '';
     }
     case 'basename': {
       // Extract filename from URL or path
       if (typeof value !== 'string') return value;
-      const parts = value.split(/[/\\]/);
-      return parts[parts.length - 1] || value;
+      const filenamePath = getFilenamePath(value);
+      const parts = filenamePath.split(/[/\\]/);
+      return parts[parts.length - 1] || filenamePath;
     }
     case 'urlencode':
       return typeof value === 'string' ? encodeURIComponent(value) : value;
