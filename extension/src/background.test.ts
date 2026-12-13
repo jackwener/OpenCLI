@@ -787,6 +787,29 @@ describe('background tab isolation', () => {
     expect(update).not.toHaveBeenCalledWith(70, expect.anything());
   });
 
+  it('reuses the ungrouped adapter window after losing the session registry', async () => {
+    const { chrome, tabs, groups } = createChromeMock();
+    tabs.push({ id: 70, windowId: 7, url: 'https://adapter.example', active: true, status: 'complete', groupId: -1 });
+    vi.stubGlobal('chrome', chrome);
+    let mod = await import('./background');
+    await mod.__test__.reconcileTargetLeaseRegistry();
+    mod.__test__.setSession(adapterKey('owned'), { windowId: 7, owned: true, preferredTabId: 70 });
+    await mod.__test__.handleCommand({ id: 'close', action: 'close-window', session: 'owned', surface: 'adapter' });
+
+    await chrome.storage.session.set({ opencli_target_lease_registry_v2: undefined });
+    vi.resetModules();
+    mod = await import('./background');
+    await mod.__test__.reconcileTargetLeaseRegistry();
+    expect(mod.__test__.getInteractiveContainer().windowId).toBeNull();
+    const tabId = await mod.__test__.resolveTabId(undefined, adapterKey('again'), 'https://target.example');
+    expect(tabId).toBe(70);
+    expect(tabs.find(tab => tab.id === 70)?.url).toBe('https://target.example');
+    expect(chrome.windows.create).not.toHaveBeenCalled();
+    expect(chrome.tabs.remove).not.toHaveBeenCalled();
+    expect(groups).toHaveLength(0);
+    expect((await chrome.storage.local.get('opencli_idle_automation_v1')).opencli_idle_automation_v1).toBeUndefined();
+  });
+
   it('marks the last interactive placeholder and recovers it after worker reload', async () => {
     const { chrome, tabs, groups } = createChromeMock();
     tabs.push({ id: 70, windowId: 7, url: 'https://automation.example', active: true, status: 'complete', groupId: 400 });

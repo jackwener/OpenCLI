@@ -70,7 +70,9 @@ opencli browser --session my-session close
 
 Use `opencli browser --session <session> bind` when you want to attach OpenCLI to a Chrome tab you already opened manually. Bound sessions do not have the owned-session idle close timer; they stay attached until `unbind`, tab close, window close, or daemon restart. For owned sessions, use `--window foreground` to watch OpenCLI work in a visible automation window, or `--window background` to keep that automation window out of the way. On macOS, new background windows start minimized so they do not take over a fullscreen desktop. Use `--window foreground` if the site needs a visible window to update.
 
-The `OpenCLI Browser` and `OpenCLI Adapter` tab groups are extension-managed automation containers; avoid putting your own long-lived tabs in them or renaming them. When the last interactive lease is released in a single-tab window, its placeholder becomes an OpenCLI idle page. That marked idle window can be recovered after a browser restart or extension update. Recovery never relies on a group title or color; it leaves older unmarked windows, windows with content or additional tabs, and ambiguous duplicate markers untouched. Active page/session restoration is not supported by this mechanism.
+Interactive browser sessions use the `OpenCLI Browser` group. Adapter sessions use a separate, ungrouped background window. On release, the last owned tab in a single-tab window becomes a marked OpenCLI idle page. After a restart or extension update each role can reuse its own window. An old blank page, a duplicated marker, a pending navigation or additional tabs prevent recovery. This mechanism does not restore active sessions or close old windows.
+
+To close the current owned tab on explicit session close or one-shot adapter cleanup, set `OPENCLI_CLOSE_OWNED_TAB=1`. Bound user tabs are never closed by that option.
 
 ## Native Chrome management
 

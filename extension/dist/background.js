@@ -98,41 +98,46 @@ class CommandFailure extends Error {
   }
 }
 
-const KEY = "opencli_idle_interactive_v1";
+function markerKey(role) {
+  return `opencli_idle_${role}_v1`;
+}
 const PAGE = "idle.html";
-async function idlePlaceholderUrl() {
-  const data = await chrome.storage.local.get(KEY);
-  const token = data[KEY];
+async function idlePlaceholderUrl(role) {
+  const key = markerKey(role);
+  const data = await chrome.storage.local.get(key);
+  const token = data[key];
   return typeof token === "string" && /^[a-f0-9-]{36}$/.test(token) ? `${chrome.runtime.getURL(PAGE)}#${token}` : null;
 }
-async function parkIdleInteractiveTab(tabId, windowId) {
+async function parkIdleTab(role, tabId, windowId) {
   const tabs = await chrome.tabs.query({ windowId });
-  if (tabs.length !== 1 || tabs[0].id !== tabId) return null;
+  if (tabs.length !== 1 || tabs[0].id !== tabId || tabs[0].incognito) return null;
   const token = crypto.randomUUID();
-  await chrome.storage.local.set({ [KEY]: token });
+  await chrome.storage.local.set({ [markerKey(role)]: token });
   return `${chrome.runtime.getURL(PAGE)}#${token}`;
 }
-async function consumeIdlePlaceholder(tab) {
-  const url = await idlePlaceholderUrl();
-  if (url && tab.url === url) {
-    if (tab.pendingUrl && tab.pendingUrl !== url) throw new Error("Idle OpenCLI tab is being navigated; retry the command.");
-    await chrome.storage.local.remove(KEY);
+async function consumeIdlePlaceholder(role, tab, windowId) {
+  const url = await idlePlaceholderUrl(role);
+  if (!url || tab.url !== url || tab.pendingUrl || tab.windowId !== windowId || tab.incognito) {
+    throw new Error("Idle OpenCLI tab changed or is being navigated; retry the command.");
   }
+  await chrome.storage.local.remove(markerKey(role));
 }
-async function findIdleInteractiveWindow(reservedTabs) {
-  const url = await idlePlaceholderUrl();
+async function findIdleWindow(role, reservedTabs) {
+  const url = await idlePlaceholderUrl(role);
   if (!url) return null;
-  const tabs = (await chrome.tabs.query({})).filter((tab2) => tab2.url === url && !tab2.pendingUrl);
+  const tabs = (await chrome.tabs.query({})).filter((tab2) => tab2.url === url || tab2.pendingUrl === url);
   if (tabs.length !== 1) return null;
   const tab = tabs[0];
-  if (tab.id === void 0 || reservedTabs.has(tab.id) || tab.incognito) return null;
+  if (tab.id === void 0 || tab.pendingUrl || reservedTabs.has(tab.id) || tab.incognito) return null;
   const window = await chrome.windows.get(tab.windowId);
   if (window.incognito || window.type !== "normal") return null;
   const windowTabs = await chrome.tabs.query({ windowId: tab.windowId });
-  if (windowTabs.length !== 1 || windowTabs[0].id !== tab.id || windowTabs[0].url !== url || windowTabs[0].pendingUrl) return null;
+  if (windowTabs.length !== 1 || windowTabs[0].id !== tab.id || windowTabs[0].incognito || windowTabs[0].url !== url || windowTabs[0].pendingUrl) return null;
   let groupId = null;
-  if (tab.groupId !== void 0 && tab.groupId !== chrome.tabGroups.TAB_GROUP_ID_NONE) {
-    const group = await chrome.tabGroups.get(tab.groupId);
+  const current = windowTabs[0];
+  if (current.groupId !== void 0 && current.groupId !== -1) {
+    if (role === "automation") return null;
+    const group = await chrome.tabGroups.get(current.groupId);
     if (group.windowId !== tab.windowId) return null;
     groupId = group.id;
   }
@@ -1645,7 +1650,7 @@ async function collectOwnedGroupCandidates(role) {
     }
   }
   if (groupsById.size === 0) {
-    const idleWindow = await findIdleInteractiveWindow(getReservedIdleTabs());
+    const idleWindow = await findIdleWindow("interactive", getReservedIdleTabs());
     if (idleWindow && idleWindow.groupId !== null) {
       try {
         const idleGroup = await chrome.tabGroups.get(idleWindow.groupId);
@@ -1769,7 +1774,7 @@ async function ensureOwnedContainerGroupUnlocked(role, fallbackWindowId, ids) {
     } else {
       ownedContainers[role].groupId = null;
       if (fallbackWindowId === null) {
-        const idleWindow = role === "interactive" && ids.length === 0 ? await findIdleInteractiveWindow(getReservedIdleTabs()) : null;
+        const idleWindow = role === "interactive" && ids.length === 0 ? await findIdleWindow("interactive", getReservedIdleTabs()) : null;
         ownedContainers[role].windowId = idleWindow ? idleWindow.windowId : null;
       }
     }
@@ -1789,6 +1794,14 @@ async function ensureOwnedContainerWindow(role, initialUrl, mode = "background")
 }
 async function ensureOwnedContainerWindowUnlocked(role, initialUrl, mode = "background") {
   const container = ownedContainers[role];
+  const idle = await findIdleWindow(role, getReservedIdleTabs());
+  if (idle && (container.windowId === null || container.windowId === idle.windowId)) {
+    container.windowId = idle.windowId;
+    container.groupId = idle.groupId;
+    await focusOwnedWindowIfRequested(idle.windowId, mode);
+    await persistRuntimeState();
+    return { windowId: idle.windowId, initialTabId: idle.tabId, idle: true };
+  }
   if (container.windowId !== null) {
     const windowId = container.windowId;
     try {
@@ -1810,14 +1823,6 @@ async function ensureOwnedContainerWindowUnlocked(role, initialUrl, mode = "back
         };
       }
       if (role === "interactive") {
-        const idleWindow = await findIdleInteractiveWindow(getReservedIdleTabs());
-        if (idleWindow && idleWindow.windowId === windowId) {
-          await focusOwnedWindowIfRequested(idleWindow.windowId, mode);
-          return {
-            windowId: idleWindow.windowId,
-            initialTabId: idleWindow.tabId
-          };
-        }
         container.windowId = null;
         container.groupId = null;
       } else {
@@ -1839,19 +1844,6 @@ async function ensureOwnedContainerWindowUnlocked(role, initialUrl, mode = "back
       windowId: existingGroup.windowId,
       initialTabId: initialTabId2
     };
-  }
-  if (role === "interactive") {
-    const idleWindow = await findIdleInteractiveWindow(getReservedIdleTabs());
-    if (idleWindow) {
-      container.windowId = idleWindow.windowId;
-      container.groupId = idleWindow.groupId;
-      await focusOwnedWindowIfRequested(idleWindow.windowId, mode);
-      await persistRuntimeState();
-      return {
-        windowId: idleWindow.windowId,
-        initialTabId: idleWindow.tabId
-      };
-    }
   }
   const startUrl = initialUrl && isSafeNavigationUrl(initialUrl) ? initialUrl : BLANK_PAGE;
   const minimize = mode === "background" && (await chrome.runtime.getPlatformInfo?.().catch(() => void 0))?.os === "mac";
@@ -1888,17 +1880,16 @@ async function ensureOwnedContainerWindowUnlocked(role, initialUrl, mode = "back
   return { windowId: group?.windowId ?? container.windowId, initialTabId };
 }
 async function findReusableOwnedContainerTab(windowId, ownedGroupId) {
-  const idleUrl = await idlePlaceholderUrl();
   const tabs = await chrome.tabs.query({ windowId });
   const reusable = tabs.find(
-    (tab) => tab.id !== void 0 && initialTabIsAvailable(tab.id) && (isDebuggableUrl(tab.url) || idleUrl !== null && tab.url === idleUrl && !tab.pendingUrl) && (ownedGroupId === void 0 || ownedGroupId !== null && tab.groupId === ownedGroupId || !isSafeNavigationUrl(tab.url ?? ""))
+    (tab) => tab.id !== void 0 && initialTabIsAvailable(tab.id) && isDebuggableUrl(tab.url) && !tab.pendingUrl && (ownedGroupId === void 0 || ownedGroupId !== null && tab.groupId === ownedGroupId || !isSafeNavigationUrl(tab.url ?? ""))
   );
   return reusable?.id;
 }
 function initialTabIsAvailable(tabId) {
   if (tabId === void 0) return false;
   for (const session of automationSessions.values()) {
-    if (session.owned && session.preferredTabId === tabId) return false;
+    if (session.preferredTabId === tabId) return false;
   }
   return true;
 }
@@ -1908,11 +1899,11 @@ async function createOwnedTabLease(leaseKey, initialUrl) {
 async function createOwnedTabLeaseUnlocked(leaseKey, initialUrl) {
   const targetUrl = initialUrl && isSafeNavigationUrl(initialUrl) ? initialUrl : BLANK_PAGE;
   const role = getOwnedWindowRole(leaseKey);
-  const { windowId, initialTabId } = await ensureOwnedContainerWindow(role, BLANK_PAGE, getWindowMode(leaseKey));
+  const { windowId, initialTabId, idle } = await ensureOwnedContainerWindow(role, BLANK_PAGE, getWindowMode(leaseKey));
   let tab;
   if (initialTabIsAvailable(initialTabId)) {
     tab = await chrome.tabs.get(initialTabId);
-    await consumeIdlePlaceholder(tab);
+    if (idle) await consumeIdlePlaceholder(role, tab, windowId);
     if (!isTargetUrl(tab.url, targetUrl)) {
       tab = await chrome.tabs.update(initialTabId, { url: targetUrl });
       await new Promise((resolve) => setTimeout(resolve, 300));
@@ -2978,10 +2969,10 @@ async function releaseLease(leaseKey, reason = "released") {
       } else {
         try {
           const role = getOwnedWindowRole(leaseKey);
-          const idleUrl = role === "interactive" ? await parkIdleInteractiveTab(tabId, session.windowId) : null;
+          const idleUrl = await parkIdleTab(role, tabId, session.windowId);
           const tab = await chrome.tabs.update(tabId, { url: idleUrl ?? BLANK_PAGE, active: true });
           const parkedTabId = tab.id ?? tabId;
-          if (idleUrl !== null) {
+          if (role === "interactive" && idleUrl !== null) {
             const currentTab = tab.groupId !== void 0 ? tab : await chrome.tabs.get(parkedTabId);
             const activeGroupId = currentTab.groupId !== void 0 && currentTab.groupId !== chrome.tabGroups.TAB_GROUP_ID_NONE ? currentTab.groupId : null;
             const dissolvedGroupId = activeGroupId ?? ownedContainers.interactive.groupId;
