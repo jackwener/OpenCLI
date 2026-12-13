@@ -38,6 +38,7 @@ chrome.runtime.sendMessage({ type: 'getStatus' }, (resp) => {
       daemonVersion.textContent = `daemon v${resp.daemonVersion}`;
     }
     hint.style.display = 'none';
+    initStarBanner();
   } else if (resp.reconnecting) {
     setState(card, dot, 'connecting');
     status.textContent = 'Reconnecting...';
@@ -50,6 +51,33 @@ chrome.runtime.sendMessage({ type: 'getStatus' }, (resp) => {
     hint.style.display = 'block';
   }
 });
+
+function initStarBanner() {
+  const banner = document.getElementById('starBanner');
+  const link = document.getElementById('starBannerLink');
+  const dismiss = document.getElementById('starBannerDismiss');
+  if (!banner || !link || !dismiss) return;
+
+  const KEY = 'opencli_star_banner_dismissed';
+  const markDismissed = () => {
+    banner.classList.remove('visible');
+    if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
+      chrome.storage.local.set({ [KEY]: true });
+    }
+  };
+
+  if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
+    chrome.storage.local.get([KEY], (result) => {
+      if (chrome.runtime.lastError || result?.[KEY]) return;
+      banner.classList.add('visible');
+    });
+  } else {
+    banner.classList.add('visible');
+  }
+
+  link.addEventListener('click', markDismissed);
+  dismiss.addEventListener('click', markDismissed);
+}
 
 function setState(card, dot, state) {
   card.classList.remove('connected', 'disconnected', 'connecting');

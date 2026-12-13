@@ -38,6 +38,8 @@
  * a caller actually traversed.
  */
 
+import { RENDERED_TEXT_JS } from './rendered-text.js';
+
 export interface ResolveOptions {
   /**
    * When CSS matches multiple elements, pick the element at this 0-based
@@ -222,8 +224,7 @@ export function resolveTargetJs(ref: string, opts: ResolveOptions = {}): string 
         return {
           ok: false,
           code: 'stale_ref',
-          message: 'ref=' + ref + ' was <' + fp.tag + '>' + (fp.text ? '"' + fp.text + '"' : '')
-            + ' but now points to <' + liveFp.tag + '>' + (liveFp.text ? '"' + liveFp.text.slice(0, 30) + '"' : ''),
+          message: 'ref=' + ref + ' no longer identifies the original <' + fp.tag + '> element.',
           hint: 'The page has changed since the last snapshot. Re-run \`opencli browser state\` to refresh.',
         };
       }
@@ -267,12 +268,13 @@ export function resolveTargetJs(ref: string, opts: ResolveOptions = {}): string 
         }
 
         if (matches.length > 1 && !firstOnMulti) {
+          ${RENDERED_TEXT_JS}
           const candidates = [];
           const limit = Math.min(matches.length, 5);
           for (let i = 0; i < limit; i++) {
             const m = matches[i];
             const tag = m.tagName.toLowerCase();
-            const text = (m.textContent || '').trim().slice(0, 40);
+            const text = renderedText(m).slice(0, 40);
             const id = m.id ? '#' + m.id : '';
             candidates.push('<' + tag + id + '>' + (text ? ' "' + text + '"' : ''));
           }
@@ -632,20 +634,19 @@ export function scrollResolvedJs(opts: { skipScroll?: boolean } = {}): string {
       const el = window.__resolved;
       if (!el) throw new Error('No resolved element');
       if (${shouldScroll}) el.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' });
-      return { scrolled: true, tag: el.tagName.toLowerCase(), text: (el.textContent || '').trim().slice(0, 80) };
+      ${RENDERED_TEXT_JS}
+      return { scrolled: true, tag: el.tagName.toLowerCase(), text: renderedText(el).slice(0, 80) };
     })()
   `;
 }
 
-/**
- * Generate JS to get text content of resolved element.
- */
-export function getTextResolvedJs(): string {
+export function getTextResolvedJs(opts: { raw?: boolean } = {}): string {
   return `
     (() => {
       const el = window.__resolved;
       if (!el) throw new Error('No resolved element');
-      return el.textContent?.trim() ?? null;
+      ${opts.raw ? '' : RENDERED_TEXT_JS}
+      return ${opts.raw ? 'el.textContent?.trim() ?? null' : 'renderedText(el)'};
     })()
   `;
 }

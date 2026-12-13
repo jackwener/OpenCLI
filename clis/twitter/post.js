@@ -3,7 +3,7 @@ import * as path from 'node:path';
 import { cli, Strategy } from '@jackwener/opencli/registry';
 import { CommandExecutionError, TimeoutError } from '@jackwener/opencli/errors';
 import { unwrapBrowserResult } from './shared.js';
-import { isRecoverableFileInputError } from './utils.js';
+import { buildTwitterToastClassifierSource, isRecoverableFileInputError } from './utils.js';
 
 const MAX_IMAGES = 4;
 const UPLOAD_POLL_MS = 500;
@@ -249,36 +249,22 @@ async function submitTweet(page, text) {
 
     const iterations = Math.ceil(SUBMIT_TIMEOUT_MS / SUBMIT_POLL_MS);
     const result = requirePostActionResult(await page.evaluate(`(async () => {
-        const expected = ${JSON.stringify(text)};
-        const normalize = s => String(s || '').replace(/\u00a0/g, ' ').replace(/\s+/g, ' ').trim();
-        const expectedText = normalize(expected);
         const visible = (el) => !!el && (el.offsetParent !== null || el.getClientRects().length > 0);
-        const statusUrl = (root) => {
-            if (!root || typeof root.querySelectorAll !== 'function') return {};
-            const links = Array.from(root.querySelectorAll('a[href*="/status/"]'));
-            for (const link of links) {
-                const href = link.href || link.getAttribute('href') || '';
-                if (!href) continue;
-                try {
-                    const url = new URL(href, window.location.origin);
-                    const hostname = url.hostname.toLowerCase().replace(/^www\\./, '');
-                    if (!['x.com', 'twitter.com', 'mobile.twitter.com'].includes(hostname)) continue;
-                    const match = url.pathname.match(/^\\/([^/]+)\\/status\\/(\\d+)\\/?$/);
-                    if (match) return { url: url.href, id: match[2] };
-                } catch {}
-            }
-            return {};
-        };
+        ${buildTwitterToastClassifierSource(null)}
         for (let i = 0; i < ${JSON.stringify(iterations)}; i++) {
             await new Promise(r => setTimeout(r, ${JSON.stringify(SUBMIT_POLL_MS)}));
             const toasts = Array.from(document.querySelectorAll('[role="alert"], [data-testid="toast"]'))
                 .filter((el) => visible(el) && !el.hasAttribute('data-opencli-before-submit-toast'));
-            // A failure such as "Your post was not sent" must never match success.
-            const alert = toasts.find((el) => /failed|error|try again|not sent|not posted|could not|发送失败|发布失败|无法发送|无法发布|请重试|出错/i.test(el.textContent || ''));
-            if (alert) return { ok: false, message: (alert.textContent || 'Tweet failed to post.').trim() };
-            // X localizes this transient toast according to the account language.
-            const successToast = toasts.find((el) => /your post was sent|your tweet was sent|post sent|tweet sent|posted successfully|已发送|已发布|已发出|发布成功|发送成功/i.test(el.textContent || ''));
-            if (successToast) return { ok: true, message: 'Tweet posted successfully.', ...statusUrl(successToast) };
+            const classified = __twClassifySubmitToasts(toasts);
+            if (classified?.kind === 'error') return { ok: false, message: classified.message || 'Tweet failed to post.' };
+            if (classified?.kind === 'success') {
+                return {
+                    ok: true,
+                    message: 'Tweet posted successfully.',
+                    ...(classified.url ? { url: classified.url } : {}),
+                    ...(classified.id ? { id: classified.id } : {}),
+                };
+            }
 
             // Composer disappearance or text clearing alone is not a reliable
             // postcondition: X may close/rewrite the modal after failed submits.
