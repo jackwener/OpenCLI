@@ -51,6 +51,12 @@ opencli CLI
 - `src/interceptor.ts` — interception helpers for browser-backed strategies
 - `src/browser/` — Browser Bridge connection and browser-side primitives
 
+Browser Bridge and direct CDP evaluate the same rendered-text helper for
+`browser get text`, find previews, ambiguous target suggestions and scroll receipts.
+`browser get text --raw` explicitly requests DOM `textContent`, which may include
+sensitive data in scripts and hidden nodes. Rendered text can still contain
+personal information visible on the page.
+
 ### Pipeline Engine
 
 - `src/pipeline/executor.ts` — pipeline execution

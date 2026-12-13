@@ -111,19 +111,24 @@ async function consumeIdlePlaceholder(tab) {
     await chrome.storage.local.remove(KEY);
   }
 }
-async function findIdleInteractiveGroup(reservedTabs) {
+async function findIdleInteractiveWindow(reservedTabs) {
   const url = await idlePlaceholderUrl();
   if (!url) return null;
   const tabs = (await chrome.tabs.query({})).filter((tab2) => tab2.url === url && !tab2.pendingUrl);
   if (tabs.length !== 1) return null;
   const tab = tabs[0];
-  if (tab.id === void 0 || reservedTabs.has(tab.id) || tab.incognito || tab.groupId === void 0 || tab.groupId === chrome.tabGroups.TAB_GROUP_ID_NONE) return null;
+  if (tab.id === void 0 || reservedTabs.has(tab.id) || tab.incognito) return null;
   const window = await chrome.windows.get(tab.windowId);
   if (window.incognito || window.type !== "normal") return null;
   const windowTabs = await chrome.tabs.query({ windowId: tab.windowId });
   if (windowTabs.length !== 1 || windowTabs[0].id !== tab.id || windowTabs[0].url !== url || windowTabs[0].pendingUrl) return null;
-  const group = await chrome.tabGroups.get(tab.groupId);
-  return group.windowId === tab.windowId ? group : null;
+  let groupId = null;
+  if (tab.groupId !== void 0 && tab.groupId !== chrome.tabGroups.TAB_GROUP_ID_NONE) {
+    const group = await chrome.tabGroups.get(tab.groupId);
+    if (group.windowId !== tab.windowId) return null;
+    groupId = group.id;
+  }
+  return { windowId: tab.windowId, tabId: tab.id, groupId };
 }
 
 const attached = /* @__PURE__ */ new Set();
@@ -922,6 +927,163 @@ async function executeWithJournal(cmd, execute) {
   }
 }
 
+function locatorWaitExpression(locator, timeoutMs) {
+  const timeout = Math.max(200, Math.min(timeoutMs, 12e4));
+  const spec = JSON.stringify({
+    css: locator.css ?? "",
+    role: locator.role ?? "",
+    name: locator.name ?? "",
+    label: locator.label ?? "",
+    text: locator.text ?? "",
+    testid: locator.testid ?? ""
+  });
+  return `
+    (async () => {
+      const SPEC = ${spec};
+      const deadline = Date.now() + ${timeout};
+      const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+      function normalize(value) {
+        return String(value || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+      }
+      function includesNeedle(value, needle) {
+        const n = normalize(needle);
+        if (!n) return true;
+        return normalize(value).includes(n);
+      }
+      function nativeRole(el) {
+        const explicit = el.getAttribute('role');
+        if (explicit) return explicit;
+        const tag = el.tagName.toLowerCase();
+        const type = (el.getAttribute('type') || '').toLowerCase();
+        if (tag === 'button') return 'button';
+        if (tag === 'a' && el.getAttribute('href')) return 'link';
+        if (tag === 'textarea') return 'textbox';
+        if (tag === 'select') return 'combobox';
+        if (tag === 'option') return 'option';
+        if (tag === 'input') {
+          if (type === 'button' || type === 'submit' || type === 'reset') return 'button';
+          if (type === 'checkbox') return 'checkbox';
+          if (type === 'radio') return 'radio';
+          if (type === 'search') return 'searchbox';
+          return 'textbox';
+        }
+        return '';
+      }
+      function labelText(el) {
+        const parts = [];
+        if (el.id) {
+          try {
+            const label = document.querySelector('label[for="' + CSS.escape(el.id) + '"]');
+            if (label) parts.push(label.textContent || '');
+          } catch (_) {}
+        }
+        const parentLabel = el.closest && el.closest('label');
+        if (parentLabel) parts.push(parentLabel.textContent || '');
+        return parts.join(' ');
+      }
+      function accessibleName(el) {
+        return [
+          el.getAttribute('aria-label') || '',
+          labelText(el),
+          el.getAttribute('title') || '',
+          el.getAttribute('placeholder') || '',
+          el.textContent || '',
+        ].join(' ');
+      }
+      function isVisible(el) {
+        const rect = el.getBoundingClientRect();
+        if (rect.width === 0 && rect.height === 0) return false;
+        try {
+          const style = getComputedStyle(el);
+          if (style.display === 'none' || style.visibility === 'hidden') return false;
+        } catch (_) {}
+        return true;
+      }
+      function collect() {
+        if (SPEC.css) {
+          try { return Array.from(document.querySelectorAll(SPEC.css)); }
+          catch (e) {
+            return { error: { code: 'invalid_selector', message: String(e && e.message || e) } };
+          }
+        }
+        const candidates = Array.from(document.querySelectorAll('a[href],button,input,textarea,select,option,[role],[aria-label],[data-testid],[data-test],[test-id],label,[contenteditable="true"]'));
+        return candidates.filter((el) => {
+          if (SPEC.role && normalize(nativeRole(el)) !== normalize(SPEC.role)) return false;
+          if (SPEC.name && !includesNeedle(accessibleName(el), SPEC.name)) return false;
+          if (SPEC.label && !includesNeedle(labelText(el), SPEC.label)) return false;
+          if (SPEC.text && !includesNeedle(el.textContent || '', SPEC.text)) return false;
+          if (SPEC.testid) {
+            const id = el.getAttribute('data-testid') || el.getAttribute('data-test') || el.getAttribute('test-id') || '';
+            if (!includesNeedle(id, SPEC.testid)) return false;
+          }
+          return true;
+        });
+      }
+      let lastCount = 0;
+      while (Date.now() < deadline) {
+        const found = collect();
+        if (found && found.error) return found;
+        const list = Array.isArray(found) ? found : [];
+        lastCount = list.length;
+        if (list.length > 1) {
+          return {
+            error: {
+              code: 'semantic_ambiguous',
+              message: 'Locator matched ' + list.length + ' elements',
+              hint: 'Add --name/--label/--text/--testid or use a narrower selector.',
+            },
+            matches_n: list.length,
+          };
+        }
+        if (list.length === 1 && isVisible(list[0])) {
+          const el = list[0];
+          try { el.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' }); } catch (_) {}
+          const r = el.getBoundingClientRect();
+          window.__resolved = el;
+          return {
+            matches_n: 1,
+            match_level: 'exact',
+            rect: { x: r.x + r.width / 2, y: r.y + r.height / 2, w: r.width, h: r.height },
+            tag: el.tagName.toLowerCase(),
+            visibilityState: typeof document.visibilityState === 'string' ? document.visibilityState : 'unknown',
+          };
+        }
+        await sleep(100);
+      }
+      return {
+        error: {
+          code: 'locator_timeout',
+          message: lastCount === 0
+            ? 'Locator did not match a unique visible element within ${timeout}ms'
+            : 'Locator matched an element that stayed hidden for ${timeout}ms',
+          hint: lastCount === 0
+            ? 'Try browser state, --source ax, or relax the locator.'
+            : 'Scroll it into view, or wait for the UI to finish rendering.',
+        },
+        matches_n: lastCount,
+      };
+    })()
+  `;
+}
+function cursorOverlayExpression(x, y) {
+  return `
+    (() => {
+      const id = 'opencli-agent-cursor';
+      let el = document.getElementById(id);
+      if (!el) {
+        el = document.createElement('div');
+        el.id = id;
+        el.setAttribute('aria-hidden', 'true');
+        el.style.cssText = 'position:fixed;z-index:2147483647;pointer-events:none;width:14px;height:14px;margin-left:-7px;margin-top:-7px;border:2px solid #f97316;border-radius:50%;box-shadow:0 0 0 3px rgba(249,115,22,.25);transition:left 80ms linear,top 80ms linear;';
+        document.documentElement.appendChild(el);
+      }
+      el.style.left = ${JSON.stringify(x)} + 'px';
+      el.style.top = ${JSON.stringify(y)} + 'px';
+    })()
+  `;
+}
+
 let ws = null;
 let reconnectTimer = null;
 let reconnectAttempts = 0;
@@ -1285,11 +1447,13 @@ async function persistRuntimeState() {
       windowId: session.windowId,
       owned: session.owned,
       preferredTabId: session.preferredTabId,
+      ...session.bindIdentity ? { bindIdentity: session.bindIdentity } : {},
       contextId: session.contextId,
       ownership: session.ownership,
       lifecycle: session.lifecycle,
       windowRole: session.windowRole,
       idleDeadlineAt: session.idleDeadlineAt,
+      ...session.lastActivityAt !== void 0 ? { lastActivityAt: session.lastActivityAt } : {},
       updatedAt: Date.now()
     };
   }
@@ -1336,6 +1500,7 @@ function resetWindowIdleTimer(leaseKey, remainingMs) {
   const session = automationSessions.get(leaseKey);
   if (!session) return;
   if (session.idleTimer) clearTimeout(session.idleTimer);
+  if (remainingMs === void 0) session.lastActivityAt = Date.now();
   const timeout = getIdleTimeout(leaseKey);
   if (timeout <= 0) {
     scheduleIdleAlarm(leaseKey, timeout);
@@ -1386,6 +1551,9 @@ function selectOwnedContainerGroupCandidate(candidates) {
     if (a.windowId !== b.windowId) return a.windowId - b.windowId;
     return a.id - b.id;
   })[0];
+}
+function getReservedIdleTabs() {
+  return new Set([...automationSessions.values()].flatMap((session) => session.preferredTabId === null ? [] : [session.preferredTabId]));
 }
 function isMissingTabGroupError(err) {
   return err instanceof Error && /No group with id|group no longer exists/i.test(err.message);
@@ -1451,9 +1619,15 @@ async function collectOwnedGroupCandidates(role) {
     }
   }
   if (groupsById.size === 0) {
-    const reservedTabs = new Set([...automationSessions.values()].flatMap((session) => session.preferredTabId === null ? [] : [session.preferredTabId]));
-    const idleGroup = await findIdleInteractiveGroup(reservedTabs);
-    if (idleGroup) groupsById.set(idleGroup.id, idleGroup);
+    const idleWindow = await findIdleInteractiveWindow(getReservedIdleTabs());
+    if (idleWindow && idleWindow.groupId !== null) {
+      try {
+        const idleGroup = await chrome.tabGroups.get(idleWindow.groupId);
+        if (idleGroup.windowId === idleWindow.windowId) groupsById.set(idleGroup.id, idleGroup);
+      } catch (err) {
+        if (!isMissingTabGroupError(err)) throw err;
+      }
+    }
   }
   const candidates = await Promise.all([...groupsById.values()].map(toOwnedContainerGroupCandidate));
   return candidates.filter((candidate) => candidate !== null);
@@ -1568,7 +1742,10 @@ async function ensureOwnedContainerGroupUnlocked(role, fallbackWindowId, ids) {
       }
     } else {
       ownedContainers[role].groupId = null;
-      if (fallbackWindowId === null) ownedContainers[role].windowId = null;
+      if (fallbackWindowId === null) {
+        const idleWindow = role === "interactive" && ids.length === 0 ? await findIdleInteractiveWindow(getReservedIdleTabs()) : null;
+        ownedContainers[role].windowId = idleWindow ? idleWindow.windowId : null;
+      }
     }
     return canonical;
   } catch (err) {
@@ -1607,6 +1784,14 @@ async function ensureOwnedContainerWindowUnlocked(role, initialUrl, mode = "back
         };
       }
       if (role === "interactive") {
+        const idleWindow = await findIdleInteractiveWindow(getReservedIdleTabs());
+        if (idleWindow && idleWindow.windowId === windowId) {
+          await focusOwnedWindowIfRequested(idleWindow.windowId, mode);
+          return {
+            windowId: idleWindow.windowId,
+            initialTabId: idleWindow.tabId
+          };
+        }
         container.windowId = null;
         container.groupId = null;
       } else {
@@ -1628,6 +1813,19 @@ async function ensureOwnedContainerWindowUnlocked(role, initialUrl, mode = "back
       windowId: existingGroup.windowId,
       initialTabId: initialTabId2
     };
+  }
+  if (role === "interactive") {
+    const idleWindow = await findIdleInteractiveWindow(getReservedIdleTabs());
+    if (idleWindow) {
+      container.windowId = idleWindow.windowId;
+      container.groupId = idleWindow.groupId;
+      await focusOwnedWindowIfRequested(idleWindow.windowId, mode);
+      await persistRuntimeState();
+      return {
+        windowId: idleWindow.windowId,
+        initialTabId: idleWindow.tabId
+      };
+    }
   }
   const startUrl = initialUrl && isSafeNavigationUrl(initialUrl) ? initialUrl : BLANK_PAGE;
   const win = await chrome.windows.create({
@@ -1865,6 +2063,13 @@ async function handleCommand(cmd) {
       return errorResult(cmd.id, error);
     }
   }
+  if (cmd.action === "sessions") {
+    try {
+      return await handleListSessions(cmd);
+    } catch (error) {
+      return errorResult(cmd.id, error);
+    }
+  }
   const session = getSessionName(cmd.session);
   const surface = getCommandSurface(cmd);
   const leaseKey = getLeaseKey(session, surface);
@@ -1913,6 +2118,8 @@ async function handleCommand(cmd) {
         return await handleWaitDownload(cmd);
       case "frames":
         return await handleFrames(cmd, leaseKey);
+      case "interact":
+        return await handleInteract(cmd, leaseKey);
       default:
         return { id: cmd.id, ok: false, error: `Unknown action: ${cmd.action}` };
     }
@@ -1957,6 +2164,24 @@ function getUrlOrigin(url) {
     return null;
   }
 }
+function boundIdentityMatches(tab, snap) {
+  if (typeof tab.id === "number" && tab.id !== snap.tabId) return false;
+  const liveOrigin = getUrlOrigin(tab.url) ?? "";
+  if (!snap.origin) return true;
+  if (!liveOrigin) return true;
+  return liveOrigin === snap.origin;
+}
+function assertBoundTabIdentity(leaseKey, session, tab) {
+  if (!session.owned && session.bindIdentity && !boundIdentityMatches(tab, session.bindIdentity)) {
+    automationSessions.delete(leaseKey);
+    void persistRuntimeState();
+    throw new CommandFailure(
+      "bind_identity_mismatch",
+      `Bound tab for session "${session.session}" no longer matches the snapshot taken at bind (${session.bindIdentity.origin}).`,
+      'Focus the original tab and run "opencli browser bind" again.'
+    );
+  }
+}
 function enumerateCrossOriginFrames(tree) {
   const frames = [];
   function collect(node, accessibleOrigin) {
@@ -1991,7 +2216,8 @@ function setLeaseSession(leaseKey, session) {
   automationSessions.set(leaseKey, {
     ...makeSession(leaseKey, session),
     idleTimer: null,
-    idleDeadlineAt: timeout <= 0 ? 0 : Date.now() + timeout
+    idleDeadlineAt: timeout <= 0 ? 0 : Date.now() + timeout,
+    lastActivityAt: Date.now()
   });
   void persistRuntimeState();
 }
@@ -2006,7 +2232,10 @@ async function resolveTab(tabId, leaseKey, initialUrl) {
       const tab = await chrome.tabs.get(tabId);
       const session = existingSession;
       const matchesSession = session ? session.preferredTabId !== null ? session.preferredTabId === tabId : tab.windowId === session.windowId : false;
-      if (isDebuggableUrl(tab.url) && matchesSession) return { tabId, tab };
+      if (isDebuggableUrl(tab.url) && matchesSession) {
+        if (session) assertBoundTabIdentity(leaseKey, session, tab);
+        return { tabId, tab };
+      }
       if (session && !session.owned) {
         throw new CommandFailure(
           matchesSession ? "bound_tab_not_debuggable" : "bound_tab_mismatch",
@@ -2046,7 +2275,10 @@ async function resolveTab(tabId, leaseKey, initialUrl) {
     const session = existingSession;
     try {
       const preferredTab = await chrome.tabs.get(existingPreferredTabId);
-      if (isDebuggableUrl(preferredTab.url)) return { tabId: preferredTab.id, tab: preferredTab };
+      if (isDebuggableUrl(preferredTab.url)) {
+        assertBoundTabIdentity(leaseKey, session, preferredTab);
+        return { tabId: preferredTab.id, tab: preferredTab };
+      }
       if (!session.owned) {
         throw new CommandFailure(
           "bound_tab_not_debuggable",
@@ -2257,6 +2489,15 @@ async function handleNavigate(cmd, leaseKey) {
     } catch (moveErr) {
       console.warn(`[opencli] Failed to recover drifted tab: ${moveErr}`);
     }
+  }
+  if (postNavigationSession && !postNavigationSession.owned && postNavigationSession.bindIdentity && tab.id !== void 0) {
+    postNavigationSession.bindIdentity = {
+      tabId: tab.id,
+      url: tab.url ?? "",
+      title: tab.title ?? "",
+      origin: getUrlOrigin(tab.url) ?? ""
+    };
+    void persistRuntimeState();
   }
   return pageScopedResult(cmd.id, tabId, { title: tab.title, url: tab.url, timedOut });
 }
@@ -2487,6 +2728,54 @@ function stripOpenCliFrameRoutingParams(params, stripFrameId) {
   if (!stripFrameId && frameId !== void 0) return { ...rest, frameId };
   return rest;
 }
+async function handleListSessions(cmd) {
+  await workerReady;
+  const entries = await Promise.all([...automationSessions.values()].map(async (lease) => {
+    const rawTabs = [];
+    if (lease.preferredTabId !== null) {
+      try {
+        rawTabs.push(await chrome.tabs.get(lease.preferredTabId));
+      } catch {
+      }
+    } else {
+      try {
+        const winTabs = await chrome.tabs.query({ windowId: lease.windowId });
+        rawTabs.push(...winTabs.filter((t) => isDebuggableUrl(t.url)));
+      } catch {
+      }
+    }
+    const tabs = await Promise.all(rawTabs.map(async (tab) => {
+      let page;
+      if (tab.id !== void 0) {
+        try {
+          page = await resolveTargetId(tab.id);
+        } catch {
+        }
+      }
+      return {
+        ...page ? { page } : {},
+        ...tab.url !== void 0 ? { url: tab.url } : {},
+        ...tab.title !== void 0 ? { title: tab.title } : {},
+        active: !!tab.active
+      };
+    }));
+    return {
+      session: lease.session,
+      surface: lease.surface,
+      kind: lease.kind,
+      ownership: lease.ownership,
+      lifecycle: lease.lifecycle,
+      windowRole: lease.windowRole,
+      contextId: lease.contextId,
+      windowId: lease.windowId,
+      tabs,
+      lastActivityAt: lease.lastActivityAt ?? null,
+      idleDeadlineAt: lease.idleDeadlineAt > 0 ? lease.idleDeadlineAt : null
+    };
+  }));
+  entries.sort((a, b) => a.surface.localeCompare(b.surface) || a.session.localeCompare(b.session));
+  return { id: cmd.id, ok: true, data: { sessions: entries } };
+}
 async function handleCloseWindow(cmd, leaseKey) {
   if (cmd.action === "close-owned-tab") {
     return withLeaseMutation(async () => {
@@ -2610,8 +2899,21 @@ async function releaseLease(leaseKey, reason = "released") {
           const role = getOwnedWindowRole(leaseKey);
           const idleUrl = role === "interactive" ? await parkIdleInteractiveTab(tabId, session.windowId) : null;
           const tab = await chrome.tabs.update(tabId, { url: idleUrl ?? BLANK_PAGE, active: true });
-          const group = await ensureOwnedContainerGroup(getOwnedWindowRole(leaseKey), session.windowId, [tab.id ?? tabId]);
-          if (group) session.windowId = group.windowId;
+          const parkedTabId = tab.id ?? tabId;
+          if (idleUrl !== null) {
+            const currentTab = tab.groupId !== void 0 ? tab : await chrome.tabs.get(parkedTabId);
+            const activeGroupId = currentTab.groupId !== void 0 && currentTab.groupId !== chrome.tabGroups.TAB_GROUP_ID_NONE ? currentTab.groupId : null;
+            const dissolvedGroupId = activeGroupId ?? ownedContainers.interactive.groupId;
+            if (activeGroupId !== null) {
+              await chrome.tabs.ungroup(parkedTabId);
+            }
+            if (dissolvedGroupId !== null) interactiveGroupLedger.delete(dissolvedGroupId);
+            ownedContainers.interactive.groupId = null;
+            ownedContainers.interactive.windowId = currentTab.windowId ?? session.windowId;
+          } else {
+            const group = await ensureOwnedContainerGroup(role, session.windowId, [parkedTabId]);
+            if (group) session.windowId = group.windowId;
+          }
           console.log(`[opencli] Released owned tab lease ${tabId} as reusable placeholder (session=${session.session}, surface=${session.surface}, ${reason})`);
         } catch {
           await chrome.tabs.remove(tabId).catch(() => {
@@ -2655,19 +2957,25 @@ async function reconcileTargetLeaseRegistry() {
       if (stored.lifecycle === "ephemeral" || stored.lifecycle === "persistent" || stored.lifecycle === "pinned") {
         setSessionOverride(leaseKey, { lifecycle: stored.lifecycle });
       }
+      if (stored.kind === "bound" || stored.owned === false) {
+        const snap = stored.bindIdentity;
+        if (snap && !boundIdentityMatches(tab, snap)) continue;
+      }
       const session = makeSession(leaseKey, {
         session: typeof stored.session === "string" ? stored.session : getSessionFromKey(leaseKey),
         surface: stored.surface === "adapter" ? "adapter" : getSurfaceFromKey(leaseKey),
         kind: stored.kind === "bound" || stored.owned === false ? "bound" : "owned",
         windowId: tab.windowId,
         owned: stored.owned,
-        preferredTabId: tabId
+        preferredTabId: tabId,
+        ...stored.bindIdentity ? { bindIdentity: stored.bindIdentity } : {}
       });
       const timeout = getIdleTimeout(leaseKey);
       automationSessions.set(leaseKey, {
         ...session,
         idleTimer: null,
-        idleDeadlineAt: stored.idleDeadlineAt
+        idleDeadlineAt: stored.idleDeadlineAt,
+        lastActivityAt: typeof stored.lastActivityAt === "number" ? stored.lastActivityAt : typeof stored.updatedAt === "number" ? stored.updatedAt : void 0
       });
       if (session.owned) {
         const role = getOwnedWindowRole(leaseKey);
@@ -2718,19 +3026,117 @@ async function handleBind(cmd, leaseKey) {
     await detach(current.preferredTabId).catch(() => {
     });
   }
+  const bindIdentity = {
+    tabId: boundTab.id,
+    url: boundTab.url ?? "",
+    title: boundTab.title ?? "",
+    origin: getUrlOrigin(boundTab.url) ?? ""
+  };
   setLeaseSession(leaseKey, {
     session: getSessionFromKey(leaseKey),
     surface: getSurfaceFromKey(leaseKey),
     kind: "bound",
     windowId: boundTab.windowId,
     owned: false,
-    preferredTabId: boundTab.id
+    preferredTabId: boundTab.id,
+    bindIdentity
   });
   resetWindowIdleTimer(leaseKey);
   console.log(`[opencli] Session ${getSessionFromKey(leaseKey)} explicitly bound to tab ${boundTab.id} (${boundTab.url})`);
   return pageScopedResult(cmd.id, boundTab.id, {
     url: boundTab.url,
     title: boundTab.title,
-    session: getSessionFromKey(leaseKey)
+    session: getSessionFromKey(leaseKey),
+    identity: bindIdentity
+  });
+}
+async function handleInteract(cmd, leaseKey) {
+  const locator = cmd.locator;
+  if (!locator || !locator.css && !locator.role && !locator.name && !locator.label && !locator.text && !locator.testid) {
+    return { id: cmd.id, ok: false, error: "interact requires locator.css or a semantic locator field" };
+  }
+  const cmdTabId = await resolveCommandTabId(cmd);
+  const tabId = await resolveTabId(cmdTabId, leaseKey);
+  const cdpBudgetMs = commandCdpTimeoutMs(cmd);
+  const requestedTimeoutMs = typeof cmd.timeoutMs === "number" && cmd.timeoutMs > 0 ? cmd.timeoutMs : 8e3;
+  const timeoutMs = cdpBudgetMs !== void 0 ? Math.min(requestedTimeoutMs, cdpBudgetMs) : requestedTimeoutMs;
+  const waitExpr = locatorWaitExpression(locator, timeoutMs);
+  const aggressive = getSurfaceFromKey(leaseKey) === "browser";
+  const waited = await evaluateAsync(tabId, waitExpr, aggressive, timeoutMs + 2e3);
+  if (waited?.error) {
+    return {
+      id: cmd.id,
+      ok: false,
+      error: waited.error.message ?? "Locator failed",
+      errorCode: waited.error.code,
+      ...waited.error.hint ? { errorHint: waited.error.hint } : {}
+    };
+  }
+  const rect = waited?.rect;
+  if (!rect || typeof rect.x !== "number" || typeof rect.y !== "number") {
+    return { id: cmd.id, ok: false, error: "Locator resolved without a clickable rect", errorCode: "locator_timeout" };
+  }
+  const op = cmd.op === "hover" || cmd.op === "dblclick" || cmd.op === "resolve" ? cmd.op : "click";
+  if (op === "resolve") {
+    return pageScopedResult(cmd.id, tabId, {
+      matches_n: 1,
+      match_level: waited.match_level ?? "exact",
+      rect,
+      tag: waited.tag
+    });
+  }
+  const isVisibleDocument = waited.visibilityState === "visible";
+  if (!isVisibleDocument) {
+    if (!aggressive && op === "click") {
+      const clicked = await evaluateAsync(
+        tabId,
+        '(() => { const el = window.__resolved; if (!el || typeof el.click !== "function") return false; el.click(); return true; })()',
+        false,
+        2e3
+      );
+      if (clicked) {
+        return pageScopedResult(cmd.id, tabId, {
+          clicked: true,
+          matches_n: 1,
+          match_level: waited.match_level ?? "exact",
+          click_method: "js",
+          rect
+        });
+      }
+    }
+    return {
+      id: cmd.id,
+      ok: false,
+      errorCode: "native_input_hidden",
+      error: "Native input requires a visible browser page; input was not dispatched.",
+      errorHint: "Select the target tab and restore/uncover its browser window, then retry."
+    };
+  }
+  if (cmd.windowMode === "foreground") {
+    await evaluateAsync(tabId, cursorOverlayExpression(rect.x, rect.y), aggressive, 2e3).catch(() => void 0);
+  }
+  await ensureAttached(tabId, aggressive);
+  const target = { tabId };
+  await sendDebuggerCommand(target, "Input.dispatchMouseEvent", { type: "mouseMoved", x: rect.x, y: rect.y });
+  if (op === "hover") {
+    return pageScopedResult(cmd.id, tabId, {
+      hovered: true,
+      matches_n: 1,
+      match_level: waited.match_level ?? "exact",
+      click_method: "cdp",
+      rect
+    });
+  }
+  const clicks = op === "dblclick" ? 2 : 1;
+  for (let n = 1; n <= clicks; n++) {
+    await sendDebuggerCommand(target, "Input.dispatchMouseEvent", { type: "mousePressed", x: rect.x, y: rect.y, button: "left", clickCount: n });
+    await sendDebuggerCommand(target, "Input.dispatchMouseEvent", { type: "mouseReleased", x: rect.x, y: rect.y, button: "left", clickCount: n });
+  }
+  return pageScopedResult(cmd.id, tabId, {
+    clicked: true,
+    matches_n: 1,
+    match_level: waited.match_level ?? "exact",
+    click_method: "cdp",
+    rect
   });
 }

@@ -1,0 +1,53 @@
+{
+  "name": "opencli-app",
+  "version": "0.1.38",
+  "license": "Apache-2.0",
+  "private": true,
+  "type": "module",
+  "opencliRuntime": {
+    "nodeVersion": "24.16.0"
+  },
+  "scripts": {
+    "dev": "tauri dev",
+    "build": "npm run prepare:runtime-resources && tauri build --features custom-protocol",
+    "build:pkg": "scripts/build-macos-pkg.sh",
+    "build:updater": "scripts/build-updater-artifact.sh",
+    "build:windows": "scripts/build-windows-installer.sh",
+    "build:windows:native": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-windows-native.ps1",
+    "updater:manifest": "node scripts/create-updater-manifest.mjs",
+    "validate:windows": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/validate-windows-artifact.ps1",
+    "smoke:windows": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/smoke-windows-install.ps1",
+    "smoke:windows:installer": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/smoke-windows-installer.ps1",
+    "dev:web": "vite --host 127.0.0.1 --port 1420",
+    "build:web": "tsc && vite build",
+    "prepare:runtime-resources": "node scripts/prepare-runtime-resources.mjs",
+    "site-icons:fetch": "node scripts/fetch-site-icons.mjs",
+    "preview": "vite preview",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@base-ui/react": "^1.0.0",
+    "@tailwindcss/vite": "^4.1.18",
+    "@tauri-apps/api": "^2.9.1",
+    "@tauri-apps/cli": "^2.9.1",
+    "@tauri-apps/plugin-dialog": "^2.7.1",
+    "@tauri-apps/plugin-fs": "^2.5.1",
+    "@types/dompurify": "^3.0.5",
+    "@types/react": "^19.2.17",
+    "@types/react-dom": "^19.2.3",
+    "@vitejs/plugin-react": "^5.2.0",
+    "class-variance-authority": "^0.7.1",
+    "clsx": "^2.1.1",
+    "dompurify": "^3.4.11",
+    "lucide-react": "^0.577.0",
+    "marked": "^18.0.5",
+    "react": "^19.2.7",
+    "react-dom": "^19.2.7",
+    "simple-icons": "^16.23.0",
+    "sonner": "^2.0.7",
+    "tailwind-merge": "^3.4.0",
+    "tailwindcss": "^4.1.18",
+    "typescript": "^5.9.3",
+    "vite": "^7.2.6"
+  }
+}

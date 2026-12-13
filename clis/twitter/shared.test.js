@@ -283,6 +283,22 @@ describe('twitter parseTweetUrl', () => {
         });
     });
 
+    it('accepts and normalizes /photo/<n> and /video/<n> suffixes only when allowMediaSuffix is true', () => {
+        expect(parseTweetUrl('https://x.com/alice/status/2040254679301718161/video/1', { allowMediaSuffix: true })).toEqual({
+            id: '2040254679301718161',
+            url: 'https://x.com/alice/status/2040254679301718161',
+        });
+        expect(parseTweetUrl('https://x.com/alice/status/2040254679301718161/photo/2?s=20', { allowMediaSuffix: true })).toEqual({
+            id: '2040254679301718161',
+            url: 'https://x.com/alice/status/2040254679301718161?s=20',
+        });
+        expect(() => parseTweetUrl('https://x.com/alice/status/2040254679301718161/photo/1')).toThrow(ArgumentError);
+        expect(() => parseTweetUrl('https://x.com/alice/status/2040254679301718161/video/1')).toThrow(ArgumentError);
+        expect(() => parseTweetUrl('https://x.com/alice/status/2040254679301718161/analytics', { allowMediaSuffix: true })).toThrow(ArgumentError);
+        expect(() => parseTweetUrl('https://x.com/alice/status/2040254679301718161/photo/abc', { allowMediaSuffix: true })).toThrow(ArgumentError);
+        expect(() => parseTweetUrl('https://x.com/alice/status/2040254679301718161/video/1/extra', { allowMediaSuffix: true })).toThrow(ArgumentError);
+    });
+
     it('rejects non-https, off-domain, host-suffix, embedded, and path-suffix URLs', () => {
         const invalid = [
             'http://x.com/alice/status/2040254679301718161',
@@ -290,6 +306,7 @@ describe('twitter parseTweetUrl', () => {
             'https://x.com.evil.com/alice/status/2040254679301718161',
             'https://evil.com/?next=https://x.com/alice/status/2040254679301718161',
             'https://x.com/alice/status/2040254679301718161/photo/1',
+            'https://x.com/alice/status/2040254679301718161/analytics',
         ];
         for (const url of invalid) {
             expect(() => parseTweetUrl(url)).toThrow(ArgumentError);

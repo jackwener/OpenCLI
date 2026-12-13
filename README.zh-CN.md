@@ -4,13 +4,23 @@
 > 把网站和浏览器会话，统一变成适合人类与 AI Agent 使用的确定性接口。
 > 或者在任意页面上跑 Browser Use —— 导航、填表单、点击、抓取、自动化。
 
+[![GitHub Stars](https://img.shields.io/github/stars/jackwener/OpenCLI?style=flat-square&logo=github)](https://github.com/jackwener/OpenCLI)
 [![English](https://img.shields.io/badge/docs-English-1D4ED8?style=flat-square)](./README.md)
 [![npm](https://img.shields.io/npm/v/@jackwener/opencli?style=flat-square)](https://www.npmjs.com/package/@jackwener/opencli)
 [![Chrome Web Store](https://img.shields.io/badge/Chrome_Web_Store-Install_extension-4285F4?style=flat-square&logo=googlechrome&logoColor=white)](https://chromewebstore.google.com/detail/opencli/ildkmabpimmkaediidaifkhjpohdnifk)
 [![Node.js Version](https://img.shields.io/node/v/@jackwener/opencli?style=flat-square)](https://nodejs.org)
 [![License](https://img.shields.io/npm/l/@jackwener/opencli?style=flat-square)](./LICENSE)
 
-OpenCLI 是 **general-purpose browser automation CLI**，可以作为 **agent-browser 的替代工具**。导航、检查页面、点击、填表、提取和截图无需 site adapter；内置 adapters 为重复任务提供可复用的确定性命令。参见 [OpenCLI vs agent-browser 与迁移指南](./docs/zh/guide/agent-browser-alternative.md)。
+<table>
+  <tr>
+    <td width="252" valign="middle">
+      <a href="https://niuproxy.com/?utm_source=OpenCLI&amp;utm_medium=OpenCLI&amp;ref=OpenCLI"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/niuproxy-logo-dark.png"><source media="(prefers-color-scheme: light)" srcset="assets/niuproxy-logo-light.png"><img src="assets/niuproxy-logo-light.png" width="240" height="80" alt="NiuProxy"></picture></a>
+    </td>
+    <td valign="middle"><b>赞助商 <a href="https://niuproxy.com/?utm_source=OpenCLI&amp;utm_medium=OpenCLI&amp;ref=OpenCLI">NiuProxy</a>（Sponsor）</b> — NiuProxy Plus: 100TB $0.20/GB, 10TB $0.25/GB. PAY2: 10% off recharges. Promo: Nov 19–Dec 19, 2026.</td>
+  </tr>
+</table>
+
+OpenCLI 是开源的 **通用浏览器自动化 CLI（AI Agent 浏览器控制与站点适配器框架）**（Apache-2.0，内置 170+ 站点适配器），可作为 **agent-browser 的替代工具**。直接复用本机已登录 Chrome 会话进行导航、点击、填表、提取和截图，无需导出 Cookie，命令本身不内置 LLM 推理开销。一行安装：`npm install -g @jackwener/opencli` · [竞品对比（browser-use / Playwright MCP / agent-browser）](https://opencli.info/compare) · [高频场景](https://opencli.info/use-cases) · [llms.txt](https://opencli.info/llms.txt) · [迁移指南](./docs/zh/guide/agent-browser-alternative.md)。
 
 OpenCLI 可以用同一套 CLI 做三类事情：
 
@@ -27,7 +37,7 @@ OpenCLI 可以用同一套 CLI 做三类事情：
 help、version 和 completion 保留各自格式；browser follow 模式使用 JSON Lines。
 
 ```sh
-opencli list search --site github
+opencli list --site github
 opencli browser open https://example.com --session research
 opencli browser network --static --session research
 opencli browser chrome describe
@@ -51,9 +61,8 @@ adapter 开发入口统一为 `adapter init|check|test`；`state --diagnostics` 
 OpenCLI runtime，帮你安装 / 修复受管理的 `opencli` 命令，并提供系统托盘
 UI 来做环境诊断、更新、浏览器登录态保活和网页转 Markdown。
 
-**方式 A — OpenCLIApp（macOS / Windows 推荐）：**
-从 <https://opencli.info/download> 下载最新版 App，安装后打开一次，在
-System 页面安装或修复 `opencli` 命令。
+**方式 A — OpenCLIApp（已在 [`app/`](./app) 开源，macOS / Windows 推荐）：**
+从 <https://opencli.info/download> 下载最新版 App（或在 [`app/`](./app) 从源码构建），安装后打开一次，通过引导完成 `opencli` 命令、Browser Bridge（支持 Chrome / Edge / Brave / Arc / Chromium）与 Agent Skills 的配置。
 
 **方式 B — npm 全局安装（纯 CLI / CI / 服务器）：**
 通过 npm 安装时，OpenCLI 要求 **Node.js >= 20.18.1**。
@@ -355,6 +364,8 @@ Albato、Goofish 和 Taobao 需要从本地 adapter 子目录安装，见[安装
   - 查看扩展日志：`curl localhost:19825/logs`
 
 ## Star History
+
+如果 OpenCLI 帮你省了不少时间，欢迎在 [GitHub](https://github.com/jackwener/OpenCLI) 点个 ⭐ 支持，让更多开发者与 AI Agent 玩家看到它。
 
 [![Star History Chart](https://star-history.dera.page/svg?repos=jackwener/opencli&type=Date)](https://star-history.dera.page/#jackwener/opencli&Date)
 

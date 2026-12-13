@@ -331,6 +331,101 @@ cli({
       await fs.promises.rm(tempOpencliRoot, { recursive: true, force: true });
     }
   });
+
+  it('discovers and loads adapters from directory junctions and symlinks pointing outside ~/.opencli', async () => {
+    const tempRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'opencli-linked-clis-'));
+    const tempOpencliRoot = path.join(tempRoot, 'home-opencli');
+    const userClisDir = path.join(tempOpencliRoot, 'clis');
+    const externalSiteDir = path.join(tempRoot, 'external-adapters', 'linked-demo');
+    const linkedSiteDir = path.join(userClisDir, 'linked-demo');
+    const brokenLinkDir = path.join(userClisDir, 'broken-site');
+    const dirLinkType: fs.symlink.Type = process.platform === 'win32' ? 'junction' : 'dir';
+
+    try {
+      await ensureUserCliCompatShims(tempOpencliRoot);
+      await fs.promises.mkdir(userClisDir, { recursive: true });
+      await fs.promises.mkdir(externalSiteDir, { recursive: true });
+      await fs.promises.writeFile(path.join(externalSiteDir, 'helper.js'), `
+export const helperTag = 'linked-helper';
+`);
+      await fs.promises.writeFile(path.join(externalSiteDir, 'hello.js'), `
+import { cli, Strategy } from '@jackwener/opencli/registry';
+import { helperTag } from './helper.js';
+
+cli({
+  site: 'linked-demo',
+  name: 'hello',
+  access: 'read',
+  description: 'linked demo command',
+  strategy: Strategy.PUBLIC,
+  browser: false,
+  func: async () => [{ ok: true, helperTag }],
+});
+`);
+      await fs.promises.writeFile(
+        path.join(externalSiteDir, 'legacy.yaml'),
+        'name: legacy\ndescription: legacy yaml command\nbrowser: false\n',
+      );
+      await fs.promises.symlink(externalSiteDir, linkedSiteDir, dirLinkType);
+      await fs.promises.symlink(path.join(tempRoot, 'missing-target'), brokenLinkDir, dirLinkType);
+
+      const { writes } = await captureStderr(() => discoverClis(userClisDir));
+
+      const cmd = getRegistry().get('linked-demo/hello');
+      expect(cmd, writes.join('')).toBeDefined();
+      await expect(executeCommand(cmd!, {})).resolves.toEqual([{ ok: true, helperTag: 'linked-helper' }]);
+      expect(writes.some((line) => line.includes('YAML adapter') && line.includes('site linked-demo') && line.includes('legacy.yaml'))).toBe(true);
+      // Must not pollute the external adapter directory with generated node_modules.
+      expect(fs.existsSync(path.join(externalSiteDir, 'node_modules'))).toBe(false);
+    } finally {
+      getRegistry().delete('linked-demo/hello');
+      await fs.promises.rm(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('discovers adapters when the clis root itself is linked (including trailing separator) and skips broken/cyclic links', async () => {
+    const tempRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'opencli-linked-root-'));
+    const externalClisRoot = path.join(tempRoot, 'external-clis');
+    const externalSiteDir = path.join(externalClisRoot, 'root-linked-site');
+    const linkedClisRoot = path.join(tempRoot, 'home-opencli', 'clis');
+    const dirLinkType: fs.symlink.Type = process.platform === 'win32' ? 'junction' : 'dir';
+
+    try {
+      await ensureUserCliCompatShims(path.join(tempRoot, 'home-opencli'));
+      await fs.promises.mkdir(externalSiteDir, { recursive: true });
+      await fs.promises.writeFile(path.join(externalSiteDir, 'ping.js'), `
+import { cli, Strategy } from '@jackwener/opencli/registry';
+
+cli({
+  site: 'root-linked-site',
+  name: 'ping',
+  access: 'read',
+  description: 'ping command',
+  strategy: Strategy.PUBLIC,
+  browser: false,
+  func: async () => [{ pong: true }],
+});
+`);
+      // A directory junction named *.js inside a site directory must be skipped cleanly.
+      const subTarget = path.join(tempRoot, 'subdir');
+      await fs.promises.mkdir(subTarget, { recursive: true });
+      await fs.promises.symlink(subTarget, path.join(externalSiteDir, 'dir-as-js.js'), dirLinkType);
+      // A self-referencing directory link (ELOOP / loop) in clis root must not crash discovery.
+      const loopLink = path.join(externalClisRoot, 'loop-site');
+      await fs.promises.symlink(loopLink, loopLink, dirLinkType);
+
+      await fs.promises.symlink(externalClisRoot, linkedClisRoot, dirLinkType);
+
+      await expect(discoverClis(`${linkedClisRoot}${path.sep}`)).resolves.not.toThrow();
+
+      const cmd = getRegistry().get('root-linked-site/ping');
+      expect(cmd).toBeDefined();
+      await expect(executeCommand(cmd!, {})).resolves.toEqual([{ pong: true }]);
+    } finally {
+      getRegistry().delete('root-linked-site/ping');
+      await fs.promises.rm(tempRoot, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('ensureUserAdapters', () => {
