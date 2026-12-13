@@ -406,6 +406,7 @@ export function generateSnapshotJs(opts: DomSnapshotOptions = {}): string {
 
   function isInteractive(el) {
     const tag = el.tagName.toLowerCase();
+    if (el.matches(':disabled, [aria-disabled="true"]')) return false;
     if (INTERACTIVE_TAGS.has(tag)) {
       // Skip labels that proxy via "for" to avoid double-activating external inputs
       if (tag === 'label') {
@@ -413,7 +414,6 @@ export function generateSnapshotJs(opts: DomSnapshotOptions = {}): string {
         // Detect labels that wrap form controls up to two levels deep (label > span > input)
         if (hasFormControlDescendant(el, 2)) return true;
       }
-      if (el.disabled && (tag === 'button' || tag === 'input')) return false;
       return true;
     }
     // Span wrappers for UI components - check if they contain form controls
@@ -608,6 +608,9 @@ export function generateSnapshotJs(opts: DomSnapshotOptions = {}): string {
   function serializeTable(table, depth) {
     if (!MARKDOWN_TABLES) return false;
     try {
+      // Markdown is a lossy projection. Keep widgets in the normal walk so
+      // names, visibility, refs and compound metadata cannot drift apart.
+      if (table.querySelector('table, button, input, select, textarea, summary, [role], [tabindex], [contenteditable], [onclick], [onmousedown], [ontouchstart]')) return false;
       const rows = table.querySelectorAll('tr');
       if (rows.length === 0 || rows.length > 50) return false; // skip huge tables
       const grid = [];
@@ -673,7 +676,10 @@ export function generateSnapshotJs(opts: DomSnapshotOptions = {}): string {
     if (el.nodeType !== 1) return false;
 
     const tag = el.tagName.toLowerCase();
-    if (SKIP_TAGS.has(tag)) return false;
+    if (SKIP_TAGS.has(tag) || (tag === 'input' && el.type === 'hidden')) return false;
+    // A display:none subtree has zero area. Check its root before special
+    // serialization as well as before the generic walk.
+    if (!(tag === 'input' && el.type === 'file') && (el.hidden || !isVisibleByCSS(el))) return false;
     if (isAdElement(el)) return false;
 
     // SVG: emit tag, collapse children
@@ -712,9 +718,6 @@ export function generateSnapshotJs(opts: DomSnapshotOptions = {}): string {
     let rect;
     try { rect = el.getBoundingClientRect(); } catch { return false; }
     const hasArea = rect.width > 0 && rect.height > 0;
-    if (hasArea && !isVisibleByCSS(el)) {
-      if (!(tag === 'input' && el.type === 'file')) return false;
-    }
 
     // \`interactive\` gets demoted below if bbox containment folds this node
     // into a propagating ancestor — using \`let\` so the dedup pass can mutate it.
