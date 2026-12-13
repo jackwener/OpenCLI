@@ -1,3 +1,4 @@
+import { CommandExecutionError } from '@jackwener/opencli/errors';
 import { cli, Strategy } from '@jackwener/opencli/registry';
 function normalize(value) {
     return typeof value === 'string' ? value.replace(/\s+/g, ' ').trim() : '';
@@ -21,9 +22,10 @@ async function searchSinaBlog(keyword, limit) {
         signal: AbortSignal.timeout(5000),
     });
     if (!resp.ok)
-        throw new Error(`Sina blog search failed: HTTP ${resp.status}`);
+        throw new CommandExecutionError(`Sina blog search failed: HTTP ${resp.status}`);
     const data = await resp.json();
-    const list = Array.isArray(data?.data?.list) ? data.data.list : [];
+    const list = data?.data?.list;
+    if (!Array.isArray(list)) throw new CommandExecutionError('Sina blog search returned an unexpected result format');
     return list
         .filter((item) => normalize(item?.url).includes('blog.sina.com.cn/s/blog_'))
         .slice(0, limit)
