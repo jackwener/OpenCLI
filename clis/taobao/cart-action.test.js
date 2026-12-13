@@ -56,6 +56,23 @@ describe('Taobao cart confirmation', () => {
         await expect(addTaobaoCartOnce(f.page, '123')).rejects.toMatchObject({ code: 'COMMAND_EXEC', message: expect.stringContaining('could not be confirmed') });
         expect(f.page.evaluateOnce).toHaveBeenCalledTimes(1);
     });
+    it('does not report an unverified Tmall anchor on a Taobao URL', async () => {
+        const f = fixture(iconButton + '<span class="priceText--main">¥3999</span>');
+        f.dom.window.__ICE_APP_CONTEXT__ = { loaderData: { home: { data: {
+            res: { item: { itemId: '123' }, seller: { sellerType: 'B' } },
+        } } } };
+        await expect(addTaobaoCartOnce(f.page, '123', [], true)).resolves.toMatchObject({ price: '' });
+    });
+    it('does not click a cart control before known SKU dimensions have loaded', async () => {
+        const f = fixture(iconButton);
+        f.dom.window.__ICE_APP_CONTEXT__ = { loaderData: { home: { data: {
+            res: { item: { itemId: '123' }, skuBase: { props: [{ name: '颜色' }] } },
+        } } } };
+        const click = vi.fn(() => success(f.document));
+        f.document.querySelector('.btnItem--cart').addEventListener('click', click);
+        await expect(addTaobaoCartOnce(f.page, '123')).rejects.toMatchObject({ code: 'COMMAND_EXEC' });
+        expect(click).not.toHaveBeenCalled();
+    });
     it('stops on a login redirect after the click', async () => {
         const f = fixture(iconButton);
         f.document.querySelector('.btnItem--cart').addEventListener('click', () => f.dom.reconfigure({ url: 'https://login.taobao.com/member/login.jhtml' }));

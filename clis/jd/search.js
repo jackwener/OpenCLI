@@ -32,40 +32,26 @@ export function extractShopFromCardText(text) {
     return match ? match[1] : '';
 }
 
+function searchGate(gate) {
+    if (gate.isLoginPage || gate.isRateLimited || gate.hasSecurityChallenge) return { count: 0, gate };
+    if (location.origin !== 'https://search.jd.com') return { unexpectedPage: true };
+    return null;
+}
+
 async function pollSearchPageReady(page) {
     return page.evaluate(`
       (async () => {
         const detectJdGate = ${detectJdGate.toString()};
-        const gateIfEmpty = () => {
-          if (document.querySelectorAll('div[data-sku]').length > 0) return null;
-          const gate = detectJdGate();
-          return gate.isLoginPage || gate.isRateLimited || gate.hasSecurityChallenge
-            ? {
-                href: gate.href,
-                isLoginPage: gate.isLoginPage,
-                isRateLimited: gate.isRateLimited,
-                hasSecurityChallenge: gate.hasSecurityChallenge,
-              }
-            : null;
-        };
-        const isGenuineEmpty = () => {
-          if (document.querySelectorAll('div[data-sku]').length > 0) return false;
-          const text = document.body?.innerText || document.body?.textContent || '';
-          return /没有找到相关|暂无相关商品|换个关键词|没有找到.{0,12}商品/.test(text);
-        };
-        for (let i = 0; i < 24; i++) {
+        for (let i = 0; ; i++) {
+          const blocked = (${searchGate.toString()})(detectJdGate());
+          if (blocked) return blocked;
           const count = document.querySelectorAll('div[data-sku]').length;
-          if (count > 0) return { count, gate: null, isGenuineEmpty: false };
-          const gate = gateIfEmpty();
-          if (gate) return { count: 0, gate, isGenuineEmpty: false };
-          if (isGenuineEmpty()) return { count: 0, gate: null, isGenuineEmpty: true };
+          if (count > 0) return { count };
+          const text = document.body?.innerText || document.body?.textContent || '';
+          const isGenuineEmpty = /没有找到相关|暂无相关商品|换个关键词|没有找到.{0,12}商品/.test(text);
+          if (i === 24 || isGenuineEmpty) return { count, isGenuineEmpty };
           await new Promise(r => setTimeout(r, 500));
         }
-        return {
-          count: document.querySelectorAll('div[data-sku]').length,
-          gate: gateIfEmpty(),
-          isGenuineEmpty: isGenuineEmpty(),
-        };
       })()
     `);
 }
@@ -77,25 +63,13 @@ async function extractSearchItems(page, limit) {
         const SHOP_SUFFIX_PATTERN = ${JSON.stringify(SHOP_SUFFIX_PATTERN)};
         const extractShopFromCardText = ${extractShopFromCardText.toString()};
         const normalize = v => (v || '').replace(/\\s+/g, ' ').trim();
+        const blocked = (${searchGate.toString()})(detectJdGate());
+        if (blocked) return blocked;
         const items = document.querySelectorAll('div[data-sku]');
-        if (items.length === 0) {
-          const gate = detectJdGate();
-          if (gate.isLoginPage || gate.isRateLimited || gate.hasSecurityChallenge) {
-            return {
-              gate: {
-                href: gate.href,
-                isLoginPage: gate.isLoginPage,
-                isRateLimited: gate.isRateLimited,
-                hasSecurityChallenge: gate.hasSecurityChallenge,
-              },
-            };
-          }
-          return { items: [] };
-        }
         const results = [];
         for (const el of items) {
           const sku = el.getAttribute('data-sku') || '';
-          if (!sku) continue;
+          if (!/^\\d+$/.test(sku)) continue;
           const text = normalize(el.textContent);
           if (text.length < 10) continue;
 

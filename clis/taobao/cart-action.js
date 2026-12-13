@@ -33,6 +33,9 @@ function prepareSku(keywords, previous, preview, visible) {
                 || /(?:^|[\s_-])(?:isSelected|selected|active|checked)(?:[\s_-]|$)/i.test(node.className),
         });
     }
+    const product = window.__ICE_APP_CONTEXT__?.loaderData?.home?.data?.res;
+    const dimensions = product?.skuBase?.props;
+    if (Array.isArray(dimensions) && dimensions.length > groups.size) return { result: 'incomplete' };
     const options = Array.from(groups.values()).flat();
     const invalid = { result: 'spec', options: options.map(item => item.label).filter(Boolean) };
     const targets = new Map();
@@ -63,7 +66,7 @@ function prepareSku(keywords, previous, preview, visible) {
     }
     const title = clean(document.querySelector('[class*="mainTitle--"]')?.textContent || document.title.split('-')[0]);
     const prices = Array.from(document.querySelectorAll('[class*="priceText--"]')).filter(visible);
-    const amount = prices.length === 1 && next < 0 && location.hostname === 'item.taobao.com'
+    const amount = prices.length === 1 && next < 0 && location.hostname === 'item.taobao.com' && product?.seller?.sellerType !== 'B'
         ? clean(prices[0].textContent).match(/^[￥¥]?\s*(\d+(?:\.\d{1,2})?)$/)?.[1] : null;
     return { selected: labels, title: title.slice(0, 80), price: amount ? '¥' + amount : '' };
 }
@@ -106,6 +109,8 @@ export async function addTaobaoCartOnce(page, itemId, keywords = [], preview = f
         if (result?.result === 'spec') throw new ArgumentError(
             'Taobao specification is unavailable, ambiguous or incomplete.',
             'Use --spec with one unique option per dimension. Available labels: ' + result.options.join(' / '));
+        if (result?.result === 'incomplete') throw new CommandExecutionError(
+            'Taobao product options have not finished loading. No cart action was sent.', 'Check the product page and the available variants with taobao sku.');
         if (result?.result === 'stalled') throw new CommandExecutionError(
             'Taobao did not confirm the selected specifications. No cart action was sent.', 'Review the available variants with taobao sku.');
         if (result?.result !== 'changed') break;

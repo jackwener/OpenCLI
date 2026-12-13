@@ -62,7 +62,8 @@ and `COMMAND_EXEC` for missing or inconsistent tables.
 `--spec` prefers an exact label over a unique partial match. Use one option per
 dimension. If a dimension is unspecified, an existing selection or its sole
 enabled option is used. Run `--dry-run` to check the choices without clicking.
-Prices are blank when the selected price cannot be verified.
+If the product lists more dimensions than the page has rendered, the command
+stops before clicking. Prices are blank when the selected price cannot be verified.
 
 `add-cart` recognizes text, accessible labels and compact cart icons. It
 never substitutes a purchase or checkout control. It clicks only one
