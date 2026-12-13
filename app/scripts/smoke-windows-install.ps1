@@ -173,17 +173,14 @@ function Invoke-AppJsonCommand([int]$Port, [string[]]$Arguments) {
   return ($Result.stdout | ConvertFrom-Json)
 }
 
-function Invoke-ShimCommand([string[]]$Arguments) {
-  Write-Host "==> $ShimPath $($Arguments -join ' ')"
-  # Capture stdout and stderr separately via ProcessStartInfo so stderr warnings
-  # never trigger PS 5.1 terminating NativeCommandError under ErrorActionPreference=Stop
-  # and never contaminate JSON stdout payloads.
+function Invoke-NativeProcess([string]$FileName, [string]$Arguments) {
+  # Run native executables via ProcessStartInfo so stderr output never triggers
+  # PS 5.1 terminating NativeCommandError under ErrorActionPreference=Stop,
+  # never contaminates stdout JSON, and never leaks a non-zero $LASTEXITCODE
+  # into the caller shell (e.g., when `where.exe` returns 1 on a clean PATH).
   $Psi = New-Object System.Diagnostics.ProcessStartInfo
-  $Psi.FileName = "cmd.exe"
-  $QuotedArgs = @($Arguments | ForEach-Object {
-    if ($_ -match '[\s"&|<>^]') { "`"$($_ -replace '"', '\"')`"" } else { $_ }
-  }) -join " "
-  $Psi.Arguments = "/d /c `"`"$ShimPath`" $QuotedArgs`""
+  $Psi.FileName = $FileName
+  $Psi.Arguments = $Arguments
   $Psi.UseShellExecute = $false
   $Psi.RedirectStandardOutput = $true
   $Psi.RedirectStandardError = $true
@@ -205,15 +202,21 @@ function Invoke-ShimCommand([string[]]$Arguments) {
   }
 }
 
+function Invoke-ShimCommand([string[]]$Arguments) {
+  Write-Host "==> $ShimPath $($Arguments -join ' ')"
+  $QuotedArgs = @($Arguments | ForEach-Object {
+    if ($_ -match '[\s"&|<>^]') { "`"$($_ -replace '"', '\"')`"" } else { $_ }
+  }) -join " "
+  return Invoke-NativeProcess -FileName "cmd.exe" -Arguments "/d /c `"`"$ShimPath`" $QuotedArgs`""
+}
+
 function Assert-NoOpenCliOnPath() {
-  & cmd.exe /d /c "where opencli >nul 2>&1"
-  $Code = $LASTEXITCODE
-  if ($Code -eq 0) {
-    $Existing = & where.exe opencli
-    throw "Expected a clean PATH without opencli, but found: $(($Existing | Out-String).Trim())"
+  $Result = Invoke-NativeProcess -FileName "where.exe" -Arguments "opencli"
+  if ($Result.ExitCode -eq 0) {
+    throw "Expected a clean PATH without opencli, but found: $($Result.Stdout)"
   }
-  if ($Code -ne 1) {
-    throw "where.exe failed while checking the clean PATH (exit $Code)."
+  if ($Result.ExitCode -ne 1) {
+    throw "where.exe failed while checking the clean PATH (exit $($Result.ExitCode)): $($Result.Output)"
   }
 }
 

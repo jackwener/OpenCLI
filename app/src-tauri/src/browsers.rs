@@ -341,6 +341,7 @@ pub fn invalidate_browser_discovery_cache() {
 
 /// Extract `<key>CFBundleShortVersionString</key><string>...</string>` from an XML plist
 /// without spawning `/usr/libexec/PlistBuddy`.
+#[cfg(any(target_os = "macos", test))]
 pub fn parse_xml_plist_short_version(content: &str) -> Option<String> {
     const KEY_TAG: &str = "<key>CFBundleShortVersionString</key>";
     let start = content.find(KEY_TAG)?;

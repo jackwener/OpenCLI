@@ -8365,7 +8365,7 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building OpenCLIApp");
 
-    app.run(|handle, event| {
+    app.run(|_handle, event| {
         match event {
             RunEvent::ExitRequested { .. } => {
                 mark_shutting_down();
@@ -8384,7 +8384,7 @@ pub fn run() {
                 // resident in the menu bar. If macOS still shows a Dock icon,
                 // clicking it should restore Settings instead of no-oping.
                 if should_focus_settings_on_reopen(has_visible_windows) {
-                    focus_settings_window(handle);
+                    focus_settings_window(_handle);
                 }
             }
             _ => {}
