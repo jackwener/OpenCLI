@@ -23,6 +23,7 @@ import {
 import type { IPage } from './types.js';
 import { pathToFileURL } from 'node:url';
 import * as crypto from 'node:crypto';
+import * as path from 'node:path';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import { executePipeline } from './pipeline/index.js';
@@ -30,18 +31,16 @@ import { adapterLoadError, ArgumentError, CommandExecutionError, SessionBusyErro
 import { shouldUseBrowserSession } from './capabilityRouting.js';
 import { getBrowserFactory, browserSession, runWithTimeout, DEFAULT_BROWSER_COMMAND_TIMEOUT, type BrowserWindowMode } from './runtime.js';
 import { profileRouteParams, resolveProfileSelection } from './browser/profile.js';
-import { clearDaemonRunContext, generateRunId, isUnknownOutcomeError, releaseSiteSessionLease, setDaemonCommandTimeoutSeconds, setDaemonRunContext } from './browser/daemon-client.js';
+import { SLOT_WAIT_DEFAULT_MS, MAX_SLOT_DELAY_MS, parseSlotPolicy, type SlotPolicy } from './site-slots.js';
+import { acquireSiteSlot, clearDaemonRunContext, generateRunId, isUnknownOutcomeError, releaseSiteSessionLease, setDaemonCommandTimeoutSeconds, setDaemonRunContext } from './browser/daemon-client.js';
 import { emitHook, type HookContext } from './hooks.js';
 import { log } from './logger.js';
-import { isElectronApp } from './electron-apps.js';
-import { probeCDP, resolveElectronEndpoint } from './launcher.js';
 import { ObservationSession, exportObservationSession, type ObservationExportResult, type ObservationExportStatus } from './observation/index.js';
+import { getUserClisDir } from './config-paths.js';
 import { resolveAdapterSourcePath } from './adapter-source.js';
 
-const _loadedModules = new Map<string, Promise<void>>();
-/** Track mtime of loaded user adapter files for hot-reload in daemon mode. */
-const _moduleMtimes = new Map<string, number>();
-const _userClisDir = `${os.homedir()}/.opencli/clis/`;
+const loadedModules = new Map<string, { mtimeMs?: number; promise: Promise<unknown> }>();
+let userModuleRevision = 0;
 
 type TraceMode = 'off' | 'on' | 'retain-on-failure';
 
@@ -67,8 +66,11 @@ export function coerceAndValidateArgs(cmdArgs: Arg[], kwargs: CommandArgs): Comm
     if (val !== undefined && val !== null) {
       if (argDef.type === 'int' || argDef.type === 'number') {
         const num = Number(val);
-        if (Number.isNaN(num)) {
+        if (!Number.isFinite(num)) {
           throw new ArgumentError(`Argument "${argDef.name}" must be a valid number. Received: "${val}"`);
+        }
+        if (argDef.type === 'int' && !Number.isInteger(num)) {
+          throw new ArgumentError(`Argument "${argDef.name}" must be a valid integer. Received: "${val}"`);
         }
         result[argDef.name] = num;
       } else if (argDef.type === 'boolean' || argDef.type === 'bool') {
@@ -95,6 +97,29 @@ export function coerceAndValidateArgs(cmdArgs: Arg[], kwargs: CommandArgs): Comm
   return result;
 }
 
+async function loadAdapterModule(modulePath: string): Promise<void> {
+  const isUserAdapter = modulePath.startsWith(getUserClisDir() + path.sep);
+  let entry = loadedModules.get(modulePath);
+  try {
+    const mtimeMs = isUserAdapter ? fs.statSync(modulePath).mtimeMs : undefined;
+    if (!entry || entry.mtimeMs !== mtimeMs) {
+      // Node caches ESM by URL. Reuse a load only for the same file revision.
+      const url = pathToFileURL(modulePath);
+      if (isUserAdapter) url.searchParams.set('opencli', String(++userModuleRevision));
+      entry = { mtimeMs, promise: import(url.href) };
+      loadedModules.set(modulePath, entry);
+    }
+    await entry.promise;
+  } catch (err) {
+    // An older failed import must not evict a newer in-flight revision.
+    if (loadedModules.get(modulePath) === entry) loadedModules.delete(modulePath);
+    throw adapterLoadError(
+      `Failed to load adapter module ${modulePath}: ${getErrorMessage(err)}`,
+      'Check that the adapter file exists and has no syntax errors.',
+    );
+  }
+}
+
 async function runCommand(
   cmd: CliCommand,
   page: IPage | null,
@@ -103,37 +128,7 @@ async function runCommand(
 ): Promise<unknown> {
   const internal = cmd as InternalCliCommand;
   if (internal._lazy && internal._modulePath) {
-    const modulePath = internal._modulePath;
-    // Hot-reload: if a user adapter's file has changed on disk, invalidate cache
-    const isUserAdapter = modulePath.startsWith(_userClisDir);
-    if (isUserAdapter && _loadedModules.has(modulePath)) {
-      try {
-        const stat = fs.statSync(modulePath);
-        const prevMtime = _moduleMtimes.get(modulePath);
-        if (prevMtime !== undefined && stat.mtimeMs !== prevMtime) {
-          _loadedModules.delete(modulePath);
-          _moduleMtimes.delete(modulePath);
-        }
-      } catch { /* file may have been deleted; let import below handle it */ }
-    }
-    if (!_loadedModules.has(modulePath)) {
-      const url = pathToFileURL(modulePath).href;
-      const importUrl = _moduleMtimes.has(modulePath) ? `${url}?t=${Date.now()}` : url;
-      const loadPromise = import(importUrl).then(
-        () => {
-          try { _moduleMtimes.set(modulePath, fs.statSync(modulePath).mtimeMs); } catch {}
-        },
-        (err) => {
-          _loadedModules.delete(modulePath);
-          throw adapterLoadError(
-            `Failed to load adapter module ${modulePath}: ${getErrorMessage(err)}`,
-            'Check that the adapter file exists and has no syntax errors.',
-          );
-        },
-      );
-      _loadedModules.set(modulePath, loadPromise);
-    }
-    await _loadedModules.get(modulePath);
+    await loadAdapterModule(internal._modulePath);
 
     const updated = getRegistry().get(fullName(cmd));
     if (updated?.func) {
@@ -208,6 +203,22 @@ export async function executeCommand(
     onTraceExport?: (trace: ObservationExportResult) => void;
   } = {},
 ): Promise<unknown> {
+  // Resolve browser-only configuration before argument hooks or any browser
+  // lifecycle setup. Non-browser commands must not be affected by browser
+  // environment defaults, even when those defaults are invalid.
+  const resolvedSiteSession = shouldUseBrowserSession(cmd)
+    ? resolveSiteSession(cmd, opts.siteSession)
+    : null;
+  // A pooled site (OPENCLI_SITE_SLOTS) runs on persistent slot sessions unless
+  // this invocation explicitly asks for a one-shot tab with --site-session.
+  const slotPolicy = resolvedSiteSession !== null && opts.siteSession !== 'ephemeral'
+    ? resolveSiteSlotPolicy(cmd.site)
+    : null;
+  if (slotPolicy && process.env.OPENCLI_CDP_ENDPOINT) {
+    throw new ArgumentError('OPENCLI_SITE_SLOTS requires Browser Bridge; use --site-session ephemeral with a direct CDP endpoint.');
+  }
+  const siteSession = slotPolicy ? 'persistent' : resolvedSiteSession;
+
   let kwargs: CommandArgs;
   try {
     kwargs = opts.prepared ? rawKwargs : prepareCommandArgs(cmd, rawKwargs);
@@ -233,36 +244,15 @@ export async function executeCommand(
 
   let result: unknown;
   try {
-    if (shouldUseBrowserSession(cmd)) {
-      const electron = isElectronApp(cmd.site);
-      let cdpEndpoint: string | undefined;
-
-      if (electron) {
-        // Electron apps: respect manual endpoint override, then try auto-detect
-        const manualEndpoint = process.env.OPENCLI_CDP_ENDPOINT;
-        if (manualEndpoint) {
-          const port = Number(new URL(manualEndpoint).port);
-          if (!await probeCDP(port)) {
-            throw new CommandExecutionError(
-              `CDP not reachable at ${manualEndpoint}`,
-              'Check that the app is running with --remote-debugging-port and the endpoint is correct.',
-            );
-          }
-          cdpEndpoint = manualEndpoint;
-        } else {
-          cdpEndpoint = await resolveElectronEndpoint(cmd.site);
-        }
-      }
-
-      const BrowserFactory = getBrowserFactory(cmd.site);
+    if (siteSession !== null) {
+      const BrowserFactory = getBrowserFactory();
       // Requirement vs preference: --profile / OPENCLI_PROFILE route strictly;
       // the config default is a soft preference the daemon arbitrates.
       const profileSelection = resolveProfileSelection(opts.profile);
       const profileRouting = profileRouteParams(profileSelection);
       const contextId = profileSelection?.contextId;
       const internal = cmd as InternalCliCommand;
-      const siteSession = resolveSiteSession(cmd, opts.siteSession);
-      const session = resolveAdapterBrowserSession(cmd, siteSession);
+      let session = resolveAdapterBrowserSession(cmd, siteSession);
       const keepTab = resolveKeepTab(siteSession, opts.keepTab);
       const windowMode = resolveBrowserWindowMode(cmd.defaultWindowMode ?? 'background', opts.windowMode);
       // Persistent-session write commands take a logical lease on the site
@@ -270,10 +260,32 @@ export async function executeCommand(
       // Chrome tab. The runId flows to the daemon on every command (acquire +
       // heartbeat); we release it explicitly when the command settles. Read and
       // ephemeral commands are never leased.
-      const leaseRun = siteSession === 'persistent' && cmd.access === 'write'
+      let leaseRun = siteSession === 'persistent' && cmd.access === 'write'
         ? { runId: generateRunId(), session }
         : null;
-      if (leaseRun) setDaemonRunContext({ runId: leaseRun.runId, command: fullName(cmd), access: 'write' });
+      let slotWaitedSec = 0;
+      if (slotPolicy) {
+        // A pooled site borrows one slot (= one persistent session = one warm
+        // tab) for the whole run, reads included. Every exec carries the
+        // runId so the daemon keeps the slot alive; the finally below returns it.
+        const runId = leaseRun?.runId ?? generateRunId();
+        setDaemonRunContext({ runId, command: fullName(cmd), access: cmd.access });
+        try {
+          // A user --timeout budgets queue wait + run together; without one the
+          // queue has its own default and the run keeps its usual ceiling.
+          const waitMs = userTimeoutSec !== null ? Math.min(MAX_SLOT_DELAY_MS, userTimeoutSec * 1000) : SLOT_WAIT_DEFAULT_MS;
+          const slotStartedAt = Date.now();
+          const grant = await acquireSiteSlot({ site: cmd.site, ...slotPolicy, waitMs, ...profileRouting });
+          session = grant.session;
+          slotWaitedSec = Math.max(grant.waitedMs / 1000, (Date.now() - slotStartedAt) / 1000);
+        } catch (err) {
+          setDaemonRunContext(null);
+          throw err;
+        }
+        leaseRun = { runId, session };
+      } else if (leaseRun) {
+        setDaemonRunContext({ runId: leaseRun.runId, command: fullName(cmd), access: 'write' });
+      }
       let browserRunError: unknown;
       // `as` casts defeat literal narrowing: both are assigned only inside the
       // browserSession callback, which TS's flow analysis does not see from the
@@ -303,6 +315,7 @@ export async function executeCommand(
           });
           await page.startNetworkCapture?.().catch(() => false);
         }
+        if (slotPolicy) await activateSlotTab(page);
         const preNavUrl = resolvePreNav(cmd);
         if (preNavUrl && await shouldRunPreNav(cmd, page, siteSession, preNavUrl)) {
           observation?.record({
@@ -313,9 +326,7 @@ export async function executeCommand(
           });
           // Navigate directly — the extension's handleNavigate already has a fast-path
           // that skips navigation if the tab is already at the target URL.
-          // This avoids an extra exec round-trip (getCurrentUrl) on first command and
-          // lets the extension create the automation window with the target URL directly
-          // instead of about:blank.
+          // This avoids an extra exec round-trip (getCurrentUrl) on first command.
           try {
             await page.goto(preNavUrl);
             observation?.record({
@@ -357,7 +368,7 @@ export async function executeCommand(
           }
         }
         const browserTimeout = userTimeoutSec !== null
-          ? userTimeoutSec + RUNTIME_TIMEOUT_PADDING_SECONDS
+          ? Math.max(1, userTimeoutSec - slotWaitedSec) + RUNTIME_TIMEOUT_PADDING_SECONDS
           : DEFAULT_BROWSER_COMMAND_TIMEOUT;
         const commandRun = runCommand(cmd, page, kwargs, debug);
         adapterRun = commandRun;
@@ -411,7 +422,7 @@ export async function executeCommand(
           if (!keepTab) await page.closeWindow?.().catch(() => {});
           throw err;
         }
-      }, { session, cdpEndpoint, ...profileRouting, windowMode, surface: 'adapter', siteSession });
+      }, { session, ...profileRouting, windowMode, surface: 'adapter', siteSession });
       } catch (err) {
         browserRunError = err;
         throw err;
@@ -573,14 +584,53 @@ export function prepareCommandArgs(
  */
 const RUNTIME_TIMEOUT_PADDING_SECONDS = 30;
 
-function normalizeSiteSession(raw: unknown): SiteSessionMode | null {
-  if (raw === undefined || raw === null || raw === '') return null;
+function normalizeSiteSession(name: string, raw: unknown): SiteSessionMode | null {
+  if (raw === undefined) return null;
   if (raw === 'ephemeral' || raw === 'persistent') return raw;
-  throw new ArgumentError(`--site-session must be one of: ephemeral, persistent. Received: "${String(raw)}"`);
+  throw new ArgumentError(`${name} must be one of: ephemeral, persistent. Received: "${String(raw)}"`);
 }
 
 function resolveSiteSession(cmd: CliCommand, rawOption?: unknown): SiteSessionMode {
-  return normalizeSiteSession(rawOption) ?? cmd.siteSession ?? 'ephemeral';
+  return normalizeSiteSession('--site-session', rawOption)
+    ?? normalizeSiteSession('OPENCLI_SITE_SESSION', process.env.OPENCLI_SITE_SESSION)
+    ?? cmd.siteSession
+    ?? 'ephemeral';
+}
+
+/**
+ * Every adapter tab shares one automation window, and only a window's active
+ * tab renders: a background tab stalls IntersectionObserver/rAF-driven lazy
+ * loading. A warm slot tab may have been backgrounded since its last run, so
+ * bring it to the front. A session bound to its tab lists exactly that tab;
+ * any other shape (no tab yet — the first navigate creates it active — or a
+ * window-wide listing) is left alone rather than risk selecting a tab that
+ * belongs to another session.
+ */
+async function activateSlotTab(page: IPage): Promise<void> {
+  const tabs = await page.tabs() as Array<{ page?: string; active?: boolean }>;
+  if (tabs.length === 1 && tabs[0].page && !tabs[0].active) await page.selectTab(tabs[0].page);
+}
+
+/**
+ * OPENCLI_SITE_SLOTS="xiaohongshu:1:1500-3000,weibo:2" pools the listed sites:
+ * `site:poolSize[:minMs[-maxMs]]`, where the optional interval spaces slot
+ * grants (one per command run) by a jittered delay.
+ */
+function resolveSiteSlotPolicy(site: string): SlotPolicy | null {
+  for (const raw of (process.env.OPENCLI_SITE_SLOTS ?? '').split(',')) {
+    const entry = raw.trim();
+    if (entry !== site && !entry.startsWith(`${site}:`)) continue;
+    const match = /^(\d+)(?::(\d+)(?:-(\d+))?)?$/.exec(entry.slice(site.length + 1));
+    if (!match || Number(match[1]) < 1) {
+      throw new ArgumentError(`OPENCLI_SITE_SLOTS entry "${entry}" must be site:poolSize[:minMs[-maxMs]] with poolSize >= 1.`);
+    }
+    const minIntervalMs = Number(match[2] ?? 0);
+    const maxIntervalMs = Math.max(minIntervalMs, Number(match[3] ?? minIntervalMs));
+    const policy = parseSlotPolicy({ poolSize: Number(match[1]), minIntervalMs, maxIntervalMs });
+    if (!policy) throw new ArgumentError('OPENCLI_SITE_SLOTS requires poolSize 1–32 and finite intervals no greater than 2147483647 ms.');
+    return policy;
+  }
+  return null;
 }
 
 function resolveAdapterBrowserSession(cmd: CliCommand, siteSession: SiteSessionMode): string {

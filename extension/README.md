@@ -29,10 +29,6 @@ Suggested Chrome Web Store justification for `downloads`:
 
 OpenCLI groups browser-session tabs under `OpenCLI Browser` by default. To keep
 those tabs ungrouped, open the extension popup and turn off **Group browser
-tabs**. The preference is stored in the Chrome profile and takes effect for
-existing live OpenCLI groups as well as future browser sessions.
-
-Chrome does not expose saved tab groups through the extension API. Turning the
-setting off prevents new saved `OpenCLI Browser` entries, but previously saved
-`OpenCLI Browser` entries and legacy `OpenCLI Adapter` entries must be removed
-once from Chrome's saved tab groups bar.
+tabs**. This profile setting applies to future grouping operations, including
+after a restart. Existing groups and saved entries are left alone. Adapter
+sessions always run without a group.

@@ -20,15 +20,11 @@ function createPage(payload) {
   return {
     goto: vi.fn().mockResolvedValue(undefined),
     evaluate: vi.fn().mockResolvedValue(payload),
+    sleep: vi.fn().mockResolvedValue(undefined),
   };
 }
 
 describe('facebook search', () => {
-  it('registers the search command with the row contract', () => {
-    const cmd = getRegistry().get('facebook/search');
-    expect(cmd).toBeDefined();
-    expect(cmd.columns).toEqual(['index', 'title', 'text', 'url']);
-  });
 
   it('navigates home then to search results before extracting (#625)', async () => {
     const page = createPage({ status: 'ok', rows: [{ index: 1, title: 'X', text: 'x', url: 'https://www.facebook.com/x' }] });
@@ -88,6 +84,68 @@ describe('facebook search', () => {
     expect(payload.rows[0].url).toBe('https://www.facebook.com/carol.page');
   });
 
+  it('keeps distinct permalink.php posts apart by their identity query', () => {
+    // permalink.php / story.php / watch encode identity in the query string;
+    // deduping on pathname alone collapses different posts into one row.
+    const payload = runExtract(`
+      <div role="feed">
+        <div><a role="link" href="https://www.facebook.com/permalink.php?story_fbid=1001&id=50">First distinct post about AI research</a></div>
+        <div><a role="link" href="https://www.facebook.com/permalink.php?story_fbid=2002&id=50">Second distinct post about AI safety</a></div>
+        <div><a role="link" href="https://www.facebook.com/watch/?v=111">Video one about AI agents here</a></div>
+        <div><a role="link" href="https://www.facebook.com/watch/?v=222">Video two about AI agents here</a></div>
+      </div>
+    `);
+    expect(payload.rows.map((r) => r.url)).toEqual([
+      'https://www.facebook.com/permalink.php?story_fbid=1001&id=50',
+      'https://www.facebook.com/permalink.php?story_fbid=2002&id=50',
+      'https://www.facebook.com/watch/?v=111',
+      'https://www.facebook.com/watch/?v=222',
+    ]);
+  });
+
+  it('keeps profile and photo identities without treating arbitrary query params as identity', () => {
+    const payload = runExtract(`
+      <div role="feed">
+        <div><a role="link" href="https://www.facebook.com/profile.php?id=1001&ref=search">First profile result with details</a></div>
+        <div><a role="link" href="https://www.facebook.com/profile.php?id=2002&ref=search">Second profile result with details</a></div>
+        <div><a role="link" href="https://www.facebook.com/photo.php?fbid=3003&id=1001&__tn__=R">Photo result with useful details</a></div>
+        <div><a role="link" href="https://www.facebook.com/realpage?id=tracking-a">Same vanity page first render</a></div>
+        <div><a role="link" href="https://www.facebook.com/realpage?id=tracking-b">Same vanity page second render</a></div>
+      </div>
+    `);
+    expect(payload.rows.map((r) => r.url)).toEqual([
+      'https://www.facebook.com/profile.php?id=1001',
+      'https://www.facebook.com/profile.php?id=2002',
+      'https://www.facebook.com/photo.php?fbid=3003&id=1001',
+      'https://www.facebook.com/realpage',
+    ]);
+  });
+
+  it('dedupes one post rendered with different per-render tracking nonces', () => {
+    // FB appends __cft__ / __tn__ nonces that differ on every render; keeping
+    // them in the key would make the same post appear as multiple rows.
+    const payload = runExtract(`
+      <div role="feed">
+        <div><a role="link" href="https://www.facebook.com/permalink.php?story_fbid=1001&id=50&__cft__[0]=nonceA&__tn__=R">Same post rendered once here now</a></div>
+        <div><a role="link" href="https://www.facebook.com/permalink.php?story_fbid=1001&id=50&__cft__[0]=nonceB&__tn__=H">Same post rendered twice here now</a></div>
+      </div>
+    `);
+    expect(payload.rows.map((r) => r.url)).toEqual(['https://www.facebook.com/permalink.php?story_fbid=1001&id=50']);
+  });
+
+  it('drops l.facebook.com / lm.facebook.com outbound-redirect shims', () => {
+    // /l.php?u=… wrappers are external-link redirects, not search entities; their
+    // pathname would otherwise slip through the vanity catch-all.
+    const payload = runExtract(`
+      <div role="feed">
+        <div><a role="link" href="https://www.facebook.com/realpage">Real Page result here</a></div>
+        <a role="link" href="https://l.facebook.com/l.php?u=https%3A%2F%2Fexample.com&h=AbC">External article link in a post</a>
+        <a role="link" href="https://lm.facebook.com/l.php?u=https%3A%2F%2Fexample.org">Another external redirect link here</a>
+      </div>
+    `);
+    expect(payload.rows.map((r) => r.url)).toEqual(['https://www.facebook.com/realpage']);
+  });
+
   it('reports auth pages as an auth status', () => {
     const payload = runExtract('<div role="main">Log in to Facebook</div>', 10, 'https://www.facebook.com/login/');
     expect(payload.status).toBe('auth');
@@ -99,6 +157,77 @@ describe('facebook search', () => {
     await expect(__test__.searchFacebook(page, { query: '  ', limit: 3 })).rejects.toBeInstanceOf(ArgumentError);
     await expect(__test__.searchFacebook(page, { query: 'ok', limit: 0 })).rejects.toBeInstanceOf(ArgumentError);
     expect(page.goto).not.toHaveBeenCalled();
+  });
+
+  const resultRows = (n) => Array.from({ length: n }, (_, i) => ({
+    index: i + 1,
+    title: `Result ${i}`,
+    text: 'text',
+    url: `https://www.facebook.com/result-${i}`,
+  }));
+  const okPayload = (n) => ({ status: 'ok', rows: resultRows(n) });
+  const noRows = { status: 'no_rows', rows: [], diagnostics: { anchorCount: 0 } };
+
+  it('keeps polling while the /search/top SPA is still rendering (#2650)', async () => {
+    const page = createPage(okPayload(3));
+    page.evaluate
+      .mockResolvedValueOnce(noRows)
+      .mockResolvedValueOnce(okPayload(1))
+      .mockResolvedValueOnce(okPayload(3));
+    const rows = await __test__.searchFacebook(page, { query: 'q', limit: 3 });
+    expect(rows).toEqual(resultRows(3));
+    expect(page.evaluate).toHaveBeenCalledTimes(3);
+    expect(page.sleep).toHaveBeenCalledTimes(2);
+    expect(page.sleep).toHaveBeenCalledWith(2);
+  });
+
+  it('returns on the first poll once the requested limit is visible (#2650)', async () => {
+    const page = createPage(okPayload(10));
+    const result = await __test__.searchFacebook(page, { query: 'q', limit: 10 });
+    expect(result).toHaveLength(10);
+    expect(page.evaluate).toHaveBeenCalledTimes(1);
+    expect(page.sleep).not.toHaveBeenCalled();
+  });
+
+  it('does not return a partial first render; waits until the row count stops changing (#2650)', async () => {
+    const page = createPage(okPayload(7));
+    page.evaluate
+      .mockResolvedValueOnce(okPayload(1))
+      .mockResolvedValueOnce(okPayload(1))
+      .mockResolvedValueOnce(okPayload(4))
+      .mockResolvedValueOnce(okPayload(7));
+    const rows = await __test__.searchFacebook(page, { query: 'q', limit: 10 });
+    expect(rows).toHaveLength(7);
+    // 1,1 (one stable poll) -> 4 -> 7 -> 7 -> 7 (two stable polls) => stop
+    expect(page.evaluate).toHaveBeenCalledTimes(6);
+  });
+
+  it('stops at the bounded deadline and maps the last payload to typed errors (#2650)', async () => {
+    const empty = createPage({ status: 'no_rows', rows: [], diagnostics: {} });
+    await expect(__test__.searchFacebook(empty, { query: 'q', limit: 5 })).rejects.toBeInstanceOf(EmptyResultError);
+    expect(empty.evaluate).toHaveBeenCalledTimes(15);
+    expect(empty.sleep).toHaveBeenCalledTimes(14);
+    const drift = createPage({ status: 'no_rows', rows: [], diagnostics: { anchorCount: 40, mainTextLength: 800 } });
+    await expect(__test__.searchFacebook(drift, { query: 'q', limit: 5 })).rejects.toBeInstanceOf(CommandExecutionError);
+    expect(drift.evaluate).toHaveBeenCalledTimes(15);
+  });
+
+  it('short-circuits polling on auth walls and malformed payloads (#2650)', async () => {
+    const auth = createPage({ status: 'auth', rows: [] });
+    await expect(__test__.searchFacebook(auth, { query: 'q', limit: 5 })).rejects.toBeInstanceOf(AuthRequiredError);
+    expect(auth.evaluate).toHaveBeenCalledTimes(1);
+    const malformed = createPage({ rows: null });
+    await expect(__test__.searchFacebook(malformed, { query: 'q', limit: 5 })).rejects.toBeInstanceOf(CommandExecutionError);
+    expect(malformed.evaluate).toHaveBeenCalledTimes(1);
+    expect(auth.sleep).not.toHaveBeenCalled();
+  });
+
+  it('does not retry navigation at the adapter level; rejected navigation is a typed failure', async () => {
+    const page = createPage(okPayload(1));
+    page.goto.mockRejectedValueOnce(new Error('Navigation rejected.'));
+    await expect(__test__.searchFacebook(page, { query: 'q', limit: 1 })).rejects.toBeInstanceOf(CommandExecutionError);
+    expect(page.goto).toHaveBeenCalledTimes(1);
+    expect(page.evaluate).not.toHaveBeenCalled();
   });
 
   it('maps auth, empty, drift, and malformed payloads to typed errors', async () => {

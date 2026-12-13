@@ -2,13 +2,25 @@
  * Shared constants used across explore, synthesize, and pipeline modules.
  */
 
+/** Per-request deadline for page.fetchJson and browser pipeline batches. */
+export const DEFAULT_BROWSER_FETCH_TIMEOUT_MS = 15_000;
+
 /** Default daemon port for HTTP/WebSocket communication with browser extension */
 export const DEFAULT_DAEMON_PORT = 19825;
+
+/**
+ * Loopback address the daemon binds and every client dials: the CLI transport
+ * here and the Browser Bridge extension (mirrored as DAEMON_HOST in
+ * extension/src/protocol.ts). An IP literal on purpose: `localhost` resolves
+ * to ::1 first on IPv6-preferring hosts (notably Windows), so a client dialing
+ * `localhost` can miss a daemon listening on 127.0.0.1 (#2690, #2762).
+ */
+export const DAEMON_HOST = '127.0.0.1';
 
 export function unsupportedDaemonPortEnvMessage(value?: string): string {
   const suffix = value ? ` (received ${value})` : '';
   return `OPENCLI_DAEMON_PORT is no longer supported${suffix}. ` +
-    `The OpenCLI Chrome extension can only connect to localhost:${DEFAULT_DAEMON_PORT}. ` +
+    `The OpenCLI Chrome extension can only connect to ${DAEMON_HOST}:${DEFAULT_DAEMON_PORT}. ` +
     'Unset OPENCLI_DAEMON_PORT and rerun opencli.';
 }
 
@@ -25,35 +37,3 @@ export function isIgnorableDaemonPortEnv(value: string | undefined): boolean {
   if (!trimmed) return true;
   return Number(trimmed) === DEFAULT_DAEMON_PORT;
 }
-
-/** URL query params that are volatile/ephemeral and should be stripped from patterns */
-export const VOLATILE_PARAMS = new Set([
-  'w_rid', 'wts', '_', 'callback', 'timestamp', 't', 'nonce', 'sign',
-]);
-
-/** Search-related query parameter names */
-export const SEARCH_PARAMS = new Set([
-  'q', 'query', 'keyword', 'search', 'wd', 'kw', 'search_query', 'w',
-]);
-
-/** Pagination-related query parameter names */
-export const PAGINATION_PARAMS = new Set([
-  'page', 'pn', 'offset', 'cursor', 'next', 'page_num',
-]);
-
-/** Limit/page-size query parameter names */
-export const LIMIT_PARAMS = new Set([
-  'limit', 'count', 'size', 'per_page', 'page_size', 'ps', 'num',
-]);
-
-/** Field role → common API field names mapping */
-export const FIELD_ROLES: Record<string, string[]> = {
-  title:    ['title', 'name', 'text', 'content', 'desc', 'description', 'headline', 'subject'],
-  url:      ['url', 'uri', 'link', 'href', 'permalink', 'jump_url', 'web_url', 'share_url'],
-  author:   ['author', 'username', 'user_name', 'nickname', 'nick', 'owner', 'creator', 'up_name', 'uname'],
-  score:    ['score', 'hot', 'heat', 'likes', 'like_count', 'view_count', 'views', 'play', 'favorite_count', 'reply_count'],
-  time:     ['time', 'created_at', 'publish_time', 'pub_time', 'date', 'ctime', 'mtime', 'pubdate', 'created'],
-  id:       ['id', 'aid', 'bvid', 'mid', 'uid', 'oid', 'note_id', 'item_id'],
-  cover:    ['cover', 'pic', 'image', 'thumbnail', 'poster', 'avatar'],
-  category: ['category', 'tag', 'type', 'tname', 'channel', 'section'],
-};

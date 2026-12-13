@@ -9,22 +9,6 @@ chrome.runtime.sendMessage({ type: 'getStatus' }, (resp) => {
   const copyBtn = document.getElementById('copyBtn');
   const hint = document.getElementById('hint');
   const extVersion = document.getElementById('extVersion');
-  const browserTabGrouping = document.getElementById('browserTabGrouping');
-
-  browserTabGrouping.checked = resp?.browserTabGroupingEnabled !== false;
-  browserTabGrouping.disabled = false;
-  browserTabGrouping.addEventListener('change', () => {
-    const enabled = browserTabGrouping.checked;
-    browserTabGrouping.disabled = true;
-    chrome.runtime.sendMessage({ type: 'setBrowserTabGrouping', enabled }, (result) => {
-      if (chrome.runtime.lastError || !result?.ok) {
-        browserTabGrouping.checked = !enabled;
-      } else {
-        browserTabGrouping.checked = result.browserTabGroupingEnabled;
-      }
-      browserTabGrouping.disabled = false;
-    });
-  });
 
   if (resp && typeof resp.extensionVersion === 'string') {
     extVersion.textContent = `v${resp.extensionVersion}`;
@@ -54,6 +38,7 @@ chrome.runtime.sendMessage({ type: 'getStatus' }, (resp) => {
       daemonVersion.textContent = `daemon v${resp.daemonVersion}`;
     }
     hint.style.display = 'none';
+    initStarBanner();
   } else if (resp.reconnecting) {
     setState(card, dot, 'connecting');
     status.textContent = 'Reconnecting...';
@@ -66,6 +51,33 @@ chrome.runtime.sendMessage({ type: 'getStatus' }, (resp) => {
     hint.style.display = 'block';
   }
 });
+
+function initStarBanner() {
+  const banner = document.getElementById('starBanner');
+  const link = document.getElementById('starBannerLink');
+  const dismiss = document.getElementById('starBannerDismiss');
+  if (!banner || !link || !dismiss) return;
+
+  const KEY = 'opencli_star_banner_dismissed';
+  const markDismissed = () => {
+    banner.classList.remove('visible');
+    if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
+      chrome.storage.local.set({ [KEY]: true });
+    }
+  };
+
+  if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
+    chrome.storage.local.get([KEY], (result) => {
+      if (chrome.runtime.lastError || result?.[KEY]) return;
+      banner.classList.add('visible');
+    });
+  } else {
+    banner.classList.add('visible');
+  }
+
+  link.addEventListener('click', markDismissed);
+  dismiss.addEventListener('click', markDismissed);
+}
 
 function setState(card, dot, state) {
   card.classList.remove('connected', 'disconnected', 'connecting');
@@ -91,3 +103,24 @@ function copyToClipboard(text, btn) {
     },
   );
 }
+
+// Profile preference stays available while the daemon is offline.
+const groupingKey = 'opencli_browser_tab_groups_enabled';
+const grouping = document.getElementById('browserTabGrouping');
+const groupingError = document.getElementById('groupingError');
+chrome.storage.local.get(groupingKey).then(settings => {
+  grouping.checked = settings[groupingKey] !== false;
+  grouping.disabled = false;
+  grouping.addEventListener('change', async () => {
+    grouping.disabled = true;
+    groupingError.hidden = true;
+    try {
+      await chrome.storage.local.set({ [groupingKey]: grouping.checked });
+    } catch {
+      grouping.checked = !grouping.checked;
+      groupingError.hidden = false;
+    } finally {
+      grouping.disabled = false;
+    }
+  });
+}).catch(() => { groupingError.hidden = false; });

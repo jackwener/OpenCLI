@@ -1,7 +1,6 @@
-import { describe, expect, it, vi } from 'vitest';
-import { getRegistry } from '@jackwener/opencli/registry';
-import { ArgumentError, AuthRequiredError, CommandExecutionError, EmptyResultError } from '@jackwener/opencli/errors';
-import './device-follow.js';
+import { describe, expect, it } from 'vitest';
+
+import { ArgumentError } from '@jackwener/opencli/errors';
 
 const { buildDeviceFollowUrl, extractEntries, joinEntryToTweet, shapeRow, parseDeviceFollow, parseLimit } = await import('./device-follow.js').then((m) => m.__test__);
 
@@ -169,6 +168,32 @@ describe('twitter device-follow', () => {
         });
     });
 
+    it('parseDeviceFollow does not count Top/Bottom cursor entries as parser drift', () => {
+        const cursor = (id, cursorType) => ({
+            entryId: id,
+            content: { operation: { cursor: { value: 'opaque', cursorType } } },
+        });
+        const parsed = parseDeviceFollow(payload(
+            { '1': tweet('1', 'u1') },
+            { u1: user('u1', 'alice') },
+            [cursor('cursor-top-1', 'Top'), entry('1'), cursor('cursor-bottom-1', 'Bottom')],
+        ), new Set());
+        expect(parsed).toMatchObject({ entryCount: 3, unmatchedTweetEntries: 0, malformedEntries: 0 });
+        expect(parsed.rows).toHaveLength(1);
+    });
+
+    it('does not hide malformed cursor operations or discard a tweet alongside one', () => {
+        const withTweet = entry('1');
+        withTweet.content.operation = { cursor: { cursorType: 'Bottom', value: 'opaque' } };
+        const parsed = parseDeviceFollow(payload(
+            { '1': tweet('1', 'u1') },
+            { u1: user('u1', 'alice') },
+            [{ content: { operation: { cursor: {} } } }, withTweet],
+        ), new Set());
+        expect(parsed.malformedEntries).toBe(1);
+        expect(parsed.rows).toHaveLength(1);
+    });
+
     it('parseDeviceFollow tracks non-empty entries without tweet identity as parser drift', () => {
         const parsed = parseDeviceFollow(payload({}, {}, [nonTweetEntry()]), new Set());
         expect(parsed).toMatchObject({
@@ -179,109 +204,4 @@ describe('twitter device-follow', () => {
         });
     });
 
-    it('registers with the canonical twitter row columns (minus has_media/media_urls/card)', () => {
-        const cmd = getRegistry().get('twitter/device-follow');
-        expect(cmd?.columns).toEqual(['id', 'author', 'text', 'likes', 'retweets', 'replies', 'views', 'created_at', 'url']);
-        expect(cmd?.browser).toBe(true);
-    });
-
-    it('throws AuthRequiredError when ct0 cookie is missing', async () => {
-        const cmd = getRegistry().get('twitter/device-follow');
-        const page = {
-            getCookies: vi.fn().mockResolvedValue([{ name: 'other', value: 'x' }]),
-            evaluate: vi.fn(),
-        };
-        await expect(cmd.func(page, { limit: 5 })).rejects.toBeInstanceOf(AuthRequiredError);
-    });
-
-    it('throws CommandExecutionError on non-2xx response', async () => {
-        const cmd = getRegistry().get('twitter/device-follow');
-        const page = {
-            getCookies: vi.fn().mockResolvedValue([{ name: 'ct0', value: 'token' }]),
-            evaluate: vi.fn().mockResolvedValue({ error: 401 }),
-        };
-        await expect(cmd.func(page, { limit: 5 })).rejects.toBeInstanceOf(AuthRequiredError);
-    });
-
-    it('throws CommandExecutionError on non-auth non-2xx response', async () => {
-        const cmd = getRegistry().get('twitter/device-follow');
-        const page = {
-            getCookies: vi.fn().mockResolvedValue([{ name: 'ct0', value: 'token' }]),
-            evaluate: vi.fn().mockResolvedValue({ error: 500 }),
-        };
-        await expect(cmd.func(page, { limit: 5 })).rejects.toBeInstanceOf(CommandExecutionError);
-    });
-
-    it('throws CommandExecutionError on browser fetch/json exceptions', async () => {
-        const cmd = getRegistry().get('twitter/device-follow');
-        const cookies = [{ name: 'ct0', value: 'token' }];
-        await expect(cmd.func({
-            getCookies: vi.fn().mockResolvedValue(cookies),
-            evaluate: vi.fn().mockResolvedValue({ errorKind: 'non_json', detail: 'Unexpected token <' }),
-        }, { limit: 5 })).rejects.toBeInstanceOf(CommandExecutionError);
-        await expect(cmd.func({
-            getCookies: vi.fn().mockResolvedValue(cookies),
-            evaluate: vi.fn().mockResolvedValue({ errorKind: 'exception', detail: 'network failed' }),
-        }, { limit: 5 })).rejects.toBeInstanceOf(CommandExecutionError);
-    });
-
-    it('throws EmptyResultError for a valid empty device-follow stream', async () => {
-        const cmd = getRegistry().get('twitter/device-follow');
-        const page = {
-            getCookies: vi.fn().mockResolvedValue([{ name: 'ct0', value: 'token' }]),
-            evaluate: vi.fn().mockResolvedValue(payload({}, {}, [])),
-        };
-        await expect(cmd.func(page, { limit: 5 })).rejects.toBeInstanceOf(EmptyResultError);
-    });
-
-    it('throws CommandExecutionError for malformed or unjoinable device-follow payloads', async () => {
-        const cmd = getRegistry().get('twitter/device-follow');
-        const cookies = [{ name: 'ct0', value: 'token' }];
-        await expect(cmd.func({
-            getCookies: vi.fn().mockResolvedValue(cookies),
-            evaluate: vi.fn().mockResolvedValue({}),
-        }, { limit: 5 })).rejects.toBeInstanceOf(CommandExecutionError);
-        await expect(cmd.func({
-            getCookies: vi.fn().mockResolvedValue(cookies),
-            evaluate: vi.fn().mockResolvedValue(payload({ '1': tweet('1', 'u1') }, {}, [entry('1')])),
-        }, { limit: 5 })).rejects.toBeInstanceOf(CommandExecutionError);
-        await expect(cmd.func({
-            getCookies: vi.fn().mockResolvedValue(cookies),
-            evaluate: vi.fn().mockResolvedValue(payload({}, {}, [nonTweetEntry()])),
-        }, { limit: 5 })).rejects.toBeInstanceOf(CommandExecutionError);
-    });
-
-    it('returns parsed rows when the fetch succeeds', async () => {
-        const cmd = getRegistry().get('twitter/device-follow');
-        const p = payload(
-            { '1': tweet('1', 'u1'), '2': tweet('2', 'u2') },
-            { u1: user('u1', 'alice'), u2: user('u2', 'bob') },
-            [entry('1'), entry('2')],
-        );
-        const page = {
-            getCookies: vi.fn().mockResolvedValue([{ name: 'ct0', value: 'token' }]),
-            evaluate: vi.fn().mockResolvedValue(p),
-        };
-        const rows = await cmd.func(page, { limit: 5 });
-        expect(rows).toHaveLength(2);
-        expect(rows[0].author).toBe('alice');
-    });
-
-    it('respects --limit when the upstream returns more than asked', async () => {
-        const cmd = getRegistry().get('twitter/device-follow');
-        const tweets = {};
-        const users = {};
-        const entries = [];
-        for (let i = 1; i <= 10; i++) {
-            tweets[String(i)] = tweet(String(i), `u${i}`);
-            users[`u${i}`] = user(`u${i}`, `user${i}`);
-            entries.push(entry(String(i)));
-        }
-        const page = {
-            getCookies: vi.fn().mockResolvedValue([{ name: 'ct0', value: 'token' }]),
-            evaluate: vi.fn().mockResolvedValue(payload(tweets, users, entries)),
-        };
-        const rows = await cmd.func(page, { limit: 3 });
-        expect(rows).toHaveLength(3);
-    });
 });

@@ -1,5 +1,6 @@
+import { MODEL_ID, THINKING_LEVELS } from './model-picker.js';
 import { cli, Strategy } from '@jackwener/opencli/registry';
-import { ArgumentError, CommandExecutionError } from '@jackwener/opencli/errors';
+import { ArgumentError, CommandExecutionError, TimeoutError } from '@jackwener/opencli/errors';
 import {
   GEMINI_DOMAIN,
   ensureGeminiPage,
@@ -19,7 +20,6 @@ function normalizeBooleanFlag(value) {
     const normalized = String(value ?? '').trim().toLowerCase();
     return normalized === 'true' || normalized === '1' || normalized === 'yes' || normalized === 'on';
 }
-const NO_RESPONSE_PREFIX = '[NO RESPONSE]';
 
 /**
  * Validate a --model value for gemini ask.
@@ -53,8 +53,9 @@ function validateAskModelValue(value) {
             'Use "opencli gemini models" to list available values.'
         );
     }
+    if (MODEL_ID.test(value)) return;
     // Reject short aliases like "pro", "flash", "flash-lite" that lack a version number.
-    if (!/\d+\.\d+/.test(value)) {
+    if (!/\d+/.test(value)) {
         throw new ArgumentError(
             '--model "' + value + '" is not accepted. ' +
             'Short aliases like "pro", "flash", or "flash-lite" are not supported. ' +
@@ -62,14 +63,11 @@ function validateAskModelValue(value) {
             'Use "opencli gemini models" to list available values.'
         );
     }
-    // Must match canonical format: X.Y-variant
-    if (!/^\d+\.\d+-[a-z][a-z-]*$/.test(value)) {
-        throw new ArgumentError(
-            '--model "' + value + '" is not a valid canonical model id. ' +
-            'Expected format: version-variant (e.g. "2.5-flash", "3.1-pro"). ' +
-            'Use "opencli gemini models" to list available values.'
-        );
-    }
+    throw new ArgumentError(
+        '--model "' + value + '" is not a valid canonical model id. ' +
+        'Expected format: version-variant (e.g. "2.5-flash", "3.1-pro"). ' +
+        'Use "opencli gemini models" to list available values.'
+    );
 }
 
 export const __test__ = {
@@ -92,7 +90,7 @@ export const askCommand = cli({
         { name: 'model', type: 'string', required: false, help: 'Gemini model to use (e.g. "2.5-flash"). Use "opencli gemini models" to list available values.' },
         { name: 'timeout', type: 'int', required: false, help: 'Max seconds to wait (default: 60)', default: 60 },
         { name: 'new', required: false, help: 'Start a new chat first (true/false, default: false)', default: 'false' },
-        { name: 'thinking', required: false, help: 'Thinking level: standard or extended (omitted = leave unchanged)', default: null },
+        { name: 'thinking', required: false, help: 'Thinking level: low, medium, high, standard or extended (omitted = leave unchanged)', default: null },
     ],
     columns: ['response'],
     func: async (page, kwargs) => {
@@ -120,9 +118,9 @@ export const askCommand = cli({
         if (hasThinking) {
             const thinkingRaw = String(kwargs.thinking ?? '').trim();
             const thinkingValue = thinkingRaw.toLowerCase();
-            if (thinkingValue !== 'standard' && thinkingValue !== 'extended') {
+            if (!Object.hasOwn(THINKING_LEVELS, thinkingValue)) {
                 throw new ArgumentError(
-                    `--thinking must be 'standard' or 'extended', got '${thinkingRaw}'`,
+                    `--thinking must be 'low', 'medium', 'high', 'standard' or 'extended', got '${thinkingRaw}'`,
                     'Run `opencli gemini models` to see available thinking levels.',
                 );
             }
@@ -262,12 +260,14 @@ export const askCommand = cli({
         const submissionStartedAt = Date.now();
         const submitted = await waitForGeminiSubmission(page, before, timeout);
         if (!submitted) {
-            return [{ response: `💬 ${NO_RESPONSE_PREFIX} No Gemini response within ${timeout}s.` }];
+            throw new TimeoutError('Gemini reply', timeout,
+                'Your message may already be submitted. Check "opencli gemini read" before sending again. For future requests, use --timeout 120.');
         }
         const remainingTimeoutSeconds = Math.max(0, timeout - Math.ceil((Date.now() - submissionStartedAt) / 1000));
         const response = await waitForGeminiResponse(page, submitted, prompt, remainingTimeoutSeconds);
         if (!response) {
-            return [{ response: `💬 ${NO_RESPONSE_PREFIX} No Gemini response within ${timeout}s.` }];
+            throw new TimeoutError('Gemini reply', timeout,
+                'Your message may already be submitted. Check "opencli gemini read" before sending again. For future requests, use --timeout 120.');
         }
         return [{ response: `💬 ${response}` }];
     },

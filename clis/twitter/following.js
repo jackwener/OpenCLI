@@ -1,6 +1,6 @@
 import { cli, Strategy } from '@jackwener/opencli/registry';
 import { ArgumentError, AuthRequiredError, CommandExecutionError, EmptyResultError } from '@jackwener/opencli/errors';
-import { looksLikePrivateTwitterTimeline, normalizeTwitterScreenName, resolveTwitterQueryId, sanitizeQueryId, unwrapBrowserResult, describeTwitterApiError } from './shared.js';
+import { buildUserByScreenNameQueryUrl, looksLikePrivateTwitterTimeline, normalizeTwitterScreenName, resolveLoggedInTwitterUser, resolveTwitterQueryId, sanitizeQueryId, unwrapBrowserResult, describeTwitterApiError } from './shared.js';
 import { TWITTER_BEARER_TOKEN } from './utils.js';
 
 const FOLLOWING_QUERY_ID = 'F42cDX8PDFxkbjjq6JrM2w';
@@ -64,27 +64,6 @@ function buildFollowingUrl(queryId, userId, count, cursor) {
         + `&features=${encodeURIComponent(JSON.stringify(FEATURES))}`;
 }
 
-function buildUserByScreenNameUrl(queryId, screenName) {
-    const vars = JSON.stringify({ screen_name: screenName, withSafetyModeUserFields: true });
-    const feats = JSON.stringify({
-        hidden_profile_subscriptions_enabled: true,
-        rweb_tipjar_consumption_enabled: true,
-        responsive_web_graphql_exclude_directive_enabled: true,
-        verified_phone_label_enabled: false,
-        subscriptions_verification_info_is_identity_verified_enabled: true,
-        subscriptions_verification_info_verified_since_enabled: true,
-        highlights_tweets_tab_ui_enabled: true,
-        responsive_web_twitter_article_notes_tab_enabled: true,
-        subscriptions_feature_can_gift_premium: true,
-        creator_subscriptions_tweet_preview_api_enabled: true,
-        responsive_web_graphql_skip_user_profile_image_extensions_enabled: false,
-        responsive_web_graphql_timeline_navigation_enabled: true,
-    });
-    return `/i/api/graphql/${queryId}/UserByScreenName`
-        + `?variables=${encodeURIComponent(vars)}`
-        + `&features=${encodeURIComponent(feats)}`;
-}
-
 function extractUser(result) {
     if (!result || result.__typename !== 'User')
         return null;
@@ -98,7 +77,11 @@ function extractUser(result) {
         screen_name: screenName,
         name: core.name || legacy.name || '',
         bio: legacy.description || result.profile_bio?.description || '',
-        followers: legacy.followers_count || legacy.normal_followers_count || 0,
+        followers: result.relationship_counts?.followers
+            ?? legacy.followers_count
+            ?? legacy.normal_followers_count
+            ?? 0,
+        verified: Boolean(result.is_blue_verified || legacy.verified),
     };
 }
 
@@ -154,7 +137,7 @@ cli({
         },
         { name: 'limit', type: 'int', default: 50, help: 'Maximum number of following rows to return (default 50). Must be a positive integer.' },
     ],
-    columns: ['screen_name', 'name', 'bio', 'followers'],
+    columns: ['screen_name', 'name', 'bio', 'followers', 'verified'],
     func: async (page, kwargs) => {
         const limit = kwargs.limit === undefined || kwargs.limit === null ? 50 : Number(kwargs.limit);
         if (!Number.isInteger(limit) || limit <= 0) {
@@ -172,25 +155,7 @@ cli({
             throw new AuthRequiredError('x.com', 'Not logged into x.com (no ct0 cookie)');
 
         if (!targetUser) {
-            // Force a navigation to the home surface so the AppTabBar sidebar
-            // is rendered; the framework pre-nav lands on bare x.com which
-            // does not always expose AppTabBar_Profile_Link.
-            await page.goto('https://x.com/home');
-            await page.wait({ selector: '[data-testid="primaryColumn"]' });
-            // Bridge wraps primitive page.evaluate returns as { session, data:<value> };
-            // unwrap so the href string is usable downstream.
-            // NOTE: the function-literal form `() => ...` silently drops
-            // primitive return values through the bridge — only the template
-            // string form preserves the `data` field.
-            const href = unwrapBrowserResult(await page.evaluate(`() => {
-        const link = document.querySelector('a[data-testid="AppTabBar_Profile_Link"]');
-        return link ? link.getAttribute('href') : null;
-      }`));
-            if (!href || typeof href !== 'string')
-                throw new AuthRequiredError('x.com', 'Could not detect logged-in user. Are you logged in?');
-            targetUser = normalizeScreenName(href);
-            if (!targetUser)
-                throw new AuthRequiredError('x.com', 'Could not detect logged-in user. Are you logged in?');
+            targetUser = (await resolveLoggedInTwitterUser(page)).screenName;
         }
         if (!targetUser) {
             throw new ArgumentError('twitter following user cannot be empty', 'Example: opencli twitter following @elonmusk --limit 200');
@@ -211,7 +176,7 @@ cli({
             if (!resp.ok) return { error: resp.status };
             const d = await resp.json();
             return { userId: d.data?.user?.result?.rest_id || null };
-        }, buildUserByScreenNameUrl(userByScreenNameQueryId, targetUser), headers));
+        }, buildUserByScreenNameQueryUrl(userByScreenNameQueryId, targetUser), headers));
         if (userLookup?.error === 401 || userLookup?.error === 403) {
             throw new AuthRequiredError('x.com', `Twitter user lookup failed (HTTP ${userLookup.error})`);
         }
@@ -224,10 +189,11 @@ cli({
 
         const allUsers = [];
         const seen = new Set();
+        const seenCursors = new Set();
         let cursor = null;
         let lastRawResponse = null;
 
-        // Runaway guard only; --limit and cursor exhaustion control normal pagination.
+        // Runaway guard only; --limit, empty pages, and cursor exhaustion control normal pagination.
         for (let i = 0; i < MAX_PAGINATION_PAGES && allUsers.length < limit; i++) {
             const fetchCount = Math.min(50, limit - allUsers.length + 10);
             const apiUrl = buildFollowingUrl(followingQueryId, userId, fetchCount, cursor);
@@ -241,6 +207,7 @@ cli({
                 throw new CommandExecutionError(describeTwitterApiError('Following', data.error));
             }
             lastRawResponse = data;
+            const beforeCount = allUsers.length;
             const { users, nextCursor } = parseFollowing(data);
             for (const u of users) {
                 if (!seen.has(u.screen_name)) {
@@ -248,8 +215,9 @@ cli({
                     allUsers.push(u);
                 }
             }
-            if (!nextCursor || nextCursor === cursor)
+            if (allUsers.length === beforeCount || !nextCursor || nextCursor === cursor || seenCursors.has(nextCursor))
                 break;
+            seenCursors.add(nextCursor);
             cursor = nextCursor;
         }
 
@@ -267,7 +235,6 @@ cli({
 export const __test__ = {
     sanitizeQueryId,
     buildFollowingUrl,
-    buildUserByScreenNameUrl,
     extractUser,
     normalizeScreenName,
     parseFollowing,

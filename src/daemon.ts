@@ -17,12 +17,13 @@
  * Lifecycle:
  *   - Auto-spawned by opencli on first browser command
  *   - Persistent — stays alive until explicit shutdown, SIGTERM, or uninstall
- *   - Listens on localhost:19825
+ *   - Listens on 127.0.0.1:19825 (plus [::1]:19825 for legacy `localhost` clients)
  */
 
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import { createServer as createNetServer } from 'node:net';
 import { WebSocketServer, WebSocket, type RawData } from 'ws';
-import { DEFAULT_DAEMON_PORT, isIgnorableDaemonPortEnv, unsupportedDaemonPortEnvMessage } from './constants.js';
+import { DAEMON_HOST, DEFAULT_DAEMON_PORT, isIgnorableDaemonPortEnv, unsupportedDaemonPortEnvMessage } from './constants.js';
 import { EXIT_CODES } from './errors.js';
 import { log } from './logger.js';
 import { PKG_VERSION } from './version.js';
@@ -37,11 +38,14 @@ import {
   resolveProfileRoute,
 } from './daemon-utils.js';
 import {
+  SESSION_LEASE_TTL_MS,
   SessionLeaseRegistry,
   buildSessionBusyFailure,
   getSessionLeaseKey,
   isSessionLeaseCommand,
+  parsePidFromCommandId,
 } from './session-lease.js';
+import { SLOT_WAIT_DEFAULT_MS, SiteSlotScheduler, SlotAdmission, parseSlotPolicy, validSlotWaitMs } from './site-slots.js';
 
 const PORT = DEFAULT_DAEMON_PORT;
 if (!isIgnorableDaemonPortEnv(process.env.OPENCLI_DAEMON_PORT)) {
@@ -83,6 +87,7 @@ type PendingEntry = {
    */
   leaseKey?: string;
   runId?: string;
+  activityKey?: string;
 };
 const pending = new Map<string, PendingEntry>();
 
@@ -91,6 +96,52 @@ const pending = new Map<string, PendingEntry>();
 // Chrome tab as a still-running command. Stale leases self-expire (see
 // session-lease.ts).
 const sessionLeases = new SessionLeaseRegistry();
+type TrackedSessionClient = {
+  pid: number | null;
+  command: string;
+  lastActivityAt: number;
+};
+const SESSION_ACTIVITY_TTL_MS = 24 * 60 * 60 * 1000;
+const MAX_SESSION_ACTIVITY_ENTRIES = 500;
+const sessionActivity = new Map<string, TrackedSessionClient>();
+
+function recordSessionActivity(key: string, entry: TrackedSessionClient): void {
+  // Refresh insertion order so eviction always drops the oldest idle entries.
+  sessionActivity.delete(key);
+  sessionActivity.set(key, entry);
+  if (sessionActivity.size <= MAX_SESSION_ACTIVITY_ENTRIES) return;
+  for (const [k, tracked] of sessionActivity) {
+    if (entry.lastActivityAt - tracked.lastActivityAt > SESSION_ACTIVITY_TTL_MS || sessionActivity.size > MAX_SESSION_ACTIVITY_ENTRIES) {
+      sessionActivity.delete(k);
+    }
+    if (sessionActivity.size <= MAX_SESSION_ACTIVITY_ENTRIES) break;
+  }
+}
+
+function listSessionActivity(now: number) {
+  const out: Array<{ key: string; pid: number | null; command: string; lastActivityAt: number; inFlight: boolean }> = [];
+  for (const [key, tracked] of sessionActivity) {
+    if (now - tracked.lastActivityAt > SESSION_ACTIVITY_TTL_MS) {
+      sessionActivity.delete(key);
+      continue;
+    }
+    const inFlight = [...pending.values()].some((entry) => entry.activityKey === key);
+    out.push({ key, ...tracked, inFlight });
+  }
+  return out;
+}
+
+// Per-(contextId, site) slot pools with a cancellable admission queue
+// (site-slots.ts). A queued slot-acquire is an open HTTP request.
+const slotAdmission = new SlotAdmission({
+  scheduler: new SiteSlotScheduler({ ttlMs: SESSION_LEASE_TTL_MS }),
+  routeFailure: (contextId) => {
+    const route = resolveExtensionConnection(contextId, undefined);
+    return route.connection ? null : { errorCode: route.errorCode, error: route.error };
+  },
+  hasPendingWork: (runId) => runHasPendingWork(runId),
+  log: (msg) => pushLog({ level: 'info', msg, ts: Date.now() }),
+});
 
 /** A TTL-stale lease holder with a command still in flight is alive, not dead. */
 function runHasPendingWork(runId: string): boolean {
@@ -106,6 +157,7 @@ function settlePending(id: string, entry: PendingEntry, outcome: { data?: unknow
   // A settling command is proof of holder liveness — restart the TTL clock so
   // an exec that outlived the TTL hands over to normal heartbeats seamlessly.
   if (entry.leaseKey && entry.runId) sessionLeases.heartbeat(entry.leaseKey, entry.runId, Date.now());
+  if (entry.runId) slotAdmission.onWorkSettled(entry.runId);
   for (const settler of entry.settlers) {
     if (outcome.error) settler.reject(outcome.error);
     else settler.resolve(outcome.data);
@@ -294,7 +346,8 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     const mem = process.memoryUsage();
     const params = new URL(url, `http://localhost:${PORT}`).searchParams;
     const requestedContextId = params.get('contextId')?.trim() || undefined;
-    const route = resolveExtensionConnection(requestedContextId);
+    const preferredContextId = params.get('preferredContextId')?.trim() || undefined;
+    const route = resolveExtensionConnection(requestedContextId, preferredContextId);
     const profiles = activeProfiles().map((profile) => ({
       contextId: profile.contextId,
       extensionConnected: true,
@@ -317,6 +370,8 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       profiles,
       pending: pending.size,
       sessionLeases: sessionLeases.list(Date.now(), runHasPendingWork),
+      sessionActivity: listSessionActivity(Date.now()),
+      siteSlots: slotAdmission.list(),
       commandResultUnknown: commandResultUnknownCount,
       memoryMB: Math.round(mem.rss / 1024 / 1024 * 10) / 10,
       port: PORT,
@@ -359,7 +414,10 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       // runIds are globally unique, and re-resolving the profile route here
       // could fail (the profile may have disconnected since acquire).
       if (body.action === 'lease-release') {
-        if (typeof body.runId === 'string') sessionLeases.releaseByRunId(body.runId);
+        if (typeof body.runId === 'string') {
+          sessionLeases.releaseByRunId(body.runId);
+          slotAdmission.release(body.runId);
+        }
         jsonResponse(res, 200, { id: body.id, ok: true });
         return;
       }
@@ -376,6 +434,40 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
           error: route.error,
           ...(route.errorHint ? { errorHint: route.errorHint } : {}),
         });
+        return;
+      }
+
+      // ─── Site slot pool: admission ───────────────────────────────────
+      // Daemon-local. Runs after profile routing (pools are per profile) and
+      // before anything is dispatched. The request stays open while the run
+      // is queued; a client that goes away is dequeued (site-slots.ts).
+      if (body.action === 'slot-acquire') {
+        const policy = parseSlotPolicy(body);
+        if (typeof body.site !== 'string' || !body.site || typeof body.runId !== 'string' || !body.runId || !policy || (body.waitMs !== undefined && !validSlotWaitMs(body.waitMs))) {
+          jsonResponse(res, 400, { id: body.id, ok: false, error: 'slot-acquire needs site, runId, poolSize' });
+          return;
+        }
+        let replied = false;
+        const cancel = slotAdmission.acquire({
+          contextId: route.connection.contextId,
+          site: body.site,
+          runId: body.runId,
+          policy,
+          waitMs: body.waitMs === undefined ? SLOT_WAIT_DEFAULT_MS : body.waitMs as number,
+          reply: ({ status, body: payload }) => {
+            replied = true;
+            jsonResponse(res, status, { id: body.id, ...payload });
+          },
+        });
+        res.on('close', () => { if (!replied) cancel(); });
+        return;
+      }
+
+      // Slot ownership: a holder's command refreshes its slot; a run that lost
+      // its slot can no longer drive that tab.
+      const slotRejection = slotAdmission.admitCommand({ contextId: route.connection.contextId, session: body.session, runId: body.runId });
+      if (slotRejection) {
+        jsonResponse(res, slotRejection.status, { id: body.id, ...slotRejection.body });
         return;
       }
 
@@ -435,6 +527,32 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
         return;
       }
 
+      let activityKey: string | undefined;
+      if (
+        body.action !== 'sessions' &&
+        typeof body.session === 'string' &&
+        body.session.trim().length > 0
+      ) {
+        const surface = body.surface === 'adapter' ? 'adapter' : 'browser';
+        activityKey = getSessionLeaseKey(route.connection!.contextId, surface, body.session.trim());
+        if (body.action === 'close-window' || body.action === 'close-owned-tab') {
+          sessionActivity.delete(activityKey);
+          activityKey = undefined;
+        } else {
+          const clientId = typeof body.runId === 'string' && body.runId
+            ? body.runId
+            : (typeof body.id === 'string' ? body.id : '');
+          const commandLabel = typeof body.command === 'string' && body.command
+            ? body.command
+            : (typeof body.action === 'string' ? body.action : 'unknown');
+          recordSessionActivity(activityKey, {
+            pid: clientId ? parsePidFromCommandId(clientId) : null,
+            command: commandLabel,
+            lastActivityAt: Date.now(),
+          });
+        }
+      }
+
       const result = await new Promise<unknown>((resolve, reject) => {
         const timer = setTimeout(() => {
           const entry = pending.get(body.id);
@@ -453,6 +571,9 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
           settlers: [{ resolve, reject }],
           timer,
           ...(leaseKey && leaseRunId ? { leaseKey, runId: leaseRunId } : {}),
+          // Slot holders (reads included) stay alive while an exec is in flight.
+          ...(!leaseKey && typeof body.runId === 'string' && body.runId ? { runId: body.runId } : {}),
+          ...(activityKey ? { activityKey } : {}),
         };
         pending.set(body.id, entry);
         const failBeforeDispatch = (err: unknown) => {
@@ -589,8 +710,24 @@ wss.on('connection', (ws: WebSocket) => {
 
 // ─── Start ───────────────────────────────────────────────────────────
 
-httpServer.listen(PORT, '127.0.0.1', () => {
-  log.info(`[daemon] Listening on http://127.0.0.1:${PORT}`);
+// Browser Bridge extensions up to 1.0.26 dial `ws://localhost`, which
+// IPv6-preferring hosts resolve to ::1 first (#2690). Accept the IPv6 loopback
+// too and hand its sockets to the same HTTP server, so routing, the WebSocket
+// upgrade and the security checks stay single-sourced. Strictly `::1`, never
+// `::` (that would listen on every interface). Best effort: a host without
+// IPv6, or a foreign listener on [::1]:PORT, must not take the daemon down.
+const ipv6LoopbackServer = createNetServer((socket) => httpServer.emit('connection', socket));
+ipv6LoopbackServer.on('error', (err: NodeJS.ErrnoException) => {
+  log.warn(`[daemon] Not listening on [::1]:${PORT} (${err.code ?? err.message}); IPv4 loopback only.`);
+});
+
+httpServer.listen(PORT, DAEMON_HOST, () => {
+  log.info(`[daemon] Listening on http://${DAEMON_HOST}:${PORT}`);
+  // Only after the authoritative IPv4 bind succeeded: if another daemon owns
+  // the port, the EADDRINUSE handler below exits before touching ::1.
+  ipv6LoopbackServer.listen(PORT, '::1', () => {
+    log.info(`[daemon] Also listening on http://[::1]:${PORT}`);
+  });
 });
 
 httpServer.on('error', (err: NodeJS.ErrnoException) => {
@@ -625,6 +762,7 @@ function shutdown(): void {
   }
   pending.clear();
   for (const profile of extensionProfiles.values()) profile.ws.close();
+  if (ipv6LoopbackServer.listening) ipv6LoopbackServer.close();
   // Let the rejection responses flush before exiting — a synchronous
   // process.exit() would kill the queued microtasks that write them.
   httpServer.close(() => process.exit(EXIT_CODES.SUCCESS));

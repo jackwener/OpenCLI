@@ -1,6 +1,6 @@
 import { AuthRequiredError } from '@jackwener/opencli/errors';
 import { registerSiteAuthCommands } from '../_shared/site-auth.js';
-import { normalizeTwitterScreenName, unwrapBrowserResult } from './shared.js';
+import { resolveLoggedInTwitterUser } from './shared.js';
 
 async function hasTwitterSessionCookies(page) {
   const cookies = await page.getCookies({ url: 'https://x.com' });
@@ -8,21 +8,20 @@ async function hasTwitterSessionCookies(page) {
   return names.has('auth_token') && names.has('ct0');
 }
 
+/**
+ * Identity comes from the `twid` session cookie plus a UserByRestId lookup
+ * (see resolveLoggedInTwitterUser) rather than the sidebar profile link: the
+ * link lagged behind account switches (#2252) and is not rendered by every
+ * X web client variant (#2770).
+ */
 async function verifyTwitterIdentity(page) {
   if (!await hasTwitterSessionCookies(page)) {
     throw new AuthRequiredError('x.com', 'Twitter/X auth cookies are missing');
   }
+  // The viewer lookup is a same-origin fetch, so the tab must sit on x.com.
   await page.goto('https://x.com/home');
-  await page.wait(1);
-  const href = unwrapBrowserResult(await page.evaluate(`() => {
-    const link = document.querySelector('a[data-testid="AppTabBar_Profile_Link"]');
-    return link ? link.getAttribute('href') : null;
-  }`));
-  const username = normalizeTwitterScreenName(typeof href === 'string' ? href : '');
-  if (!username) {
-    throw new AuthRequiredError('x.com', 'Could not detect the logged-in Twitter/X profile link');
-  }
-  return { username, url: `https://x.com/${username}` };
+  const { screenName } = await resolveLoggedInTwitterUser(page);
+  return { username: screenName, url: `https://x.com/${screenName}` };
 }
 
 registerSiteAuthCommands({
