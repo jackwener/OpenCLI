@@ -346,6 +346,9 @@ export const translations = {
     clearSearchLabel: 'Clear search',
     daemonRestarted: 'Browser Bridge daemon restarted',
     feedbackOpenGithubHint: 'Opens a pre-filled GitHub Issue on jackwener/OpenCLI in your browser.',
+    feedbackBodyCopiedNotice: 'Feedback details copied to clipboard — paste them into the opened GitHub Issue.',
+    skillsStatusConflict: '{count} unmanaged conflict',
+    launchAtLoginSaveFailed: 'Could not update Launch at Login',
   },
   'zh-CN': {
     title: 'OpenCLIApp',
@@ -692,6 +695,9 @@ export const translations = {
     clearSearchLabel: '清除搜索',
     daemonRestarted: 'Browser Bridge daemon 已重启',
     feedbackOpenGithubHint: '将在浏览器中打开预填环境信息的 jackwener/OpenCLI GitHub Issue 页面。',
+    feedbackBodyCopiedNotice: '反馈内容较长，已自动复制到剪贴板，请在打开的 GitHub Issue 中直接粘贴。',
+    skillsStatusConflict: '{count} 个非托管冲突',
+    launchAtLoginSaveFailed: '无法更新开机自启动设置',
   },
 } as const;
 

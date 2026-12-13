@@ -17,7 +17,7 @@ import {
   Users,
 } from 'lucide-react';
 import { SiteLogo } from '@/components/shared/site-logo';
-import { Dialog, DialogContent } from '@/components/ui/dialog';
+import { Dialog, DialogContent, DialogTitle } from '@/components/ui/dialog';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { cn } from '@/lib/cn';
 import type { TranslationKey } from '@/lib/i18n';
@@ -240,7 +240,7 @@ export function CommandPaletteDialog({
     }
     // Search across ALL OpenCLI commands before slicing so none are dropped.
     for (const cmd of commands) {
-      const hay = `${cmd.site} ${cmd.name} ${cmd.domain ?? ''} ${cmd.description ?? ''}`.toLowerCase();
+      const hay = `opencli ${cmd.site} ${cmd.name} ${cmd.domain ?? ''} ${cmd.description ?? ''}`.toLowerCase();
       if (tokens.every((tok) => hay.includes(tok))) {
         matches.push({
           id: `cmd:${cmd.site}/${cmd.name}`,
@@ -262,13 +262,35 @@ export function CommandPaletteDialog({
   }, [query]);
 
   useEffect(() => {
+    itemRefs.current.length = filtered.length;
+    setActiveIndex((prev) =>
+      filtered.length === 0 ? 0 : Math.min(prev, filtered.length - 1),
+    );
+  }, [filtered.length]);
+
+  useEffect(() => {
     itemRefs.current[activeIndex]?.scrollIntoView({ block: 'nearest' });
-  }, [activeIndex]);
+  }, [activeIndex, query]);
 
   function runItem(item: PaletteItem | undefined) {
     if (!item) return;
     onOpenChange(false);
     item.onSelect();
+  }
+
+  function handleKeyDown(e: React.KeyboardEvent) {
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      setActiveIndex((prev) => (filtered.length ? (prev + 1) % filtered.length : 0));
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      setActiveIndex((prev) =>
+        filtered.length ? (prev - 1 + filtered.length) % filtered.length : 0,
+      );
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      runItem(filtered[activeIndex]);
+    }
   }
 
   const groups: Array<{ key: PaletteItem['group']; label: string }> = [
@@ -281,27 +303,15 @@ export function CommandPaletteDialog({
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent
         showClose={false}
+        onKeyDown={handleKeyDown}
         className="top-[18%] translate-y-0 w-[min(92vw,560px)] p-0 overflow-hidden"
       >
-        <div className="flex items-center gap-2.5 border-b border-border/80 px-3.5 py-2.5">
+        <DialogTitle className="sr-only">{t('commandPaletteHint')}</DialogTitle>
+        <div className="flex shrink-0 items-center gap-2.5 border-b border-border/80 px-3.5 py-2.5">
           <Search className="size-4 shrink-0 text-muted-foreground" />
           <input
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'ArrowDown') {
-                e.preventDefault();
-                setActiveIndex((prev) => (filtered.length ? (prev + 1) % filtered.length : 0));
-              } else if (e.key === 'ArrowUp') {
-                e.preventDefault();
-                setActiveIndex((prev) =>
-                  filtered.length ? (prev - 1 + filtered.length) % filtered.length : 0,
-                );
-              } else if (e.key === 'Enter') {
-                e.preventDefault();
-                runItem(filtered[activeIndex]);
-              }
-            }}
             placeholder={t('commandPalettePlaceholder')}
             autoFocus
             className="w-full bg-transparent text-[13.5px] text-foreground placeholder:text-muted-foreground focus:outline-none"

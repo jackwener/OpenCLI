@@ -19,7 +19,7 @@ It is **not** a remote API and must not become one.
 - No remotely reachable network listener. Windows uses loopback TCP for app/shim IPC because Unix sockets are not the portable baseline there.
 - No browser-extension daemon protocol change.
 - No remote execution.
-- No per-frame bearer token.
+- No per-frame bearer token on macOS/Linux (Unix socket permissions are the trust boundary); Windows loopback TCP requires a per-launch CSPRNG `authToken` read from `%LOCALAPPDATA%\BrowserBridge\server-token`.
 - No replacement of OpenCLI core / adapters with Rust.
 
 ---
@@ -41,6 +41,7 @@ Windows loopback TCP:
 ```text
 tcp://127.0.0.1:19826..19835
 %LOCALAPPDATA%\BrowserBridge\server-port
+%LOCALAPPDATA%\BrowserBridge\server-token
 ```
 
 macOS directory requirements:
@@ -50,7 +51,7 @@ macOS directory requirements:
 - stale socket removed only after connect probe fails
 - no world-writable parent directory
 
-macOS trust comes from same-user file permissions. Windows binds only to loopback and stores port discovery in the current user's local app data directory. No bearer token.
+macOS trust comes from same-user file permissions. Windows binds only to loopback (`127.0.0.1`), writes the bound port to `%LOCALAPPDATA%\BrowserBridge\server-port`, generates a per-launch 256-bit CSPRNG token (`BCryptGenRandom`) persisted to `%LOCALAPPDATA%\BrowserBridge\server-token` before binding, and rejects any request lacking a matching `authToken` with `protocol.unauthorized`.
 
 ## Framing
 
@@ -97,6 +98,7 @@ Fields:
 - `target`: `app` or `core`
 - `method`: method name for `request` frames
 - `params`: method payload for `request` frames
+- `authToken`: required on Windows loopback TCP requests (64-char hex 256-bit CSPRNG token from `%LOCALAPPDATA%\BrowserBridge\server-token`); omitted on Unix domain sockets
 - `ok`: boolean for `response` frames
 - `result`: success payload
 - `error`: typed error payload for failed responses
@@ -161,6 +163,7 @@ Codes the server actually emits today:
 |---|---|
 | `protocol.unsupported_version` | `v` is not `1` |
 | `protocol.invalid_frame` | malformed JSON, frame > 16 MiB, or unknown envelope shape |
+| `protocol.unauthorized` | missing or invalid `authToken` on Windows loopback TCP |
 | `protocol.unknown_method` | `(target, method)` not handled |
 | `core.command_failed` | `serde_json::to_value` of the command response failed (rare) |
 
@@ -178,7 +181,7 @@ Same-user local IPC.
 - do not log full frame payloads by default
 - redact environment variables that look like credentials
 
-The managed shim does not carry a bearer token. Path + directory permissions are the security boundary.
+On macOS/Linux, socket path and `0700`/`0600` permissions are the trust boundary. On Windows, loopback binding is reinforced by a per-launch 256-bit CSPRNG auth token (`%LOCALAPPDATA%\BrowserBridge\server-token`) verified in constant time (fail-closed) before dispatching any command.
 
 ## Managed Shim Behavior
 
@@ -189,8 +192,8 @@ The managed `opencli` shim is installed at the platform expected path:
 
 Today:
 
-1. Resolve the app endpoint: Unix socket on macOS; loopback TCP port from `%LOCALAPPDATA%\BrowserBridge\server-port` on Windows.
-2. Open the endpoint; if absent, launch BrowserBridge and retry briefly.
+1. Resolve the app endpoint: Unix socket on macOS; loopback TCP port from `%LOCALAPPDATA%\BrowserBridge\server-port` and per-launch token from `%LOCALAPPDATA%\BrowserBridge\server-token` on Windows.
+2. Open the endpoint; if absent, launch OpenCLIApp and retry briefly (retrying once on `protocol.unauthorized` if the newly launched app rotated the token).
 3. Send one `core.command.run` request with argv / cwd / no timeout override. `stdin` is always empty so ordinary shim commands do not drain shell pipelines.
 4. Print stdout / stderr, exit with `exitCode`.
 

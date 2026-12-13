@@ -45,7 +45,9 @@ export function SidebarNav({
   hasUpdate: boolean;
   t: T;
 }) {
-  const isMac = (status?.environment.platform ?? 'macos') === 'macos';
+  const fallbackMac =
+    typeof navigator !== 'undefined' && /macintosh|mac os x/i.test(navigator.userAgent);
+  const isMac = status ? status.environment.platform === 'macos' : fallbackMac;
   const readiness = deriveReadiness(status, t);
   const inCapabilities = CAPABILITY_PAGES.includes(page);
 

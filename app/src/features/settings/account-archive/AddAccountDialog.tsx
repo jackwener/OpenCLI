@@ -24,6 +24,16 @@ const PRESETS: Array<{ label?: string; value: number }> = [
   { label: 'all', value: 10000 },
 ];
 
+function normalizeTwitterInput(raw: string): string {
+  return raw
+    .trim()
+    .replace(/^@+/, '')
+    .replace(/^https?:\/\/(?:www\.)?(?:x|twitter)\.com\//i, '')
+    .replace(/^\/+|\/+$/g, '')
+    .split('/')[0]
+    .toLowerCase();
+}
+
 export function AddAccountDialog({
   open,
   onOpenChange,
@@ -41,8 +51,9 @@ export function AddAccountDialog({
   const [limit, setLimit] = useState('200');
 
   async function submit() {
-    const cleaned = handle.trim().replace(/^@+/, '');
-    if (!/^[A-Za-z0-9_]{1,32}$/.test(cleaned)) {
+    if (syncing) return;
+    const cleaned = normalizeTwitterInput(handle);
+    if (!/^[a-z0-9_]{1,32}$/.test(cleaned)) {
       toast.warning(t('archiveAccountInvalid'));
       return;
     }

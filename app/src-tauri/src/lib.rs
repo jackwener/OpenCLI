@@ -112,6 +112,7 @@ static OPENCLI_COMMAND_RUN_COUNT: AtomicUsize = AtomicUsize::new(0);
 static BROWSER_BRIDGE_STATE: OnceLock<Mutex<BrowserBridgeStatus>> = OnceLock::new();
 static DAEMON_START_ERROR: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
+static UNINSTALL_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 // Atomic state machine for initial settings window reveal:
 // 0 = Idle, 1 = Pending (setup waiting for frontend_ready), 2 = Ready (frontend_ready arrived early), 3 = Shown.
 const SETTINGS_REVEAL_IDLE: u8 = 0;
@@ -126,9 +127,8 @@ static AUTH_REFRESH_IO_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static ATOMIC_WRITE_SEQ: AtomicU64 = AtomicU64::new(1);
 static ARCHIVE_SNAPSHOT_SEQ: AtomicU64 = AtomicU64::new(1);
 static SYSTEM_LOCALE_CACHE: OnceLock<String> = OnceLock::new();
-static ACCOUNT_ARCHIVE_MIGRATED: AtomicBool = AtomicBool::new(false);
-#[cfg(windows)]
-static WINDOWS_SERVER_TOKEN: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+static ACCOUNT_ARCHIVE_MIGRATION_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+const ACCOUNT_ARCHIVE_SCHEMA_VERSION: i64 = 1;
 static LIVE_CATALOG_CACHE: OnceLock<Mutex<Option<(String, Vec<OpenCliCommandManifestEntry>)>>> =
     OnceLock::new();
 static ACTIVE_SERVER_CONNECTIONS: AtomicUsize = AtomicUsize::new(0);
@@ -938,6 +938,23 @@ fn mark_shutting_down() {
     SHUTTING_DOWN.store(true, Ordering::Release);
 }
 
+fn is_uninstall_in_progress() -> bool {
+    UNINSTALL_IN_PROGRESS.load(Ordering::Acquire)
+}
+
+#[cfg(target_os = "macos")]
+fn set_uninstall_in_progress(active: bool) {
+    UNINSTALL_IN_PROGRESS.store(active, Ordering::Release);
+}
+
+fn cleanup_windows_control_files() {
+    #[cfg(windows)]
+    {
+        let _ = fs::remove_file(control_port_path());
+        let _ = fs::remove_file(control_token_path());
+    }
+}
+
 fn daemon_start_error_state() -> &'static Mutex<Option<String>> {
     DAEMON_START_ERROR.get_or_init(|| Mutex::new(None))
 }
@@ -997,7 +1014,6 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 fn verify_protocol_auth_token(provided: Option<&str>, expected: Option<&str>) -> bool {
     match (provided, expected) {
         (Some(p), Some(e)) if !e.is_empty() => constant_time_eq(p.as_bytes(), e.as_bytes()),
-        (_, None) => true,
         _ => false,
     }
 }
@@ -1127,7 +1143,7 @@ fn detect_system_locale_uncached() -> String {
         }
         let mut buf = [0u16; 85];
         let len = unsafe { GetUserDefaultLocaleName(buf.as_mut_ptr(), buf.len() as i32) };
-        if len > 1 {
+        if len > 1 && (len as usize) <= buf.len() {
             let locale = String::from_utf16_lossy(&buf[..(len as usize - 1)]);
             let trimmed = locale.trim();
             if !trimmed.is_empty() {
@@ -1187,14 +1203,10 @@ fn configure_child_process_group(command: &mut Command) -> &mut Command {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
-        // Put each spawned child into its own process group so timeout/cancel
+        // Put each spawned child into its own process group using safe stdlib
+        // `process_group(0)` (preserves `posix_spawn` on macOS) so timeout/cancel
         // can terminate the entire descendant tree (`kill(-pid, ...)`).
-        unsafe {
-            command.pre_exec(|| {
-                let _ = libc::setpgid(0, 0);
-                Ok(())
-            });
-        }
+        command.process_group(0);
     }
     command
 }
@@ -1202,6 +1214,9 @@ fn configure_child_process_group(command: &mut Command) -> &mut Command {
 fn kill_pid(pid: u32) {
     #[cfg(windows)]
     {
+        if pid == 0 {
+            return;
+        }
         let mut command = Command::new("taskkill");
         let _ = hide_windows_console(&mut command)
             .args(["/PID", &pid.to_string(), "/T", "/F"])
@@ -1210,6 +1225,10 @@ fn kill_pid(pid: u32) {
 
     #[cfg(unix)]
     {
+        // Guard against PID 0 (own process group), PID 1, or i32 overflow (-1 = all processes).
+        if pid <= 1 || pid > libc::pid_t::MAX as u32 {
+            return;
+        }
         let pgid = -(pid as libc::pid_t);
         unsafe {
             // Try killing the entire process group first, then fall back to direct PID.
@@ -1228,6 +1247,9 @@ fn force_kill_pid(pid: u32) {
 
     #[cfg(unix)]
     {
+        if pid <= 1 || pid > libc::pid_t::MAX as u32 {
+            return;
+        }
         let pgid = -(pid as libc::pid_t);
         unsafe {
             if libc::kill(pgid, libc::SIGKILL) != 0 {
@@ -1365,11 +1387,6 @@ fn read_control_token() -> Option<String> {
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-}
-
-#[cfg(windows)]
-fn windows_server_token_slot() -> &'static Mutex<Option<String>> {
-    WINDOWS_SERVER_TOKEN.get_or_init(|| Mutex::new(None))
 }
 
 #[cfg(windows)]
@@ -1574,71 +1591,109 @@ fn read_install_receipt() -> Option<InstallReceipt> {
     serde_json::from_str(&content).ok()
 }
 
-fn read_auth_refresh_config() -> AuthRefreshConfig {
+fn read_auth_refresh_config_unlocked() -> AuthRefreshConfig {
     fs::read_to_string(auth_refresh_config_path())
         .ok()
         .and_then(|content| serde_json::from_str::<AuthRefreshConfig>(&content).ok())
         .unwrap_or_default()
 }
 
-fn write_auth_refresh_config(config: &AuthRefreshConfig) -> Result<(), String> {
+fn read_auth_refresh_config() -> AuthRefreshConfig {
     let _guard = AUTH_REFRESH_IO_LOCK.get_or_init(|| Mutex::new(())).lock().ok();
+    read_auth_refresh_config_unlocked()
+}
+
+fn write_auth_refresh_config_unlocked(config: &AuthRefreshConfig) -> Result<(), String> {
     let payload = serde_json::to_vec_pretty(config).map_err(|e| e.to_string())?;
     atomic_write_bytes(&auth_refresh_config_path(), &payload)
 }
 
-fn read_auth_refresh_run_state() -> AuthRefreshRunState {
+fn update_auth_refresh_config<F>(mutate: F) -> Result<AuthRefreshConfig, String>
+where
+    F: FnOnce(&mut AuthRefreshConfig),
+{
+    let _guard = AUTH_REFRESH_IO_LOCK.get_or_init(|| Mutex::new(())).lock().ok();
+    let mut config = read_auth_refresh_config_unlocked();
+    mutate(&mut config);
+    write_auth_refresh_config_unlocked(&config)?;
+    Ok(config)
+}
+
+fn read_auth_refresh_run_state_unlocked() -> AuthRefreshRunState {
     fs::read_to_string(auth_refresh_run_state_path())
         .ok()
         .and_then(|content| serde_json::from_str::<AuthRefreshRunState>(&content).ok())
         .unwrap_or_default()
 }
 
-fn write_auth_refresh_run_state(state: &AuthRefreshRunState) -> Result<(), String> {
+fn read_auth_refresh_run_state() -> AuthRefreshRunState {
     let _guard = AUTH_REFRESH_IO_LOCK.get_or_init(|| Mutex::new(())).lock().ok();
+    read_auth_refresh_run_state_unlocked()
+}
+
+fn write_auth_refresh_run_state_unlocked(state: &AuthRefreshRunState) -> Result<(), String> {
     let payload = serde_json::to_vec_pretty(state).map_err(|e| e.to_string())?;
     atomic_write_bytes(&auth_refresh_run_state_path(), &payload)
 }
 
+fn update_auth_refresh_run_state<F>(mutate: F) -> Result<AuthRefreshRunState, String>
+where
+    F: FnOnce(&mut AuthRefreshRunState),
+{
+    let _guard = AUTH_REFRESH_IO_LOCK.get_or_init(|| Mutex::new(())).lock().ok();
+    let mut state = read_auth_refresh_run_state_unlocked();
+    mutate(&mut state);
+    write_auth_refresh_run_state_unlocked(&state)?;
+    Ok(state)
+}
+
 /// Safely decode a JSON array from OpenCLI `-f json` stdout, accepting either a
 /// raw JSON array `[...]` or the canonical wire envelope `{"ok":true,"data":[...]}`
-/// even when preceded by CLI preamble lines (e.g. `[INFO] ...`).
+/// even when preceded by CLI preamble lines (e.g. `[INFO] ...`) or followed by
+/// trailing text (e.g. `Update available [v2.0.0]`).
 fn extract_json_array_or_envelope<T: serde::de::DeserializeOwned>(stdout: &str) -> Option<Vec<T>> {
-    fn try_decode<T: serde::de::DeserializeOwned>(candidate: &str) -> Option<Vec<T>> {
-        if let Ok(direct) = serde_json::from_str::<Vec<T>>(candidate) {
-            return Some(direct);
-        }
-        if let Ok(value) = serde_json::from_str::<serde_json::Value>(candidate) {
-            if let Some(data) = value.get("data") {
-                if let Ok(items) = serde_json::from_value::<Vec<T>>(data.clone()) {
-                    return Some(items);
-                }
+    fn decode_value<T: serde::de::DeserializeOwned>(value: serde_json::Value) -> Option<Vec<T>> {
+        match value {
+            serde_json::Value::Array(_) => serde_json::from_value::<Vec<T>>(value).ok(),
+            serde_json::Value::Object(mut map) => {
+                let data = map.remove("data")?;
+                serde_json::from_value::<Vec<T>>(data).ok()
             }
+            _ => None,
         }
-        None
     }
 
     let trimmed = stdout.trim();
     if trimmed.is_empty() {
         return None;
     }
-    if let Some(decoded) = try_decode(trimmed) {
-        return Some(decoded);
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        if let Some(decoded) = decode_value(value) {
+            return Some(decoded);
+        }
     }
 
-    // Try candidate slices starting from the last `{` or `[` positions (handles preambles
-    // containing brackets like `[INFO] ...` without ever panicking on `start > end`).
-    let mut starts: Vec<usize> = trimmed
-        .match_indices(['{', '['])
-        .map(|(idx, _)| idx)
-        .collect();
-    starts.reverse();
-    for start in starts {
-        let opener = trimmed.as_bytes()[start];
-        let closer = if opener == b'{' { '}' } else { ']' };
-        if let Some(rel_end) = trimmed[start..].rfind(closer) {
-            let slice = &trimmed[start..=start + rel_end];
-            if let Some(decoded) = try_decode(slice) {
+    // Forward scan over line starts first, then inline `{`/`[` positions, using
+    // serde_json's streaming Deserializer so we parse the outermost top-level JSON
+    // value in O(N), ignore trailing non-JSON text, and never match nested sub-arrays
+    // (such as `"warnings":[]`) ahead of the outer envelope.
+    let mut line_starts = Vec::new();
+    let mut inline_starts = Vec::new();
+    for (idx, ch) in trimmed.char_indices() {
+        if ch != '{' && ch != '[' {
+            continue;
+        }
+        if idx == 0 || trimmed.as_bytes()[idx - 1] == b'\n' {
+            line_starts.push(idx);
+        } else {
+            inline_starts.push(idx);
+        }
+    }
+    for start in line_starts.into_iter().chain(inline_starts) {
+        let mut stream =
+            serde_json::Deserializer::from_str(&trimmed[start..]).into_iter::<serde_json::Value>();
+        if let Some(Ok(value)) = stream.next() {
+            if let Some(decoded) = decode_value(value) {
                 return Some(decoded);
             }
         }
@@ -1717,20 +1772,19 @@ fn read_logged_in_sites() -> Vec<AuthLoggedInSite> {
 
 fn auth_refresh_run_once_blocking() -> AuthRefreshRunState {
     let config = read_auth_refresh_config();
-    let mut state = read_auth_refresh_run_state();
     if !config.enabled {
-        return state;
+        return read_auth_refresh_run_state();
     }
 
     let started_secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs())
         .unwrap_or_default();
-    state.last_full_run = Some(timestamp_from_unix_secs(started_secs));
+    let started_ts = timestamp_from_unix_secs(started_secs);
 
     let response = auth_status_response(60_000);
     if response.exit_code != 0 {
-        state.last_full_run_summary = Some(format!(
+        let summary = format!(
             "auth status failed: {}",
             response
                 .stderr
@@ -1738,33 +1792,38 @@ fn auth_refresh_run_once_blocking() -> AuthRefreshRunState {
                 .lines()
                 .next()
                 .unwrap_or("unknown error")
-        ));
-        let _ = write_auth_refresh_run_state(&state);
-        return state;
+        );
+        return update_auth_refresh_run_state(|state| {
+            state.last_full_run = Some(started_ts.clone());
+            state.last_full_run_summary = Some(summary);
+        })
+        .unwrap_or_else(|_| read_auth_refresh_run_state());
     }
 
     let sites = parse_auth_status_sites(&response.stdout);
-    let mut touched = 0_u32;
-    for site in sites {
-        if config.per_site_enabled.get(&site.site) == Some(&false) {
-            continue;
+    update_auth_refresh_run_state(|state| {
+        state.last_full_run = Some(started_ts.clone());
+        let mut touched = 0_u32;
+        for site in sites {
+            if config.per_site_enabled.get(&site.site) == Some(&false) {
+                continue;
+            }
+            let message = site.identity.or(site.checked);
+            state.per_site.insert(
+                site.site,
+                AuthRefreshSiteEntry {
+                    last_attempt: Some(started_ts.clone()),
+                    last_touched: Some(started_ts.clone()),
+                    status: Some("refreshed".to_string()),
+                    message,
+                    consecutive_failures: 0,
+                },
+            );
+            touched += 1;
         }
-        let message = site.identity.or(site.checked);
-        state.per_site.insert(
-            site.site,
-            AuthRefreshSiteEntry {
-                last_attempt: state.last_full_run.clone(),
-                last_touched: state.last_full_run.clone(),
-                status: Some("refreshed".to_string()),
-                message,
-                consecutive_failures: 0,
-            },
-        );
-        touched += 1;
-    }
-    state.last_full_run_summary = Some(format!("{touched} refreshed"));
-    let _ = write_auth_refresh_run_state(&state);
-    state
+        state.last_full_run_summary = Some(format!("{touched} refreshed"));
+    })
+    .unwrap_or_else(|_| read_auth_refresh_run_state())
 }
 
 fn auth_refresh_update_site_state(
@@ -1806,7 +1865,6 @@ fn auth_refresh_run_site_blocking(site: String) -> Result<AuthRefreshRunState, S
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs())
         .unwrap_or_default();
-    let mut state = read_auth_refresh_run_state();
 
     let response = auth_refresh_site_response(&site, 60_000);
     if response.exit_code != 0 {
@@ -1818,28 +1876,30 @@ fn auth_refresh_run_site_blocking(site: String) -> Result<AuthRefreshRunState, S
             .filter(|line| !line.is_empty())
             .unwrap_or("auth refresh failed")
             .to_string();
-        auth_refresh_update_site_state(
-            &mut state,
-            site,
-            "error".to_string(),
-            Some(message.clone()),
-            now_secs,
-        );
-        let _ = write_auth_refresh_run_state(&state);
+        let _ = update_auth_refresh_run_state(|state| {
+            auth_refresh_update_site_state(
+                state,
+                site,
+                "error".to_string(),
+                Some(message.clone()),
+                now_secs,
+            );
+        });
         return Err(message);
     }
 
     let rows = parse_auth_refresh_rows(&response.stdout);
     let Some(row) = rows.into_iter().find(|row| row.site == site) else {
         let message = format!("No auth refresh result returned for site: {site}");
-        auth_refresh_update_site_state(
-            &mut state,
-            site,
-            "error".to_string(),
-            Some(message.clone()),
-            now_secs,
-        );
-        let _ = write_auth_refresh_run_state(&state);
+        let _ = update_auth_refresh_run_state(|state| {
+            auth_refresh_update_site_state(
+                state,
+                site,
+                "error".to_string(),
+                Some(message.clone()),
+                now_secs,
+            );
+        });
         return Err(message);
     };
 
@@ -1851,8 +1911,9 @@ fn auth_refresh_run_site_blocking(site: String) -> Result<AuthRefreshRunState, S
         row.status
     };
     let message = (!row.error.trim().is_empty()).then(|| row.error.trim().to_string());
-    auth_refresh_update_site_state(&mut state, site, status.clone(), message.clone(), now_secs);
-    write_auth_refresh_run_state(&state)?;
+    let state = update_auth_refresh_run_state(|state| {
+        auth_refresh_update_site_state(state, site, status.clone(), message.clone(), now_secs);
+    })?;
 
     if status == "error" {
         return Err(message.unwrap_or_else(|| "auth refresh failed".to_string()));
@@ -1864,14 +1925,18 @@ fn auth_refresh_run_site_blocking(site: String) -> Result<AuthRefreshRunState, S
 fn start_auth_refresh_loop() {
     thread::spawn(|| {
         while !is_shutting_down() {
-            let config = read_auth_refresh_config();
-            if config.enabled {
-                if let Some((today_key, hour, minute)) = current_local_day_hour_minute() {
-                    let (target_h, target_m) = parse_schedule_time_or_noon(&config.schedule_time);
-                    let state = read_auth_refresh_run_state();
-                    let past_target = hour > target_h || (hour == target_h && minute >= target_m);
-                    if past_target && !auth_refresh_already_ran_today(&state, today_key) {
-                        let _ = auth_refresh_run_once_blocking();
+            if !is_uninstall_in_progress() {
+                let config = read_auth_refresh_config();
+                if config.enabled {
+                    if let Some((today_key, hour, minute)) = current_local_day_hour_minute() {
+                        let (target_h, target_m) =
+                            parse_schedule_time_or_noon(&config.schedule_time);
+                        let state = read_auth_refresh_run_state();
+                        let past_target =
+                            hour > target_h || (hour == target_h && minute >= target_m);
+                        if past_target && !auth_refresh_already_ran_today(&state, today_key) {
+                            let _ = auth_refresh_run_once_blocking();
+                        }
                     }
                 }
             }
@@ -2468,52 +2533,118 @@ fn validate_http_url(raw: &str) -> Result<String, String> {
         return Err("URL contains invalid control characters.".to_string());
     }
     let url = raw.trim();
-    if !(url.starts_with("https://") || url.starts_with("http://")) {
-        return Err("Only http:// and https:// URLs are supported.".to_string());
+    if url.is_empty() {
+        return Err("URL is required.".to_string());
     }
     if url.len() > 8192 {
         return Err("URL is too long.".to_string());
     }
-    if url.chars().any(char::is_whitespace) {
-        return Err("URL cannot contain whitespace.".to_string());
+    if url.chars().any(|ch| {
+        ch.is_whitespace() || matches!(ch, '"' | '\\' | '<' | '>' | '`')
+    }) {
+        return Err("URL contains invalid characters.".to_string());
     }
-    Ok(url.to_string())
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return Err("Only http:// and https:// URLs are supported.".to_string());
+    };
+    let normalized_scheme = if scheme.eq_ignore_ascii_case("https") {
+        "https"
+    } else if scheme.eq_ignore_ascii_case("http") {
+        "http"
+    } else {
+        return Err("Only http:// and https:// URLs are supported.".to_string());
+    };
+    let authority = rest
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("");
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, hp)| hp)
+        .unwrap_or(authority);
+    let host = if let Some(after_open) = host_port.strip_prefix('[') {
+        let Some((ipv6, tail)) = after_open.split_once(']') else {
+            return Err("URL has malformed IPv6 host.".to_string());
+        };
+        if !tail.is_empty() && !tail.starts_with(':') {
+            return Err("URL has malformed IPv6 host.".to_string());
+        }
+        ipv6
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    if host.is_empty() {
+        return Err("URL must include a non-empty host.".to_string());
+    }
+    Ok(format!("{normalized_scheme}://{rest}"))
+}
+
+fn open_external_url_blocking(url: String) -> Result<(), String> {
+    let url = validate_http_url(&url)?;
+    #[cfg(target_os = "macos")]
+    {
+        let mut child = std::process::Command::new("/usr/bin/open")
+            .arg(&url)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        thread::spawn(move || {
+            let _ = child.wait();
+        });
+        Ok(())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        const SW_SHOWNORMAL: i32 = 1;
+        #[link(name = "shell32")]
+        extern "system" {
+            fn ShellExecuteW(
+                hwnd: *mut core::ffi::c_void,
+                lp_operation: *const u16,
+                lp_file: *const u16,
+                lp_parameters: *const u16,
+                lp_directory: *const u16,
+                n_show_cmd: i32,
+            ) -> isize;
+        }
+        let op_wide: Vec<u16> = "open".encode_utf16().chain(std::iter::once(0)).collect();
+        let url_wide: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
+        let result = unsafe {
+            ShellExecuteW(
+                core::ptr::null_mut(),
+                op_wide.as_ptr(),
+                url_wide.as_ptr(),
+                core::ptr::null(),
+                core::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if result > 32 {
+            Ok(())
+        } else {
+            Err(format!("ShellExecuteW failed with code {result}"))
+        }
+    }
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    {
+        let mut child = std::process::Command::new("xdg-open")
+            .arg(&url)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        thread::spawn(move || {
+            let _ = child.wait();
+        });
+        Ok(())
+    }
 }
 
 // Open a URL in the user's default external browser. Tauri 2 doesn't open
 // http(s) hrefs externally by default — without this command an <a> click
 // in the WebView either no-ops or steals the webview to the URL.
 #[tauri::command]
-fn open_external_url(url: String) -> Result<(), String> {
-    let url = validate_http_url(&url)?;
-    #[cfg(target_os = "macos")]
-    {
-        std::process::Command::new("/usr/bin/open")
-            .arg(&url)
-            .spawn()
-            .map(|_| ())
-            .map_err(|e| e.to_string())
-    }
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt as _;
-        // CREATE_NO_WINDOW: keep cmd from flashing a console
-        std::process::Command::new("rundll32.exe")
-            .arg("url.dll,FileProtocolHandler")
-            .arg(&url)
-            .creation_flags(0x08000000)
-            .spawn()
-            .map(|_| ())
-            .map_err(|e| e.to_string())
-    }
-    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
-    {
-        std::process::Command::new("xdg-open")
-            .arg(&url)
-            .spawn()
-            .map(|_| ())
-            .map_err(|e| e.to_string())
-    }
+async fn open_external_url(url: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || open_external_url_blocking(url))
+        .await
+        .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -2573,10 +2704,9 @@ async fn auth_refresh_set_enabled(
 }
 
 fn auth_refresh_set_enabled_blocking(enabled: bool) -> Result<AuthRefreshConfig, String> {
-    let mut config = read_auth_refresh_config();
-    config.enabled = enabled;
-    write_auth_refresh_config(&config)?;
-    Ok(config)
+    update_auth_refresh_config(|config| {
+        config.enabled = enabled;
+    })
 }
 
 #[tauri::command]
@@ -2590,10 +2720,9 @@ fn auth_refresh_set_schedule_time_blocking(time: String) -> Result<AuthRefreshCo
     // Validate HH:MM 24-hour format so the core scheduler never has to parse
     // garbage and so UI typos are caught at the entry point.
     parse_canonical_schedule_time(&time)?;
-    let mut config = read_auth_refresh_config();
-    config.schedule_time = time;
-    write_auth_refresh_config(&config)?;
-    Ok(config)
+    update_auth_refresh_config(|config| {
+        config.schedule_time = time;
+    })
 }
 
 #[tauri::command]
@@ -2612,10 +2741,9 @@ fn auth_refresh_set_site_enabled_blocking(
     site: String,
     enabled: bool,
 ) -> Result<AuthRefreshConfig, String> {
-    let mut config = read_auth_refresh_config();
-    set_auth_refresh_site_override(&mut config, site, enabled);
-    write_auth_refresh_config(&config)?;
-    Ok(config)
+    update_auth_refresh_config(|config| {
+        set_auth_refresh_site_override(config, site, enabled);
+    })
 }
 
 fn set_auth_refresh_site_override(config: &mut AuthRefreshConfig, site: String, enabled: bool) {
@@ -3396,7 +3524,7 @@ fn start_browser_bridge_probe_loop() {
             } else {
                 false
             };
-            if transitioned && !is_shutting_down() {
+            if transitioned && !is_shutting_down() && !is_uninstall_in_progress() {
                 let _ = write_state_snapshot(&build_state_snapshot());
             }
             first_run = false;
@@ -3414,6 +3542,9 @@ fn start_opencli_daemon_ensure() {
             thread::sleep(Duration::from_millis(delay_ms));
             if is_shutting_down() {
                 return;
+            }
+            if is_uninstall_in_progress() {
+                continue;
             }
             match ensure_opencli_daemon_blocking() {
                 Ok(status) => {
@@ -3776,7 +3907,10 @@ fn run_privileged_install(source: &Path, existing_kind: &str) -> Result<(), Stri
 
 #[cfg(not(windows))]
 fn uninstall_command(script: &Path, delete_skills: bool) -> String {
-    let mut command = format!("/bin/sh {}", shell_quote(&script.to_string_lossy()));
+    let mut command = format!(
+        "/bin/sh {} --skip-app-kill",
+        shell_quote(&script.to_string_lossy())
+    );
     if delete_skills {
         command.push_str(" --remove-skills");
     }
@@ -3825,9 +3959,9 @@ async fn uninstall_browserbridge(
     {
         let script_path = uninstall_script_path()?;
         let script_for_thread = script_path.clone();
-        // Pause background loops before uninstalling so they cannot recreate
-        // support/log directories right after uninstall.sh removes them.
-        mark_shutting_down();
+        // Pause background support-dir writes without exiting polling threads,
+        // so canceling the macOS admin dialog leaves background loops alive.
+        set_uninstall_in_progress(true);
         kill_active_children();
 
         let run_res = tauri::async_runtime::spawn_blocking(move || {
@@ -3837,11 +3971,11 @@ async fn uninstall_browserbridge(
         .map_err(|error| error.to_string())?;
 
         if let Err(err) = run_res {
-            // Restore running flag if the user canceled or elevated auth failed.
-            SHUTTING_DOWN.store(false, Ordering::Release);
+            set_uninstall_in_progress(false);
             return Err(err);
         }
 
+        mark_shutting_down();
         let app_to_exit = app.clone();
         thread::spawn(move || {
             thread::sleep(Duration::from_millis(250));
@@ -3937,6 +4071,7 @@ fn run_npm_uninstall_opencli(npm_path: &str) -> Result<UninstallNpmOpencliOutcom
     let mut last_error: Option<String> = None;
     for candidate in npm_executable_candidates(npm_path) {
         let mut command = Command::new(&candidate);
+        configure_child_process_group(&mut command);
         let child = hide_windows_console(&mut command)
             .args(["uninstall", "-g", "@jackwener/opencli"])
             .stdin(Stdio::null())
@@ -4470,12 +4605,25 @@ fn remove_stale_temp_skill_dir(temp_dir: &Path) -> Result<(), String> {
     }
 }
 
+fn remove_dangling_skill_symlink(path: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+        if let Ok(meta) = fs::symlink_metadata(path) {
+            if (meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+                return fs::remove_dir(path);
+            }
+        }
+    }
+    fs::remove_file(path)
+}
+
 fn install_one_skill_copy(
     source_dir: &Path,
     target_root: &Path,
     skill_name: &str,
 ) -> Result<(), String> {
-    let _guard = SKILL_INSTALL_LOCK.get_or_init(|| Mutex::new(())).lock().ok();
     ensure_existing_skill_target_root_safe(target_root)?;
     let target_dir = target_root.join(skill_name);
     let seq = ATOMIC_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -4521,7 +4669,7 @@ fn install_one_skill_copy(
             moved_to_backup = true;
         }
         SkillDirKind::DanglingSymlink => {
-            if let Err(error) = fs::remove_file(&target_dir) {
+            if let Err(error) = remove_dangling_skill_symlink(&target_dir) {
                 let _ = remove_stale_temp_skill_dir(&temp_dir);
                 return Err(format!(
                     "Failed to remove broken skill symlink {}: {error}",
@@ -4561,6 +4709,7 @@ fn install_opencli_skills_into_targets_with_home(
     targets: Vec<(String, PathBuf)>,
     home_root: Option<&Path>,
 ) -> SkillInstallResult {
+    let _guard = SKILL_INSTALL_LOCK.get_or_init(|| Mutex::new(())).lock().ok();
     let mut conflicts = Vec::new();
     let mut linked_entries: Vec<(String, String)> = Vec::new();
     for (target_name, target_root) in &targets {
@@ -4674,14 +4823,16 @@ fn skills_status_blocking() -> SkillsStatus {
         let mut linked = Vec::new();
         let mut unmanaged = Vec::new();
         let mut missing = Vec::new();
-        // Verify the target root itself does not symlink outside HOME.
-        let root_safe = match fs::symlink_metadata(&dir) {
-            Ok(meta) if meta.file_type().is_symlink() => fs::canonicalize(&dir)
+        // Verify the target root (including symlinked parent dirs like ~/.claude or ~/.agents)
+        // resolves strictly inside HOME when present.
+        let root_safe = if dir.exists() || fs::symlink_metadata(&dir).is_ok() {
+            fs::canonicalize(&dir)
                 .ok()
                 .zip(canonical_home.as_ref())
                 .map(|(resolved, ch)| resolved.starts_with(ch))
-                .unwrap_or(false),
-            _ => true,
+                .unwrap_or(false)
+        } else {
+            true
         };
         if !root_safe {
             missing.extend(available_skills.iter().cloned());
@@ -5601,6 +5752,8 @@ fn spawn_opencli_command_runner(
 
         let start = SystemTime::now();
         let mut timed_out = false;
+        let mut canceled_at: Option<SystemTime> = None;
+        let mut escalated_kill = false;
         let exit_code = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break status.code().unwrap_or(1),
@@ -5611,6 +5764,17 @@ fn spawn_opencli_command_runner(
                         let _ = child.kill();
                         let _ = child.wait();
                         break 70;
+                    }
+                    if canceled.load(Ordering::Acquire) {
+                        let first_seen = canceled_at.get_or_insert_with(SystemTime::now);
+                        if !escalated_kill
+                            && first_seen.elapsed().unwrap_or_default()
+                                >= Duration::from_millis(1500)
+                        {
+                            escalated_kill = true;
+                            force_kill_pid(pid);
+                            let _ = child.kill();
+                        }
                     }
                     thread::sleep(Duration::from_millis(100));
                 }
@@ -5819,23 +5983,11 @@ fn configure_opencli_runtime_environment(command: &mut Command) -> &mut Command 
     command
 }
 
-fn validate_web_markdown_request(request: &WebMarkdownConvertRequest) -> Result<(), String> {
+fn validate_web_markdown_request(request: &WebMarkdownConvertRequest) -> Result<String, String> {
     validate_opencli_command_run_id(&request.run_id, "web-md")?;
-    let url = request.url.trim();
-    if url.is_empty() {
-        return Err("URL is required.".to_string());
-    }
-    if url.len() > 4096 {
+    let normalized_url = validate_http_url(&request.url)?;
+    if normalized_url.len() > 4096 {
         return Err("URL is too large.".to_string());
-    }
-    if url.contains('\0')
-        || url.chars().any(char::is_control)
-        || url.chars().any(char::is_whitespace)
-    {
-        return Err("URL cannot contain whitespace or control characters.".to_string());
-    }
-    if !(url.starts_with("https://") || url.starts_with("http://")) {
-        return Err("Only http:// and https:// URLs are supported.".to_string());
     }
     if let Some(wait) = request.wait {
         if wait > 60 {
@@ -5847,17 +5999,17 @@ fn validate_web_markdown_request(request: &WebMarkdownConvertRequest) -> Result<
             return Err("Wait-for selector is invalid or too large.".to_string());
         }
     }
-    Ok(())
+    Ok(normalized_url)
 }
 
 fn web_markdown_command_request(
     request: WebMarkdownConvertRequest,
 ) -> Result<OpenCliCommandStartRequest, String> {
-    validate_web_markdown_request(&request)?;
+    let normalized_url = validate_web_markdown_request(&request)?;
 
     let mut args = vec![
         "--url".to_string(),
-        request.url.trim().to_string(),
+        normalized_url,
         "--stdout".to_string(),
         "true".to_string(),
         "--download-images".to_string(),
@@ -5957,19 +6109,40 @@ fn normalize_twitter_handle(raw: &str) -> Result<String, String> {
     Ok(handle)
 }
 
-fn account_archive_open_db() -> Result<Connection, String> {
-    fs::create_dir_all(support_dir()).map_err(|error| error.to_string())?;
-    let conn = Connection::open(account_archive_db_path())
+fn account_archive_open_db_at(path: &Path) -> Result<Connection, String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    let conn = Connection::open(path)
         .map_err(|error| format!("Failed to open account archive DB: {error}"))?;
     conn.busy_timeout(Duration::from_secs(5))
         .map_err(|error| format!("Failed to configure account archive busy timeout: {error}"))?;
-    if !ACCOUNT_ARCHIVE_MIGRATED.load(Ordering::Acquire) {
-        conn.pragma_update(None, "journal_mode", "WAL")
-            .map_err(|error| format!("Failed to configure account archive DB: {error}"))?;
-        account_archive_migrate_db(&conn)?;
-        ACCOUNT_ARCHIVE_MIGRATED.store(true, Ordering::Release);
+    let user_version: i64 = conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(|error| format!("Failed to read account archive schema version: {error}"))?;
+    if user_version < ACCOUNT_ARCHIVE_SCHEMA_VERSION {
+        let _guard = ACCOUNT_ARCHIVE_MIGRATION_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .map_err(|_| "Account archive migration lock is poisoned.".to_string())?;
+        let current_version: i64 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .map_err(|error| {
+                format!("Failed to re-read account archive schema version: {error}")
+            })?;
+        if current_version < ACCOUNT_ARCHIVE_SCHEMA_VERSION {
+            conn.pragma_update(None, "journal_mode", "WAL")
+                .map_err(|error| format!("Failed to configure account archive DB: {error}"))?;
+            account_archive_migrate_db(&conn)?;
+            conn.pragma_update(None, "user_version", ACCOUNT_ARCHIVE_SCHEMA_VERSION)
+                .map_err(|error| format!("Failed to set account archive schema version: {error}"))?;
+        }
     }
     Ok(conn)
+}
+
+fn account_archive_open_db() -> Result<Connection, String> {
+    account_archive_open_db_at(&account_archive_db_path())
 }
 
 fn account_archive_migrate_db(conn: &Connection) -> Result<(), String> {
@@ -6636,6 +6809,8 @@ async fn account_archive_sync_twitter(
         .map_err(|error| error.to_string())?
 }
 
+const ACCOUNT_ARCHIVE_EXPORT_MAX_LIMIT: u32 = 50_000;
+
 fn account_archive_export_blocking(
     request: AccountArchiveExportRequest,
 ) -> Result<AccountArchiveExportResult, String> {
@@ -6643,22 +6818,26 @@ fn account_archive_export_blocking(
     if format != "jsonl" && format != "markdown" {
         return Err("Archive export format must be jsonl or markdown.".to_string());
     }
-    let result = account_archive_query_blocking(AccountArchiveQueryRequest {
-        account: request.account,
-        query: request.query,
-        limit: request.limit.or(Some(500)),
-        offset: None,
-    })?;
+    let conn = account_archive_open_db()?;
+    let account = request
+        .account
+        .as_deref()
+        .map(normalize_twitter_handle)
+        .transpose()?;
+    let fts = account_archive_fts_query(request.query.as_deref());
+    let limit = request
+        .limit
+        .unwrap_or(ACCOUNT_ARCHIVE_EXPORT_MAX_LIMIT)
+        .clamp(1, ACCOUNT_ARCHIVE_EXPORT_MAX_LIMIT) as i64;
+    let posts = account_archive_query_posts(&conn, account.as_deref(), fts.as_deref(), limit, 0)?;
     let content = if format == "jsonl" {
-        result
-            .posts
+        posts
             .iter()
             .map(|post| serde_json::to_string(post).unwrap_or_else(|_| "{}".to_string()))
             .collect::<Vec<_>>()
             .join("\n")
     } else {
-        result
-            .posts
+        posts
             .iter()
             .map(|post| {
                 format!(
@@ -6678,7 +6857,7 @@ fn account_archive_export_blocking(
     };
     Ok(AccountArchiveExportResult {
         format,
-        count: result.posts.len(),
+        count: posts.len(),
         content,
     })
 }
@@ -6753,8 +6932,9 @@ async fn opencli_command_cancel(run_id: String) -> Result<bool, String> {
         .cloned();
     if let Some(process) = process {
         process.canceled.store(true, Ordering::Release);
-        if process.pid != 0 {
-            kill_pid(process.pid);
+        let pid = process.pid;
+        if pid != 0 {
+            let _ = tauri::async_runtime::spawn_blocking(move || kill_pid(pid)).await;
         }
         Ok(true)
     } else {
@@ -7010,7 +7190,10 @@ fn handle_protocol_request(request: ProtocolRequest) -> ProtocolResponse {
     }
 }
 
-fn handle_connection(mut stream: ControlStream) {
+fn handle_connection(
+    mut stream: ControlStream,
+    #[cfg(windows)] expected_token: &str,
+) {
     let _ = stream.set_read_timeout(Some(REQUEST_READ_TIMEOUT));
     let _ = stream.set_write_timeout(Some(REQUEST_READ_TIMEOUT));
 
@@ -7020,11 +7203,8 @@ fn handle_connection(mut stream: ControlStream) {
         Ok(request) => {
             #[cfg(windows)]
             {
-                let expected = windows_server_token_slot()
-                    .lock()
-                    .ok()
-                    .and_then(|slot| slot.clone());
-                if !verify_protocol_auth_token(request.auth_token.as_deref(), expected.as_deref()) {
+                if !verify_protocol_auth_token(request.auth_token.as_deref(), Some(expected_token))
+                {
                     write_protocol_response(
                         &mut stream,
                         &protocol_error(
@@ -7069,6 +7249,28 @@ fn start_server_windows() {
             return;
         };
 
+        // Generate and atomically persist the per-launch CSPRNG auth token BEFORE
+        // binding the TCP port so a newly-launched shim cannot connect into the
+        // listen queue while an older stale `server-token` is still on disk.
+        let token = match generate_windows_server_token() {
+            Ok(token) => token,
+            Err(error) => {
+                if let Ok(mut state) = server_state().lock() {
+                    state.status = "error".to_string();
+                    state.last_error = Some(error);
+                }
+                return;
+            }
+        };
+        if let Err(error) = atomic_write_bytes(&control_token_path(), token.as_bytes()) {
+            if let Ok(mut state) = server_state().lock() {
+                state.status = "error".to_string();
+                state.last_error = Some(format!("Failed to write control token: {error}"));
+            }
+            return;
+        }
+        let shared_token: Arc<str> = Arc::from(token);
+
         let mut bound = None;
         for port in APP_SERVER_PORT_START..=APP_SERVER_PORT_END {
             match TcpListener::bind((SERVER_HOST, port)) {
@@ -7090,28 +7292,13 @@ fn start_server_windows() {
             return;
         };
 
-        let token = match generate_windows_server_token() {
-            Ok(token) => token,
-            Err(error) => {
-                if let Ok(mut state) = server_state().lock() {
-                    state.status = "error".to_string();
-                    state.last_error = Some(error);
-                }
-                return;
-            }
-        };
-        if let Err(error) = atomic_write_bytes(&control_token_path(), token.as_bytes()) {
+        if let Err(error) = atomic_write_bytes(&control_port_path(), port.to_string().as_bytes()) {
             if let Ok(mut state) = server_state().lock() {
                 state.status = "error".to_string();
-                state.last_error = Some(format!("Failed to write control token: {error}"));
+                state.last_error = Some(format!("Failed to write control port: {error}"));
             }
             return;
         }
-        if let Ok(mut slot) = windows_server_token_slot().lock() {
-            *slot = Some(token);
-        }
-
-        let _ = atomic_write_bytes(&control_port_path(), port.to_string().as_bytes());
         if let Ok(mut state) = server_state().lock() {
             state.status = "running".to_string();
             state.endpoint = format!("tcp://{SERVER_HOST}:{port}");
@@ -7141,9 +7328,10 @@ fn start_server_windows() {
                         );
                         continue;
                     };
+                    let conn_token = Arc::clone(&shared_token);
                     thread::spawn(move || {
                         let _slot = slot;
-                        handle_connection(stream);
+                        handle_connection(stream, &conn_token);
                     });
                 }
                 Err(error) => {
@@ -7302,10 +7490,10 @@ fn connect_socket_with_launch_retry() -> Result<ControlStream, String> {
     }
 }
 
-fn send_protocol_request(
+fn send_protocol_request_once(
     target: &str,
     method: &str,
-    params: serde_json::Value,
+    params: &serde_json::Value,
 ) -> Result<ProtocolResponse, String> {
     let mut stream = connect_socket_with_launch_retry()?;
     #[cfg_attr(not(windows), allow(unused_mut))]
@@ -7333,6 +7521,27 @@ fn send_protocol_request(
         .map_err(|error| error.to_string())?;
     let frame = read_protocol_frame(&mut stream)?;
     serde_json::from_slice::<ProtocolResponse>(&frame).map_err(|error| error.to_string())
+}
+
+fn send_protocol_request(
+    target: &str,
+    method: &str,
+    params: serde_json::Value,
+) -> Result<ProtocolResponse, String> {
+    let response = send_protocol_request_once(target, method, &params)?;
+    #[cfg(windows)]
+    if !response.ok
+        && response
+            .error
+            .as_ref()
+            .map(|err| err.code.as_str())
+            == Some("protocol.unauthorized")
+    {
+        // Brief retry if the app rotated `server-token` concurrently during cold-start/restart.
+        thread::sleep(Duration::from_millis(120));
+        return send_protocol_request_once(target, method, &params);
+    }
+    Ok(response)
 }
 
 fn run_cli_command(args: Vec<String>) -> Result<CommandRunResponse, String> {
@@ -8026,6 +8235,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
             "quit" => {
                 mark_shutting_down();
                 kill_active_children();
+                cleanup_windows_control_files();
                 app.exit(0);
             }
             _ => {}
@@ -8155,7 +8365,7 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building OpenCLIApp");
 
-    app.run(|handle, event| {
+    app.run(|_handle, event| {
         match event {
             RunEvent::ExitRequested { .. } => {
                 mark_shutting_down();
@@ -8163,6 +8373,7 @@ pub fn run() {
             RunEvent::Exit => {
                 mark_shutting_down();
                 kill_active_children();
+                cleanup_windows_control_files();
             }
             #[cfg(target_os = "macos")]
             RunEvent::Reopen {
@@ -8173,7 +8384,7 @@ pub fn run() {
                 // resident in the menu bar. If macOS still shows a Dock icon,
                 // clicking it should restore Settings instead of no-oping.
                 if should_focus_settings_on_reopen(has_visible_windows) {
-                    focus_settings_window(handle);
+                    focus_settings_window(_handle);
                 }
             }
             _ => {}
@@ -8380,11 +8591,11 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run
         let command = uninstall_command(script, false);
         assert_eq!(
             command,
-            "/bin/sh '/Applications/BrowserBridge O'\\''Brien.app/Contents/Resources/uninstall.sh'"
+            "/bin/sh '/Applications/BrowserBridge O'\\''Brien.app/Contents/Resources/uninstall.sh' --skip-app-kill"
         );
         assert_eq!(
             uninstall_command(script, true),
-            "/bin/sh '/Applications/BrowserBridge O'\\''Brien.app/Contents/Resources/uninstall.sh' --remove-skills"
+            "/bin/sh '/Applications/BrowserBridge O'\\''Brien.app/Contents/Resources/uninstall.sh' --skip-app-kill --remove-skills"
         );
     }
 
@@ -10106,11 +10317,16 @@ Extension update available
     fn json_array_extractor_never_panics_on_reversed_brackets_or_preambles() {
         assert!(parse_auth_status_sites("] broken [").is_empty());
         assert!(parse_auth_refresh_rows("] broken [").is_empty());
-        let with_preamble =
-            "[INFO] probing\n{\"ok\":true,\"data\":[{\"site\":\"github\",\"status\":\"logged_in\"}]}";
-        let sites = parse_auth_status_sites(with_preamble);
+        let with_preamble_and_trailing_array = "[INFO] probing\n{\"ok\":true,\"data\":[{\"site\":\"github\",\"status\":\"logged_in\"}],\"warnings\":[]}";
+        let sites = parse_auth_status_sites(with_preamble_and_trailing_array);
         assert_eq!(sites.len(), 1);
         assert_eq!(sites[0].site, "github");
+
+        let with_trailing_bracket_notice =
+            "{\"ok\":true,\"data\":[{\"site\":\"x\",\"status\":\"logged_in\"}]}\nUpdate available [v2.2.0]";
+        let sites2 = parse_auth_status_sites(with_trailing_bracket_notice);
+        assert_eq!(sites2.len(), 1);
+        assert_eq!(sites2[0].site, "x");
     }
 
     #[test]
@@ -10135,7 +10351,33 @@ Extension update available
         assert!(!verify_protocol_auth_token(None, Some("secret")));
         assert!(!verify_protocol_auth_token(Some("wrong"), Some("secret")));
         assert!(!verify_protocol_auth_token(Some("secret"), Some("")));
-        assert!(verify_protocol_auth_token(None, None));
+        assert!(!verify_protocol_auth_token(None, None));
+        assert!(!verify_protocol_auth_token(Some("secret"), None));
+    }
+
+    #[test]
+    fn account_archive_open_db_recovers_after_db_file_recreation() {
+        let dir = temp_dir("archive-recreate");
+        let db_path = dir.join("account-archive.sqlite3");
+        {
+            let conn = account_archive_open_db_at(&db_path).unwrap();
+            let count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM archive_accounts", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(count, 0);
+        }
+        // Delete DB file mid-process and reopen: PRAGMA user_version must re-migrate.
+        let _ = fs::remove_file(&db_path);
+        let _ = fs::remove_file(dir.join("account-archive.sqlite3-wal"));
+        let _ = fs::remove_file(dir.join("account-archive.sqlite3-shm"));
+        {
+            let conn = account_archive_open_db_at(&db_path).unwrap();
+            let count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM archive_accounts", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(count, 0);
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -10158,10 +10400,22 @@ Extension update available
     }
 
     #[test]
-    fn validate_http_url_rejects_whitespace_and_control_chars() {
-        assert!(validate_http_url("https://example.com/a").is_ok());
+    fn validate_http_url_rejects_whitespace_control_and_malformed_urls() {
+        assert_eq!(
+            validate_http_url("https://example.com/a").unwrap(),
+            "https://example.com/a"
+        );
+        assert_eq!(
+            validate_http_url("HTTPS://EXAMPLE.COM/A").unwrap(),
+            "https://EXAMPLE.COM/A"
+        );
+        assert!(validate_http_url("https://[::1]:8080/path").is_ok());
         assert!(validate_http_url("javascript:alert(1)").is_err());
+        assert!(validate_http_url("https://").is_err());
+        assert!(validate_http_url("https:///only-path").is_err());
         assert!(validate_http_url("https://example.com/a b").is_err());
+        assert!(validate_http_url("https://example.com/a\"b").is_err());
+        assert!(validate_http_url("https://example.com/a\\b").is_err());
         assert!(validate_http_url("https://example.com/a\n").is_err());
     }
 }

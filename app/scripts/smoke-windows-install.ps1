@@ -63,7 +63,8 @@ function Resolve-AppExePath([string]$RequestedPath) {
 
 function Read-AuthToken() {
   Assert-File $TokenFile "Missing BrowserBridge server auth token file at $TokenFile"
-  $Raw = (Get-Content -LiteralPath $TokenFile -Raw).Trim()
+  $Content = Get-Content -LiteralPath $TokenFile -Raw
+  $Raw = if ($null -eq $Content) { "" } else { $Content.Trim() }
   if ([string]::IsNullOrWhiteSpace($Raw)) {
     throw "BrowserBridge server auth token file is empty at $TokenFile"
   }
@@ -80,7 +81,7 @@ function Invoke-Protocol(
 ) {
   $EffectiveToken = $null
   if (-not $OmitAuthToken) {
-    $EffectiveToken = if ([string]::IsNullOrWhiteSpace($AuthToken)) { Read-AuthToken } else { $AuthToken }
+    $EffectiveToken = if ($PSBoundParameters.ContainsKey("AuthToken")) { $AuthToken } else { Read-AuthToken }
   }
   $Client = New-Object System.Net.Sockets.TcpClient
   try {
@@ -118,7 +119,8 @@ function Invoke-Protocol(
 
 function Read-Port() {
   Assert-File $PortFile "Missing BrowserBridge server port file at $PortFile"
-  $Raw = (Get-Content -LiteralPath $PortFile -Raw).Trim()
+  $Content = Get-Content -LiteralPath $PortFile -Raw
+  $Raw = if ($null -eq $Content) { "" } else { $Content.Trim() }
   $Port = 0
   if (-not [int]::TryParse($Raw, [ref]$Port)) {
     throw "BrowserBridge server port file is not an integer: $Raw"
@@ -171,25 +173,50 @@ function Invoke-AppJsonCommand([int]$Port, [string[]]$Arguments) {
   return ($Result.stdout | ConvertFrom-Json)
 }
 
-function Invoke-ShimCommand([string[]]$Arguments) {
-  Write-Host "==> $ShimPath $($Arguments -join ' ')"
-  $Output = & $ShimPath @Arguments 2>&1
-  $Code = $LASTEXITCODE
+function Invoke-NativeProcess([string]$FileName, [string]$Arguments) {
+  # Run native executables via ProcessStartInfo so stderr output never triggers
+  # PS 5.1 terminating NativeCommandError under ErrorActionPreference=Stop,
+  # never contaminates stdout JSON, and never leaks a non-zero $LASTEXITCODE
+  # into the caller shell (e.g., when `where.exe` returns 1 on a clean PATH).
+  $Psi = New-Object System.Diagnostics.ProcessStartInfo
+  $Psi.FileName = $FileName
+  $Psi.Arguments = $Arguments
+  $Psi.UseShellExecute = $false
+  $Psi.RedirectStandardOutput = $true
+  $Psi.RedirectStandardError = $true
+  $Psi.CreateNoWindow = $true
+  $Proc = New-Object System.Diagnostics.Process
+  $Proc.StartInfo = $Psi
+  [void]$Proc.Start()
+  $StdoutTask = $Proc.StandardOutput.ReadToEndAsync()
+  $StderrTask = $Proc.StandardError.ReadToEndAsync()
+  $Proc.WaitForExit()
+  $Stdout = $StdoutTask.GetAwaiter().GetResult().Trim()
+  $Stderr = $StderrTask.GetAwaiter().GetResult().Trim()
+  $Combined = (@($Stdout, $Stderr) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }) -join [System.Environment]::NewLine
   return [pscustomobject]@{
-    ExitCode = $Code
-    Output = (($Output | Out-String).Trim())
+    ExitCode = $Proc.ExitCode
+    Stdout = $Stdout
+    Stderr = $Stderr
+    Output = $Combined
   }
 }
 
+function Invoke-ShimCommand([string[]]$Arguments) {
+  Write-Host "==> $ShimPath $($Arguments -join ' ')"
+  $QuotedArgs = @($Arguments | ForEach-Object {
+    if ($_ -match '[\s"&|<>^]') { "`"$($_ -replace '"', '\"')`"" } else { $_ }
+  }) -join " "
+  return Invoke-NativeProcess -FileName "cmd.exe" -Arguments "/d /c `"`"$ShimPath`" $QuotedArgs`""
+}
+
 function Assert-NoOpenCliOnPath() {
-  & cmd.exe /d /c "where opencli >nul 2>&1"
-  $Code = $LASTEXITCODE
-  if ($Code -eq 0) {
-    $Existing = & where.exe opencli
-    throw "Expected a clean PATH without opencli, but found: $(($Existing | Out-String).Trim())"
+  $Result = Invoke-NativeProcess -FileName "where.exe" -Arguments "opencli"
+  if ($Result.ExitCode -eq 0) {
+    throw "Expected a clean PATH without opencli, but found: $($Result.Stdout)"
   }
-  if ($Code -ne 1) {
-    throw "where.exe failed while checking the clean PATH (exit $Code)."
+  if ($Result.ExitCode -ne 1) {
+    throw "where.exe failed while checking the clean PATH (exit $($Result.ExitCode)): $($Result.Output)"
   }
 }
 
@@ -335,12 +362,12 @@ try {
   Write-Host "Bundled OpenCLI version: $($ShimVersion.Output)"
 
   $ShimList = Invoke-ShimCommand @("list", "--limit", "1", "-f", "json")
-  if ($ShimList.ExitCode -ne 0 -or -not $ShimList.Output) {
+  if ($ShimList.ExitCode -ne 0 -or -not $ShimList.Stdout) {
     throw "opencli.cmd list --limit 1 -f json failed: $($ShimList.Output)"
   }
-  $ParsedList = $ShimList.Output | ConvertFrom-Json
+  $ParsedList = $ShimList.Stdout | ConvertFrom-Json
   if (-not $ParsedList.ok -or -not $ParsedList.data -or @($ParsedList.data.commands).Count -ne 1 -or -not $ParsedList.data.commands[0].command) {
-    throw "opencli.cmd list --limit 1 -f json returned unexpected payload: $($ShimList.Output)"
+    throw "opencli.cmd list --limit 1 -f json returned unexpected payload: $($ShimList.Stdout)"
   }
   Write-Host "Bundled OpenCLI list smoke passed (first command: $($ParsedList.data.commands[0].command))."
 
@@ -402,7 +429,19 @@ try {
 } finally {
   $env:Path = $OriginalPath
   if ($StartedProcess -and -not $LeaveAppRunning) {
+    # Stop both the app and any bundled OpenCLI daemon before NSIS uninstall runs
+    # so live handles to opencli-app.exe or bundled node.exe cannot block directory removal.
+    try {
+      Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:19825/shutdown" -Headers @{ "X-OpenCLI" = "1" } -TimeoutSec 2 | Out-Null
+    } catch {
+      # Daemon may not be running; best-effort cleanup.
+    }
     Stop-Process -Id $StartedProcess.Id -Force -ErrorAction SilentlyContinue
+    try {
+      [void]$StartedProcess.WaitForExit(5000)
+    } catch {
+      # Already exited.
+    }
   }
   if ($ValidateCliInstallBranches) {
     Remove-Item -LiteralPath $ShimPath -Force -ErrorAction SilentlyContinue

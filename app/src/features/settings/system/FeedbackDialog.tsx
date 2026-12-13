@@ -24,6 +24,7 @@ type T = (key: TranslationKey) => string;
 // VITE_FEEDBACK_ENDPOINT and route feedback transparently to GitHub Issues.
 const FEEDBACK_ENDPOINT_URL: string = (import.meta.env.VITE_FEEDBACK_ENDPOINT ?? '').trim();
 const GITHUB_NEW_ISSUE_URL = 'https://github.com/jackwener/OpenCLI/issues/new';
+const GITHUB_ISSUE_URL_MAX_BYTES = 4000;
 
 function buildFeedbackEnvironment(status: AppStatus | null) {
   if (!status) return null;
@@ -100,12 +101,27 @@ export function FeedbackDialog({
         const envBlock = status
           ? `\n\n---\n**Environment**\n- OpenCLIApp: v${status.appVersion} (${status.environment.platform})\n- Runtime: OpenCLI v${status.runtime.opencliVersion ?? 'unknown'}\n- Browser: ${status.browserBridge.activeBrowserName ?? 'none'} ${status.browserBridge.chromeVersion ?? ''}\n- Extension: ${status.browserBridge.extensionConnected ? `v${status.browserBridge.extensionVersion ?? 'connected'}` : 'not connected'}`
           : '';
-        const params = new URLSearchParams({
-          title: trimmedTitle || '[OpenCLIApp] Feedback',
-          body: `${trimmedBody}${trimmedContact ? `\n\nContact: ${trimmedContact}` : ''}${envBlock}`,
+        const issueTitle = trimmedTitle || '[OpenCLIApp] Feedback';
+        const fullIssueBody = `${trimmedBody}${trimmedContact ? `\n\nContact: ${trimmedContact}` : ''}${envBlock}`;
+        const fullParams = new URLSearchParams({
+          title: issueTitle,
+          body: fullIssueBody,
         });
-        await tauri.openExternalUrl(`${GITHUB_NEW_ISSUE_URL}?${params.toString()}`);
-        toast.success(t('openGithubIssues'));
+        const fullUrl = `${GITHUB_NEW_ISSUE_URL}?${fullParams.toString()}`;
+        if (fullUrl.length <= GITHUB_ISSUE_URL_MAX_BYTES) {
+          await tauri.openExternalUrl(fullUrl);
+          toast.success(t('openGithubIssues'));
+        } else {
+          // CJK or long feedback percent-encodes past safe OS/GitHub URL limits;
+          // copy the full markdown body to clipboard and open a clean issue page.
+          await navigator.clipboard.writeText(fullIssueBody).catch(() => {});
+          const fallbackParams = new URLSearchParams({
+            title: issueTitle,
+            body: `<!-- Full feedback details were copied to your clipboard — paste here (Cmd/Ctrl+V) -->${envBlock}`,
+          });
+          await tauri.openExternalUrl(`${GITHUB_NEW_ISSUE_URL}?${fallbackParams.toString()}`);
+          toast.info(t('feedbackBodyCopiedNotice'));
+        }
         setTitle('');
         setContact('');
         setBody('');

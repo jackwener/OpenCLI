@@ -18,7 +18,7 @@ export function TimeInput({
   'aria-label': ariaLabel,
 }: {
   value: string;
-  onChange: (next: string) => void;
+  onChange: (next: string) => void | Promise<unknown>;
   disabled?: boolean;
   className?: string;
   'aria-label'?: string;
@@ -31,11 +31,23 @@ export function TimeInput({
   }, [normalizedProp]);
 
   function commit(raw: string) {
-    if (!raw) return;
+    if (!raw.trim()) {
+      setDraft(normalizedProp);
+      return;
+    }
     const next = normalizeTime(raw);
     setDraft(next);
     if (next !== normalizedProp) {
-      onChange(next);
+      try {
+        const res = onChange(next);
+        if (res && typeof (res as Promise<unknown>).catch === 'function') {
+          void (res as Promise<unknown>).catch(() => {
+            setDraft(normalizedProp);
+          });
+        }
+      } catch {
+        setDraft(normalizedProp);
+      }
     }
   }
 
@@ -51,7 +63,7 @@ export function TimeInput({
       onBlur={(e) => commit(e.target.value)}
       onKeyDown={(e) => {
         if (e.key === 'Enter') {
-          commit(e.currentTarget.value);
+          // Delegate commit to onBlur so pressing Enter never fires onChange twice.
           e.currentTarget.blur();
         }
       }}

@@ -87,7 +87,7 @@ GitHub Actions or a local release machine needs:
 - `APPLE_DEVELOPER_ID_INSTALLER_CERTIFICATE_BASE64` — base64 of the `Developer ID Installer` `.p12` export
 - `APPLE_DEVELOPER_ID_INSTALLER_CERTIFICATE_PASSWORD` — password for the Installer `.p12`
 
-For local builds, the alternative to env vars / GitHub secrets is to keep the Developer ID certificates in Keychain and pass identity strings directly: `BROWSERBRIDGE_PKG_SIGNING_IDENTITY="Developer ID Installer: <Name> (<TeamID>)"` selects the Installer cert; the Tauri build picks up the Application cert from the active signing identity in `tauri.conf.json`. The notarization password should live in Keychain via `xcrun notarytool store-credentials <profile>` so subsequent `notarytool submit --keychain-profile <profile>` calls do not expose it.
+For local builds, the alternative to env vars / GitHub secrets is to keep the Developer ID certificates in Keychain and pass identity strings directly to `scripts/sign-and-notarize.sh`: `BROWSERBRIDGE_APP_SIGNING_IDENTITY="Developer ID Application: <Name> (<TeamID>)"` signs the `.app` and nested Mach-O binaries via `codesign`, while `BROWSERBRIDGE_PKG_SIGNING_IDENTITY="Developer ID Installer: <Name> (<TeamID>)"` signs the `.pkg` via `productsign`. The notarization password should live in Keychain via `xcrun notarytool store-credentials <profile>` so subsequent `notarytool submit --keychain-profile <profile>` calls do not expose it.
 
 Updater release secrets:
 

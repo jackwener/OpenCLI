@@ -178,6 +178,8 @@ export function AccountCard({
                     {post.url && (
                       <button
                         type="button"
+                        aria-label={t('archiveDetailOpenPost')}
+                        title={t('archiveDetailOpenPost')}
                         onClick={() =>
                           void tauri
                             .openExternalUrl(post.url)

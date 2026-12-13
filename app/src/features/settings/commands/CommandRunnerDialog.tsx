@@ -153,7 +153,12 @@ export function CommandRunnerDialog({
         args: parsedArgs,
         runId,
       });
+      if (activeRunIdRef.current !== runId) {
+        // Entry switched or dialog unmounted before start resolved: cancel orphan run.
+        void tauri.opencliCommandCancel(runId).catch(() => {});
+      }
     } catch (error) {
+      if (activeRunIdRef.current !== runId) return;
       activeRunIdRef.current = null;
       setRunning(false);
       setDraftError(formatError(error));

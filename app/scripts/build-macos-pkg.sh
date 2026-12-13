@@ -15,10 +15,12 @@ ARCH="${BROWSERBRIDGE_PKG_ARCH:-$HOST_ARCH}"
 case "$ARCH" in
   aarch64|arm64)
     ARCH="aarch64"
+    EXPECTED_LIPO_ARCH="arm64"
     CARGO_TARGET="aarch64-apple-darwin"
     ;;
   x64|x86_64)
     ARCH="x64"
+    EXPECTED_LIPO_ARCH="x86_64"
     CARGO_TARGET="x86_64-apple-darwin"
     ;;
   *)
@@ -29,7 +31,8 @@ esac
 
 if [ -n "${APP_PATH:-}" ]; then
   : # explicit override
-elif [ "$ARCH" != "$HOST_ARCH" ] && [ -d "$ROOT/src-tauri/target/$CARGO_TARGET/release/bundle/macos/${APP_NAME}.app" ]; then
+elif [ "$ARCH" != "$HOST_ARCH" ]; then
+  # Cross-arch builds must NEVER silently fall back to a native host-arch bundle.
   APP_PATH="$ROOT/src-tauri/target/$CARGO_TARGET/release/bundle/macos/${APP_NAME}.app"
 else
   APP_PATH="$ROOT/src-tauri/target/release/bundle/macos/${APP_NAME}.app"
@@ -62,13 +65,13 @@ clean_pkg_payload() {
   # AppleDouble `._*` payload entries. Rebuild the cpio payload from the
   # already-sanitized staging root and filter AppleDouble entries out of the
   # existing pkgbuild BOM so `--ownership recommended` uid/gid metadata
-  # (root:wheel for LaunchDaemons/PrivilegedHelperTools/usr/local/bin,
-  # root:admin for Applications) is preserved rather than overwritten with
-  # the build user's UID.
+  # (0/0 root:wheel) is preserved rather than overwritten with build-user UID.
   (
     cd "$PKG_ROOT"
-    find . -print | LC_ALL=C sort | cpio -o --format odc --owner 0:0 2>/dev/null | gzip -c
-  ) >"$expanded/Payload"
+    find . -print | LC_ALL=C sort | cpio -o --format odc --owner 0:0 --quiet >"$expanded/Payload.cpio"
+  )
+  gzip -c "$expanded/Payload.cpio" >"$expanded/Payload"
+  rm -f "$expanded/Payload.cpio"
   if lsbom "$expanded/Bom" | grep -q '/\._'; then
     lsbom "$expanded/Bom" | grep -v '/\._' >"$expanded/Bom.list"
     mkbom -i "$expanded/Bom.list" "$expanded/Bom.clean"
@@ -77,8 +80,10 @@ clean_pkg_payload() {
   fi
   (
     cd "$PKG_SCRIPTS"
-    find . -print | LC_ALL=C sort | cpio -o --format odc --owner 0:0 2>/dev/null | gzip -c
-  ) >"$expanded/Scripts"
+    find . -print | LC_ALL=C sort | cpio -o --format odc --owner 0:0 --quiet >"$expanded/Scripts.cpio"
+  )
+  gzip -c "$expanded/Scripts.cpio" >"$expanded/Scripts"
+  rm -f "$expanded/Scripts.cpio"
 
   rm -f "$output_pkg"
   (
@@ -116,22 +121,35 @@ assert_app_embeds_frontend() {
     echo "app binary does not appear to embed the frontend index.html" >&2
     exit 65
   fi
-  if ! strings "$app_binary" | grep -q '/assets/.*\.js'; then
+  if ! strings "$app_binary" | grep -q '/assets/[A-Za-z0-9._-]*\.js'; then
     echo "app binary does not appear to embed frontend JS assets" >&2
     exit 65
   fi
-  if ! strings "$app_binary" | grep -q '/assets/SettingsApp-.*\.js'; then
+  if ! strings "$app_binary" | grep -q '/assets/SettingsApp-[A-Za-z0-9._-]*\.js'; then
     echo "app binary does not appear to embed Settings frontend assets" >&2
     exit 65
   fi
-  if ! strings "$app_binary" | grep -q '/assets/WizardApp-.*\.js'; then
+  if ! strings "$app_binary" | grep -q '/assets/WizardApp-[A-Za-z0-9._-]*\.js'; then
     echo "app binary does not appear to embed Wizard frontend assets" >&2
     exit 65
   fi
-  if ! strings "$app_binary" | grep -q '/assets/.*\.css'; then
+  if ! strings "$app_binary" | grep -q '/assets/[A-Za-z0-9._-]*\.css'; then
     echo "app binary does not appear to embed frontend CSS assets" >&2
     exit 65
   fi
+}
+
+assert_macho_arch() {
+  bin_path="$1"
+  label="$2"
+  archs="$(lipo -archs "$bin_path" 2>/dev/null || true)"
+  case " $archs " in
+    *" $EXPECTED_LIPO_ARCH "*) ;;
+    *)
+      echo "Mach-O architecture mismatch for $label ($bin_path): expected $EXPECTED_LIPO_ARCH, got '${archs:-unknown}'" >&2
+      exit 65
+      ;;
+  esac
 }
 
 assert_app_icon_bundle() {
@@ -208,7 +226,10 @@ normalize_unsigned_macos_app_metadata() {
   fi
   if /usr/libexec/PlistBuddy -c 'Print :LSRequiresCarbon' "$info_plist" >/dev/null 2>&1; then
     /usr/libexec/PlistBuddy -c 'Delete :LSRequiresCarbon' "$info_plist"
-    codesign --force --sign - "$app_path" >/dev/null 2>&1 || true
+    if ! codesign --force --sign - "$app_path" >/dev/null 2>&1; then
+      echo "failed to ad-hoc re-sign $app_path after removing LSRequiresCarbon" >&2
+      exit 65
+    fi
   fi
 }
 
@@ -218,6 +239,8 @@ if [ ! -d "$APP_PATH" ]; then
   exit 64
 fi
 assert_frontend_dist
+assert_macho_arch "$APP_PATH/Contents/MacOS/opencli-app" "opencli-app"
+assert_macho_arch "$APP_PATH/Contents/Resources/node_modules/node/bin/node" "bundled node"
 assert_app_embeds_frontend "$APP_PATH"
 assert_app_icon_bundle "$APP_PATH"
 normalize_unsigned_macos_app_metadata "$APP_PATH"

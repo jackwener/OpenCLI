@@ -36,11 +36,20 @@ export function quoteCommandToken(raw: string): string {
   return `"${raw.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
 }
 
+function parseDefaultBool(val: unknown): boolean {
+  if (val === true) return true;
+  if (typeof val === 'string') {
+    const lower = val.trim().toLowerCase();
+    return lower === 'true' || lower === '1';
+  }
+  return false;
+}
+
 export function initialArgValues(entry: OpenCLICommandCatalogEntry): Record<string, string | boolean> {
   const values: Record<string, string | boolean> = {};
   for (const arg of entry.args ?? []) {
     if (isBoolArg(arg)) {
-      values[arg.name] = Boolean(arg.default);
+      values[arg.name] = parseDefaultBool(arg.default);
     } else if (arg.default !== undefined && arg.default !== null) {
       values[arg.name] = String(arg.default);
     } else {
@@ -55,14 +64,21 @@ export function buildCommandDraftFromValues(
   values: Record<string, string | boolean>,
 ): string {
   const parts = ['opencli', entry.site, entry.name];
-  for (const arg of entry.args ?? []) {
+  const args = entry.args ?? [];
+  // Emit positional arguments BEFORE option flags so a boolean flag cannot
+  // accidentally consume a following positional token such as "true"/"false".
+  for (const arg of args) {
+    if (!arg.positional) continue;
     const val = values[arg.name];
-    if (arg.positional) {
-      const str = typeof val === 'string' ? val.trim() : '';
-      if (str) parts.push(quoteCommandToken(str));
-      else if (arg.required) parts.push(`{${arg.name}}`);
-    } else if (isBoolArg(arg)) {
-      const defaultBool = Boolean(arg.default);
+    const str = typeof val === 'string' ? val.trim() : '';
+    if (str) parts.push(quoteCommandToken(str));
+    else if (arg.required) parts.push(`{${arg.name}}`);
+  }
+  for (const arg of args) {
+    if (arg.positional) continue;
+    const val = values[arg.name];
+    if (isBoolArg(arg)) {
+      const defaultBool = parseDefaultBool(arg.default);
       if (defaultBool) {
         // Explicit `--flag false` required to disable a default-true option.
         if (val === false) parts.push(`--${arg.name}`, 'false');
@@ -72,7 +88,11 @@ export function buildCommandDraftFromValues(
     } else {
       const str = typeof val === 'string' ? val.trim() : '';
       if (str) {
-        parts.push(`--${arg.name}`, quoteCommandToken(str));
+        if (str.startsWith('-') && !/^-\d+(\.\d+)?$/.test(str)) {
+          parts.push(`--${arg.name}=${quoteCommandToken(str)}`);
+        } else {
+          parts.push(`--${arg.name}`, quoteCommandToken(str));
+        }
       } else if (arg.required) {
         parts.push(`--${arg.name}`, `{${arg.name}}`);
       }
@@ -89,25 +109,41 @@ function tokenizeCommandDraftDetailed(input: string, t: T): ParsedToken[] {
   let hasToken = false;
   let wasQuoted = false;
   let quote: '"' | "'" | null = null;
-  let escaping = false;
+  const trimmed = input.trim();
 
-  for (const char of input.trim()) {
-    if (escaping) {
-      current += char;
-      hasToken = true;
-      escaping = false;
-      continue;
-    }
-    if (char === '\\') {
-      escaping = true;
-      continue;
-    }
-    if (quote) {
-      if (char === quote) {
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const char = trimmed[i];
+    if (quote === "'") {
+      // Single-quoted strings are fully literal (preserves Windows paths like 'C:\Users\...').
+      if (char === "'") {
         quote = null;
       } else {
         current += char;
       }
+      hasToken = true;
+      continue;
+    }
+    if (quote === '"') {
+      if (char === '\\' && i + 1 < trimmed.length && (trimmed[i + 1] === '"' || trimmed[i + 1] === '\\')) {
+        current += trimmed[i + 1];
+        i += 1;
+        hasToken = true;
+        continue;
+      }
+      if (char === '"') {
+        quote = null;
+      } else {
+        current += char;
+      }
+      hasToken = true;
+      continue;
+    }
+    if (char === '\\') {
+      if (i + 1 >= trimmed.length) {
+        throw new Error(t('commandDraftQuoteError'));
+      }
+      current += trimmed[i + 1];
+      i += 1;
       hasToken = true;
       continue;
     }
@@ -130,7 +166,7 @@ function tokenizeCommandDraftDetailed(input: string, t: T): ParsedToken[] {
     hasToken = true;
   }
 
-  if (quote || escaping) {
+  if (quote) {
     throw new Error(t('commandDraftQuoteError'));
   }
   if (hasToken) tokens.push({ value: current, quoted: wasQuoted });
@@ -146,9 +182,6 @@ export function parseCommandDraft(
   draft: string,
   t: T,
 ): string[] {
-  if (/\{[^}\s]+\}/.test(draft)) {
-    throw new Error(t('commandDraftPlaceholderError'));
-  }
   const tokens = tokenizeCommandDraftDetailed(draft, t);
   if (
     tokens[0]?.value !== 'opencli' ||
@@ -158,6 +191,9 @@ export function parseCommandDraft(
     throw new Error(t('commandDraftPrefixError'));
   }
   const args = tokens.slice(3);
+  if (args.some(({ value, quoted }) => !quoted && /\{[^}\s]+\}/.test(value))) {
+    throw new Error(t('commandDraftPlaceholderError'));
+  }
   if (
     args.some(
       ({ value, quoted }) =>
