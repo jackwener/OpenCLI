@@ -760,16 +760,7 @@ function clickNewChatScript() {
     })()
   `;
 }
-function openGeminiToolsMenuScript() {
-    return `
-    (() => {
-      const labels = ['tools', 'tool', 'mode', '研究', 'deep research', 'deep-research', '工具', '업로드 및 도구'];
-      const normalize = (value) => (value || '').replace(/\\s+/g, ' ').trim().toLowerCase();
-      const matchesLabel = (value) => {
-        const text = normalize(value);
-        return labels.some((label) => text.includes(label));
-      };
-
+const GEMINI_MENU_CONTROLS = `
       const isDisabled = (el) => {
         if (!(el instanceof HTMLElement)) return true;
         if ('disabled' in el && el.disabled) return true;
@@ -793,7 +784,18 @@ function openGeminiToolsMenuScript() {
       };
 
       const isInteractable = (el) => isVisible(el) && !isDisabled(el);
+`;
+function openGeminiToolsMenuScript() {
+    return `
+    (() => {
+      const labels = ['tools', 'tool', '研究', 'deep research', 'deep-research', '工具', '업로드 및 도구'];
+      const normalize = (value) => (value || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+      const matchesLabel = (value) => {
+        const text = normalize(value);
+        return labels.some((label) => text.includes(label));
+      };
 
+      ${GEMINI_MENU_CONTROLS}
       const roots = [
         document.querySelector('main'),
         document.querySelector('[role="main"]'),
@@ -858,101 +860,53 @@ function openGeminiToolsMenuScript() {
 function selectGeminiToolScript(labels) {
     const labelsJson = JSON.stringify(labels);
     return `
-    (async () => {
-      const targetLabels = ${labelsJson};
-      const isDisabled = (el) => {
-        if (!(el instanceof HTMLElement)) return true;
-        if ('disabled' in el && el.disabled) return true;
-        if (el.hasAttribute('disabled')) return true;
-        const ariaDisabled = (el.getAttribute('aria-disabled') || '').toLowerCase();
-        return ariaDisabled === 'true';
-      };
-
-      const isVisible = (el) => {
-        if (!(el instanceof HTMLElement)) return false;
-        if (el.hidden || el.closest('[hidden]')) return false;
-        const ariaHidden = el.getAttribute('aria-hidden');
-        if (ariaHidden && ariaHidden.toLowerCase() === 'true') return false;
-        if (el.closest('[aria-hidden="true"]')) return false;
-        const style = window.getComputedStyle(el);
-        if (style.display === 'none' || style.visibility === 'hidden') return false;
-        if (Number(style.opacity) === 0) return false;
-        if (style.pointerEvents === 'none') return false;
-        const rect = el.getBoundingClientRect();
-        return rect.width > 0 && rect.height > 0;
-      };
-
-      const isInteractable = (el) => isVisible(el) && !isDisabled(el);
-
+    (async (targetLabels) => {
+      ${GEMINI_MENU_CONTROLS}
       const normalized = Array.isArray(targetLabels)
         ? targetLabels.map((label) => String(label || '').trim()).filter((label) => label)
         : [];
       const lowered = normalized.map((label) => label.toLowerCase());
       if (lowered.length === 0) return '';
 
-      const findAndClickInVisibleMenus = () => {
-        const menuSelectors = [
-          '[role="menu"]',
-          '[role="listbox"]',
-          '[aria-label*="tool" i]',
-          '[aria-label*="mode" i]',
-          '[aria-modal="true"]',
-        ];
-        const menuRoots = Array.from(document.querySelectorAll(menuSelectors.join(','))).filter(isVisible);
-        if (menuRoots.length === 0) return '';
-        const seen = new Set();
-
-        for (const root of menuRoots) {
-          const candidates = Array.from(root.querySelectorAll('button, [role="menuitem"], [role="option"], [role="button"], a, li'));
-          for (const node of candidates) {
-            if (seen.has(node)) continue;
-            seen.add(node);
+      const menuSelectors = [
+        '[role="menu"]',
+        '[role="listbox"]',
+        '[aria-label*="tool" i]',
+        '[aria-label*="mode" i]',
+        '[aria-modal="true"]',
+      ];
+      const select = (expand) => {
+        let more;
+        for (const root of document.querySelectorAll(menuSelectors.join(','))) {
+          if (!isVisible(root)) continue;
+          for (const node of root.querySelectorAll('button, [role="menuitem"], [role="option"], [role="button"], a, li')) {
             if (!isInteractable(node)) continue;
             const text = (node.textContent || '').trim().toLowerCase();
             const aria = (node.getAttribute('aria-label') || '').trim().toLowerCase();
-            if (!text && !aria) continue;
-            const combined = \`\${text} \${aria}\`.trim();
-            for (let index = 0; index < lowered.length; index += 1) {
-              const label = lowered[index];
-              if (label && combined.includes(label)) {
-                if (node instanceof HTMLElement) node.click();
-                return normalized[index];
-              }
+            const index = lowered.findIndex(label => text.includes(label) || aria.includes(label));
+            if (index !== -1) {
+              node.click();
+              return normalized[index];
             }
+            if (expand && !more && node.matches('button, [role="button"], [role="menuitem"]')
+                && node.getAttribute('aria-expanded') !== 'true'
+                && [text, aria].some(value => value === 'more tools' || value === '更多工具')) more = node;
           }
         }
-        return '';
+        if (!more) return '';
+        more.click();
+        return null;
       };
 
-      let match = findAndClickInVisibleMenus();
-      if (match) return match;
-
-      // Gemini hides some tools (e.g. Deep Research) behind a "More tools" / "更多工具"
-      // submenu. Expand any such expander inside an already-open menu and retry once.
-      const moreToolsTokens = ['more tools', '更多工具'];
-      const openMenus = Array.from(document.querySelectorAll('[role="menu"], [role="listbox"], [aria-modal="true"]')).filter(isVisible);
-      let expanded = false;
-      for (const menu of openMenus) {
-        const expandables = Array.from(menu.querySelectorAll('button, [role="button"], [role="menuitem"]')).filter(isInteractable);
-        const more = expandables.find((node) => {
-          const text = (node.textContent || '').trim().toLowerCase();
-          const aria = (node.getAttribute('aria-label') || '').trim().toLowerCase();
-          return moreToolsTokens.some((token) => (text && text.includes(token)) || (aria && aria.includes(token)));
-        });
-        if (more instanceof HTMLElement) {
-          more.click();
-          expanded = true;
-          break;
-        }
-      }
-      if (expanded) {
-        await new Promise((resolve) => setTimeout(resolve, 600));
-        match = findAndClickInVisibleMenus();
+      const direct = select(true);
+      if (direct !== null) return direct;
+      for (let attempt = 0; attempt < 10; attempt++) {
+        await new Promise(resolve => setTimeout(resolve, 100));
+        const match = select(false);
         if (match) return match;
       }
-
       return '';
-    })()
+    })(${labelsJson})
   `;
 }
 function clickGeminiConfirmButtonScript(labels) {
@@ -1227,7 +1181,7 @@ export async function getCurrentGeminiUrl(page) {
 }
 export async function openGeminiToolsMenu(page) {
     await ensureGeminiPage(page);
-    const opened = await page.evaluate(openGeminiToolsMenuScript());
+    const opened = await page.evaluateOnce(openGeminiToolsMenuScript());
     if (opened) {
         await page.wait(0.5);
         return true;
@@ -1235,9 +1189,8 @@ export async function openGeminiToolsMenu(page) {
     return false;
 }
 export async function selectGeminiTool(page, labels) {
-    await ensureGeminiPage(page);
-    await openGeminiToolsMenu(page);
-    const matched = await page.evaluate(selectGeminiToolScript(labels));
+    if (!await openGeminiToolsMenu(page)) return '';
+    const matched = await page.evaluateOnce(selectGeminiToolScript(labels));
     return typeof matched === 'string' ? matched : '';
 }
 export async function waitForGeminiConfirmButton(page, labels, timeoutSeconds) {
