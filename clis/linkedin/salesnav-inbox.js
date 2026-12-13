@@ -1,6 +1,6 @@
 import { cli, Strategy } from '@jackwener/opencli/registry';
 import { ArgumentError, AuthRequiredError, CommandExecutionError, EmptyResultError } from '@jackwener/opencli/errors';
-import { unwrapEvaluateResult } from './shared.js';
+import { linkedInFetch, unwrapEvaluateResult } from './shared.js';
 
 const LINKEDIN_DOMAIN = 'www.linkedin.com';
 const SALES_INBOX_URL = 'https://www.linkedin.com/sales/inbox/';
@@ -95,8 +95,7 @@ function parseSalesnavThreads(json) {
 function fetchJsonScript(url, csrf) {
   return String.raw`(async () => {
     try {
-      const res = await fetch(${JSON.stringify(url)}, {
-        credentials: 'include',
+      const res = await (${linkedInFetch.toString()})(${JSON.stringify(url)}, {
         headers: {
           'csrf-token': ${JSON.stringify(csrf)},
           'x-restli-protocol-version': '2.0.0',
@@ -106,8 +105,8 @@ function fetchJsonScript(url, csrf) {
       const text = await res.text();
       let json = null;
       try { json = text ? JSON.parse(text) : null; } catch (_) { json = null; }
-      if (res.status === 401 || res.status === 403) return { authRequired: true, status: res.status, text };
-      if (!res.ok) return { error: 'HTTP ' + res.status, status: res.status, text, json };
+      if (res.status === 401 || res.status === 403) return { authRequired: true, status: res.status };
+      if (!res.ok) return { error: 'HTTP ' + res.status, status: res.status };
       return { status: res.status, json };
     } catch (e) {
       return { error: 'fetch failed: ' + ((e && e.message) || String(e)) };
@@ -125,7 +124,7 @@ export async function getCsrf(page) {
 export async function fetchSalesnavJson(page, csrf, url, label) {
   const result = unwrapEvaluateResult(await page.evaluate(fetchJsonScript(url, csrf)));
   if (result?.authRequired) throw new AuthRequiredError(LINKEDIN_DOMAIN, `${label} authentication failed (HTTP ${result.status || 'auth_required'}).`);
-  if (result?.error || !result?.json) throw new CommandExecutionError(`${label} returned an unexpected response`, `${result?.error || 'no_json'}\n${normalizeWhitespace(result?.text || '').slice(0, 500)}`);
+  if (result?.error || !result?.json) throw new CommandExecutionError(`${label} returned an unexpected response`, result?.error || 'Missing JSON response');
   return result.json;
 }
 

@@ -1,3 +1,4 @@
+import { linkedInFetch } from './shared.js';
 import { AuthRequiredError, CommandExecutionError } from '@jackwener/opencli/errors';
 import { registerSiteAuthCommands } from '../_shared/site-auth.js';
 
@@ -17,7 +18,7 @@ async function verifyLinkedinIdentity(page) {
       const jsessionRaw = (document.cookie.split('; ').find(c => c.startsWith('JSESSIONID=')) || '').split('=')[1] || '';
       const csrf = jsessionRaw.replace(/^"|"$/g, '');
       if (!csrf) return { kind: 'auth', detail: 'LinkedIn JSESSIONID missing — csrf token unavailable' };
-      const res = await fetch('/voyager/api/me', { credentials: 'include', headers: { 'csrf-token': csrf, 'Accept': 'application/json' } });
+      const res = await (${linkedInFetch.toString()})('/voyager/api/me', { headers: { 'csrf-token': csrf, 'Accept': 'application/json' } });
       if (res.status === 401 || res.status === 403) {
         return { kind: 'auth', detail: 'LinkedIn /voyager/api/me HTTP ' + res.status };
       }

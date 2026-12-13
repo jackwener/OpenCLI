@@ -21,7 +21,9 @@ describe('linkedin connections', () => {
             evaluate: async script => {
                 if (!script.includes('/voyager/api/relationships/connections')) return false;
                 return runInNewContext(script, {
-                    fetch: async path => {
+                    URL, location: { origin: 'https://www.linkedin.com' },
+                    fetch: async (path, init) => {
+                        expect(init).toMatchObject({ redirect: 'error', credentials: 'same-origin', mode: 'same-origin' });
                         const params = new URL(path, 'https://www.linkedin.com').searchParams;
                         calls.push(Object.fromEntries(params));
                         const elements = Array.from({ length: Number(params.get('count')) },
@@ -37,6 +39,27 @@ describe('linkedin connections', () => {
             { start: '40', count: '2', sortType: 'RECENTLY_ADDED' },
         ]);
         expect(rows.at(-1)).toMatchObject({ rank: 42, public_id: 'user59' });
+    });
+
+    it('stops before dispatch if the tab has left LinkedIn', async () => {
+        let requests = 0;
+        const page = {
+            goto: async () => {},
+            wait: async () => {},
+            getCookies: async () => [{ name: 'JSESSIONID', value: 'fixture' }],
+            evaluate: async script => {
+                if (!script.includes('/voyager/api/relationships/connections')) return false;
+                return runInNewContext(script, {
+                    URL, location: { origin: 'https://other.example' },
+                    fetch: async () => {
+                        requests++;
+                        return { ok: true, json: async () => ({ elements: [conn(1)] }) };
+                    },
+                });
+            },
+        };
+        await expect(getRegistry().get('linkedin/connections').func(page, { limit: 1 })).rejects.toThrow();
+        expect(requests).toBe(0);
     });
 
     it('maps a connection element to a row', () => {

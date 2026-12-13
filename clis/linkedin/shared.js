@@ -2,6 +2,18 @@ import { ArgumentError, AuthRequiredError, CommandExecutionError } from '@jackwe
 
 export const LINKEDIN_DOMAIN = 'www.linkedin.com';
 
+// This function is serialized into the browser. Validate both the live tab
+// and the destination in the same evaluation that attaches the session header.
+export function linkedInFetch(path, options) {
+  const origin = 'https://www.linkedin.com';
+  const target = new URL(path, origin);
+  if (location.origin !== origin || target.origin !== origin || target.username || target.password
+      || !(target.pathname.startsWith('/voyager/api/') || target.pathname.startsWith('/sales-api/'))) {
+    throw new Error('Expected an API request from the LinkedIn tab to LinkedIn');
+  }
+  return fetch(target.href, { ...options, mode: 'same-origin', credentials: 'same-origin', redirect: 'error' });
+}
+
 export function unwrapEvaluateResult(payload) {
   if (payload && typeof payload === 'object' && 'data' in payload && 'session' in payload) return payload.data;
   return payload;
