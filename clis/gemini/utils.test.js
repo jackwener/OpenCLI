@@ -267,6 +267,12 @@ describe('gemini evaluate result boundaries', () => {
             clicks: 0,
         });
     });
+    it('trusts an expanded sidebar over a stale open label', () => {
+        expect(runExpandRecentScript('<button data-test-id="side-nav-sparkle-button" aria-expanded="true" aria-label="Open sidebar"></button>')).toEqual({
+            changed: false,
+            clicks: 0,
+        });
+    });
     it('unwraps Browser Bridge envelopes for conversation lists', async () => {
         const page = createPageMock();
         const evaluate = vi.mocked(page.evaluate);
