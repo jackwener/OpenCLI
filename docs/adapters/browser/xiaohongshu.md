@@ -86,6 +86,8 @@ opencli xiaohongshu delete-note 6a08ba0b000000000702a893 --execute
 
 `note` preserves the original field/value rows and appends available metadata in the same page read. `images` is an ordered array. `has_video` can be true even when there is no playable `video` URL. `date` and `location` come from the detail panel.
 
+Search preserves the website order. `likes`, `collects` and `comments` use named counts from the current search results or identified card labels. An empty string means unavailable and `"0"` means a reported zero. A generic sort counter is ignored.
+
 > Note: `note` and `comments` now require a full signed note URL with `xsec_token`. `download` accepts either a signed note URL or an `xhslink` short link. Bare note IDs are no longer reliable on xiaohongshu.
 > With `comments --with-replies`, `reply_to` is the direct reply target displayed by the page. Replies without an explicit `回复 <name>` marker target the enclosing top-level comment.
 > `ask` is separate from ordinary `search`: it submits the question to 点点, returns `answer`, `source_count`, and `sources[]`, and keeps `xsec_token` in JSON when Xiaohongshu returns one. The current 点点 source API may return bare note IDs without `xsec_token`; in that case `url` falls back to `/explore/<note_id>` and `xsec_token` is an empty string. Each source also carries the engagement and identity metadata 点点 returns: `like_count`, `note_type` (`normal`/`video`), `user_id`, and `published_at` (each omitted when 点点 does not provide it), so citation analysis can read likes and note format without a follow-up `search`/`note` round-trip.

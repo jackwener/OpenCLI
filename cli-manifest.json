@@ -42528,8 +42528,11 @@
       "title",
       "author",
       "likes",
+      "collects",
+      "comments",
       "published_at",
-      "url"
+      "url",
+      "author_url"
     ],
     "type": "js",
     "modulePath": "xiaohongshu/search.js",

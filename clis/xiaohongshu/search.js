@@ -164,13 +164,13 @@ export function mergeHarvestedRow(acc, row, webHost = '') {
         return true;
     }
     let changed = false;
-    for (const field of ['title', 'author', 'author_url']) {
+    for (const field of ['title', 'author', 'author_url', 'likes', 'collects', 'comments']) {
         if (!prev[field] && row?.[field]) {
             prev[field] = row[field];
             changed = true;
         }
     }
-    if ((!prev.likes || prev.likes === '0') && row?.likes && row.likes !== '0') {
+    if (webHost === 'www.rednote.com' && prev.likes === '0' && row?.likes && row.likes !== '0') {
         prev.likes = row.likes;
         changed = true;
     }
@@ -234,6 +234,22 @@ export function stripXhsAuthorDateSuffix(value) {
     return stripped || text;
 }
 
+// Numeric zero is evidence. A generic .count may instead be the selected
+// sort metric and can never establish which field it belongs to.
+function searchCounts(info) {
+    const count = value => {
+        if (typeof value === 'number') return Number.isSafeInteger(value) && value >= 0 ? String(value) : '';
+        if (typeof value !== 'string') return '';
+        const text = value.trim();
+        return /^(?:\d+|\d{1,3}(?:,\d{3})+)(?:(?:\.\d+)?[万亿kKmMwW])?$/.test(text) ? text : '';
+    };
+    return {
+        likes: count(info?.likedCount ?? info?.liked_count),
+        collects: count(info?.collectedCount ?? info?.collected_count),
+        comments: count(info?.commentCount ?? info?.comment_count),
+    };
+}
+
 function extractSearchRows(webHost) {
     const normalizeUrl = (href) => {
         if (!href)
@@ -287,7 +303,6 @@ function extractSearchRows(webHost) {
             const nameChild = authorWrapEl.querySelector('.name');
             author = nameChild ? cleanText(nameChild.textContent || '') : stripXhsAuthorDateSuffix(authorWrapEl.textContent || '');
         }
-        const likesEl = el.querySelector('.count, .like-count, .like-wrapper .count');
         // Prefer search_result link (preserves xsec_token) over generic /explore/ link
         const detailLinkEl = el.querySelector('a.cover.mask') ||
             el.querySelector('a[href*="/search_result/"]') ||
@@ -309,12 +324,18 @@ function extractSearchRows(webHost) {
             const captionSpan = detailLinkEl?.querySelector('span');
             title = cleanText(captionSpan?.textContent || '');
         }
-        const rawLikes = cleanText(likesEl?.textContent || '');
-        const likes = (!rawLikes || /^(?:赞|like|likes)$/i.test(rawLikes)) ? '0' : rawLikes;
+        const named = webHost === 'www.xiaohongshu.com';
+        const rawLikes = cleanText(el.querySelector(named ? '.like-count' : '.count, .like-count')?.textContent);
+        const likes = /^(?:赞|like|likes)$/i.test(rawLikes) ? '0' : rawLikes;
+        const collects = cleanText(el.querySelector('[id="note-page-collect-board-guide"] .count, .collect-count')?.textContent);
         results.push({
             title,
             author,
-            likes,
+            ...(named ? searchCounts({
+                likedCount: likes,
+                collectedCount: collects === '收藏' ? '0' : collects,
+                commentCount: el.querySelector('.comment-count, .comment-wrapper .count')?.textContent,
+            }) : { likes: likes || '0' }),
             url,
             author_url: normalizeUrl(authorLinkEl?.getAttribute('href') || ''),
         });
@@ -342,6 +363,14 @@ function requireTrustedHarvestRow(row, index, webHost) {
     for (const field of ['title', 'author', 'likes', 'url', 'author_url']) {
         if (typeof row[field] !== 'string') {
             throw new CommandExecutionError(`Unexpected Xiaohongshu search harvest row ${index + 1} shape; expected string ${field}.`);
+        }
+    }
+    if (webHost === XHS_SEARCH_SITE.webHost) {
+        for (const key of ['collects', 'comments']) {
+            if (row[key] === undefined) row[key] = '';
+            if (typeof row[key] !== 'string') {
+                throw new CommandExecutionError(`Invalid search count in row ${index + 1}: ${key}`);
+            }
         }
     }
     if (!noteUrlInfo(row.url, webHost).key) {
@@ -671,10 +700,14 @@ function buildApplySearchFiltersJs(requestedFilters) {
           if (stableSamples < 3) {
             return { status: 'timeout', detail: request.group + '/' + request.option };
           }
-          const finalPanel = await openPanel();
-          if (finalPanel.status !== 'ok') return finalPanel;
-          const finalFound = findOption(finalPanel.panel, request);
-          if (finalFound.status !== 'ok' || !isActive(finalFound.option)) {
+        }
+        // A later selection can reset an earlier one. Read back the entire
+        // vector once the last change has settled, without repeating a click.
+        const finalPanel = await openPanel();
+        if (finalPanel.status !== 'ok') return finalPanel;
+        for (const request of requestedFilters) {
+          const found = findOption(finalPanel.panel, request);
+          if (found.status !== 'ok' || !isActive(found.option)) {
             return { status: 'inactive', detail: request.group + '/' + request.option };
           }
         }
@@ -802,6 +835,7 @@ export function buildScrollUntilJs(targetCount, maxScrolls = 15) {
 export function buildSearchExtractJs(webHost) {
     return `
       (() => {
+        const searchCounts = ${searchCounts.toString()};
         const stripXhsAuthorDateSuffix = ${stripXhsAuthorDateSuffix.toString()};
         const extractSearchRows = ${extractSearchRows.toString()};
         return extractSearchRows(${JSON.stringify(webHost)});
@@ -813,7 +847,6 @@ export function buildSearchExtractJs(webHost) {
 const RECOVER_AI_SEARCH_JS = `
       async (query, webHost, targetCount, deadline, rows) => {
         ${buildSearchEntryHelpersJs()}
-        ${PINIA_ACCESS_JS}
         const keyword = new URLSearchParams(location.search).get('keyword');
         if (location.pathname !== '/search_result_ai' ||
             (keyword !== query && keyword !== encodeURIComponent(query))) return;
@@ -838,6 +871,16 @@ const RECOVER_AI_SEARCH_JS = `
             continue;
           }
 
+          if (webHost === 'www.xiaohongshu.com') {
+            // A same-keyword feed may still describe the previous sort.
+            // Only extend a verified result prefix, even after loadMore.
+            const ids = [...new Set(entries.filter(entry => isId(entry?.id) &&
+              clean(entry.noteCard?.displayTitle) && clean(entry.xsecToken)).map(entry => entry.id.toLowerCase()))];
+            const rendered = extractSearchRows(webHost).map(row => noteUrlInfo(row.url, webHost).key);
+            const matches = prefix => prefix.length >= 2 && prefix.every((id, i) => ids[i] === id);
+            if (!matches(rendered) || !matches([...rows.keys()])) return;
+          }
+
           for (const entry of entries) {
             const { id, noteCard, xsecToken } = entry ?? {};
             const title = clean(noteCard?.displayTitle);
@@ -850,7 +893,9 @@ const RECOVER_AI_SEARCH_JS = `
             mergeHarvestedRow(rows, {
               title,
               author: clean(user?.nickname) || clean(user?.nickName),
-              likes: clean(noteCard.interactInfo?.likedCount) || '0',
+              ...(webHost === 'www.xiaohongshu.com'
+                ? searchCounts(noteCard.interactInfo ?? noteCard.interact_info)
+                : { likes: clean(noteCard.interactInfo?.likedCount) || '0' }),
               url: url.href,
               author_url: isId(user?.userId) ? 'https://' + webHost + '/user/profile/' + user.userId : '',
             }, webHost);
@@ -898,11 +943,13 @@ export function buildScrollHarvestJs(webHost, targetCount, options = {}) {
         const query = ${JSON.stringify(options.query ?? null)};
         const noteUrlInfo = ${noteUrlInfo.toString()};
         const mergeHarvestedRow = ${mergeHarvestedRow.toString()};
+        const searchCounts = ${searchCounts.toString()};
         const stripXhsAuthorDateSuffix = ${stripXhsAuthorDateSuffix.toString()};
         const extractSearchRows = ${extractSearchRows.toString()};
         const usableRowCount = ${usableRowCount.toString()};
         const shouldStopScrolling = ${shouldStopScrolling.toString()};
         const isCollapsedRender = ${isCollapsedRender.toString()};
+        ${PINIA_ACCESS_JS}
         const recoverAiSearch = ${RECOVER_AI_SEARCH_JS};
         const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
         const rootScroller = document.scrollingElement || document.documentElement || document.body;
@@ -1050,6 +1097,22 @@ export function buildScrollHarvestJs(webHost, targetCount, options = {}) {
           const recovered = await recoverAiSearch(query, webHost, targetCount, startedAt + budgetMs, acc);
           if (recovered) stopReason = recovered;
           securityBlock = recovered === 'security_block';
+        }
+        // The page already has named counts. Enrich only rendered/recovered
+        // IDs for the current query, never reorder rows or install an interceptor.
+        if (webHost === 'www.xiaohongshu.com' && query !== null && !securityBlock) {
+          const store = __xhsStore('search');
+          if (store?.searchValue === query && Array.isArray(store.feeds)) {
+            for (const entry of store.feeds) {
+              const row = typeof entry?.id === 'string' && acc.get(entry.id.toLowerCase());
+              if (!row) continue;
+              const card = entry.noteCard ?? entry.note_card;
+              const counts = searchCounts(card?.interactInfo ?? card?.interact_info);
+              for (const [key, value] of Object.entries(counts)) {
+                if (value !== '') row[key] = value;
+              }
+            }
+          }
         }
         return {
           rows: Array.from(acc.values()),
@@ -1268,7 +1331,7 @@ export const command = cli({
         { name: 'scope', type: 'string', default: 'all', choices: ['all', 'seen', 'unseen', 'following'], help: 'Search scope' },
         { name: 'location', type: 'string', default: 'all', choices: ['all', 'same-city', 'nearby'], help: 'Location distance' },
     ],
-    columns: ['rank', 'title', 'author', 'likes', 'published_at', 'url'],
+    columns: ['rank', 'title', 'author', 'likes', 'collects', 'comments', 'published_at', 'url', 'author_url'],
     func: async (page, kwargs) => runSearch(page, kwargs, XHS_SEARCH_SITE),
 });
 export const __test__ = {
