@@ -46,6 +46,18 @@ export const FIND_ATTR_WHITELIST = [
   'data-testid',
 ] as const;
 
+const PICK_ATTRS_JS = `
+  function pickAttrs(el) {
+    const out = {};
+    for (const key of ATTR_WHITELIST) {
+      if (key === 'value' && (el.type === 'password' || el.type === 'hidden' || !isRendered(el))) continue;
+      const v = el.getAttribute(key);
+      if (v != null && v !== '') out[key] = v;
+    }
+    return out;
+  }
+`;
+
 export interface FindEntry {
   /** Zero-based position within the match set — pair with `--nth` on downstream commands. */
   nth: number;
@@ -115,6 +127,7 @@ export function buildFindJs(selector: string, opts: FindOptions = {}): string {
 
       ${COMPOUND_INFO_JS}
       ${RENDERED_TEXT_JS}
+      ${PICK_ATTRS_JS}
 
       let matches;
       try {
@@ -137,15 +150,6 @@ export function buildFindJs(selector: string, opts: FindOptions = {}): string {
             hint: 'Use browser state to inspect the page, or try a less specific selector.',
           },
         };
-      }
-
-      function pickAttrs(el) {
-        const out = {};
-        for (const key of ATTR_WHITELIST) {
-          const v = el.getAttribute(key);
-          if (v != null && v !== '') out[key] = v;
-        }
-        return out;
       }
 
       function isVisible(el) {
@@ -252,6 +256,7 @@ export function buildSemanticFindJs(opts: SemanticFindOptions): string {
 
       ${COMPOUND_INFO_JS}
       ${RENDERED_TEXT_JS}
+      ${PICK_ATTRS_JS}
 
       function normalize(value) {
         return String(value || '').replace(/\\s+/g, ' ').trim().toLowerCase();
@@ -324,18 +329,9 @@ export function buildSemanticFindJs(opts: SemanticFindOptions): string {
           el.getAttribute('alt') || '',
           el.getAttribute('title') || '',
           el.getAttribute('placeholder') || '',
-          el.getAttribute('value') || '',
+          el.type === 'password' || el.type === 'hidden' ? '' : el.getAttribute('value') || '',
           el.textContent || '',
         ].filter(Boolean).join(' ');
-      }
-
-      function pickAttrs(el) {
-        const out = {};
-        for (const key of ATTR_WHITELIST) {
-          const v = el.getAttribute(key);
-          if (v != null && v !== '') out[key] = v;
-        }
-        return out;
       }
 
       function isVisible(el) {

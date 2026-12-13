@@ -1,17 +1,21 @@
 /** Browser-side text for user-facing reads and previews. Keep locator fingerprints independent. */
 export const RENDERED_TEXT_JS = `
-  function renderedText(el) {
-    // innerText on an unrendered target can return its entire textContent.
-    function rendered(node) {
-      if (node.closest?.('script, style, noscript, template, [hidden]')) return false;
-      while (node.checkVisibility && !node.checkVisibility({ visibilityProperty: true })) {
-        // display:contents has no box of its own but its children still render.
-        if (getComputedStyle(node).display !== 'contents' || !node.parentElement) return false;
-        node = node.parentElement;
-      }
-      return true;
+  // innerText can return raw textContent on an unrendered target.
+  function isRendered(node) {
+    if (node.closest?.('script, style, noscript, template, [hidden]')) return false;
+    for (; node; node = node.parentElement) {
+      if (node.checkVisibility?.({ visibilityProperty: true, opacityProperty: true, contentVisibilityAuto: true })) return true;
+      const style = node.ownerDocument?.defaultView?.getComputedStyle(node);
+      if (!style) return false;
+      // display:contents has no box of its own but its children still render.
+      if (node.checkVisibility && style.display !== 'contents') return false;
+      if (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse'
+          || style.contentVisibility === 'hidden' || style.opacity === '0') return false;
     }
-    if (!rendered(el)) return '';
+    return true;
+  }
+  function renderedText(el) {
+    if (!isRendered(el)) return '';
     const text = el.innerText;
     if (typeof text === 'string') return text.trim();
 
@@ -19,7 +23,7 @@ export const RENDERED_TEXT_JS = `
     const walker = el.ownerDocument.createTreeWalker(el, NodeFilter.SHOW_TEXT);
     let value = '';
     for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-      if (node.parentElement && rendered(node.parentElement)) value += node.data;
+      if (node.parentElement && isRendered(node.parentElement)) value += node.data;
     }
     return value.trim();
   }

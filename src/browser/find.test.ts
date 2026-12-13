@@ -114,6 +114,25 @@ describe('rendered browser text', () => {
     expect(JSON.stringify(stale)).not.toContain('MARKER');
   });
 
+  it('keeps password and hidden field values out of both find previews', () => {
+    const dom = page('<input type="PASSWORD" data-testid="field" value="PASSWORD_MARKER">'
+      + '<input type="hidden" data-testid="field" value="HIDDEN_MARKER">');
+    for (const js of [buildFindJs('input'), buildSemanticFindJs({ testid: 'field' })]) {
+      const result = dom.window.eval(js) as FindResult;
+      expect(result.entries).toHaveLength(2);
+      expect(JSON.stringify(result)).not.toContain('_MARKER');
+    }
+  });
+
+  it('checks ancestor visibility when native visibility checks are unavailable', () => {
+    const dom = page('<div style="display:none"><button>HIDDEN_MARKER</button></div>'
+      + '<svg><text>Graph</text><text style="visibility:hidden">SVG_MARKER</text></svg>');
+    for (const selector of ['button', 'svg']) {
+      const result = dom.window.eval(buildFindJs(selector)) as FindResult;
+      expect(result.entries[0].text).toBe(selector === 'svg' ? 'Graph' : '');
+    }
+  });
+
   it('does not fall back to unrendered text on direct targets, empty innerText or SVG', () => {
     const dom = page('<script type="application/json">SCRIPT_MARKER</script><div hidden>HIDDEN_MARKER</div>'
       + '<main>EMPTY_MARKER</main><svg><text>Chart</text><script>SVG_MARKER</script></svg>');
