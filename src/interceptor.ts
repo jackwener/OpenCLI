@@ -151,9 +151,14 @@ export function generateTapInterceptorJs(patternExpr: string): {
 } {
   return {
     setupVar: `
-      let captured = null;
+      let captured;
       let captureResolve;
       const capturePromise = new Promise(r => { captureResolve = r; });
+      function capture(value) {
+        if (captured !== undefined) return;
+        captured = value;
+        captureResolve();
+      }
       const capturePattern = ${patternExpr};
       ${DISGUISE_FN}
     `,
@@ -167,8 +172,8 @@ export function generateTapInterceptorJs(patternExpr: string): {
         try {
           const url = typeof fetchArgs[0] === 'string' ? fetchArgs[0]
             : fetchArgs[0] instanceof Request ? fetchArgs[0].url : String(fetchArgs[0]);
-          if (capturePattern && url.includes(capturePattern) && !captured) {
-            try { captured = await resp.clone().json(); captureResolve(); } catch {}
+          if (capturePattern && url.includes(capturePattern) && captured === undefined) {
+            capture(await resp.clone().json());
           }
         } catch {}
         return resp;
@@ -184,8 +189,8 @@ export function generateTapInterceptorJs(patternExpr: string): {
       XMLHttpRequest.prototype.send = __disguise(function(body) {
         if (capturePattern && this.__iurl?.includes(capturePattern)) {
           this.addEventListener('load', function() {
-            if (!captured) {
-              try { captured = JSON.parse(this.responseText); captureResolve(); } catch {}
+            if (captured === undefined) {
+              try { capture(JSON.parse(this.responseText)); } catch {}
             }
           });
         }

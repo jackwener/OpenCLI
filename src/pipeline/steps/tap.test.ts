@@ -19,6 +19,7 @@ function fakePage(
 ): IPage {
   const win: Record<string, unknown> = {
     setTimeout,
+    clearTimeout,
     Request: class {},
     XMLHttpRequest: class {
       open() {}
@@ -37,6 +38,18 @@ function fakePage(
 }
 
 describe('stepTap', () => {
+  it.each([null, false, 0, ''])('keeps a captured JSON value of %j', async (value) => {
+    const page = fakePage(win => ({ feed: { load: () => win.fetch('/list') } }), value);
+    await expect(stepTap(page, { store: 'feed', action: 'load', capture: '/list', timeout: 0.01 }, null, {}))
+      .resolves.toBe(value);
+  });
+
+  it('does not pass the entire envelope to map if the requested list is missing', async () => {
+    const page = fakePage(win => ({ feed: { load: () => win.fetch('/list') } }), { data: {} });
+    await expect(stepTap(page, { store: 'feed', action: 'load', capture: '/list', select: 'data.rows' }, null, {}))
+      .rejects.toThrow('data.rows');
+  });
+
   it('returns the captured response, narrowed by select', async () => {
     const page = fakePage(
       (win) => ({ notification: { load: () => win.fetch('https://example.com/api/you/mentions') } }),
