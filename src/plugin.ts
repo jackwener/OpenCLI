@@ -589,7 +589,7 @@ function installDependencies(dir: string): void {
   }
 }
 
-function finalizePluginRuntime(pluginDir: string): void {
+function requireHostLink(pluginDir: string): void {
   // Symlink host opencli so TS plugins resolve '@jackwener/opencli/registry'
   // against the running host, not a stale npm-published version.
   if (!linkHostOpencli(pluginDir)) {
@@ -598,7 +598,10 @@ function finalizePluginRuntime(pluginDir: string): void {
       'Check that the plugin directory is writable and retry the install or update.'
     );
   }
+}
 
+function finalizePluginRuntime(pluginDir: string): void {
+  requireHostLink(pluginDir);
   // Transpile .ts → .js via esbuild (production node can't load .ts directly).
   transpilePluginTs(pluginDir);
 }
@@ -622,13 +625,15 @@ function postInstallLifecycle(pluginDir: string): void {
  */
 function postInstallMonorepoLifecycle(repoDir: string, pluginDirs: string[]): void {
   installDependencies(repoDir);
-  linkHostOpencli(repoDir);
   for (const pluginDir of pluginDirs) {
     if (pluginDir !== repoDir && hasOwnDependencies(pluginDir)) {
       installDependencies(pluginDir);
     }
-    finalizePluginRuntime(pluginDir);
   }
+  // Workspace installs can prune links. Publish them last, including the root
+  // that Node searches when resolving imports from sibling shared packages.
+  if (!pluginDirs.includes(repoDir)) requireHostLink(repoDir);
+  for (const pluginDir of pluginDirs) finalizePluginRuntime(pluginDir);
 }
 
 function ensureStandalonePluginReady(pluginDir: string): void {

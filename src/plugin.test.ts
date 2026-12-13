@@ -671,6 +671,11 @@ describe('postInstallMonorepoLifecycle', () => {
     expect(shared.ArgumentError.name).toBe('ArgumentError');
   });
 
+  it('rejects an unusable shared host link before publishing the monorepo', () => {
+    fs.writeFileSync(path.join(repoDir, 'node_modules'), 'not a directory');
+    expect(() => _postInstallMonorepoLifecycle(repoDir, [subDir])).toThrow('Failed to link the host');
+  });
+
   it('installs dependencies at the monorepo root and skips sub-plugins without own dependencies', () => {
     _postInstallMonorepoLifecycle(repoDir, [subDir]);
 
