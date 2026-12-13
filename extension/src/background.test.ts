@@ -517,6 +517,68 @@ describe('background tab isolation', () => {
     expect(waitForDownload).toHaveBeenCalledWith('receipt', 1234);
   });
 
+  describe('set-file-input without file URL access', () => {
+    const fileAccessFailure = {
+      ok: false,
+      errorCode: 'file_access_denied',
+      error: expect.stringMatching(/^Not allowed: /),
+      errorHint: expect.stringContaining('Allow access to file URLs'),
+    };
+
+    async function upload(fileAccess: (() => Promise<boolean>) | undefined, cdpError?: Error) {
+      const { chrome } = createChromeMock();
+      vi.stubGlobal('chrome', { ...chrome, ...(fileAccess ? { extension: { isAllowedFileSchemeAccess: fileAccess } } : {}) });
+      const setFileInputFiles = vi.fn(async () => { if (cdpError) throw cdpError; });
+      vi.doMock('./cdp', () => ({
+        registerListeners: vi.fn(),
+        registerFrameTracking: vi.fn(),
+        hasActiveNetworkCapture: vi.fn(() => false),
+        detach: vi.fn(async () => {}),
+        setFileInputFiles,
+      }));
+      const mod = await import('./background');
+      mod.__test__.setAutomationWindowId(adapterKey('douyin'), 1);
+      const result = await mod.__test__.handleCommand({
+        id: 'upload',
+        action: 'set-file-input',
+        files: ['/tmp/a.mp4'],
+        session: 'douyin',
+        surface: 'adapter',
+      });
+      return { result, setFileInputFiles };
+    }
+
+    it('preserves successful uploads even if file URL access is disabled', async () => {
+      const probe = vi.fn(async () => false);
+      const { result } = await upload(probe);
+      expect(result.ok).toBe(true);
+      expect(probe).not.toHaveBeenCalled();
+    });
+
+    it('explains a denied file operation when file access is off', async () => {
+      const { result, setFileInputFiles } = await upload(async () => false, new Error('{"code":-32000,"message":"Not allowed"}'));
+      expect(result).toMatchObject(fileAccessFailure);
+      expect(setFileInputFiles).toHaveBeenCalledTimes(1);
+    });
+
+    it('preserves a denial when the permission is unknown', async () => {
+      const denied = new Error('{"code":-32000,"message":"Not allowed"}');
+      expect((await upload(undefined, denied)).result.error).toBe(denied.message);
+    });
+
+    it('preserves a selector failure regardless of the permission', async () => {
+      const unrelated = new Error('No element found matching selector');
+      expect((await upload(async () => false, unrelated)).result.error).toBe(unrelated.message);
+    });
+
+    it('keeps the original CDP error when file access is on', async () => {
+      const { result, setFileInputFiles } = await upload(async () => true, new Error('{"code":-32000,"message":"Not allowed"}'));
+      expect(setFileInputFiles).toHaveBeenCalledWith(1, ['/tmp/a.mp4'], undefined);
+      expect(result).toMatchObject({ ok: false, error: '{"code":-32000,"message":"Not allowed"}' });
+      expect(result).not.toHaveProperty('errorHint');
+    });
+  });
+
   it('routes exec frameIndex through the same cross-origin frame ordering as handleFrames', async () => {
     const { chrome } = createChromeMock();
     vi.stubGlobal('chrome', chrome);

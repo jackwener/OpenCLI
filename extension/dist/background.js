@@ -2873,6 +2873,17 @@ async function handleSetFileInput(cmd, leaseKey) {
     await setFileInputFiles(tabId, cmd.files, cmd.selector);
     return pageScopedResult(cmd.id, tabId, { count: cmd.files.length });
   } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    if (message === "Not allowed" || /"message"\s*:\s*"Not allowed"/.test(message)) {
+      const allowed = await chrome.extension?.isAllowedFileSchemeAccess?.().catch(() => void 0);
+      if (allowed === false) {
+        return errorResult(cmd.id, new CommandFailure(
+          "file_access_denied",
+          "Not allowed: Chrome denied file selection and file URL access is disabled.",
+          'If you trust this extension with local files, open chrome://extensions, choose OpenCLI → Details and enable "Allow access to file URLs".'
+        ));
+      }
+    }
     return errorResult(cmd.id, err);
   }
 }
