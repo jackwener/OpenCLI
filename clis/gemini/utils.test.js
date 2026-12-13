@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { JSDOM } from 'jsdom';
 import { CommandExecutionError } from '@jackwener/opencli/errors';
-import { __test__, collectGeminiTranscriptAdditions, getGeminiConversationList, getGeminiPageState, getGeminiVisibleTurns, pickGeminiDeepResearchExportUrl, readGeminiSnapshot, sanitizeGeminiResponseText, selectGeminiModel, selectGeminiThinking, sendGeminiMessage, } from './utils.js';
+import { __test__, collectGeminiTranscriptAdditions, getGeminiConversationList, getGeminiPageState, getGeminiVisibleTurns, openGeminiToolsMenu, pickGeminiDeepResearchExportUrl, readGeminiSnapshot, sanitizeGeminiResponseText, selectGeminiModel, selectGeminiThinking, sendGeminiMessage, } from './utils.js';
 function createPageMock() {
     return {
         goto: vi.fn().mockResolvedValue(undefined),
@@ -213,6 +213,27 @@ describe('gemini submit button selection', () => {
     });
     it('does not click a Spanish tools or microphone button when no send button is present', () => {
         expect(runSubmitScript(['Herramientas', 'Micrófono'])).toEqual({ method: 'enter', clicked: [] });
+    });
+});
+describe('gemini tools menu selection', () => {
+    it('opens the Korean upload and tools menu', async () => {
+        const dom = new JSDOM('<button aria-label="업로드 및 도구" aria-haspopup="menu" style="opacity: 1"></button>', {
+            url: 'https://gemini.google.com/app?hl=ko',
+            runScripts: 'outside-only',
+        });
+        const button = dom.window.document.querySelector('button');
+        vi.spyOn(button, 'getBoundingClientRect').mockReturnValue({ width: 40, height: 40 });
+        const clicked = vi.fn();
+        button.addEventListener('click', clicked);
+        const page = createPageMock();
+        page.evaluate.mockImplementation(async (script) => dom.window.eval(script));
+
+        try {
+            await expect(openGeminiToolsMenu(page)).resolves.toBe(true);
+            expect(clicked).toHaveBeenCalledOnce();
+        } finally {
+            dom.window.close();
+        }
     });
 });
 describe('gemini evaluate result boundaries', () => {
