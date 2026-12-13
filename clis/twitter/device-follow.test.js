@@ -1,4 +1,6 @@
-import { describe, expect, it } from 'vitest';
+import { runInNewContext } from 'node:vm';
+import { getRegistry } from '@jackwener/opencli/registry';
+import { describe, expect, it, vi } from 'vitest';
 
 import { ArgumentError } from '@jackwener/opencli/errors';
 
@@ -44,6 +46,37 @@ function payload(tweets, users, entries) {
 }
 
 describe('twitter device-follow', () => {
+    it('distinguishes malformed timeline collections from an empty stream', () => {
+        expect(parseDeviceFollow(payload({}, {}, {}), new Set())).toBeNull();
+        expect(parseDeviceFollow(payload([], [], []), new Set())).toBeNull();
+    });
+
+    it('does not form permalinks from contradictory identities or an invalid handle', () => {
+        const t = { 1: tweet('1', 'u1') };
+        const users = { u1: user('u1', 'alice') };
+        expect(joinEntryToTweet(entry('1'), { 1: tweet('2', 'u1') }, users)).toBeNull();
+        expect(joinEntryToTweet(entry('1'), t, { u1: user('u2', 'alice') })).toBeNull();
+        expect(joinEntryToTweet(entry('1'), t, { u1: user('u1', 'alice/bob') })).toBeNull();
+        expect(joinEntryToTweet(entry('../'), { '../': tweet('../', 'u1') }, users)).toBeNull();
+    });
+
+    it('keeps the notification request on the X origin and rejects redirects', async () => {
+        const fetch = vi.fn().mockResolvedValue({ ok: true, json: async () =>
+            payload({ 1: tweet('1', 'u1') }, { u1: user('u1', 'alice') }, [entry('1')]) });
+        let location = new URL('https://other.example');
+        const page = {
+            getCookies: async () => [{ name: 'ct0', value: 'fixture' }],
+            evaluate: script => runInNewContext(`(${script})()`, { location, URL, fetch }),
+        };
+        const run = () => getRegistry().get('twitter/device-follow').func(page, {});
+        await expect(run()).rejects.toThrow(/origin/);
+        expect(fetch).not.toHaveBeenCalled();
+        location = new URL('https://x.com');
+        await expect(run()).resolves.toMatchObject([{ id: '1' }]);
+        expect(fetch).toHaveBeenCalledWith(expect.stringContaining('/i/api/2/notifications/'),
+            expect.objectContaining({ credentials: 'same-origin', redirect: 'error' }));
+    });
+
     it('parseLimit accepts 1-200 and rejects everything else without silent clamping', () => {
         expect(parseLimit(undefined)).toBe(20);
         expect(parseLimit(1)).toBe(1);

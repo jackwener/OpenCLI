@@ -222,7 +222,7 @@ describe('weixin untitled article download', () => {
         output = undefined;
     });
 
-    async function downloadFixture({ slug = 'untitled-post', title = '', publishTime = '11月9日', createTime = '2026-11-09 18:08:10', body = '<p>Untitled body</p>' } = {}) {
+    async function downloadFixture({ slug = 'untitled-post', url = `https://mp.weixin.qq.com/s/${slug}`, landed = url, inspect, title = '', publishTime = '11月9日', createTime = '2026-11-09 18:08:10', body = '<p>Untitled body</p>' } = {}) {
         output ??= fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-weixin-'));
         const dom = new JSDOM(`<html><body>
             <script>var create_time = "${createTime}";</script>
@@ -230,20 +230,58 @@ describe('weixin untitled article download', () => {
             <span id="js_name">Test account</span>
             <span id="publish_time">${publishTime}</span>
             ${body ? `<div id="js_content">${body}</div>` : ''}
-        </body></html>`, { runScripts: 'outside-only' });
+        </body></html>`, { url: landed, runScripts: 'outside-only' });
         const page = createWeixinPage(null);
         page.evaluate.mockImplementation(code => dom.window.eval(code));
         try {
             const [row] = await getRegistry().get('weixin/download').func(page, {
-                url: `https://mp.weixin.qq.com/s/${slug}`,
+                url,
                 output,
                 'download-images': false,
             });
+            inspect?.(dom.window.document, page);
             return row;
         } finally {
             dom.window.close();
         }
     }
+
+    it('keeps the live article intact while replacing code blocks and lazy images', async () => {
+        const body = '<div class="code-snippet__fix"><pre data-lang="js"><code>let n = 1;</code></pre></div>'
+            + '<img data-src="https://mmbiz.qpic.cn/a.png"><div class="reward_area">reward</div>';
+        const row = await downloadFixture({ body, inspect: doc => {
+            expect(doc.getElementById('js_content').innerHTML).toBe(body);
+        } });
+        const markdown = fs.readFileSync(row.saved, 'utf8');
+        expect(markdown).toContain('let n = 1;');
+        expect(markdown).not.toContain('reward');
+    });
+
+    it.each(['https://mp.weixin.qq.com/s/other', 'https://example.org/s/untitled-post'])(
+        'does not write a different article after navigation to %s', async landed => {
+            await expect(downloadFixture({ landed })).rejects.toThrow(/different|match/i);
+            expect(fs.readdirSync(output)).toEqual([]);
+        },
+    );
+
+    it('uses only stable long-link parameters for the filename and attribution', async () => {
+        const url = 'https://mp.weixin.qq.com/s?__biz=MTE%3D&mid=12&idx=1&sn=abce';
+        const link = url + '&key=private&scene=1#wechat_redirect';
+        const first = await downloadFixture({ url: link, landed: url,
+            inspect: (_, page) => expect(page.goto).toHaveBeenCalledWith(link) });
+        expect(fs.readFileSync(first.saved, 'utf8')).not.toContain('private');
+        const second = await downloadFixture({ url: 'https://mp.weixin.qq.com/s/?sn=abce&idx=1&__biz=MTE%3D&mid=12' });
+        expect(first.title).toBe(second.title);
+        expect((await downloadFixture({ url: url.replace('idx=1', 'idx=2') })).title).not.toEqual(first.title);
+    });
+
+    it.each(['/cgi-bin/appmsg', '/s?__biz=MTE&mid=12&idx=1&idx=2'])('rejects non-article or ambiguous path %s', async path => {
+        const page = createWeixinPage(null);
+        await expect(getRegistry().get('weixin/download').func(page, {
+            url: 'https://mp.weixin.qq.com' + path, 'verification-timeout': 0,
+        })).rejects.toBeInstanceOf(ArgumentError);
+        expect(page.goto).not.toHaveBeenCalled();
+    });
 
     it('exports an untitled post with a precise time and source identity', async () => {
         const row = await downloadFixture();
