@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ClipboardCopy,
   EyeOff,
@@ -17,7 +17,7 @@ import {
   Users,
 } from 'lucide-react';
 import { SiteLogo } from '@/components/shared/site-logo';
-import { Dialog, DialogContent } from '@/components/ui/dialog';
+import { Dialog, DialogContent, DialogTitle } from '@/components/ui/dialog';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { cn } from '@/lib/cn';
 import type { TranslationKey } from '@/lib/i18n';
@@ -67,6 +67,7 @@ export function CommandPaletteDialog({
 }) {
   const [query, setQuery] = useState('');
   const [activeIndex, setActiveIndex] = useState(0);
+  const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
 
   useEffect(() => {
     if (open) {
@@ -210,21 +211,9 @@ export function CommandPaletteDialog({
       },
     ];
 
-    const cmdItems: PaletteItem[] = commands.slice(0, 200).map((cmd) => ({
-      id: `cmd:${cmd.site}/${cmd.name}`,
-      group: 'commands',
-      title: `opencli ${cmd.site} ${cmd.name}`,
-      subtitle: cmd.description,
-      keywords: `${cmd.site} ${cmd.name} ${cmd.domain ?? ''} ${cmd.description ?? ''}`,
-      site: cmd.site,
-      onSelect: () => onSelectCommand(cmd),
-    }));
-
-    return [...pages, ...actions, ...cmdItems];
+    return [...pages, ...actions];
   }, [
-    commands,
     onNavigate,
-    onSelectCommand,
     onRefreshStatus,
     onEnsureDaemon,
     onCopyDiagnostics,
@@ -238,25 +227,70 @@ export function CommandPaletteDialog({
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
     if (!q) {
-      return allItems.filter((item) => item.group !== 'commands').slice(0, 15);
+      return allItems.slice(0, 15);
     }
     const tokens = q.split(/\s+/).filter(Boolean);
-    return allItems
-      .filter((item) => {
-        const hay = `${item.title} ${item.subtitle ?? ''} ${item.keywords}`.toLowerCase();
-        return tokens.every((tok) => hay.includes(tok));
-      })
-      .slice(0, 30);
-  }, [allItems, query]);
+    const matches: PaletteItem[] = [];
+    for (const item of allItems) {
+      const hay = `${item.title} ${item.subtitle ?? ''} ${item.keywords}`.toLowerCase();
+      if (tokens.every((tok) => hay.includes(tok))) {
+        matches.push(item);
+        if (matches.length >= 30) return matches;
+      }
+    }
+    // Search across ALL OpenCLI commands before slicing so none are dropped.
+    for (const cmd of commands) {
+      const hay = `opencli ${cmd.site} ${cmd.name} ${cmd.domain ?? ''} ${cmd.description ?? ''}`.toLowerCase();
+      if (tokens.every((tok) => hay.includes(tok))) {
+        matches.push({
+          id: `cmd:${cmd.site}/${cmd.name}`,
+          group: 'commands',
+          title: `opencli ${cmd.site} ${cmd.name}`,
+          subtitle: cmd.description,
+          keywords: hay,
+          site: cmd.site,
+          onSelect: () => onSelectCommand(cmd),
+        });
+        if (matches.length >= 30) break;
+      }
+    }
+    return matches;
+  }, [allItems, commands, onSelectCommand, query]);
 
   useEffect(() => {
     setActiveIndex(0);
   }, [query]);
 
+  useEffect(() => {
+    itemRefs.current.length = filtered.length;
+    setActiveIndex((prev) =>
+      filtered.length === 0 ? 0 : Math.min(prev, filtered.length - 1),
+    );
+  }, [filtered.length]);
+
+  useEffect(() => {
+    itemRefs.current[activeIndex]?.scrollIntoView({ block: 'nearest' });
+  }, [activeIndex, query]);
+
   function runItem(item: PaletteItem | undefined) {
     if (!item) return;
     onOpenChange(false);
     item.onSelect();
+  }
+
+  function handleKeyDown(e: React.KeyboardEvent) {
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      setActiveIndex((prev) => (filtered.length ? (prev + 1) % filtered.length : 0));
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      setActiveIndex((prev) =>
+        filtered.length ? (prev - 1 + filtered.length) % filtered.length : 0,
+      );
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      runItem(filtered[activeIndex]);
+    }
   }
 
   const groups: Array<{ key: PaletteItem['group']; label: string }> = [
@@ -269,27 +303,15 @@ export function CommandPaletteDialog({
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent
         showClose={false}
+        onKeyDown={handleKeyDown}
         className="top-[18%] translate-y-0 w-[min(92vw,560px)] p-0 overflow-hidden"
       >
-        <div className="flex items-center gap-2.5 border-b border-border/80 px-3.5 py-2.5">
+        <DialogTitle className="sr-only">{t('commandPaletteHint')}</DialogTitle>
+        <div className="flex shrink-0 items-center gap-2.5 border-b border-border/80 px-3.5 py-2.5">
           <Search className="size-4 shrink-0 text-muted-foreground" />
           <input
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'ArrowDown') {
-                e.preventDefault();
-                setActiveIndex((prev) => (filtered.length ? (prev + 1) % filtered.length : 0));
-              } else if (e.key === 'ArrowUp') {
-                e.preventDefault();
-                setActiveIndex((prev) =>
-                  filtered.length ? (prev - 1 + filtered.length) % filtered.length : 0,
-                );
-              } else if (e.key === 'Enter') {
-                e.preventDefault();
-                runItem(filtered[activeIndex]);
-              }
-            }}
             placeholder={t('commandPalettePlaceholder')}
             autoFocus
             className="w-full bg-transparent text-[13.5px] text-foreground placeholder:text-muted-foreground focus:outline-none"
@@ -322,6 +344,9 @@ export function CommandPaletteDialog({
                         return (
                           <button
                             key={item.id}
+                            ref={(el) => {
+                              itemRefs.current[globalIdx] = el;
+                            }}
                             type="button"
                             onMouseEnter={() => setActiveIndex(globalIdx)}
                             onClick={() => runItem(item)}

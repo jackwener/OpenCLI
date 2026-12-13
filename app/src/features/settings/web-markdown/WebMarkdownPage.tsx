@@ -32,7 +32,7 @@ import { Spinner } from '@/components/ui/spinner';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { useTauriListen } from '@/hooks/use-tauri-listen';
 import { cn } from '@/lib/cn';
-import { filenameFromUrl, makeRunId } from '@/lib/command-draft';
+import { COMMAND_OUTPUT_LIMIT, filenameFromUrl, makeRunId } from '@/lib/command-draft';
 import type { TranslationKey } from '@/lib/i18n';
 import { formatError, tauri } from '@/lib/tauri';
 import {
@@ -43,6 +43,65 @@ import {
 } from '@/lib/types';
 
 type T = (key: TranslationKey) => string;
+
+const WEB_MARKDOWN_OUTPUT_LIMIT = 2_000_000;
+
+const DOMPURIFY_CONFIG = {
+  USE_PROFILES: { html: true },
+  FORBID_TAGS: [
+    'style',
+    'form',
+    'input',
+    'button',
+    'textarea',
+    'select',
+    'iframe',
+    'object',
+    'embed',
+    'video',
+    'audio',
+    'source',
+    'track',
+    'picture',
+  ],
+  FORBID_ATTR: ['style'],
+  ALLOW_DATA_ATTR: false,
+};
+
+function sanitizeMarkdownHtml(rawHtml: string, baseUrl: string): string {
+  const clean = DOMPurify.sanitize(rawHtml, DOMPURIFY_CONFIG);
+  // Enforce privacy & lazy loading on external images and neutralize live <a href>
+  // attributes so middle-click, Cmd-click, drag, or context-menu "Open Link" can
+  // never navigate the Settings WebView away from tauri://localhost.
+  const parser = new DOMParser();
+  const doc = parser.parseFromString(clean, 'text/html');
+  for (const img of doc.querySelectorAll('img')) {
+    img.setAttribute('referrerpolicy', 'no-referrer');
+    img.setAttribute('loading', 'lazy');
+  }
+  for (const anchor of doc.querySelectorAll('a[href]')) {
+    const rawHref = anchor.getAttribute('href')?.trim() ?? '';
+    anchor.removeAttribute('href');
+    if (rawHref.startsWith('#') && rawHref.length > 1) {
+      anchor.setAttribute('data-opencli-anchor', rawHref.slice(1));
+      anchor.setAttribute('role', 'link');
+      anchor.setAttribute('tabindex', '0');
+      continue;
+    }
+    try {
+      const resolved = baseUrl ? new URL(rawHref, baseUrl) : new URL(rawHref);
+      if (resolved.protocol === 'http:' || resolved.protocol === 'https:') {
+        anchor.setAttribute('data-opencli-href', resolved.href);
+        anchor.setAttribute('title', resolved.href);
+        anchor.setAttribute('role', 'link');
+        anchor.setAttribute('tabindex', '0');
+      }
+    } catch {
+      // Drop malformed or non-http(s) links cleanly.
+    }
+  }
+  return doc.body.innerHTML;
+}
 
 export function WebMarkdownPage({ t }: { t: T }) {
   const [url, setUrl] = useState('');
@@ -61,6 +120,19 @@ export function WebMarkdownPage({ t }: { t: T }) {
   const [copied, setCopied] = useState(false);
 
   const activeRunIdRef = useRef<string | null>(null);
+  const lastConvertedUrlRef = useRef<string>('');
+  const previewContainerRef = useRef<HTMLDivElement | null>(null);
+
+  // Cancel any in-flight conversion when unmounting so Rust's 2-slot limit is never leaked.
+  useEffect(() => {
+    return () => {
+      const activeRunId = activeRunIdRef.current;
+      if (activeRunId) {
+        activeRunIdRef.current = null;
+        void tauri.webMarkdownCancel(activeRunId).catch(() => {});
+      }
+    };
+  }, []);
 
   // Debounced Markdown -> sanitized HTML rendering so streaming chunks stay snappy.
   useEffect(() => {
@@ -75,7 +147,7 @@ export function WebMarkdownPage({ t }: { t: T }) {
           try {
             const raw = await marked.parse(output, { async: true });
             if (!cancelled) {
-              setRenderedHtml(DOMPurify.sanitize(raw, { USE_PROFILES: { html: true } }));
+              setRenderedHtml(sanitizeMarkdownHtml(raw, lastConvertedUrlRef.current));
             }
           } catch {
             // Keep prior render on partial markdown chunk
@@ -93,9 +165,18 @@ export function WebMarkdownPage({ t }: { t: T }) {
   useTauriListen<WebMarkdownOutputEvent>(WEB_MARKDOWN_OUTPUT_EVENT, (payload) => {
     if (!activeRunIdRef.current || payload.runId !== activeRunIdRef.current) return;
     if (payload.stream === 'stdout') {
-      setOutput((prev) => prev + payload.chunk);
+      setOutput((prev) => {
+        if (prev.length >= WEB_MARKDOWN_OUTPUT_LIMIT) return prev;
+        const next = prev + payload.chunk;
+        return next.length > WEB_MARKDOWN_OUTPUT_LIMIT
+          ? next.slice(0, WEB_MARKDOWN_OUTPUT_LIMIT)
+          : next;
+      });
     } else {
-      setStderr((prev) => prev + payload.chunk);
+      setStderr((prev) => {
+        const next = prev + payload.chunk;
+        return next.length > COMMAND_OUTPUT_LIMIT ? next.slice(-COMMAND_OUTPUT_LIMIT) : next;
+      });
     }
   });
 
@@ -119,12 +200,22 @@ export function WebMarkdownPage({ t }: { t: T }) {
       toast.warning(t('webMarkdownUrlInvalid'));
       return;
     }
-    const parsedWait = waitSec.trim() ? Number(waitSec.trim()) : undefined;
-    const wait =
-      parsedWait !== undefined && Number.isFinite(parsedWait) && parsedWait >= 0
-        ? parsedWait
-        : undefined;
+    const normalizedUrl = trimmed.replace(/^https?:\/\//i, (match) => match.toLowerCase());
+    let wait: number | undefined;
+    if (waitSec.trim()) {
+      const parsedWait = Number(waitSec.trim());
+      if (!Number.isFinite(parsedWait) || parsedWait < 0) {
+        setWaitSec('0');
+        wait = 0;
+      } else {
+        wait = Math.min(60, Math.round(parsedWait));
+        if (String(wait) !== waitSec.trim()) {
+          setWaitSec(String(wait));
+        }
+      }
+    }
 
+    lastConvertedUrlRef.current = normalizedUrl;
     setOutput('');
     setStderr('');
     setRenderedHtml('');
@@ -138,16 +229,42 @@ export function WebMarkdownPage({ t }: { t: T }) {
     try {
       await tauri.webMarkdownConvert({
         runId,
-        url: trimmed,
+        url: normalizedUrl,
         wait,
         waitFor: waitFor.trim() || undefined,
         frames: frames || undefined,
       });
+      if (activeRunIdRef.current !== runId) {
+        // Component unmounted or user started a newer run before start resolved.
+        void tauri.webMarkdownCancel(runId).catch(() => {});
+      }
     } catch (error) {
+      if (activeRunIdRef.current !== runId) return;
       activeRunIdRef.current = null;
       setRunning(false);
       setErrorMsg(formatError(error));
     }
+  }
+
+  function handlePreviewLinkActivation(target: EventTarget | null) {
+    const anchor = (target as HTMLElement | null)?.closest<HTMLElement>(
+      'a[data-opencli-href], a[data-opencli-anchor]',
+    );
+    if (!anchor) return false;
+    const anchorId = anchor.getAttribute('data-opencli-anchor');
+    if (anchorId && previewContainerRef.current) {
+      const dest = previewContainerRef.current.querySelector(
+        `[id="${CSS.escape(anchorId)}"], a[name="${CSS.escape(anchorId)}"]`,
+      );
+      dest?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      return true;
+    }
+    const href = anchor.getAttribute('data-opencli-href')?.trim() ?? '';
+    if (/^https?:\/\//i.test(href)) {
+      void tauri.openExternalUrl(href).catch((err) => toast.error(formatError(err)));
+      return true;
+    }
+    return false;
   }
 
   async function cancel() {
@@ -250,7 +367,7 @@ export function WebMarkdownPage({ t }: { t: T }) {
                     type="number"
                     min={0}
                     max={60}
-                    step={0.5}
+                    step={1}
                     value={waitSec}
                     disabled={running}
                     onChange={(e) => setWaitSec(e.target.value)}
@@ -341,7 +458,26 @@ export function WebMarkdownPage({ t }: { t: T }) {
             <TabsContent value="preview">
               <ScrollArea className="h-[460px]">
                 <div
+                  ref={previewContainerRef}
                   className="oc-md-preview p-5 selectable"
+                  onClick={(event) => {
+                    if (handlePreviewLinkActivation(event.target)) {
+                      event.preventDefault();
+                    }
+                  }}
+                  onAuxClick={(event) => {
+                    if (event.button === 1 && handlePreviewLinkActivation(event.target)) {
+                      event.preventDefault();
+                    }
+                  }}
+                  onKeyDown={(event) => {
+                    if (
+                      (event.key === 'Enter' || event.key === ' ') &&
+                      handlePreviewLinkActivation(event.target)
+                    ) {
+                      event.preventDefault();
+                    }
+                  }}
                   dangerouslySetInnerHTML={{ __html: renderedHtml }}
                 />
               </ScrollArea>

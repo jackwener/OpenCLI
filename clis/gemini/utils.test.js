@@ -1,11 +1,12 @@
 import { describe, expect, it, vi } from 'vitest';
 import { JSDOM } from 'jsdom';
 import { CommandExecutionError } from '@jackwener/opencli/errors';
-import { __test__, collectGeminiTranscriptAdditions, getGeminiConversationList, getGeminiPageState, getGeminiVisibleTurns, pickGeminiDeepResearchExportUrl, readGeminiSnapshot, sanitizeGeminiResponseText, selectGeminiModel, selectGeminiThinking, sendGeminiMessage, } from './utils.js';
+import { __test__, getCurrentGeminiModel, collectGeminiTranscriptAdditions, getGeminiConversationList, getGeminiPageState, getGeminiVisibleTurns, openGeminiToolsMenu, selectGeminiTool, pickGeminiDeepResearchExportUrl, readGeminiSnapshot, sanitizeGeminiResponseText, selectGeminiModel, selectGeminiThinking, sendGeminiMessage, } from './utils.js';
 function createPageMock() {
+    const evaluate = vi.fn();
     return {
         goto: vi.fn().mockResolvedValue(undefined),
-        evaluate: vi.fn(),
+        evaluate, evaluateOnce: evaluate,
         getCookies: vi.fn().mockResolvedValue([]),
         snapshot: vi.fn().mockResolvedValue(undefined),
         click: vi.fn().mockResolvedValue(undefined),
@@ -215,6 +216,55 @@ describe('gemini submit button selection', () => {
         expect(runSubmitScript(['Herramientas', 'Micrófono'])).toEqual({ method: 'enter', clicked: [] });
     });
 });
+describe('gemini tools menu selection', () => {
+    it.each([false, true])('selects a tool once, expanding only when nested (%s)', async (nested) => {
+        const dom = new JSDOM(`<main>
+            <button aria-haspopup="menu" id="mode">Open mode picker</button>
+            <button aria-haspopup="menu" id="tools">Tools</button>
+            <div role="menu" hidden>
+                <button aria-label="更多工具" id="more"></button>
+                <button role="menuitem" id="research" ${nested ? 'hidden' : ''}>Deep Research</button>
+            </div></main>`, { url: 'https://gemini.google.com/app', runScripts: 'outside-only' });
+        try {
+            const { document } = dom.window;
+            const clicks = [];
+            for (const node of document.querySelectorAll('*')) {
+                node.style.opacity = '1';
+                node.getBoundingClientRect = () => ({ width: 60, height: 20 });
+            }
+            document.addEventListener('click', ({ target }) => {
+                clicks.push(target.id);
+                if (target.id === 'tools') document.querySelector('[role="menu"]').hidden = false;
+                if (target.id === 'more') dom.window.setTimeout(() => { document.querySelector('#research').hidden = false; }, 10);
+            });
+            const evaluate = async script => dom.window.eval(script);
+            const page = { evaluate, evaluateOnce: evaluate, wait: vi.fn() };
+            expect(await selectGeminiTool(page, ['Deep Research'])).toBe('Deep Research');
+            expect(clicks).toEqual(nested ? ['tools', 'more', 'research'] : ['tools', 'research']);
+        } finally {
+            dom.window.close();
+        }
+    });
+    it('opens the Korean upload and tools menu', async () => {
+        const dom = new JSDOM('<button aria-label="업로드 및 도구" aria-haspopup="menu" style="opacity: 1"></button>', {
+            url: 'https://gemini.google.com/app?hl=ko',
+            runScripts: 'outside-only',
+        });
+        const button = dom.window.document.querySelector('button');
+        vi.spyOn(button, 'getBoundingClientRect').mockReturnValue({ width: 40, height: 40 });
+        const clicked = vi.fn();
+        button.addEventListener('click', clicked);
+        const page = createPageMock();
+        page.evaluate.mockImplementation(async (script) => dom.window.eval(script));
+
+        try {
+            await expect(openGeminiToolsMenu(page)).resolves.toBe(true);
+            expect(clicked).toHaveBeenCalledOnce();
+        } finally {
+            dom.window.close();
+        }
+    });
+});
 describe('gemini evaluate result boundaries', () => {
     function runExpandRecentScript(buttonHtml) {
         const dom = new JSDOM(`<!doctype html><body>${buttonHtml}</body>`, {
@@ -251,6 +301,26 @@ describe('gemini evaluate result boundaries', () => {
         expect(runExpandRecentScript('<button aria-label="Recents" aria-expanded="false">Recents</button>')).toEqual({
             changed: true,
             clicks: 1,
+        });
+    });
+    it('finds the sidebar and chats toggles by data-test-id when labels are localized', () => {
+        expect(runExpandRecentScript('<button data-test-id="side-nav-sparkle-button" aria-expanded="false" aria-label="기본 메뉴"></button>')).toEqual({
+            changed: true,
+            clicks: 1,
+        });
+        expect(runExpandRecentScript('<div data-test-id="chats-expandable-section"><button data-test-id="expandable-section-toggle" aria-expanded="false">채팅</button></div>')).toEqual({
+            changed: true,
+            clicks: 1,
+        });
+        expect(runExpandRecentScript('<div data-test-id="chats-expandable-section"><button data-test-id="expandable-section-toggle" aria-expanded="true">채팅</button></div>')).toEqual({
+            changed: false,
+            clicks: 0,
+        });
+    });
+    it('trusts an expanded sidebar over a stale open label', () => {
+        expect(runExpandRecentScript('<button data-test-id="side-nav-sparkle-button" aria-expanded="true" aria-label="Open sidebar"></button>')).toEqual({
+            changed: false,
+            clicks: 0,
         });
     });
     it('unwraps Browser Bridge envelopes for conversation lists', async () => {
@@ -616,12 +686,16 @@ describe('Gemini model/thinking selection Browser Bridge envelopes', () => {
             .mockResolvedValueOnce('https://gemini.google.com/app')
             .mockResolvedValueOnce({ session: 'site:gemini', data: { ok: true } })
             .mockResolvedValueOnce({ session: 'site:gemini', data: true })
-            .mockResolvedValueOnce({ session: 'site:gemini', data: 'Extended' });
+            .mockResolvedValueOnce({ session: 'site:gemini', data: 'Extended' })
+            .mockResolvedValueOnce({ session: 'site:gemini', data: { ok: true } })
+            .mockResolvedValueOnce({ session: 'site:gemini', data: true })
+            .mockResolvedValueOnce({ session: 'site:gemini', data: 'Extended' })
+            .mockResolvedValueOnce(null);
 
         const result = await selectGeminiThinking(page, 'extended');
 
         expect(result).toBe('Extended');
-        expect(page.evaluate).toHaveBeenCalledTimes(4);
+        expect(page.evaluate).toHaveBeenCalledTimes(8);
     });
 
     it('unwraps envelopes while selecting a model', async () => {
@@ -678,5 +752,71 @@ describe('gemini Spanish UI reply handling', () => {
         });
         const lines = dom.window.eval(`(${__test__.readGeminiSnapshotScript().trim()})`);
         expect(lines.transcriptLines).toEqual(['Hola']);
+    });
+});
+
+describe('current Gemini mode picker', () => {
+    it('ignores the checked row of a closed menu when reading back a selection', () => {
+        const { window } = createPickerDom('<button aria-label="Open mode picker, currently Auto">Auto</button><gem-menu role="menu" hidden><gem-menu-item role="menuitemradio" aria-checked="true">Deeper analysis4 Neon</gem-menu-item></gem-menu>');
+        expect(window.eval(__test__.getCurrentGeminiModelScript())).toBe('auto');
+    });
+    it.each(['auto', '4-hydrogen', '4-neon', '4-carbon', '5-argon'])('selects and reads %s', (id) => {
+        const label = id === 'auto' ? 'Auto' : id.split('-')[1];
+        const row = id === 'auto' ? 'AutoAdapts to your needs' : 'Descriptive title' + id.replace('-', ' ');
+        const { window, document } = createPickerDom(`<bard-mode-switcher><button aria-label="Open mode picker, currently ${label}">${label}</button></bard-mode-switcher><gem-menu role="menu"><gem-menu-item role="menuitemradio" aria-checked="true">${row}</gem-menu-item><gem-menu-item role="menuitemradio">Other mode</gem-menu-item></gem-menu>`);
+        const picker = document.querySelector('button');
+        picker.click = vi.fn();
+        expect(window.eval(__test__.openModelPickerForThinkingScript()).ok).toBe(true);
+        expect(picker.click).toHaveBeenCalled();
+        expect(window.eval(__test__.selectGeminiModelScript(id)).ok).toBe(true);
+        expect(window.eval(__test__.getCurrentGeminiModelScript())).toBe(id);
+    });
+});
+
+
+describe('codename model read-back', () => {
+    it('opens the menu to resolve the version and dismisses it after reading', async () => {
+        const { window, document } = createPickerDom('<bard-mode-switcher><button aria-label="Open mode picker, currently Neon">Neon</button></bard-mode-switcher>');
+        document.querySelector('button').onclick = () => {
+            document.body.insertAdjacentHTML('beforeend', '<gem-menu role="menu"><gem-menu-item role="menuitemradio" aria-checked="true">Deeper analysis4 Neon</gem-menu-item></gem-menu>');
+        };
+        document.body.click = vi.fn();
+        const page = {
+            evaluate: vi.fn(async script => script === 'window.location.href' ? 'https://gemini.google.com/app' : window.eval(script)),
+            wait: vi.fn(async () => {}),
+        };
+        page.evaluateOnce = page.evaluate;
+        expect(await getCurrentGeminiModel(page)).toBe('4-neon');
+        expect(document.body.click).toHaveBeenCalledOnce();
+    });
+});
+
+describe('thinking level selection and read-back', () => {
+    it('does not click a page action that shares a thinking level name', async () => {
+        const { window, document } = createPickerDom('<button aria-label="Open mode picker, currently Auto">Auto</button><gem-menu role="menu"><gem-menu-item role="menuitemradio">Auto</gem-menu-item></gem-menu><button id="outside">High priority</button>');
+        const outside = vi.fn();
+        document.querySelector('#outside').onclick = outside;
+        const page = { evaluate: async script => script === 'window.location.href' ? 'https://gemini.google.com/app' : window.eval(script), wait: async () => {} };
+        page.evaluateOnce = page.evaluate;
+        expect(await selectGeminiThinking(page, 'high')).toBe('');
+        expect(outside).not.toHaveBeenCalled();
+    });
+    it.each(['low', 'medium', 'high', 'standard', 'extended'])('verifies %s from the selected radio', async level => {
+        const { window, document } = createPickerDom(`<button aria-label="Open mode picker, currently Neon">Neon</button><gem-menu role="menu" hidden><gem-menu-item role="menuitem" value="thinking_level">Thinking level</gem-menu-item><div id="levels" hidden><gem-menu-item role="menuitemradio" aria-checked="false"><span class="label">${level}</span><div>Explanation</div></gem-menu-item><gem-menu-item role="menuitemradio">Other option</gem-menu-item></div></gem-menu>`);
+        const menu = document.querySelector('gem-menu');
+        document.querySelector('button').onclick = () => { menu.hidden = false; };
+        document.querySelector('[value="thinking_level"]').onclick = () => { document.querySelector('#levels').hidden = false; };
+        document.querySelector('[role="menuitemradio"]').onclick = e => e.currentTarget.setAttribute('aria-checked', 'true');
+        document.body.click = () => { menu.hidden = true; };
+        const page = { evaluate: async script => script === 'window.location.href' ? 'https://gemini.google.com/app' : window.eval(script), wait: async () => {} };
+        page.evaluateOnce = page.evaluate;
+        expect(await selectGeminiThinking(page, level)).toBe(level + 'Explanation');
+        expect(menu.hidden).toBe(true);
+    });
+    it('rejects a click that did not change the selected level', async () => {
+        const { window, document } = createPickerDom('<button aria-label="Open mode picker, currently Neon">Neon</button><gem-menu role="menu"><gem-menu-item role="menuitemradio" aria-checked="false"><span class="label">High</span></gem-menu-item><gem-menu-item role="menuitemradio" aria-checked="true">Low</gem-menu-item></gem-menu>');
+        const page = { evaluate: async script => script === 'window.location.href' ? 'https://gemini.google.com/app' : window.eval(script), wait: async () => {} };
+        page.evaluateOnce = page.evaluate;
+        expect(await selectGeminiThinking(page, 'high')).toBe('');
     });
 });

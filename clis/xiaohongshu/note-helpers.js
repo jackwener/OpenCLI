@@ -1,6 +1,18 @@
 import { ArgumentError } from '@jackwener/opencli/errors';
 
-/** Side-effect-free helpers shared by xiaohongshu note and comments commands. */
+export const CREATOR_NOTE_URL = 'https://creator.xiaohongshu.com/statistics/note-detail';
+
+export function creatorNoteId(input) {
+    const raw = String(input ?? '').trim();
+    const url = URL.canParse(raw) ? new URL(raw) : null;
+    const ids = url ? url.searchParams.getAll('noteId') : [raw];
+    if ((!url || (!url.username && !url.password && url.origin + url.pathname === CREATOR_NOTE_URL))
+        && ids.length === 1 && /^[a-f0-9]{24}$/i.test(ids[0])) {
+        return ids[0];
+    }
+    throw new ArgumentError('Invalid creator note ID or URL', 'Pass the 24-digit hex ID or detail URL from xiaohongshu creator-notes.');
+}
+
 /** Extract a bare note ID from a full URL or raw ID string. */
 export function parseNoteId(input) {
     const trimmed = input.trim();

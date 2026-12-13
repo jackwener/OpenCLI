@@ -124,7 +124,11 @@ export class Page extends CDPBasePage {
         ...this._cmdOpts(),
       };
       try {
-        await sendCommand('exec', combinedOpts);
+        // Only the bridge can distinguish a user cancellation from a transient
+        // debugger detach. A cached target is not proof of this navigation.
+        const confirmed = Number.isFinite(maxMs) && result.page && result.data && typeof result.data === 'object'
+          && 'timedOut' in result.data && result.data.timedOut === false;
+        await sendCommand('exec', confirmed ? { ...combinedOpts, navigationSettle: true } : combinedOpts);
       } catch (err) {
         const advice = classifyBrowserError(err);
         // Only settle-retry on target navigation (SPA client-side redirects).

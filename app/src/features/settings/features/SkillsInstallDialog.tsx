@@ -41,13 +41,15 @@ export function SkillsInstallDialog({
     setInstalling(true);
     try {
       const result = await tauri.installOpencliSkills(target);
-      if (result.status === 'unavailable') {
+      if (result.status === 'installed') {
+        toast.success(result.message || t('opencliSkillsInstalled'));
+        onOpenChange(false);
+        await onInstalled();
+      } else if (result.status === 'not_available') {
         toast.warning(result.message || t('opencliSkillsUnavailable'));
       } else {
-        toast.success(result.message || t('opencliSkillsInstalled'));
+        toast.error(result.message || t('opencliSkills'));
       }
-      onOpenChange(false);
-      await onInstalled();
     } catch (error) {
       toast.error(`${t('opencliSkills')}: ${formatError(error)}`);
     } finally {
@@ -86,7 +88,9 @@ export function SkillsInstallDialog({
               className="mt-0.5"
             />
             <div className="min-w-0 space-y-0.5">
-              <div className="text-xs font-medium text-foreground">Agents (Codex / OpenCode / etc.)</div>
+              <div className="text-xs font-medium text-foreground">
+                {t('skillsTargetAgentsLabel')}
+              </div>
               <code className="block text-[11px] font-mono text-muted-foreground break-all">
                 {environment?.skillTargets.agents || t('skillsTargetAgents')}
               </code>

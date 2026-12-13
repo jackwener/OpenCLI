@@ -15,7 +15,7 @@
 | `opencli xiaohongshu user` | Get public notes from a user profile |
 | `opencli xiaohongshu saved` | List saved/collected notes (`/user/profile/<id>?tab=fav&subTab=note`) |
 | `opencli xiaohongshu liked` | List liked notes (`/user/profile/<id>?tab=liked&subTab=note`) |
-| `opencli xiaohongshu download` | Download images and videos from a note |
+| `opencli xiaohongshu download` | Download the ordered images and one highest-resolution video from a note without forwarding browser cookies |
 | `opencli xiaohongshu publish` | Publish image-text notes (creator center UI automation) |
 | `opencli xiaohongshu delete-note` | Verify or delete a published creator-center note by exact note ID |
 | `opencli xiaohongshu comment` | Post a top-level comment on a note through the page's own signed request layer (requires `--execute`) |
@@ -23,7 +23,7 @@
 | `opencli xiaohongshu follow` | Follow a user from the profile UI and verify the button state flips |
 | `opencli xiaohongshu unfollow` | Unfollow a user from the profile UI, confirm the modal, and verify the button state flips |
 | `opencli xiaohongshu creator-notes` | Creator's note list with per-note metrics |
-| `opencli xiaohongshu creator-note-detail` | Detailed analytics for a single creator note |
+| `opencli xiaohongshu creator-note-detail` | Detailed analytics by note ID or Creator Center detail URL from `creator-notes` |
 | `opencli xiaohongshu creator-notes-summary` | Combined note list + detail analytics summary |
 | `opencli xiaohongshu creator-profile` | Creator account info (followers, growth level) |
 | `opencli xiaohongshu creator-stats` | Creator data overview (views, likes, collects, trends) |

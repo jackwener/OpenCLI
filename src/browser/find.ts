@@ -28,6 +28,7 @@
  * re-uploaded files) without forcing agents to probe further.
  */
 
+import { RENDERED_TEXT_JS } from './rendered-text.js';
 import { COMPOUND_INFO_JS, type CompoundInfo } from './compound.js';
 
 /** Whitelist of attributes surfaced per entry. Keep small; agents do not need full DOM dumps. */
@@ -113,6 +114,7 @@ export function buildFindJs(selector: string, opts: FindOptions = {}): string {
       const ATTR_WHITELIST = ${whitelist};
 
       ${COMPOUND_INFO_JS}
+      ${RENDERED_TEXT_JS}
 
       let matches;
       try {
@@ -206,7 +208,7 @@ export function buildFindJs(selector: string, opts: FindOptions = {}): string {
           // target resolver's fingerprint check passes on downstream calls.
           identity['' + refNum] = fingerprintOf(el);
         }
-        const text = (el.textContent || '').trim();
+        const text = renderedText(el);
         const entry = {
           nth: i,
           ref: refNum,
@@ -249,6 +251,7 @@ export function buildSemanticFindJs(opts: SemanticFindOptions): string {
       const ATTR_WHITELIST = ${whitelist};
 
       ${COMPOUND_INFO_JS}
+      ${RENDERED_TEXT_JS}
 
       function normalize(value) {
         return String(value || '').replace(/\\s+/g, ' ').trim().toLowerCase();
@@ -427,7 +430,7 @@ export function buildSemanticFindJs(opts: SemanticFindOptions): string {
         } else if (!identity['' + refNum]) {
           identity['' + refNum] = fingerprintOf(el);
         }
-        const text = (el.textContent || '').trim();
+        const text = renderedText(el);
         const entry = {
           nth: i,
           ref: refNum,

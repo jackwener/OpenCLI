@@ -59,6 +59,8 @@ export type ConnectivityResult = {
 
 
 export type DoctorReport = {
+  /** True when the diagnostics found no issues, including update and configuration warnings. */
+  ok: boolean;
   cliVersion?: string;
   daemonRunning: boolean;
   daemonFlaky?: boolean;
@@ -220,6 +222,7 @@ export async function runBrowserDoctor(opts: DoctorOptions = {}): Promise<Doctor
   }
 
   return {
+    ok: issues.length === 0,
     cliVersion: opts.cliVersion,
     daemonRunning,
     daemonFlaky,

@@ -1,0 +1,13 @@
+{
+  "app": {
+    "security": {
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; connect-src 'self' ipc: http://ipc.localhost https://opencli.info"
+    }
+  },
+  "plugins": {
+    "updater": {
+      "endpoints": ["https://opencli.info/download/latest.json"],
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEMxNUU5QkVCQTYxMEQ5NEEKUldSSzJSQ202NXRld2NKVjdnczJ3dm9HR1F5b0JyazhOMmttU2NBUURHWHJ0M2NWM0NESWNQUFQK"
+    }
+  }
+}

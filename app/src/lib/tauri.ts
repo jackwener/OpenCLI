@@ -17,6 +17,7 @@ import type {
   AuthRefreshSnapshot,
   AutostartStatus,
   BrowserPreferences,
+  InstallCliOutcome,
   KeepAwakeConfig,
   KeepAwakeSnapshot,
   Language,
@@ -46,18 +47,13 @@ export const tauri = {
   appEnvironment: () => call<AppEnvironment>('app_environment'),
   copyDiagnostics: () => call<string>('copy_diagnostics'),
   refreshBrowserBridge: () => call<AppStatus['browserBridge']>('refresh_browser_bridge'),
-  ensureOpencliDaemon: () => call<AppStatus['browserBridge']>('ensure_opencli_daemon'),
+  ensureOpencliDaemon: (force = false) =>
+    call<AppStatus['browserBridge']>('ensure_opencli_daemon', { force }),
   browserPreferences: () => call<BrowserPreferences>('browser_preferences'),
   setBrowserPreferences: (preferences: BrowserPreferences) =>
     call<BrowserPreferences>('set_browser_preferences', { preferences }),
   installCliShim: (confirmTakeover: boolean) =>
-    call<{
-      kind: string;
-      message: string;
-      existingPath?: string;
-      existingKind?: string;
-      backupDir?: string;
-    }>('install_cli_shim', { confirmTakeover }),
+    call<InstallCliOutcome>('install_cli_shim', { confirmTakeover }),
   uninstallNpmOpencli: () =>
     call<{
       kind: string;
@@ -65,8 +61,15 @@ export const tauri = {
       removedPath?: string;
     }>('uninstall_npm_opencli'),
   showSettingsWindow: () => call<void>('show_settings_window'),
-  openBridgeTarget: (target: string) =>
-    call<{ status: string; message: string }>('open_browser_bridge_target', { target }),
+  openBridgeTarget: async (target: string) => {
+    const res = await call<{ status: string; message: string }>('open_browser_bridge_target', {
+      target,
+    });
+    if (res && res.status === 'error') {
+      throw new Error(res.message || `Failed to open ${target}`);
+    }
+    return res;
+  },
   updateStatus: () => call<UpdateCheckResult | null>('update_status'),
   checkUpdates: () => call<UpdateCheckResult>('check_for_updates'),
   installUpdate: () => call<UpdateCheckResult>('install_update'),
