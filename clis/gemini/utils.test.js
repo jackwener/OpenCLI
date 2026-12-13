@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
+import { JSDOM } from 'jsdom';
 import { CommandExecutionError } from '@jackwener/opencli/errors';
-import { __test__, collectGeminiTranscriptAdditions, getGeminiConversationList, getGeminiPageState, getGeminiVisibleTurns, pickGeminiDeepResearchExportUrl, readGeminiSnapshot, sanitizeGeminiResponseText, sendGeminiMessage, } from './utils.js';
+import { __test__, collectGeminiTranscriptAdditions, getGeminiConversationList, getGeminiPageState, getGeminiVisibleTurns, pickGeminiDeepResearchExportUrl, readGeminiSnapshot, sanitizeGeminiResponseText, selectGeminiModel, selectGeminiThinking, sendGeminiMessage, } from './utils.js';
 function createPageMock() {
     return {
         goto: vi.fn().mockResolvedValue(undefined),
@@ -180,7 +181,78 @@ describe('gemini turn normalization', () => {
         ]);
     });
 });
+describe('gemini submit button selection', () => {
+    function runSubmitScript(labels) {
+        const buttons = labels.map((label) => `<button aria-label="${label}">${label}</button>`).join('');
+        const dom = new JSDOM(`<!doctype html><body><form><div class="ql-editor" contenteditable="true" role="textbox"></div>${buttons}</form></body>`, {
+            pretendToBeVisual: true,
+            runScripts: 'outside-only',
+        });
+        const { window } = dom;
+        // jsdom has no layout: the composer spans the row and every button sits at its right edge.
+        Object.defineProperty(window.HTMLElement.prototype, 'getBoundingClientRect', {
+            configurable: true,
+            value() {
+                return this.classList.contains('ql-editor')
+                    ? { width: 600, height: 40, top: 0, left: 0, right: 600, bottom: 40 }
+                    : { width: 40, height: 40, top: 0, left: 560, right: 600, bottom: 40 };
+            },
+        });
+        const clicked = [];
+        window.document.querySelectorAll('button').forEach((button) => {
+            button.addEventListener('click', () => clicked.push(button.getAttribute('aria-label')));
+        });
+        const method = window.eval(__test__.submitComposerScript());
+        return { method, clicked };
+    }
+    it('clicks the Spanish send button instead of the dictation button', () => {
+        expect(runSubmitScript(['Dictar', 'Enviar mensaje'])).toEqual({ method: 'button', clicked: ['Enviar mensaje'] });
+    });
+    it('clicks the English send button instead of the dictation button', () => {
+        expect(runSubmitScript(['Dictate', 'Send message'])).toEqual({ method: 'button', clicked: ['Send message'] });
+    });
+    it('does not click a Spanish tools or microphone button when no send button is present', () => {
+        expect(runSubmitScript(['Herramientas', 'Micrófono'])).toEqual({ method: 'enter', clicked: [] });
+    });
+});
 describe('gemini evaluate result boundaries', () => {
+    function runExpandRecentScript(buttonHtml) {
+        const dom = new JSDOM(`<!doctype html><body>${buttonHtml}</body>`, {
+            pretendToBeVisual: true,
+            runScripts: 'outside-only',
+        });
+        const { window } = dom;
+        Object.defineProperty(window.HTMLElement.prototype, 'getBoundingClientRect', {
+            configurable: true,
+            value: () => ({ width: 100, height: 24, top: 0, left: 0, right: 100, bottom: 24 }),
+        });
+        let clicks = 0;
+        window.document.querySelector('button')?.addEventListener('click', () => {
+            clicks += 1;
+        });
+        const changed = window.eval(__test__.expandGeminiRecentScript());
+        return { changed, clicks };
+    }
+    it('does not collapse already-expanded Recents when aria-expanded is missing', () => {
+        expect(runExpandRecentScript('<button aria-label="Collapse Recents">Recents</button>')).toEqual({
+            changed: false,
+            clicks: 0,
+        });
+        expect(runExpandRecentScript('<button aria-label="收起最近">最近</button>')).toEqual({
+            changed: false,
+            clicks: 0,
+        });
+    });
+    it('expands Recents when the label or aria-expanded explicitly says it is collapsed', () => {
+        expect(runExpandRecentScript('<button aria-label="Expand Recents">Recents</button>')).toEqual({
+            changed: true,
+            clicks: 1,
+        });
+        expect(runExpandRecentScript('<button aria-label="Recents" aria-expanded="false">Recents</button>')).toEqual({
+            changed: true,
+            clicks: 1,
+        });
+    });
     it('unwraps Browser Bridge envelopes for conversation lists', async () => {
         const page = createPageMock();
         const evaluate = vi.mocked(page.evaluate);
@@ -206,6 +278,38 @@ describe('gemini evaluate result boundaries', () => {
         await expect(getGeminiConversationList(page)).resolves.toEqual([
             { Title: 'Chat A', Url: 'https://gemini.google.com/app/abc123' },
         ]);
+    });
+    it('expands collapsed Recents and retries conversation extraction', async () => {
+        const page = createPageMock();
+        const evaluate = vi.mocked(page.evaluate);
+        const wait = vi.mocked(page.wait);
+        evaluate
+            .mockResolvedValueOnce('https://gemini.google.com/app')
+            .mockResolvedValueOnce([])
+            .mockResolvedValueOnce(true)
+            .mockResolvedValueOnce([
+            { title: 'Recovered Chat', url: 'https://gemini.google.com/app/recovered123' },
+        ]);
+        await expect(getGeminiConversationList(page)).resolves.toEqual([
+            { Title: 'Recovered Chat', Url: 'https://gemini.google.com/app/recovered123' },
+        ]);
+        expect(evaluate).toHaveBeenCalledTimes(4);
+        expect(wait).toHaveBeenCalledWith(1.2);
+    });
+    it('does not expand Recents when visible conversation links already exist', async () => {
+        const page = createPageMock();
+        const evaluate = vi.mocked(page.evaluate);
+        const wait = vi.mocked(page.wait);
+        evaluate
+            .mockResolvedValueOnce('https://gemini.google.com/app')
+            .mockResolvedValueOnce([
+            { title: 'Chat A', url: 'https://gemini.google.com/app/abc123' },
+        ]);
+        await expect(getGeminiConversationList(page)).resolves.toEqual([
+            { Title: 'Chat A', Url: 'https://gemini.google.com/app/abc123' },
+        ]);
+        expect(evaluate).toHaveBeenCalledTimes(2);
+        expect(wait).not.toHaveBeenCalled();
     });
     it('typed-fails malformed Browser Bridge envelopes instead of treating them as empty', async () => {
         const page = createPageMock();
@@ -318,5 +422,261 @@ describe('pickGeminiDeepResearchExportUrl', () => {
             'performance::https://www.google-analytics.com/g/collect?v=2',
         ], 'https://gemini.google.com/app/abc');
         expect(picked).toEqual({ url: '', source: 'none' });
+    });
+});
+
+// ── Model-picker detection DOM fixture tests ─────────────────────────────
+// These tests verify that openModelPickerForThinkingScript,
+// selectGeminiModelScript, and getCurrentGeminiModelScript share the same
+// 4-method picker detection strategy as models.js (discoverModelsScript).
+
+function createPickerDom(htmlFixture) {
+    const dom = new JSDOM(`<!doctype html><body>${htmlFixture}</body>`, {
+        pretendToBeVisual: true,
+        runScripts: 'outside-only',
+    });
+    const { window } = dom;
+    Object.defineProperty(window.HTMLElement.prototype, 'getBoundingClientRect', {
+        configurable: true,
+        value() {
+            return { width: 100, height: 24, top: 0, left: 0, right: 100, bottom: 24 };
+        },
+    });
+    return { window, document: window.document };
+}
+
+function evalScript(window, scriptFn) {
+    const scriptText = scriptFn();
+    return window.eval(scriptText);
+}
+
+describe('openModelPickerForThinkingScript — picker detection', () => {
+    it('Method 1: detects picker by aria-label "mode-selector"', () => {
+        const { window } = createPickerDom(`
+            <button aria-label="mode selector">Choose</button>
+            <button>New chat</button>
+        `);
+        const result = evalScript(window, __test__.openModelPickerForThinkingScript);
+        expect(result).toEqual({ ok: true });
+    });
+
+    it('Method 1: detects picker by aria-label "模式选择器"', () => {
+        const { window } = createPickerDom(`
+            <button aria-label="模式选择器">选择</button>
+        `);
+        const result = evalScript(window, __test__.openModelPickerForThinkingScript);
+        expect(result).toEqual({ ok: true });
+    });
+
+    it('Method 1: detects picker by aria-label "model-picker"', () => {
+        const { window } = createPickerDom(`
+            <button aria-label="model picker">Pick</button>
+        `);
+        const result = evalScript(window, __test__.openModelPickerForThinkingScript);
+        expect(result).toEqual({ ok: true });
+    });
+
+    it('Method 1: detects picker by aria-label "选择模型"', () => {
+        const { window } = createPickerDom(`
+            <button aria-label="选择模型">选择</button>
+        `);
+        const result = evalScript(window, __test__.openModelPickerForThinkingScript);
+        expect(result).toEqual({ ok: true });
+    });
+
+    it('Method 2: detects picker by version-number text', () => {
+        const { window } = createPickerDom(`
+            <button>2.5 Flash</button>
+        `);
+        const result = evalScript(window, __test__.openModelPickerForThinkingScript);
+        expect(result).toEqual({ ok: true });
+    });
+
+    it('Method 3: detects picker by variant-only text "Flash"', () => {
+        const { window } = createPickerDom(`
+            <button>Flash</button>
+        `);
+        const result = evalScript(window, __test__.openModelPickerForThinkingScript);
+        expect(result).toEqual({ ok: true });
+    });
+
+    it('Method 3: detects picker by variant-only text "Pro"', () => {
+        const { window } = createPickerDom(`
+            <button>Pro</button>
+        `);
+        const result = evalScript(window, __test__.openModelPickerForThinkingScript);
+        expect(result).toEqual({ ok: true });
+    });
+
+    it('Method 3: detects picker by variant-only text "Lite"', () => {
+        const { window } = createPickerDom(`
+            <button>Lite</button>
+        `);
+        const result = evalScript(window, __test__.openModelPickerForThinkingScript);
+        expect(result).toEqual({ ok: true });
+    });
+
+    it('Method 3: detects picker by variant-only text "Flash-Lite"', () => {
+        const { window } = createPickerDom(`
+            <button>Flash-Lite</button>
+        `);
+        const result = evalScript(window, __test__.openModelPickerForThinkingScript);
+        expect(result).toEqual({ ok: true });
+    });
+
+    it('Method 4: detects picker by data-model-selector attribute', () => {
+        const { window } = createPickerDom(`
+            <button data-model-selector="true">Choose</button>
+        `);
+        const result = evalScript(window, __test__.openModelPickerForThinkingScript);
+        expect(result).toEqual({ ok: true });
+    });
+
+    it('returns { ok: false } when no picker is found', () => {
+        const { window } = createPickerDom(`
+            <button>New chat</button>
+            <button>Sign in</button>
+        `);
+        const result = evalScript(window, __test__.openModelPickerForThinkingScript);
+        expect(result).toEqual({ ok: false, reason: 'Model picker not found' });
+    });
+
+    it('Method 1 wins over Method 2 for ambiguous buttons', () => {
+        // A button with both a model-selector aria-label and a version-like
+        // text should still be found (Method 1 returns early).
+        const { window } = createPickerDom(`
+            <button aria-label="mode selector">3.0 Config</button>
+        `);
+        const result = evalScript(window, __test__.openModelPickerForThinkingScript);
+        expect(result).toEqual({ ok: true });
+    });
+});
+
+describe('selectGeminiModelScript — picker detection parity', () => {
+    it('Method 1: detects picker by aria-label "mode-selector" and selects model', () => {
+        const { window } = createPickerDom(`
+            <button aria-label="mode selector">Choose</button>
+            <div role="menu" style="display:none;">
+              <button role="menuitem">2.5 Flash</button>
+            </div>
+        `);
+        // Show the menu so the script can find menu items (just test picker detection).
+        // The script will fail to find the model in the menu (shown), but we check
+        // the picker was found by the aria-label.
+        const result = evalScript(window, () => __test__.selectGeminiModelScript('2.5-flash'));
+        // The menu is visible but doesn't contain the right items — we just care
+        // that the picker was found (not the old "Model picker button not found" error).
+        expect(result.ok).toBe(false);
+        expect(result.reason).toContain('not found in picker menu');
+    });
+
+    it('Method 3: detects picker by variant-only text "Flash" and attempts selection', () => {
+        const { window } = createPickerDom(`
+            <button>Flash</button>
+            <div role="menu" style="display:none;">
+              <button role="menuitem">2.5 Flash</button>
+            </div>
+        `);
+        const result = evalScript(window, () => __test__.selectGeminiModelScript('2.5-flash'));
+        expect(result.ok).toBe(false);
+        expect(result.reason).toContain('not found in picker menu');
+    });
+});
+
+describe('getCurrentGeminiModelScript — picker detection parity', () => {
+    it('Method 1: detects picker by aria-label "模式选择器"', () => {
+        const { window } = createPickerDom(`
+            <button aria-label="模式选择器">2.5 Flash</button>
+        `);
+        const result = window.eval(__test__.getCurrentGeminiModelScript());
+        expect(result).toBe('2.5-flash');
+    });
+
+    it('Method 3: detects picker by variant-only text "Flash"', () => {
+        const { window } = createPickerDom(`
+            <button>Flash</button>
+        `);
+        const result = window.eval(__test__.getCurrentGeminiModelScript());
+        expect(result).toBe('');
+    });
+
+    it('Method 2: detects picker by version-number text and extracts model id', () => {
+        const { window } = createPickerDom(`
+            <button>2.5 Pro</button>
+        `);
+        const result = window.eval(__test__.getCurrentGeminiModelScript());
+        expect(result).toBe('2.5-pro');
+    });
+});
+
+describe('Gemini model/thinking selection Browser Bridge envelopes', () => {
+    it('unwraps envelopes while selecting a thinking level', async () => {
+        const page = createPageMock();
+        vi.mocked(page.evaluate)
+            .mockResolvedValueOnce('https://gemini.google.com/app')
+            .mockResolvedValueOnce({ session: 'site:gemini', data: { ok: true } })
+            .mockResolvedValueOnce({ session: 'site:gemini', data: true })
+            .mockResolvedValueOnce({ session: 'site:gemini', data: 'Extended' });
+
+        const result = await selectGeminiThinking(page, 'extended');
+
+        expect(result).toBe('Extended');
+        expect(page.evaluate).toHaveBeenCalledTimes(4);
+    });
+
+    it('unwraps envelopes while selecting a model', async () => {
+        const page = createPageMock();
+        vi.mocked(page.evaluate)
+            .mockResolvedValueOnce('https://gemini.google.com/app')
+            .mockResolvedValueOnce({ session: 'site:gemini', data: { ok: true } })
+            .mockResolvedValueOnce({ session: 'site:gemini', data: { ok: true } })
+            .mockResolvedValueOnce('https://gemini.google.com/app')
+            .mockResolvedValueOnce('2.5-flash');
+
+        await expect(selectGeminiModel(page, '2.5-flash')).resolves.toBeUndefined();
+
+        expect(page.evaluate).toHaveBeenCalledTimes(5);
+    });
+
+    it('typed-fails when model selection read-back does not match the requested model', async () => {
+        const page = createPageMock();
+        vi.mocked(page.evaluate)
+            .mockResolvedValueOnce('https://gemini.google.com/app')
+            .mockResolvedValueOnce({ session: 'site:gemini', data: { ok: true } })
+            .mockResolvedValueOnce({ session: 'site:gemini', data: { ok: true } })
+            .mockResolvedValueOnce('https://gemini.google.com/app')
+            .mockResolvedValueOnce('2.5-pro');
+
+        await expect(selectGeminiModel(page, '2.5-flash')).rejects.toBeInstanceOf(CommandExecutionError);
+    });
+});
+describe('gemini Spanish UI reply handling', () => {
+    function readSnapshot(html) {
+        const dom = new JSDOM(`<!doctype html><body><main>${html}</main><div class="ql-editor" contenteditable="true" role="textbox"></div></body>`, {
+            pretendToBeVisual: true,
+            runScripts: 'outside-only',
+        });
+        const { window } = dom;
+        Object.defineProperty(window.HTMLElement.prototype, 'getBoundingClientRect', {
+            configurable: true,
+            value: () => ({ width: 100, height: 24, top: 0, left: 0, right: 100, bottom: 24 }),
+        });
+        return window.eval(__test__.readGeminiSnapshotScript());
+    }
+    it('detects the Spanish stop button as generating', () => {
+        expect(readSnapshot('<button aria-label="Detener respuesta">Detener respuesta</button>').isGenerating).toBe(true);
+        expect(readSnapshot('<button aria-label="Stop response">Stop response</button>').isGenerating).toBe(true);
+        expect(readSnapshot('<button aria-label="Enviar mensaje">Enviar mensaje</button>').isGenerating).toBe(false);
+    });
+    it('drops the Spanish disclaimer footer from replies', () => {
+        const footer = 'Gemini es una IA y puede cometer errores, incluso sobre personas. Tu privacidad y GeminiSe abre en una ventana nueva';
+        expect(sanitizeGeminiResponseText(`recibo["n"] = i\n${footer}`, 'otro prompt')).toBe('recibo["n"] = i');
+    });
+    it('drops the Spanish disclaimer footer from transcript lines', () => {
+        const dom = new JSDOM('<!doctype html><body><main>Hola\nGemini es una IA y puede cometer errores, incluso sobre personas.</main></body>', {
+            runScripts: 'outside-only',
+        });
+        const lines = dom.window.eval(`(${__test__.readGeminiSnapshotScript().trim()})`);
+        expect(lines.transcriptLines).toEqual(['Hola']);
     });
 });
