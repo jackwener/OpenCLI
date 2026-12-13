@@ -36,6 +36,13 @@ function windowsRename(before?: (from: fs.PathLike, to: fs.PathLike, call: numbe
 }
 
 describe('plugin host link repair', () => {
+  it('does not recreate a plugin removed before host linking', () => {
+    const { root } = fixture();
+    fs.rmSync(root, { recursive: true });
+    expect(linkHostOpencli(root)).toBe(false);
+    expect(fs.existsSync(root)).toBe(false);
+  });
+
   it('leaves a correct link untouched on repeated discovery', () => {
     const { root, link } = fixture();
     fs.symlinkSync(resolveHostOpencliRoot(), link, type);

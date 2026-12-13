@@ -67,10 +67,10 @@ opencli gemini models -f json
 | Option | Description |
 |--------|-------------|
 | `prompt` | Prompt to send (required positional argument) |
-| `--model` | Gemini model to use (e.g. `2.5-flash`, `2.5-pro`). Use `opencli gemini models` to list available values. |
+| `--model` | Choose an ID returned by `opencli gemini models`, such as `auto`, `4-neon` or `2.5-flash`. |
 | `--timeout` | Max seconds to wait for a reply (default: `60`) |
 | `--new` | Start a new chat before sending (default: `false`) |
-| `--thinking` | Thinking level: `standard` or `extended` (omitted = leave unchanged) |
+| `--thinking` | Choose `low`, `medium`, `high`, `standard` or `extended` when available. Omit to keep the current level. The command checks the selection before sending. |
 
 ### `image`
 
