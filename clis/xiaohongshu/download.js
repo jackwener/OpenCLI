@@ -203,6 +203,65 @@ export function buildDownloadExtractJs(noteId) {
       })()
     `;
 }
+const XHS_DOWNLOAD_SITE = {
+    site: 'xiaohongshu',
+    displayName: 'Xiaohongshu',
+    cookieRoot: 'xiaohongshu.com',
+    allowShortLink: true,
+    cookieQuery: { domain: 'xiaohongshu.com' },
+};
+
+export async function runDownload(page, kwargs, siteConfig = XHS_DOWNLOAD_SITE) {
+    const {
+        site = 'xiaohongshu',
+        displayName = 'Xiaohongshu',
+        cookieRoot = 'xiaohongshu.com',
+        allowShortLink = true,
+        signedUrlHint,
+        cookieQuery = { domain: cookieRoot },
+    } = siteConfig;
+    const commandLabel = `${site} download`;
+    const rawInput = String(kwargs['note-id']);
+    const output = kwargs.output;
+    const noteId = parseNoteId(rawInput);
+    // readXhsDetailPage paces the navigation and retries once through a
+    // cooldown if risk control soft-blocks the page (throws SECURITY_BLOCK
+    // when still blocked after the retry).
+    const data = await readXhsDetailPage(page, {
+        url: buildNoteUrl(rawInput, {
+            allowShortLink,
+            commandName: commandLabel,
+            cookieRoot,
+            ...(signedUrlHint ? { signedUrlHint } : {}),
+        }),
+        extractJs: buildDownloadExtractJs(noteId),
+        siteName: displayName,
+        securityHelp: /^https?:\/\//.test(rawInput)
+            ? 'The page may be temporarily restricted. Try again later or from a different session.'
+            : 'Try using a full URL from search results (with xsec_token) instead of a bare note ID.',
+        settleMinS: 1,
+        settleMaxS: 3,
+    });
+    if (!data || typeof data !== 'object' || !Array.isArray(data.media)) {
+        throw new CommandExecutionError(`${displayName} media extraction returned malformed payload.`);
+    }
+    if (data.media.length === 0) {
+        throw new EmptyResultError(commandLabel, `No downloadable media found on this ${site === 'rednote' ? 'rednote ' : ''}note.`);
+    }
+    // Extract cookies for authenticated downloads
+    const cookies = formatCookieHeader(await page.getCookies(cookieQuery));
+    const resolvedNoteId = typeof data.noteId === 'string' && data.noteId.trim()
+        ? data.noteId.trim()
+        : noteId;
+    return downloadMedia(data.media, {
+        output,
+        subdir: resolvedNoteId,
+        cookies,
+        filenamePrefix: resolvedNoteId,
+        timeout: 60000,
+    });
+}
+
 export const command = cli({
     site: 'xiaohongshu',
     name: 'download',
@@ -216,39 +275,5 @@ export const command = cli({
         { name: 'output', default: './xiaohongshu-downloads', help: 'Output directory' },
     ],
     columns: ['index', 'type', 'status', 'size'],
-    func: async (page, kwargs) => {
-        const rawInput = String(kwargs['note-id']);
-        const output = kwargs.output;
-        const noteId = parseNoteId(rawInput);
-        // readXhsDetailPage paces the navigation and retries once through a
-        // cooldown if risk control soft-blocks the page (throws SECURITY_BLOCK
-        // when still blocked after the retry).
-        const data = await readXhsDetailPage(page, {
-            url: buildNoteUrl(rawInput, { allowShortLink: true, commandName: 'xiaohongshu download' }),
-            extractJs: buildDownloadExtractJs(noteId),
-            securityHelp: /^https?:\/\//.test(rawInput)
-                ? 'The page may be temporarily restricted. Try again later or from a different session.'
-                : 'Try using a full URL from search results (with xsec_token) instead of a bare note ID.',
-            settleMinS: 1,
-            settleMaxS: 3,
-        });
-        if (!data || typeof data !== 'object' || !Array.isArray(data.media)) {
-            throw new CommandExecutionError('Xiaohongshu media extraction returned malformed payload.');
-        }
-        if (data.media.length === 0) {
-            throw new EmptyResultError('xiaohongshu download', 'No downloadable media found on this note.');
-        }
-        // Extract cookies for authenticated downloads
-        const cookies = formatCookieHeader(await page.getCookies({ domain: 'xiaohongshu.com' }));
-        const resolvedNoteId = typeof data.noteId === 'string' && data.noteId.trim()
-            ? data.noteId.trim()
-            : noteId;
-        return downloadMedia(data.media, {
-            output,
-            subdir: resolvedNoteId,
-            cookies,
-            filenamePrefix: resolvedNoteId,
-            timeout: 60000,
-        });
-    },
+    func: async (page, kwargs) => runDownload(page, kwargs, XHS_DOWNLOAD_SITE),
 });

@@ -5,6 +5,7 @@ import { parseTweetUrl, buildTwitterArticleScopeSource } from './shared.js';
 import {
     COMPOSER_FILE_INPUT_SELECTOR,
     attachComposerImage,
+    buildTwitterToastClassifierSource,
     downloadRemoteImage,
     resolveImagePath,
 } from './utils.js';
@@ -79,18 +80,21 @@ async function submitQuote(page, text, tweetId) {
                 return { ok: false, message: 'Tweet button is disabled or not found.' };
             }
 
+            for (const existingToast of document.querySelectorAll('[role="alert"], [data-testid="toast"]')) {
+                existingToast.setAttribute('data-opencli-before-quote-toast', '1');
+            }
             btn.click();
 
             const normalize = s => String(s || '').replace(/\\u00a0/g, ' ').replace(/\\s+/g, ' ').trim();
             const expectedText = normalize(textToInsert);
+            ${buildTwitterToastClassifierSource(tweetId)}
             for (let i = 0; i < ${JSON.stringify(iterations)}; i++) {
                 await new Promise(r => setTimeout(r, ${JSON.stringify(SUBMIT_POLL_MS)}));
                 const toasts = Array.from(document.querySelectorAll('[role="alert"], [data-testid="toast"]'))
-                    .filter((el) => visible(el));
-                const successToast = toasts.find((el) => /sent|posted|your post was sent|your tweet was sent/i.test(el.textContent || ''));
-                if (successToast) return { ok: true, message: 'Quote tweet posted successfully.' };
-                const alert = toasts.find((el) => /failed|error|try again|not sent|could not/i.test(el.textContent || ''));
-                if (alert) return { ok: false, message: (alert.textContent || 'Quote tweet failed to post.').trim() };
+                    .filter((el) => visible(el) && !el.hasAttribute('data-opencli-before-quote-toast'));
+                const classified = __twClassifySubmitToasts(toasts);
+                if (classified?.kind === 'error') return { ok: false, message: classified.message || 'Quote tweet failed to post.' };
+                if (classified?.kind === 'success') return { ok: true, message: 'Quote tweet posted successfully.' };
 
                 const visibleBoxes = Array.from(document.querySelectorAll('[data-testid="tweetTextarea_0"]')).filter(visible);
                 const composerStillHasText = visibleBoxes.some((box) =>
