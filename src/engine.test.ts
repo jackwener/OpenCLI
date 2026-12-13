@@ -268,6 +268,41 @@ cli({
     }
   });
 
+  it('reloads edits to a lazy user adapter and never runs a deleted file from cache', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-lazy-user-'));
+    const clis = path.join(root, 'clis');
+    const file = path.join(clis, 'local-demo', 'read.js');
+    const command = { site: 'local-demo', name: 'read', access: 'read', browser: false, args: [] };
+    const write = (revision: number) => {
+      fs.writeFileSync(file, `
+import { cli } from '${pathToFileURL(path.resolve('src/registry.ts')).href}';
+cli({ ...${JSON.stringify(command)}, func: async () => ${revision} });
+`);
+      fs.utimesSync(file, 1_700_000_000, 1_700_000_000 + revision);
+    };
+    vi.stubEnv('OPENCLI_CONFIG_DIR', root);
+    try {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(path.join(root, 'cli-manifest.json'), JSON.stringify([
+        { ...command, modulePath: 'local-demo/read.js' },
+      ]));
+      write(1);
+      await discoverClis(clis);
+      const lazy = getRegistry().get('local-demo/read')!;
+      expect(await executeCommand(lazy, {})).toBe(1);
+      write(2);
+      expect(await executeCommand(lazy, {})).toBe(2);
+      fs.unlinkSync(file);
+      await expect(executeCommand(lazy, {})).rejects.toMatchObject({ code: 'ADAPTER_LOAD' });
+      write(3);
+      expect(await executeCommand(lazy, {})).toBe(3);
+    } finally {
+      vi.unstubAllEnvs();
+      getRegistry().delete('local-demo/read');
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it('falls back to filesystem discovery when the manifest is invalid', async () => {
     const tempBuildRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'opencli-manifest-fallback-'));
     const distDir = path.join(tempBuildRoot, 'dist');
