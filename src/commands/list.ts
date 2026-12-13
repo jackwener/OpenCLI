@@ -1,7 +1,7 @@
 import { Command, InvalidArgumentError } from 'commander';
 import { normalizeOutputFormat } from '../output-format.js';
 import { render } from '../output.js';
-import { fullName, getRegistry } from '../registry.js';
+import { fullName, getRegistry, type CliCommand } from '../registry.js';
 
 function integer(value: string): number {
   if (!/^\d+$/.test(value)) throw new InvalidArgumentError('Expected a non-negative integer.');
@@ -10,14 +10,55 @@ function integer(value: string): number {
   return number;
 }
 
+export function serializeAdapterCatalog(adapters: Iterable<CliCommand>, siteFilter?: string, query?: string) {
+  const terms = String(query || '').toLowerCase().split(/\s+/).filter(Boolean);
+  const unique = [...new Set(adapters)];
+  return unique
+    .filter(cmd => !siteFilter || cmd.site === siteFilter)
+    .filter(cmd => {
+      if (!terms.length) return true;
+      const hay = `${cmd.site} ${cmd.name} ${cmd.description ?? ''} ${cmd.domain ?? ''}`.toLowerCase();
+      return terms.every(term => hay.includes(term));
+    })
+    .sort((a, b) => a.site.localeCompare(b.site) || a.name.localeCompare(b.name))
+    .map(cmd => ({
+      site: cmd.site,
+      name: cmd.name,
+      ...(cmd.aliases?.length ? { aliases: cmd.aliases } : {}),
+      description: cmd.description ?? '',
+      access: cmd.access,
+      ...(cmd.domain ? { domain: cmd.domain } : {}),
+      strategy: (cmd.strategy ?? 'public').toString().toLowerCase(),
+      browser: cmd.browser ?? true,
+      args: (cmd.args ?? []).map(arg => ({
+        name: arg.name,
+        type: arg.type ?? 'str',
+        ...(arg.default !== undefined ? { default: arg.default } : {}),
+        required: !!arg.required,
+        ...(arg.valueRequired ? { valueRequired: true } : {}),
+        ...(arg.positional ? { positional: true } : {}),
+        help: arg.help ?? '',
+        ...(arg.choices ? { choices: arg.choices } : {}),
+      })),
+      ...(cmd.defaultFormat ? { defaultFormat: cmd.defaultFormat } : {}),
+      origin: cmd.origin ?? 'builtin',
+    }));
+}
+
 export function registerListCommand(program: Command): void {
   program.command('list').argument('[query]', 'Filter command names and descriptions')
     .description('Find available capabilities; inspect a command with --help -f json')
     .option('--site <site>', 'Only adapters for this site')
+    .option('--catalog', 'Emit full machine-readable adapter catalog including user/plugin adapters')
     .option('--limit <n>', 'Maximum results (1–100)', integer, 25)
     .option('--offset <n>', 'Start offset from the previous result', integer, 0)
     .option('-f, --format <fmt>', 'json, table, yaml, md, csv', normalizeOutputFormat, 'json')
     .action((query, opts) => {
+      if (opts.catalog) {
+        const entries = serializeAdapterCatalog(getRegistry().values(), opts.site, query);
+        render(entries, { fmt: opts.format, fmtExplicit: true });
+        return;
+      }
       if (opts.limit < 1 || opts.limit > 100) throw new InvalidArgumentError('--limit must be between 1 and 100.');
       const adapters = [...new Set(getRegistry().values())];
       const sites = new Set(adapters.map(cmd => cmd.site));

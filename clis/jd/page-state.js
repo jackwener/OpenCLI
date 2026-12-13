@@ -15,9 +15,11 @@ export function detectJdGate() {
     const href = location.href;
     const title = document.title || '';
     const bodyText = document.body?.innerText || document.body?.textContent || '';
+    const combined = `${href}\n${title}\n${bodyText}`;
     const isLoginPage = /passport\.jd\.com|\/login\.aspx/.test(href) || /京东-欢迎登录|京东登录/.test(title);
-    const hasSecurityChallenge = /risk_handler|安全验证|安全校验|完成安全验证|滑块|captcha|访问过于频繁|验证中心|京东验证/.test(`${href}\n${title}\n${bodyText}`);
-    return { href, title, bodyText, isLoginPage, hasSecurityChallenge };
+    const isRateLimited = /访问(?:过于)?频繁|操作(?:过于)?频繁|请求(?:过于)?频繁/.test(combined);
+    const hasSecurityChallenge = isRateLimited || /risk_handler|安全验证|安全校验|完成安全验证|滑块|captcha|验证中心|京东验证/.test(combined);
+    return { href, title, bodyText, isLoginPage, isRateLimited, hasSecurityChallenge };
 }
 
 function describeLocation(href) {
@@ -37,6 +39,9 @@ function describeLocation(href) {
 export function jdGateError(gate, label) {
     if (gate?.isLoginPage) {
         return new AuthRequiredError('jd.com', `${label} was redirected to the JD login page (${describeLocation(gate.href)})`, 'Run `opencli jd login` (or log in to https://www.jd.com in the browser), then retry.');
+    }
+    if (gate?.isRateLimited) {
+        return new CliError('RATE_LIMITED', `${label} was rate-limited by JD (${describeLocation(gate.href)})`, 'Wait a moment before retrying JD search.');
     }
     if (gate?.hasSecurityChallenge) {
         return new CliError('SECURITY_BLOCK', `${label} is showing a JD security verification page (${describeLocation(gate.href)})`, 'Open the page in your browser, complete JD verification, then retry.');

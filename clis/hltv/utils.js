@@ -256,7 +256,7 @@ export function buildPlayerMatchesUrl(args) {
   return { url, playerId, slug, filters: { period, eventType, event: event ?? 'all', ranking, map, version, offset } };
 }
 
-function buildTeamMatchesRequest(args, pathForTeam) {
+export function buildTeamMatchesUrl(args) {
   const { teamId, slug } = parseTeamRef(args.team);
   const eventType = normalizeChoice(args.eventType, 'all', EVENT_TYPES, 'eventType');
   const ranking = normalizeChoice(args.ranking, 'all', RANKING_FILTERS, 'ranking');
@@ -266,7 +266,7 @@ function buildTeamMatchesRequest(args, pathForTeam) {
   const period = String(args.period ?? 'all');
   const event = parseEventRef(args.event);
 
-  const url = new URL(pathForTeam(teamId, slug), BASE);
+  const url = new URL(`/stats/teams/matches/${teamId}/${slug}`, BASE);
   const range = resolvePeriod(period);
   if (range) {
     url.searchParams.set('startDate', range.startDate);
@@ -282,14 +282,6 @@ function buildTeamMatchesRequest(args, pathForTeam) {
   if (offset > 0) url.searchParams.set('offset', String(offset));
 
   return { url, teamId, slug, filters: { period, eventType, event: event ?? 'all', ranking, map, version, offset } };
-}
-
-export function buildTeamMatchesUrl(args) {
-  return buildTeamMatchesRequest(args, (teamId, slug) => `/team/${teamId}/${slug}`);
-}
-
-export function buildTeamStatsMatchesUrl(args) {
-  return buildTeamMatchesRequest(args, (teamId, slug) => `/stats/teams/matches/${teamId}/${slug}`);
 }
 
 function rowResult(teamScore, opponentScore) {
@@ -384,169 +376,66 @@ export async function readPlayerMatches(page, args, limit) {
 }
 
 export async function readTeamMatches(page, args, limit) {
-  // The team profile page only renders a short "recent matches" list and ignores the
-  // startDate/endDate parameters, so an explicit period has to be served by the stats page.
-  if (resolvePeriod(args.period)) return readTeamMatchesFromStats(page, args, limit);
-
   const { url, teamId, slug, filters } = buildTeamMatchesUrl(args);
+  await gotoAndWait(page, url, 'table tbody', 'hltv team stats matches page');
 
-  await gotoAndWait(page, url, '.team-row, .match-table', 'hltv team profile matches page');
-
-  const rows = await page.evaluate((payload) => {
+  // The profile shows recent series. The stats table has one stable mapstats link per map.
+  const rows = await page.evaluate((maxRows) => {
     const clean = (value) => String(value ?? '').replace(/\s+/g, ' ').trim();
-    const teamName = clean(document.querySelector('.profile-team-name, .teamName, .context-item-name')?.textContent)
-      || payload.slug;
-    const filtersText = Object.entries(payload.filters).map(([key, value]) => `${key}=${value}`).join(',');
+    const team = clean(document.querySelector('.context-item-name, .profile-team-name')?.textContent);
     const out = [];
-
-    for (const tr of document.querySelectorAll('tr.team-row')) {
-      if (out.length >= payload.limit) break;
-      // Read structured cells instead of the row text: tr.team-row innerText concatenates
-      // cells without separators (e.g. "12/11/2026Spirit2:1G2Match"), so a text regex such
-      // as /\s(\d+)\s*:\s*(\d+)\s/ can never match and every row was skipped.
-      const date = clean(tr.querySelector('td.date-cell span')?.textContent);
-      const teamText = clean(tr.querySelector('.team-name.team-1')?.textContent) || teamName;
-      const opponent = clean(tr.querySelector('.team-name.team-2')?.textContent);
-      const scores = [...tr.querySelectorAll('.score-cell .score')].map((el) => clean(el.textContent));
-      // Upcoming matches carry no .score element at all; skip them rather than emit a 0:0.
-      if (scores.length < 2) continue;
-      const teamScore = Number(scores[0]);
-      const opponentScore = Number(scores[1]);
-      if (!Number.isFinite(teamScore) || !Number.isFinite(opponentScore)) continue;
-      const link = tr.querySelector('a[href*="/matches/"]');
-      const matchUrl = link ? new URL(link.getAttribute('href'), payload.base).toString() : null;
-      out.push({
-        rank: payload.offset + out.length + 1,
-        date,
-        team: teamText || teamName,
-        teamScore,
-        opponent,
-        opponentScore,
-        map: 'series',
-        event: null,
-        roundDiff: teamScore === null || opponentScore === null ? null : teamScore - opponentScore,
-        matchId: matchUrl ? (new URL(matchUrl).pathname.match(/\/matches\/(\d+)\//)?.[1] ?? null) : null,
-        matchUrl,
-        teamId: payload.teamId,
-        teamName,
-        filters: filtersText,
-      });
-    }
-    return out;
-  }, { base: BASE, teamId, slug, filters, limit, offset: filters.offset });
-
-  return toTeamMatchRows(rows);
-}
-
-function toTeamMatchRows(rows) {
-  return assertRequiredFields(rows.map((row) => ({
-    rank: row.rank,
-    date: parseHltvDate(row.date),
-    team: row.teamName || row.team,
-    opponent: row.opponent,
-    map: row.map,
-    result: rowResult(parseNumber(row.teamScore), parseNumber(row.opponentScore)),
-    teamId: row.teamId,
-    matchStatsId: row.matchId,
-    details: {
-      teamScore: parseNumber(row.teamScore),
-      opponentScore: parseNumber(row.opponentScore),
-      event: row.event,
-      roundDiff: parseNumber(row.roundDiff),
-      matchUrl: row.matchUrl,
-      filters: row.filters,
-    },
-  })), 'hltv team-matches', ['rank', 'date', 'team', 'opponent', 'teamId', 'matchStatsId']);
-}
-
-/**
- * The stats matches page lists one row per map, while this command's contract is one row
- * per series. Collapse map results per (date, event, opponent) and use map wins/losses as
- * the series score.
- */
-export function aggregateStatsMapsToSeries(mapRows) {
-  const groups = new Map();
-  for (const row of mapRows) {
-    const key = `${row.date}|${row.event}|${row.opponent}`;
-    let group = groups.get(key);
-    if (!group) {
-      group = {
-        date: row.date,
-        event: row.event,
-        opponent: row.opponent,
-        wins: 0,
-        losses: 0,
-        maps: 0,
-        matchId: row.matchId ?? null,
-        matchUrl: row.matchUrl ?? null,
-      };
-      groups.set(key, group);
-    }
-    if (row.outcome === 'W') group.wins += 1;
-    else if (row.outcome === 'L') group.losses += 1;
-    group.maps += 1;
-  }
-
-  return [...groups.values()]
-    .filter((group) => group.wins + group.losses > 0)
-    .map((group) => ({ ...group, teamScore: group.wins, opponentScore: group.losses }));
-}
-
-async function readTeamMatchesFromStats(page, args, limit) {
-  const { url, teamId, slug, filters } = buildTeamStatsMatchesUrl(args);
-
-  await gotoAndWait(page, url, 'table tbody tr', 'hltv team stats matches page');
-
-  const mapRows = await page.evaluate((payload) => {
-    const clean = (value) => String(value ?? '').replace(/\s+/g, ' ').trim();
-    const out = [];
-
     for (const tr of document.querySelectorAll('table tbody tr')) {
-      const date = clean(tr.querySelector('td.time')?.textContent);
-      if (!/^\d{2}\/\d{2}\/\d{2,4}$/.test(date)) continue;
-      const opponent = clean(tr.querySelector('td.teamCol')?.textContent).replace(/\s*Head-to-head\s*$/i, '');
-      const outcome = clean(tr.querySelector('td.match-won, td.match-lost')?.textContent).toUpperCase();
-      if (!opponent || (outcome !== 'W' && outcome !== 'L')) continue;
-      const event = clean(tr.querySelector('td.gtSmartphone-only:not(.text-center)')?.textContent)
-        || clean(tr.querySelector('td.smartphone-only')?.textContent);
-      const map = clean(tr.querySelector('td.statsMapPlayed')?.textContent);
-      const href = tr.querySelector('a[href*="/stats/matches/mapstatsid/"]')?.getAttribute('href');
-      const matchUrl = href ? new URL(href, payload.base).toString() : null;
+      if (out.length >= maxRows) break;
+      const map = tr.querySelector('td.statsMapPlayed');
+      const link = tr.querySelector('a[href*="/stats/matches/mapstatsid/"]');
+      if (!map && !link) continue;
+      const event = tr.querySelector('td.gtSmartphone-only:not(.text-center)') || tr.querySelector('td.smartphone-only');
       out.push({
-        date,
-        event,
-        opponent,
-        map,
-        outcome,
-        matchUrl,
-        matchId: matchUrl ? (new URL(matchUrl).pathname.match(/mapstatsid\/(\d+)/)?.[1] ?? null) : null,
+        date: clean(tr.querySelector('td.time')?.textContent),
+        team,
+        opponent: clean(tr.querySelector('td.teamCol')?.textContent).replace(/\s*Head-to-head\s*$/i, ''),
+        map: clean(map?.textContent),
+        event: clean(event?.textContent) || null,
+        score: clean(map?.nextElementSibling?.textContent),
+        outcome: clean(tr.querySelector('td.match-won, td.match-lost')?.textContent).toUpperCase(),
+        href: link?.getAttribute('href'),
       });
     }
-
     return out;
-  }, { base: BASE });
+  }, limit);
 
+  const command = 'hltv team-matches';
   const filtersText = Object.entries(filters).map(([key, value]) => `${key}=${value}`).join(',');
-  const rows = aggregateStatsMapsToSeries(mapRows)
-    .slice(0, limit)
-    .map((series, index) => ({
+  const matches = assertRows(rows, command).map((row, index) => {
+    const matchUrl = absolutizeUrl(row.href);
+    const score = row.score.match(/^(\d+)\s*[-:]\s*(\d+)$/);
+    const teamScore = score ? Number(score[1]) : null;
+    const opponentScore = score ? Number(score[2]) : null;
+    const result = rowResult(teamScore, opponentScore);
+    const outcome = row.outcome === 'W' ? 'win' : row.outcome === 'L' ? 'loss' : null;
+    if (result && outcome && result !== outcome) {
+      throw new CommandExecutionError(`${command} row ${index + 1} has conflicting score and outcome`);
+    }
+    return {
       rank: filters.offset + index + 1,
-      date: series.date,
-      team: slug,
-      teamName: slug,
-      teamScore: series.teamScore,
-      opponent: series.opponent,
-      opponentScore: series.opponentScore,
-      map: 'series',
-      event: series.event,
-      roundDiff: null,
-      matchId: series.matchId,
-      matchUrl: series.matchUrl,
+      date: parseHltvDate(row.date),
+      team: row.team || slug,
+      opponent: row.opponent,
+      map: row.map,
+      result: result ?? outcome,
       teamId,
-      filters: filtersText,
-    }));
-
-  return toTeamMatchRows(rows);
+      matchStatsId: extractIdFromUrl(matchUrl, 'matchStats'),
+      details: {
+        teamScore,
+        opponentScore,
+        event: row.event,
+        roundDiff: score ? teamScore - opponentScore : null,
+        matchUrl,
+        filters: filtersText,
+      },
+    };
+  });
+  return assertRequiredFields(matches, command, ['rank', 'date', 'team', 'opponent', 'map', 'result', 'teamId', 'matchStatsId']);
 }
 
 export function parseHltvDate(value) {

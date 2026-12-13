@@ -17,6 +17,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getCompletionsFromManifest, hasAllManifests, printCompletionScriptFast } from './completion-fast.js';
+import { getUserClisDir } from './config-paths.js';
 import { findPackageRoot, getCliManifestPath } from './package-paths.js';
 import { PKG_VERSION } from './version.js';
 import { EXIT_CODES } from './errors.js';
@@ -27,7 +28,7 @@ const __filename = fileURLToPath(import.meta.url);
 // Adapters are JS-first and live at <package-root>/clis/.
 // Use findPackageRoot so the path works both in dev (src/main.ts) and prod (dist/src/main.js).
 const BUILTIN_CLIS = path.join(findPackageRoot(__filename), 'clis');
-const USER_CLIS = path.join(os.homedir(), '.opencli', 'clis');
+const USER_CLIS = getUserClisDir();
 
 // ── Ultra-fast path: lightweight commands bypass full discovery ──────────
 // These are high-frequency or trivial paths that must not pay the startup tax.
@@ -111,16 +112,34 @@ try {
   //    intended override order (user adapters override built-in ones).
   //  - discoverPlugins runs last: plugins may override both built-in and user CLIs.
   const skipUserDiscovery = argv[0] === 'convention-audit';
+  const { getRegistry } = await import('./registry.js');
   if (skipUserDiscovery) {
     await discoverClis(BUILTIN_CLIS);
+    for (const cmd of getRegistry().values()) cmd.origin ??= 'builtin';
   } else {
     const [, ,] = await Promise.all([
       ensureUserCliCompatShims(),
       ensureUserAdapters(),
       discoverClis(BUILTIN_CLIS),
     ]);
+    const registry = getRegistry();
+    const builtinSnapshot = new Map(registry.entries());
+    for (const cmd of builtinSnapshot.values()) cmd.origin ??= 'builtin';
+
     await discoverClis(USER_CLIS);
+    for (const [key, cmd] of registry.entries()) {
+      if (builtinSnapshot.get(key) !== cmd) {
+        cmd.origin = builtinSnapshot.has(key) ? 'override' : 'user';
+      }
+    }
+
+    const beforePlugins = new Map(registry.entries());
     await discoverPlugins();
+    for (const [key, cmd] of registry.entries()) {
+      if (beforePlugins.get(key) !== cmd) {
+        cmd.origin = 'plugin';
+      }
+    }
   }
 
   // Register exit hook: notice appears after command output (same as npm/gh/yarn)
