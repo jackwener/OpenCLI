@@ -117,6 +117,21 @@ describe('gemini models', () => {
         await expect(modelsCommand.func(page)).rejects.toThrow(/model picker/i);
     });
 
+    it('uses single-dispatch clicks and keeps the read error if cleanup also fails', async () => {
+        const page = createPageMock();
+        const error = new Error('reading interrupted');
+        page.evaluateOnce = vi.fn().mockResolvedValueOnce({ ok: true }).mockRejectedValueOnce(new Error('already gone'));
+        page.evaluate.mockRejectedValueOnce(error);
+        await expect(modelsCommand.func(page)).rejects.toBe(error);
+        expect(page.evaluateOnce).toHaveBeenCalledTimes(2);
+    });
+    it.each([{ model: 'bad id', thinkingValues: [] }, { model: '2.5-pro', thinkingValues: [null] }])('rejects malformed discovery row %j', async row => {
+        const page = createPageMock();
+        page.evaluate.mockResolvedValueOnce({ ok: true }).mockResolvedValueOnce([row]);
+        await expect(modelsCommand.func(page)).rejects.toBeInstanceOf(CommandExecutionError);
+        expect(page.evaluate).toHaveBeenLastCalledWith(expect.stringContaining('document.body.click'));
+    });
+
     it('throws CommandExecutionError when evaluate returns a non-array result', async () => {
         const page = createPageMock();
         mocks.ensureGeminiPage.mockResolvedValue(undefined);

@@ -1,6 +1,6 @@
 import { evaluateOnce, tryNativeInput } from '@jackwener/opencli/browser/utils';
 import { matchesPromptExpression } from '../_shared/composer.js';
-import { MODEL_PARSER, THINKING_LEVELS } from './model-picker.js';
+import { MODEL_PARSER, THINKING_LEVELS, withOpenModelMenu } from './model-picker.js';
 import { CommandExecutionError, TimeoutError } from '@jackwener/opencli/errors';
 export const GEMINI_DOMAIN = 'gemini.google.com';
 export const GEMINI_APP_URL = 'https://gemini.google.com/app';
@@ -2096,19 +2096,9 @@ function selectThinkingInMenuScript(thinkingValue, readOnly = false) {
         return selected ? (selected.textContent || '').trim() : '';
       }
       const target = candidates[0];
-      if (!target) { document.body.click(); return ''; }
-      let matchedLabel = '';
-      try {
-        target.click();
-        matchedLabel = (target.textContent || '').trim();
-      } catch (_) {
-        try { document.body.click(); } catch (_) {}
-        return '';
-      }
-
-      // Close the menu after successful selection.
-      try { document.body.click(); } catch (_) {}
-
+      if (!target) return '';
+      const matchedLabel = (target.textContent || '').trim();
+      target.click();
       return matchedLabel;
     })()
     `;
@@ -2119,21 +2109,19 @@ export async function selectGeminiThinking(page, thinkingValue) {
     await ensureGeminiPage(page);
     for (const readOnly of [false, true]) {
         const opened = unwrapGeminiEvaluateResult(
-            await page.evaluateOnce(openModelPickerForThinkingScript()), 'Gemini thinking model picker');
-        if (!opened?.ok) return '';
-        try {
+            await evaluateOnce(page, openModelPickerForThinkingScript()), 'Gemini thinking model picker');
+        if (opened?.ok !== true) return '';
+        const label = await withOpenModelMenu(page, async () => {
             await page.wait(0.8);
             const expanded = unwrapGeminiEvaluateResult(
-                await page.evaluateOnce(clickThinkingToggleInMenuScript()), 'Gemini thinking toggle');
+                await evaluateOnce(page, clickThinkingToggleInMenuScript()), 'Gemini thinking toggle');
             if (expanded) await page.wait(0.5);
-            const label = unwrapGeminiEvaluateResult(
-                await page.evaluateOnce(selectThinkingInMenuScript(thinkingValue, readOnly)), 'Gemini thinking selection');
-            if (typeof label !== 'string' || !label) return '';
-            if (readOnly) return label;
-            await page.wait(0.3);
-        } finally {
-            if (readOnly) await page.evaluateOnce('document.body.click()');
-        }
+            return unwrapGeminiEvaluateResult(
+                await evaluateOnce(page, selectThinkingInMenuScript(thinkingValue, readOnly)), 'Gemini thinking selection');
+        });
+        if (typeof label !== 'string' || !label) return '';
+        if (readOnly) return label;
+        await page.wait(0.3);
     }
 }
 
@@ -2262,14 +2250,12 @@ export async function getCurrentGeminiModel(page) {
         // Current mode buttons show only the codename (e.g. Neon). Resolve
         // its version from the selected radio row in the rendered menu.
         const opened = unwrapGeminiEvaluateResult(
-            await page.evaluateOnce(openModelPickerForThinkingScript()), 'Gemini model picker');
-        if (opened?.ok) {
-            try {
+            await evaluateOnce(page, openModelPickerForThinkingScript()), 'Gemini model picker');
+        if (opened?.ok === true) {
+            modelId = await withOpenModelMenu(page, async () => {
                 await page.wait(0.8);
-                modelId = await read();
-            } finally {
-                await page.evaluate('document.body.click()');
-            }
+                return read();
+            });
         }
     }
     return typeof modelId === 'string' ? modelId : '';
@@ -2632,17 +2618,9 @@ function selectModelInMenuScript(modelId) {
       }
 
       if (!matched) {
-        try { document.body.click(); } catch (_) {}
         return { ok: false, reason: 'Model "' + targetModelId + '" not found in picker menu' };
       }
-
-      try {
-        matched.click();
-      } catch (_) {
-        try { document.body.click(); } catch (_) {}
-        return { ok: false, reason: 'Failed to click model menu item' };
-      }
-
+      matched.click();
       return { ok: true };
     })()
     `;
@@ -2667,7 +2645,7 @@ export async function selectGeminiModel(page, modelId) {
     await ensureGeminiPage(page);
 
     // Open the picker menu.
-    const pickerRaw = await page.evaluateOnce(openModelPickerForThinkingScript());
+    const pickerRaw = await evaluateOnce(page, openModelPickerForThinkingScript());
     const pickerResult = unwrapGeminiEvaluateResult(pickerRaw, 'Gemini model picker');
     if (!pickerResult || !pickerResult.ok) {
         throw new CommandExecutionError(
@@ -2675,17 +2653,14 @@ export async function selectGeminiModel(page, modelId) {
         );
     }
 
-    // Wait for React to render the menu.
-    await page.wait(0.8);
-
-    // Find and click the matching menu item.
-    const raw = await page.evaluateOnce(selectModelInMenuScript(modelId));
-    const result = unwrapGeminiEvaluateResult(raw, 'Gemini model selection');
-    if (!result || !result.ok) {
-        throw new CommandExecutionError(
-            result?.reason || 'Failed to select Gemini model "' + modelId + '"'
-        );
-    }
+    await withOpenModelMenu(page, async () => {
+        await page.wait(0.8);
+        const raw = await evaluateOnce(page, selectModelInMenuScript(modelId));
+        const result = unwrapGeminiEvaluateResult(raw, 'Gemini model selection');
+        if (result?.ok !== true) {
+            throw new CommandExecutionError(result?.reason || 'Failed to select Gemini model "' + modelId + '"');
+        }
+    });
 
     await page.wait(0.5);
     const selectedModelId = await getCurrentGeminiModel(page);

@@ -1,4 +1,5 @@
-import { MODEL_PARSER } from './model-picker.js';
+import { evaluateOnce } from '@jackwener/opencli/browser/utils';
+import { MODEL_ID, MODEL_PARSER, withOpenModelMenu } from './model-picker.js';
 import { cli, Strategy } from '@jackwener/opencli/registry';
 import { CommandExecutionError } from '@jackwener/opencli/errors';
 import { GEMINI_DOMAIN, ensureGeminiPage } from './utils.js';
@@ -334,6 +335,32 @@ export const __test__ = {
     extractThinkingScript,
 };
 
+export async function discoverGeminiModels(page) {
+    await ensureGeminiPage(page);
+    const opened = unwrapBrowserBridgeEnvelope(await evaluateOnce(page, `(() => {
+        ${pickModelPickerScript()}
+        const picker = findModelPicker();
+        if (!picker) return { ok: false, reason: 'Gemini model picker button was not found' };
+        picker.click();
+        return { ok: true };
+    })()`), 'Gemini model picker');
+    if (opened?.ok !== true) {
+        throw new CommandExecutionError(opened?.reason || 'Failed to open Gemini model picker');
+    }
+    return withOpenModelMenu(page, async () => {
+        await page.wait(1);
+        const result = unwrapBrowserBridgeEnvelope(await page.evaluate(readMenuModelsScript()), 'Gemini model discovery');
+        if (!Array.isArray(result)) throw new CommandExecutionError('Gemini model discovery returned a malformed result');
+        for (const row of result) {
+            if (typeof row?.model !== 'string' || !MODEL_ID.test(row.model)
+                || !Array.isArray(row.thinkingValues) || row.thinkingValues.some(value => typeof value !== 'string' || !value.trim())) {
+                throw new CommandExecutionError('Gemini model discovery returned a malformed row');
+            }
+        }
+        return result;
+    });
+}
+
 // ── Command registration ──────────────────────────────────────────────────
 
 export const modelsCommand = cli({
@@ -348,52 +375,5 @@ export const modelsCommand = cli({
     navigateBefore: false,
     args: [],
     columns: ['model', 'thinkingValues'],
-    func: async (page) => {
-        await ensureGeminiPage(page);
-
-        // Step 1: Open the picker menu (click the model-picker button).
-        const pickerRaw = await page.evaluate(`
-          (() => {
-            ${pickModelPickerScript()}
-            const picker = findModelPicker();
-            if (!picker) return { ok: false, reason: 'Gemini model picker button was not found' };
-            try { picker.click(); } catch (_) { return { ok: false, reason: 'Failed to click Gemini model picker button' }; }
-            return { ok: true };
-          })()
-        `);
-        const pickerResult = unwrapBrowserBridgeEnvelope(pickerRaw, 'Gemini model picker');
-        if (!pickerResult || !pickerResult.ok) {
-            throw new CommandExecutionError(
-                (pickerResult && pickerResult.reason)
-                    ? `${pickerResult.reason}. Gemini Web may have changed its model selector UI.`
-                    : 'Failed to open Gemini model picker. Gemini Web may have changed its model selector UI.'
-            );
-        }
-
-        // Step 2: Wait for React to render the menu.
-        await page.wait(1.0);
-
-        // Step 3: Read model entries from the open menu.
-        const raw = await page.evaluate(readMenuModelsScript());
-        const result = unwrapBrowserBridgeEnvelope(raw, 'Gemini models discovery');
-
-        if (!Array.isArray(result)) {
-            throw new CommandExecutionError('Gemini models discovery returned unexpected data');
-        }
-        for (const row of result) {
-            if (!row || typeof row.model !== 'string' || !Array.isArray(row.thinkingValues)) {
-                throw new CommandExecutionError('Gemini models discovery returned a malformed row');
-            }
-        }
-
-        // Step 4: Close the menu. The current Gemini UI can show thinking
-        // controls for the active model, but that is not a reliable per-model
-        // support matrix, so the command does not copy those values to every
-        // model row.
-
-        // Step 5: Close the menu.
-        await page.evaluate(`(() => { try { document.body.click(); } catch (_) {} })()`);
-
-        return result;
-    },
+    func: discoverGeminiModels,
 });
