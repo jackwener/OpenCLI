@@ -45,12 +45,26 @@ describe('arxiv adapter', () => {
 
     const [entry] = await getRegistry().get('arxiv/paper').func({ id: entryId });
 
-    expect(fetch).toHaveBeenCalledWith(`https://export.arxiv.org/api/query?id_list=${entryId}`);
+    expect(fetch).toHaveBeenCalledWith(`https://export.arxiv.org/api/query?id_list=${entryId}`, expect.objectContaining({ signal: expect.any(AbortSignal) }));
     expect(entry).toMatchObject({
       id: '1706.03762',
       url: `https://arxiv.org/abs/${entryId}`,
       pdf: `https://arxiv.org/pdf/${entryId}`,
     });
+  });
+
+  it.each(['1706.03762v1', '2001.00001'])('rejects a different item or revision for %s', async id => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(SAMPLE_ENTRY_XML)));
+    await expect(getRegistry().get('arxiv/paper').func({ id })).rejects.toMatchObject({ code: 'COMMAND_EXEC' });
+  });
+
+  it('does not use a related link for an unrelated paper', () => {
+    const xml = SAMPLE_ENTRY_XML.replace('https://arxiv.org/pdf/1706.03762v7', 'https://example.org/unrelated');
+    expect(parseEntries(xml)[0].pdf).toBe('https://arxiv.org/pdf/1706.03762v7');
+  });
+
+  it.each(['<html>Service unavailable</html>', '<feed><entry><id>error</id></entry></feed>', '<feed><entry></feed>'])('rejects malformed Atom: %s', xml => {
+    expect(() => parseEntries(xml)).toThrow(/arXiv/);
   });
 
   it('paper uses the explicit revision for a legacy ID even without a PDF link', async () => {

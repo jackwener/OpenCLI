@@ -1,4 +1,5 @@
-import { CommandExecutionError, TimeoutError } from '@jackwener/opencli/errors';
+import { atomEntries, readPublicFeed } from '../_shared/public-feed.js';
+import { CommandExecutionError } from '@jackwener/opencli/errors';
 
 /**
  * Product Hunt shared helpers.
@@ -29,29 +30,12 @@ export async function fetchFeed(category) {
     const url = category
         ? `https://www.producthunt.com/feed?category=${encodeURIComponent(category)}`
         : 'https://www.producthunt.com/feed';
-    const timeoutSeconds = 10;
-    let xml;
-    try {
-        const resp = await fetch(url, { headers: { 'User-Agent': UA }, signal: AbortSignal.timeout(timeoutSeconds * 1000) });
-        if (!resp.ok) throw new CommandExecutionError(`Product Hunt feed returned HTTP ${resp.status}`, 'Check Product Hunt availability and retry.');
-        xml = await resp.text();
-    } catch (error) {
-        if (error instanceof CommandExecutionError) throw error;
-        if (error?.name === 'TimeoutError') throw new TimeoutError('Product Hunt feed', timeoutSeconds, 'Check connectivity and retry.');
-        throw new CommandExecutionError('Could not read the Product Hunt feed', 'Check connectivity and retry.');
-    }
-    if (!/<feed(?:\s[^>]*)?>[\s\S]*<\/feed>/i.test(xml)) {
-        throw new CommandExecutionError('Product Hunt did not return an Atom feed', 'Check the feed in a browser and retry.');
-    }
+    const xml = await readPublicFeed(url, { label: 'Product Hunt feed', seconds: 10, headers: { 'User-Agent': UA } });
     return parseFeed(xml);
 }
 export function parseFeed(xml) {
     const posts = [];
-    const entryRegex = /<entry>([\s\S]*?)<\/entry>/g;
-    let match;
-    let rank = 1;
-    while ((match = entryRegex.exec(xml))) {
-        const block = match[1];
+    for (const block of atomEntries(xml, 'Product Hunt')) {
         const name = block.match(/<title>([\s\S]*?)<\/title>/)?.[1]?.trim() ?? '';
         const author = block.match(/<name>([\s\S]*?)<\/name>/)?.[1]?.trim() ?? '';
         const pubRaw = block.match(/<published>(.*?)<\/published>/)?.[1]?.trim() ?? '';
@@ -68,9 +52,8 @@ export function parseFeed(xml) {
             .replace(/\s*\|?\s*Link\s*$/gi, '')
             .trim()
             .slice(0, 120);
-        if (name) {
-            posts.push({ rank: rank++, name, tagline, author, date, url: link });
-        }
+        if (!name || !link) throw new CommandExecutionError('Product Hunt returned an entry without a title or link');
+        posts.push({ rank: posts.length + 1, name, tagline, author, date, url: link });
     }
     return posts;
 }

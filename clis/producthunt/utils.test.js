@@ -22,6 +22,13 @@ const SAMPLE_ATOM = `<?xml version="1.0" encoding="UTF-8"?>
 </feed>`;
 describe('fetchFeed', () => {
     afterEach(() => vi.unstubAllGlobals());
+    it('distinguishes truncated and incomplete posts from a valid empty feed', async () => {
+        vi.stubGlobal('fetch', vi.fn()
+            .mockResolvedValueOnce(new Response('<feed><entry><title>Item</title></feed>'))
+            .mockResolvedValueOnce(new Response('<feed><entry><id>tag:test</id></entry></feed>')));
+        await expect(fetchFeed()).rejects.toMatchObject({ code: 'COMMAND_EXEC' });
+        await expect(fetchFeed()).rejects.toMatchObject({ code: 'COMMAND_EXEC' });
+    });
     it('bounds the request and distinguishes an empty feed from a failed fetch', async () => {
         const fetch = vi.fn()
             .mockResolvedValueOnce(new Response('<feed></feed>'))
