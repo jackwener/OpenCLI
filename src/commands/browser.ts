@@ -18,7 +18,7 @@ import { parseFilter, shapeMatchesFilter } from '../browser/shape-filter.js';
 import { inferShape } from '../browser/shape.js';
 import { TargetError, type TargetErrorCode } from '../browser/target-errors.js';
 import { getAttributesResolvedJs, getTextResolvedJs, getValueResolvedJs, isAutocompleteResolvedJs, resolveTargetJs, selectResolvedJs, type ResolveOptions, type TargetMatchLevel } from '../browser/target-resolver.js';
-import { EXIT_CODES, getErrorMessage } from '../errors.js';
+import { CliError, EXIT_CODES, getErrorMessage } from '../errors.js';
 import { installCommanderNamespaceStructuredHelp } from '../help.js';
 import { log } from '../logger.js';
 import type { BrowserWindowMode } from '../runtime.js';
@@ -634,16 +634,14 @@ export function registerBrowserCommands(program: Command): Command {
       const output: CommandOutputCapture = {};
       await emitHook('onBeforeExecute', context);
       try {
-        await captureCommandOutput(output, () => {
-          // Every `browser` subcommand talks to the extension-connected Chrome through the daemon;
-          // CDPBridge has no tab support, so refuse rather than drive a different browser than configured.
+        await captureCommandOutput(output, async () => {
           if (process.env.OPENCLI_CDP_ENDPOINT) {
-            emitFailure({
-              code: 'cdp_endpoint_unsupported',
-              message: 'opencli browser commands need the Browser Bridge extension and do not support OPENCLI_CDP_ENDPOINT.',
-              hint: 'Unset OPENCLI_CDP_ENDPOINT to use the Browser Bridge, or run site adapters, which honour the endpoint.',
-            });
-            return Promise.resolve();
+            return emitFailure(new CliError(
+              'cdp_endpoint_unsupported',
+              'The browser command group requires Browser Bridge and cannot target OPENCLI_CDP_ENDPOINT.',
+              'Use a site command for direct CDP, or unset OPENCLI_CDP_ENDPOINT to explicitly use the extension browser.',
+              EXIT_CODES.CONFIG_ERROR,
+            ));
           }
           return action(...args);
         });
@@ -720,7 +718,7 @@ export function registerBrowserCommands(program: Command): Command {
   browserSession.command('list')
     .description('List active automation sessions, bound tabs, and active daemon leases')
     .option('--surface <surface>', 'Filter by surface: browser or adapter')
-    .action(async (opts: { surface?: string }, command: Command) => {
+    .action(browserLifecycle(async (opts: { surface?: string }, command: Command) => {
       try {
         const rawSurface = opts.surface?.trim();
         if (rawSurface && rawSurface !== 'browser' && rawSurface !== 'adapter') {
@@ -786,7 +784,7 @@ export function registerBrowserCommands(program: Command): Command {
       } catch (err) {
         emitFailure(err);
       }
-    });
+    }));
 
   const browserTab = browser
     .command('tab')
