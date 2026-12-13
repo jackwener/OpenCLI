@@ -51,17 +51,23 @@ opencli CLI
 - `src/interceptor.ts` — interception helpers for browser-backed strategies
 - `src/browser/` — Browser Bridge connection and browser-side primitives
 
+Browser Bridge and direct CDP evaluate the same rendered-text helper for
+`browser get text`, find previews, ambiguous target suggestions and scroll receipts.
+`browser get text --raw` explicitly requests DOM `textContent`, which may include
+sensitive data in scripts and hidden nodes. Rendered text can still contain
+personal information visible on the page.
+
 ### Pipeline Engine
 
 - `src/pipeline/executor.ts` — pipeline execution
 - `src/pipeline/template.ts` — template expansion
 - `src/pipeline/transform.ts` — transform helpers
 - `src/pipeline/steps/` — concrete steps such as:
-  - `fetch`
-  - `download`
+  - `fetch` — each request has a deadline through body consumption (30 seconds in Node, 15 in the browser). An explicit step `timeout` in seconds overrides that request deadline within the outer command budget.
+  - `download` — HTTP timeouts apply while waiting for headers and between chunks. The pipeline accepts seconds and passes milliseconds to `httpDownload`. Each redirect starts a new request.
   - `browser`
   - `intercept`
-  - `tap`
+  - `tap` — the capture timeout (seconds) starts after the store action. Missing stores, actions, responses and selection paths fail the step. A captured JSON `null` is still a response.
   - `transform`
 
 ### Adapter and Extension Surfaces
@@ -100,9 +106,20 @@ This path is used for:
 - browser automation primitives
 - interactive browser verification
 
+After a confirmed navigation, `Page.goto` marks only its internal idempotent
+setup with `navigationSettle`. The bridge can repeat that setup once on
+`detached_mid_command`. It checks the live debugger target, lease, URL,
+deadline and user cancellation before and after recovery. The daemon forwards
+the optional flag unchanged. Older bridges ignore it and return the original
+failure. Navigation, user scripts and write operations keep their existing
+retry policies.
+
 ### Direct CDP mode
 
-Used when OpenCLI talks directly to a Chrome debugging endpoint through `OPENCLI_CDP_ENDPOINT`.
+Site adapters use `OPENCLI_CDP_ENDPOINT` to talk directly to a Chrome debugging endpoint.
+Browser Bridge creates new owned background windows minimized on macOS. Chromium ignores minimization when `focused: false` is present, so that creation path omits focus and bounds. Reused containers and user-bound windows keep their state on background requests.
+
+The `browser` group requires Browser Bridge session and tab identities. With a CDP endpoint set, it exits with `cdp_endpoint_unsupported` before connecting to the extension browser.
 
 Typical uses:
 

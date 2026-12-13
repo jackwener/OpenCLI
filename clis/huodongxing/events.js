@@ -83,9 +83,8 @@ function unwrapEvaluateResult(payload) {
   return payload;
 }
 
-function localDateOrdinal(date) {
-  return dateOrdinal(date.getFullYear(), date.getMonth() + 1, date.getDate());
-}
+// Huodongxing writes 今天/明天 and bare MM/DD in China time (UTC+8, no DST), whatever the machine's zone.
+const CHINA_OFFSET_MS = 8 * 3_600_000;
 
 function parseMonthDayToken(token, year) {
   const match = cleanText(token).match(/(\d{1,2})\/(\d{1,2})/);
@@ -103,7 +102,8 @@ function parseEventTimeRange(timeText, options = {}) {
   const filterStart = parseYmd(options.date);
   const filterEnd = parseYmd(options.dateTo) ?? filterStart;
   const referenceDate = options.referenceDate instanceof Date ? options.referenceDate : new Date();
-  const referenceOrdinal = localDateOrdinal(referenceDate);
+  const localTime = new Date(referenceDate.getTime() + CHINA_OFFSET_MS);
+  const referenceOrdinal = Math.floor(localTime.getTime() / 86_400_000);
   if (/今天/.test(text)) return { start: referenceOrdinal, end: referenceOrdinal };
   if (/明天/.test(text)) return { start: referenceOrdinal + 1, end: referenceOrdinal + 1 };
   if (/后天/.test(text)) return { start: referenceOrdinal + 2, end: referenceOrdinal + 2 };
@@ -111,7 +111,7 @@ function parseEventTimeRange(timeText, options = {}) {
   const baseYear = options.year ?? (
     cleanText(options.date).match(/^(\d{4})-/)?.[1]
       ? Number(cleanText(options.date).slice(0, 4))
-      : referenceDate.getFullYear()
+      : localTime.getUTCFullYear()
   );
   const tokens = Array.from(text.matchAll(/(\d{1,2}\/\d{1,2})/g)).map((match) => match[1]);
   if (tokens.length === 0) return null;

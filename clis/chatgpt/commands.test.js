@@ -224,7 +224,7 @@ describe('chatgpt browser command registration', () => {
         ]);
     });
 
-    it('typed-fails malformed deep research source rows instead of falling back to empty success', async () => {
+    it('typed-fails a non-HTTP(S) deep research source URL', async () => {
         const command = getRegistry().get('chatgpt/deep-research-result');
         const report = `# Executive Summary\n\n${'Completed Deep Research report paragraph with enough detail to pass extraction heuristics. '.repeat(12)}\n\n## Sources`;
         const payload = {
@@ -241,7 +241,7 @@ describe('chatgpt browser command registration', () => {
                                         content: { parts: [report] },
                                         metadata: {
                                             search_result_groups: [
-                                                { entries: [{ title: 'Source without URL' }] },
+                                                { entries: [{ title: 'Invalid source URL', url: 'ftp://example.com/source' }] },
                                             ],
                                         },
                                     },
