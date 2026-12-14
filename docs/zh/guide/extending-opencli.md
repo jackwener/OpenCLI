@@ -45,6 +45,8 @@ User adapter 加载路径是：
 
 这条路径适合快速本地自动化。需要版本管理、review、共享的代码推荐做成 plugin。
 
+`adapter check` 找不到匹配的命令时会以 `validation_failed` 退出。可用 `opencli list` 核对站点和命令名。
+
 `adapter check` 校验命令定义。`adapter test` 会执行命令，写入型适配器可能更改账号数据。下面以接受网址和条数限制的只读适配器为例，首次运行时保存验证样本。
 
 ```bash
