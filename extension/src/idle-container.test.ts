@@ -74,6 +74,12 @@ describe('idle container ownership', () => {
     await expect(consumeIdlePlaceholder('interactive', tabs[0], 7)).rejects.toThrow('changed');
     expect(storage[KEY]).toBe(token);
   });
+  it('leaves a regrouped marker untouched when its placement changed since discovery', async () => {
+    const candidate = await findIdleWindow('interactive', new Set());
+    tabs[0].groupId = 400;
+    await expect(consumeIdlePlaceholder('interactive', tabs[0], 7, candidate!.groupId)).rejects.toThrow('changed');
+    expect(storage[KEY]).toBe(token);
+  });
   it('does not mint a marker while the tab is navigating', async () => {
     tabs[0].pendingUrl = 'https://user.example';
     await expect(parkIdleTab('interactive', 70, 7)).resolves.toBeNull();
