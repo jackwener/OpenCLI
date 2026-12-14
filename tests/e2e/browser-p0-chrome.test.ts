@@ -4,20 +4,18 @@ import { createServer } from 'node:http';
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { promisify } from 'node:util';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { installTestBridge, testChromeFlags, type TestBridge } from './bridge-install.js';
 const exec = promisify(execFile);
-const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
+let install: TestBridge;
 let temp = '';
-let port: number;
 let chrome: ChildProcess | undefined;
 let daemon: ChildProcess | undefined;
 let site: ReturnType<typeof createServer>;
 let siteUrl: string;
 let stderr = '';
 let slowNavigations = 0;
-const env = () => ({...process.env, HOME:path.join(temp,'home'), OPENCLI_DAEMON_PORT:'', OPENCLI_PROFILE:'', OPENCLI_NO_UPDATE_CHECK:'1'});
+const env = () => ({...process.env, ...install.env});
 async function cli(args: string[]) {
   try {
     const result = await exec(process.execPath,[path.join(temp,'app/dist/src/main.js'),...args],{env:env(),timeout:30_000,maxBuffer:4*1024*1024});
@@ -55,30 +53,17 @@ async function stop(child?: ChildProcess) {
 beforeAll(async () => {
   const executable = process.env.CHROME_PATH;
   if (!executable || !fs.existsSync(executable)) throw new Error('Set CHROME_PATH to Chrome for Testing or Chromium for this opt-in smoke.');
-  temp = fs.mkdtempSync(path.join(os.tmpdir(),'opencli-p0-chrome-'));
-  const app = path.join(temp,'app');
-  fs.mkdirSync(path.join(temp,'home'),{recursive:true});
-  fs.mkdirSync(app);
-  fs.cpSync(path.join(root,'dist'),path.join(app,'dist'),{recursive:true});
-  for (const file of ['package.json','cli-manifest.json']) fs.copyFileSync(path.join(root,file),path.join(app,file));
-  for (const dir of ['node_modules','clis']) fs.symlinkSync(path.join(root,dir),path.join(app,dir),'dir');
-  const extension = path.join(temp,'extension');
-  fs.mkdirSync(path.join(extension,'dist'),{recursive:true});
-  for (const file of ['manifest.json','popup.html','popup.js']) if (fs.existsSync(path.join(root,'extension',file))) fs.copyFileSync(path.join(root,'extension',file),path.join(extension,file));
-  fs.cpSync(path.join(root,'extension/icons'),path.join(extension,'icons'),{recursive:true});
-  const reservation = createServer();
-  await new Promise<void>(resolve => reservation.listen(0,'127.0.0.1',resolve));
-  port = (reservation.address() as any).port;
-  await new Promise<void>(resolve => reservation.close(() => resolve()));
-  // Product keeps its fixed port; patch only the disposable test installation.
-  const constants = path.join(app,'dist/src/constants.js');
-  fs.writeFileSync(constants,fs.readFileSync(constants,'utf8').replace(/19825/g,String(port)));
-  fs.writeFileSync(path.join(extension,'dist/background.js'),fs.readFileSync(path.join(root,'extension/dist/background.js'),'utf8').replace(/19825/g,String(port)));
+  install = await installTestBridge(true);
+  temp = install.temp;
+  const { app, extension, port } = install;
   daemon = spawn(process.execPath,[path.join(app,'dist/src/daemon.js')],{env:env(),stdio:['ignore','ignore','pipe']});
   daemon.stderr?.on('data',chunk => {stderr += chunk;});
-  await until(async () => (await fetch(`http://127.0.0.1:${port}/ping`)).ok,'daemon');
+  await until(async () => {
+    const res = await fetch(`http://127.0.0.1:${port}/status`, { headers: { 'X-OpenCLI': '1' } });
+    return !!daemon?.pid && (await res.json()).pid === daemon.pid;
+  }, 'test daemon');
   chrome = spawn(executable,[`--user-data-dir=${path.join(temp,'profile')}`,`--disable-extensions-except=${extension}`,`--load-extension=${extension}`,
-    '--headless=new','--no-sandbox','--no-first-run','--no-default-browser-check','--disable-background-networking','--disable-sync','about:blank'],{stdio:['ignore','ignore','pipe']});
+    '--headless=new',...testChromeFlags,'--no-first-run','--no-default-browser-check','--disable-background-networking','--disable-sync','about:blank'],{stdio:['ignore','ignore','pipe']});
   chrome.stderr?.on('data',chunk => {stderr = (stderr+chunk).slice(-10_000);});
   await until(async () => (await (await fetch(`http://127.0.0.1:${port}/status`,{headers:{'X-OpenCLI':'1'}})).json() as any).extensionConnected,'extension');
   site = createServer((req,res) => {
@@ -104,7 +89,7 @@ beforeAll(async () => {
 afterAll(async () => {
   await stop(chrome); await stop(daemon);
   if (site) await new Promise<void>(resolve => site.close(() => resolve()));
-  if (temp) fs.rmSync(temp,{recursive:true,force:true,maxRetries:3,retryDelay:200});
+  install?.cleanup();
 });
 
 describe('P0 real Chrome', () => {
