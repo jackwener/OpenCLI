@@ -18,7 +18,8 @@ async function userCommands(file: string): Promise<Map<string, CliCommand>> {
   // A fresh URL bypasses Node's ESM cache, including earlier rejected imports.
   const url = pathToFileURL(file);
   url.searchParams.set('opencli', String(++generation));
-  const entry = { revision, commands: collectRegistrations(() => import(url.href)) };
+  const commands = collectRegistrations(() => import(url.href)).then(scope => scope.commands);
+  const entry = { revision, commands };
   userModules.set(file, entry);
   try {
     return await entry.commands;
