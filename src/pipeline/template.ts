@@ -16,21 +16,55 @@ export interface RenderContext {
 import { isRecord } from '../utils.js';
 import { log } from '../logger.js';
 
-export function render(template: unknown, ctx: RenderContext): unknown {
-  if (typeof template !== 'string') return template;
-  const trimmed = template.trim();
-  // Full expression: entire string is a single ${{ ... }}
-  // Use [^}] to prevent matching across }} boundaries (e.g. "${{ a }}-${{ b }}")
-  const fullMatch = trimmed.match(/^\$\{\{\s*([^}]*(?:\}[^}][^}]*)*)\s*\}\}$/);
-  if (fullMatch && !trimmed.includes('}}-') && !trimmed.includes('}}${{')) return evalExpr(fullMatch[1].trim(), ctx);
-  // Check if the entire string is a single expression (no other text around it)
-  const singleExpr = trimmed.match(/^\$\{\{\s*([\s\S]*?)\s*\}\}$/);
-  if (singleExpr) {
-    // Verify it's truly a single expression (no other ${{ inside)
-    const inner = singleExpr[1];
-    if (!inner.includes('${{')) return evalExpr(inner.trim(), ctx);
+// Rendering and request planning must see exactly the same expressions.
+// Tokenize only when a nested object, literal or comment could hide a close.
+function* expressions(template: string) {
+  let start = template.indexOf('${{');
+  while (start !== -1) {
+    const body = start + 3;
+    let close = template.indexOf('}}', body);
+    if (close === -1) return;
+    if (template.indexOf('}}', close + 1) !== -1 && /['"`{\/]/.test(template.slice(body, close))) {
+      const source = template.slice(body);
+      try {
+        for (const token of topLevelTokens(source)) {
+          if (token.type.label === '}' && source.startsWith('}}', token.start)) {
+            close = body + token.start;
+            break;
+          }
+        }
+      } catch {
+        // Legacy filters such as join(/) accept unquoted, non-JS arguments.
+      }
+    }
+    const end = close + 2;
+    yield { start, end, expr: template.slice(body, close).trim() };
+    start = template.indexOf('${{', end);
   }
-  return template.replace(/\$\{\{\s*([\s\S]*?)\s*\}\}/g, (_m, expr) => String(evalExpr(expr.trim(), ctx)));
+}
+
+// Prepare the static structure once per map column. Keep request data and
+// evaluated values local to the current row.
+export function prepareTemplate(template: unknown): (ctx: RenderContext) => unknown {
+  if (typeof template !== 'string' || !template.includes('${{')) return () => template;
+  const parts = Array.from(expressions(template));
+  if (parts.length === 1) {
+    const { start, end, expr } = parts[0];
+    if (!template.slice(0, start).trim() && !template.slice(end).trim()) return ctx => evalExpr(expr, ctx);
+  }
+  return ctx => {
+    let result = '';
+    let cursor = 0;
+    for (const { start, end, expr } of parts) {
+      result += template.slice(cursor, start) + String(evalExpr(expr, ctx));
+      cursor = end;
+    }
+    return result + template.slice(cursor);
+  };
+}
+
+export function render(template: unknown, ctx: RenderContext): unknown {
+  return prepareTemplate(template)(ctx);
 }
 
 export function evalExpr(expr: string, ctx: RenderContext): unknown {
@@ -69,6 +103,16 @@ export function evalExpr(expr: string, ctx: RenderContext): unknown {
   return evalJsExpr(expr, { args, item, data, root, index });
 }
 
+function* topLevelTokens(source: string) {
+  let depth = 0;
+  for (const token of tokenizer(source, { ecmaVersion: 'latest' })) {
+    if (!depth) yield token;
+    const label = token.type.label;
+    if (label === '(' || label === '[' || label === '{' || label === '${') depth++;
+    else if (label === ')' || label === ']' || label === '}') depth--;
+  }
+}
+
 function splitTopLevel(expr: string, delimiter: '|' | ','): string[] {
   const splitBare = () => {
     if (delimiter === '|') return expr.split(/(?<!\|)\|(?!\|)/).map(s => s.trim());
@@ -78,13 +122,9 @@ function splitTopLevel(expr: string, delimiter: '|' | ','): string[] {
   if (!/['"`()\[\]{}\/]/.test(expr)) return splitBare();
   const segments: string[] = [];
   let start = 0;
-  let depth = 0;
   try {
-    for (const token of tokenizer(expr, { ecmaVersion: 'latest' })) {
-      const label = token.type.label;
-      if (label === '(' || label === '[' || label === '{' || label === '${') depth++;
-      else if (label === ')' || label === ']' || label === '}') depth--;
-      else if (label === delimiter && depth === 0) {
+    for (const token of topLevelTokens(expr)) {
+      if (token.type.label === delimiter) {
         segments.push(expr.slice(start, token.start).trim());
         start = token.end;
         if (delimiter === ',') break; // replace takes the entire remainder as its second argument.
@@ -312,7 +352,7 @@ function sourceReads(expr: string) {
 
 /** Only the input expression is evaluated. Filter arguments are literal text. */
 export function referencesRow(template: string): boolean {
-  for (const [, expr] of template.matchAll(/\$\{\{\s*([\s\S]*?)\s*\}\}/g)) {
+  for (const { expr } of expressions(template)) {
     if (sourceReads(splitTopLevel(expr, '|')[0]).row) return true;
   }
   return false;

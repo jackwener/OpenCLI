@@ -212,6 +212,18 @@ describe('render', () => {
   it('renders multiple inline expressions', () => {
     expect(render('${{ item.first }}-${{ item.second }}', { item: { first: 'X', second: 'Y' } })).toBe('X-Y');
   });
+  it('uses the same expression boundaries for typed and interpolated values', () => {
+    const nested = '${{ {nested: {id: item.id}} }}';
+    expect(render('  ' + nested + '  ', { item: { id: 2 } })).toEqual({ nested: { id: 2 } });
+    expect(render('id=${{ ({nested: {id: item.id}}).nested.id }}-${{ index }}', { item: { id: 2 }, index: 1 })).toBe('id=2-1');
+    expect(render('value=${{ `${item.id}}}` }}!', { item: { id: 2 } })).toBe('value=2}}!');
+  });
+
+  it('keeps a bare filter separator and an incomplete placeholder literal', () => {
+    expect(render('path=${{ item.parts | join(/) }}&n=${{ index }} ${{ unfinished', { item: { parts: ['a', 'b'] }, index: 1 }))
+      .toBe('path=a/b&n=1 ${{ unfinished');
+  });
+
   it('returns non-string values as-is', () => {
     expect(render(42, {})).toBe(42);
     expect(render(null, {})).toBeNull();
