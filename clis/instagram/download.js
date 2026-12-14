@@ -2,8 +2,10 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { cli, Strategy } from '@jackwener/opencli/registry';
-import { ArgumentError, AuthRequiredError, CliError, CommandExecutionError, EXIT_CODES } from '@jackwener/opencli/errors';
+import { ArgumentError, AuthRequiredError, CliError, CommandExecutionError, EmptyResultError, EXIT_CODES } from '@jackwener/opencli/errors';
 import { httpDownload } from '@jackwener/opencli/download';
+import { INSTAGRAM_HOME_URL } from './_shared/navigation.js';
+import { readInstagramStoriesInPage } from './_shared/story-download.js';
 const INSTAGRAM_APP_ID = '936619743392459';
 const INSTAGRAM_HOST_SUFFIX = 'instagram.com';
 const INSTAGRAM_SHORTCODE_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
@@ -60,6 +62,16 @@ export function parseInstagramMediaTarget(input) {
         throw new ArgumentError(`Unsupported host: ${host}`, 'Only instagram.com URLs are supported');
     }
     const segments = url.pathname.split('/').filter(Boolean);
+    if (segments[0] === 'stories') {
+        const match = /^\/stories\/([a-zA-Z0-9._]{1,30})(?:\/([1-9]\d*))?\/?$/.exec(url.pathname);
+        if (!match || match[1].toLowerCase() === 'highlights') {
+            throw new ArgumentError('Invalid Instagram story URL', 'Expected /stories/<username>/ or /stories/<username>/<story_id>/');
+        }
+        const username = match[1].toLowerCase();
+        const storyId = match[2];
+        const canonicalUrl = `https://www.instagram.com/stories/${username}/${storyId ? storyId + '/' : ''}`;
+        return { kind: 'stories', username, storyId, canonicalUrl };
+    }
     let kind;
     let shortcode;
     if (segments.length >= 2 && SUPPORTED_KINDS.has(segments[0])) {
@@ -71,7 +83,7 @@ export function parseInstagramMediaTarget(input) {
         shortcode = segments[2];
     }
     if (!kind || !shortcode) {
-        throw new ArgumentError(`Unsupported Instagram media URL: ${raw}`, 'Only /p/<shortcode>/, /reel/<shortcode>/, and /tv/<shortcode>/ links are supported');
+        throw new ArgumentError(`Unsupported Instagram media URL: ${raw}`, 'Expected an Instagram /p/, /reel/, /tv/, or /stories/ link');
     }
     if (!shortcodeToMediaId(shortcode)) {
         throw new ArgumentError(`Invalid Instagram shortcode: ${shortcode}`, 'Copy the link straight from the post, without escaping it');
@@ -105,12 +117,39 @@ export function buildInstagramDownloadItems(shortcode, items) {
         const candidateExt = path.extname(downloadUrl.pathname).toLowerCase();
         if (candidateExt && candidateExt.length <= 8)
             ext = candidateExt;
+        const stem = shortcode ? `${shortcode}_${String(index + 1).padStart(2, '0')}` : item.storyId;
+        if (!shortcode && (typeof stem !== 'string' || !/^[1-9]\d*$/.test(stem))) {
+            throw new CommandExecutionError('Instagram returned an invalid story ID');
+        }
         return {
             type: item.type,
             url: downloadUrl.toString(),
-            filename: `${shortcode}_${String(index + 1).padStart(2, '0')}${ext}`,
+            filename: `${stem}${ext}`,
         };
     });
+}
+// Shared by the post and story scripts evaluated in the browser.
+function pickInstagramMedia(node, index) {
+    if (!node || typeof node !== 'object' || Array.isArray(node)) {
+        return { ok: false, error: 'Instagram media metadata returned malformed media item #' + (index + 1) };
+    }
+    if (node.media_type !== 1 && node.media_type !== 2) {
+        return { ok: false, error: 'Instagram media metadata returned unsupported media_type for item #' + (index + 1) };
+    }
+    const video = node.media_type === 2;
+    const candidates = video ? node.video_versions : node.image_versions2?.candidates;
+    const label = (video ? 'video renditions' : 'image candidates') + ' for item #' + (index + 1);
+    if (!Array.isArray(candidates) || candidates.length === 0) {
+        return { ok: false, error: 'Instagram media metadata is missing ' + label };
+    }
+    let best = null;
+    for (const candidate of candidates) {
+        if (typeof candidate?.url !== 'string' || !candidate.url) continue;
+        const width = Number(candidate.width) || 0;
+        if (!best || width > best.width) best = { width, url: candidate.url };
+    }
+    if (!best) return { ok: false, error: 'Instagram media metadata has no usable ' + label };
+    return { ok: true, item: { type: video ? 'video' : 'image', url: best.url } };
 }
 export function buildInstagramFetchScript(shortcode) {
     // The persisted GraphQL query this used to send now answers HTTP 200 with
@@ -225,35 +264,7 @@ export function buildInstagramFetchScript(shortcode) {
         };
       }
 
-      const widest = (candidates, label) => {
-        if (!Array.isArray(candidates) || candidates.length === 0) {
-          return { ok: false, error: 'Instagram media metadata is missing ' + label };
-        }
-        let best = null;
-        for (const candidate of candidates) {
-          if (!candidate || typeof candidate !== 'object' || typeof candidate.url !== 'string' || !candidate.url) continue;
-          const width = Number(candidate.width) || 0;
-          if (!best || width > best.width) best = { width, url: candidate.url };
-        }
-        if (!best) {
-          return { ok: false, error: 'Instagram media metadata has no usable ' + label };
-        }
-        return { ok: true, url: best.url };
-      };
-      const pickNode = (node, index) => {
-        if (!node || typeof node !== 'object' || Array.isArray(node)) {
-          return { ok: false, error: 'Instagram media metadata returned malformed carousel item #' + (index + 1) };
-        }
-        if (node.media_type === 1) {
-          const picked = widest(node?.image_versions2?.candidates, 'image candidates for item #' + (index + 1));
-          return picked.ok ? { ok: true, item: { type: 'image', url: picked.url } } : picked;
-        }
-        if (node.media_type === 2) {
-          const picked = widest(node?.video_versions, 'video renditions for item #' + (index + 1));
-          return picked.ok ? { ok: true, item: { type: 'video', url: picked.url } } : picked;
-        }
-        return { ok: false, error: 'Instagram media metadata returned unsupported media_type for item #' + (index + 1) };
-      };
+      const pickNode = ${pickInstagramMedia.toString()};
 
       let nodes = null;
       if (media.media_type === 8) {
@@ -316,6 +327,9 @@ function handleFetchFailure(result) {
     if (result.errorCode === 'RATE_LIMITED') {
         throw new CliError('RATE_LIMITED', message, 'Wait a few minutes and retry, or switch to a browser session with a warmer Instagram login state.', EXIT_CODES.TEMPFAIL);
     }
+    if (result.errorCode === 'EMPTY_RESULT') {
+        throw new EmptyResultError('instagram download', message);
+    }
     if (result.errorCode === 'PRIVATE_OR_UNAVAILABLE') {
         throw new CommandExecutionError(message, 'Open the post in a logged-in browser session and retry');
     }
@@ -340,28 +354,31 @@ cli({
     site: 'instagram',
     name: 'download',
     access: 'read',
-    description: 'Download images and videos from Instagram posts and reels',
+    description: 'Download images and videos from Instagram posts, reels, and stories',
     domain: 'www.instagram.com',
     strategy: Strategy.COOKIE,
     navigateBefore: false,
     args: [
-        { name: 'url', positional: true, required: true, help: 'Instagram post / reel / tv URL' },
+        { name: 'url', positional: true, required: true, help: 'Instagram post / reel / tv / story URL' },
         { name: 'path', default: '~/Downloads/Instagram', help: 'Download directory' },
     ],
     func: async (page, kwargs) => {
         const browserPage = ensurePage(page);
         const target = parseInstagramMediaTarget(String(kwargs.url ?? ''));
         const outputRoot = resolveOutputDir(kwargs.path);
-        await browserPage.goto(target.canonicalUrl);
-        const fetchResult = normalizeFetchResult(await browserPage.evaluate(buildInstagramFetchScript(target.shortcode)));
+        const stories = target.kind === 'stories';
+        await browserPage.goto(stories ? INSTAGRAM_HOME_URL : target.canonicalUrl);
+        const script = stories
+            ? `(${readInstagramStoriesInPage.toString()})(${JSON.stringify(target)}, ${pickInstagramMedia.toString()})`
+            : buildInstagramFetchScript(target.shortcode);
+        const fetchResult = normalizeFetchResult(await browserPage.evaluate(script));
         if (!fetchResult.ok)
             handleFetchFailure(fetchResult);
-        const shortcode = fetchResult.shortcode || target.shortcode;
-        const mediaItems = buildInstagramDownloadItems(shortcode, fetchResult.items || []);
+        const mediaItems = buildInstagramDownloadItems(target.shortcode, fetchResult.items || []);
         if (mediaItems.length === 0) {
             throw new CommandExecutionError('No downloadable media found');
         }
-        const savedDir = path.join(outputRoot, shortcode);
+        const savedDir = stories ? path.join(outputRoot, 'stories', target.username) : path.join(outputRoot, target.shortcode);
         await downloadInstagramMedia(mediaItems, savedDir);
         console.error(`📁 saved: ${displayPath(savedDir)}`);
         return null;

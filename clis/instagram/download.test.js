@@ -42,7 +42,18 @@ describe('instagram download helpers', () => {
     });
     it('rejects unsupported URLs early', () => {
         expect(() => parseInstagramMediaTarget('https://example.com/p/abc')).toThrow(ArgumentError);
-        expect(() => parseInstagramMediaTarget('https://www.instagram.com/stories/abc/123')).toThrow(ArgumentError);
+        for (const pathname of ['stories/', 'stories/highlights/123/', 'stories/abc/xyz', 'stories/abc/123/extra', 'stories/abc%2Fxyz/']) {
+            expect(() => parseInstagramMediaTarget('https://www.instagram.com/' + pathname)).toThrow(ArgumentError);
+        }
+    });
+    it('parses story URLs without treating usernames or numeric IDs as shortcodes', () => {
+        expect(parseInstagramMediaTarget('https://instagram.com/stories/Test.user_1/')).toMatchObject({
+            kind: 'stories', username: 'test.user_1', storyId: undefined,
+        });
+        expect(parseInstagramMediaTarget('https://instagram.com/stories/nasa/3956304333007795302?igsh=abc')).toEqual({
+            kind: 'stories', username: 'nasa', storyId: '3956304333007795302',
+            canonicalUrl: 'https://www.instagram.com/stories/nasa/3956304333007795302/',
+        });
     });
     it('builds padded filenames and preserves known file extensions', () => {
         expect(buildInstagramDownloadItems('DWUR_azCWbN', [
@@ -183,6 +194,106 @@ describe('instagram download command', () => {
         mockHttpDownload.mockReset();
         mockMkdirSync.mockClear();
         logSpy.mockClear();
+    });
+    describe('stories', () => {
+        const url = 'https://www.instagram.com/stories/nasa/';
+        const photo = {
+            pk: '3956304333007795301', media_type: 1,
+            image_versions2: { candidates: [
+                { width: 320, url: 'https://cdn.example.com/thumb.jpg' },
+                { width: 1080, url: 'https://cdn.example.com/photo.jpg?signature=abc' },
+            ] },
+        };
+        const video = {
+            pk: '3956304333007795302', media_type: 2,
+            video_versions: [{ url: 'https://cdn.example.com/video.mp4' }],
+            image_versions2: photo.image_versions2,
+        };
+        const reel = { user: { username: 'NASA' }, items: [photo, video] };
+        const other = { user: { username: 'other' }, items: [photo] };
+        function storyPage(data, status = 200, errors, modules = {}) {
+            // Serve the video PK as an unquoted integer, one higher than the photo PK.
+            const json = JSON.stringify({ require: [{ data, errors }] }).replace('"' + video.pk + '"', video.pk);
+            const html = `<script>var x = 1;</script><script type="application/json">${json}</script>`;
+            const fetch = vi.fn().mockResolvedValue({ status, ok: status === 200, url, text: async () => html });
+            const page = createPageMock();
+            const window = { require: name => modules[name] };
+            page.evaluate.mockImplementation(script => new Function('fetch', 'window', 'return ' + script)(fetch, window));
+            return { page, fetch };
+        }
+        it('downloads the requested account in order, without navigating to the player', async () => {
+            const { page, fetch } = storyPage({ xdt_api__v1__feed__reels_media: { reels_media: [other, reel] } });
+            mockHttpDownload.mockResolvedValue({ success: true, size: 100 });
+            await expect(cmd.func(page, { url, path: './downloads' })).resolves.toBeNull();
+            expect(page.goto.mock.calls).toEqual([['https://www.instagram.com/']]);
+            expect(fetch).toHaveBeenCalledWith(url, { credentials: 'same-origin' });
+            const dir = path.resolve('downloads', 'stories', 'nasa');
+            expect(mockHttpDownload.mock.calls).toEqual([
+                ['https://cdn.example.com/photo.jpg?signature=abc', path.join(dir, photo.pk + '.jpg'), { timeout: 60000 }],
+                ['https://cdn.example.com/video.mp4', path.join(dir, video.pk + '.mp4'), { timeout: 120000 }],
+            ]);
+            expect(logSpy).toHaveBeenCalledWith(`📁 saved: ${dir.replace(os.homedir(), '~')}`);
+        });
+        it('ignores a failed preload for another account when the requested account loaded', async () => {
+            const { page } = storyPage({ preloads: [
+                { data: { xdt_api__v1__feed__reels_media: { reels_media: [other] } }, errors: [{ message: 'failed' }] },
+                { data: { xdt_api__v1__feed__reels_media: { reels_media: [reel] } } },
+            ] });
+            mockHttpDownload.mockResolvedValue({ success: true, size: 100 });
+            await cmd.func(page, { url });
+            expect(mockHttpDownload.mock.calls.map(([src]) => src)).toEqual([
+                photo.image_versions2.candidates[1].url, video.video_versions[0].url,
+            ]);
+        });
+        it('matches only the exact 64-bit ID from a connection response', async () => {
+            const node = { ...reel, items: [{ ...photo, pk: null }, video] };
+            const { page } = storyPage({ xdt_api__v1__feed__reels_media__connection: { edges: [{ node }] } });
+            mockHttpDownload.mockResolvedValue({ success: true, size: 100 });
+            await cmd.func(page, { url: url + video.pk + '/?igsh=abc' });
+            expect(mockHttpDownload).toHaveBeenCalledTimes(1);
+            expect(mockHttpDownload.mock.calls[0][1]).toBe(path.join(os.homedir(), 'Downloads', 'Instagram', 'stories', 'nasa', video.pk + '.mp4'));
+        });
+        it.each([
+            ['a string pk', video],
+            ['a rounded numeric pk and an exact id', { ...video, pk: Number(video.pk), id: video.pk + '_12345' }],
+        ])('matches a story from the web client query with %s', async (_, item) => {
+            const query = { params: { id: 'rotating-id' } };
+            const createOperationDescriptor = vi.fn().mockReturnValue({ request: {} });
+            const data = { xdt_api__v1__feed__reels_media: { reels_media: [{ ...reel, items: [photo, item] }] } };
+            const execute = vi.fn(() => ({ toPromise: async () => ({ data }) }));
+            const { page } = storyPage({ props: { user_id: '12345', preload: [] } }, 200, undefined, {
+                'PolarisStoriesV3ReelPageStandaloneQuery.graphql': query,
+                PolarisRelayEnvironment: { execute },
+                'relay-runtime': { createOperationDescriptor },
+            });
+            mockHttpDownload.mockResolvedValue({ success: true, size: 100 });
+            await cmd.func(page, { url: url + video.pk + '/' });
+            expect(createOperationDescriptor).toHaveBeenCalledWith(query, {
+                reel_ids_arr: ['12345'], media_id: video.pk, is_highlight: false,
+            });
+            expect(execute).toHaveBeenCalledTimes(1);
+            expect(mockHttpDownload).toHaveBeenCalledTimes(1);
+            expect(mockHttpDownload.mock.calls[0][0]).toBe(video.video_versions[0].url);
+            expect(path.basename(mockHttpDownload.mock.calls[0][1])).toBe(video.pk + '.mp4');
+        });
+        it.each([
+            ['missing story ID', { reels_media: [reel] }, 'EMPTY_RESULT', '999/'],
+            ['empty stories', { reels_media: [] }, 'EMPTY_RESULT'],
+            ['wrong account', { reels_media: [other] }, 'COMMAND_EXEC'],
+            ['wrong item owner', { reels_media: [{ ...reel, items: [{ ...photo, user: other.user }] }] }, 'COMMAND_EXEC'],
+            ['video with only a cover', { reels_media: [{ ...reel, items: [{ ...video, video_versions: [] }] }] }, 'COMMAND_EXEC'],
+            ['malformed data', { unexpected: [] }, 'COMMAND_EXEC'],
+            ['invalid story ID', { reels_media: [{ ...reel, items: [{ ...photo, pk: '../outside' }] }] }, 'COMMAND_EXEC'],
+            ['login required', {}, 'AUTH_REQUIRED', '', 403],
+            ['rate limit', {}, 'RATE_LIMITED', '', 429],
+            ['in-band query error', { reels_media: [] }, 'COMMAND_EXEC', '', 200, [{ message: 'execution error' }]],
+            ['partial data from a failed query', { reels_media: [reel] }, 'COMMAND_EXEC', '', 200, [{ message: 'execution error' }]],
+        ])('fails before downloading for %s', async (_, data, code, suffix = '', status = 200, errors) => {
+            const { page } = storyPage({ xdt_api__v1__feed__reels_media: data }, status, errors);
+            await expect(cmd.func(page, { url: url + suffix })).rejects.toMatchObject({ code });
+            expect(mockHttpDownload).not.toHaveBeenCalled();
+            expect(mockMkdirSync).not.toHaveBeenCalled();
+        });
     });
     it('rejects invalid URLs before browser work', async () => {
         const page = createPageMock({ ok: true, items: [] });
