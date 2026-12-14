@@ -31,6 +31,8 @@
  *   agents kept blowing turns on.
  */
 
+import { REF_FINGERPRINT_JS } from './ref-identity.js';
+import { resolveTargetJs, scrollResolvedJs } from './target-resolver.js';
 import { RENDERED_TEXT_JS } from './rendered-text.js';
 import { COMPOUND_INFO_JS } from './compound.js';
 
@@ -77,18 +79,12 @@ export interface DomSnapshotOptions {
  * caller can then `scrollToRef('3')` to bring it into view.
  */
 export function scrollToRefJs(ref: string): string {
-  const safeRef = JSON.stringify(ref);
-  return `
-    (() => {
-      const ref = ${safeRef};
-      const el = document.querySelector('[data-opencli-ref="' + ref + '"]')
-        || document.querySelector('[data-ref="' + ref + '"]');
-      if (!el) throw new Error('Element not found: ref=' + ref);
-      el.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' });
-      ${RENDERED_TEXT_JS}
-      return { scrolled: true, tag: el.tagName.toLowerCase(), text: renderedText(el).slice(0, 80) };
-    })()
-  `.trim();
+  const target = /^\d+$/.test(ref) ? ref : `[data-opencli-ref=${JSON.stringify(ref)}], [data-ref=${JSON.stringify(ref)}]`;
+  return `(() => {
+    const result = ${resolveTargetJs(target)};
+    if (!result.ok) throw new Error('Element not found: ' + result.message);
+    return (${scrollResolvedJs()});
+  })()`;
 }
 
 /**
@@ -651,7 +647,15 @@ export function generateSnapshotJs(opts: DomSnapshotOptions = {}): string {
   const lines = [];
   const hiddenInteractives = [];
   const currentHashes = [];
+  ${REF_FINGERPRINT_JS}
   const refIdentity = {};
+  function annotate(el) {
+    interactiveIndex++;
+    if (!ANNOTATE_REFS) return;
+    const ref = String(interactiveIndex);
+    el.setAttribute('data-opencli-ref', ref);
+    refIdentity[ref] = fingerprintOf(el);
+  }
   const compoundInfos = {};
   let iframeCount = 0;
   let crossOriginIndex = 0;
@@ -678,8 +682,7 @@ export function generateSnapshotJs(opts: DomSnapshotOptions = {}): string {
       const interactive = isInteractive(el);
       let prefix = '';
       if (interactive) {
-        interactiveIndex++;
-        if (ANNOTATE_REFS) el.setAttribute('data-opencli-ref', '' + interactiveIndex);
+        annotate(el);
         prefix = '[' + interactiveIndex + ']';
       }
       lines.push('  '.repeat(depth) + prefix + '<svg' + (attrs ? ' ' + attrs : '') + ' />');
@@ -809,18 +812,8 @@ export function generateSnapshotJs(opts: DomSnapshotOptions = {}): string {
 
     // Interactive index + data-ref + fingerprint
     if (interactive) {
-      interactiveIndex++;
-      if (ANNOTATE_REFS) el.setAttribute('data-opencli-ref', '' + interactiveIndex);
+      annotate(el);
       line += isScrollable ? '|scroll[' + interactiveIndex + ']|' : '[' + interactiveIndex + ']';
-      // Store fingerprint for stale-ref detection
-      refIdentity['' + interactiveIndex] = {
-        tag: tag,
-        role: el.getAttribute('role') || '',
-        text: (el.textContent || '').trim().slice(0, 30),
-        ariaLabel: el.getAttribute('aria-label') || '',
-        id: el.id || '',
-        testId: el.getAttribute('data-testid') || el.getAttribute('data-test') || '',
-      };
       // Compound contract for date/select/file — captured per-ref so the
       // sidecar maps one-to-one with the [N] tokens in the tree.
       const compound = compoundInfoOf(el);

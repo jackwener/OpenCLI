@@ -651,11 +651,23 @@ describe('browser dispatch count', () => {
 });
 
 describe('bridge action fallback', () => {
+  it('blocks quad clicks before geometry lookup when the ref is stale', async () => {
+    const page = new Page('stale-ref');
+    sendCommandMock.mockReset().mockResolvedValueOnce('visible')
+      .mockResolvedValue({ ok: false, code: 'stale_ref', message: 'Copied reference', hint: 'Refresh' });
+    const cdp = vi.spyOn(page, 'cdp').mockResolvedValue({});
+    await expect(page.clickWithQuads('1')).rejects.toMatchObject({ code: 'stale_ref' });
+    expect(cdp).not.toHaveBeenCalled();
+  });
+
   it('does not try a second geometry method after dispatching a quad click', async () => {
     const page = new Page('test-once');
-    sendCommandMock.mockReset().mockResolvedValue('visible');
+    sendCommandMock.mockReset().mockResolvedValue('visible')
+      .mockResolvedValueOnce('visible')
+      .mockResolvedValueOnce({ ok: true, matches_n: 1, match_level: 'exact' });
+    vi.spyOn(page, 'evaluateWithArgs').mockResolvedValue({ ok: true });
     const error = Object.assign(new Error('detached'), { code: 'detached_mid_command' });
-    vi.spyOn(page, 'cdp').mockResolvedValueOnce({ root: { nodeId: 1 } })
+    vi.spyOn(page, 'cdp').mockResolvedValueOnce({}).mockResolvedValueOnce({ root: { nodeId: 1 } })
       .mockResolvedValueOnce({ nodeIds: [1] }).mockResolvedValueOnce({ quads: [[1, 1, 2, 1, 2, 2, 1, 2]] })
       .mockResolvedValueOnce({ model: { content: [1, 1, 2, 1, 2, 2, 1, 2] } });
     const click = vi.spyOn(page, 'nativeClick').mockRejectedValueOnce(error).mockResolvedValue(undefined);
