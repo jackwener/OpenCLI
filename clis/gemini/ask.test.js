@@ -172,11 +172,6 @@ describe('validateAskModelValue', () => {
     });
 });
 
-/**
- * Helper: set up the two evaluate calls needed for thinking validation:
- *   1. discoverModelsScript (via page.evaluate)
- *   2. getCurrentGeminiModel (mocked separately)
- */
 function setupDiscoveryAndModel(page, discoveredModels, currentModel) {
     // Multi-step discovery: picker click → read models → close.
     vi.mocked(page.evaluate).mockResolvedValueOnce({ ok: true });
