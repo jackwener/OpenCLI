@@ -1,3 +1,4 @@
+import { getCurrentGeminiModelScript, openModelPickerScript, selectModelInMenuScript } from './model-picker.js';
 import { describe, expect, it, vi } from 'vitest';
 import { JSDOM } from 'jsdom';
 import { CommandExecutionError } from '@jackwener/opencli/errors';
@@ -512,10 +513,6 @@ describe('pickGeminiDeepResearchExportUrl', () => {
 });
 
 // ── Model-picker detection DOM fixture tests ─────────────────────────────
-// These tests verify that openModelPickerForThinkingScript,
-// selectGeminiModelScript, and getCurrentGeminiModelScript share the same
-// 4-method picker detection strategy as models.js (discoverModelsScript).
-
 function createPickerDom(htmlFixture) {
     const dom = new JSDOM(`<!doctype html><body>${htmlFixture}</body>`, {
         pretendToBeVisual: true,
@@ -536,13 +533,13 @@ function evalScript(window, scriptFn) {
     return window.eval(scriptText);
 }
 
-describe('openModelPickerForThinkingScript — picker detection', () => {
+describe('openModelPickerScript — picker detection', () => {
     it('Method 1: detects picker by aria-label "mode-selector"', () => {
         const { window } = createPickerDom(`
             <button aria-label="mode selector">Choose</button>
             <button>New chat</button>
         `);
-        const result = evalScript(window, __test__.openModelPickerForThinkingScript);
+        const result = evalScript(window, openModelPickerScript);
         expect(result).toEqual({ ok: true });
     });
 
@@ -550,7 +547,7 @@ describe('openModelPickerForThinkingScript — picker detection', () => {
         const { window } = createPickerDom(`
             <button aria-label="模式选择器">选择</button>
         `);
-        const result = evalScript(window, __test__.openModelPickerForThinkingScript);
+        const result = evalScript(window, openModelPickerScript);
         expect(result).toEqual({ ok: true });
     });
 
@@ -558,7 +555,7 @@ describe('openModelPickerForThinkingScript — picker detection', () => {
         const { window } = createPickerDom(`
             <button aria-label="model picker">Pick</button>
         `);
-        const result = evalScript(window, __test__.openModelPickerForThinkingScript);
+        const result = evalScript(window, openModelPickerScript);
         expect(result).toEqual({ ok: true });
     });
 
@@ -566,7 +563,7 @@ describe('openModelPickerForThinkingScript — picker detection', () => {
         const { window } = createPickerDom(`
             <button aria-label="选择模型">选择</button>
         `);
-        const result = evalScript(window, __test__.openModelPickerForThinkingScript);
+        const result = evalScript(window, openModelPickerScript);
         expect(result).toEqual({ ok: true });
     });
 
@@ -574,7 +571,7 @@ describe('openModelPickerForThinkingScript — picker detection', () => {
         const { window } = createPickerDom(`
             <button>2.5 Flash</button>
         `);
-        const result = evalScript(window, __test__.openModelPickerForThinkingScript);
+        const result = evalScript(window, openModelPickerScript);
         expect(result).toEqual({ ok: true });
     });
 
@@ -582,7 +579,7 @@ describe('openModelPickerForThinkingScript — picker detection', () => {
         const { window } = createPickerDom(`
             <button>Flash</button>
         `);
-        const result = evalScript(window, __test__.openModelPickerForThinkingScript);
+        const result = evalScript(window, openModelPickerScript);
         expect(result).toEqual({ ok: true });
     });
 
@@ -590,7 +587,7 @@ describe('openModelPickerForThinkingScript — picker detection', () => {
         const { window } = createPickerDom(`
             <button>Pro</button>
         `);
-        const result = evalScript(window, __test__.openModelPickerForThinkingScript);
+        const result = evalScript(window, openModelPickerScript);
         expect(result).toEqual({ ok: true });
     });
 
@@ -598,7 +595,7 @@ describe('openModelPickerForThinkingScript — picker detection', () => {
         const { window } = createPickerDom(`
             <button>Lite</button>
         `);
-        const result = evalScript(window, __test__.openModelPickerForThinkingScript);
+        const result = evalScript(window, openModelPickerScript);
         expect(result).toEqual({ ok: true });
     });
 
@@ -606,7 +603,7 @@ describe('openModelPickerForThinkingScript — picker detection', () => {
         const { window } = createPickerDom(`
             <button>Flash-Lite</button>
         `);
-        const result = evalScript(window, __test__.openModelPickerForThinkingScript);
+        const result = evalScript(window, openModelPickerScript);
         expect(result).toEqual({ ok: true });
     });
 
@@ -614,7 +611,7 @@ describe('openModelPickerForThinkingScript — picker detection', () => {
         const { window } = createPickerDom(`
             <button data-model-selector="true">Choose</button>
         `);
-        const result = evalScript(window, __test__.openModelPickerForThinkingScript);
+        const result = evalScript(window, openModelPickerScript);
         expect(result).toEqual({ ok: true });
     });
 
@@ -623,7 +620,7 @@ describe('openModelPickerForThinkingScript — picker detection', () => {
             <button>New chat</button>
             <button>Sign in</button>
         `);
-        const result = evalScript(window, __test__.openModelPickerForThinkingScript);
+        const result = evalScript(window, openModelPickerScript);
         expect(result).toEqual({ ok: false, reason: 'Model picker not found' });
     });
 
@@ -633,37 +630,15 @@ describe('openModelPickerForThinkingScript — picker detection', () => {
         const { window } = createPickerDom(`
             <button aria-label="mode selector">3.0 Config</button>
         `);
-        const result = evalScript(window, __test__.openModelPickerForThinkingScript);
+        const result = evalScript(window, openModelPickerScript);
         expect(result).toEqual({ ok: true });
     });
 });
 
-describe('selectGeminiModelScript — picker detection parity', () => {
-    it('Method 1: detects picker by aria-label "mode-selector" and selects model', () => {
-        const { window } = createPickerDom(`
-            <button aria-label="mode selector">Choose</button>
-            <div role="menu" style="display:none;">
-              <button role="menuitem">2.5 Flash</button>
-            </div>
-        `);
-        // Show the menu so the script can find menu items (just test picker detection).
-        // The script will fail to find the model in the menu (shown), but we check
-        // the picker was found by the aria-label.
-        const result = evalScript(window, () => __test__.selectGeminiModelScript('2.5-flash'));
-        // The menu is visible but doesn't contain the right items — we just care
-        // that the picker was found (not the old "Model picker button not found" error).
-        expect(result.ok).toBe(false);
-        expect(result.reason).toContain('not found in picker menu');
-    });
-
-    it('Method 3: detects picker by variant-only text "Flash" and attempts selection', () => {
-        const { window } = createPickerDom(`
-            <button>Flash</button>
-            <div role="menu" style="display:none;">
-              <button role="menuitem">2.5 Flash</button>
-            </div>
-        `);
-        const result = evalScript(window, () => __test__.selectGeminiModelScript('2.5-flash'));
+describe('model row selection', () => {
+    it.each(['hidden', 'aria-hidden="true"', 'style="display: none"'])('ignores a closed menu (%s)', hidden => {
+        const { window } = createPickerDom(`<div role="menu" ${hidden}><button role="menuitem">2.5 Flash</button></div>`);
+        const result = window.eval(selectModelInMenuScript('2.5-flash'));
         expect(result.ok).toBe(false);
         expect(result.reason).toContain('not found in picker menu');
     });
@@ -674,7 +649,7 @@ describe('getCurrentGeminiModelScript — picker detection parity', () => {
         const { window } = createPickerDom(`
             <button aria-label="模式选择器">2.5 Flash</button>
         `);
-        const result = window.eval(__test__.getCurrentGeminiModelScript());
+        const result = window.eval(getCurrentGeminiModelScript());
         expect(result).toBe('2.5-flash');
     });
 
@@ -682,7 +657,7 @@ describe('getCurrentGeminiModelScript — picker detection parity', () => {
         const { window } = createPickerDom(`
             <button>Flash</button>
         `);
-        const result = window.eval(__test__.getCurrentGeminiModelScript());
+        const result = window.eval(getCurrentGeminiModelScript());
         expect(result).toBe('');
     });
 
@@ -690,7 +665,7 @@ describe('getCurrentGeminiModelScript — picker detection parity', () => {
         const { window } = createPickerDom(`
             <button>2.5 Pro</button>
         `);
-        const result = window.eval(__test__.getCurrentGeminiModelScript());
+        const result = window.eval(getCurrentGeminiModelScript());
         expect(result).toBe('2.5-pro');
     });
 });
@@ -788,7 +763,7 @@ describe('gemini Spanish UI reply handling', () => {
 describe('current Gemini mode picker', () => {
     it('ignores the checked row of a closed menu when reading back a selection', () => {
         const { window } = createPickerDom('<button aria-label="Open mode picker, currently Auto">Auto</button><gem-menu role="menu" hidden><gem-menu-item role="menuitemradio" aria-checked="true">Deeper analysis4 Neon</gem-menu-item></gem-menu>');
-        expect(window.eval(__test__.getCurrentGeminiModelScript())).toBe('auto');
+        expect(window.eval(getCurrentGeminiModelScript())).toBe('auto');
     });
     it.each(['auto', '4-hydrogen', '4-neon', '4-carbon', '5-argon'])('selects and reads %s', (id) => {
         const label = id === 'auto' ? 'Auto' : id.split('-')[1];
@@ -796,10 +771,10 @@ describe('current Gemini mode picker', () => {
         const { window, document } = createPickerDom(`<bard-mode-switcher><button aria-label="Open mode picker, currently ${label}">${label}</button></bard-mode-switcher><gem-menu role="menu"><gem-menu-item role="menuitemradio" aria-checked="true">${row}</gem-menu-item><gem-menu-item role="menuitemradio">Other mode</gem-menu-item></gem-menu>`);
         const picker = document.querySelector('button');
         picker.click = vi.fn();
-        expect(window.eval(__test__.openModelPickerForThinkingScript()).ok).toBe(true);
+        expect(window.eval(openModelPickerScript()).ok).toBe(true);
         expect(picker.click).toHaveBeenCalled();
-        expect(window.eval(__test__.selectGeminiModelScript(id)).ok).toBe(true);
-        expect(window.eval(__test__.getCurrentGeminiModelScript())).toBe(id);
+        expect(window.eval(selectModelInMenuScript(id)).ok).toBe(true);
+        expect(window.eval(getCurrentGeminiModelScript())).toBe(id);
     });
 });
 
@@ -822,6 +797,14 @@ describe('codename model read-back', () => {
 });
 
 describe('thinking level selection and read-back', () => {
+    it('does not click a stale thinking toggle under an aria-hidden menu', async () => {
+        const { window, document } = createPickerDom('<button aria-label="Open mode picker">Auto</button><div role="menu" aria-hidden="true"><button role="menuitem">Thinking level</button></div>');
+        const stale = vi.fn();
+        document.querySelector('[role="menuitem"]').onclick = stale;
+        const evaluate = async script => script === 'window.location.href' ? 'https://gemini.google.com/app' : window.eval(script);
+        expect(await selectGeminiThinking({ evaluate, evaluateOnce: evaluate, wait: async () => {} }, 'high')).toBe('');
+        expect(stale).not.toHaveBeenCalled();
+    });
     it('does not click a page action that shares a thinking level name', async () => {
         const { window, document } = createPickerDom('<button aria-label="Open mode picker, currently Auto">Auto</button><gem-menu role="menu"><gem-menu-item role="menuitemradio">Auto</gem-menu-item></gem-menu><button id="outside">High priority</button>');
         const outside = vi.fn();
