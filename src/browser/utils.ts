@@ -3,6 +3,7 @@
  */
 
 import type { IPage } from '../types.js';
+export { cookieHeaderForUrl } from './cookies.js';
 
 /** Use the non-replaying transport for page code that can change state.
  * Legacy IPage providers may have only a single evaluation method. */

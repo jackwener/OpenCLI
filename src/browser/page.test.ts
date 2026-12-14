@@ -18,6 +18,8 @@ vi.mock('../logger.js', () => ({
   },
 }));
 
+import { isUnknownOutcomeError, shouldPreservePage } from './errors.js';
+import { toEnvelope } from '../errors.js';
 import { Page } from './page.js';
 import { stepFetch } from '../pipeline/steps/fetch.js';
 import { stepTap } from '../pipeline/steps/tap.js';
@@ -582,7 +584,22 @@ describe('Page.screenshot', () => {
 });
 
 describe('Page.getCookies error classification', () => {
-  it.each([null, undefined, {}, { error: 'disconnected' }, [null], [{ name: 'sid' }]])('rejects malformed transport data %j instead of returning anonymous cookies', async result => {
+  it('requires a scope before talking to the browser', async () => {
+    sendCommandMock.mockReset().mockResolvedValue([]);
+    await expect(new Page('auth').getCookies()).rejects.toMatchObject({ code: 'ARGUMENT' });
+    expect(sendCommandMock).not.toHaveBeenCalled();
+  });
+
+  it.each(['command_result_unknown', 'javascript_dialog_open'])('keeps %s without exposing transport details', async code => {
+    const cause = Object.assign(new Error('private-fixture-detail'), { code });
+    sendCommandMock.mockReset().mockRejectedValue(new Error('cookie-fixture-detail', { cause }));
+    const error = await new Page('auth').getCookies({ url: 'https://example.com/' }).catch(e => e);
+    expect(JSON.stringify(toEnvelope(error))).not.toContain('fixture-detail');
+    expect(shouldPreservePage(error)).toBe(true);
+    expect(isUnknownOutcomeError(error)).toBe(code === 'command_result_unknown');
+  });
+
+  it.each([null, undefined, {}, { error: 'disconnected' }, [null], [{ name: 'sid' }], [{ name: 'sid', value: '1' }]])('rejects malformed transport data %j instead of returning anonymous cookies', async result => {
     sendCommandMock.mockReset().mockResolvedValue(result);
     await expect(new Page('auth').getCookies({ url: 'https://example.com' })).rejects.toMatchObject({ code: 'COMMAND_EXEC' });
   });

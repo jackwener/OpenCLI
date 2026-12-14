@@ -9,7 +9,8 @@
  * page-scoped operations target the correct page without guessing.
  */
 
-import type { BrowserCookie, BrowserDownloadWaitResult, BrowserEvaluateFunction, ScreenshotOptions } from '../types.js';
+import type { CookieScope } from './cookies.js';
+import type { BrowserDownloadWaitResult, BrowserEvaluateFunction, ScreenshotOptions } from '../types.js';
 import { sendCommand, sendCommandFull } from './daemon-client.js';
 import { buildEvaluateExpression, isUnsupportedBrowserAction } from './utils.js';
 import { saveBase64ToFile } from '../utils.js';
@@ -195,12 +196,8 @@ export class Page extends CDPBasePage {
     return await sendCommand('exec', { code: buildEvaluateExpression(js, []), ...this._cmdOpts() }) as T;
   }
 
-  async getCookies(opts: { domain?: string; url?: string } = {}): Promise<BrowserCookie[]> {
-    const result = await sendCommand('cookies', { ...this._sessionOpts(), ...opts });
-    if (!Array.isArray(result) || result.some(cookie => !cookie || typeof cookie.name !== 'string' || typeof cookie.value !== 'string')) {
-      throw new CommandExecutionError('Browser Bridge returned an invalid cookies response');
-    }
-    return result;
+  protected readCookies(opts: CookieScope): Promise<unknown> {
+    return sendCommand('cookies', { ...this._sessionOpts(), ...opts });
   }
 
   /** Release the current browser session lease in the extension */

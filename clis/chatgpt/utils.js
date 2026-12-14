@@ -3,7 +3,7 @@
  * Cross-platform: works on Linux/macOS/Windows via OpenCLI's CDP browser automation.
  */
 
-import { evaluateOnce, tryNativeInput } from '@jackwener/opencli/browser/utils';
+import { cookieHeaderForUrl, evaluateOnce, tryNativeInput } from '@jackwener/opencli/browser/utils';
 import { matchesPromptExpression } from '../_shared/composer.js';
 import { htmlToMarkdown } from '@jackwener/opencli/utils';
 import { ArgumentError, AuthRequiredError, CommandExecutionError, TimeoutError } from '@jackwener/opencli/errors';
@@ -533,31 +533,13 @@ export async function getCurrentChatGPTModel(page) {
     })()`)), 'chatgpt current model');
 }
 
-async function buildChatGPTBackendHeaders(page, { includeAuthorization = false } = {}) {
-    if (typeof page.getCookies !== 'function') {
-        return { ok: false, status: 0, reason: 'missing-cookie-api' };
-    }
-    const cookieLists = await Promise.all([
-        page.getCookies({ url: CHATGPT_URL }).catch(() => []),
-        page.getCookies({ url: `${CHATGPT_URL}/api/auth/session` }).catch(() => []),
-        page.getCookies({ domain: CHATGPT_DOMAIN }).catch(() => []),
-        page.getCookies({ domain: `.${CHATGPT_DOMAIN}` }).catch(() => []),
-        page.getCookies().catch(() => []),
-    ]);
-    const cookiesByName = new Map();
-    for (const cookie of cookieLists.flat()) {
-        if (!cookie?.name || typeof cookie.value !== 'string') continue;
-        if (!cookiesByName.has(cookie.name) || cookie.domain === CHATGPT_DOMAIN || cookie.domain === `.${CHATGPT_DOMAIN}`) {
-            cookiesByName.set(cookie.name, cookie);
-        }
-    }
-    const cookieHeader = Array.from(cookiesByName.values())
-        .map((cookie) => `${cookie.name}=${cookie.value}`)
-        .join('; ');
-    if (!cookieHeader) return { ok: false, status: 0, reason: 'missing-cookies' };
-    const headers = {
+async function chatGPTHeaders(page, url) {
+    if (typeof page.getCookies !== 'function') return null;
+    const cookie = cookieHeaderForUrl(await page.getCookies({ url }), url);
+    if (!cookie) return null;
+    return {
         accept: 'application/json',
-        cookie: cookieHeader,
+        cookie,
         origin: CHATGPT_URL,
         referer: `${CHATGPT_URL}/`,
         'accept-language': 'zh-CN,zh;q=0.9,en;q=0.8',
@@ -566,10 +548,15 @@ async function buildChatGPTBackendHeaders(page, { includeAuthorization = false }
         'sec-fetch-site': 'same-origin',
         'user-agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/139.0.0.0 Safari/537.36',
     };
-    if (!includeAuthorization) return { ok: true, status: 200, headers };
+}
 
-    const sessionResponse = await fetch(`${CHATGPT_URL}/api/auth/session`, {
+async function chatGPTAuthorization(page) {
+    const url = `${CHATGPT_URL}/api/auth/session`;
+    const headers = await chatGPTHeaders(page, url);
+    if (!headers) return { ok: false, status: 0, reason: 'missing-cookies' };
+    const sessionResponse = await fetch(url, {
         headers,
+        redirect: 'error',
         signal: AbortSignal.timeout(10000),
     });
     if (!sessionResponse.ok) {
@@ -581,39 +568,35 @@ async function buildChatGPTBackendHeaders(page, { includeAuthorization = false }
     } catch {
         return { ok: false, status: sessionResponse.status, reason: 'session-json' };
     }
-    const accessToken = session?.accessToken;
-    if (!accessToken) return { ok: false, status: 0, reason: 'missing-access-token' };
-    return {
-        ok: true,
-        status: 200,
-        headers: {
-            ...headers,
-            authorization: `Bearer ${accessToken}`,
-        },
-    };
+    const token = session?.accessToken;
+    if (typeof token !== 'string' || !token) return { ok: false, status: 0, reason: 'missing-access-token' };
+    return { ok: true, authorization: `Bearer ${token}` };
 }
 
 async function setChatGPTModelConfig(page, target) {
     if (!target.modelConfig) return null;
-    const auth = await buildChatGPTBackendHeaders(page, { includeAuthorization: true });
-    if (!auth.ok) return auth;
-
     const modelSlug = target.modelConfig.modelSlug;
     const effort = target.modelConfig.effort;
     const patchUrl = `${CHATGPT_URL}/backend-api/settings/user_last_used_model_config`
         + `?model_slug=${encodeURIComponent(modelSlug)}`
         + `&thinking_effort=${encodeURIComponent(effort)}`;
+    const auth = await chatGPTAuthorization(page);
+    if (!auth.ok) return auth;
+    const headers = await chatGPTHeaders(page, patchUrl);
+    if (!headers) return { ok: false, status: 0, reason: 'missing-cookies' };
     const response = await fetch(patchUrl, {
         method: 'PATCH',
-        headers: auth.headers,
+        redirect: 'error',
+        headers: { ...headers, authorization: auth.authorization },
         signal: AbortSignal.timeout(10000),
     });
     let body = null;
     try { body = await response.json(); } catch {}
     if (!response.ok || body?.success !== true) {
-        return { ok: false, status: response.status, reason: 'patch', body };
+        return { ok: false, status: response.status, reason: 'patch' };
     }
-    await page.evaluate(`(() => {
+    const refreshed = unwrapEvaluateResult(await evaluateOnce(page, `(() => {
+        if (location.origin !== ${JSON.stringify(CHATGPT_URL)}) return false;
         const value = encodeURIComponent(JSON.stringify({ model: ${JSON.stringify(modelSlug)}, effort: ${JSON.stringify(effort)} }));
         for (const domain of ['; domain=.chatgpt.com', '; domain=chatgpt.com', '']) {
             document.cookie = 'oai-last-model-config=; path=/' + domain + '; max-age=0; SameSite=Lax';
@@ -623,7 +606,10 @@ async function setChatGPTModelConfig(page, target) {
         if (window.location.pathname === '/new') window.location.reload();
         else window.location.assign('/new');
         return true;
-    })()`).catch(() => true);
+    })()`));
+    if (refreshed !== true) {
+        throw new CommandExecutionError('ChatGPT saved the model preference but the tab changed before refresh.', 'Check the current model in ChatGPT.');
+    }
     return { ok: true, status: response.status, modelSlug, effort };
 }
 
@@ -1755,129 +1741,58 @@ function conversationIdFromUrl(url) {
     return match?.[1] || '';
 }
 
-async function buildChatGPTConversationHeaders(page, { includeAuthorization = false } = {}) {
-    if (typeof page.getCookies !== 'function') {
-        return { ok: false, status: 0, reason: 'missing-cookie-api' };
-    }
-    const cookieLists = await Promise.all([
-        page.getCookies({ url: CHATGPT_URL }).catch(() => []),
-        page.getCookies({ url: `${CHATGPT_URL}/api/auth/session` }).catch(() => []),
-        page.getCookies({ domain: CHATGPT_DOMAIN }).catch(() => []),
-        page.getCookies({ domain: `.${CHATGPT_DOMAIN}` }).catch(() => []),
-        page.getCookies().catch(() => []),
-    ]);
-    const cookiesByName = new Map();
-    for (const cookie of cookieLists.flat()) {
-        if (!cookie?.name || typeof cookie.value !== 'string') continue;
-        if (!cookiesByName.has(cookie.name) || cookie.domain === CHATGPT_DOMAIN || cookie.domain === `.${CHATGPT_DOMAIN}`) {
-            cookiesByName.set(cookie.name, cookie);
-        }
-    }
-    const cookieHeader = Array.from(cookiesByName.values())
-        .map((cookie) => `${cookie.name}=${cookie.value}`)
-        .join('; ');
-    if (!cookieHeader) return { ok: false, status: 0, reason: 'missing-cookies' };
-    const headers = {
-        accept: 'application/json',
-        cookie: cookieHeader,
-        origin: CHATGPT_URL,
-        referer: `${CHATGPT_URL}/`,
-        'accept-language': 'zh-CN,zh;q=0.9,en;q=0.8',
-        'sec-fetch-dest': 'empty',
-        'sec-fetch-mode': 'cors',
-        'sec-fetch-site': 'same-origin',
-        'user-agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/139.0.0.0 Safari/537.36',
-    };
-    if (!includeAuthorization) return { ok: true, status: 200, headers };
-
-    const sessionResponse = await fetch(`${CHATGPT_URL}/api/auth/session`, {
-        headers,
-        signal: AbortSignal.timeout(10000),
-    });
-    if (!sessionResponse.ok) {
-        return { ok: false, status: sessionResponse.status, reason: 'session' };
-    }
-    const session = await sessionResponse.json();
-    const accessToken = session?.accessToken;
-    if (!accessToken) return { ok: false, status: 0, reason: 'missing-access-token' };
-    return {
-        ok: true,
-        status: 200,
-        headers: {
-            ...headers,
-            authorization: `Bearer ${accessToken}`,
-        },
-    };
-}
-
 async function fetchChatGPTConversationPayload(page, conversationId) {
     if (!conversationId) return null;
+    const url = `${CHATGPT_URL}/backend-api/conversation/${encodeURIComponent(conversationId)}`;
     const errors = [];
     try {
-        const cookieAuth = await buildChatGPTConversationHeaders(page, { includeAuthorization: false });
-        if (cookieAuth.ok) {
-            const response = await fetch(`${CHATGPT_URL}/backend-api/conversation/${conversationId}`, {
-                headers: {
-                    ...cookieAuth.headers,
-                    referer: `${CHATGPT_URL}/c/${conversationId}`,
-                },
-                signal: AbortSignal.timeout(8000),
-            });
-            const text = await response.text();
-            if (response.ok) {
-                const payload = parseJsonMaybe(text);
-                if (payload) {
-                    return {
+        const headers = await chatGPTHeaders(page, url);
+        if (headers) {
+            headers.referer = `${CHATGPT_URL}/c/${encodeURIComponent(conversationId)}`;
+            for (const mode of ['cookie', 'bearer']) {
+                let requestHeaders = headers;
+                if (mode === 'bearer') {
+                    const auth = await chatGPTAuthorization(page);
+                    if (!auth.ok) {
+                        errors.push(`node bearer auth ${auth.reason}`);
+                        break;
+                    }
+                    requestHeaders = { ...headers, authorization: auth.authorization };
+                }
+                const response = await fetch(url, {
+                    headers: requestHeaders,
+                    redirect: 'error',
+                    signal: AbortSignal.timeout(8000),
+                });
+                const text = await response.text();
+                if (response.ok) {
+                    const payload = parseJsonMaybe(text);
+                    if (payload) return {
                         payload,
                         status: response.status,
                         contentType: response.headers.get('content-type') || '',
-                        transport: 'node-fetch-cookie',
+                        transport: `node-fetch-${mode}`,
                     };
+                    errors.push(`node ${mode} fetch returned non-json`);
+                    break;
                 }
-                errors.push('node fetch returned non-json');
-            // Cookie-only requests now get 404 conversation_inaccessible instead of 401/403.
-            } else if (response.status === 401 || response.status === 403 || response.status === 404) {
-                errors.push(`node cookie fetch status ${response.status}`);
-                const bearerAuth = await buildChatGPTConversationHeaders(page, { includeAuthorization: true });
-                if (bearerAuth.ok) {
-                    const bearerResponse = await fetch(`${CHATGPT_URL}/backend-api/conversation/${conversationId}`, {
-                        headers: {
-                            ...bearerAuth.headers,
-                            referer: `${CHATGPT_URL}/c/${conversationId}`,
-                        },
-                        signal: AbortSignal.timeout(8000),
-                    });
-                    const bearerText = await bearerResponse.text();
-                    if (bearerResponse.ok) {
-                        const payload = parseJsonMaybe(bearerText);
-                        if (payload) {
-                            return {
-                                payload,
-                                status: bearerResponse.status,
-                                contentType: bearerResponse.headers.get('content-type') || '',
-                                transport: 'node-fetch-bearer',
-                            };
-                        }
-                        errors.push('node bearer fetch returned non-json');
-                    } else {
-                        errors.push(`node bearer fetch status ${bearerResponse.status}`);
-                    }
-                } else {
-                    errors.push(`node bearer auth ${bearerAuth.reason || bearerAuth.status || 'failed'}`);
-                }
-            } else {
-                errors.push(`node fetch status ${response.status}`);
+                errors.push(`node ${mode} fetch status ${response.status}`);
+                // A cookie-only request can return 404 conversation_inaccessible.
+                if (![401, 403, 404].includes(response.status)) break;
             }
         } else {
-            errors.push(`node cookie auth ${cookieAuth.reason || cookieAuth.status || 'failed'}`);
+            errors.push('node cookie auth unavailable');
         }
-    } catch (error) {
-        errors.push(`node fetch ${String(error?.message || error)}`);
+    } catch {
+        errors.push('node conversation request failed');
     }
 
     const result = unwrapEvaluateResult(await withTimeout(page.evaluate(`(async () => {
-        const response = await fetch('/backend-api/conversation/${conversationId}', {
-            credentials: 'include',
+        if (location.origin !== ${JSON.stringify(CHATGPT_URL)}) return { ok: false, status: 0 };
+        const response = await fetch(${JSON.stringify(url)}, {
+            credentials: 'same-origin',
+            mode: 'same-origin',
+            redirect: 'error',
             headers: { accept: 'application/json' },
         });
         const text = await response.text();
