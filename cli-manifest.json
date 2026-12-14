@@ -41836,8 +41836,8 @@
       "url"
     ],
     "type": "js",
-    "modulePath": "xiaohongshu/creator-notes-summary.js",
-    "sourceFile": "xiaohongshu/creator-notes-summary.js",
+    "modulePath": "xiaohongshu/creator-notes.js",
+    "sourceFile": "xiaohongshu/creator-notes.js",
     "navigateBefore": false
   },
   {
@@ -41868,6 +41868,7 @@
       "rank",
       "id",
       "title",
+      "published_at",
       "views",
       "likes",
       "collects",
@@ -41876,7 +41877,9 @@
       "avg_view_time",
       "rise_fans",
       "top_source",
+      "top_source_pct",
       "top_interest",
+      "top_interest_pct",
       "url"
     ],
     "type": "js",

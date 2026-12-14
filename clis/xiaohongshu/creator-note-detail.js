@@ -13,19 +13,10 @@ import { AuthRequiredError, CommandExecutionError, EmptyResultError } from '@jac
 import { withCreatorCapture } from './creator-capture.js';
 import { creatorNoteId } from './note-helpers.js';
 const NOTE_DETAIL_DATETIME_RE = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/;
-const NOTE_DETAIL_METRICS = [
-    { label: '曝光数', section: '基础数据' },
-    { label: '观看数', section: '基础数据' },
-    { label: '封面点击率', section: '基础数据' },
-    { label: '平均观看时长', section: '基础数据' },
-    { label: '涨粉数', section: '基础数据' },
-    { label: '点赞数', section: '互动数据' },
-    { label: '评论数', section: '互动数据' },
-    { label: '收藏数', section: '互动数据' },
-    { label: '分享数', section: '互动数据' },
-];
-const NOTE_DETAIL_METRIC_LABELS = new Set(NOTE_DETAIL_METRICS.map((metric) => metric.label));
-const NOTE_DETAIL_SECTIONS = new Set(NOTE_DETAIL_METRICS.map((metric) => metric.section));
+const NOTE_DETAIL_METRICS = new Map([
+    ...['曝光数', '观看数', '封面点击率', '平均观看时长', '涨粉数'].map(metric => [metric, '基础数据']),
+    ...['点赞数', '评论数', '收藏数', '分享数'].map(metric => [metric, '互动数据']),
+]);
 const NOTE_DETAIL_NOISE_LINES = new Set([
     '切换笔记',
     '笔记诊断',
@@ -61,7 +52,7 @@ function findMetricValue(lines, startIndex) {
         const line = lines[i];
         if (!line)
             continue;
-        if (NOTE_DETAIL_METRIC_LABELS.has(line))
+        if (NOTE_DETAIL_METRICS.has(line))
             break;
         if (NOTE_DETAIL_NOISE_LINES.has(line) || line.startsWith('数据更新至') || line.startsWith('部分数据统计中'))
             continue;
@@ -95,17 +86,9 @@ export function parseCreatorNoteDetailText(bodyText, noteId) {
         { section: '笔记信息', metric: 'title', value: title, extra: '' },
         { section: '笔记信息', metric: 'published_at', value: publishedAt, extra: '' },
     ];
-    for (const metric of NOTE_DETAIL_METRICS) {
-        const index = lines.indexOf(metric.label);
-        if (index < 0)
-            continue;
-        const { value, extra } = findMetricValue(lines, index);
-        rows.push({
-            section: metric.section,
-            metric: metric.label,
-            value,
-            extra,
-        });
+    for (const [metric, section] of NOTE_DETAIL_METRICS) {
+        const index = lines.indexOf(metric);
+        if (index >= 0) rows.push({ section, metric, ...findMetricValue(lines, index) });
     }
     return rows;
 }
@@ -121,17 +104,10 @@ export function parseCreatorNoteDetailDomData(dom, noteId) {
         { section: '笔记信息', metric: 'published_at', value: findPublishedAt(infoText), extra: '' },
     ];
     for (const section of sections) {
-        if (!NOTE_DETAIL_SECTIONS.has(section.title))
-            continue;
-        for (const metric of section.metrics) {
-            if (!NOTE_DETAIL_METRIC_LABELS.has(metric.label))
-                continue;
-            rows.push({
-                section: section.title,
-                metric: metric.label,
-                value: metric.value,
-                extra: metric.extra,
-            });
+        for (const { metric, value, extra } of section.metrics ?? []) {
+            if (section.title && NOTE_DETAIL_METRICS.get(metric) === section.title) {
+                rows.push({ section: section.title, metric, value, extra });
+            }
         }
     }
     const hasMetric = rows.some((row) => row.section !== '笔记信息' && row.value);
@@ -337,10 +313,10 @@ async function captureNoteDetailDomData(page, noteId) {
           ? '基础数据'
           : '';
       const metrics = Array.from(container.querySelectorAll('.block-container.block')).map((block) => ({
-        label: norm(block.querySelector('.des')?.innerText),
+        metric: norm(block.querySelector('.des')?.innerText),
         value: norm(block.querySelector('.content')?.innerText),
         extra: norm(block.querySelector('.text-with-fans')?.innerText),
-      })).filter((metric) => metric.label && metric.value);
+      })).filter(row => row.metric && row.value);
       return { title, metrics };
     }).filter((section) => section.title && section.metrics.length > 0);
 
@@ -367,7 +343,7 @@ export async function fetchCreatorNoteDetailRows(page, input) {
     appendAudienceRows(rows, apiPayload ?? undefined);
     return rows;
 }
-cli({
+export const creatorNoteDetailCommand = cli({
     site: 'xiaohongshu',
     name: 'creator-note-detail',
     access: 'read',

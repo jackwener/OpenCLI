@@ -44,7 +44,7 @@ export function summarizeCreatorNote(note, rows, rank) {
         url: note.url,
     };
 }
-cli({
+export const creatorNotesSummaryCommand = cli({
     site: 'xiaohongshu',
     name: 'creator-notes-summary',
     access: 'read',
@@ -57,7 +57,7 @@ cli({
         { name: 'limit', type: 'int', default: 3, help: 'Number of recent notes to summarize' },
         { name: 'timeout', type: 'int', required: false, default: 180, help: 'Max seconds for the overall command (default: 180)' },
     ],
-    columns: ['rank', 'id', 'title', 'views', 'likes', 'collects', 'comments', 'shares', 'avg_view_time', 'rise_fans', 'top_source', 'top_interest', 'url'],
+    columns: ['rank', 'id', 'title', 'published_at', 'views', 'likes', 'collects', 'comments', 'shares', 'avg_view_time', 'rise_fans', 'top_source', 'top_source_pct', 'top_interest', 'top_interest_pct', 'url'],
     func: async (page, kwargs) => {
         const limit = kwargs.limit ?? 3;
         const notes = await fetchCreatorNotes(page, limit);
