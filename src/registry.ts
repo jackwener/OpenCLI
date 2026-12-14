@@ -2,6 +2,7 @@
  * Core registry: Strategy enum, Arg/CliCommand interfaces, cli() registration.
  */
 
+import { AsyncLocalStorage } from 'node:async_hooks';
 import type { IPage } from './types.js';
 
 export enum Strategy {
@@ -127,7 +128,10 @@ export type CliOptions = BrowserCliOptions | NonBrowserCliOptions;
 // Use globalThis to ensure a single shared registry across all module instances.
 // This is critical for TS plugins loaded via npm link / peerDependency — without
 // this, the plugin's import creates a separate module instance with its own Map.
-declare global { var __opencli_registry__: Map<string, CliCommand> | undefined; }
+declare global {
+  var __opencli_registry__: Map<string, CliCommand> | undefined;
+  var __opencli_registration_scope__: AsyncLocalStorage<Map<string, CliCommand>> | undefined;
+}
 const _registry: Map<string, CliCommand> =
   globalThis.__opencli_registry__ ??= new Map<string, CliCommand>();
 
@@ -156,11 +160,20 @@ export function cli(opts: CliOptions): CliCommand {
   };
 
   registerCommand(cmd);
-  return _registry.get(fullName(cmd))!;
+  return getRegistry().get(fullName(cmd))!;
 }
 
 export function getRegistry(): Map<string, CliCommand> {
-  return _registry;
+  return globalThis.__opencli_registration_scope__?.getStore() ?? _registry;
+}
+
+// A user module can register several commands and then throw. Never publish a
+// partial revision or overwrite the manifest entries needed for later lookups.
+export async function collectRegistrations(load: () => Promise<unknown>): Promise<Map<string, CliCommand>> {
+  const scope = globalThis.__opencli_registration_scope__ ??= new AsyncLocalStorage();
+  const commands = new Map<string, CliCommand>();
+  await scope.run(commands, load);
+  return commands;
 }
 
 export function fullName(cmd: Pick<BaseCliCommand, 'site' | 'name'>): string {
@@ -263,16 +276,17 @@ function assertSiteSession(cmd: Pick<RawCliCommand, 'site' | 'name'> & { siteSes
 }
 
 export function registerCommand(cmd: RawCliCommand): void {
+  const registry = getRegistry();
   const normalized = normalizeCommand(cmd);
   const canonicalKey = fullName(normalized);
-  const existing = _registry.get(canonicalKey);
+  const existing = registry.get(canonicalKey);
   if (existing) {
     if (fullName(existing) === canonicalKey) {
       if (existing.aliases) {
         for (const alias of existing.aliases) {
           const aliasKey = `${existing.site}/${alias}`;
-          if (_registry.get(aliasKey) === existing) {
-            _registry.delete(aliasKey);
+          if (registry.get(aliasKey) === existing) {
+            registry.delete(aliasKey);
           }
         }
       }
@@ -284,17 +298,17 @@ export function registerCommand(cmd: RawCliCommand): void {
 
   const aliases = normalizeAliases(normalized.aliases, normalized.name);
   normalized.aliases = aliases.length > 0 ? aliases : undefined;
-  _registry.set(canonicalKey, normalized);
+  registry.set(canonicalKey, normalized);
   for (const alias of aliases) {
     const aliasKey = `${normalized.site}/${alias}`;
-    const prevAtAlias = _registry.get(aliasKey);
+    const prevAtAlias = registry.get(aliasKey);
     if (prevAtAlias && prevAtAlias !== normalized) {
       if (fullName(prevAtAlias) === aliasKey) {
         if (prevAtAlias.aliases) {
           for (const prevAlias of prevAtAlias.aliases) {
             const prevAliasKey = `${prevAtAlias.site}/${prevAlias}`;
-            if (_registry.get(prevAliasKey) === prevAtAlias) {
-              _registry.delete(prevAliasKey);
+            if (registry.get(prevAliasKey) === prevAtAlias) {
+              registry.delete(prevAliasKey);
             }
           }
         }
@@ -303,7 +317,7 @@ export function registerCommand(cmd: RawCliCommand): void {
         prevAtAlias.aliases = remaining.length > 0 ? remaining : undefined;
       }
     }
-    _registry.set(aliasKey, normalized);
+    registry.set(aliasKey, normalized);
   }
 }
 

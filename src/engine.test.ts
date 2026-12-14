@@ -268,39 +268,79 @@ cli({
     }
   });
 
-  it('reloads edits to a lazy user adapter and never runs a deleted file from cache', async () => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-lazy-user-'));
-    const clis = path.join(root, 'clis');
-    const file = path.join(clis, 'local-demo', 'read.js');
+  describe('lazy user adapter revisions', () => {
     const command = { site: 'local-demo', name: 'read', access: 'read', browser: false, args: [] };
-    const write = (revision: number) => {
-      fs.writeFileSync(file, `
+    const key = 'local-demo/read';
+    const lookup = () => getRegistry().get(key)!;
+    let root: string;
+    let file: string;
+    function replace(revision: number, fields = '', after = '', time = revision) {
+      fs.writeFileSync(file + '.new', `
 import { cli } from '${pathToFileURL(path.resolve('src/registry.ts')).href}';
-cli({ ...${JSON.stringify(command)}, func: async () => ${revision} });
+cli({ ...${JSON.stringify(command)}, func: async () => ${revision}, ${fields} });
+${after}
 `);
-      fs.utimesSync(file, 1_700_000_000, 1_700_000_000 + revision);
-    };
-    vi.stubEnv('OPENCLI_CONFIG_DIR', root);
-    try {
+      fs.utimesSync(file + '.new', 1_700_000_000, 1_700_000_000 + time);
+      fs.renameSync(file + '.new', file);
+    }
+
+    beforeEach(async () => {
+      root = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-lazy-user-'));
+      const clis = path.join(root, 'clis');
+      file = path.join(clis, 'local-demo', 'read.js');
+      vi.stubEnv('OPENCLI_CONFIG_DIR', root);
       fs.mkdirSync(path.dirname(file), { recursive: true });
       fs.writeFileSync(path.join(root, 'cli-manifest.json'), JSON.stringify([
         { ...command, modulePath: 'local-demo/read.js' },
       ]));
-      write(1);
+      replace(1);
       await discoverClis(clis);
-      const lazy = getRegistry().get('local-demo/read')!;
+    });
+
+    afterEach(() => {
+      vi.unstubAllEnvs();
+      getRegistry().delete(key);
+      getRegistry().delete('local-demo/other');
+      fs.rmSync(root, { recursive: true, force: true });
+    });
+
+    it('reloads edits through both the manifest and subsequent registry lookups', async () => {
+      const lazy = lookup();
       expect(await executeCommand(lazy, {})).toBe(1);
-      write(2);
-      expect(await executeCommand(lazy, {})).toBe(2);
+      replace(2);
+      expect(await executeCommand(lookup(), {})).toBe(2);
       fs.unlinkSync(file);
       await expect(executeCommand(lazy, {})).rejects.toMatchObject({ code: 'ADAPTER_LOAD' });
-      write(3);
+      replace(3);
       expect(await executeCommand(lazy, {})).toBe(3);
-    } finally {
-      vi.unstubAllEnvs();
-      getRegistry().delete('local-demo/read');
-      fs.rmSync(root, { recursive: true, force: true });
-    }
+    });
+
+    it('detects an atomic replacement with the same length and mtime', async () => {
+      const lazy = lookup();
+      expect(await executeCommand(lazy, {})).toBe(1);
+      replace(2, '', '', 1);
+      expect(await executeCommand(lazy, {})).toBe(2);
+    });
+
+    it.each(["name: 'other'", "access: 'write'"])('rejects a changed dispatch contract (%s)', async fields => {
+      const lazy = lookup();
+      expect(await executeCommand(lazy, {})).toBe(1);
+      replace(2, fields);
+      await expect(executeCommand(lazy, {})).rejects.toMatchObject({ code: 'ADAPTER_LOAD' });
+      expect(getRegistry().has('local-demo/other')).toBe(false);
+    });
+
+    it('never exposes registrations from a failed import', async () => {
+      replace(2, '', 'throw new Error("incomplete registration");');
+      await expect(executeCommand(lookup(), {})).rejects.toMatchObject({ code: 'ADAPTER_LOAD' });
+      replace(3);
+      expect(await executeCommand(lookup(), {})).toBe(3);
+    });
+
+    it('runs the revision-specific validator before calling its handler', async () => {
+      replace(2, 'validateArgs: () => { throw new Error("invalid local input"); }');
+      await expect(executeCommand(lookup(), {})).rejects.toThrow('invalid local input');
+    });
   });
 
   it('falls back to filesystem discovery when the manifest is invalid', async () => {

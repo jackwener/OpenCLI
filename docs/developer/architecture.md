@@ -37,7 +37,8 @@ opencli CLI
 - `src/discovery.ts` — discovers built-in adapters, generated adapters, plugins, and manifests
 - `src/registry.ts` — central command registry
 - `src/registry-api.ts` — adapter-facing registration helpers
-- `src/execution.ts` — argument validation, lazy loading, and command execution
+- `src/adapter-loader.ts` — resolves manifest entries for CLI, direct execution and auth before validation or browser dispatch. A local user module registers into a private map per file revision. Failed imports leave the catalog untouched. The canonical name, access and browser mode must agree with the manifest.
+- `src/execution.ts` — argument validation and command execution
 - `src/commanderAdapter.ts` — bridges registry metadata into Commander subcommands
 - `src/output.ts` — `table`, `json`, `yaml`, `md`, `csv` formatting
 - `src/serialization.ts` — registry and manifest serialization helpers

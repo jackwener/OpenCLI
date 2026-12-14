@@ -17,17 +17,12 @@ import {
   type SiteSessionMode,
   type Arg,
   type CommandArgs,
-  getRegistry,
   fullName,
 } from './registry.js';
 import type { IPage } from './types.js';
-import { pathToFileURL } from 'node:url';
 import * as crypto from 'node:crypto';
-import * as path from 'node:path';
-import * as fs from 'node:fs';
-import * as os from 'node:os';
 import { executePipeline } from './pipeline/index.js';
-import { adapterLoadError, ArgumentError, CommandExecutionError, SessionBusyError, attachTraceReceipt, getErrorMessage } from './errors.js';
+import { ArgumentError, CommandExecutionError, SessionBusyError, attachTraceReceipt, getErrorMessage } from './errors.js';
 import { shouldUseBrowserSession } from './capabilityRouting.js';
 import { getBrowserFactory, browserSession, runWithTimeout, DEFAULT_BROWSER_COMMAND_TIMEOUT, type BrowserWindowMode } from './runtime.js';
 import { profileRouteParams, resolveProfileSelection } from './browser/profile.js';
@@ -37,11 +32,8 @@ import { acquireSiteSlot, clearDaemonRunContext, generateRunId, releaseSiteSessi
 import { emitHook, type HookContext } from './hooks.js';
 import { log } from './logger.js';
 import { ObservationSession, exportObservationSession, type ObservationExportResult, type ObservationExportStatus } from './observation/index.js';
-import { getUserClisDir } from './config-paths.js';
+import { loadLazyCommand } from './adapter-loader.js';
 import { resolveAdapterSourcePath } from './adapter-source.js';
-
-const loadedModules = new Map<string, { mtimeMs?: number; promise: Promise<unknown> }>();
-let userModuleRevision = 0;
 
 type TraceMode = 'off' | 'on' | 'retain-on-failure';
 
@@ -98,46 +90,12 @@ export function coerceAndValidateArgs(cmdArgs: Arg[], kwargs: CommandArgs): Comm
   return result;
 }
 
-async function loadAdapterModule(modulePath: string): Promise<void> {
-  const isUserAdapter = modulePath.startsWith(getUserClisDir() + path.sep);
-  let entry = loadedModules.get(modulePath);
-  try {
-    const mtimeMs = isUserAdapter ? fs.statSync(modulePath).mtimeMs : undefined;
-    if (!entry || entry.mtimeMs !== mtimeMs) {
-      // Node caches ESM by URL. Reuse a load only for the same file revision.
-      const url = pathToFileURL(modulePath);
-      if (isUserAdapter) url.searchParams.set('opencli', String(++userModuleRevision));
-      entry = { mtimeMs, promise: import(url.href) };
-      loadedModules.set(modulePath, entry);
-    }
-    await entry.promise;
-  } catch (err) {
-    // An older failed import must not evict a newer in-flight revision.
-    if (loadedModules.get(modulePath) === entry) loadedModules.delete(modulePath);
-    throw adapterLoadError(
-      `Failed to load adapter module ${modulePath}: ${getErrorMessage(err)}`,
-      'Check that the adapter file exists and has no syntax errors.',
-    );
-  }
-}
-
 async function runCommand(
   cmd: CliCommand,
   page: IPage | null,
   kwargs: CommandArgs,
   debug: boolean,
 ): Promise<unknown> {
-  const internal = cmd as InternalCliCommand;
-  if (internal._lazy && internal._modulePath) {
-    await loadAdapterModule(internal._modulePath);
-
-    const updated = getRegistry().get(fullName(cmd));
-    if (updated?.func) {
-      return runCommandFunc(updated, page, kwargs, debug);
-    }
-    if (updated?.pipeline) return executePipeline(page, updated.pipeline, { args: kwargs, debug });
-  }
-
   if (cmd.func) return runCommandFunc(cmd, page, kwargs, debug);
   if (cmd.pipeline) return executePipeline(page, cmd.pipeline, { args: kwargs, debug });
   throw new CommandExecutionError(
@@ -204,6 +162,7 @@ export async function executeCommand(
     onTraceExport?: (trace: ObservationExportResult) => void;
   } = {},
 ): Promise<unknown> {
+  if ((cmd as InternalCliCommand)._lazy) cmd = await loadLazyCommand(cmd);
   // Resolve browser-only configuration before argument hooks or any browser
   // lifecycle setup. Non-browser commands must not be affected by browser
   // environment defaults, even when those defaults are invalid.
