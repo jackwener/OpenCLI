@@ -335,7 +335,7 @@ let leaseMutationQueue: Promise<void> = Promise.resolve();
 // Opera can expose group IDs that tabGroups.update cannot use.
 // A failure is scoped to this worker. A later restart can probe support again.
 let tabGroupsAvailable = [chrome.tabs.group, chrome.tabs.ungroup, chrome.tabGroups?.get,
-  chrome.tabGroups?.query, chrome.tabGroups?.update].every(method => typeof method === 'function');
+  chrome.tabGroups?.update].every(method => typeof method === 'function');
 const ownedContainers: Record<OwnedWindowRole, {
   windowId: number | null;
   groupId: number | null;
@@ -350,7 +350,7 @@ const ownedContainers: Record<OwnedWindowRole, {
 // CURRENT browser session, kept so an orphan group (created by
 // `chrome.tabs.group` but never titled because the worker died before the
 // `tabGroups.update`) stays discoverable even when the cached `groupId` and
-// lease layers can't see it. Interactive-only: adapter automation never
+// idle marker can't see it. Interactive-only: adapter automation never
 // creates a visible group. Persisted as part of the session registry (see
 // StoredRegistry) and restored by reconcileTargetLeaseRegistry().
 const interactiveGroupLedger = new Set<number>();
@@ -642,7 +642,8 @@ function resetWindowIdleTimer(leaseKey: string, remainingMs?: number): void {
     : Math.max(0, Math.min(remainingMs, timeout));
   scheduleIdleAlarm(leaseKey, interval);
   session.idleDeadlineAt = Date.now() + interval;
-  void persistRuntimeState();
+  // Recovery writes a single complete snapshot after all timers are restored.
+  if (remainingMs === undefined) void persistRuntimeState();
   session.idleTimer = setTimeout(async () => {
     if ((activeCommandCounts.get(leaseKey) ?? 0) > 0) {
       // A command is still executing on this lease — never tear the tab down
@@ -704,6 +705,13 @@ function isMissingTabGroupError(err: unknown): boolean {
   return err instanceof Error && /No group with id|group no longer exists/i.test(err.message);
 }
 
+function hasOwnedPlacement(tab: chrome.tabs.Tab, windowId: number, role: OwnedWindowRole): boolean {
+  if (tab.windowId !== windowId || tab.incognito) return false;
+  const id = tab.groupId;
+  return id === undefined || id === -1 ||
+    (role === 'interactive' && (interactiveGroupLedger.has(id) || ownedContainers.interactive.groupId === id));
+}
+
 async function collectOwnedGroupCandidates(role: OwnedWindowRole): Promise<OwnedContainerGroupCandidate[]> {
   if (role === 'automation') return [];
 
@@ -739,52 +747,8 @@ async function collectOwnedGroupCandidates(role: OwnedWindowRole): Promise<Owned
   }
   if (ledgerPruned) await persistRuntimeState();
 
-  for (const [leaseKey, session] of automationSessions.entries()) {
-    if (!session.owned || getOwnedWindowRole(leaseKey) !== role || session.preferredTabId === null) continue;
-    let tab: chrome.tabs.Tab;
-    try {
-      tab = await chrome.tabs.get(session.preferredTabId);
-    } catch (err) {
-      if (err instanceof Error && classifyExtensionError(err.message) === 'tab_gone') continue;
-      throw err;
-    }
-    const groupId = tab.groupId;
-    if (typeof groupId !== 'number' || groupId === chrome.tabGroups.TAB_GROUP_ID_NONE) continue;
-    try {
-      const group = await chrome.tabGroups.get(groupId);
-      groupsById.set(group.id, group);
-    } catch (err) {
-      if (!isMissingTabGroupError(err)) throw err;
-    }
-  }
-
-  // 4th layer: scan every window for empty-title orphan groups left behind
-  // when the worker died between `chrome.tabs.group` returning and the
-  // title/color `tabGroups.update` landing. We cannot use color as a signal
-  // (Chrome assigns a default palette color before our update lands), and we
-  // cannot scope by `container.windowId` because the canonical group can
-  // converge into the user window after cross-window moves so `windowId`
-  // would miss the multi-window orphan symptom. Hijack-protected via a
-  // per-role ownership-tab signal: the orphan must contain a tab that is the
-  // `preferredTabId` of a still-registered owned session for this role.
-  // User-built untitled groups never satisfy that condition.
-  const ownedPreferredTabIds = new Set<number>();
-  for (const [leaseKey, session] of automationSessions.entries()) {
-    if (!session.owned || getOwnedWindowRole(leaseKey) !== role || session.preferredTabId === null) continue;
-    ownedPreferredTabIds.add(session.preferredTabId);
-  }
-  if (ownedPreferredTabIds.size > 0) {
-    const allGroups = await chrome.tabGroups.query({});
-    for (const group of allGroups) {
-      if (group.title) continue;
-      if (groupsById.has(group.id)) continue;
-      const tabsInGroup = await chrome.tabs.query({ groupId: group.id });
-      if (tabsInGroup.some((tab) => tab.id !== undefined && ownedPreferredTabIds.has(tab.id))) {
-        groupsById.set(group.id, group);
-      }
-    }
-  }
-
+  // An owned tab may have been dragged into a user's group. Its current
+  // group ID alone can never authorize retitling or moving the group.
   // A persisted extension-owned placeholder is evidence across browser restarts;
   // group titles, colors, and restored numeric IDs are not.
   if (groupsById.size === 0) {
@@ -852,7 +816,8 @@ async function convergeOwnedGroupDuplicates(
     const tabIds = tabs.flatMap(tab => {
       if (tab.id === undefined || tab.pendingUrl || tab.incognito) return [];
       const leases = [...automationSessions.entries()].filter(([, lease]) => lease.preferredTabId === tab.id);
-      return leases.length === 1 && leases[0][1].owned && getOwnedWindowRole(leases[0][0]) === role ? [tab.id] : [];
+      return leases.length === 1 && leases[0][1].owned && leases[0][1].windowId === tab.windowId
+        && getOwnedWindowRole(leases[0][0]) === role ? [tab.id] : [];
     });
     if (tabIds.length === 0) continue;
     await ensureTabsInWindow(tabIds, canonical.windowId);
@@ -979,7 +944,7 @@ async function ensureOwnedContainerGroupUnlocked(
     if (canonical) {
       ownedContainers[role].windowId = canonical.windowId;
       ownedContainers[role].groupId = canonical.id;
-      // Adopt groups recovered through leases into the session ledger.
+      // Record groups recovered from a verified idle marker.
       if (!interactiveGroupLedger.has(canonical.id)) {
         interactiveGroupLedger.add(canonical.id);
         await persistRuntimeState();
@@ -1190,11 +1155,8 @@ async function getAutomationWindow(leaseKey: string, initialUrl?: string): Promi
       );
     }
     try {
-      const tabId = existing.preferredTabId;
-      if (tabId !== null) {
-        const tab = await chrome.tabs.get(tabId);
-        if (isDebuggableUrl(tab.url)) return tab.windowId;
-      }
+      // Creating a new tab must not follow a manually moved page into a
+      // different window. Only the original container is a placement hint.
       await chrome.windows.get(existing.windowId);
       return existing.windowId;
     } catch {
@@ -2289,6 +2251,10 @@ async function handleCloseWindow(cmd: Command, leaseKey: string): Promise<Result
         // Only touch the lease's tab, even if the user added pages to its window.
         // Ungroup first so Chrome does not save the closing automation group.
         const tab = await chrome.tabs.get(tabId);
+        if (tab.pendingUrl || !hasOwnedPlacement(tab, session.windowId, getOwnedWindowRole(leaseKey))) {
+          throw new CommandFailure('owned_tab_identity_missing', 'The leased tab moved or is navigating. It was left open.',
+            'Check the tab in Chrome before retrying cleanup.');
+        }
         if (tabGroupsAvailable && tab.groupId !== undefined && tab.groupId !== chrome.tabGroups.TAB_GROUP_ID_NONE) {
           await chrome.tabs.ungroup(tabId);
         }
@@ -2413,7 +2379,8 @@ async function releaseLeaseUnlocked(leaseKey: string): Promise<void> {
     if (!session.owned) return;
     identity.evictTab(tabId);
     const tab = await chrome.tabs.get(tabId);
-    if (tab.windowId !== session.windowId || tab.pendingUrl || tab.incognito) return;
+    const role = getOwnedWindowRole(leaseKey);
+    if (tab.pendingUrl || !hasOwnedPlacement(tab, session.windowId, role)) return;
     const otherOwned = [...automationSessions.entries()].some(([key, lease]) =>
       key !== leaseKey && lease.owned && lease.windowId === session.windowId && lease.preferredTabId !== null);
     if (otherOwned) {
@@ -2421,10 +2388,9 @@ async function releaseLeaseUnlocked(leaseKey: string): Promise<void> {
       return;
     }
 
-    const role = getOwnedWindowRole(leaseKey);
     const idleUrl = await parkIdleTab(role, tabId, session.windowId);
     const current = await chrome.tabs.get(tabId);
-    if (current.windowId !== session.windowId || current.pendingUrl || current.incognito || current.url !== tab.url) return;
+    if (current.pendingUrl || !hasOwnedPlacement(current, session.windowId, role) || current.url !== tab.url) return;
     await chrome.tabs.update(tabId, { url: idleUrl ?? BLANK_PAGE });
     if (role === 'interactive' && idleUrl) {
       if (tabGroupsAvailable && current.groupId !== undefined && current.groupId !== chrome.tabGroups.TAB_GROUP_ID_NONE) {
@@ -2451,7 +2417,7 @@ async function reconcileTargetLeaseRegistry(): Promise<void> {
   interactiveGroupLedger.clear();
   for (const id of registry.ownedContainers.interactive.groupIds) interactiveGroupLedger.add(id);
   // Restore container window ids; group ownership is re-established from the
-  // browser-session ledger and owned lease tabs during convergence.
+  // browser-session ledger and verified idle markers during convergence.
   for (const role of Object.keys(ownedContainers) as OwnedWindowRole[]) {
     ownedContainers[role].windowId = registry.ownedContainers[role]?.windowId ?? null;
     const windowId = ownedContainers[role].windowId;
@@ -2465,13 +2431,14 @@ async function reconcileTargetLeaseRegistry(): Promise<void> {
   }
 
   automationSessions.clear();
-  const expired: string[] = [];
   for (const [leaseKey, stored] of Object.entries(registry.leases)) {
     const tabId = stored.preferredTabId;
     if (tabId === null) continue;
     try {
       const tab = await chrome.tabs.get(tabId);
       if (!isDebuggableUrl(tab.url)) continue;
+      const role = getOwnedWindowRole(leaseKey);
+      if (stored.owned && !hasOwnedPlacement(tab, stored.windowId, role)) continue;
       if (stored.lifecycle === 'ephemeral' || stored.lifecycle === 'persistent' || stored.lifecycle === 'pinned') {
         setSessionOverride(leaseKey, { lifecycle: stored.lifecycle });
       }
@@ -2488,7 +2455,6 @@ async function reconcileTargetLeaseRegistry(): Promise<void> {
         preferredTabId: tabId,
         ...(stored.bindIdentity ? { bindIdentity: stored.bindIdentity } : {}),
       });
-      const timeout = getIdleTimeout(leaseKey);
       automationSessions.set(leaseKey, {
         ...session,
         idleTimer: null,
@@ -2497,32 +2463,25 @@ async function reconcileTargetLeaseRegistry(): Promise<void> {
           ? stored.lastActivityAt
           : (typeof stored.updatedAt === 'number' ? stored.updatedAt : undefined),
       });
-      if (session.owned) {
-        const role = getOwnedWindowRole(leaseKey);
-        if (ownedContainers[role].windowId === null) ownedContainers[role].windowId = tab.windowId;
-        const group = await ensureOwnedContainerGroup(role, tab.windowId, [tabId]);
-        if (group) {
-          const current = automationSessions.get(leaseKey);
-          if (current) current.windowId = group.windowId;
-        }
-      }
-      const remaining = stored.idleDeadlineAt > 0 ? stored.idleDeadlineAt - Date.now() : timeout;
-      if (timeout > 0) {
-        if (remaining <= 0) {
-          expired.push(leaseKey);
-        } else {
-          // Honor the persisted remaining lifetime — not a fresh full timeout —
-          // so a lease cannot dodge idle expiry by riding repeated SW restarts.
-          resetWindowIdleTimer(leaseKey, remaining);
-        }
-      }
+      // Restore identity only. A tab can be shared with a borrower that
+      // appears later in the registry. Recovery must not regroup it.
+      if (session.owned && ownedContainers[role].windowId === null) ownedContainers[role].windowId = tab.windowId;
     } catch {
       // Registry is semantic state, not truth. If Chrome no longer has the tab,
       // drop the lease record and never close unrelated user resources.
     }
   }
 
-  // Restore all borrowers before deciding which tabs an expired lease can park.
+  // Arm alarms only after every borrower has been restored. In particular, a
+  // short remaining deadline must not release a still-shared tab mid-recovery.
+  const expired: string[] = [];
+  for (const [key, session] of automationSessions) {
+    const timeout = getIdleTimeout(key);
+    if (timeout <= 0) continue;
+    const remaining = session.idleDeadlineAt > 0 ? session.idleDeadlineAt - Date.now() : timeout;
+    if (remaining <= 0) expired.push(key);
+    else resetWindowIdleTimer(key, remaining);
+  }
   for (const key of expired) await releaseLease(key, { idle: true });
 
   // Converge the interactive owned group on startup: adopt/title an orphan the
