@@ -36,7 +36,7 @@ export async function stepMap(_page: IPage | null, params: unknown, data: unknow
   if (isRecord(source) && Array.isArray(source.data)) items = source.data;
   const fields = Object.entries(isRecord(params) ? params : {})
     .filter(([key]) => key !== 'select')
-    .map(([key, template]) => [key, prepareTemplate(template)] as const);
+    .map(([key, template]) => [key, prepareTemplate(template).render] as const);
   return Array.from(items, (item, index) => {
     const ctx = { args, data: source, root: data, item, index };
     const row: Record<string, unknown> = {};
