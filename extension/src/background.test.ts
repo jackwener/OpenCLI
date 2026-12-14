@@ -2141,9 +2141,13 @@ describe('background tab isolation', () => {
   });
 
   it('deduplicates concurrent automation container creation', async () => {
-    const { chrome } = createChromeMock();
+    const { chrome, tabs } = createChromeMock();
+    chrome.windows.create.mockImplementation(async ({ url, focused, width, height, type }: any) => {
+      tabs.push({ id: 70, windowId: 7, url, active: true, status: 'complete', groupId: -1 });
+      return { id: 7, url, focused, width, height, type };
+    });
     chrome.windows.get = vi.fn(async (windowId: number) => {
-      if (windowId === 90 || windowId === 91) throw new Error(`stale window ${windowId}`);
+      if (windowId === 90 || windowId === 91) throw new Error(`No window with id: ${windowId}`);
       return { id: windowId, focused: false };
     });
     vi.stubGlobal('chrome', chrome);
@@ -2160,6 +2164,8 @@ describe('background tab isolation', () => {
     expect(first).toEqual(expect.objectContaining({ ok: true }));
     expect(second).toEqual(expect.objectContaining({ ok: true }));
     expect(chrome.windows.create).toHaveBeenCalledTimes(1);
+    // The first lease uses the initial tab. No unclaimed about:blank survives.
+    expect(tabs.filter(tab => tab.windowId === 7).map(tab => tab.url).sort()).toEqual(['https://a.example', 'https://b.example']);
   });
 
   it('does not create a visible tab group for adapter automation windows', async () => {
