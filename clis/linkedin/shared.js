@@ -129,30 +129,37 @@ export function requireStringArg(args, key, label = key) {
   return value;
 }
 
-export function parseLimit(value, fallback, max) {
+export function parseLimit(value, fallback, max, flag = '--limit') {
   if (value === undefined || value === null || value === '') return fallback;
   const parsed = Number(value);
   if (!Number.isInteger(parsed) || parsed < 1 || parsed > max) {
-    throw new ArgumentError(`--limit must be an integer between 1 and ${max}`);
+    throw new ArgumentError(`${flag} must be an integer between 1 and ${max}`);
   }
   return parsed;
 }
 
-export async function requireLinkedInCookie(page, context) {
-  let cookies;
-  try {
-    cookies = await page.getCookies({ url: 'https://www.linkedin.com' });
-  } catch (error) {
-    throw new CommandExecutionError(`LinkedIn cookie lookup failed: ${error?.message || error}`);
-  }
-  if (!Array.isArray(cookies)) {
+async function readLinkedInCookie(page, name) {
+  const cookies = await page.getCookies({ url: 'https://www.linkedin.com' });
+  if (!Array.isArray(cookies) || cookies.some(c => typeof c?.name !== 'string' || typeof c.value !== 'string')) {
     throw new CommandExecutionError('LinkedIn cookie lookup returned malformed payload');
   }
-  const jsession = cookies.find((c) => c.name === 'JSESSIONID')?.value;
-  if (!jsession) {
+  const raw = cookies.find(c => c.name === name)?.value ?? '';
+  const value = raw.startsWith('"') && raw.endsWith('"') && raw.length >= 2 ? raw.slice(1, -1) : raw;
+  if (!value.trim()) return '';
+  if (/["\s\x00-\x1f\x7f]/.test(value)) throw new CommandExecutionError('LinkedIn returned an invalid session cookie');
+  return value;
+}
+
+export async function hasLinkedInSession(page) {
+  return Boolean(await readLinkedInCookie(page, 'li_at'));
+}
+
+export async function requireLinkedInCookie(page, context) {
+  const csrf = await readLinkedInCookie(page, 'JSESSIONID');
+  if (!csrf) {
     throw new AuthRequiredError(LINKEDIN_DOMAIN, `${context} requires an active signed-in LinkedIn browser session.`);
   }
-  return jsession.replace(/^"|"$/g, '');
+  return csrf;
 }
 
 export function buildAuthProbeScript() {

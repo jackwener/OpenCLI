@@ -1,17 +1,12 @@
 import { evaluateOnce } from '@jackwener/opencli/browser/utils';
 import { cli, Strategy } from '@jackwener/opencli/registry';
 import { ArgumentError, AuthRequiredError, CommandExecutionError } from '@jackwener/opencli/errors';
-import { linkedInFetch, unwrapEvaluateResult } from './shared.js';
+import { LINKEDIN_DOMAIN, linkedInFetch, normalizeWhitespace, requireLinkedInCookie, unwrapEvaluateResult } from './shared.js';
 
-const LINKEDIN_DOMAIN = 'www.linkedin.com';
 const SALES_HOME = 'https://www.linkedin.com/sales/';
 const PROFILE_DECO = '(entityUrn,objectUrn,firstName,lastName,fullName,headline,degree,inmailRestriction,memberBadges,defaultPosition)';
 const CREDITS_URL = 'https://www.linkedin.com/sales-api/salesApiCredits?q=findCreditGrant&creditGrantType=LSS_INMAIL';
 const MESSAGE_ACTION_URL = 'https://www.linkedin.com/sales-api/salesApiMessageActions?action=createMessage';
-
-function normalizeWhitespace(value) {
-  return String(value ?? '').replace(/[\u00a0\u202f]/g, ' ').replace(/\s+/g, ' ').trim();
-}
 
 function requireStringArg(args, key, label = key) {
   const value = normalizeWhitespace(args[key]);
@@ -179,13 +174,6 @@ function salesPageShowsSentMessage(text, recipientName) {
     && (!firstName || normalizedText.includes(firstName));
 }
 
-async function getCsrf(page) {
-  const cookies = await page.getCookies({ url: 'https://www.linkedin.com' });
-  const jsession = cookies.find((c) => c.name === 'JSESSIONID')?.value;
-  if (!jsession) throw new AuthRequiredError(LINKEDIN_DOMAIN, 'LinkedIn JSESSIONID cookie not found. Please sign in to LinkedIn.');
-  return jsession.replace(/^\"|\"$/g, '');
-}
-
 async function resolveRecipient(page, parsed) {
   if (!parsed) throw new ArgumentError('--recipient must be a Sales Navigator lead URL, Sales Navigator profile URL, LinkedIn /in/ URL, or urn:li:fs_salesProfile:(...)');
   if (parsed.entityUrn && parsed.authType && parsed.authToken) return parsed;
@@ -265,7 +253,7 @@ cli({
 
     await page.goto(SALES_HOME);
     await page.wait(4);
-    const csrf = await getCsrf(page);
+    const csrf = await requireLinkedInCookie(page, 'linkedin salesnav-message');
     const recipient = await resolveRecipient(page, parseRecipient(recipientArg));
 
     let summary = { recipient: '', title: '', company: '', degree: '', inmail_restriction: '', open_link: false };
