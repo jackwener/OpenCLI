@@ -45,6 +45,8 @@ User adapters are loaded from:
 
 This path is convenient for quick local automation. For code you want to version, review, or share, prefer a plugin.
 
+`adapter check` fails with `validation_failed` if no command matches. Check the site and command names with `opencli list`.
+
 `adapter check` validates the definition. `adapter test` executes the command, so a write adapter can change account data. For a read-only adapter that accepts a URL and a limit, you can save a fixture on the first run.
 
 ```bash
