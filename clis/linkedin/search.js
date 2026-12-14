@@ -1,6 +1,6 @@
 import { cli, Strategy } from '@jackwener/opencli/registry';
 import { ArgumentError, AuthRequiredError, CommandExecutionError } from '@jackwener/opencli/errors';
-import { linkedInFetch, escapeRestliValue } from './shared.js';
+import { escapeRestliValue, linkedInFetch, normalizeWhitespace, requireLinkedInCookie } from './shared.js';
 const LINKEDIN_DOMAIN = 'linkedin.com';
 const MIN_LIMIT = 1;
 const MAX_LIMIT = 100;
@@ -67,9 +67,6 @@ function mapFilterValues(input, mapping, label) {
         return mapped;
     });
     return [...new Set(resolved)];
-}
-function normalizeWhitespace(value) {
-    return String(value ?? '').replace(/\s+/g, ' ').trim();
 }
 function parseIntegerArg(value, label, fallback, min, max = Infinity) {
     if (value === undefined || value === null || value === '')
@@ -248,13 +245,7 @@ async function fetchJobCards(page, input) {
     const MAX_BATCH = 25;
     const allJobs = [];
     let offset = input.start;
-    // Read JSESSIONID directly from the cookie store via CDP — zero page.evaluate round-trip
-    const cookies = await page.getCookies({ url: 'https://www.linkedin.com' });
-    const jsession = cookies.find((c) => c.name === 'JSESSIONID')?.value;
-    if (!jsession) {
-        throw new AuthRequiredError(LINKEDIN_DOMAIN, 'LinkedIn JSESSIONID cookie not found. Please sign in to LinkedIn in the browser.');
-    }
-    const csrf = jsession.replace(/^"|"$/g, '');
+    const csrf = await requireLinkedInCookie(page, 'linkedin search');
     while (allJobs.length < input.limit) {
         const count = Math.min(MAX_BATCH, input.limit - allJobs.length);
         const apiPath = buildVoyagerUrl(input, offset, count);

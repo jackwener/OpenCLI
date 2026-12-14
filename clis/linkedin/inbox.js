@@ -1,6 +1,6 @@
 import { cli, Strategy } from '@jackwener/opencli/registry';
 import { ArgumentError, AuthRequiredError, CommandExecutionError, EmptyResultError } from '@jackwener/opencli/errors';
-import { linkedInFetch, unwrapEvaluateResult } from './shared.js';
+import { linkedInFetch, requireLinkedInCookie, unwrapEvaluateResult } from './shared.js';
 
 const LINKEDIN_DOMAIN = 'linkedin.com';
 const MESSAGING_URL = 'https://www.linkedin.com/messaging/';
@@ -188,12 +188,7 @@ cli({
       );
     }
 
-    const cookies = await page.getCookies({ url: 'https://www.linkedin.com' });
-    const jsession = cookies.find((c) => c.name === 'JSESSIONID')?.value;
-    if (!jsession) {
-      throw new AuthRequiredError(LINKEDIN_DOMAIN, 'LinkedIn JSESSIONID cookie not found. Please sign in to LinkedIn.');
-    }
-    const csrf = jsession.replace(/^"|"$/g, '');
+    const csrf = await requireLinkedInCookie(page, 'linkedin inbox');
 
     // Widen the page size to the requested limit where the query supports it.
     const targetUrl = located.url.replace(/count:\d+/, 'count:' + limit);
