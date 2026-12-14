@@ -7,6 +7,7 @@ import { ArgumentError, AuthRequiredError, CommandExecutionError } from '@jackwe
 import {
     CHATGPT_MODEL_CHOICES,
     __test__,
+    getChatGPTDeepResearchResult,
     getChatGPTDetailRows,
     getChatGPTImageAssets,
     getChatGPTResponsePairCounts,
@@ -420,6 +421,29 @@ describe('chatgpt deep research result extraction', () => {
         expect(__test__.extractDeepResearchFromConversationPayload(makeDeepResearchPayload('short preview'))).toBeNull();
     });
 
+    it('uses only the conversation cookies on a bearer retry, with no additional jar scan', async () => {
+        const fetchMock = vi.spyOn(globalThis, 'fetch')
+            .mockResolvedValueOnce(new Response('', { status: 404 }))
+            .mockResolvedValueOnce(Response.json({ accessToken: 'fixture' }))
+            .mockResolvedValueOnce(Response.json(makeDeepResearchProgressPayload()));
+        const id = '6a45ccd8-23b8-83ee-9dbc-6a51d1c8195e';
+        const page = {
+            getCookies: vi.fn().mockResolvedValue([
+                { name: 'auth', value: '1', domain: 'chatgpt.com', path: '/api/auth' },
+                { name: 'chat', value: '2', domain: 'chatgpt.com', path: '/backend-api/conversation' },
+                { name: 'other', value: '3', domain: 'other.chatgpt.com' },
+            ]),
+            evaluate: vi.fn().mockResolvedValueOnce({ url: `https://chatgpt.com/c/${id}`, iframes: [] }).mockResolvedValue(false),
+        };
+        const result = await getChatGPTDeepResearchResult(page, { conversationId: id });
+        expect(result.status).toBe('waiting_for_user');
+        expect(page.getCookies).toHaveBeenCalledTimes(2);
+        expect(fetchMock.mock.calls.map(([, options]) => options.headers.cookie)).toEqual(['chat=2', 'auth=1', 'chat=2']);
+        expect(fetchMock.mock.calls.map(([, options]) => options.redirect)).toEqual(['error', 'error', 'error']);
+        expect(fetchMock.mock.calls[0][1].headers.authorization).toBeUndefined();
+        expect(fetchMock.mock.calls[2][1].headers.authorization).toBe('Bearer fixture');
+    });
+
     it('stops waiting immediately when widget state needs user input', async () => {
         const page = {
             getCookies: vi.fn().mockResolvedValue([]),
@@ -553,7 +577,7 @@ describe('chatgpt model selection validation', () => {
         expect(page.nativeClick).toHaveBeenNthCalledWith(2, 30, 40);
     });
 
-    it('sets Advanced through the ChatGPT model config API when browser cookies are available', async () => {
+    it.each([false, true])('scopes the model preference request and respects an interrupted reload (%s)', async interrupted => {
         const fetchMock = vi.spyOn(globalThis, 'fetch')
             .mockResolvedValueOnce(new Response(JSON.stringify({ accessToken: 'token' }), { status: 200 }))
             .mockResolvedValueOnce(new Response(JSON.stringify({ success: true }), { status: 200 }));
@@ -562,7 +586,12 @@ describe('chatgpt model selection validation', () => {
             goto: vi.fn().mockResolvedValue(undefined),
             wait: vi.fn().mockResolvedValue(undefined),
             nativeClick: vi.fn().mockResolvedValue(undefined),
-            getCookies: vi.fn().mockResolvedValue([{ name: '__Secure-next-auth.session-token', value: 'cookie', domain: '.chatgpt.com' }]),
+            getCookies: vi.fn().mockResolvedValue([
+                { name: 'root', value: '1', domain: '.chatgpt.com' },
+                { name: 'session', value: '2', domain: 'chatgpt.com', path: '/api/auth' },
+                { name: 'model', value: '3', domain: 'chatgpt.com', path: '/backend-api/settings' },
+                { name: 'extra', value: '4', domain: 'other.example' },
+            ]),
             evaluate: vi.fn((script) => {
                 if (script === 'window.location.href') return Promise.resolve('https://chatgpt.com/c/demo');
                 if (String(script).includes("const buttons = reasoningMatches('button[data-selected-reasoning-effort]')")) return Promise.resolve({ found: false });
@@ -576,10 +605,21 @@ describe('chatgpt model selection validation', () => {
             }),
         };
 
-        await expect(selectChatGPTModel(page, 'thinking')).resolves.toEqual({ Status: 'Success', Model: 'Advanced' });
+        if (interrupted) {
+            const error = Object.assign(new Error('Browser action interrupted'), { code: 'command_result_unknown' });
+            page.evaluateOnce = vi.fn().mockRejectedValue(error);
+            await expect(selectChatGPTModel(page, 'thinking')).rejects.toBe(error);
+            expect(page.evaluateOnce).toHaveBeenCalledTimes(1);
+        } else {
+            await expect(selectChatGPTModel(page, 'thinking')).resolves.toEqual({ Status: 'Success', Model: 'Advanced' });
+        }
         expect(fetchMock.mock.calls[1][0]).toContain('/backend-api/settings/user_last_used_model_config');
         expect(fetchMock.mock.calls[1][0]).toContain('model_slug=gpt-5-5-thinking');
         expect(fetchMock.mock.calls[1][0]).toContain('thinking_effort=extended');
+        expect(page.getCookies).toHaveBeenCalledTimes(2);
+        expect(fetchMock.mock.calls[0][1]).toMatchObject({ redirect: 'error', headers: { cookie: 'root=1; session=2' } });
+        expect(fetchMock.mock.calls[1][1]).toMatchObject({ redirect: 'error', headers: { cookie: 'root=1; model=3' } });
+        for (const [url] of fetchMock.mock.calls) expect(page.getCookies).toHaveBeenCalledWith({ url });
         expect(page.nativeClick).not.toHaveBeenCalled();
     });
 

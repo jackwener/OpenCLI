@@ -12,6 +12,8 @@ import type { ReadableStream as WebReadableStream } from 'node:stream/web';
 import { pipeline } from 'node:stream/promises';
 import { URL } from 'node:url';
 import type { BrowserCookie } from '../types.js';
+import { cookiesForUrl, cookieHeaderForUrl } from '../browser/cookies.js';
+export { formatCookieHeader } from '../browser/cookies.js';
 import { getErrorMessage } from '../errors.js';
 import { fetchWithNodeNetwork } from '../node-network.js';
 
@@ -169,7 +171,7 @@ export async function httpDownload(
       requestHeaders.set('User-Agent', 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36');
     }
     if (browserCookies) requestHeaders.delete('cookie');
-    const cookie = browserCookies ? formatCookieHeader(cookiesForUrl(browserCookies, url)) : cookies;
+    const cookie = browserCookies ? cookieHeaderForUrl(browserCookies, url) : cookies;
     if (cookie) requestHeaders.set('Cookie', cookie);
 
     const response = await fetchWithNodeNetwork(url, {
@@ -253,22 +255,6 @@ function publicHeaders(headers: Record<string, string>): Record<string, string> 
     /^(accept|accept-language|user-agent|range)$/i.test(key)));
 }
 
-function cookiesForUrl(cookies: BrowserCookie[], url: string): BrowserCookie[] {
-  const { hostname, pathname, protocol } = new URL(url);
-  if (protocol !== 'https:' && protocol !== 'http:') return [];
-  const now = Date.now() / 1000;
-  return cookies.filter(cookie => {
-    const domain = cookie.domain?.toLowerCase();
-    if (!domain || !cookie.name || (cookie.secure && protocol !== 'https:')) return false;
-    if (cookie.expirationDate !== undefined && cookie.expirationDate <= now) return false;
-    if (domain.startsWith('.')
-      ? hostname !== domain.slice(1) && !hostname.endsWith(domain)
-      : hostname !== domain) return false;
-    const scope = cookie.path || '/';
-    return pathname === scope || pathname.startsWith(scope.endsWith('/') ? scope : scope + '/');
-  });
-}
-
 /**
  * Export cookies to Netscape format for yt-dlp.
  */
@@ -311,10 +297,6 @@ export function exportCookiesToNetscape(
       fs.closeSync(fd);
     }
   }
-}
-
-export function formatCookieHeader(cookies: BrowserCookie[]): string {
-  return cookies.map((cookie) => `${cookie.name}=${cookie.value}`).join('; ');
 }
 
 /**

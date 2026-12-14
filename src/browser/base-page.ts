@@ -38,7 +38,9 @@ import {
   type TargetMatchLevel,
 } from './target-resolver.js';
 import { TargetError, type TargetErrorCode } from './target-errors.js';
-import { CliError, CommandExecutionError } from '../errors.js';
+import { ArgumentError, BrowserConnectError, CliError, CommandExecutionError, SessionBusyError } from '../errors.js';
+import { cookiesForUrl, isCookie, matchesCookieDomain, type CookieScope } from './cookies.js';
+import { pageLifetimeCode } from './errors.js';
 import { formatSnapshot } from '../snapshotFormatter.js';
 import { RENDERED_TEXT_JS } from './rendered-text.js';
 import { installVisualRefOverlayJs, removeVisualRefOverlayJs } from './visual-refs.js';
@@ -1175,6 +1177,32 @@ export abstract class BasePage implements IPage {
 
 export abstract class CDPBasePage extends BasePage {
   abstract cdp(method: string, params?: Record<string, unknown>): Promise<unknown>;
+
+  protected abstract readCookies(scope: CookieScope): Promise<unknown>;
+
+  async getCookies({ domain, url }: CookieScope = {}): Promise<BrowserCookie[]> {
+    if ((!domain && !url) || (domain !== undefined && (typeof domain !== 'string' || !domain.trim()))
+      || (url !== undefined && (typeof url !== 'string' || !URL.canParse(url)))) {
+      throw new ArgumentError('Cookie lookup requires a domain or valid URL');
+    }
+    let result: unknown;
+    try {
+      result = await this.readCookies({ domain, url });
+    } catch (cause) {
+      if (cause instanceof BrowserConnectError || cause instanceof SessionBusyError) throw cause;
+      const error = new CommandExecutionError('Browser cookie lookup failed', 'Check the browser connection and cookie permissions.');
+      const code = pageLifetimeCode(cause);
+      if (code) error.cause = Object.assign(new Error(code), { code });
+      throw error;
+    }
+    if (!Array.isArray(result) || !result.every(isCookie)) {
+      throw new CommandExecutionError('Browser returned an invalid cookies response');
+    }
+    // A domain query includes children. URL queries instead select cookies
+    // applicable to this host and path, including matching parent cookies.
+    const cookies = url ? cookiesForUrl(result, url) : result;
+    return domain ? cookies.filter(cookie => matchesCookieDomain(cookie.domain, domain)) : cookies;
+  }
 
   async handleJavaScriptDialog(accept: boolean, promptText?: string): Promise<void> {
     await this.cdp('Page.handleJavaScriptDialog', {

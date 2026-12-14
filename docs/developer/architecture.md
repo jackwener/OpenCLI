@@ -149,6 +149,8 @@ Typical uses:
 - remote Chrome
 - headless Chrome
 
+Both transports require a domain or URL for `getCookies`. Domain queries include child domains. URL queries honor host, path, HTTPS and expiry. Construct outbound cookie headers for the exact destination using `cookieHeaderForUrl` and recheck scope on every redirect, or disable redirects. Cookie lookup errors retain page and lease lifetime signals without copying raw transport diagnostics into command output.
+
 ## Authentication / Access Strategies
 
 OpenCLI currently uses these access strategies:

@@ -64,26 +64,32 @@ const UNKNOWN_OUTCOME_CODES = new Set(['command_result_unknown', 'command_lost',
  * chain so a wrapped `BrowserCommandError` is still recognized.
  */
 export function isUnknownOutcomeError(err: unknown): boolean {
-  return hasBrowserErrorCode(err, UNKNOWN_OUTCOME_CODES);
+  return findBrowserErrorCode(err, UNKNOWN_OUTCOME_CODES) !== undefined;
 }
 
 const PRESERVE_PAGE_CODES = new Set([...UNKNOWN_OUTCOME_CODES, 'target_navigated', 'javascript_dialog_open']);
 
 /** A pending decision or interrupted action needs the original page for verification. */
 export function shouldPreservePage(err: unknown): boolean {
-  return hasBrowserErrorCode(err, PRESERVE_PAGE_CODES);
+  return findBrowserErrorCode(err, PRESERVE_PAGE_CODES) !== undefined;
 }
 
-function hasBrowserErrorCode(err: unknown, codes: ReadonlySet<string>): boolean {
+// Return only a known lifetime signal, never transport diagnostics. An inner
+// unknown outcome still owns the lease even if a wrapper mentions navigation.
+export function pageLifetimeCode(err: unknown): string | undefined {
+  return findBrowserErrorCode(err, UNKNOWN_OUTCOME_CODES) ?? findBrowserErrorCode(err, PRESERVE_PAGE_CODES);
+}
+
+function findBrowserErrorCode(err: unknown, codes: ReadonlySet<string>): string | undefined {
   const seen = new Set<unknown>();
   let current: unknown = err;
   while (current && typeof current === 'object' && !seen.has(current)) {
     seen.add(current);
     const code = (current as { code?: unknown }).code;
-    if (typeof code === 'string' && codes.has(code)) return true;
+    if (typeof code === 'string' && codes.has(code)) return code;
     current = (current as { cause?: unknown }).cause;
   }
-  return false;
+  return undefined;
 }
 
 /**
