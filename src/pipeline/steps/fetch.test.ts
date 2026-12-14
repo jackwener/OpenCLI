@@ -139,6 +139,10 @@ describe('stepFetch', () => {
     ['/${{ (() => { const item = args.item; return item; })() }}', ['/fixed']],
     ['/${{ [args.item].map(item => item + index)[0] }}', ['/fixed0', '/fixed1']],
     ['/${{\n item.id\n }}', ['/a', '/b']],
+    ['/${{ ({outer: {key: item.id}}).outer.key }}', ['/a', '/b']],
+    ['/${{ "}}".length + item.id }}', ['/2a', '/2b']],
+    ['/${{ /}}/.test("}}") ? item.id : "default" }}', ['/a', '/b']],
+    ['/${{ args.item /* }} */ + index }}', ['/fixed0', '/fixed1']],
     ['/${{ item.id | upper }}', ['/A', '/B']],
   ] as const)('infers per-row requests only from URL bindings in %s', async (path, expected) => {
     const request = vi.fn(async (_url: string) => ({ ok: true, json: async () => 'ok' }));

@@ -3,7 +3,7 @@
  */
 
 import type { IPage } from '../../types.js';
-import { render, evalExpr } from '../template.js';
+import { render, evalExpr, prepareTemplate } from '../template.js';
 
 import { isRecord } from '../../utils.js';
 
@@ -34,18 +34,15 @@ export async function stepMap(_page: IPage | null, params: unknown, data: unknow
 
   let items: unknown[] = Array.isArray(source) ? source : [source];
   if (isRecord(source) && Array.isArray(source.data)) items = source.data;
-  const result: Array<Record<string, unknown>> = [];
-  const templateParams = isRecord(params) ? params : {};
-  for (let i = 0; i < items.length; i++) {
-    const item = items[i];
+  const fields = Object.entries(isRecord(params) ? params : {})
+    .filter(([key]) => key !== 'select')
+    .map(([key, template]) => [key, prepareTemplate(template)] as const);
+  return Array.from(items, (item, index) => {
+    const ctx = { args, data: source, root: data, item, index };
     const row: Record<string, unknown> = {};
-    for (const [key, template] of Object.entries(templateParams)) {
-      if (key === 'select') continue;
-      row[key] = render(template, { args, data: source, root: data, item, index: i });
-    }
-    result.push(row);
-  }
-  return result;
+    for (const [key, evaluate] of fields) row[key] = evaluate(ctx);
+    return row;
+  });
 }
 
 export async function stepFilter(_page: IPage | null, params: unknown, data: unknown, args: Record<string, unknown>): Promise<unknown> {
