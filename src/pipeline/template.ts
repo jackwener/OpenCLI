@@ -3,7 +3,10 @@
  */
 
 import vm from 'node:vm';
-import { parse, tokenizer, type AnyNode, type Pattern } from 'acorn';
+import { expressionSpans, referencesRow, sourceReads, splitTopLevel } from './expression.js';
+import { isRecord } from '../utils.js';
+import { ArgumentError } from '../errors.js';
+import { log } from '../logger.js';
 
 export interface RenderContext {
   args?: Record<string, unknown>;
@@ -13,58 +16,38 @@ export interface RenderContext {
   index?: number;
 }
 
-import { isRecord } from '../utils.js';
-import { log } from '../logger.js';
-
-// Rendering and request planning must see exactly the same expressions.
-// Tokenize only when a nested object, literal or comment could hide a close.
-function* expressions(template: string) {
-  let start = template.indexOf('${{');
-  while (start !== -1) {
-    const body = start + 3;
-    let close = template.indexOf('}}', body);
-    if (close === -1) return;
-    if (template.indexOf('}}', close + 1) !== -1 && /['"`{\/]/.test(template.slice(body, close))) {
-      const source = template.slice(body);
-      try {
-        for (const token of topLevelTokens(source)) {
-          if (token.type.label === '}' && source.startsWith('}}', token.start)) {
-            close = body + token.start;
-            break;
-          }
-        }
-      } catch {
-        // Legacy filters such as join(/) accept unquoted, non-JS arguments.
-      }
-    }
-    const end = close + 2;
-    yield { start, end, expr: template.slice(body, close).trim() };
-    start = template.indexOf('${{', end);
-  }
-}
-
 // Prepare the static structure once per map column. Keep request data and
 // evaluated values local to the current row.
-export function prepareTemplate(template: unknown): (ctx: RenderContext) => unknown {
-  if (typeof template !== 'string' || !template.includes('${{')) return () => template;
-  const parts = Array.from(expressions(template));
-  if (parts.length === 1) {
-    const { start, end, expr } = parts[0];
-    if (!template.slice(0, start).trim() && !template.slice(end).trim()) return ctx => evalExpr(expr, ctx);
+export function prepareTemplate(template: unknown, requiredFor?: string) {
+  if (typeof template !== 'string' || !template.includes('${{')) {
+    return { render: () => template, referencesRow: () => false };
   }
-  return ctx => {
-    let result = '';
-    let cursor = 0;
-    for (const { start, end, expr } of parts) {
-      result += template.slice(cursor, start) + String(evalExpr(expr, ctx));
-      cursor = end;
+  const parts = Array.from(expressionSpans(template));
+  const single = parts.length === 1 && !template.slice(0, parts[0].start).trim() && !template.slice(parts[0].end).trim();
+  function read(expr: string, ctx: RenderContext) {
+    const value = evalExpr(expr, ctx);
+    if (requiredFor && value == null) {
+      throw new ArgumentError(`${requiredFor} contains an unresolved template value.`, 'Supply the missing field or set an explicit default.');
     }
-    return result + template.slice(cursor);
+    return value;
+  }
+  return {
+    referencesRow: () => parts.some(({ expr }) => referencesRow(expr)),
+    render: (ctx: RenderContext) => {
+      if (single) return read(parts[0].expr, ctx);
+      let result = '';
+      let cursor = 0;
+      for (const { start, end, expr } of parts) {
+        result += template.slice(cursor, start) + String(read(expr, ctx));
+        cursor = end;
+      }
+      return result + template.slice(cursor);
+    },
   };
 }
 
 export function render(template: unknown, ctx: RenderContext): unknown {
-  return prepareTemplate(template)(ctx);
+  return prepareTemplate(template).render(ctx);
 }
 
 export function evalExpr(expr: string, ctx: RenderContext): unknown {
@@ -101,41 +84,6 @@ export function evalExpr(expr: string, ctx: RenderContext): unknown {
   // Fallback: evaluate as JS in a sandboxed VM.
   // Handles ||, ??, arithmetic, ternary, method calls, etc. natively.
   return evalJsExpr(expr, { args, item, data, root, index });
-}
-
-function* topLevelTokens(source: string) {
-  let depth = 0;
-  for (const token of tokenizer(source, { ecmaVersion: 'latest' })) {
-    if (!depth) yield token;
-    const label = token.type.label;
-    if (label === '(' || label === '[' || label === '{' || label === '${') depth++;
-    else if (label === ')' || label === ']' || label === '}') depth--;
-  }
-}
-
-function splitTopLevel(expr: string, delimiter: '|' | ','): string[] {
-  const splitBare = () => {
-    if (delimiter === '|') return expr.split(/(?<!\|)\|(?!\|)/).map(s => s.trim());
-    const comma = expr.indexOf(',');
-    return comma < 0 ? [expr] : [expr.slice(0, comma).trim(), expr.slice(comma + 1).trim()];
-  };
-  if (!/['"`()\[\]{}\/]/.test(expr)) return splitBare();
-  const segments: string[] = [];
-  let start = 0;
-  try {
-    for (const token of topLevelTokens(expr)) {
-      if (token.type.label === delimiter) {
-        segments.push(expr.slice(start, token.start).trim());
-        start = token.end;
-        if (delimiter === ',') break; // replace takes the entire remainder as its second argument.
-      }
-    }
-  } catch {
-    // Keep legacy non-JavaScript filter arguments, such as the bare slash in join(/).
-    return splitBare();
-  }
-  segments.push(expr.slice(start).trim());
-  return segments;
 }
 
 // Split before decoding so an encoded slash cannot introduce a path separator.
@@ -282,80 +230,6 @@ function serializeInput(obj: unknown): string | undefined {
     log.warn(`[pipeline/template] Cannot serialize input: ${err instanceof Error ? err.message : String(err)}`);
     return '{}';
   }
-}
-
-// Only free references to item and index trigger implicit batches. Object keys,
-// member names and local bindings must never multiply a single POST.
-function bind(pattern: Pattern, names: Set<string>) {
-  switch (pattern.type) {
-    case 'Identifier': names.add(pattern.name); break;
-    case 'AssignmentPattern': bind(pattern.left, names); break;
-    case 'RestElement': bind(pattern.argument, names); break;
-    case 'ArrayPattern': for (const part of pattern.elements) if (part) bind(part, names); break;
-    case 'ObjectPattern':
-      for (const part of pattern.properties) bind(part.type === 'RestElement' ? part.argument : part.value as Pattern, names);
-  }
-}
-
-function sourceReads(expr: string) {
-  const reads = { data: false, root: false, row: false, writes: false };
-  function visit(node: AnyNode, locals: Set<string>) {
-    switch (node.type) {
-      case 'Identifier':
-        if (locals.has(node.name)) return;
-        if (node.name === 'data' || node.name === 'root') reads[node.name] = true;
-        if (node.name === 'item' || node.name === 'index') reads.row = true;
-        return;
-      case 'ThisExpression': reads.data = reads.root = true; return;
-      case 'MemberExpression':
-        visit(node.object, locals);
-        if (node.computed) visit(node.property, locals);
-        return;
-      case 'Property':
-        if (node.computed) visit(node.key, locals);
-        visit(node.value, locals);
-        return;
-      case 'ArrowFunctionExpression':
-      case 'FunctionExpression':
-      case 'FunctionDeclaration':
-        locals = new Set(locals);
-        if (node.id) bind(node.id, locals);
-        for (const param of node.params) bind(param, locals);
-        break;
-      case 'BlockStatement':
-        locals = new Set(locals);
-        for (const stmt of node.body) {
-          if (stmt.type === 'VariableDeclaration') for (const decl of stmt.declarations) bind(decl.id, locals);
-          if (stmt.type === 'FunctionDeclaration' && stmt.id) bind(stmt.id, locals);
-        }
-        break;
-      case 'CatchClause':
-        locals = new Set(locals);
-        if (node.param) bind(node.param, locals);
-        break;
-      case 'AssignmentExpression':
-      case 'UpdateExpression': reads.writes = true; break;
-    }
-    for (const value of Object.values(node)) {
-      for (const child of Array.isArray(value) ? value : [value]) {
-        if (child && typeof child.type === 'string') visit(child, locals);
-      }
-    }
-  }
-  try {
-    visit(parse(`(${expr})`, { ecmaVersion: 'latest' }), new Set());
-    return reads;
-  } catch {
-    return { data: true, root: true, row: false, writes: true };
-  }
-}
-
-/** Only the input expression is evaluated. Filter arguments are literal text. */
-export function referencesRow(template: string): boolean {
-  for (const { expr } of expressions(template)) {
-    if (sourceReads(splitTopLevel(expr, '|')[0]).row) return true;
-  }
-  return false;
 }
 
 const MAX_VM_CACHE_SIZE = 256;

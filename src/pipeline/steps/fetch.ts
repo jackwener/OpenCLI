@@ -8,7 +8,7 @@ import { ArgumentError, CliError, getErrorMessage } from '../../errors.js';
 import { log } from '../../logger.js';
 import { evaluateOnce } from '../../browser/utils.js';
 import type { IPage } from '../../types.js';
-import { referencesRow, render, type RenderContext } from '../template.js';
+import { prepareTemplate, render, type RenderContext } from '../template.js';
 
 import { isRecord, mapConcurrent } from '../../utils.js';
 
@@ -34,7 +34,7 @@ function renderBody(value: unknown, ctx: RenderContext, ancestors = new Set<obje
 }
 
 function prepareRequest(
-  urlTemplate: string, method: string, params: Record<string, unknown>, ctx: RenderContext,
+  urlTemplate: ReturnType<typeof prepareTemplate>, method: string, params: Record<string, unknown>, ctx: RenderContext,
 ): FetchRequest {
   const queryParams = isRecord(params.params) ? params.params : {};
   const headers = isRecord(params.headers) ? params.headers : {};
@@ -43,7 +43,8 @@ function prepareRequest(
   const renderedHeaders: Record<string, string> = {};
   for (const [k, v] of Object.entries(headers)) renderedHeaders[k] = String(render(v, ctx));
 
-  let url = String(render(urlTemplate, ctx));
+  let url = String(urlTemplate.render(ctx));
+  if (!url.trim()) throw new ArgumentError('Fetch requires a non-empty URL.');
   if (Object.keys(renderedParams).length > 0) {
     const qs = new URLSearchParams(renderedParams).toString();
     const fragmentAt = url.indexOf('#');
@@ -156,7 +157,7 @@ export async function stepFetch(page: IPage | null, params: unknown, data: unkno
   const paramObject = isRecord(params) ? params : {};
   const urlOrObj = typeof params === 'string' ? params : (paramObject.url ?? '');
   const method = typeof paramObject.method === 'string' ? paramObject.method.toUpperCase() : 'GET';
-  const urlTemplate = String(urlOrObj);
+  const urlTemplate = prepareTemplate(String(urlOrObj), 'Fetch URL');
   if ('body' in paramObject && (method === 'GET' || method === 'HEAD')) {
     throw new ArgumentError(`Fetch body is not supported for ${method}. Set method to POST, PUT, PATCH, or DELETE.`);
   }
@@ -177,7 +178,7 @@ export async function stepFetch(page: IPage | null, params: unknown, data: unkno
   }
 
   // Explicit batching also supports fixed endpoints with per-item JSON bodies.
-  if (Array.isArray(data) && (paramObject.forEach ?? referencesRow(urlTemplate))) {
+  if (Array.isArray(data) && (paramObject.forEach ?? urlTemplate.referencesRow())) {
     const concurrency = paramObject.concurrency === undefined ? 5 : paramObject.concurrency;
     if (typeof concurrency !== 'number' || !Number.isInteger(concurrency) || concurrency < 1) {
       throw new ArgumentError(`Concurrency limit must be a positive integer. Received: "${String(concurrency)}"`);

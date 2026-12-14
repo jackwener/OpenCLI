@@ -153,6 +153,38 @@ describe('stepFetch', () => {
     expect(result).toEqual(expected.length === 1 ? 'ok' : ['ok', 'ok']);
   });
 
+  it.each([
+    ['item.0', ['a', 'b']],
+    ['item.0 | upper', ['A', 'B']],
+    ['this.item[0]', ['a', 'b']],
+    ['(() => this["index"])()', ['0', '1']],
+    ['(() => { for (const item of ["fixed"]) return item; })()', ['fixed']],
+    ['(() => { for (let index = 0; index < 1; index++) return index; })()', ['0']],
+    ['(() => { if (true) { var item = "fixed"; } return item; })()', ['fixed']],
+    ['(class { static item = "fixed" }).item', ['fixed']],
+    ['({ index: 1, get value() { return this.index; } }).value', ['1']],
+    ['(() => { for (const item of ["fixed"]) {} return item[0]; })()', ['a', 'b']],
+    ['(() => { for (const item of [args.item]) return item + index; })()', ['fixed0', 'fixed1']],
+  ] as const)('sends exactly the planned POST requests for %s', async (expr, expected) => {
+    const request = vi.fn(async (_url: string) => ({ ok: true, json: async () => 'ok' }));
+    vi.stubGlobal('fetch', request);
+    await stepFetch(null, { method: 'POST', url: 'https://example.com/${{ ' + expr + ' }}' },
+      [['a'], ['b']], { item: 'fixed' });
+    expect(request.mock.calls.map(([url]) => new URL(url).pathname.slice(1))).toEqual(expected);
+  });
+
+  it.each(['node', 'browser'])('rejects an unresolved batch URL before any %s write', async transport => {
+    const send = vi.fn(async () => ({ ok: true, json: async () => 'ok' }));
+    vi.stubGlobal('fetch', send);
+    const evaluateOnce = vi.fn(async () => []);
+    const page = transport === 'browser' ? { evaluateOnce } as unknown as IPage : null;
+    const step = stepFetch(page, { method: 'POST', url: 'https://example.com/${{ item.id }}/submit' },
+      [{ id: 'ready' }, {}], {});
+    await expect(step).rejects.toMatchObject({ code: 'ARGUMENT' });
+    expect(send).not.toHaveBeenCalled();
+    expect(evaluateOnce).not.toHaveBeenCalled();
+  });
+
   it('returns per-item HTTP errors for batch fetches without a browser session', async () => {
     const jsonMock = vi.fn().mockResolvedValue({ error: 'upstream unavailable' });
     const fetchMock = vi.fn().mockResolvedValue({

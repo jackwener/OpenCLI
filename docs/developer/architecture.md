@@ -67,10 +67,10 @@ target. A new find allocates distinct references and a stale action asks for a r
 ### Pipeline Engine
 
 - `src/pipeline/executor.ts` — pipeline execution
-- `src/pipeline/template.ts` — one expression scanner serves rendering and implicit batch detection. Delimiters inside strings, regexes, comments or nested objects belong to the expression. A single expression retains its native type.
+- `src/pipeline/expression.ts` analyzes delimiters and lexical bindings. `src/pipeline/template.ts` prepares a single set of expressions for rendering and implicit batch detection. Delimiters inside strings, regexes, comments or nested objects belong to the expression. A single expression retains its native type.
 - `src/pipeline/steps/transform.ts` — map prepares templates once per column. Only evaluated values are row-specific. Sort keeps numeric keys separate from natural string ordering.
 - `src/pipeline/steps/` — concrete steps such as:
-  - `fetch` — each request has a deadline through body consumption (30 seconds in Node, 15 in the browser). An explicit step `timeout` in seconds overrides that request deadline within the outer command budget. Implicit batches use free row references in the URL. Both transports validate JSON bodies before dispatch and keep HTTP failures separate from successful JSON payloads.
+  - `fetch` — each request has a deadline through body consumption (30 seconds in Node, 15 in the browser). An explicit step `timeout` in seconds overrides that request deadline within the outer command budget. Implicit batches use free row references in the URL, including dotted array indices such as `item.0`. Locally bound variables and literal property names do not trigger additional requests. Use `forEach` for explicit cardinality. Both transports check all URL template values and JSON bodies before dispatch and keep HTTP failures separate from successful JSON payloads.
   - `download` — HTTP timeouts apply while waiting for headers and between chunks. The pipeline accepts seconds and passes milliseconds to `httpDownload`. Each redirect starts a new request. Direct HTTP media downloads can supply `allowHttpUrl` to check every destination before dispatch, including redirect targets.
     Browser cookies stay structured until the transport filters them by host, path, HTTPS and expiry. Origin changes permanently drop credentials for that redirect chain. Each yt-dlp process gets only its target's cookies in a private temporary directory, with no automatic browser profile import.
   - `browser`
