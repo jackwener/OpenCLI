@@ -15,7 +15,8 @@ import { buildEvaluateExpression, isUnsupportedBrowserAction } from './utils.js'
 import { saveBase64ToFile } from '../utils.js';
 import { generateStealthJs } from './stealth.js';
 import { waitForDomStableJs } from './dom-helpers.js';
-import { CDPBasePage } from './base-page.js';
+import { CDPBasePage, runResolve } from './base-page.js';
+import { clickResolvedJs } from './target-resolver.js';
 import { classifyBrowserError } from './errors.js';
 import { CommandExecutionError } from '../errors.js';
 import { log } from '../logger.js';
@@ -431,35 +432,15 @@ export class Page extends CDPBasePage {
   /** Precise click using DOM.getContentQuads/getBoxModel for inline elements */
   async clickWithQuads(ref: string): Promise<void> {
     await this.assertNativeInputVisible();
-    const safeRef = JSON.stringify(ref);
-    const cssSelector = `[data-opencli-ref="${ref.replace(/"/g, '\\"')}"]`;
-
-    // Scroll element into view first
-    await this.evaluateOnce(`
-      (() => {
-        const el = document.querySelector('[data-opencli-ref="' + ${safeRef} + '"]');
-        if (el) el.scrollIntoView({ behavior: 'instant', block: 'center' });
-        return !!el;
-      })()
-    `);
-
-    const point = await this.elementCenter(cssSelector).catch(() => null);
+    await runResolve(this, ref);
+    await this.evaluateOnce(`window.__resolved.scrollIntoView({ behavior: 'instant', block: 'center' })`);
+    const point = await this.elementCenter().catch(() => null);
     if (point && await this.tryNativeClick(point.x, point.y)) return;
-
-    await this.evaluateOnce(`
-      (() => {
-        const el = document.querySelector('[data-opencli-ref="' + ${safeRef} + '"]');
-        if (!el) throw new Error('Element not found: ' + ${safeRef});
-        el.click();
-        return 'clicked';
-      })()
-    `);
+    await this.evaluateOnce(clickResolvedJs({ skipScroll: true }));
   }
 
-  private async elementCenter(selector: string): Promise<{ x: number; y: number } | null> {
-    const { root } = await this.cdp('DOM.getDocument', {}) as { root: { nodeId: number } };
-    const { nodeIds } = await this.cdp('DOM.querySelectorAll', { nodeId: root.nodeId, selector }) as { nodeIds: number[] };
-    const nodeId = nodeIds?.[0];
+  private async elementCenter(): Promise<{ x: number; y: number } | null> {
+    const nodeId = await this.resolvedNodeId();
     if (!nodeId) return null;
     const quads = await this.cdp('DOM.getContentQuads', { nodeId }).catch(() => null) as { quads?: unknown[] } | null;
     const center = this.quadCenter(quads?.quads?.[0]);

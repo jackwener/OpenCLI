@@ -176,11 +176,11 @@ describe('BasePage native input routing', () => {
     page.cdp = vi.fn()
       .mockResolvedValueOnce({})
       .mockResolvedValueOnce({ root: { nodeId: 1 } })
-      .mockResolvedValueOnce({ nodeId: 7 })
+      .mockResolvedValueOnce({ nodeIds: [7] })
       .mockResolvedValueOnce({})
       .mockResolvedValueOnce({})
       .mockResolvedValueOnce({ root: { nodeId: 1 } })
-      .mockResolvedValueOnce({ nodeId: 7 })
+      .mockResolvedValueOnce({ nodeIds: [7] })
       .mockResolvedValueOnce({});
     page.results = [resolveOk, { ok: true, mode: 'input' }];
     page.withArgsResults = [{ ok: true }, undefined, { ok: true }, undefined];
@@ -300,7 +300,7 @@ describe('BasePage native input routing', () => {
     page.cdp = vi.fn()
       .mockResolvedValueOnce({})
       .mockResolvedValueOnce({ root: { nodeId: 1 } })
-      .mockResolvedValueOnce({ nodeId: 9 })
+      .mockResolvedValueOnce({ nodeIds: [9] })
       .mockResolvedValueOnce({});
     page.results = [resolveOk, { x: 50, y: 100, w: 200, h: 32, visible: true, hit: 'target' }];
     page.withArgsResults = [{ ok: true, multiple: false, accept: 'application/pdf' }, undefined];
@@ -674,7 +674,7 @@ describe('BasePage native input routing', () => {
     const page = new ActionPage();
     page.cdp = vi.fn(async (method: string) => {
       if (method === 'DOM.getDocument') return { root: { nodeId: 1 } };
-      if (method === 'DOM.querySelector') return { nodeId: 9 };
+      if (method === 'DOM.querySelectorAll') return { nodeIds: [9] };
       return {};
     });
     page.results = [resolveOk, true];
@@ -689,7 +689,7 @@ describe('BasePage native input routing', () => {
     const page = new ActionPage();
     page.cdp = vi.fn(async (method: string) => {
       if (method === 'DOM.getDocument') return { root: { nodeId: 1 } };
-      if (method === 'DOM.querySelector') return { nodeId: 9 };
+      if (method === 'DOM.querySelectorAll') return { nodeIds: [9] };
       return {};
     });
     page.results = [resolveOk, false, true];

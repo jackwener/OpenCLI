@@ -147,6 +147,60 @@ describe('rendered browser text', () => {
   });
 });
 
+describe('shared reference identity', () => {
+  it.each([
+    ['CSS', buildFindJs('button')],
+    ['semantic', buildSemanticFindJs({ role: 'button' })],
+  ])('%s find gives copied and stale elements distinct actionable refs', (_name, script) => {
+    const { window } = page('<button id="save">Save</button><button id="cancel">Cancel</button>');
+    window.eval(script);
+    const [save, cancel] = window.document.querySelectorAll('button');
+    const copy = save.cloneNode(true) as HTMLElement;
+    copy.id = 'copy';
+    window.document.body.prepend(copy);
+    cancel.id = 'confirm';
+    const result = window.eval(script) as FindResult;
+    const refs = result.entries.map(entry => String(entry.ref));
+    expect(new Set(refs).size).toBe(3);
+    expect(refs).not.toContain('2');
+    for (const [i, node] of [copy, save, cancel].entries()) {
+      expect(window.eval(resolveTargetJs(refs[i]))).toMatchObject({ ok: true });
+      expect(window.__resolved).toBe(node);
+    }
+  });
+
+  it.each(['data-opencli-ref', 'data-ref'])('rejects duplicate %s before resolving a target', attr => {
+    const { window } = page(`<button ${attr}="1">Delete</button><button ${attr}="1">Delete</button>`);
+    window.eval(resolveTargetJs('button', { nth: 1 }));
+    expect(window.eval(resolveTargetJs('1'))).toMatchObject({ ok: false, code: 'stale_ref' });
+    expect(window.__resolved).toBeFalsy();
+  });
+
+  it('reserves legacy annotation numbers when allocating new refs', () => {
+    const { window } = page('<button data-ref="1">Existing</button><button id="other">New</button>');
+    const result = window.eval(buildFindJs('#other')) as FindResult;
+    expect(result.entries[0].ref).not.toBe(1);
+    expect(window.eval(resolveTargetJs('1'))).toMatchObject({ ok: true });
+    expect(window.__resolved).toBe(window.document.querySelector('[data-ref]'));
+  });
+
+  it('refuses ambiguous recovery even for a duplicated DOM id', () => {
+    const { window } = page('<button id="save">Save</button>');
+    window.eval(buildFindJs('button'));
+    window.document.body.innerHTML = '<button id="save">A</button><button id="save">B</button>';
+    expect(window.eval(resolveTargetJs('1'))).toMatchObject({ ok: false });
+  });
+
+  it('uses rendered visibility for CSS and semantic matches under a hidden ancestor', () => {
+    const { window } = page('<div style="opacity:0"><button>Button</button></div>');
+    const button = window.document.querySelector('button')!;
+    button.getBoundingClientRect = () => new window.DOMRect(10, 10, 100, 30);
+    for (const script of [buildFindJs('button'), buildSemanticFindJs({ role: 'button' })]) {
+      expect((window.eval(script) as FindResult).entries[0].visible).toBe(false);
+    }
+  });
+});
+
 describe('CSS find and target resolution', () => {
   it('limits results, truncates text, filters attributes and allocates noncolliding refs', () => {
     const dom = page('<button data-opencli-ref="7">Old</button><button class="btn" id="save" style="color:red" onclick="x()">Save now</button><button class="btn">Cancel</button>');

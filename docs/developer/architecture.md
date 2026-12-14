@@ -59,6 +59,9 @@ sensitive data in scripts and hidden nodes. Rendered text can still contain
 personal information visible on the page. Default previews omit hidden field values
 and mask or omit passwords. A fresh annotated DOM snapshot replaces its previous
 references, and interactive tables follow the same walk as other controls.
+Snapshots, CSS find, semantic find and action resolution share a DOM fingerprint
+that stays independent of the preview. Copied annotations cannot identify a unique
+target. A new find allocates distinct references and a stale action asks for a refresh.
 
 ### Pipeline Engine
 

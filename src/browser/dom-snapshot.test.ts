@@ -41,6 +41,14 @@ describe('scroll and form scripts', () => {
     expect(() => dom.window.eval(scrollToRefJs('missing'))).toThrow('Element not found');
   });
 
+  it('never scrolls the first element of a copied ref', () => {
+    const { window } = page('<button data-opencli-ref="7">A</button><button data-opencli-ref="7">B</button>');
+    const scroll = vi.fn();
+    window.HTMLElement.prototype.scrollIntoView = scroll;
+    expect(() => window.eval(scrollToRefJs('7'))).toThrow();
+    expect(scroll).not.toHaveBeenCalled();
+  });
+
   it('extracts labeled form and orphan fields while masking passwords', () => {
     const dom = page(`<form id="login">
       <label for="user">User</label><input id="user" value="Alice" data-opencli-ref="3" required>
@@ -140,6 +148,14 @@ describe('interactive tables', () => {
     const matches = window.document.querySelectorAll('[data-opencli-ref="1"]');
     expect(Array.from(matches, node => node.id)).toEqual(['live']);
     expect(window.__opencli_ref_identity['1'].id).toBe('live');
+  });
+
+  it('records the same identity for a collapsed interactive SVG as other controls', () => {
+    const { window } = page('<svg role="button" id="chart" aria-label="Expand chart"><title>Chart</title></svg>');
+    window.eval(generateSnapshotJs({ paintOrderCheck: false }));
+    const ref = window.document.querySelector('svg')!.getAttribute('data-opencli-ref');
+    expect(ref).toBe('1');
+    expect(window.__opencli_ref_identity[ref!]).toMatchObject({ tag: 'svg', id: 'chart', ariaLabel: 'Expand chart' });
   });
 
   it('keeps static tables compact and single-row controls addressable', () => {

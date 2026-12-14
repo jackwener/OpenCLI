@@ -126,7 +126,7 @@ interface CdpFrameTreeNode {
  * Single helper so click/typeText/scrollTo share one resolution pathway,
  * which is what the selector-first contract promises agents.
  */
-async function runResolve(
+export async function runResolve(
   page: { evaluate(js: string): Promise<unknown> },
   ref: string,
   opts: ResolveOptions = {},
@@ -477,16 +477,22 @@ export abstract class BasePage implements IPage {
     }
   }
 
-  /**
-   * Run a DOM-domain CDP command against `window.__resolved`.
-   *
-   * CDP DOM.focus / DOM.scrollIntoViewIfNeeded need a nodeId, while our
-   * resolver stores the live Element in page JS. Bridge the two worlds with a
-   * short-lived marker attribute, then query it through CDP.
-   */
   protected async tryCdpOnResolvedElement(method: 'DOM.focus' | 'DOM.scrollIntoViewIfNeeded'): Promise<boolean> {
     const cdp = (this as IPage).cdp;
-    if (typeof cdp !== 'function') return false;
+    const nodeId = await this.resolvedNodeId();
+    if (!cdp || !nodeId) return false;
+    try {
+      await cdp.call(this, method, { nodeId });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** Focus, scroll and geometry must address the same verified element. */
+  protected async resolvedNodeId(): Promise<number | null> {
+    const cdp = (this as IPage).cdp;
+    if (typeof cdp !== 'function') return null;
 
     const markerAttr = 'data-opencli-cdp-target';
     const markerValue = `${Date.now().toString(36)}-${++this._cdpTargetMarkerSeq}`;
@@ -505,24 +511,21 @@ export abstract class BasePage implements IPage {
         })()
       `, { markerAttr, markerValue }) as { ok?: boolean } | null;
       marked = marker?.ok === true;
-      if (!marked) return false;
+      if (!marked) return null;
 
       await cdp.call(this, 'DOM.enable', {}).catch(() => undefined);
       const doc = await cdp.call(this, 'DOM.getDocument', {}) as { root?: { nodeId?: unknown } } | null;
       const rootNodeId = doc?.root?.nodeId;
-      if (typeof rootNodeId !== 'number') return false;
+      if (typeof rootNodeId !== 'number') return null;
 
-      const query = await cdp.call(this, 'DOM.querySelector', {
+      const query = await cdp.call(this, 'DOM.querySelectorAll', {
         nodeId: rootNodeId,
         selector,
-      }) as { nodeId?: unknown } | null;
-      const nodeId = query?.nodeId;
-      if (typeof nodeId !== 'number' || nodeId <= 0) return false;
-
-      await cdp.call(this, method, { nodeId });
-      return true;
+      }) as { nodeIds?: number[] } | null;
+      const ids = query?.nodeIds;
+      return ids?.length === 1 && Number.isInteger(ids[0]) && ids[0] > 0 ? ids[0] : null;
     } catch {
-      return false;
+      return null;
     } finally {
       if (marked) {
         await this.evaluateWithArgs(`
