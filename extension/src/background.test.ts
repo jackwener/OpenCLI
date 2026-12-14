@@ -812,11 +812,11 @@ describe('background tab isolation', () => {
 
   it('marks the last interactive placeholder and recovers it after worker reload', async () => {
     const { chrome, tabs, groups } = createChromeMock();
-    tabs.push({ id: 70, windowId: 7, url: 'https://automation.example', active: true, status: 'complete', groupId: 400 });
-    groups.push({ id: 400, windowId: 7, title: 'OpenCLI Browser', color: 'orange', collapsed: false });
+    tabs.push({ id: 70, windowId: 7, url: 'https://automation.example', active: true, status: 'complete', groupId: -1 });
     vi.stubGlobal('chrome', chrome);
     let mod = await import('./background');
     await mod.__test__.reconcileTargetLeaseRegistry();
+    await mod.__test__.ensureOwnedContainerGroup('interactive', 7, [70]);
     mod.__test__.setSession(browserKey('owned'), { windowId: 7, owned: true, preferredTabId: 70 });
     await mod.__test__.handleCommand({ id: 'close', action: 'close-window', session: 'owned', surface: 'browser' });
     expect(tabs.find(tab => tab.id === 70)?.url).toMatch(/^chrome-extension:\/\/opencli\/idle.html#/);
@@ -1021,41 +1021,19 @@ describe('background tab isolation', () => {
     expect(chrome.windows.create).not.toHaveBeenCalled();
   });
 
-  it('propagates untitled owned group scan errors before creating a replacement window', async () => {
-    const { chrome } = createChromeMock();
+  it('never enumerates unrelated groups to infer ownership from an active tab', async () => {
+    const { chrome, tabs, groups } = createChromeMock();
     vi.stubGlobal('chrome', chrome);
-    await chrome.storage.session.set({
-      opencli_target_lease_registry_v2: {
-        version: 2,
-        contextId: 'user-default',
-        ownedContainers: {
-          interactive: { windowId: null, groupIds: [] },
-          automation: { windowId: null },
-        },
-        leases: {
-          [browserKey('scan-error')]: {
-            windowId: 1,
-            owned: true,
-            preferredTabId: 1,
-            contextId: 'user-default',
-            ownership: 'owned',
-            lifecycle: 'ephemeral',
-            windowRole: 'interactive',
-            idleDeadlineAt: Date.now() + 30_000,
-            updatedAt: Date.now(),
-          },
-        },
-      },
-    });
-
     const mod = await import('./background');
     await mod.__test__.reconcileTargetLeaseRegistry();
-    chrome.tabGroups.query.mockRejectedValueOnce(new Error('permission denied'));
-
-    await expect(mod.__test__.ensureOwnedContainerGroup('interactive', null, []))
-      .rejects.toThrow('permission denied');
-
-    expect(chrome.windows.create).not.toHaveBeenCalled();
+    mod.__test__.setSession(browserKey('moved'), { windowId: 1, owned: true, preferredTabId: 1 });
+    tabs[0].groupId = 77;
+    groups.push({ id: 77, windowId: 1, title: 'Private', collapsed: false });
+    chrome.tabGroups.query.mockClear().mockRejectedValue(new Error('group enumeration unavailable'));
+    await expect(mod.__test__.ensureOwnedContainerGroup('interactive', null, [])).resolves.toBeNull();
+    expect(chrome.tabGroups.query).not.toHaveBeenCalled();
+    expect(chrome.tabGroups.update).not.toHaveBeenCalled();
+    expect(groups[0].title).toBe('Private');
   });
 
   it('propagates owned tab inspection errors instead of completing group recovery', async () => {
@@ -1697,12 +1675,12 @@ describe('background tab isolation', () => {
   });
 
   it.each(['storage', 'update', 'ungroup'])('does not delete the final tab when %s fails during release', async stage => {
-    const { chrome, tabs, groups } = createChromeMock();
+    const { chrome, tabs } = createChromeMock();
     vi.stubGlobal('chrome', chrome);
     const mod = await import('./background');
     await mod.__test__.reconcileTargetLeaseRegistry();
-    tabs.push({ id: 70, windowId: 7, groupId: 400, url: 'https://work.example', active: true, status: 'complete' });
-    groups.push({ id: 400, windowId: 7, title: 'OpenCLI Browser', collapsed: false });
+    tabs.push({ id: 70, windowId: 7, groupId: -1, url: 'https://work.example', active: true, status: 'complete' });
+    await mod.__test__.ensureOwnedContainerGroup('interactive', 7, [70]);
     mod.__test__.setSession(browserKey('owner'), { windowId: 7, owned: true, preferredTabId: 70 });
     const method = stage === 'storage' ? chrome.storage.local.set : stage === 'update' ? chrome.tabs.update : chrome.tabs.ungroup;
     method.mockRejectedValueOnce(new Error('temporary interruption'));
@@ -1712,7 +1690,7 @@ describe('background tab isolation', () => {
     expect(mod.__test__.getSession(browserKey('owner'))).toBeNull();
   });
 
-  it.each(['bound', 'moved', 'navigating'])('leaves a %s tab alone during ordinary release', async kind => {
+  it.each(['bound', 'moved', 'regrouped', 'navigating'])('leaves a %s tab alone during ordinary release', async kind => {
     const { chrome, tabs } = createChromeMock();
     vi.stubGlobal('chrome', chrome);
     const mod = await import('./background');
@@ -1720,6 +1698,7 @@ describe('background tab isolation', () => {
     mod.__test__.setSession(browserKey('owner'), { windowId: 1, owned: true, preferredTabId: 1 });
     if (kind === 'bound') mod.__test__.setSession(browserKey('borrower'), { windowId: 1, owned: false, preferredTabId: 1 });
     if (kind === 'moved') tabs[0].windowId = 2;
+    if (kind === 'regrouped') tabs[0].groupId = 99;
     if (kind === 'navigating') Object.assign(tabs[0], { pendingUrl: 'https://next.example' });
     const result = await mod.__test__.handleCommand({ id: 'release', action: 'close-window', session: 'owner' });
     expect(result.ok).toBe(true);
@@ -1762,6 +1741,34 @@ describe('background tab isolation', () => {
     await mod.__test__.handleCommand({ id: 'close-first', action: 'close-window', session: 'first', surface: 'adapter' });
     expect(chrome.tabs.update).toHaveBeenCalledWith(1, { url: 'about:blank' });
     expect(chrome.windows.remove).not.toHaveBeenCalled();
+  });
+
+  it.each(['another window', 'a user group', 'a pending navigation'])('rechecks placement before explicit cleanup after %s', async destination => {
+    const { chrome, tabs } = createChromeMock();
+    vi.stubGlobal('chrome', chrome);
+    const mod = await import('./background');
+    const tabId = await mod.__test__.resolveTabId(undefined, browserKey('moved'));
+    const tab = tabs.find(row => row.id === tabId)!;
+    if (destination === 'a user group') tab.groupId = 88;
+    if (destination === 'another window') tab.windowId = 2;
+    if (destination === 'a pending navigation') Object.assign(tab, { pendingUrl: 'https://next.example' });
+    const result = await mod.__test__.handleCommand({ id: 'cleanup', action: 'close-owned-tab', session: 'moved' });
+    expect(result).toMatchObject({ ok: false });
+    expect(chrome.tabs.ungroup).not.toHaveBeenCalled();
+    expect(chrome.tabs.remove).not.toHaveBeenCalled();
+  });
+
+  it('does not follow a moved lease into a user window when creating a new tab', async () => {
+    const { chrome, tabs } = createChromeMock();
+    vi.stubGlobal('chrome', chrome);
+    const mod = await import('./background');
+    const key = browserKey('moved');
+    const tabId = await mod.__test__.resolveTabId(undefined, key);
+    Object.assign(tabs.find(tab => tab.id === tabId)!, { windowId: 2, groupId: -1 });
+    const result = await mod.__test__.handleTabs({ id: 'new', action: 'tabs', op: 'new', session: 'moved' }, key);
+    expect(result.ok).toBe(true);
+    expect(chrome.tabs.create).not.toHaveBeenCalledWith(expect.objectContaining({ windowId: 2 }));
+    expect(tabs.find(tab => tab.id === tabId)).toMatchObject({ windowId: 2, groupId: -1 });
   });
 
   it('opts into closing only the owned tab, preserving user pages and other sessions', async () => {
@@ -2021,9 +2028,15 @@ describe('background tab isolation', () => {
       },
     });
 
+    chrome.storage.session.set.mockClear();
     const mod = await import('./background');
     await mod.__test__.reconcileTargetLeaseRegistry();
 
+    expect(chrome.storage.session.set).toHaveBeenCalled();
+    for (const [items] of chrome.storage.session.set.mock.calls) {
+      const saved = items.opencli_target_lease_registry_v2 as { leases: Record<string, unknown> };
+      expect(Object.keys(saved.leases).sort()).toEqual([adapterKey('twitter'), browserKey('default')].sort());
+    }
     expect(mod.__test__.getSession(adapterKey('twitter'))).toEqual(expect.objectContaining({
       owned: true,
       ownership: 'owned',
@@ -3289,6 +3302,56 @@ describe('background tab isolation', () => {
     await mod.__test__.reconcileTargetLeaseRegistry();
     expect(chrome.tabs.move).not.toHaveBeenCalled();
     expect(tabs.find(tab => tab.id === 700)).toMatchObject({ windowId: 7, groupId: 70 });
+  });
+
+  it.each(['another window', 'a user group', 'an untitled group'])('does not reclaim an expired tab moved into %s before worker restart', async destination => {
+    const { chrome, tabs, groups } = createChromeMock();
+    vi.stubGlobal('chrome', chrome);
+    if (destination === 'another window') tabs[0].windowId = 2;
+    else {
+      tabs[0].groupId = 81;
+      groups.push({ id: 81, windowId: 1, title: destination === 'a user group' ? 'Planning' : '', collapsed: false });
+    }
+    const original = structuredClone({ tabs, groups });
+    await chrome.storage.session.set({
+      [REGISTRY_KEY]: {
+        version: 2, contextId: 'user-default',
+        ownedContainers: { interactive: { windowId: 1, groupIds: [] }, automation: { windowId: null } },
+        leases: {
+          [browserKey('owner')]: { windowId: 1, preferredTabId: 1, contextId: 'user-default', updatedAt: Date.now(),
+            surface: 'browser', session: 'owner', kind: 'owned', owned: true, idleDeadlineAt: Date.now() - 1 },
+        },
+      },
+    });
+    const mod = await import('./background');
+    await mod.__test__.reconcileTargetLeaseRegistry();
+    expect(mod.__test__.getSession(browserKey('owner'))).toBeNull();
+    expect({ tabs, groups }).toEqual(original);
+    expect(chrome.tabs.group).not.toHaveBeenCalled();
+    expect(chrome.tabs.remove).not.toHaveBeenCalled();
+    expect(mod.__test__.getInteractiveContainer().groupIds).toEqual([]);
+  });
+
+  it('restores a shared tab without grouping it before the borrower is known', async () => {
+    const { chrome } = createChromeMock();
+    vi.stubGlobal('chrome', chrome);
+    const tab = { windowId: 1, preferredTabId: 1, contextId: 'user-default', updatedAt: Date.now(), surface: 'browser' };
+    await chrome.storage.session.set({
+      [REGISTRY_KEY]: {
+        version: 2, contextId: 'user-default',
+        ownedContainers: { interactive: { windowId: 1, groupIds: [] }, automation: { windowId: null } },
+        leases: {
+          [browserKey('owner')]: { ...tab, session: 'owner', kind: 'owned', owned: true, idleDeadlineAt: Date.now() - 1 },
+          [browserKey('bound')]: { ...tab, session: 'bound', kind: 'bound', owned: false, idleDeadlineAt: 0,
+            bindIdentity: { tabId: 1, origin: 'https://automation.example' } },
+        },
+      },
+    });
+    const mod = await import('./background');
+    await mod.__test__.reconcileTargetLeaseRegistry();
+    expect(mod.__test__.getSession(browserKey('bound'))?.preferredTabId).toBe(1);
+    expect(chrome.tabs.group).not.toHaveBeenCalled();
+    expect(chrome.tabs.update).not.toHaveBeenCalled();
   });
 
   it('restores borrowers before expiring a shared owner from the registry', async () => {
