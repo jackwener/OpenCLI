@@ -34,6 +34,7 @@ opencli CLI
 
 ### Discovery, Registry, Execution
 
+- `src/build-manifest.ts` — each import uses the same private registration scope as local adapters. Explicit command exports identify the owning module, including when another import has already populated the ESM cache. Keep shared clients free of command registration.
 - `src/discovery.ts` — discovers built-in adapters, generated adapters, plugins, and manifests
 - `src/registry.ts` — central command registry
 - `src/registry-api.ts` — adapter-facing registration helpers

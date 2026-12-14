@@ -22099,8 +22099,8 @@
       "url"
     ],
     "type": "js",
-    "modulePath": "linux-do/categories.js",
-    "sourceFile": "linux-do/categories.js",
+    "modulePath": "linux-do/feed.js",
+    "sourceFile": "linux-do/feed.js",
     "navigateBefore": "https://linux.do"
   },
   {
@@ -22193,6 +22193,7 @@
       "rank",
       "name",
       "slug",
+      "id",
       "count",
       "url"
     ],

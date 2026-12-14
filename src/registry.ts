@@ -167,13 +167,13 @@ export function getRegistry(): Map<string, CliCommand> {
   return globalThis.__opencli_registration_scope__?.getStore() ?? _registry;
 }
 
-// A user module can register several commands and then throw. Never publish a
-// partial revision or overwrite the manifest entries needed for later lookups.
-export async function collectRegistrations(load: () => Promise<unknown>): Promise<Map<string, CliCommand>> {
+// Both manifest compilation and user module loading need the commands
+// registered by one import without publishing side effects to other callers.
+export async function collectRegistrations<T>(load: () => Promise<T>) {
   const scope = globalThis.__opencli_registration_scope__ ??= new AsyncLocalStorage();
   const commands = new Map<string, CliCommand>();
-  await scope.run(commands, load);
-  return commands;
+  const result = await scope.run(commands, load);
+  return { result, commands };
 }
 
 export function fullName(cmd: Pick<BaseCliCommand, 'site' | 'name'>): string {

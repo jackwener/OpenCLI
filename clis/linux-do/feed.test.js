@@ -3,7 +3,8 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AuthRequiredError, CommandExecutionError, LoginWallError } from '@jackwener/opencli/errors';
-import { fetchLinuxDoJson, __test__ } from './feed.js';
+import { __test__ } from './feed.js';
+import { fetchLinuxDoJson } from './client.js';
 describe('linux-do feed metadata resolution', () => {
     afterEach(() => {
         __test__.resetMetadataCaches();
@@ -30,6 +31,13 @@ describe('linux-do feed metadata resolution', () => {
         await expect(fetchLinuxDoJson(page, '/latest.json', { skipNavigate: true }))
             .resolves.toEqual({ topic_list: { topics: [] } });
         expect(page.evaluate.mock.calls[0][0]).toContain('fetchJsonOrLoginWall');
+    });
+
+    it('does not echo page data from an unexpected browser envelope', async () => {
+        const page = { evaluate: async () => ({ kind: 'invalid', body: 'private-page-fixture' }) };
+        const error = await fetchLinuxDoJson(page, '/latest.json', { skipNavigate: true }).catch(e => e);
+        expect(error).toBeInstanceOf(CommandExecutionError);
+        expect(error.message).not.toContain('private-page-fixture');
     });
 
     it('distinguishes login walls, auth responses, rate limits, and bridge failures', async () => {

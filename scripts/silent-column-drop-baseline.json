@@ -532,13 +532,6 @@
     ]
   },
   {
-    "command": "linux-do/tags",
-    "file": "clis/linux-do/tags.js",
-    "missing": [
-      "id"
-    ]
-  },
-  {
     "command": "paperreview/review",
     "file": "clis/paperreview/review.js",
     "missing": [
