@@ -28,6 +28,8 @@
 | `opencli xiaohongshu creator-profile` | Creator account info (followers, growth level) |
 | `opencli xiaohongshu creator-stats` | Creator data overview (views, likes, collects, trends) |
 
+Creator Center links use IDs from the analytics response or the same note card. Text-only rows leave `id` and `url` empty. The summary skips detail requests for those rows and keeps their list metrics. It includes `published_at`, `top_source_pct` and `top_interest_pct` when available.
+
 ## Usage Examples
 
 ```bash

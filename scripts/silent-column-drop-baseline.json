@@ -732,36 +732,6 @@
     ]
   },
   {
-    "command": "xiaohongshu/creator-note-detail",
-    "file": "clis/xiaohongshu/creator-note-detail.js",
-    "missing": [
-      "label"
-    ]
-  },
-  {
-    "command": "xiaohongshu/creator-notes-summary",
-    "file": "clis/xiaohongshu/creator-notes-summary.js",
-    "missing": [
-      "published_at",
-      "top_interest_pct",
-      "top_source_pct"
-    ]
-  },
-  {
-    "command": "xiaohongshu/creator-notes",
-    "file": "clis/xiaohongshu/creator-notes-summary.js",
-    "missing": [
-      "avg_view_time",
-      "published_at",
-      "rise_fans",
-      "shares",
-      "top_interest",
-      "top_interest_pct",
-      "top_source",
-      "top_source_pct"
-    ]
-  },
-  {
     "command": "xueqiu/comments",
     "file": "clis/xueqiu/comments.js",
     "missing": [

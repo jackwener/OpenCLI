@@ -5,10 +5,15 @@ import { fetchCreatorNoteDetailRows, appendAudienceRows, appendTrendRows, parseC
 describe('xiaohongshu creator-note-detail', () => {
     const id = '6954f5e3000000001f0079f9';
     const detail = 'https://creator.xiaohongshu.com/statistics/note-detail';
+    it('keeps a metric in its declared section', () => {
+        const metrics = [{ metric: '观看数', value: '100' }, { metric: '点赞数', value: '3' }];
+        const rows = parseCreatorNoteDetailDomData({ sections: [{ title: '互动数据', metrics }] }, id);
+        expect(rows.filter(row => row.section === '互动数据').map(row => row.metric)).toEqual(['点赞数']);
+    });
     it.each([id, `${detail}?source=dashboard&noteId=${id}`])('uses only the note ID from %s', async input => {
         const page = {
             goto: vi.fn(), wait: vi.fn(),
-            evaluate: async js => js.includes('function observeCreator') ? 'ready' : ({ sections: [{ title: '基础数据', metrics: [{ label: '曝光数', value: '10' }] }] }),
+            evaluate: async js => js.includes('function observeCreator') ? 'ready' : ({ sections: [{ title: '基础数据', metrics: [{ metric: '曝光数', value: '10' }] }] }),
         };
         const rows = await fetchCreatorNoteDetailRows(page, input);
         expect(rows[0]).toMatchObject({ metric: 'note_id', value: id });
@@ -57,7 +62,7 @@ describe('xiaohongshu creator-note-detail', () => {
         });
         const captures = [];
         const page = { goto: vi.fn(), wait: vi.fn(), evaluate: async source => {
-            if (source.includes('.shell-container')) return { sections: [{ title: '基础数据', metrics: [{ label: '曝光数', value: '10' }] }] };
+            if (source.includes('.shell-container')) return { sections: [{ title: '基础数据', metrics: [{ metric: '曝光数', value: '10' }] }] };
             const value = await window.eval(source);
             captures.push(JSON.stringify(value));
             return value;
@@ -142,20 +147,20 @@ describe('xiaohongshu creator-note-detail', () => {
                 {
                     title: '基础数据',
                     metrics: [
-                        { label: '曝光数', value: '898204', extra: '粉丝占比 0.5%' },
-                        { label: '观看数', value: '148284', extra: '粉丝占比 0.6%' },
-                        { label: '封面点击率', value: '17.1%', extra: '粉丝 19.1%' },
-                        { label: '平均观看时长', value: '30.1秒', extra: '粉丝 17.7秒' },
-                        { label: '涨粉数', value: '101', extra: '' },
+                        { metric: '曝光数', value: '898204', extra: '粉丝占比 0.5%' },
+                        { metric: '观看数', value: '148284', extra: '粉丝占比 0.6%' },
+                        { metric: '封面点击率', value: '17.1%', extra: '粉丝 19.1%' },
+                        { metric: '平均观看时长', value: '30.1秒', extra: '粉丝 17.7秒' },
+                        { metric: '涨粉数', value: '101', extra: '' },
                     ],
                 },
                 {
                     title: '互动数据',
                     metrics: [
-                        { label: '点赞数', value: '2280', extra: '粉丝占比 3.6%' },
-                        { label: '评论数', value: '319', extra: '粉丝占比 9.4%' },
-                        { label: '收藏数', value: '466', extra: '粉丝占比 9.4%' },
-                        { label: '分享数', value: '33', extra: '粉丝占比 17.7%' },
+                        { metric: '点赞数', value: '2280', extra: '粉丝占比 3.6%' },
+                        { metric: '评论数', value: '319', extra: '粉丝占比 9.4%' },
+                        { metric: '收藏数', value: '466', extra: '粉丝占比 9.4%' },
+                        { metric: '分享数', value: '33', extra: '粉丝占比 17.7%' },
                     ],
                 },
             ],
@@ -254,7 +259,7 @@ it('stops when the selected Creator Center note changes while waiting', async ()
         goto: vi.fn(),
         wait: () => dom.window.history.replaceState({}, '', '?noteId=bbbbbbbbbbbbbbbbbbbbbbbb'),
         evaluate: async source => source.includes('.shell-container')
-            ? { sections: [{ title: '基础数据', metrics: [{ label: '曝光数', value: '10' }] }] }
+            ? { sections: [{ title: '基础数据', metrics: [{ metric: '曝光数', value: '10' }] }] }
             : dom.window.eval(source),
     };
     try {
