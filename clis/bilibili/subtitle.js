@@ -34,7 +34,11 @@ cli({
             throw new CommandExecutionError(`获取视频信息失败: ${view?.message ?? 'unknown'} (${view?.code})`);
         }
         // --page 给定时用该集 cid（selectVideoPart 越界抛错）；缺省取整集默认 cid（P1，旧行为）。
-        const cid = selectedPage != null ? selectVideoPart(view?.data, selectedPage).cid : view?.data?.cid;
+        const video = view.data;
+        const part = selectedPage != null
+            ? selectVideoPart(video, selectedPage)
+            : (Array.isArray(video?.pages) ? video.pages.find(p => String(p?.cid) === String(video.cid)) : undefined);
+        const cid = selectedPage != null ? part.cid : video?.cid;
         if (!cid) {
             throw new CommandExecutionError(`无法从 view API 拿到 cid (bvid=${bvid})`);
         }
@@ -54,6 +58,11 @@ cli({
         }
         if (payload.code !== 0) {
             throw new CommandExecutionError(`获取视频播放信息失败: ${payload.message} (${payload.code})`);
+        }
+        const player = payload.data;
+        if ((player?.bvid != null && player.bvid !== bvid) ||
+            (player?.cid != null && String(player.cid) !== String(cid))) {
+            throw new CommandExecutionError('播放器返回的 BV 号或分P cid 与请求不匹配，请重试。');
         }
         const needLoginSubtitle = payload.data?.need_login_subtitle === true;
         const subtitles = payload.data?.subtitle?.subtitles;
@@ -127,12 +136,19 @@ cli({
         const aiType = target.ai_type;
         const trackType = /^ai-/i.test(language) || (typeof aiType === 'number' && aiType > 0)
             ? 'ai' : aiType === 0 ? 'cc' : 'unknown';
+        // A valid CDN response can still contain another video's cues. Allow timing
+        // drift and silent endings. The view duration can span multiple parts.
+        const duration = Number(part?.duration ?? video?.duration);
+        const drift = Math.max(10, duration * 0.05);
         // 5. 数据映射
         return finalItems.map((item, idx) => {
             const from = Number(item?.from);
             const to = Number(item?.to);
             if (!item || typeof item !== 'object' || !Number.isFinite(from) || !Number.isFinite(to)) {
                 throw new CommandExecutionError('字幕片段缺少有效 from/to 时间戳');
+            }
+            if (Number.isFinite(duration) && duration > 0 && to > duration + drift) {
+                throw new CommandExecutionError(`字幕结束时间 ${to}s 明显超出视频时长 ${duration}s，可能与当前分P不匹配，请重试。`);
             }
             return {
                 index: idx + 1,
