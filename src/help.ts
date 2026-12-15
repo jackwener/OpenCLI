@@ -1,6 +1,6 @@
 import { Command, type Argument as CommanderArgument, type Option as CommanderOption } from 'commander';
 import yaml from 'js-yaml';
-import { OUTPUT_FORMATS } from './output-format.js';
+import { OUTPUT_FORMAT_HELP, OUTPUT_FORMATS } from './output-format.js';
 import type { Arg, CliCommand } from './registry.js';
 import { fullName } from './registry.js';
 import { formatCommandExample } from './serialization.js';
@@ -31,7 +31,7 @@ const COMMON_OPTIONS = [
   {
     flags: '-f, --format <fmt>',
     name: 'format',
-    help: 'Output format: table, plain, json, yaml, md, csv',
+    help: OUTPUT_FORMAT_HELP,
     default: 'json',
     choices: OUTPUT_FORMATS,
   },

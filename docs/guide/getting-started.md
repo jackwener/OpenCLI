@@ -62,11 +62,15 @@ All built-in commands support `--format` / `-f`:
 ```bash
 opencli bilibili hot -f table   # Rich terminal table
 opencli bilibili hot -f json    # JSON (pipe to jq or LLMs)
+opencli bilibili hot -f jsonl   # one JSON record per line
 opencli bilibili hot -f yaml    # YAML (human-readable)
 opencli bilibili hot -f md      # Markdown
 opencli bilibili hot -f csv     # CSV
 opencli bilibili hot -v         # Verbose: show pipeline debug
 ```
+
+Use `-f jsonl` to process each result independently without unwrapping the JSON
+envelope. Empty results produce no lines; the exit status still indicates failure.
 
 ### Tab Completion
 

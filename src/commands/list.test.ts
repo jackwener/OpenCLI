@@ -224,12 +224,16 @@ describe('registerCommand alias/canonical collision handling', () => {
 });
 
 describe('list --catalog argument validation', () => {
-  it('rejects --limit / --offset and tabular formats with ArgumentError when --catalog is set', async () => {
+  it('allows JSON Lines and rejects --limit / --offset and tabular formats when --catalog is set', async () => {
     const build = () => {
       const program = new Command().exitOverride();
       registerListCommand(program);
       return program;
     };
+
+    await expect(
+      build().parseAsync(['node', 'opencli', 'list', '--catalog', '-f', 'jsonl']),
+    ).resolves.toBeUndefined();
 
     await expect(
       build().parseAsync(['node', 'opencli', 'list', '--catalog', '--limit', '5']),
