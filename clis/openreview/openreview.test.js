@@ -133,6 +133,18 @@ describe('openreview adapter', () => {
         expect(absolutePdf(undefined)).toBe('');
     });
 
+    it('search folds reply notes into their forum and de-duplicates papers', async () => {
+        const reply = { id: 'reply1', forum: SAMPLE_NOTE.id, pdate: 1, cdate: 1,
+            content: { comment: { value: 'review text' } }, forumContent: SAMPLE_NOTE.content };
+        const other = { ...SAMPLE_NOTE, id: 'other2', forum: 'other2' };
+        vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(JSON.stringify({ notes: [reply, SAMPLE_NOTE, other] }), { status: 200 })));
+        const search = getRegistry().get('openreview/search');
+        const rows = await search.func({ query: 'transformer', limit: 10 });
+        expect(rows.map((row) => row.id)).toEqual([SAMPLE_NOTE.id, 'other2']);
+        expect(rows[0]).toMatchObject({ rank: 1, title: 'Test Paper Title with spaces' });
+        expect(rows[1].rank).toBe(2);
+    });
+
     it('venue applies offset to the rank column so paginated results stay ordered', async () => {
         vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(JSON.stringify({ notes: [SAMPLE_NOTE, SAMPLE_NOTE] }), { status: 200 })));
         const venue = getRegistry().get('openreview/venue');
