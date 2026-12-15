@@ -1,6 +1,13 @@
 import { cli, Strategy } from '@jackwener/opencli/registry';
 import { AuthRequiredError, CommandExecutionError, EmptyResultError } from '@jackwener/opencli/errors';
 import { apiGet, resolveBvid, parsePageArg, selectVideoPart } from './utils.js';
+
+function cueTime(value) {
+    if (typeof value === 'number') return value;
+    if (typeof value === 'string' && value.trim()) return Number(value);
+    return NaN;
+}
+
 cli({
     site: 'bilibili',
     name: 'subtitle',
@@ -142,9 +149,9 @@ cli({
         const drift = Math.max(10, duration * 0.05);
         // 5. 数据映射
         return finalItems.map((item, idx) => {
-            const from = Number(item?.from);
-            const to = Number(item?.to);
-            if (!item || typeof item !== 'object' || !Number.isFinite(from) || !Number.isFinite(to)) {
+            const from = cueTime(item?.from);
+            const to = cueTime(item?.to);
+            if (!Number.isFinite(from) || !Number.isFinite(to) || from < 0 || to < from) {
                 throw new CommandExecutionError('字幕片段缺少有效 from/to 时间戳');
             }
             if (Number.isFinite(duration) && duration > 0 && to > duration + drift) {
