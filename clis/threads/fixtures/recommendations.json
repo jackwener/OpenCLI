@@ -1,0 +1,57 @@
+{
+  "require": [
+    [
+      "ScheduledServerJS",
+      "handle",
+      [],
+      [
+        {
+          "__bbox": {
+            "require": [
+              [
+                "RelayPrefetchedStreamCache",
+                "next",
+                [],
+                [
+                  "EXAMPLE",
+                  {
+                    "__bbox": {
+                      "result": {
+                        "data": {
+                          "relatedPosts": {
+                            "threads": [
+                              {
+                                "id": "THREAD_1",
+                                "header": null,
+                                "thread_items": [
+                                  {
+                                    "post": {
+                                      "pk": "9990001",
+                                      "code": "REL001",
+                                      "caption": {
+                                        "text": "example recommendation"
+                                      },
+                                      "user": {
+                                        "username": "example_user"
+                                      }
+                                    }
+                                  }
+                                ],
+                                "thread_type": "EXAMPLE"
+                              }
+                            ],
+                            "trending_threads": null
+                          }
+                        }
+                      }
+                    }
+                  }
+                ]
+              ]
+            ]
+          }
+        }
+      ]
+    ]
+  ]
+}

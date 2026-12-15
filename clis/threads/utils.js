@@ -12,7 +12,7 @@
  *   search   data.searchResults.edges[].node.thread.thread_items[].post
  *   profile  data.mediaData.edges[].node.thread_items[].post
  *   post     data.media (the requested post itself)
- *            data.media.text_post_app_info.direct_replies.edges[].node.posts.edges[].node
+ *            data.media.text_post_app_info.direct_replies.edges[].node.posts.edges[0].node
  *
  * Anything else under `data` (relatedPosts and other recommendation modules)
  * is ignored by construction. Nodes are deduped by pk and keep the order in
@@ -43,13 +43,13 @@ export function parseLimit(value, fallback, { min = 1, max = 100 } = {}) {
  * Must stay self-contained: serialized into the page together with ingestDocument.
  */
 export function createStore() {
-    return { posts: new Map(), pages: {}, seq: 0 };
+    return { posts: new Map(), pages: {}, replyPages: new Map(), seq: 0 };
 }
 
 /**
  * Add the posts of one decoded Relay/GraphQL document to `store`.
  * `kind` tags where a post came from: search | profile | main | reply.
- * `store.pages[kind]` remembers the latest page_info of that connection.
+ * Reply connections retain independent page_info per parent media ID.
  *
  * Must stay self-contained: it is serialized into the page with toString().
  */
@@ -58,9 +58,12 @@ export function ingestDocument(doc, store) {
     const add = (n, kind, parent) => {
         if (!isPost(n)) return;
         const pk = String(n.pk);
-        if (store.posts.has(pk)) return;
+        // A different connection can deliver this PK first (including another
+        // thread's reply stream). It must not suppress the requested result.
+        const key = kind === 'search' ? pk : JSON.stringify([kind, parent, pk]);
+        if (store.posts.has(key)) return;
         const info = n.text_post_app_info || {};
-        store.posts.set(pk, {
+        store.posts.set(key, {
             pk,
             code: n.code,
             author: n.user.username,
@@ -79,9 +82,12 @@ export function ingestDocument(doc, store) {
         });
     };
     const arr = (v) => (Array.isArray(v) ? v : []);
-    const page = (kind, conn) => {
+    const page = (kind, conn, parent) => {
         const info = conn && conn.page_info;
-        if (info) store.pages[kind] = { hasNext: info.has_next_page === true, cursor: info.end_cursor || '' };
+        if (typeof info?.has_next_page !== 'boolean') return;
+        const state = { hasNext: info.has_next_page, cursor: info.end_cursor || '' };
+        if (kind === 'reply') store.replyPages.set(parent, state);
+        else store.pages[kind] = state;
     };
     const read = (data) => {
         if (data.searchResults) {
@@ -99,11 +105,14 @@ export function ingestDocument(doc, store) {
         if (data.media) {
             add(data.media, 'main');
             const replies = data.media.text_post_app_info && data.media.text_post_app_info.direct_replies;
-            if (replies) {
+            if (replies && data.media.id) {
+                const parent = String(data.media.id);
                 for (const edge of arr(replies.edges)) {
-                    for (const e of arr(edge && edge.node && edge.node.posts && edge.node.posts.edges)) add(e && e.node, 'reply', data.media.id ? String(data.media.id) : '');
+                    // Each edge is a conversation. Later posts in that
+                    // conversation reply to the first reply, not to the target.
+                    add(edge?.node?.posts?.edges?.[0]?.node, 'reply', parent);
                 }
-                page('reply', replies);
+                page('reply', replies, parent);
             }
         }
     };
@@ -130,7 +139,7 @@ export function ingestDocument(doc, store) {
  * Must stay self-contained: it is serialized into the page with toString().
  */
 export function ingestPayloadText(text, store, ingest) {
-    if (!text || text.indexOf('"caption"') < 0) return;
+    if (!text || !/"(?:searchResults|mediaData|media)"/.test(text)) return;
     const body = text.replace(/^for \(;;\);/, '');
     for (const chunk of body.split(/\n(?=\{)/)) {
         let parsed;
@@ -155,9 +164,10 @@ export function selectPosts(posts, { kind, author, withReplies, code } = {}) {
         return posts.filter((p) => p.kind === 'profile' && p.author.toLowerCase() === target && (withReplies || !p.is_reply));
     }
     if (kind === 'reply') {
-        const main = posts.find((p) => p.kind === 'main' && p.code === code);
+        const main = posts.find((p) => p.kind === 'main' && p.code === code && (!author || p.author.toLowerCase() === author.toLowerCase()));
         if (!main || !main.media_id) return [];
-        return posts.filter((p) => p.kind === 'reply' && p.parent === main.media_id && p.pk !== main.pk);
+        return posts.filter((p) => p.kind === 'reply' && p.parent === main.media_id && p.pk !== main.pk
+            && (!p.reply_to || p.reply_to.toLowerCase() === main.author.toLowerCase()));
     }
     return posts.filter((p) => p.kind === kind);
 }
@@ -169,9 +179,9 @@ export function selectPosts(posts, { kind, author, withReplies, code } = {}) {
  * reports no next page, or three rounds in a row add nothing.
  *
  * `stop` in the result says why it ended: limit | exhausted | stalled | scroll_cap
- * | blocked. `blocked` is rate_limit (HTTP 429) or challenge (checkpoint URL).
+ * | redirected | blocked. A block may indicate rate limiting, a challenge, or a login wall.
  */
-export function buildCollectorJs({ limit, scrolls, kind, author = '', withReplies = false, code = '' }) {
+export function buildCollectorJs({ limit, scrolls, kind, author = '', withReplies = false, code = '', query = '', sort = 'top' }) {
     return `
       (async () => {
         const ingestDocument = ${ingestDocument.toString()};
@@ -180,6 +190,8 @@ export function buildCollectorJs({ limit, scrolls, kind, author = '', withReplie
         const createStore = ${createStore.toString()};
         const KIND = ${JSON.stringify(kind)};
         const SELECT = ${JSON.stringify({ kind, author, withReplies, code })};
+        const QUERY = ${JSON.stringify(query)};
+        const RECENT = ${sort === 'recent'};
         const LIMIT = ${Number(limit)};
         const SCROLLS = ${Number(scrolls)};
         const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -188,9 +200,19 @@ export function buildCollectorJs({ limit, scrolls, kind, author = '', withReplie
         const challenged = () => /^\\/(challenge|checkpoint|accounts\\/suspended)/.test(location.pathname);
 
         const scripts = () => Array.from(document.querySelectorAll('script[type="application/json"]'));
-        for (let i = 0; i < 40 && !scripts().some((s) => s.textContent.indexOf('"caption"') >= 0); i++) {
-          await sleep(300);
+        const login = () => !!document.querySelector('a[href^="/login"]') || location.pathname.startsWith('/login');
+        // Logged-out search can silently redirect recent to top.
+        function viewMismatch() {
+          if (KIND === 'search' && QUERY) {
+            const params = new URLSearchParams(location.search);
+            if (params.get('q') !== QUERY) return 'search query';
+            if ((params.get('filter') === 'recent') !== RECENT) return 'search sort order';
+          }
+          if (KIND === 'profile' && SELECT.withReplies && !/\\/replies\\/?$/.test(location.pathname)) return 'replies tab';
+          return '';
         }
+        // Leave room for the last pause and serialization before the 30s CDP timeout.
+        const deadline = Date.now() + 25000;
         const seen = new WeakSet();
         const ingestScripts = () => {
           for (const s of scripts()) {
@@ -199,69 +221,79 @@ export function buildCollectorJs({ limit, scrolls, kind, author = '', withReplie
             ingest(s.textContent);
           }
         };
-        ingestScripts();
+        const all = () => Array.from(store.posts.values());
+        const main = () => all().find(p => p.kind === 'main' && p.code === SELECT.code &&
+            (!SELECT.author || p.author.toLowerCase() === SELECT.author.toLowerCase()));
+        const connection = () => KIND === 'reply' ? store.replyPages.get(main()?.media_id) : store.pages[KIND];
+        const count = () => selectPosts(all(), SELECT).length;
+        const ready = () => KIND === 'reply' ? !!main() : count() > 0;
+        let blocked = '';
+        let stop = 'scroll_cap';
+        let stale = 0;
+        let active = true;
 
-        // Capture pagination responses for this run only: bounded, graphql
-        // only, and removed again in the finally block below.
-        const MAX_BUF = 50;
-        const buf = [];
-        const statuses = [];
+        // Decode only first-party GraphQL responses and drop the raw bodies
+        // immediately. No persistent response queue or unbounded status log.
         const proto = XMLHttpRequest.prototype;
         const origSend = proto.send;
-        proto.send = function (...args) {
-          this.addEventListener('load', () => {
-            try {
-              if (!/\\/(api\\/)?graphql/.test(String(this.responseURL || ''))) return;
-              statuses.push(this.status);
-              if (typeof this.responseText === 'string') {
-                buf.push(this.responseText);
-                if (buf.length > MAX_BUF) buf.shift();
-              }
-            } catch {}
-          });
+        const listeners = new Set();
+        function capture() {
+          listeners.delete(this);
+          if (!active) return;
+          try {
+            const url = new URL(this.responseURL);
+            if (!['www.threads.com', 'threads.com', 'www.threads.net', 'threads.net'].includes(url.hostname)
+                || !/^\\/(?:api\\/)?graphql(?:\\/query)?\\/?$/.test(url.pathname)) return;
+            if (this.status === 429) blocked = 'rate_limit';
+            else if (this.status === 401) blocked = 'login';
+            else if (this.status === 403) blocked = 'challenge';
+            else if (this.responseType === 'json') ingestDocument(this.response, store);
+            else if (typeof this.responseText === 'string') ingest(this.responseText);
+          } catch { /* network failures and non-text responses carry no Relay data */ }
+        }
+        function scopedSend(...args) {
+          if (active && listeners.size < 50) {
+            listeners.add(this);
+            this.addEventListener('load', capture, { once: true });
+          }
           return origSend.apply(this, args);
-        };
-
-        const count = () => selectPosts(Array.from(store.posts.values()), SELECT).length;
-        const hasNext = () => !!(store.pages[KIND] && store.pages[KIND].hasNext);
-        let stale = 0;
-        let blocked = challenged() ? 'challenge' : '';
-        let stop = 'scroll_cap';
+        }
+        function done() {
+          ingestScripts();
+          if (challenged()) blocked = 'challenge';
+          if (location.pathname.startsWith('/login') && !blocked) blocked = 'login';
+          if (blocked) stop = 'blocked';
+          else if (viewMismatch()) stop = 'redirected';
+          else if (ready() && count() >= LIMIT) stop = 'limit';
+          else if (connection()?.hasNext === false) stop = 'exhausted';
+          else if (Date.now() >= deadline) stop = 'scroll_cap';
+          else return false;
+          return true;
+        }
         try {
-          for (let i = 0; i < SCROLLS; i++) {
-            if (blocked) { stop = 'blocked'; break; }
-            if (count() >= LIMIT) { stop = 'limit'; break; }
-            if (store.pages[KIND] && !hasNext()) { stop = 'exhausted'; break; }
-            if (stale >= 3) { stop = 'stalled'; break; }
+          proto.send = scopedSend;
+          for (let i = 0; i < 40 && !done() && !ready(); i++) await sleep(300);
+          for (let i = 0; i < SCROLLS && !done(); i++) {
             const before = count();
-            // One jump to the bottom does not trigger the pagination query;
-            // incremental scrolling does.
-            for (let k = 0; k < 8; k++) {
+            const cursor = connection()?.cursor;
+            for (let k = 0; k < 8 && !done(); k++) {
               window.scrollBy(0, 500);
               await sleep(450 + Math.random() * 300);
             }
-            await sleep(2500 + Math.random() * 1000);
-            for (const t of buf.splice(0)) ingest(t);
-            ingestScripts();
-            if (statuses.splice(0).includes(429)) blocked = 'rate_limit';
-            else if (challenged()) blocked = 'challenge';
-            stale = count() === before ? stale + 1 : 0;
-            if (stale === 1) await sleep(2500);
+            if (done()) break;
+            await sleep(2000);
+            if (done()) break;
+            stale = count() === before && connection()?.cursor === cursor ? stale + 1 : 0;
+            if (stale >= 3) { stop = 'stalled'; break; }
           }
         } finally {
-          proto.send = origSend;
-          buf.length = 0;
-          statuses.length = 0;
+          active = false;
+          if (proto.send === scopedSend) proto.send = origSend;
+          for (const xhr of listeners) xhr.removeEventListener('load', capture);
+          listeners.clear();
         }
-        if (stop === 'scroll_cap' && count() >= LIMIT) stop = 'limit';
-        ingestScripts();
-        return {
-          posts: Array.from(store.posts.values()),
-          pages: store.pages,
-          stop,
-          blocked,
-          loginLink: !!document.querySelector('a[href^="/login"]') || location.pathname.startsWith('/login'),
-        };
+        const mismatch = blocked ? '' : viewMismatch();
+        return { posts: mismatch ? [] : all(), stop, blocked, mismatch, loginLink: login() };
       })()
     `;
 }
@@ -300,10 +332,10 @@ async function navigate(page, url) {
     }
 }
 
-export async function collectPosts(page, url, { limit, scrolls, kind, author, withReplies, code }) {
+export async function collectPosts(page, url, options) {
     await navigate(page, url);
     await page.wait(4);
-    const result = unwrapEvaluateResult(await page.evaluate(buildCollectorJs({ limit, scrolls, kind, author, withReplies, code })));
+    const result = unwrapEvaluateResult(await page.evaluate(buildCollectorJs(options)));
     if (!result || typeof result !== 'object' || !Array.isArray(result.posts)) {
         throw new CommandExecutionError('Unexpected Threads collector result shape.');
     }
@@ -317,22 +349,29 @@ export async function collectPosts(page, url, { limit, scrolls, kind, author, wi
  * stderr saying why the list may be shorter than asked.
  */
 export function requireRows(rows, result, what, detail = 'No matching posts were rendered; the page markup may have changed.', limit = Infinity, warn = (m) => process.stderr.write(`${m}\n`)) {
+    if (result.mismatch) {
+        const message = `Threads did not preserve the requested ${result.mismatch}.`;
+        if (result.loginLink) throw new AuthRequiredError('www.threads.com', message);
+        throw new CommandExecutionError(message, 'Check the selected view in the automation browser.');
+    }
     if (rows.length === 0) {
-        if (result.loginLink) {
-            throw new AuthRequiredError('www.threads.com', `Threads ${what} returned nothing while logged out`);
-        }
         if (result.blocked === 'rate_limit') {
             throw new CommandExecutionError(`Threads ${what} was rate limited (HTTP 429)`, 'Wait several minutes before retrying; slow down repeated runs.');
         }
         if (result.blocked === 'challenge') {
             throw new CommandExecutionError(`Threads ${what} hit a login challenge`, 'Open threads.com in the automation browser and complete the challenge, then retry.');
         }
+        if (result.loginLink || result.blocked === 'login') {
+            throw new AuthRequiredError('www.threads.com', `Threads ${what} returned nothing while logged out`);
+        }
         throw new EmptyResultError(`threads ${what}`, detail);
     }
     const cut = result.blocked === 'rate_limit' ? 'rate limited (HTTP 429)'
         : result.blocked === 'challenge' ? 'interrupted by a login challenge'
+        : result.blocked === 'login' ? 'requires login'
         : result.stop === 'stalled' ? 'stopped loading more pages'
-        : result.stop === 'scroll_cap' ? 'stopped at the scroll cap'
+        : result.stop === 'scroll_cap' ? 'stopped at the scroll or time cap'
+        : result.loginLink && result.stop === 'exhausted' ? 'ended in a logged-out preview'
         : '';
     if (cut && rows.length < limit) {
         warn(`threads ${what}: partial result, ${rows.length} of ${limit} requested; pagination ${cut}.`);
@@ -343,8 +382,8 @@ export function requireRows(rows, result, what, detail = 'No matching posts were
 /** Accept a post URL (threads.com or threads.net) or a bare shortcode. */
 export function parsePostTarget(raw) {
     const s = String(raw ?? '').trim();
-    const m = s.match(/threads\.(?:com|net)\/@([^/?#]+)\/post\/([A-Za-z0-9_-]+)/);
-    if (m) return { url: `${THREADS_ORIGIN}/@${m[1]}/post/${m[2]}`, code: m[2] };
+    const m = s.match(/^https?:\/\/(?:www\.)?threads\.(?:com|net)\/@([A-Za-z0-9._]{1,30})\/post\/([A-Za-z0-9_-]+)\/?(?:[?#].*)?$/i);
+    if (m) return { url: `${THREADS_ORIGIN}/@${m[1]}/post/${m[2]}`, code: m[2], author: m[1] };
     if (/^[A-Za-z0-9_-]{6,}$/.test(s)) return { url: `${THREADS_ORIGIN}/t/${s}`, code: s };
     throw new ArgumentError('Expected a Threads post URL (https://www.threads.com/@user/post/CODE) or a post shortcode');
 }
@@ -352,7 +391,7 @@ export function parsePostTarget(raw) {
 /** Accept `name`, `@name`, or a profile URL. */
 export function parseUsername(raw) {
     const s = String(raw ?? '').trim();
-    const name = (s.match(/threads\.(?:com|net)\/@([^/?#]+)/)?.[1] ?? s).replace(/^@/, '');
+    const name = (s.match(/^https?:\/\/(?:www\.)?threads\.(?:com|net)\/@([A-Za-z0-9._]{1,30})(?:\/replies)?\/?(?:[?#].*)?$/i)?.[1] ?? s).replace(/^@/, '');
     if (!/^[A-Za-z0-9._]{1,30}$/.test(name)) throw new ArgumentError(`Invalid Threads username: ${s}`);
     return name;
 }
@@ -395,10 +434,10 @@ export function searchRows(posts, limit) {
  * delivery order. Streamed reply documents carry only the parent's media id,
  * so a reply is accepted only when that id equals the main post's.
  */
-export function postRows(posts, code, limit) {
-    const main = posts.find((p) => p.kind === 'main' && p.code === code);
+export function postRows(posts, code, limit, author = '') {
+    const main = posts.find((p) => p.kind === 'main' && p.code === code && (!author || p.author.toLowerCase() === author.toLowerCase()));
     if (!main) return [];
-    const replies = selectPosts(posts, { kind: 'reply', code }).slice(0, limit);
+    const replies = selectPosts(posts, { kind: 'reply', code, author }).slice(0, limit);
     const row = (p, type) => ({
         type,
         author: p.author,

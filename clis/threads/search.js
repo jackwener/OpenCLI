@@ -24,6 +24,8 @@ export const command = cli({
             limit,
             scrolls: Math.ceil(limit / 8) + 2,
             kind: 'search',
+            query,
+            sort: kwargs.sort,
         });
         return requireRows(searchRows(result.posts, limit), result, 'search', undefined, limit);
     },
