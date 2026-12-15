@@ -81,7 +81,7 @@ describe('threads post payloads', () => {
         expect(codes(rows.slice(1))).toEqual(posts.filter((p) => p.kind === 'reply').map((p) => p.code));
         expect(rows.slice(1).every((r) => r.type === 'reply' || r.type === 'author-reply')).toBe(true);
         expect(postRows(posts, 'CODE01', 3)).toHaveLength(4);
-        expect(store.pages.reply.hasNext).toBe(true);
+        expect(store.replyPages.get('MEDIA_ID_01').hasNext).toBe(true);
     });
 
     it('requires the main post identity', () => {
@@ -103,7 +103,7 @@ describe('threads post payloads', () => {
             threads: [{ thread_items: [{ post: { pk: '1', code: 'REL', user: { username: 'spam' }, caption: { text: 'rec' }, text_post_app_info: { is_reply: true } } }] }],
         };
         const { posts } = ingest('post', (doc) => {
-            const data = doc.require?.[0]?.[3]?.[0]?.__bbox?.require?.[0]?.[3]?.[0]?.__bbox?.result?.data;
+            const data = doc.require?.[0]?.[2]?.[0]?.__bbox?.require?.[0]?.[3]?.[0]?.__bbox?.result?.data;
             if (data?.media && !data.media.text_post_app_info?.direct_replies) {
                 data.relatedPosts = related;
                 data.recommended = related;
@@ -180,6 +180,7 @@ describe('threads argument parsing', () => {
         expect(parsePostTarget('https://www.threads.net/@a.b/post/Dd8ZIkwiNKQ?x=1')).toEqual({
             url: 'https://www.threads.com/@a.b/post/Dd8ZIkwiNKQ',
             code: 'Dd8ZIkwiNKQ',
+            author: 'a.b',
         });
         expect(parsePostTarget('Dd8ZIkwiNKQ')).toEqual({ url: 'https://www.threads.com/t/Dd8ZIkwiNKQ', code: 'Dd8ZIkwiNKQ' });
         expect(() => parsePostTarget('https://example.com/x')).toThrow(ArgumentError);
@@ -253,7 +254,7 @@ describe('threads matching before the limit', () => {
     it('scopes the XHR hook to one run and restores it', () => {
         const js = buildCollectorJs({ limit: 5, scrolls: 2, kind: 'reply', code: 'MAIN01' });
         expect(js).toContain('proto.send = origSend;');
-        expect(js).toContain('MAX_BUF');
+        expect(js).toContain('listeners.clear()');
         expect(js).not.toContain('__opencliThreadsBuf');
         expect(() => new Function(`return ${js.trim()}`)).not.toThrow();
     });

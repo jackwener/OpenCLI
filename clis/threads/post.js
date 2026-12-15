@@ -22,9 +22,10 @@ export const command = cli({
             scrolls: Math.ceil(limit / 10) + 2,
             kind: 'reply',
             code: target.code,
+            author: target.author,
         });
         return requireRows(
-            postRows(result.posts, target.code, limit),
+            postRows(result.posts, target.code, limit, target.author),
             result,
             'post',
             `Post ${target.code} was not found on the rendered page.`,
