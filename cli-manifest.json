@@ -18653,7 +18653,7 @@
   {
     "site": "jimeng",
     "name": "generate",
-    "description": "即梦AI 文生图 — 输入 prompt 生成图片",
+    "description": "即梦AI 文生图 — 使用页面当前模型生成图片",
     "access": "write",
     "domain": "jimeng.jianying.com",
     "strategy": "cookie",
@@ -18669,9 +18669,8 @@
       {
         "name": "model",
         "type": "string",
-        "default": "high_aes_general_v50",
         "required": false,
-        "help": "模型: high_aes_general_v50 (5.0 Lite), high_aes_general_v42 (4.6), high_aes_general_v40 (4.0)"
+        "help": "暂不支持切换模型，请在页面中选择后省略此参数"
       },
       {
         "name": "wait",
@@ -18690,7 +18689,7 @@
     "type": "js",
     "modulePath": "jimeng/generate.js",
     "sourceFile": "jimeng/generate.js",
-    "navigateBefore": "https://jimeng.jianying.com"
+    "navigateBefore": "https://jimeng.jianying.com/ai-tool/generate?type=image&workspace=0"
   },
   {
     "site": "jimeng",
