@@ -34,6 +34,7 @@ export function serializeAdapterCatalog(adapters: Iterable<CliCommand>, siteFilt
       browser: cmd.browser ?? true,
       args: (cmd.args ?? []).map(arg => ({
         name: arg.name,
+        ...(arg.short ? { short: arg.short } : {}),
         type: arg.type ?? 'str',
         ...(arg.default !== undefined ? { default: arg.default } : {}),
         required: !!arg.required,
