@@ -2447,7 +2447,7 @@ async function handleInteract(cmd: Command, leaseKey: string): Promise<Result> {
   const cdpBudgetMs = commandBudgetMs(cmd);
   const requestedTimeoutMs = typeof cmd.timeoutMs === 'number' && cmd.timeoutMs > 0 ? cmd.timeoutMs : 8_000;
   const timeoutMs = cdpBudgetMs !== undefined ? Math.min(requestedTimeoutMs, cdpBudgetMs) : requestedTimeoutMs;
-  const waitExpr = locatorWaitExpression(locator, timeoutMs);
+  const waitExpr = locatorWaitExpression(locator, timeoutMs, cmd.op !== 'resolve' && cmd.op !== 'hover');
   const aggressive = getSurfaceFromKey(leaseKey) === 'browser';
   const waited = await executor.evaluateAsync(tabId, waitExpr, aggressive, timeoutMs + 2_000) as {
     error?: { code?: string; message?: string; hint?: string };
@@ -2467,14 +2467,15 @@ async function handleInteract(cmd: Command, leaseKey: string): Promise<Result> {
     };
   }
   const rect = waited?.rect;
-  if (!rect || typeof rect.x !== 'number' || typeof rect.y !== 'number') {
+  if (waited?.matches_n !== 1 || waited.match_level !== 'exact' || !rect
+    || !Number.isFinite(rect.x) || !Number.isFinite(rect.y) || !(rect.w > 0) || !(rect.h > 0)) {
     return { id: cmd.id, ok: false, error: 'Locator resolved without a clickable rect', errorCode: 'locator_timeout' };
   }
   const op = cmd.op === 'hover' || cmd.op === 'dblclick' || cmd.op === 'resolve' ? cmd.op : 'click';
   if (op === 'resolve') {
     return pageScopedResult(cmd.id, tabId, {
       matches_n: 1,
-      match_level: waited.match_level ?? 'exact',
+      match_level: waited.match_level,
       rect,
       tag: waited.tag,
     });
@@ -2484,15 +2485,15 @@ async function handleInteract(cmd: Command, leaseKey: string): Promise<Result> {
     if (!aggressive && op === 'click') {
       const clicked = await executor.evaluateAsync(
         tabId,
-        '(() => { const el = window.__resolved; if (!el || typeof el.click !== "function") return false; el.click(); return true; })()',
+        '(() => { const el = window.__resolved; if (!el?.isConnected || typeof el.click !== "function" || el.closest(\':disabled, [aria-disabled="true"], [inert]\')) return false; el.click(); return true; })()',
         false,
         2_000,
       );
-      if (clicked) {
+      if (clicked === true) {
         return pageScopedResult(cmd.id, tabId, {
           clicked: true,
           matches_n: 1,
-          match_level: waited.match_level ?? 'exact',
+          match_level: waited.match_level,
           click_method: 'js',
           rect,
         });
@@ -2516,7 +2517,7 @@ async function handleInteract(cmd: Command, leaseKey: string): Promise<Result> {
     return pageScopedResult(cmd.id, tabId, {
       hovered: true,
       matches_n: 1,
-      match_level: waited.match_level ?? 'exact',
+      match_level: waited.match_level,
       click_method: 'cdp',
       rect,
     });
@@ -2529,7 +2530,7 @@ async function handleInteract(cmd: Command, leaseKey: string): Promise<Result> {
   return pageScopedResult(cmd.id, tabId, {
     clicked: true,
     matches_n: 1,
-    match_level: waited.match_level ?? 'exact',
+    match_level: waited.match_level,
     click_method: 'cdp',
     rect,
   });

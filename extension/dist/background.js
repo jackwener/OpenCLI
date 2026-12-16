@@ -992,7 +992,7 @@ async function executeWithJournal(cmd, execute) {
   }
 }
 
-function locatorWaitExpression(locator, timeoutMs) {
+function locatorWaitExpression(locator, timeoutMs, forClick = true) {
   const timeout = Math.max(200, Math.min(timeoutMs, 12e4));
   const spec = JSON.stringify({
     css: locator.css ?? "",
@@ -1058,7 +1058,8 @@ function locatorWaitExpression(locator, timeoutMs) {
       }
       function isVisible(el) {
         const rect = el.getBoundingClientRect();
-        if (rect.width === 0 && rect.height === 0) return false;
+        if (rect.width <= 0 || rect.height <= 0) return false;
+        if (${forClick} && el.closest(':disabled, [aria-disabled="true"], [inert]')) return false;
         try {
           const style = getComputedStyle(el);
           if (style.display === 'none' || style.visibility === 'hidden') return false;
@@ -1105,6 +1106,13 @@ function locatorWaitExpression(locator, timeoutMs) {
           const el = list[0];
           try { el.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' }); } catch (_) {}
           const r = el.getBoundingClientRect();
+          if (${forClick} && typeof document.elementFromPoint === 'function') {
+            const hit = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
+            if (!hit || !el.contains(hit)) {
+              await sleep(100);
+              continue;
+            }
+          }
           window.__resolved = el;
           return {
             matches_n: 1,
@@ -1121,7 +1129,7 @@ function locatorWaitExpression(locator, timeoutMs) {
           code: 'locator_timeout',
           message: lastCount === 0
             ? 'Locator did not match a unique visible element within ${timeout}ms'
-            : 'Locator matched an element that stayed hidden for ${timeout}ms',
+            : 'Locator matched an element that stayed hidden, disabled or covered for ${timeout}ms',
           hint: lastCount === 0
             ? 'Try browser state, --source ax, or relax the locator.'
             : 'Scroll it into view, or wait for the UI to finish rendering.',
@@ -3041,7 +3049,7 @@ async function handleInteract(cmd, leaseKey) {
   const cdpBudgetMs = commandBudgetMs(cmd);
   const requestedTimeoutMs = typeof cmd.timeoutMs === "number" && cmd.timeoutMs > 0 ? cmd.timeoutMs : 8e3;
   const timeoutMs = cdpBudgetMs !== void 0 ? Math.min(requestedTimeoutMs, cdpBudgetMs) : requestedTimeoutMs;
-  const waitExpr = locatorWaitExpression(locator, timeoutMs);
+  const waitExpr = locatorWaitExpression(locator, timeoutMs, cmd.op !== "resolve" && cmd.op !== "hover");
   const aggressive = getSurfaceFromKey(leaseKey) === "browser";
   const waited = await evaluateAsync(tabId, waitExpr, aggressive, timeoutMs + 2e3);
   if (waited?.error) {
@@ -3054,14 +3062,14 @@ async function handleInteract(cmd, leaseKey) {
     };
   }
   const rect = waited?.rect;
-  if (!rect || typeof rect.x !== "number" || typeof rect.y !== "number") {
+  if (waited?.matches_n !== 1 || waited.match_level !== "exact" || !rect || !Number.isFinite(rect.x) || !Number.isFinite(rect.y) || !(rect.w > 0) || !(rect.h > 0)) {
     return { id: cmd.id, ok: false, error: "Locator resolved without a clickable rect", errorCode: "locator_timeout" };
   }
   const op = cmd.op === "hover" || cmd.op === "dblclick" || cmd.op === "resolve" ? cmd.op : "click";
   if (op === "resolve") {
     return pageScopedResult(cmd.id, tabId, {
       matches_n: 1,
-      match_level: waited.match_level ?? "exact",
+      match_level: waited.match_level,
       rect,
       tag: waited.tag
     });
@@ -3071,15 +3079,15 @@ async function handleInteract(cmd, leaseKey) {
     if (!aggressive && op === "click") {
       const clicked = await evaluateAsync(
         tabId,
-        '(() => { const el = window.__resolved; if (!el || typeof el.click !== "function") return false; el.click(); return true; })()',
+        `(() => { const el = window.__resolved; if (!el?.isConnected || typeof el.click !== "function" || el.closest(':disabled, [aria-disabled="true"], [inert]')) return false; el.click(); return true; })()`,
         false,
         2e3
       );
-      if (clicked) {
+      if (clicked === true) {
         return pageScopedResult(cmd.id, tabId, {
           clicked: true,
           matches_n: 1,
-          match_level: waited.match_level ?? "exact",
+          match_level: waited.match_level,
           click_method: "js",
           rect
         });
@@ -3103,7 +3111,7 @@ async function handleInteract(cmd, leaseKey) {
     return pageScopedResult(cmd.id, tabId, {
       hovered: true,
       matches_n: 1,
-      match_level: waited.match_level ?? "exact",
+      match_level: waited.match_level,
       click_method: "cdp",
       rect
     });
@@ -3116,7 +3124,7 @@ async function handleInteract(cmd, leaseKey) {
   return pageScopedResult(cmd.id, tabId, {
     clicked: true,
     matches_n: 1,
-    match_level: waited.match_level ?? "exact",
+    match_level: waited.match_level,
     click_method: "cdp",
     rect
   });

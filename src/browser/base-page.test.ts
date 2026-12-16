@@ -877,6 +877,7 @@ describe('BasePage native input routing', () => {
   it('falls back to synthetic keyboard events with parsed modifiers', async () => {
     const page = new ActionPage();
 
+    page.results = ['pressed'];
     await page.pressKey('Meta+N');
 
     expect(page.scripts).toHaveLength(1);
@@ -1032,4 +1033,19 @@ it.each([null, { ok: false, actual: 'edited', mode: 'input' }])('does not overwr
   page.results = [resolveOk, { ok: true, mode: 'input' }, verification];
   await expect(page.fillText('#entry', 'first')).resolves.toMatchObject({ verified: false });
   expect(page.scripts).toHaveLength(3);
+});
+
+describe('DOM input receipts', () => {
+  it.each([null, true, { status: 'ready' }])('never infers a click from an unrelated result (%#)', async receipt => {
+    const page = new ActionPage();
+    page.results = [resolveOk, { visible: false }, receipt];
+    await expect(page.click('#submit')).rejects.toMatchObject({ code: 'command_result_unknown' });
+    expect(page.scripts.filter(script => script.includes('el.click()'))).toHaveLength(1);
+  });
+
+  it('does not infer a pressed key when the DOM fallback returns no receipt', async () => {
+    const page = new ActionPage();
+    await expect(page.pressKey('Enter')).rejects.toMatchObject({ code: 'command_result_unknown' });
+    expect(page.scripts).toHaveLength(1);
+  });
 });
