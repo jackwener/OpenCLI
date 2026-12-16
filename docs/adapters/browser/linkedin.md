@@ -7,6 +7,7 @@
 | Command | Description |
 |---------|-------------|
 | `opencli linkedin connect` | Send a fail-closed connection request after verifying the exact profile |
+| `opencli linkedin connections` | Request first-degree connections in most recently added order (`--limit` defaults to 20, maximum 500) |
 | `opencli linkedin inbox` | List LinkedIn messaging inbox conversations and unread status |
 | `opencli linkedin job-detail` | Read one LinkedIn job page with description, apply URL, workplace type, applicants, and company metadata |
 | `opencli linkedin jobs-preferences` | Read visible LinkedIn Jobs preferences and alert settings without changing them |
@@ -115,7 +116,7 @@ Previously the adapter returned `description: '', apply_url: ''` for both the mi
 
 `jobs-preferences` opens the LinkedIn Jobs page and returns `open_to_work`, `job_titles`, `locations`, `job_alerts`, `preferences_url`, `alerts_url`, and `raw_preferences`. It reads visible settings only and does not change preferences or alerts.
 
-`job-detail` accepts a `https://www.linkedin.com/jobs/view/<id>` URL and returns `title`, `company`, `location`, `workplace_type`, `job_type`, `applicants`, `listed`, `apply_url`, `company_url`, `url`, and `description`. It normalizes the URL to LinkedIn's logged-in job detail surface and combines inline metadata with the rendered description.
+`job-detail` accepts a `https://www.linkedin.com/jobs/view/<id>` URL and returns `title`, `company`, `location`, `workplace_type`, `job_type`, `applicants`, `listed`, `apply_url`, `company_url`, `url`, and `description`. The command and `search --details` open the canonical posting once, check the landed job ID and combine matching JobPosting metadata with the rendered detail. Slugged job URLs and search links with one `currentJobId` are also accepted.
 
 ### `people-search`
 
@@ -134,6 +135,8 @@ Returns `rank`, `name`, `headline`, `location`, and `profile_url` from the rende
 `services-read` accepts either `--services-url` or a profile URL that links to a Services page. It returns `service_url`, `page_title`, `overview`, `availability`, `work_locations`, `pricing`, `services_provided`, `services_count`, `media_count`, `media`, `messages`, and `reviews_visibility`. Owner-only edit/media fields are only populated for the default self-profile flow.
 
 ### `posts`
+
+Activity cards can be located through their post permalinks when legacy card classes are absent. Each inferred container must identify a single post. A page with post permalinks but no supported cards reports a layout error rather than an empty profile.
 
 Exports visible rows from a LinkedIn profile activity page. It opens `/in/me/recent-activity/all/` by default, or accepts `--profile-url https://www.linkedin.com/in/<handle>/`.
 
@@ -161,13 +164,22 @@ Returns `rank`, `title`, `date_range`, `associated_with`, `description`, `skills
 
 `connect` and `safe-send` are write commands but dry-run by default. They only click LinkedIn write actions when `--send` is explicitly passed. `connect` requires an exact `https://www.linkedin.com/in/<profile>/` URL and verifies the landed profile plus visible name before sending. `safe-send` requires an exact `https://www.linkedin.com/messaging/thread/<id>/` URL and verifies the landed thread, visible recipient name, composer presence, and optional latest-message guard before filling or sending.
 
+`safe-send` requires one empty editor with a visible Send button in the
+verified thread. If LinkedIn shows “Press Enter to Send”, switch to “Click
+Send” in the composer options. A missing or ambiguous button stops even a
+dry run. The latest-text guard checks only the last message. Multiline text
+keeps its line breaks. The command rechecks the thread and draft at the
+click and checks for a new matching outgoing message and a cleared editor.
+An unrecognized sender cannot confirm delivery. After
+`command_result_unknown` inspect the thread before trying again.
+
 `thread-snapshot` opens an exact messaging thread URL, validates `--max-scrolls` before navigation, scrolls for available history, and returns a JSON snapshot suitable for caller-side recipient safety checks.
 
 ### Sales Navigator commands
 
 `salesnav-search` uses the Sales Navigator lead search API and returns `rank`, `name`, `title`, `company`, `location`, `degree`, `profile_url`, `lead_url`, and `recipient_urn`. Missing lead identity or malformed API payloads fail typed instead of emitting unaddressable rows.
 
-`salesnav-inbox` and `salesnav-thread` use Sales Navigator messaging APIs rather than virtualized DOM rows. They require a signed-in LinkedIn session with Sales Navigator access; auth/API failures and malformed thread payloads fail typed, while a valid empty inbox/thread is reported as an empty result.
+`salesnav-inbox` and `salesnav-thread` use Sales Navigator messaging APIs rather than virtualized DOM rows. They require a signed-in LinkedIn session with Sales Navigator access; auth/API failures and malformed thread payloads fail typed, while a valid empty inbox/thread is reported as an empty result. `--unread-only` filters across pages before applying `--limit`. A recipient must resolve to exactly one conversation within the complete inbox scan. If several match or the scan reaches `--max-pages`, pass the explicit `thread_id` or `thread_url` from `salesnav-inbox`.
 
 `salesnav-message` is a write command but dry-run by default. It resolves the recipient to a Sales Navigator lead identity, checks profile/credit state, and only sends when `--send` is explicitly passed. Post-send verification checks the Sales Navigator lead page for sent activity.
 

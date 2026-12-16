@@ -1,7 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { JSDOM } from 'jsdom';
 import { getRegistry } from '@jackwener/opencli/registry';
-import { AuthRequiredError } from '@jackwener/opencli/errors';
 import { __test__ } from './item.js';
 import './item.js';
 const originalPerformance = globalThis.performance;
@@ -14,45 +13,106 @@ function restoreGlobals() {
 }
 describe('jd item adapter', () => {
     const command = getRegistry().get('jd/item');
-    it('registers the command with correct shape', () => {
-        expect(command).toBeDefined();
-        expect(command.site).toBe('jd');
-        expect(command.name).toBe('item');
-        expect(command.domain).toBe('item.jd.com');
-        expect(command.strategy).toBe('cookie');
-        expect(typeof command.func).toBe('function');
+
+    it.each([
+        ['https://passport.jd.com/new/login.aspx?ReturnUrl=https://item.jd.com/100328272886.html', '请登录', 'AUTH_REQUIRED'],
+        ['https://safe.jd.com/captcha', '安全验证', 'SECURITY_BLOCK'],
+        ['https://item.jd.com/100328272886.html', '访问过于频繁', 'RATE_LIMITED'],
+    ])('stops before price and image requests on %s', async (url, text, code) => {
+        const dom = new JSDOM(`<body>${text}</body>`, { url, runScripts: 'outside-only' });
+        const request = vi.fn(async () => { throw new Error('unexpected request'); });
+        dom.window.fetch = request;
+        try {
+            const page = { evaluate: async script => dom.window.eval(script), goto: vi.fn(), wait: vi.fn() };
+            const error = await command.func(page, { sku: '100328272886', images: 5 }).catch(e => e);
+            expect(request).not.toHaveBeenCalled();
+            expect(error).toMatchObject({ code });
+            if (url.includes('ReturnUrl')) expect(page.goto).toHaveBeenCalledTimes(1);
+        } finally {
+            dom.window.close();
+        }
     });
-    it('has sku as a required positional arg', () => {
-        const skuArg = command.args.find((a) => a.name === 'sku');
-        expect(skuArg).toBeDefined();
-        expect(skuArg.required).toBe(true);
-        expect(skuArg.positional).toBe(true);
+
+    it.each([{ sku: '../other' }, { sku: 'https://other.test/item.jd.com/123.html' },
+        { sku: '123', images: -1 }, { sku: '123', images: 1.5 }])('rejects invalid input %j before opening a page', async args => {
+        const page = { evaluate: vi.fn(), goto: vi.fn() };
+        await expect(command.func(page, args)).rejects.toMatchObject({ code: 'ARGUMENT' });
+        expect(page.evaluate).not.toHaveBeenCalled();
     });
-    it('has images arg with default 200', () => {
-        const imagesArg = command.args.find((a) => a.name === 'images');
-        expect(imagesArg).toBeDefined();
-        expect(imagesArg.default).toBe(200);
+
+    it('stops before clicking or scrolling a different listing', async () => {
+        const dom = new JSDOM('<button id="SPXQ-tab-column">Details</button><div class="sku-title">Other item</div>',
+            { url: 'https://item.jd.com/999.html', runScripts: 'outside-only' });
+        const click = vi.fn();
+        dom.window.document.querySelector('button').onclick = click;
+        dom.window.scrollBy = vi.fn();
+        dom.window.setTimeout = fn => fn();
+        dom.window.fetch = vi.fn(() => { throw new Error('Unexpected request'); });
+        try {
+            const page = { evaluate: async script => dom.window.eval(script), goto: vi.fn(), wait: vi.fn() };
+            await expect(command.func(page, { sku: '123', images: 2 })).rejects.toMatchObject({ code: 'COMMAND_EXEC' });
+            expect(click).not.toHaveBeenCalled();
+            expect(dom.window.scrollBy).not.toHaveBeenCalled();
+        } finally { dom.window.close(); }
     });
-    it('fails fast when JD blocks the item page', async () => {
-        const page = {
-            evaluate: vi.fn()
-                .mockResolvedValueOnce('https://item.jd.com/100328272886.html')
-                .mockResolvedValueOnce({ looksBlocked: true })
-                .mockResolvedValueOnce({
-                error: 'JD page is blocked by login/security verification',
-                pageState: { looksBlocked: true },
-            }),
-            goto: vi.fn(),
-            wait: vi.fn(),
-        };
-        await expect(command.func(page, { sku: '100328272886', images: 5 })).rejects.toBeInstanceOf(AuthRequiredError);
-        expect(page.goto).not.toHaveBeenCalled();
+
+    it('reads a slider listing without inventing a shop, price or security gate', async () => {
+        const dom = new JSDOM('<title>直线滑块</title><div class="sku-title">直线滑块</div>',
+            { url: 'https://item.jd.com/123.html', runScripts: 'outside-only' });
+        dom.window.fetch = vi.fn(async () => ({ ok: false }));
+        try {
+            const page = { evaluate: async script => dom.window.eval(script), wait: vi.fn() };
+            await expect(command.func(page, { sku: '123', images: 0 })).resolves.toMatchObject([
+                { title: '直线滑块', shop: '', price: '', detailImages: [] },
+            ]);
+        } finally { dom.window.close(); }
     });
+
+    it('only uses the requested SKU and anonymous JD data files for image fallbacks', async () => {
+        const urls = ['https://other.test/item/jd.com/detail.json', 'https://other.test/?functionId=pc_item_getWareGraphic',
+            'https://api.m.jd.com/client.action?functionId=pc_item_getWareGraphic&skuId=999',
+            'https://item.jd.com/item.action', 'https://cdn.jd.com/detail/data.json'];
+        const requests = vi.fn(async () => ({ ok: false }));
+        const resources = vi.spyOn(performance, 'getEntriesByType').mockReturnValue(urls.map(name => ({ name })));
+        vi.stubGlobal('fetch', requests);
+        try {
+            await __test__.collectImageUrlsFromNetworkResources();
+            await __test__.collectImageUrlsFromWareGraphicResources('123');
+            expect(requests.mock.calls).toEqual([
+                [urls[4], expect.objectContaining({ credentials: 'omit', redirect: 'error' })],
+                [expect.stringContaining('https://api.m.jd.com/client.action?'), expect.objectContaining({ redirect: 'error' })],
+            ]);
+            expect(JSON.parse(new URL(requests.mock.calls[1][0]).searchParams.get('body'))).toEqual({ skuId: '123' });
+        } finally { resources.mockRestore(); vi.unstubAllGlobals(); }
+    });
+
+    it('keeps non-CDN origins out of main and detail image results', () => {
+        expect(__test__.isJdMainImage('https://other.test/360buyimg.com/n1/jfs/a.jpg')).toBe(false);
+        expect(__test__.isJdDetailImage('https://other.test/360buyimg.com/imgzone/jfs/a.jpg')).toBe(false);
+    });
+
+    it('checks for a late gate before the final extraction', async () => {
+        const dom = new JSDOM('<body>操作频繁</body>', { url: 'https://item.jd.com/100328272886.html', runScripts: 'outside-only' });
+        dom.window.fetch = vi.fn(async () => { throw new Error('unexpected request'); });
+        try {
+            const page = {
+                evaluate: vi.fn(async script => dom.window.eval(script))
+                    .mockResolvedValueOnce(dom.window.location.href)
+                    .mockResolvedValueOnce({ looksBlocked: false, onExpectedItemUrl: true }),
+                goto: vi.fn(), wait: vi.fn(),
+            };
+            await expect(command.func(page, { sku: '100328272886', images: 0 })).rejects.toMatchObject({ code: 'RATE_LIMITED' });
+            expect(dom.window.fetch).not.toHaveBeenCalled();
+        } finally {
+            dom.window.close();
+        }
+    });
+
     it('fails fast when a loaded product page has no detail images', async () => {
         const page = {
             evaluate: vi.fn()
                 .mockResolvedValueOnce('https://item.jd.com/100328272886.html')
-                .mockResolvedValueOnce({ looksBlocked: false })
+                .mockResolvedValueOnce({ looksBlocked: false, onExpectedItemUrl: true })
                 .mockResolvedValueOnce(undefined)
                 .mockResolvedValueOnce(null)
                 .mockResolvedValueOnce({
@@ -82,24 +142,15 @@ describe('jd item adapter', () => {
         const page = {
             evaluate: vi.fn()
                 .mockResolvedValueOnce('https://item.jd.com/100328272886.html')
-                .mockResolvedValueOnce({ looksBlocked: false })
-                .mockResolvedValueOnce(undefined)
-                .mockResolvedValueOnce(null)
+                .mockResolvedValueOnce({ looksBlocked: false, onExpectedItemUrl: true })
                 .mockResolvedValueOnce(data),
             goto: vi.fn(),
             wait: vi.fn(),
         };
         await expect(command.func(page, { sku: '100328272886', images: 0 })).resolves.toEqual([data]);
+        expect(page.wait).not.toHaveBeenCalled();
     });
-    it('normalizes JD item URL input to a SKU before building selectors', () => {
-        expect(__test__.normalizeJdSkuInput('100328272886')).toBe('100328272886');
-        expect(__test__.normalizeJdSkuInput('https://item.jd.com/100328272886.html?purchasetab=gfgm')).toBe('100328272886');
-        expect(__test__.normalizeJdSkuInput('skuId=10218494560141')).toBe('10218494560141');
-    });
-    it('includes expected columns', () => {
-        expect(command.columns).toEqual(expect.arrayContaining(['title', 'price', 'shop', 'specs', 'mainImages', 'detailImages']));
-        expect(command.columns).not.toContain('avifImages');
-    });
+
     it('extracts only detail avif images and respects the limit', () => {
         const result = __test__.extractAvifImages([
             'https://img14.360buyimg.com/n1/jfs/t1/normal.jpg',
@@ -146,107 +197,6 @@ describe('jd item adapter', () => {
             globalThis.document = previousDocument;
         }
     });
-    it('collects JD detail images from computed background images', () => {
-        const dom = new JSDOM(`
-      <div id="J-detail">
-        <div class="ssd-module computed-bg"></div>
-        <div class="ssd-module ignored-bg"></div>
-      </div>
-    `);
-        const previousDocument = globalThis.document;
-        const previousGetComputedStyle = globalThis.getComputedStyle;
-        globalThis.document = dom.window.document;
-        globalThis.getComputedStyle = ((element) => ({
-            background: '',
-            backgroundImage: element.classList.contains('computed-bg')
-                ? 'url("//img10.360buyimg.com/imgzone/jfs/t1/computed-detail.jpg.avif")'
-                : 'none',
-        }));
-        try {
-            expect(__test__.extractDetailImagesFromDom(10)).toEqual([
-                'https://img10.360buyimg.com/imgzone/jfs/t1/computed-detail.jpg.avif',
-            ]);
-        }
-        finally {
-            globalThis.document = previousDocument;
-            globalThis.getComputedStyle = previousGetComputedStyle;
-        }
-    });
-    it('collects JD detail images from inline JSON-like script text', () => {
-        const dom = new JSDOM(`
-      <h2 id="SPXQ-title">商品详情</h2>
-      <script>
-        window.__DETAIL_DATA__ = {
-          images: [
-            "https://img10.360buyimg.com/imgzone/jfs/t1/script-detail-a.jpg.avif",
-            "//img11.360buyimg.com/imgzone/jfs/t1/script-detail-b.gif"
-          ]
-        };
-      </script>
-    `);
-        const previousDocument = globalThis.document;
-        globalThis.document = dom.window.document;
-        try {
-            expect(__test__.extractDetailImagesFromDom(10)).toEqual([
-                'https://img10.360buyimg.com/imgzone/jfs/t1/script-detail-a.jpg.avif',
-                'https://img11.360buyimg.com/imgzone/jfs/t1/script-detail-b.gif',
-            ]);
-        }
-        finally {
-            globalThis.document = previousDocument;
-        }
-    });
-    it('collects JD detail images from same-origin iframe content', () => {
-        const dom = new JSDOM(`
-      <h2 id="SPXQ-title">商品详情</h2>
-      <iframe id="detail-frame"></iframe>
-    `, { url: 'https://item.jd.com/100328272886.html' });
-        const frameDom = new JSDOM(`
-      <div id="J-detail">
-        <img src="https://img10.360buyimg.com/imgzone/jfs/t1/frame-detail-a.jpg.avif" />
-        <div style="background-image:url(//img11.360buyimg.com/cms/jfs/t1/frame-detail-b.jpg.avif)"></div>
-      </div>
-    `, { url: 'https://item.jd.com/detail-frame.html' });
-        const iframe = dom.window.document.getElementById('detail-frame');
-        Object.defineProperty(iframe, 'contentDocument', { value: frameDom.window.document, configurable: true });
-        Object.defineProperty(iframe, 'contentWindow', { value: frameDom.window, configurable: true });
-        const previousDocument = globalThis.document;
-        globalThis.document = dom.window.document;
-        try {
-            expect(__test__.extractDetailImagesFromDom(10)).toEqual([
-                'https://img10.360buyimg.com/imgzone/jfs/t1/frame-detail-a.jpg.avif',
-                'https://img11.360buyimg.com/cms/jfs/t1/frame-detail-b.jpg.avif',
-            ]);
-        }
-        finally {
-            globalThis.document = previousDocument;
-        }
-    });
-    it('collects JD detail images from page data objects', async () => {
-        const dom = new JSDOM(`
-      <h2 id="SPXQ-title">商品详情</h2>
-    `);
-        globalThis.document = dom.window.document;
-        globalThis.window = dom.window;
-        globalThis.__PAGE_DATA__ = {
-            detail: {
-                images: [
-                    'https://img10.360buyimg.com/imgzone/jfs/t1/page-data-a.jpg.avif',
-                    { src: '//img11.360buyimg.com/imgzone/jfs/t1/page-data-b.webp' },
-                ],
-            },
-        };
-        try {
-            await expect(__test__.extractDetailImagesFromPage(10)).resolves.toEqual([
-                'https://img10.360buyimg.com/imgzone/jfs/t1/page-data-a.jpg.avif',
-                'https://img11.360buyimg.com/imgzone/jfs/t1/page-data-b.webp',
-            ]);
-        }
-        finally {
-            delete globalThis.__PAGE_DATA__;
-            restoreGlobals();
-        }
-    });
     it('collects JD detail images from network resource text', async () => {
         const dom = new JSDOM(`
       <h2 id="SPXQ-title">商品详情</h2>
@@ -270,43 +220,6 @@ describe('jd item adapter', () => {
         try {
             await expect(__test__.extractDetailImagesFromPage(10)).resolves.toEqual([
                 'https://img10.360buyimg.com/imgzone/jfs/t1/network-detail-a.jpg.avif',
-            ]);
-        }
-        finally {
-            globalThis.fetch = previousFetch;
-            restoreGlobals();
-        }
-    });
-    it('collects JD detail images from WareGraphic graphicContent', async () => {
-        const dom = new JSDOM(`
-      <h2 id="SPXQ-title">商品详情</h2>
-    `);
-        const previousFetch = globalThis.fetch;
-        globalThis.document = dom.window.document;
-        globalThis.window = dom.window;
-        globalThis.performance = {
-            getEntriesByType: () => [
-                { name: 'https://api.m.jd.com/client.action?functionId=pc_item_getWareGraphic&skuId=100328272886' },
-            ],
-            now: () => 0,
-        };
-        globalThis.fetch = (async () => ({
-            ok: true,
-            headers: { get: () => 'application/json' },
-            text: async () => JSON.stringify({
-                data: {
-                    graphicContent: `
-            <div style="background-image:url(//img30.360buyimg.com/sku/jfs/t1/ware-a.jpg)"></div>
-            <img src="https://img30.360buyimg.com/sku/jfs/t1/ware-b.png" />
-            <a href="https://item.jd.com/100328272886.html">not image</a>
-          `,
-                },
-            }),
-        }));
-        try {
-            await expect(__test__.extractDetailImagesFromPage(10)).resolves.toEqual([
-                'https://img30.360buyimg.com/sku/jfs/t1/ware-a.jpg',
-                'https://img30.360buyimg.com/sku/jfs/t1/ware-b.png',
             ]);
         }
         finally {

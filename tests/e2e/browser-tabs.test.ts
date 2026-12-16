@@ -1,10 +1,11 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { parseJsonOutput, runCli } from './helpers.js';
+import { parseJsonOutput, runCli as runBuiltCli } from './helpers.js';
+import { installTestBridge, type TestBridge } from './bridge-install.js';
 
 // Match the running CLI's package version so BrowserBridge does not classify
 // this fake daemon as stale (PR #1399 auto-restarts daemons whose
@@ -29,10 +30,18 @@ type FakeTab = {
 };
 
 type FakeDaemon = {
-  port: number;
   close: () => Promise<void>;
   maxInFlightExec: () => number;
+  commands: () => Array<{ action: string; op?: string; page?: string; url?: string }>;
 };
+
+let install: TestBridge;
+beforeAll(async () => { install = await installTestBridge(); });
+afterAll(() => install?.cleanup());
+
+function runCli(args: string[], options: Parameters<typeof runBuiltCli>[1] = {}) {
+  return runBuiltCli(args, { ...options, root: install.app, env: { ...install.env, ...options.env } });
+}
 
 async function readBody(req: IncomingMessage): Promise<string> {
   return await new Promise((resolve, reject) => {
@@ -56,12 +65,12 @@ async function startFakeDaemon(): Promise<FakeDaemon> {
   let nextId = 3;
   let inFlightExec = 0;
   let maxInFlightExec = 0;
+  const recordedCommands: Array<{ action: string; op?: string; page?: string; url?: string }> = [];
 
   const server = createServer(async (req, res) => {
     const pathname = req.url?.split('?')[0] ?? '/';
 
     if (req.method === 'GET' && pathname === '/status') {
-      const port = typeof server.address() === 'object' && server.address() ? server.address().port : 0;
       json(res, 200, {
         ok: true,
         pid: process.pid,
@@ -71,7 +80,7 @@ async function startFakeDaemon(): Promise<FakeDaemon> {
         extensionVersion: 'test',
         pending: 0,
         memoryMB: 1,
-        port,
+        port: install.port,
       });
       return;
     }
@@ -90,6 +99,12 @@ async function startFakeDaemon(): Promise<FakeDaemon> {
       url?: string;
       code?: string;
     };
+    recordedCommands.push({
+      action: body.action,
+      ...(body.op !== undefined ? { op: body.op } : {}),
+      ...(body.page !== undefined ? { page: body.page } : {}),
+      ...(body.url !== undefined ? { url: body.url } : {}),
+    });
 
     const listTabs = () => [...tabs.values()].map((tab, index) => ({ index, ...tab }));
     const tabByIndex = (index?: number) => index === undefined ? undefined : listTabs()[index];
@@ -100,7 +115,8 @@ async function startFakeDaemon(): Promise<FakeDaemon> {
           case 'list':
             json(res, 200, { id: body.id, ok: true, data: listTabs() });
             return;
-          case 'new': {
+          case 'new':
+          case 'new-fresh': {
             const page = `tab-${nextId++}`;
             const url = body.url ?? 'about:blank';
             tabs.set(page, {
@@ -135,6 +151,11 @@ async function startFakeDaemon(): Promise<FakeDaemon> {
             json(res, 200, { id: body.id, ok: false, error: `Unknown tabs op: ${body.op}` });
             return;
         }
+      }
+      case 'network-capture-start': {
+        const targetPage = typeof body.page === 'string' && tabs.has(body.page) ? body.page : 'tab-1';
+        json(res, 200, { id: body.id, ok: true, page: targetPage, data: { started: true } });
+        return;
       }
       case 'navigate': {
         const targetPage = typeof body.page === 'string' && tabs.has(body.page) ? body.page : 'tab-1';
@@ -184,30 +205,29 @@ async function startFakeDaemon(): Promise<FakeDaemon> {
     }
   });
 
-  await new Promise<void>((resolve) => {
-    server.listen(0, '127.0.0.1', () => resolve());
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(install.port, '127.0.0.1', () => {
+      server.off('error', reject);
+      resolve();
+    });
   });
 
-  const address = server.address();
-  if (!address || typeof address !== 'object') {
-    throw new Error('Failed to bind fake daemon port');
-  }
-
   return {
-    port: address.port,
     close: async () => {
       await new Promise<void>((resolve, reject) => {
         server.close((err) => err ? reject(err) : resolve());
       });
     },
     maxInFlightExec: () => maxInFlightExec,
+    commands: () => [...recordedCommands],
   };
 }
 
 describe('browser tab CLI e2e', () => {
   const daemons: FakeDaemon[] = [];
   const cacheDirs: string[] = [];
-  const browserArgs = (session: string, ...args: string[]) => ['browser', session, ...args];
+  const browserArgs = (session: string, ...args: string[]) => ['browser', '--session', session, ...args];
 
   afterEach(async () => {
     while (daemons.length > 0) {
@@ -221,10 +241,9 @@ describe('browser tab CLI e2e', () => {
   it('lists, creates, and closes tabs through the built CLI', async () => {
     const daemon = await startFakeDaemon();
     daemons.push(daemon);
-    const env = { OPENCLI_DAEMON_PORT: String(daemon.port) };
     const session = 'tabs-basic';
 
-    const listed = await runCli(browserArgs(session, 'tab', 'list'), { env });
+    const listed = await runCli(browserArgs(session, 'tab', 'list'));
     expect(listed.code).toBe(0);
     const listData = parseJsonOutput(listed.stdout);
     expect(listData).toEqual(expect.arrayContaining([
@@ -232,7 +251,7 @@ describe('browser tab CLI e2e', () => {
       expect.objectContaining({ page: 'tab-2', title: 'tab-two' }),
     ]));
 
-    const created = await runCli(browserArgs(session, 'tab', 'new', 'https://three.example/'), { env });
+    const created = await runCli(browserArgs(session, 'tab', 'new', 'https://three.example/'));
     expect(created.code).toBe(0);
     const createdData = parseJsonOutput(created.stdout);
     expect(createdData).toEqual(expect.objectContaining({
@@ -240,12 +259,12 @@ describe('browser tab CLI e2e', () => {
       url: 'https://three.example/',
     }));
 
-    const closed = await runCli(browserArgs(session, 'tab', 'close', 'tab-3'), { env });
+    const closed = await runCli(browserArgs(session, 'tab', 'close', 'tab-3'));
     expect(closed.code).toBe(0);
     const closedData = parseJsonOutput(closed.stdout);
     expect(closedData).toEqual({ closed: 'tab-3' });
 
-    const relisted = await runCli(browserArgs(session, 'tab', 'list'), { env });
+    const relisted = await runCli(browserArgs(session, 'tab', 'list'));
     expect(relisted.code).toBe(0);
     const relistedData = parseJsonOutput(relisted.stdout);
     expect(relistedData).toHaveLength(2);
@@ -255,12 +274,11 @@ describe('browser tab CLI e2e', () => {
   it('routes concurrent browser commands to their requested tabs', async () => {
     const daemon = await startFakeDaemon();
     daemons.push(daemon);
-    const env = { OPENCLI_DAEMON_PORT: String(daemon.port) };
     const session = 'tabs-concurrent';
 
     const [left, right] = await Promise.all([
-      runCli(browserArgs(session, 'eval', '--tab', 'tab-1', 'window.__delay = "left"'), { env, timeout: 30_000 }),
-      runCli(browserArgs(session, 'eval', '--tab', 'tab-2', 'window.__delay = "right"'), { env, timeout: 30_000 }),
+      runCli(browserArgs(session, 'eval', '--tab', 'tab-1', 'window.__delay = "left"'), { timeout: 30_000 }),
+      runCli(browserArgs(session, 'eval', '--tab', 'tab-2', 'window.__delay = "right"'), { timeout: 30_000 }),
     ]);
 
     expect(left.code).toBe(0);
@@ -280,7 +298,6 @@ describe('browser tab CLI e2e', () => {
     const cacheDir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-browser-tabs-'));
     cacheDirs.push(cacheDir);
     const env = {
-      OPENCLI_DAEMON_PORT: String(daemon.port),
       OPENCLI_CACHE_DIR: cacheDir,
     };
     const session = 'tabs-default-new';
@@ -300,7 +317,6 @@ describe('browser tab CLI e2e', () => {
     const cacheDir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-browser-tabs-'));
     cacheDirs.push(cacheDir);
     const env = {
-      OPENCLI_DAEMON_PORT: String(daemon.port),
       OPENCLI_CACHE_DIR: cacheDir,
     };
     const session = 'tabs-selected-default';
@@ -320,5 +336,38 @@ describe('browser tab CLI e2e', () => {
     const fallback = await runCli(browserArgs(session, 'eval', 'document.title'), { env });
     expect(fallback.code).toBe(0);
     expect(parseJsonOutput(fallback.stdout)).toEqual(expect.objectContaining({ page: 'tab-1', title: 'tab-one' }));
+  }, 30_000);
+
+  it('opens a fresh tab on browser open --fresh with capture and rejects --tab', async () => {
+    const daemon = await startFakeDaemon();
+    daemons.push(daemon);
+    const cacheDir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-browser-fresh-'));
+    cacheDirs.push(cacheDir);
+    const env = {
+      OPENCLI_CACHE_DIR: cacheDir,
+    };
+    const session = 'tabs-open-fresh';
+
+    const selected = await runCli(browserArgs(session, 'tab', 'select', 'tab-2'), { env });
+    expect(selected.code).toBe(0);
+
+    const conflict = await runCli(browserArgs(session, 'open', 'https://one.example/', '--fresh', '--tab', 'tab-1'), { env });
+    expect(conflict.code).toBe(2);
+    expect(parseJsonOutput(conflict.stdout).error.code).toBe('invalid_args');
+
+    const opened = await runCli(browserArgs(session, 'open', 'https://one.example/', '--fresh'), { env });
+    expect(opened.code).toBe(0);
+    expect(parseJsonOutput(opened.stdout)).toEqual({
+      url: 'https://one.example/',
+      page: 'tab-3',
+    });
+
+    const cmds = daemon.commands();
+    const newIdx = cmds.findIndex((c) => c.action === 'tabs' && c.op === 'new-fresh');
+    const capIdx = cmds.findIndex((c) => c.action === 'network-capture-start' && c.page === 'tab-3');
+    const navIdx = cmds.findIndex((c) => c.action === 'navigate' && c.page === 'tab-3' && c.url === 'https://one.example/');
+    expect(newIdx).toBeGreaterThanOrEqual(0);
+    expect(capIdx).toBeGreaterThan(newIdx);
+    expect(navIdx).toBeGreaterThan(capIdx);
   }, 30_000);
 });

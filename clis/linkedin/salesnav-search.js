@@ -1,7 +1,7 @@
 import { cli, Strategy } from '@jackwener/opencli/registry';
 import { ArgumentError, AuthRequiredError, CommandExecutionError, EmptyResultError } from '@jackwener/opencli/errors';
+import { LINKEDIN_DOMAIN, escapeRestliValue, linkedInFetch, normalizeWhitespace, parseLimit as parseBoundedLimit, requireLinkedInCookie, unwrapEvaluateResult } from './shared.js';
 
-const LINKEDIN_DOMAIN = 'www.linkedin.com';
 const SALES_HOME = 'https://www.linkedin.com/sales/';
 const LEAD_SEARCH_BASE = 'https://www.linkedin.com/sales-api/salesApiLeadSearch';
 // Versioned response decoration. LinkedIn bumps this on Sales Navigator
@@ -10,35 +10,20 @@ const LEAD_SEARCH_BASE = 'https://www.linkedin.com/sales-api/salesApiLeadSearch'
 const LEAD_SEARCH_DECORATION = 'com.linkedin.sales.deco.desktop.searchv2.LeadSearchResult-14';
 const PAGE_SIZE = 25;
 
-function normalizeWhitespace(value) {
-  return String(value ?? '').replace(/[  ]/g, ' ').replace(/\s+/g, ' ').trim();
-}
-
 function requireStringArg(args, key, label = key) {
   const value = normalizeWhitespace(args[key]);
   if (!value) throw new ArgumentError(`${label} is required`);
   return value;
 }
 
-function parseLimit(value) {
-  if (value === undefined || value === null || value === '') return 25;
-  const limit = Number(value);
-  if (!Number.isInteger(limit) || limit < 1 || limit > 500) {
-    throw new ArgumentError('--limit must be an integer between 1 and 500');
-  }
-  return limit;
-}
+const parseLimit = value => parseBoundedLimit(value, 25, 500);
 
-function unwrapEvaluateResult(payload) {
-  if (payload && typeof payload === 'object' && 'data' in payload && 'session' in payload) return payload.data;
-  return payload;
-}
-
-// Sales Navigator keeps the structural ( ) , : of the query literal and only
-// percent-encodes the keyword value.
+// Sales Navigator keeps the structural ( ) , : of the query literal; the keyword
+// value is Rest.li-escaped and then URL-encoded so its own reserved characters
+// stay inside the value (#2714).
 function leadSearchUrl(keywords, start) {
   const query = '(spellCorrectionEnabled:true,recentSearchParam:(doLogHistory:true),keywords:'
-    + encodeURIComponent(keywords) + ')';
+    + encodeURIComponent(escapeRestliValue(keywords)) + ')';
   return LEAD_SEARCH_BASE
     + '?q=searchQuery&query=' + query
     + '&start=' + start + '&count=' + PAGE_SIZE
@@ -53,7 +38,7 @@ function fetchLeadSearchScript(url, csrf) {
       accept: 'application/json',
     };
     try {
-      const res = await fetch(${JSON.stringify(url)}, { credentials: 'include', headers });
+      const res = await (${linkedInFetch.toString()})(${JSON.stringify(url)}, { headers });
       if (res.status === 401 || res.status === 403) return { authRequired: true, status: res.status };
       if (!res.ok) return { error: 'HTTP ' + res.status };
       return { json: await res.json() };
@@ -145,12 +130,7 @@ cli({
     await page.goto(SALES_HOME);
     await page.wait(6);
 
-    const cookies = await page.getCookies({ url: 'https://www.linkedin.com' });
-    const jsession = cookies.find((c) => c.name === 'JSESSIONID')?.value;
-    if (!jsession) {
-      throw new AuthRequiredError(LINKEDIN_DOMAIN, 'LinkedIn JSESSIONID cookie not found. Please sign in to LinkedIn.');
-    }
-    const csrf = jsession.replace(/^\"|\"$/g, '');
+    const csrf = await requireLinkedInCookie(page, 'linkedin salesnav-search');
 
     const leads = [];
     const seen = new Set();

@@ -1,7 +1,7 @@
 import { cli, Strategy } from '@jackwener/opencli/registry';
-import { CliError, CommandExecutionError, EXIT_CODES } from '@jackwener/opencli/errors';
+import { CliError, CommandExecutionError, EXIT_CODES, TimeoutError } from '@jackwener/opencli/errors';
 import {
-    DEEPSEEK_DOMAIN, DEEPSEEK_URL, ensureOnDeepSeek, selectModel, setFeature,
+    DEEPSEEK_DOMAIN, ensureOnDeepSeek, ensureFreshConversation, selectModel, setFeature,
     sendMessage, sendWithFile, getBubbleCount, waitForResponse, parseBoolFlag, withRetry,
     pickResumeUrl, TEXTAREA_SELECTOR,
 } from './utils.js';
@@ -20,7 +20,7 @@ export const askCommand = cli({
         { name: 'prompt', positional: true, required: true, help: 'Prompt to send' },
         { name: 'timeout', type: 'int', default: 120, help: 'Max seconds to wait for response' },
         { name: 'new', type: 'boolean', default: false, help: 'Start a new chat before sending' },
-        { name: 'model', default: 'instant', choices: ['instant', 'expert', 'vision'], help: 'Model to use: instant, expert, or vision' },
+        { name: 'model', choices: ['instant', 'expert', 'vision'], help: 'Explicitly select a model; omitted uses the current DeepSeek model' },
         { name: 'think', type: 'boolean', default: false, help: 'Enable DeepThink mode' },
         { name: 'search', type: 'boolean', default: false, help: 'Enable web search' },
         { name: 'file', help: 'Attach a file (PDF, image, text) with the prompt' },
@@ -32,6 +32,7 @@ export const askCommand = cli({
         const timeoutMs = (kwargs.timeout || 120) * 1000;
         const wantThink = parseBoolFlag(kwargs.think);
         const wantSearch = parseBoolFlag(kwargs.search);
+        const wantNew = parseBoolFlag(kwargs.new);
         const wantModel = kwargs.model || 'instant';
 
         if ((wantModel === 'vision' || wantModel === 'expert') && wantSearch) {
@@ -43,15 +44,8 @@ export const askCommand = cli({
             );
         }
 
-        if (parseBoolFlag(kwargs.new)) {
-            await page.goto(DEEPSEEK_URL);
-            // Wait for the composer to mount instead of a fixed 3 s sleep.
-            try {
-                await page.wait({ selector: TEXTAREA_SELECTOR, timeout: 8 });
-            } catch {
-                // Selector still missing → downstream selectModel/sendMessage
-                // will surface the failure with a typed error.
-            }
+        if (wantNew) {
+            await ensureFreshConversation(page);
         } else {
             const navigated = await ensureOnDeepSeek(page);
             if (navigated) {
@@ -74,11 +68,15 @@ export const askCommand = cli({
             }
         }
 
-        // Model selector is only available on the new-chat page, not inside
-        // an existing conversation. Skip it when we resumed a prior thread.
+        // Only select a model when the caller explicitly requested one. The
+        // default model needs no UI action, and DeepSeek may hide the selector.
         const currentUrl = await page.evaluate('window.location.href') || '';
         const inConversation = currentUrl.includes('/a/chat/s/');
         const modelExplicit = kwargs.__opencliOptionSources?.model === 'cli';
+
+        if (wantNew && inConversation) {
+            throw new CommandExecutionError('DeepSeek restored a previous conversation before model selection.');
+        }
 
         if (inConversation && modelExplicit) {
             throw new CliError(
@@ -89,7 +87,7 @@ export const askCommand = cli({
             );
         }
 
-        if (!inConversation) {
+        if (!inConversation && modelExplicit) {
             const modelResult = await withRetry(() => selectModel(page, wantModel));
             if (!modelResult?.ok) {
                 throw new CommandExecutionError(`Could not switch to ${wantModel} model`);
@@ -113,41 +111,31 @@ export const askCommand = cli({
             }
         }
 
-        // No settle wait after toggles: the next CDP eval below already gives
-        // React time to flush the aria-checked state.
-
-        if (kwargs.file) {
-            const baseline = await withRetry(() => getBubbleCount(page));
-            try {
-                const fileResult = await sendWithFile(page, kwargs.file, prompt);
-                if (fileResult && !fileResult.ok) {
-                    throw new CommandExecutionError(fileResult.reason || 'Failed to attach file');
-                }
-            } catch (err) {
-                // SPA navigates after send; "Promise was collected" means send succeeded
-                if (!String(err?.message || err).includes('Promise was collected')) throw err;
-            }
-            // waitForResponse polls every 3 s for new bubbles, so the previous
-            // 3 s settle here was a redundant sleep on top of the first poll.
-            const result = await waitForResponse(page, baseline, prompt, timeoutMs, wantThink);
-            if (!result) {
-                return [{ response: `[NO RESPONSE] No reply within ${kwargs.timeout}s.` }];
-            }
-            if (wantThink && typeof result === 'object' && result.response !== undefined) {
-                return [result];
-            }
-            return [{ response: result }];
+        const baseline = await withRetry(() => getBubbleCount(page));
+        if (wantNew && baseline !== 0) {
+            throw new CommandExecutionError('DeepSeek restored a previous conversation before submission.');
         }
 
-        const baseline = await withRetry(() => getBubbleCount(page));
-        const sendResult = await withRetry(() => sendMessage(page, prompt));
-        if (!sendResult?.ok) {
-            throw new CommandExecutionError(sendResult?.reason || 'Failed to send message');
+        // Submission is not idempotent. Never replay a click after losing its result.
+        let sent;
+        try {
+            sent = kwargs.file
+                ? await sendWithFile(page, kwargs.file, prompt, wantNew)
+                : await sendMessage(page, prompt, wantNew);
+        } catch (err) {
+            if (!String(err?.message ?? err).includes('Promise was collected')) throw err;
+            throw new CommandExecutionError(
+                'DeepSeek navigated during submission. Delivery is unconfirmed.',
+                'Check the conversation before retrying to avoid a duplicate message.',
+            );
+        }
+        if (!sent?.ok) {
+            throw new CommandExecutionError(sent?.reason || 'Could not confirm DeepSeek submission');
         }
 
         const result = await waitForResponse(page, baseline, prompt, timeoutMs, wantThink);
         if (!result) {
-            return [{ response: `[NO RESPONSE] No reply within ${kwargs.timeout}s.` }];
+            throw new TimeoutError('deepseek ask', kwargs.timeout, 'No DeepSeek reply observed before timeout. Retry with --timeout increased.');
         }
 
         if (wantThink && typeof result === 'object' && result.response !== undefined) {

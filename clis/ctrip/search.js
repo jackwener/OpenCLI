@@ -7,6 +7,7 @@ import { fetchSuggest, mapSuggestRow, parseLimit } from './utils.js';
 
 cli({
     site: 'ctrip',
+    domain: 'ctrip.com',
     name: 'search',
     access: 'read',
     description: '搜索携程目的地、景区、火车站和地标联想结果',
@@ -14,7 +15,7 @@ cli({
     browser: false,
     args: [
         { name: 'query', required: true, positional: true, help: 'Search keyword (city, scenic spot, landmark)' },
-        { name: 'limit', type: 'int', default: 15, help: 'Number of results (1-50)' },
+        { name: 'limit', default: 15, help: 'Number of results (1-50)' },
     ],
     columns: [
         'rank', 'id', 'type', 'displayType', 'name', 'eName',

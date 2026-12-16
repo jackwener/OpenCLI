@@ -2,7 +2,36 @@
  * Bilibili shared helpers: WBI signing, authenticated fetch, nav data, UID resolution.
  */
 import https from 'node:https';
-import { AuthRequiredError, CommandExecutionError, EmptyResultError } from '@jackwener/opencli/errors';
+import { ArgumentError, AuthRequiredError, CommandExecutionError, EmptyResultError } from '@jackwener/opencli/errors';
+
+const EXACT_BVID_RE = /^BV[0-9A-Za-z]{10}$/;
+const VIDEO_HOSTS = new Set(['bilibili.com', 'www.bilibili.com', 'm.bilibili.com']);
+
+/**
+ * Parse one exact, case-sensitive BVID or a trusted bilibili.com video URL.
+ * Unlike the legacy short-link resolver, this is synchronous and never treats
+ * malformed input as a b23.tv network lookup.
+ */
+export function parseBvidOrVideoUrl(value) {
+    const raw = String(value ?? '').trim();
+    if (EXACT_BVID_RE.test(raw)) return raw;
+
+    let parsed;
+    try {
+        parsed = new URL(raw);
+    }
+    catch {
+        throw new ArgumentError('Expected an exact BVID or bilibili.com video URL, for example BV1xx411c7mD');
+    }
+    if (!VIDEO_HOSTS.has(parsed.hostname) || parsed.protocol !== 'https:' || parsed.username || parsed.password || parsed.port) {
+        throw new ArgumentError('Expected a trusted HTTPS bilibili.com video URL without credentials or a custom port');
+    }
+    const match = parsed.pathname.match(/^\/video\/(BV[0-9A-Za-z]{10})\/?$/);
+    if (!match) {
+        throw new ArgumentError('Bilibili video URL did not contain an exact case-sensitive BVID');
+    }
+    return match[1];
+}
 /**
  * Resolve Bilibili short URL / short code to BV ID.
  * Supports: BV1MV9NBtENN, XYzsqGa, b23.tv/XYzsqGa, https://b23.tv/XYzsqGa
@@ -47,6 +76,70 @@ export function resolveBvid(input) {
         req.setTimeout(4000, () => { req.destroy(); reject(new Error(`Timeout resolving short URL: ${trimmed}`)); });
     });
 }
+/**
+ * 解析 --page 选集序号（分P / 视频选集）。
+ * 缺省/空串 → null（不下钻，保持整集默认 P1 旧行为）。
+ * 非正十进制整数 → 抛 ArgumentError（参数错误，不静默吞）。
+ */
+export function parsePageArg(value) {
+    if (value == null || value === '') return null;
+    if (typeof value === 'number') {
+        if (Number.isSafeInteger(value) && value >= 1) return value;
+        throw new ArgumentError(`--page must be a positive decimal integer, got: ${value}`);
+    }
+    if (typeof value !== 'string' || !/^[1-9]\d*$/.test(value)) {
+        throw new ArgumentError(`--page must be a positive decimal integer, got: ${String(value)}`);
+    }
+    const n = Number(value);
+    if (!Number.isSafeInteger(n)) {
+        throw new ArgumentError(`--page is too large: ${value}`);
+    }
+    return n;
+}
+
+function readApiPositiveInteger(value, label) {
+    if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 1) {
+        return value;
+    }
+    if (typeof value === 'string' && /^[1-9]\d*$/.test(value)) {
+        const n = Number(value);
+        if (Number.isSafeInteger(n)) return n;
+    }
+    throw new CommandExecutionError(`Bilibili view API returned a malformed ${label}`);
+}
+
+/**
+ * 从 view API 的 data.pages 数组取第 N 集（1-based）。
+ * page/cid 都以 view API 的 pages[] 为 source-of-truth；缺失、重复或畸形都 fail closed。
+ * 返回该集 raw 对象（含 cid / part(分集标题) / page / duration）。
+ */
+export function selectVideoPart(viewData, pageNum) {
+    const pages = Array.isArray(viewData?.pages) ? viewData.pages : null;
+    if (!pages || pages.length === 0) {
+        throw new CommandExecutionError('Bilibili view API did not return pages[] for --page selection');
+    }
+    const matches = [];
+    for (const entry of pages) {
+        if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+            throw new CommandExecutionError('Bilibili view API returned a malformed pages[] entry');
+        }
+        const apiPage = readApiPositiveInteger(entry.page, 'page number');
+        if (apiPage === pageNum) {
+            matches.push(entry);
+        }
+    }
+    if (matches.length > 1) {
+        throw new CommandExecutionError(`Bilibili view API returned duplicate page entries for p=${pageNum}`);
+    }
+    const part = matches[0];
+    if (!part) {
+        const total = pages.length || viewData?.videos || 1;
+        throw new CommandExecutionError(`分P 序号超出范围：p=${pageNum}（该视频共 ${total} 集）`);
+    }
+    readApiPositiveInteger(part.cid, `cid for p=${pageNum}`);
+    return part;
+}
+
 const MIXIN_KEY_ENC_TAB = [
     46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35, 27, 43, 5, 49,
     33, 9, 42, 19, 29, 28, 14, 39, 12, 38, 41, 13, 37, 48, 7, 16, 24, 55, 40,
@@ -55,6 +148,46 @@ const MIXIN_KEY_ENC_TAB = [
 ];
 export function stripHtml(s) {
     return s.replace(/<[^>]+>/g, '').replace(/&[a-z]+;/gi, ' ').trim();
+}
+
+/**
+ * 列表类接口的时长是展示文本（"07:14" / "1:02:03" / "7:14"），转成秒。
+ * 无法解析（空串、"直播中" 之类）返回 0——这些接口本来就不保证每条都有时长，
+ * 调用方按 0 = 未知处理，比抛错更贴合列表语义。
+ */
+export function parseDurationText(value) {
+    if (typeof value === 'number' && Number.isFinite(value)) return Math.max(0, Math.trunc(value));
+    const text = String(value ?? '').trim();
+    // 第一段不限位数：search 对合集类视频给的是总分钟数，"2398:14" 这种四位很常见。
+    if (!/^\d+(:\d{1,2}){1,2}$/.test(text)) return 0;
+    const parts = text.split(':').map(Number);
+    const seconds = parts.reduce((total, part) => total * 60 + part, 0);
+    return Number.isSafeInteger(seconds) ? seconds : 0;
+}
+
+/**
+ * 列表类接口的播放 / 弹幕数有两种形态：数字（search / user-videos）和展示文本
+ * （动态流的 "1.2万" / "3.4亿"）。统一转成数字，无法解析返回 0。
+ * 注意万 / 亿 是 B 站自己截断过的，1.2万 只能还原成 12000，不是精确值。
+ */
+export function parseCountText(value) {
+    if (typeof value === 'number' && Number.isFinite(value)) return Math.max(0, Math.trunc(value));
+    const text = String(value ?? '').trim().replace(/,/g, '');
+    const match = text.match(/^(\d+(?:\.\d+)?)\s*([万亿])?$/);
+    if (!match) return 0;
+    const scale = match[2] === '亿' ? 1e8 : match[2] === '万' ? 1e4 : 1;
+    return Math.round(Number(match[1]) * scale);
+}
+
+/**
+ * B 站的图片地址经常返回 http:// 或协议相对的 //i0.hdslb.com/…，统一升到 https。
+ */
+export function httpsUrl(value) {
+    const url = String(value ?? '').trim();
+    if (!url) return '';
+    if (url.startsWith('//')) return `https:${url}`;
+    if (url.startsWith('http://')) return `https://${url.slice('http://'.length)}`;
+    return url;
 }
 export function payloadData(payload) {
     return payload?.data ?? payload;

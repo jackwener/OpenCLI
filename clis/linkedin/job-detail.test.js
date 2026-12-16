@@ -1,34 +1,19 @@
-import { describe, expect, it } from 'vitest';
+import { JSDOM } from 'jsdom';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { getRegistry } from '@jackwener/opencli/registry';
 import { ArgumentError, CommandExecutionError } from '@jackwener/opencli/errors';
 import './job-detail.js';
 
-const {
-  normalizeJobUrl,
-  normalizePublicJobUrl,
-  decodeLinkedinRedirect,
-  extractPublicDescriptionFromHtml,
-  normalizeDetail,
-} = await import('./job-detail.js').then((m) => m.__test__);
+const { normalizeJobUrl, decodeLinkedinRedirect, normalizeDetail } = await import('./job-detail.js').then((m) => m.__test__);
+
+const windows = [];
+afterEach(() => { for (const w of windows.splice(0)) w.close(); });
 
 describe('linkedin job-detail adapter', () => {
   const command = getRegistry().get('linkedin/job-detail');
 
-  it('registers command shape', () => {
-    expect(command).toBeDefined();
-    expect(command.strategy).toBe('cookie');
-    expect(command.browser).toBe(true);
-    expect(command.columns).toContain('description');
-  });
-
   it('normalizes exact LinkedIn job urls', () => {
-    expect(normalizeJobUrl('https://www.linkedin.com/jobs/view/123456?x=1')).toBe('https://www.linkedin.com/jobs/search/?currentJobId=123456');
-  });
-
-  it('normalizes public LinkedIn job urls', () => {
-    expect(normalizePublicJobUrl('https://www.linkedin.com/jobs/view/123456?x=1')).toBe('https://www.linkedin.com/jobs/view/123456');
-    expect(normalizePublicJobUrl('https://www.linkedin.com/jobs/view/senior-engineer-at-acme-123456')).toBe('https://www.linkedin.com/jobs/view/123456');
-    expect(normalizePublicJobUrl('https://www.linkedin.com/jobs/search/?currentJobId=123456')).toBe('https://www.linkedin.com/jobs/view/123456');
+    expect(normalizeJobUrl('https://www.linkedin.com/jobs/view/123456?x=1')).toBe('https://www.linkedin.com/jobs/view/123456/');
   });
 
   it('rejects non-job URLs', () => {
@@ -42,23 +27,63 @@ describe('linkedin job-detail adapter', () => {
     expect(decodeLinkedinRedirect('javascript:alert(1)')).toBe('');
   });
 
-  it('extracts public job descriptions from LinkedIn HTML', () => {
-    expect(extractPublicDescriptionFromHtml(`
-      <html><body>
-        <div>Report this job</div>
-        <p>We're looking for Next.js Developers.</p>
-        <ul><li>Build web applications using Next.js and React.</li></ul>
-        <h3>Seniority level</h3>
-      </body></html>
-    `)).toBe("We're looking for Next.js Developers. Build web applications using Next.js and React.");
-    expect(extractPublicDescriptionFromHtml(`
-      <script type="application/ld+json">{"description":"<p>Design and build coding benchmarks for AI models.</p>"}</script>
-    `)).toBe('Design and build coding benchmarks for AI models.');
-  });
-
   it('requires stable title in extracted detail', () => {
     expect(() => normalizeDetail({ title: '' })).toThrow(CommandExecutionError);
     expect(normalizeDetail({ title: 'Senior Engineer', company: 'Acme', description: 'Build things' }))
       .toMatchObject({ title: 'Senior Engineer', company: 'Acme', description: 'Build things' });
+  });
+
+  function jobPage(html, landedUrl) {
+    const dom = new JSDOM(html, { url: 'https://www.linkedin.com/jobs/view/123/', runScripts: 'outside-only' });
+    windows.push(dom.window);
+    const unrelated = vi.fn();
+    dom.window.document.querySelector('aside button')?.addEventListener('click', unrelated);
+    const page = {
+      goto: vi.fn(async url => dom.reconfigure({ url: landedUrl || url })),
+      wait: vi.fn(), sleep: vi.fn(),
+      evaluate: vi.fn(async script => dom.window.eval(script)),
+    };
+    return { page, unrelated };
+  }
+
+  it('reads only the requested public JobPosting, without clicking unrelated controls', async () => {
+    const { page, unrelated } = jobPage(`
+      <aside><button>More</button></aside>
+      <script type="application/ld+json">{"@type":"WebSite","description":"Other"}</script>
+      <script type="application/ld+json">{"@graph":[
+        {"@type":"JobPosting","url":"https://www.linkedin.com/jobs/view/89/","title":"Incorrect"},
+        {"@type":"JobPosting","url":"https://www.linkedin.com/jobs/view/123/","title":"Engineer",
+          "description":"<p>Design &amp; code</p><p>Build systems</p>","hiringOrganization":{"name":"Acme"}}
+      ]}</script>`);
+    const [row] = await command.func(page, { 'job-url': 'https://www.linkedin.com/jobs/view/engineer-at-acme-123/' });
+    expect(row).toMatchObject({ title: 'Engineer', description: 'Design & code Build systems', company: 'Acme' });
+    expect(unrelated).not.toHaveBeenCalled();
+    expect(page.goto).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not combine the current job with an unrelated recommendation or heading', async () => {
+    const { page, unrelated } = jobPage(`<aside><button>Show more</button><h1>Global nav</h1></aside>
+      <main><h1>Analyst</h1><div id="job-details">Analyse trends.</div>
+      <script type="application/ld+json">{"@type":"JobPosting","title":"Unrelated",
+        "url":"https://www.linkedin.com/jobs/view/999/","description":"Not this job"}</script></main>`);
+    const [row] = await command.func(page, { 'job-url': 'https://www.linkedin.com/jobs/search/?currentJobId=123' });
+    expect(row).toMatchObject({ title: 'Analyst', description: 'Analyse trends.' });
+    expect(unrelated).not.toHaveBeenCalled();
+  });
+
+  it('keeps a public JobPosting readable with a sign-in link in the navigation', async () => {
+    const { page } = jobPage('<title>Sign in | LinkedIn</title><main><h1>Engineer</h1><div id="job-details">Build.</div></main>');
+    const [row] = await command.func(page, { 'job-url': 'https://www.linkedin.com/jobs/view/123/' });
+    expect(row).toMatchObject({ title: 'Engineer', description: 'Build.' });
+  });
+
+  it('refuses a different landed job', async () => {
+    const { page } = jobPage('<main><h1>Other job</h1></main>', 'https://www.linkedin.com/jobs/view/999/');
+    await expect(command.func(page, { 'job-url': 'https://www.linkedin.com/jobs/view/123/' }))
+      .rejects.toMatchObject({ code: 'COMMAND_EXEC' });
+  });
+
+  it.each(['view/123abc', 'search/?currentJobId=123abc', 'search/?currentJobId=1&currentJobId=2'])('rejects ambiguous job ids in %s', path => {
+    expect(() => normalizeJobUrl('https://www.linkedin.com/jobs/' + path)).toThrow(ArgumentError);
   });
 });
