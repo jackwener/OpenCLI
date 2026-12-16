@@ -388,7 +388,7 @@ describe('createProgram root help descriptions', () => {
     }
   });
 
-  it('separates command args from common options in structured help', () => {
+  it('separates command args from common options in structured help', async () => {
     const registry = getRegistry();
     const snapshot = new Map(registry);
     const argv = process.argv;
@@ -410,11 +410,11 @@ describe('createProgram root help descriptions', () => {
       });
 
       const program = createProgram('', '');
-      const site = program.commands.find(cmd => cmd.name() === 'bilibili');
-      const command = site!.commands.find(cmd => cmd.name() === 'video');
-      expect(command).toBeTruthy();
       process.argv = ['node', 'opencli', 'bilibili', 'video', '--help', '-f', 'yaml'];
-      const data = yaml.load(command!.helpInformation()) as any;
+      let output = '';
+      program.commands.find(cmd => cmd.name() === 'bilibili')!.configureOutput({ writeOut: text => { output += text; } });
+      await expect(program.parseAsync(process.argv)).rejects.toMatchObject({ code: 'commander.helpDisplayed' });
+      const data = yaml.load(output) as any;
 
       expect(data.usage).toBe('opencli bilibili video <bvid> [options]');
       expect(data.browser).toBe(true);

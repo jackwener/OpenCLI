@@ -93,8 +93,6 @@ try {
   }
 
   const { discoverClis, discoverCliRoot, discoverPlugins, ensureUserCliCompatShims, ensureUserAdapters } = await import('./discovery.js');
-  const { getCompletions } = await import('./completion.js');
-  const { runCli } = await import('./cli.js');
   const { emitHook } = await import('./hooks.js');
   const { installNodeNetwork } = await import('./node-network.js');
   const { registerUpdateNoticeOnExit, checkForUpdateBackground } = await import('./update-check.js');
@@ -138,12 +136,14 @@ try {
 
   // ── Fallback completion: manifest unavailable, use full registry ─────────
   if (completion) {
+    const { getCompletions } = await import('./completion.js');
     const candidates = getCompletions(completion.words, completion.cursor);
     process.stdout.write(candidates.join('\n') + '\n');
     process.exit(EXIT_CODES.SUCCESS);
   }
 
   // Resolve short flags against the same registry as Commander, including aliases and overrides.
+  const { runCli } = await import('./cli.js');
   const { escapeLeadingDashPositional } = await import('./cli-argv-preprocess.js');
   process.argv.splice(2, process.argv.length - 2,
     ...escapeLeadingDashPositional(process.argv.slice(2), getRegistry()));
