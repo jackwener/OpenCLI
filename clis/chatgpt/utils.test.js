@@ -1113,6 +1113,16 @@ describe('chatgpt ask response extraction boundary', () => {
         });
     }
 
+    it('never pairs an unanswered prompt with the answer to a later user turn', async () => {
+        mockAdvancingClock();
+        const page = createResponseWaitPage([[
+            { Role: 'User', Text: 'mine' },
+            { Role: 'User', Text: 'another question' },
+            { Role: 'Assistant', Text: 'a different reply' },
+        ]]);
+        await expect(waitForChatGPTResponse(page, 0, 'mine', 6)).rejects.toThrow(/timed out/);
+    });
+
     it('does not return a stale baseline assistant pair for repeated prompts', async () => {
         mockAdvancingClock();
         const baselineMessages = [
@@ -1458,7 +1468,7 @@ describe('chatgpt send selectors', () => {
 
     it('prefers the site send control over other localized buttons', async () => {
         const { clicked, page } = createSendDomPage(composerForm.replace('<button', '<button type="button" aria-label="Send">Other</button><button'));
-        await expect(sendChatGPTMessage(page, 'hello')).resolves.toBe(true);
+        await expect(sendChatGPTMessage(page, 'hello')).resolves.toMatchObject({ conversationId: 'test-conv' });
         expect(clicked).toEqual(['send-button']);
     });
 
@@ -1467,7 +1477,7 @@ describe('chatgpt send selectors', () => {
         page.wait.mockImplementation(async seconds => {
             if (seconds === 0.5 && page.wait.mock.calls.length > 2) document.querySelector('button').disabled = false;
         });
-        await expect(sendChatGPTMessage(page, 'first\nsecond')).resolves.toBe(true);
+        await expect(sendChatGPTMessage(page, 'first\nsecond')).resolves.toMatchObject({ conversationId: 'test-conv' });
         expect(clicked).toEqual(['送出']);
     });
 
@@ -1486,16 +1496,22 @@ describe('chatgpt send selectors', () => {
     });
 
     function createSendDomPage(html) {
-        const dom = new JSDOM(html, { url: 'https://chatgpt.com/', runScripts: 'outside-only' });
+        const dom = new JSDOM(html, { url: 'https://chatgpt.com/c/test-conv', runScripts: 'outside-only' });
         dom.window.HTMLElement.prototype.scrollIntoView = () => { };
         dom.window.document.execCommand = () => true;
         for (const el of dom.window.document.querySelectorAll('div, button')) {
             el.getBoundingClientRect = () => ({ width: 40, height: 40, left: 0, top: 0, right: 40, bottom: 40 });
         }
         const clicked = [];
+        let prompt;
         dom.window.document.querySelectorAll('button').forEach((btn) => {
             btn.addEventListener('click', (e) => {
                 e.preventDefault();
+                const message = dom.window.document.createElement('div');
+                message.setAttribute('data-message-author-role', 'user');
+                message.textContent = prompt || Array.from(dom.window.document.querySelectorAll('#prompt-textarea p'), p => p.lastChild.textContent.trim()).join('\n');
+                message.getBoundingClientRect = () => ({ width: 80, height: 24 });
+                dom.window.document.body.append(message);
                 clicked.push(btn.getAttribute('aria-label') || btn.getAttribute('data-testid'));
             });
         });
@@ -1504,7 +1520,7 @@ describe('chatgpt send selectors', () => {
             page: {
                 wait: vi.fn().mockResolvedValue(undefined),
                 nativeClick: vi.fn().mockResolvedValue(undefined),
-                nativeType: vi.fn(async text => { dom.window.document.activeElement.textContent = text; }),
+                nativeType: vi.fn(async text => { prompt = text; dom.window.document.activeElement.textContent = text; }),
                 evaluate: vi.fn((script) => Promise.resolve(dom.window.eval(String(script)))),
             },
         };
@@ -1531,7 +1547,7 @@ describe('chatgpt send selectors', () => {
         page.nativeType.mockImplementationOnce(async () => {
             document.activeElement.innerHTML = '<p><span contenteditable="false">file.pdf</span> first</p><p>second</p>';
         });
-        await expect(sendChatGPTMessage(page, 'first\nsecond')).resolves.toBe(true);
+        await expect(sendChatGPTMessage(page, 'first\nsecond')).resolves.toMatchObject({ conversationId: 'test-conv' });
         expect(clicked).toEqual(['send-button']);
     });
 
@@ -1551,7 +1567,7 @@ describe('chatgpt send selectors', () => {
         const { clicked, page } = createSendDomPage(`
             <!doctype html>
             <form data-chatgpt-composer>
-                <div id="prompt-textarea" class="ProseMirror" contenteditable="true" role="textbox"><p>Bonjour</p></div>
+                <div id="prompt-textarea" class="ProseMirror" contenteditable="true" role="textbox"><p><br></p></div>
                 <button type="button" aria-label="Ajouter des fichiers et plus encore">+</button>
                 <button type="button" aria-label="Sélectionner le modèle ChatGPT">GPT</button>
                 <button type="button" aria-label="Dicter">Mic</button>
@@ -1559,7 +1575,7 @@ describe('chatgpt send selectors', () => {
             </form>
         `);
 
-        await expect(sendChatGPTMessage(page, 'Bonjour')).resolves.toBe(true);
+        await expect(sendChatGPTMessage(page, 'Bonjour')).resolves.toMatchObject({ conversationId: 'test-conv' });
         expect(clicked).toEqual(['Envoyer']);
     });
 
@@ -1567,14 +1583,14 @@ describe('chatgpt send selectors', () => {
         const { clicked, page } = createSendDomPage(`
             <!doctype html>
             <form data-chatgpt-composer>
-                <div id="prompt-textarea" class="ProseMirror" contenteditable="true" role="textbox"><p>Привет</p></div>
+                <div id="prompt-textarea" class="ProseMirror" contenteditable="true" role="textbox"><p><br></p></div>
                 <button type="button" aria-label="Прикрепить файл">+</button>
                 <button type="submit" data-testid="voice-button" aria-label="Voice">Mic</button>
                 <button type="submit" aria-label="Отправить">↑</button>
             </form>
         `);
 
-        await expect(sendChatGPTMessage(page, 'Привет')).resolves.toBe(true);
+        await expect(sendChatGPTMessage(page, 'Привет')).resolves.toMatchObject({ conversationId: 'test-conv' });
         expect(clicked).toEqual(['Отправить']);
     });
 
@@ -1582,7 +1598,7 @@ describe('chatgpt send selectors', () => {
         const { clicked, page } = createSendDomPage(`
             <!doctype html>
             <form data-chatgpt-composer>
-                <div id="prompt-textarea" class="ProseMirror" contenteditable="true" role="textbox"><p>hello</p></div>
+                <div id="prompt-textarea" class="ProseMirror" contenteditable="true" role="textbox"><p><br></p></div>
                 <button type="submit" data-testid="stop-button" aria-label="Arrêter la diffusion">Stop</button>
             </form>
         `);

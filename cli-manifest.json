@@ -5988,7 +5988,9 @@
     ],
     "columns": [
       "Status",
-      "InjectedText"
+      "InjectedText",
+      "conversation_id",
+      "conversation_url"
     ],
     "type": "js",
     "modulePath": "chatgpt/send.js",

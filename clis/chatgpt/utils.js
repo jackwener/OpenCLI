@@ -6,7 +6,7 @@
 import { cookieHeaderForUrl, evaluateOnce, tryNativeInput } from '@jackwener/opencli/browser/utils';
 import { matchesPromptExpression } from '../_shared/composer.js';
 import { htmlToMarkdown } from '@jackwener/opencli/utils';
-import { ArgumentError, AuthRequiredError, CommandExecutionError, TimeoutError } from '@jackwener/opencli/errors';
+import { ArgumentError, AuthRequiredError, CliError, CommandExecutionError, TimeoutError } from '@jackwener/opencli/errors';
 
 export const CHATGPT_DOMAIN = 'chatgpt.com';
 export const CHATGPT_URL = 'https://chatgpt.com';
@@ -368,15 +368,79 @@ export async function startNewChat(page) {
     }
 }
 
-export async function openChatGPTConversation(page, value) {
+function conversationRoute(value) {
     const id = parseChatGPTConversationId(value);
-    await page.goto(`${CHATGPT_URL}/c/${id}`, { settleMs: 2000 });
-    try {
-        await page.wait({ selector: COMPOSER_WAIT_SELECTOR, timeout: 8 });
-    } catch {
-        // Composer didn't mount; downstream ensureChatGPTLogin / ensureChatGPTComposer surfaces a typed error.
+    const raw = String(value).trim();
+    if (raw === id) return '/c/' + id;
+    const url = new URL(raw, CHATGPT_URL);
+    if (url.origin !== CHATGPT_URL || url.username || url.password) {
+        throw new ArgumentError('Use a conversation ID or an HTTPS link on chatgpt.com.');
     }
-    return id;
+    return url.pathname;
+}
+
+export async function openChatGPTConversation(page, value) {
+    const route = conversationRoute(value);
+    await page.goto(CHATGPT_URL + route, { settleMs: 2000 });
+    await page.wait({ selector: COMPOSER_WAIT_SELECTOR, timeout: 8 });
+    return parseChatGPTConversationId(route);
+}
+
+async function composerRoute(page) {
+    const url = await currentChatGPTUrl(page);
+    if (url && URL.canParse(url)) {
+        const parsed = new URL(url);
+        if (parsed.origin === CHATGPT_URL && !parsed.username && !parsed.password) {
+            return parsed.pathname;
+        }
+    }
+    throw new CommandExecutionError('Could not verify the active ChatGPT conversation.');
+}
+
+export async function prepareChatGPTPromptTarget(page, kwargs, command) {
+    const fresh = normalizeBooleanFlag(kwargs.new);
+    if (kwargs.conversation && (fresh || kwargs.project)) {
+        throw new ArgumentError(`chatgpt ${command} cannot use ${fresh ? '--new' : '--project'} and --conversation together`);
+    }
+    let expected;
+    if (kwargs.conversation) {
+        expected = conversationRoute(kwargs.conversation);
+        await openChatGPTConversation(page, expected);
+    } else if (kwargs.project) {
+        await navigateToProject(page, kwargs.project);
+    } else if (fresh) {
+        await startNewChat(page);
+    } else {
+        await ensureOnChatGPT(page);
+    }
+    const route = await composerRoute(page);
+    if ((expected && expected !== route)
+        || (kwargs.project && (projectIdFromPathname(route) !== parseChatGPTProjectId(kwargs.project) || route.includes('/c/')))
+        || (!kwargs.project && fresh && route !== '/' && route !== '/new')) {
+        throw new CommandExecutionError('ChatGPT did not open the requested conversation.');
+    }
+    await ensureChatGPTComposer(page, `ChatGPT ${command} requires a logged-in session with a visible composer.`);
+    if (await isGenerating(page)) {
+        throw new CommandExecutionError('ChatGPT is still generating.', 'Wait for the current response to finish.');
+    }
+    const empty = await page.evaluate(`(() => {
+        ${buildComposerLocatorScript()}
+        return location.origin === 'https://chatgpt.com' && location.pathname === ${JSON.stringify(route)}
+            && (${emptyComposer.toString()})(findComposer());
+    })()`);
+    if (unwrapEvaluateResult(empty) !== true) throw new CommandExecutionError(
+        'The ChatGPT draft is not empty or the conversation changed.',
+        'Check the current chat and save or clear any unsent draft before continuing.',
+    );
+    return route;
+}
+
+function emptyComposer(composer) {
+    if (!composer) return false;
+    if (typeof composer.value === 'string') return !composer.value.trim();
+    const draft = composer.cloneNode(true);
+    draft.querySelectorAll('[contenteditable="false"]').forEach(chip => chip.remove());
+    return !draft.textContent.trim();
 }
 
 export async function getPageState(page) {
@@ -1124,44 +1188,18 @@ async function closeChatGPTSidebar(page) {
 }
 
 /**
- * Clear and fill the ChatGPT composer without submitting it.
+ * Fill an empty composer only while its destination remains unchanged.
  * Returns true if the composer was ready and the text was inserted.
  */
-async function fillChatGPTMessage(page, text) {
+async function fillChatGPTMessage(page, text, route) {
+    const ready = `location.origin === 'https://chatgpt.com' && location.pathname === ${JSON.stringify(route)} && (${emptyComposer.toString()})(composer)`;
     await closeChatGPTSidebar(page);
     const typeResult = requireObjectEvaluateResult(unwrapEvaluateResult(await evaluateOnce(page, `
         (() => {
             ${buildComposerLocatorScript()}
             const composer = findComposer();
-            if (location.origin !== 'https://chatgpt.com' || !composer) return { ready: false };
+            if (!(${ready})) return { ready: false };
             composer.focus();
-            if (composer instanceof HTMLTextAreaElement || composer instanceof HTMLInputElement) {
-                composer.value = '';
-            } else if (composer.isContentEditable) {
-                const preserved = Array.from(composer.querySelectorAll('[contenteditable="false"]')).map((node) => node.cloneNode(true));
-                if (preserved.length) {
-                    const p = document.createElement('p');
-                    for (const node of preserved) {
-                        p.appendChild(node);
-                        p.appendChild(document.createTextNode(' '));
-                    }
-                    composer.replaceChildren(p);
-                } else {
-                    const p = document.createElement('p');
-                    p.appendChild(document.createElement('br'));
-                    composer.replaceChildren(p);
-                }
-                const range = document.createRange();
-                range.selectNodeContents(composer);
-                range.collapse(false);
-                const selection = window.getSelection();
-                selection?.removeAllRanges();
-                selection?.addRange(range);
-            } else {
-                composer.textContent = '';
-            }
-            composer.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'deleteContentBackward', data: null }));
-            composer.dispatchEvent(new Event('change', { bubbles: true }));
             composer.scrollIntoView({ block: 'center', inline: 'center' });
             const rect = composer.getBoundingClientRect();
             return {
@@ -1182,7 +1220,7 @@ async function fillChatGPTMessage(page, text) {
             (() => {
                 ${buildComposerLocatorScript()}
                 const composer = findComposer();
-                if (!composer || location.origin !== 'https://chatgpt.com') return false;
+                if (!(${ready})) return false;
                 composer.focus();
                 if (composer.isContentEditable) {
                     const range = document.createRange();
@@ -1202,7 +1240,7 @@ async function fillChatGPTMessage(page, text) {
         (() => {
             ${buildComposerLocatorScript()}
             const composer = findComposer();
-            if (!composer || location.origin !== 'https://chatgpt.com') return false;
+            if (!(${ready})) return false;
             composer.focus();
             return document.execCommand('insertText', false, ${JSON.stringify(text)});
         })()
@@ -1271,47 +1309,87 @@ function buildSendButtonLocatorScript() {
     `;
 }
 
-/**
- * Submit the current ChatGPT composer contents.
- * Returns true if the message was sent successfully.
- */
-async function submitChatGPTMessage(page, text) {
-    for (let attempt = 0; attempt < 20; attempt += 1) {
+// The first observation and the click share an evaluation. Only identities
+// and a match bit cross the bridge, never the previous prompts.
+function outgoingStateScript(text) {
+    return `(() => {
+        const turns = ${visibleMessagesScript({ textOnly: true, outgoing: true })};
+        const latest = turns.at(-1);
+        const normalize = ${cleanPromptText.toString()};
+        return {
+            route: location.origin === 'https://chatgpt.com' ? location.pathname : '',
+            ids: turns.map(turn => turn.id),
+            matches: latest?.visible && normalize(latest.text) === normalize(${JSON.stringify(text)}),
+        };
+    })()`;
+}
+
+function unknownSubmission() {
+    return new CliError('command_result_unknown', 'ChatGPT submission could not be confirmed.',
+        'The message may already have been submitted. Check the intended chat before sending again.');
+}
+
+async function submitChatGPTMessage(page, text, route) {
+    const state = outgoingStateScript(text);
+    for (let attempt = 0; attempt < 20; attempt++) {
         await page.wait(0.5);
-        const action = unwrapEvaluateResult(await evaluateOnce(page, `
-            (() => {
-                ${buildSendButtonLocatorScript()}
-                if (location.origin !== 'https://chatgpt.com' || !${matchesPromptExpression(text)}) return 'changed';
-                const button = findSendButton();
-                if (!button) return 'waiting';
-                button.click();
-                return 'sent';
-            })()
-        `));
-        if (action === 'sent') return true;
-        if (action === 'changed') return false;
-        if (action !== 'waiting') throw new CommandExecutionError('Could not confirm ChatGPT submission', 'Inspect the current conversation before retrying.');
+        const before = unwrapEvaluateResult(await evaluateOnce(page, `(() => {
+            ${buildSendButtonLocatorScript()}
+            if (location.origin !== 'https://chatgpt.com' || location.pathname !== ${JSON.stringify(route)}
+                || document.querySelector('[data-testid="stop-button"]') || !${matchesPromptExpression(text)}) return 'changed';
+            const button = findSendButton();
+            if (!button) return 'waiting';
+            const before = ${state};
+            button.click();
+            return before;
+        })()`));
+        if (before === 'waiting') continue;
+        if (before === 'changed') return false;
+        if (!Array.isArray(before?.ids)) throw unknownSubmission();
+        return confirmSubmission(page, state, before);
     }
     return false;
 }
 
-/**
- * Send a message to the ChatGPT composer and submit it.
- * Returns true if the message was sent successfully.
- */
-export async function sendChatGPTMessage(page, text) {
-    if (typeof text !== 'string' || !text.trim()) throw new ArgumentError('A non-empty ChatGPT prompt is required');
-    const filled = await fillChatGPTMessage(page, text);
-    if (!filled) return false;
-    return submitChatGPTMessage(page, text);
+async function confirmSubmission(page, state, before) {
+    const isExisting = before.route.includes('/c/');
+    const project = projectIdFromPathname(before.route);
+    for (let attempt = 0; attempt < 20; attempt++) {
+        let after;
+        try {
+            after = unwrapEvaluateResult(await page.evaluate(state));
+        } catch {
+            throw unknownSubmission();
+        }
+        if (!after?.route || !Array.isArray(after.ids)) break;
+        if (after.route !== before.route && (isExisting || !after.route.includes('/c/')
+            || projectIdFromPathname(after.route) !== project)) break;
+        const lastId = after.ids.at(-1);
+        if (after.matches && after.ids.length === before.ids.length + 1
+            && (!lastId || !before.ids.includes(lastId))
+            && before.ids.every((id, i) => id === after.ids[i])) {
+            const match = after.route.match(/^\/(?:g\/g-p-[^/]+\/)?c\/([A-Za-z0-9_-]{8,})$/);
+            if (match) return { conversationId: match[1], conversationUrl: CHATGPT_URL + after.route };
+        }
+        await page.wait(0.5);
+    }
+    throw unknownSubmission();
 }
 
-export async function getVisibleMessages(page, { textOnly = false } = {}) {
+export async function sendChatGPTMessage(page, text, route) {
+    if (typeof text !== 'string' || !text.trim()) throw new ArgumentError('A non-empty ChatGPT prompt is required');
+    const expected = route ?? await composerRoute(page);
+    if (!await fillChatGPTMessage(page, text, expected)) return false;
+    return submitChatGPTMessage(page, text, expected);
+}
+
+function visibleMessagesScript({ textOnly, outgoing = false }) {
     // textOnly skips the per-turn innerHTML read (used only for --markdown
     // rendering) so poll loops that need only role + text don't allocate a
     // second conversation-sized string on every tick.
     const includeHtml = textOnly ? 'false' : 'true';
-    const result = requireArrayEvaluateResult(unwrapEvaluateResult(await page.evaluate(`(() => {
+    return `(() => {
+        const outgoing = ${outgoing};
         const includeHtml = ${includeHtml};
         const isVisible = ${renderedContent.toString()};
         const normalize = (value) => String(value || '').replace(/\\u00a0/g, ' ').replace(/[ \\t]+\\n/g, '\\n').replace(/\\n{3,}/g, '\\n\\n').trim();
@@ -1335,7 +1413,7 @@ export async function getVisibleMessages(page, { textOnly = false } = {}) {
         const rows = [];
         const seen = new Set();
         for (const node of nodes) {
-            if (!isVisible(node)) continue;
+            if (!outgoing && !isVisible(node)) continue;
             let role = roleOf(node);
             const roleNode = node.querySelector('[data-message-author-role], [data-author]');
             if (!role && roleNode) role = roleOf(roleNode);
@@ -1347,7 +1425,7 @@ export async function getVisibleMessages(page, { textOnly = false } = {}) {
                 if (/^(?:chatgpt|assistant|助理|助手)\\s*(?:said|說|说)?[：:]?$/i.test(label)) role = 'Assistant';
                 if (/^(?:you|user|你|您)\\s*(?:said|說|说)?[：:]?$/i.test(label)) role = 'User';
             }
-            if (!role) continue;
+            if (!role || (outgoing && role !== 'User')) continue;
 
             let contentNode = node.querySelector('[data-markdown-copy="contents"], [data-markdown-text-style="assistant-message"], [data-user-message-bubble] [data-search-result-target], [data-testid="collapsible-user-message-content"]')
                 || node.querySelector('[data-message-author-role] .markdown')
@@ -1357,6 +1435,9 @@ export async function getVisibleMessages(page, { textOnly = false } = {}) {
             // Deduplicate overlapping markup by node identity, preserving repeated turns.
             if (seen.has(contentNode)) continue;
             seen.add(contentNode);
+            const id = outgoing && ((roleNode || node).closest('[data-message-id]')?.getAttribute('data-message-id')
+                || node.closest('[data-chatgpt-search-unit-key]')?.getAttribute('data-chatgpt-search-unit-key') || '');
+            const visible = outgoing && isVisible(contentNode);
             if (contentNode === node && heading) {
                 contentNode = node.cloneNode(true);
                 contentNode.firstElementChild.remove();
@@ -1369,14 +1450,20 @@ export async function getVisibleMessages(page, { textOnly = false } = {}) {
             }
             const html = includeHtml && contentNode instanceof HTMLElement ? (contentNode.innerHTML || '') : '';
             const rawText = contentNode instanceof HTMLElement
-                ? (includeHtml ? (contentNode.innerText || contentNode.textContent || '') : (contentNode.textContent || ''))
+                ? (includeHtml || outgoing ? (contentNode.innerText || contentNode.textContent || '') : (contentNode.textContent || ''))
                 : '';
             const text = normalize(rawText);
-            if (!text) continue;
-            rows.push({ role, text, html });
+            if (outgoing) rows.push({ id, text, visible });
+            else if (text) rows.push({ role, text, html });
         }
         return rows;
-    })()`)), 'chatgpt visible messages');
+    })()`;
+}
+
+export async function getVisibleMessages(page, { textOnly = false } = {}) {
+    const result = requireArrayEvaluateResult(unwrapEvaluateResult(
+        await page.evaluate(visibleMessagesScript({ textOnly })),
+    ), 'chatgpt visible messages');
     return result.map((item, index) => ({
         Index: index + 1,
         Role: item?.role === 'Assistant' ? 'Assistant' : 'User',
@@ -2232,8 +2319,8 @@ export function getChatGPTResponsePairKeys(messages, prompt) {
     for (let index = 0; index < messages.length; index += 1) {
         const user = messages[index];
         if (user?.Role !== 'User' || cleanPromptText(user.Text) !== promptKey) continue;
-        const assistant = messages.slice(index + 1).find((message) => message?.Role === 'Assistant');
-        if (!assistant || !String(assistant.Text || '').trim()) continue;
+        const assistant = messages[index + 1];
+        if (assistant?.Role !== 'Assistant' || !String(assistant.Text || '').trim()) continue;
         keys.push(responsePairKey(user, assistant));
     }
     return keys;
@@ -2253,24 +2340,13 @@ function normalizeBaselinePairCounts(options) {
 }
 
 function findLatestNewAssistantResponse(messages, prompt, baselinePairCounts) {
-    const promptKey = cleanPromptText(prompt);
-    if (!promptKey) return '';
-    const currentPairCounts = getChatGPTResponsePairCounts(messages, prompt);
-    for (let index = messages.length - 1; index >= 0; index -= 1) {
-        const user = messages[index];
-        if (user?.Role !== 'User' || cleanPromptText(user.Text) !== promptKey) continue;
-        const assistantIndex = messages.findIndex((message, candidateIndex) => (
-            candidateIndex > index
-            && message?.Role === 'Assistant'
-            && String(message.Text || '').trim()
-        ));
-        if (assistantIndex < 0) continue;
-        const assistant = messages[assistantIndex];
-        const key = responsePairKey(user, assistant);
-        if ((currentPairCounts.get(key) || 0) <= (baselinePairCounts.get(key) || 0)) continue;
-        return String(assistant.Text || '').trim();
-    }
-    return '';
+    const index = messages.findLastIndex(message => message.Role === 'User');
+    if (index < 0 || cleanPromptText(messages[index].Text) !== cleanPromptText(prompt)) return '';
+    const assistant = messages[index + 1];
+    if (assistant?.Role !== 'Assistant') return '';
+    const key = responsePairKey(messages[index], assistant);
+    const count = getChatGPTResponsePairCounts(messages, prompt).get(key) || 0;
+    return count > (baselinePairCounts.get(key) || 0) ? String(assistant.Text || '').trim() : '';
 }
 
 export async function waitForChatGPTResponse(page, baselineCount, prompt, timeoutSeconds, options = {}) {
@@ -2283,9 +2359,10 @@ export async function waitForChatGPTResponse(page, baselineCount, prompt, timeou
         await page.sleep(3);
         if (options.conversationUrl) {
             const currentUrl = await currentChatGPTUrl(page);
-            if (currentUrl && !isSameChatGPTConversation(currentUrl, options.conversationUrl)) {
+            if (!isSameChatGPTConversation(currentUrl, options.conversationUrl)) {
                 throw new CommandExecutionError(
-                    `ChatGPT navigated away from the target conversation (${options.conversationUrl}); current URL is ${currentUrl}`,
+                    'ChatGPT navigated away from the target conversation or its URL could not be verified.',
+                    'Check the intended conversation before sending again.',
                 );
             }
         }
@@ -2296,7 +2373,10 @@ export async function waitForChatGPTResponse(page, baselineCount, prompt, timeou
 
         const messages = await getVisibleMessages(page, { textOnly: true });
         const candidate = findLatestNewAssistantResponse(messages, prompt, baselinePairCounts);
-        if (!candidate || candidate === String(prompt || '').trim()) continue;
+        if (!candidate) {
+            stableCount = 0;
+            continue;
+        }
 
         if (candidate === lastText) {
             stableCount += 1;
@@ -2574,13 +2654,17 @@ const CHATGPT_ATTACHMENT_CARD_JS = `
 `;
 
 /** Attach documents to the active composer and verify new, ready attachment chips. */
-export async function uploadChatGPTFiles(page, filePaths) {
+export async function uploadChatGPTFiles(page, filePaths, route) {
     const path = await import('node:path');
     const prepared = await prepareChatGPTFilePaths(filePaths);
     if (!prepared.ok) return prepared;
     const names = prepared.paths.map(file => path.default.basename(file));
     if (new Set(names).size !== names.length) return { ok: false, reason: 'Attachments must have distinct filenames' };
     const target = requireObjectEvaluateResult(unwrapEvaluateResult(await page.evaluate(`(() => {
+        const route = ${JSON.stringify(route ?? null)};
+        if (location.origin !== 'https://chatgpt.com' || (route && route !== location.pathname)) {
+            return { ok: false, reason: 'ChatGPT conversation changed before attachment.' };
+        }
         ${buildComposerLocatorScript()}
         const composer = findComposer();
         const scope = composer?.closest('form');
