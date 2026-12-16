@@ -734,3 +734,50 @@ describe('cdp command deadline', () => {
     await assertion;
   });
 });
+
+describe('frame dispatch boundaries', () => {
+  beforeEach(() => vi.resetModules());
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it('does not evaluate again when a running frame context is destroyed', async () => {
+    const { chrome, debuggerApi, debuggerEventListeners } = createChromeMock();
+    const evaluations = vi.fn();
+    debuggerApi.sendCommand = vi.fn(async (_target: unknown, method: string, params?: any) => {
+      if (method === 'Target.getTargets') return { targetInfos: [{ targetId: 'checkout', type: 'iframe' }] };
+      if (method === 'Runtime.evaluate' && params?.expression === 'submit()') {
+        evaluations();
+        if (params.contextId) throw new Error('Execution context was destroyed.');
+      }
+      return { result: { value: 'ok' } };
+    });
+    vi.stubGlobal('chrome', chrome);
+    const mod = await import('./cdp');
+    mod.registerFrameTracking();
+    for (const listener of debuggerEventListeners) {
+      listener({ tabId: 1 }, 'Runtime.executionContextCreated',
+        { context: { id: 22, auxData: { frameId: 'checkout', isDefault: true } } });
+    }
+    await expect(mod.evaluateInFrame(1, 'submit()', 'checkout')).rejects.toMatchObject({ code: 'command_result_unknown' });
+    expect(evaluations).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not dispatch after frame resolution consumed the command budget', async () => {
+    vi.useFakeTimers();
+    const { chrome, debuggerApi } = createChromeMock();
+    debuggerApi.sendCommand = vi.fn(async (_target: unknown, method: string) => {
+      if (method === 'Target.getTargets') {
+        vi.setSystemTime(Date.now() + 1000);
+        return { targetInfos: [{ targetId: 'checkout', type: 'iframe' }] };
+      }
+      return { result: { value: 'ok' } };
+    });
+    vi.stubGlobal('chrome', chrome);
+    const mod = await import('./cdp');
+    await expect(mod.evaluateInFrame(1, 'submit()', 'checkout', false, 500)).rejects.toMatchObject({ code: 'command_expired' });
+    expect(debuggerApi.sendCommand).not.toHaveBeenCalledWith(expect.anything(), 'Runtime.evaluate',
+      expect.objectContaining({ expression: 'submit()' }));
+  });
+});

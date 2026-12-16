@@ -1,16 +1,15 @@
 import { normalizeOutputFormat } from '../output-format.js';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
-import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { loadLazyCommand } from '../adapter-loader.js';
 import { Command, InvalidArgumentError, Option } from 'commander';
+import { getOpenCliConfigDir } from '../config-paths.js';
 import { AuthRequiredError, CommandExecutionError, CliError, getErrorMessage } from '../errors.js';
 import { executeCommand } from '../execution.js';
 import {
   type BrowserCliCommand,
   type CliCommand,
   type CommandArgs,
-  type InternalCliCommand,
   fullName,
   getRegistry,
 } from '../registry.js';
@@ -90,7 +89,7 @@ function parseSiteFilter(raw: string | undefined): Set<string> | null {
 }
 
 function defaultAuthRefreshStatePath(): string {
-  return join(homedir(), '.opencli', 'auth-refresh.json');
+  return join(getOpenCliConfigDir(), 'auth-refresh.json');
 }
 
 function emptyAuthRefreshState(): AuthRefreshState {
@@ -139,13 +138,6 @@ function authWhoamiCommands(): CliCommand[] {
       return cmd.name === 'whoami' && cmd.browser === true && cmd.access === 'read';
     })
     .sort((a, b) => a.site.localeCompare(b.site));
-}
-
-async function loadLazyCommand(cmd: CliCommand): Promise<CliCommand> {
-  const internal = cmd as InternalCliCommand;
-  if (!internal._lazy || !internal._modulePath) return cmd;
-  await import(pathToFileURL(internal._modulePath).href);
-  return getRegistry().get(fullName(cmd)) ?? cmd;
 }
 
 function withTimeoutArg(cmd: CliCommand, timeoutSeconds: number): CliCommand {

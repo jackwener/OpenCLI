@@ -161,7 +161,8 @@ export function parseDurationText(value) {
     // 第一段不限位数：search 对合集类视频给的是总分钟数，"2398:14" 这种四位很常见。
     if (!/^\d+(:\d{1,2}){1,2}$/.test(text)) return 0;
     const parts = text.split(':').map(Number);
-    return parts.reduce((total, part) => total * 60 + part, 0);
+    const seconds = parts.reduce((total, part) => total * 60 + part, 0);
+    return Number.isSafeInteger(seconds) ? seconds : 0;
 }
 
 /**

@@ -12184,7 +12184,7 @@
         "type": "str",
         "default": null,
         "required": false,
-        "help": "Thinking level: standard or extended (omitted = leave unchanged)"
+        "help": "Thinking level: low, medium, high, standard or extended (omitted = leave unchanged)"
       }
     ],
     "columns": [
@@ -17636,7 +17636,7 @@
         "type": "int",
         "default": 10,
         "required": false,
-        "help": "Number of results"
+        "help": "Number of results (the search box returns about 5)"
       }
     ],
     "columns": [
@@ -17959,7 +17959,9 @@
       "shop",
       "specs",
       "mainImages",
-      "detailImages"
+      "detailImages",
+      "totalImages",
+      "pageState"
     ],
     "type": "js",
     "modulePath": "jd/item.js",
@@ -22104,8 +22106,8 @@
       "url"
     ],
     "type": "js",
-    "modulePath": "linux-do/categories.js",
-    "sourceFile": "linux-do/categories.js",
+    "modulePath": "linux-do/feed.js",
+    "sourceFile": "linux-do/feed.js",
     "navigateBefore": "https://linux.do"
   },
   {
@@ -22198,6 +22200,7 @@
       "rank",
       "name",
       "slug",
+      "id",
       "count",
       "url"
     ],
@@ -30793,6 +30796,8 @@
     "columns": [
       "rank",
       "author",
+      "userId",
+      "profileUrl",
       "text",
       "likes",
       "time",
@@ -31023,7 +31028,14 @@
         "type": "int",
         "default": 15,
         "required": false,
-        "help": "Number of notes to return"
+        "help": "Number of notes to return (1-1000)"
+      },
+      {
+        "name": "timeout",
+        "type": "int",
+        "default": 300,
+        "required": false,
+        "help": "Maximum loading time in seconds (1-1800)"
       }
     ],
     "columns": [
@@ -34800,6 +34812,37 @@
     "type": "js",
     "modulePath": "taobao/search.js",
     "sourceFile": "taobao/search.js",
+    "navigateBefore": false
+  },
+  {
+    "site": "taobao",
+    "name": "sku",
+    "description": "淘宝商品规格、价格与库存",
+    "access": "read",
+    "domain": "item.taobao.com",
+    "strategy": "cookie",
+    "browser": true,
+    "args": [
+      {
+        "name": "id",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "商品 ID"
+      }
+    ],
+    "columns": [
+      "item_id",
+      "sku_id",
+      "spec",
+      "price",
+      "sub_price",
+      "stock",
+      "saleable"
+    ],
+    "type": "js",
+    "modulePath": "taobao/sku.js",
+    "sourceFile": "taobao/sku.js",
     "navigateBefore": false
   },
   {
@@ -39697,6 +39740,52 @@
   },
   {
     "site": "weixin",
+    "name": "create-sticker",
+    "description": "创建微信公众号贴图草稿（支持多图，描述按换行分段）",
+    "access": "write",
+    "example": "opencli weixin create-sticker \"描述\" --images a.png,b.png --title 标题",
+    "domain": "mp.weixin.qq.com",
+    "strategy": "cookie",
+    "browser": true,
+    "args": [
+      {
+        "name": "content",
+        "type": "str",
+        "required": false,
+        "positional": true,
+        "help": "贴图描述 (最多1000字)"
+      },
+      {
+        "name": "images",
+        "type": "str",
+        "required": true,
+        "help": "贴图图片路径，逗号分隔，按顺序上传 (bmp/gif/jpg/png/webp)"
+      },
+      {
+        "name": "title",
+        "type": "str",
+        "required": false,
+        "help": "贴图标题 (最多20字，选填)"
+      },
+      {
+        "name": "timeout",
+        "type": "int",
+        "default": 180,
+        "required": false,
+        "help": "Max seconds for the overall command (default: 180)"
+      }
+    ],
+    "columns": [
+      "status",
+      "detail"
+    ],
+    "type": "js",
+    "modulePath": "weixin/create-sticker.js",
+    "sourceFile": "weixin/create-sticker.js",
+    "navigateBefore": false
+  },
+  {
+    "site": "weixin",
     "name": "download",
     "description": "下载微信公众号文章为 Markdown 格式",
     "access": "read",
@@ -41755,8 +41844,8 @@
       "url"
     ],
     "type": "js",
-    "modulePath": "xiaohongshu/creator-notes-summary.js",
-    "sourceFile": "xiaohongshu/creator-notes-summary.js",
+    "modulePath": "xiaohongshu/creator-notes.js",
+    "sourceFile": "xiaohongshu/creator-notes.js",
     "navigateBefore": false
   },
   {
@@ -41787,6 +41876,7 @@
       "rank",
       "id",
       "title",
+      "published_at",
       "views",
       "likes",
       "collects",
@@ -41795,7 +41885,9 @@
       "avg_view_time",
       "rise_fans",
       "top_source",
+      "top_source_pct",
       "top_interest",
+      "top_interest_pct",
       "url"
     ],
     "type": "js",
@@ -42447,8 +42539,11 @@
       "title",
       "author",
       "likes",
+      "collects",
+      "comments",
       "published_at",
-      "url"
+      "url",
+      "author_url"
     ],
     "type": "js",
     "modulePath": "xiaohongshu/search.js",

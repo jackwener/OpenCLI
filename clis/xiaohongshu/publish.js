@@ -418,8 +418,9 @@ async function fillField(page, selectors, text, fieldName) {
  * "添加话题" search input anymore, so we type directly into the body editor.
  *
  * For each topic we:
- *   1. focus the body contenteditable and move the caret to the end,
- *   2. type " #<topic>" using native CDP insertion (falls back to execCommand)
+ *   1. focus the body contenteditable and move the caret to the end, then
+ *      press Enter before the first topic or type a space before later ones,
+ *   2. type "#<topic>" using native CDP insertion (falls back to execCommand)
  *      so XHS fires its inline suggestion dropdown,
  *   3. wait for the dropdown, then click the suggestion whose text best matches
  *      the topic (falling back to the first suggestion, then to Enter),
@@ -548,6 +549,26 @@ function topicMarkerCountScript(topic, bodySelectors) {
     })(${JSON.stringify(topic)}, ${JSON.stringify(bodySelectors)})
   `;
 }
+export function topicLineCountScript(topics, bodySelectors) {
+    return `
+    ((topicNames, selectors) => {
+      const __opencli_xhs_topic_line_count = true;
+      const editor = selectors
+        .map(sel => Array.from(document.querySelectorAll(sel)))
+        .flat()
+        .find(node => node && node.offsetParent !== null && node.isContentEditable);
+      if (!editor) return 0;
+      const lines = (editor.innerText || editor.textContent || '')
+        .split('\\n')
+        .map(line => line.trim())
+        .filter(Boolean);
+      const markers = topicNames.map(name => '#' + name + '[话题]');
+      const lastLine = lines[lines.length - 1] || '';
+      if (markers.every(marker => lastLine.includes(marker))) return 1;
+      return lines.filter(line => markers.some(marker => line.includes(marker))).length;
+    })(${JSON.stringify(topics)}, ${JSON.stringify(bodySelectors)})
+  `;
+}
 async function typeTopicQuery(page, topic) {
     // Type "#<topic>" so XHS recognizes it as a topic query and pops the inline
     // suggestion dropdown. The caller separates topics with Enter beforehand so
@@ -579,12 +600,24 @@ async function addTopics(page, bodySelectors, topics) {
             throw new CommandExecutionError(`Could not attach topic "${topic}": body editor not found`);
         }
         const beforeMarkerCount = Number(unwrapBrowserResult(await page.evaluate(topicMarkerCountScript(topic, bodySelectors)))) || 0;
-        // Separate this topic from the preceding text so the dropdown is clean.
-        if (typeof page.pressKey === 'function') {
-            try {
-                await page.pressKey('Enter');
+        // Start the topic line with Enter before the first topic only; later
+        // topics follow on the same line after a space. Pressing Enter before
+        // every topic put each one on its own line.
+        if (added.length === 0) {
+            if (typeof page.pressKey === 'function') {
+                try {
+                    await page.pressKey('Enter');
+                }
+                catch { /* non-fatal */ }
             }
-            catch { /* non-fatal */ }
+        }
+        else if (typeof page.insertText === 'function') {
+            try {
+                await page.insertText(' ');
+            }
+            catch {
+                throw new CommandExecutionError(`Could not attach topic "${topic}": failed to insert separator space`);
+            }
         }
         // Type the inline "#<topic>" query so XHS pops the inline suggestion
         // dropdown. We must use `page.insertText` (CDP) rather than the legacy
@@ -627,6 +660,12 @@ async function addTopics(page, bodySelectors, topics) {
         }
         added.push(topic);
         await page.wait({ time: 0.4 });
+    }
+    if (added.length > 1) {
+        const lineCount = Number(unwrapBrowserResult(await page.evaluate(topicLineCountScript(added, bodySelectors)))) || 0;
+        if (lineCount !== 1) {
+            throw new CommandExecutionError(`Topics were attached but not on a single line (found on ${lineCount} lines)`);
+        }
     }
     return added;
 }

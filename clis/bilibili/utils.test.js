@@ -138,6 +138,7 @@ describe('parseDurationText', () => {
         expect(parseDurationText(undefined)).toBe(0);
         expect(parseDurationText('直播中')).toBe(0);
         expect(parseDurationText('12')).toBe(0);
+        expect(parseDurationText('9'.repeat(400) + ':01')).toBe(0);
     });
 });
 

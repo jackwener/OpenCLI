@@ -36,6 +36,44 @@ function windowsRename(before?: (from: fs.PathLike, to: fs.PathLike, call: numbe
 }
 
 describe('plugin host link repair', () => {
+  it.each(['node_modules', 'node_modules/@jackwener'])('leaves linked dependency parents alone: %s', suffix => {
+    const { root } = fixture();
+    const parent = path.join(root, suffix);
+    const shared = path.join(root, 'shared');
+    fs.renameSync(parent, shared);
+    fs.symlinkSync(shared, parent, type);
+    expect(linkHostOpencli(root)).toBe(false);
+    expect(fs.readdirSync(shared, { recursive: true })).not.toContainEqual(expect.stringContaining('opencli'));
+  });
+
+  it('never replaces an unrelated file at the host path', () => {
+    const { root, link } = fixture();
+    fs.writeFileSync(link, 'unrelated');
+    expect(linkHostOpencli(root)).toBe(false);
+    expect(fs.readFileSync(link, 'utf8')).toBe('unrelated');
+  });
+
+  it('keeps the installed copy if publishing a replacement fails', () => {
+    const { root, link } = fixture();
+    fs.mkdirSync(link);
+    const manifest = path.join(link, 'package.json');
+    fs.writeFileSync(manifest, JSON.stringify({ name: '@jackwener/opencli' }));
+    const rename = fs.renameSync;
+    vi.spyOn(fs, 'renameSync').mockImplementation((src, dest) => {
+      if (String(src).includes('.host-')) throw errno('EBUSY', 'busy');
+      rename(src, dest);
+    });
+    expect(linkHostOpencli(root)).toBe(false);
+    expect(fs.existsSync(manifest)).toBe(true);
+  });
+
+  it('does not recreate a plugin removed before host linking', () => {
+    const { root } = fixture();
+    fs.rmSync(root, { recursive: true });
+    expect(linkHostOpencli(root)).toBe(false);
+    expect(fs.existsSync(root)).toBe(false);
+  });
+
   it('leaves a correct link untouched on repeated discovery', () => {
     const { root, link } = fixture();
     fs.symlinkSync(resolveHostOpencliRoot(), link, type);

@@ -1,5 +1,6 @@
 import { cli, Strategy } from '@jackwener/opencli/registry';
-import { apiGet, httpsUrl, parseDurationText, stripHtml } from './utils.js';
+import { ArgumentError, CommandExecutionError } from '@jackwener/opencli/errors';
+import { apiGet, requireOkPayload, httpsUrl, parseDurationText, stripHtml } from './utils.js';
 cli({
     site: 'bilibili', name: 'search', access: 'read', description: 'Search Bilibili videos or users', domain: 'www.bilibili.com', strategy: Strategy.COOKIE,
     args: [
@@ -18,13 +19,21 @@ cli({
         // server-side and keeps relevance order. Filtering client-side instead would throw most of a
         // page away on narrow queries, whose top hits are usually years old.
         const withinDays = Number(kwargs['within-days'] ?? 0);
-        if (searchType === 'video' && Number.isFinite(withinDays) && withinDays > 0) {
+        if (!Number.isSafeInteger(withinDays) || withinDays < 0) {
+            throw new ArgumentError('--within-days must be a non-negative integer.');
+        }
+        if (withinDays > 0) {
+            if (searchType !== 'video') throw new ArgumentError('--within-days applies only to video search.');
             const now = Math.floor(Date.now() / 1000);
-            params.pubtime_begin_s = now - Math.floor(withinDays * 86400);
+            const begin = now - withinDays * 86400;
+            if (begin < 0) throw new ArgumentError('--within-days cannot start before the Unix epoch.');
+            params.pubtime_begin_s = begin;
             params.pubtime_end_s = now;
         }
         const payload = await apiGet(page, '/x/web-interface/wbi/search/type', { params, signed: true });
-        const results = payload?.data?.result ?? [];
+        const data = requireOkPayload(payload, 'search');
+        const results = data?.result ?? (data?.numResults === 0 ? [] : undefined);
+        if (!Array.isArray(results)) throw new CommandExecutionError('Bilibili search did not return a result list.');
         return results.slice(0, Number(limit)).map((item, i) => {
             if (searchType === 'bili_user') {
                 return {
