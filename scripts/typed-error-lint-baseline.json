@@ -265,14 +265,6 @@
   },
   {
     "rule": "silent-clamp",
-    "command": "google/search",
-    "file": "clis/google/search.js",
-    "line": 27,
-    "text": "const limit = Math.max(1, Math.min(Number(args.limit), 100));",
-    "occurrence": 0
-  },
-  {
-    "rule": "silent-clamp",
     "command": "google/trends",
     "file": "clis/google/trends.js",
     "line": 21,

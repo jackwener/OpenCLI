@@ -13771,12 +13771,26 @@
         "default": "en",
         "required": false,
         "help": "Language short code (e.g. en, zh)"
+      },
+      {
+        "name": "tbs",
+        "type": "str",
+        "required": false,
+        "valueRequired": true,
+        "help": "Time range filter: d (past day), w (past week), m (past month), y (past year)",
+        "choices": [
+          "d",
+          "w",
+          "m",
+          "y"
+        ]
       }
     ],
     "columns": [
       "type",
       "title",
       "url",
+      "date",
       "snippet"
     ],
     "type": "js",
