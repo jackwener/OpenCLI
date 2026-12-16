@@ -116,7 +116,12 @@ Previously the adapter returned `description: '', apply_url: ''` for both the mi
 
 `jobs-preferences` opens the LinkedIn Jobs page and returns `open_to_work`, `job_titles`, `locations`, `job_alerts`, `preferences_url`, `alerts_url`, and `raw_preferences`. It reads visible settings only and does not change preferences or alerts.
 
-`job-detail` accepts a `https://www.linkedin.com/jobs/view/<id>` URL and returns `title`, `company`, `location`, `workplace_type`, `job_type`, `applicants`, `listed`, `apply_url`, `company_url`, `url`, and `description`. The command and `search --details` open the canonical posting once, check the landed job ID and combine matching JobPosting metadata with the rendered detail. Slugged job URLs and search links with one `currentJobId` are also accepted.
+`job-detail` accepts a `https://www.linkedin.com/jobs/view/<id>` URL and returns `title`, `company`, `location`, `workplace_type`, `job_type`, `applicants`, `listed`, `apply_url`, `company_url`, `url`, and `description`. The command and `search --details` open the canonical posting once, check the landed job ID and combine matching JobPosting metadata with the rendered detail. Slugged job URLs, numeric job IDs and search links with one `currentJobId` are also accepted.
+
+If the page omits the title, the signed-in browser requests the matching
+`jobPostings` record. In that case `listed` is a UTC date when available.
+`applicants` keeps the page’s own wording, including “clicked apply”.
+An absent count stays blank.
 
 ### `people-search`
 

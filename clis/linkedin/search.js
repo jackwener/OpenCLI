@@ -1,8 +1,7 @@
 import { cli, Strategy } from '@jackwener/opencli/registry';
 import { ArgumentError, AuthRequiredError, CommandExecutionError } from '@jackwener/opencli/errors';
 import { decodeLinkedinRedirect, findJobDescriptionRoot, readJobPage } from './job-page.js';
-import { assertLinkedInAuthenticated, looksLinkedInAuthWall as looksLinkedInAuthWallText, escapeRestliValue, linkedInFetch, requireLinkedInCookie } from './shared.js';
-const LINKEDIN_DOMAIN = 'linkedin.com';
+import { assertLinkedInAuthenticated, looksLinkedInAuthWall as looksLinkedInAuthWallText, escapeRestliValue, getVoyagerJson, requireLinkedInCookie } from './shared.js';
 const MIN_LIMIT = 1;
 const MAX_LIMIT = 100;
 const MIN_START = 0;
@@ -213,30 +212,9 @@ async function fetchJobCards(page, input) {
     while (allJobs.length < input.limit) {
         const count = Math.min(MAX_BATCH, input.limit - allJobs.length);
         const apiPath = buildVoyagerUrl(input, offset, count);
-        const batch = await page.evaluate(`(async () => {
-      const res = await (${linkedInFetch.toString()})(${JSON.stringify(apiPath)}, {
-        headers: { 'csrf-token': ${JSON.stringify(csrf)}, 'x-restli-protocol-version': '2.0.0' },
-      });
-      if (res.status === 401 || res.status === 403) {
-        const text = await res.text();
-        return {
-          authRequired: true,
-          error: 'LinkedIn API authentication failed: HTTP ' + res.status + ' ' + text.slice(0, 200)
-        };
-      }
-      if (!res.ok) {
-        const text = await res.text();
-        return { error: 'LinkedIn API error: HTTP ' + res.status + ' ' + text.slice(0, 200) };
-      }
-      return res.json();
-    })()`);
-        if (!batch || batch.error) {
-            if (batch?.authRequired) {
-                throw new AuthRequiredError(LINKEDIN_DOMAIN, batch.error);
-            }
-            throw new CommandExecutionError(batch?.error || 'LinkedIn search returned an unexpected response');
-        }
-        const elements = Array.isArray(batch?.elements) ? batch.elements : [];
+        const { elements } = await getVoyagerJson(page, apiPath, csrf, 'job search');
+        if (!Array.isArray(elements)) throw new CommandExecutionError('LinkedIn job search returned no elements array',
+            'Open LinkedIn Jobs and verify that the search page loaded.');
         if (elements.length === 0)
             break;
         for (const element of elements) {

@@ -34,7 +34,7 @@ cli({
   browser: true,
   navigateBefore: false,
   args: [
-    { name: 'job-url', type: 'string', required: true, positional: true, help: 'Exact LinkedIn job URL, e.g. https://www.linkedin.com/jobs/view/123/' },
+    { name: 'job-url', type: 'string', required: true, positional: true, help: 'LinkedIn job ID or URL, e.g. https://www.linkedin.com/jobs/view/123/' },
   ],
   columns: ['title', 'company', 'location', 'workplace_type', 'job_type', 'applicants', 'listed', 'apply_url', 'company_url', 'url', 'description'],
   func: async (page, args) => {

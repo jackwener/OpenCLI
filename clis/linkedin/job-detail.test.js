@@ -43,7 +43,7 @@ describe('linkedin job-detail adapter', () => {
       wait: vi.fn(), sleep: vi.fn(),
       evaluate: vi.fn(async script => dom.window.eval(script)),
     };
-    return { page, unrelated };
+    return { page, unrelated, window: dom.window };
   }
 
   it('reads only the requested public JobPosting, without clicking unrelated controls', async () => {
@@ -85,5 +85,63 @@ describe('linkedin job-detail adapter', () => {
 
   it.each(['view/123abc', 'search/?currentJobId=123abc', 'search/?currentJobId=1&currentJobId=2'])('rejects ambiguous job ids in %s', path => {
     expect(() => normalizeJobUrl('https://www.linkedin.com/jobs/' + path)).toThrow(ArgumentError);
+  });
+
+  function sduiPage(payload, status = 200) {
+    const { page, window } = jobPage('<main><div class="top-card-layout">Over 100 people clicked apply</div></main>');
+    page.getCookies = vi.fn(async () => [{ name: 'JSESSIONID', value: '"fixture"' }]);
+    window.fetch = vi.fn(async () => Response.json(payload, { status }));
+    return { page, fetch: window.fetch, document: window.document };
+  }
+
+  it('uses the requested ID for a titleless page, preserving the displayed applicant count', async () => {
+    const { page, fetch } = sduiPage({
+      title: 'Senior Backend Engineer', description: { text: 'Build   the\nplatform.' },
+      formattedLocation: 'Berlin, Germany', listedAt: Date.UTC(2026, 10, 3), applies: 0,
+      companyDetails: { companyInfo: { companyResolutionResult: { name: 'Acme' } } },
+      applyMethod: { offsite: { companyApplyUrl: 'https://careers.example.com/jobs/42' } },
+      workplaceTypes: ['urn:li:fs_workplaceType:3'],
+    });
+    const [row] = await command.func(page, { 'job-url': '123' });
+    expect(row).toMatchObject({
+      title: 'Senior Backend Engineer', description: 'Build the platform.', company: 'Acme',
+      location: 'Berlin, Germany', listed: '2026-11-03', applicants: 'Over 100 people clicked apply',
+      url: 'https://www.linkedin.com/jobs/view/123/', apply_url: 'https://careers.example.com/jobs/42',
+      workplace_type: 'Hybrid',
+    });
+    expect(fetch).toHaveBeenCalledTimes(1);
+    const [url, opts] = fetch.mock.calls[0];
+    expect(new URL(url).pathname).toBe('/voyager/api/jobs/jobPostings/123');
+    expect(opts).toMatchObject({ mode: 'same-origin', redirect: 'error' });
+  });
+
+  it('resolves only the posting references and leaves unavailable counts blank', async () => {
+    const { page, document } = sduiPage({
+      data: {
+        title: 'Analyst', entityUrn: 'urn:li:fs_jobPosting:123', workplaceTypes: ['urn:li:fs_workplaceType:2'],
+        companyDetails: { details: { company: 'urn:li:fs_normalized_company:1001' } },
+        applyMethod: { offsite: { companyApplyUrl: 'javascript:alert(1)' } },
+      },
+      included: [
+        { entityUrn: 'urn:li:fs_normalized_company:999', name: 'Wrong' },
+        { entityUrn: 'urn:li:fs_normalized_company:1001', name: 'North' },
+        { entityUrn: 'urn:li:fs_workplaceType:2', localizedName: 'Home' },
+      ],
+    });
+    document.body.innerHTML = '<main></main>';
+    const [row] = await command.func(page, { 'job-url': 'https://www.linkedin.com/jobs/view/123/' });
+    expect(row).toMatchObject({ title: 'Analyst', company: 'North', workplace_type: 'Home', applicants: '', apply_url: '' });
+  });
+
+  it.each([
+    [401, {}, 'AUTH_REQUIRED', /LinkedIn/i],
+    [429, { title: 'Not a posting' }, 'COMMAND_EXEC', /429/],
+    [200, { title: 'Other', entityUrn: 'urn:li:fs_jobPosting:999' }, 'COMMAND_EXEC', /different job/],
+    [200, { title: 'Ambiguous', entityUrn: 'urn:li:fs_jobPosting:123', jobPostingId: 444 }, 'COMMAND_EXEC', /different job/],
+    [200, { data: {} }, 'COMMAND_EXEC', /title/],
+  ])('classifies failed or mismatched posting responses (%i, %j)', async (status, body, code, reason) => {
+    const { page } = sduiPage(body, status);
+    await expect(command.func(page, { 'job-url': 'https://www.linkedin.com/jobs/view/123/' }))
+      .rejects.toMatchObject({ code, message: expect.stringMatching(reason) });
   });
 });

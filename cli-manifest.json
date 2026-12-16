@@ -21021,7 +21021,7 @@
         "type": "string",
         "required": true,
         "positional": true,
-        "help": "Exact LinkedIn job URL, e.g. https://www.linkedin.com/jobs/view/123/"
+        "help": "LinkedIn job ID or URL, e.g. https://www.linkedin.com/jobs/view/123/"
       }
     ],
     "columns": [
