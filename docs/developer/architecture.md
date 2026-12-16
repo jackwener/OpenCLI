@@ -189,6 +189,13 @@ Text insertion requires `inserted: true` and file selection must acknowledge the
 Successful key and click dispatch cannot establish an application outcome
 such as a submitted form. Verify that separately on the page.
 
+The Twitter adapter keeps post identity in `shared.js`. An embedded card
+cannot supply either the status ID or the controls for its parent.
+`tweet-state.js` checks the inverse control on the live post for reversible
+actions. `tweet-menu.js` checks for a new menu item and a new acknowledgement
+for hide and delete. Only a missing hide option before submission permits
+one lookup of the same reply in its parent conversation.
+
 ### Direct CDP mode
 
 Site adapters use `OPENCLI_CDP_ENDPOINT` to talk directly to a Chrome debugging endpoint. Direct CDP timeouts and connection closure during a pending command also report an unknown outcome.

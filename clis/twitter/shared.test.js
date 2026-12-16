@@ -325,7 +325,7 @@ describe('twitter buildTwitterArticleScopeSource', () => {
             'document',
             'window',
             'URL',
-            `${source}\nreturn { findTargetArticle, __twHasLinkToTarget, __twGetStatusIdFromHref };`,
+            `${source}\nreturn { findTargetArticle, __twGetStatusIdFromHref };`,
         );
         return probe(dom.window.document, dom.window, dom.window.URL);
     }
@@ -384,18 +384,6 @@ describe('twitter buildTwitterArticleScopeSource', () => {
         const dom = makeDom('<article><a href="https://x.com/i/status/2040318731105313143"><time>link</time></a></article>');
         const helpers = loadHelpers('2040318731105313143', dom);
         expect(helpers.findTargetArticle()).toBeTruthy();
-    });
-
-    it('__twHasLinkToTarget reports true on any descendant <a> matching tweet id', () => {
-        // Used by quote-card guard in quote.js — the quoted tweet card is not
-        // inside an <article>, but somewhere on the compose page.
-        const dom = makeDom(`
-            <div data-testid="card.wrapper">
-                <a href="https://x.com/alice/status/2040254679301718161">quoted card</a>
-            </div>
-        `);
-        const helpers = loadHelpers('2040254679301718161', dom);
-        expect(helpers.__twHasLinkToTarget(dom.window.document)).toBe(true);
     });
 
     it('__twGetStatusIdFromHref returns null on non-status URLs', () => {

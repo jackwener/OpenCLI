@@ -577,30 +577,6 @@
   },
   {
     "rule": "silent-clamp",
-    "command": "twitter/list-tweets",
-    "file": "clis/twitter/list-tweets.js",
-    "line": 179,
-    "text": "const fetchCount = Math.min(100, limit - allTweets.length + 10);",
-    "occurrence": 0
-  },
-  {
-    "rule": "silent-clamp",
-    "command": "twitter/timeline",
-    "file": "clis/twitter/timeline.js",
-    "line": 185,
-    "text": "const fetchCount = Math.min(40, limit - allTweets.length + 5); // over-fetch slightly for promoted filtering",
-    "occurrence": 0
-  },
-  {
-    "rule": "silent-clamp",
-    "command": "twitter/tweets",
-    "file": "clis/twitter/tweets.js",
-    "line": 134,
-    "text": "const fetchCount = Math.min(USER_TWEETS_PAGE_SIZE, limit - all.length + 10);",
-    "occurrence": 0
-  },
-  {
-    "rule": "silent-clamp",
     "command": "weibo/comments",
     "file": "clis/weibo/comments.js",
     "line": 19,
@@ -833,42 +809,10 @@
   },
   {
     "rule": "silent-sentinel",
-    "command": "twitter/list-tweets",
-    "file": "clis/twitter/list-tweets.js",
-    "line": 63,
-    "text": "const screenName = user?.legacy?.screen_name || user?.core?.screen_name || 'unknown';",
-    "occurrence": 0
-  },
-  {
-    "rule": "silent-sentinel",
     "command": "twitter/reply-dm",
     "file": "clis/twitter/reply-dm.js",
     "line": 84,
     "text": "const user = lines[0] || 'Unknown';",
-    "occurrence": 0
-  },
-  {
-    "rule": "silent-sentinel",
-    "command": "twitter/thread",
-    "file": "clis/twitter/thread.js",
-    "line": 49,
-    "text": "const screenName = u?.legacy?.screen_name || u?.core?.screen_name || 'unknown';",
-    "occurrence": 0
-  },
-  {
-    "rule": "silent-sentinel",
-    "command": "twitter/timeline",
-    "file": "clis/twitter/timeline.js",
-    "line": 76,
-    "text": "const screenName = u?.legacy?.screen_name || u?.core?.screen_name || 'unknown';",
-    "occurrence": 0
-  },
-  {
-    "rule": "silent-sentinel",
-    "command": "twitter/tweets",
-    "file": "clis/twitter/tweets.js",
-    "line": 28,
-    "text": "const screenName = user?.legacy?.screen_name || user?.core?.screen_name || 'unknown';",
     "occurrence": 0
   },
   {

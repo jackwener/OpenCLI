@@ -550,13 +550,6 @@
     ]
   },
   {
-    "command": "twitter/list-tweets",
-    "file": "clis/twitter/list-tweets.js",
-    "missing": [
-      "name"
-    ]
-  },
-  {
     "command": "twitter/reply-dm",
     "file": "clis/twitter/reply-dm.js",
     "missing": [
@@ -564,21 +557,6 @@
       "href",
       "idx",
       "preview"
-    ]
-  },
-  {
-    "command": "twitter/thread",
-    "file": "clis/twitter/thread.js",
-    "missing": [
-      "created_at",
-      "in_reply_to"
-    ]
-  },
-  {
-    "command": "twitter/tweets",
-    "file": "clis/twitter/tweets.js",
-    "missing": [
-      "name"
     ]
   },
   {

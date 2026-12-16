@@ -100,7 +100,8 @@ export function parseTweetUrl(rawUrl, options = {}) {
  * Declared bindings (available to the embedding IIFE):
  *   - `tweetId`                       : the requested status id (string)
  *   - `__twGetStatusIdFromHref(href)` : extract status id from a link href, or null
- *   - `__twHasLinkToTarget(root)`     : true iff `root` contains any link to tweetId
+ *   - `__twOwned(article, selector)`  : controls on this post, excluding embedded content
+ *   - `__twUsable(el)`                : connected, visible and enabled
  *   - `findTargetArticle()`           : the <article> matching tweetId, or undefined
  */
 export function buildTwitterArticleScopeSource(tweetId) {
@@ -122,8 +123,8 @@ export function buildTwitterArticleScopeSource(tweetId) {
                 return null;
             }
         };
-        const __twHasLinkToTarget = (root) => Array.from(root.querySelectorAll('a[href*="/status/"]'))
-            .some((link) => __twGetStatusIdFromHref(link.href) === tweetId);
+        const __twUsable = el => el.isConnected && !el.closest('[hidden],[inert],[aria-hidden="true"],:disabled,[aria-disabled="true"]')
+            && (el.checkVisibility?.({ visibilityProperty: true }) ?? true);
         // A body link, embedded quote or child article does not identify its container.
         const __twOwned = (article, selector) => Array.from(article.querySelectorAll(selector))
             .filter(el => {
