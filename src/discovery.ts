@@ -63,42 +63,21 @@ export async function ensureUserAdapters(): Promise<void> {
   await fs.promises.mkdir(getUserClisDir(), { recursive: true });
 }
 
-export interface DiscoverClisOptions {
-  /** Normalized (lowercase) site names to skip during discovery. */
-  disabledSites?: ReadonlySet<string>;
-}
-
-/**
- * Discover and register CLI commands.
- * Uses pre-compiled manifest when available for instant startup.
- */
+/** The per-source exclusion set never applies to user adapters or plugins. */
 export async function discoverClis(...dirs: string[]): Promise<void> {
-  await discoverClisWithOptions(dirs);
+  for (const dir of dirs) await discoverCliRoot(dir);
 }
 
-/**
- * Discover and register CLI commands with optional site filtering
- * (used to honor `disabledSites` on built-in adapters without touching user/plugin overrides).
- */
-export async function discoverClisWithOptions(
-  dirs: string[],
-  opts: DiscoverClisOptions = {},
-): Promise<void> {
-  // Fast path: try manifest first (production / post-build)
-  for (const dir of dirs) {
-    const manifestPath = getCliManifestPath(dir);
-    try {
-      await fs.promises.access(manifestPath);
-      const loaded = await loadFromManifest(manifestPath, dir, opts.disabledSites);
-      if (loaded) {
-        await warnIgnoredYamlAdaptersInCliRoot(dir, loaded.manifestFiles);
-        continue; // Skip filesystem scan only when manifest is usable
-      }
-    } catch {
-      // Fall through to filesystem scan
+export async function discoverCliRoot(dir: string, disabledSites?: ReadonlySet<string>): Promise<void> {
+  const manifestPath = getCliManifestPath(dir);
+  if (fs.existsSync(manifestPath)) {
+    const loaded = await loadFromManifest(manifestPath, dir, disabledSites);
+    if (loaded) {
+      await warnIgnoredYamlAdaptersInCliRoot(dir, loaded.manifestFiles, disabledSites);
+      return;
     }
-    await discoverClisFromFs(dir, opts.disabledSites);
   }
+  await discoverClisFromFs(dir, disabledSites);
 }
 
 /**
@@ -283,7 +262,7 @@ async function discoverPluginDir(dir: string, site: string, files: string[]): Pr
   }));
 }
 
-async function warnIgnoredYamlAdaptersInCliRoot(dir: string, manifestFiles?: Set<string>): Promise<void> {
+async function warnIgnoredYamlAdaptersInCliRoot(dir: string, manifestFiles?: Set<string>, disabledSites?: ReadonlySet<string>): Promise<void> {
   let entries: fs.Dirent[];
   try {
     entries = await fs.promises.readdir(dir, { withFileTypes: true });
@@ -292,6 +271,7 @@ async function warnIgnoredYamlAdaptersInCliRoot(dir: string, manifestFiles?: Set
   }
 
   const siteEntries = (await filterDirectoryEntries(dir, entries))
+    .filter(entry => !disabledSites?.has(entry.name.toLowerCase()))
     .sort((a, b) => a.name.localeCompare(b.name));
   for (const entry of siteEntries) {
     const siteDir = path.join(dir, entry.name);

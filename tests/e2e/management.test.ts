@@ -247,7 +247,7 @@ describe('disable built-in adapters E2E (#1423)', () => {
     const root = mkdtempSync(join(tmpdir(), 'opencli-disable-builtins-'));
     const home = join(root, 'home');
     const userClis = join(home, '.opencli', 'clis', 'custom-only');
-    const env = { HOME: home, USERPROFILE: home, OPENCLI_DISABLE_BUILTINS: '1' };
+    const env = { HOME: home, USERPROFILE: home, OPENCLI_CONFIG_DIR: join(home, '.opencli'), OPENCLI_DISABLE_BUILTINS: '1' };
 
     try {
       mkdirSync(userClis, { recursive: true });
@@ -283,7 +283,7 @@ describe('disable built-in adapters E2E (#1423)', () => {
     const home = join(root, 'home');
     const configDir = join(home, '.opencli');
     const userHnDir = join(configDir, 'clis', 'hackernews');
-    const env = { HOME: home, USERPROFILE: home };
+    const env = { HOME: home, USERPROFILE: home, OPENCLI_CONFIG_DIR: configDir };
 
     try {
       mkdirSync(userHnDir, { recursive: true });
@@ -315,6 +315,8 @@ describe('disable built-in adapters E2E (#1423)', () => {
       const comp = await runCli(['--get-completions'], { env });
       expect(comp.code).toBe(0);
       expect(comp.stdout.trim().split('\n')).not.toContain('arxiv');
+      const local = await runCli(['--get-completions', 'hackernews', '--cursor', '2'], { env });
+      expect(local.stdout.trim().split('\n')).toEqual(['custom']);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -324,7 +326,7 @@ describe('disable built-in adapters E2E (#1423)', () => {
     const root = mkdtempSync(join(tmpdir(), 'opencli-bad-config-e2e-'));
     const home = join(root, 'home');
     const configDir = join(home, '.opencli');
-    const env = { HOME: home, USERPROFILE: home };
+    const env = { HOME: home, USERPROFILE: home, OPENCLI_CONFIG_DIR: configDir };
 
     try {
       mkdirSync(configDir, { recursive: true });
@@ -336,6 +338,8 @@ describe('disable built-in adapters E2E (#1423)', () => {
       expect(err.ok).toBe(false);
       expect(err.error.code).toBe('CONFIG');
       expect(err.error.message).toContain('disableBuiltins');
+      expect(res.code).toBe(78);
+      expect((await runCli(['--version'], { env })).code).toBe(0);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

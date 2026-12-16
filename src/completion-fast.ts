@@ -19,23 +19,6 @@ interface ManifestCompletionEntry {
   aliases?: string[];
 }
 
-/**
- * Returns true only if ALL manifest files exist and are readable.
- * If any source lacks a manifest (e.g. user adapters without a compiled manifest),
- * the fast path must not be used — otherwise those adapters would silently
- * disappear from completion results.
- */
-export function hasAllManifests(manifestPaths: string[]): boolean {
-  for (const p of manifestPaths) {
-    try {
-      fs.accessSync(p);
-    } catch {
-      return false;
-    }
-  }
-  return manifestPaths.length > 0;
-}
-
 export interface ManifestCompletionOptions {
   /** Per-manifest site exclusions (key = exact manifestPath, value = lowercase site names). */
   excludeSitesByManifest?: ReadonlyMap<string, ReadonlySet<string>>;

@@ -2,7 +2,8 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { loadUserConfig, UserConfigError } from './user-config.js';
+import { ConfigError } from './errors.js';
+import { loadUserConfig } from './user-config.js';
 
 const tempDirs: string[] = [];
 
@@ -79,32 +80,33 @@ describe('loadUserConfig (#1423)', () => {
     }
   });
 
-  it('throws UserConfigError on malformed JSON, wrong types, or invalid env boolean', () => {
+  it('throws ConfigError on malformed JSON, wrong types, or invalid env boolean', () => {
     const dir = makeTempDir();
 
     const badJson = path.join(dir, 'bad.json');
-    fs.writeFileSync(badJson, '{ broken', 'utf-8');
-    expect(() => loadUserConfig({ configPath: badJson, env: {} })).toThrow(UserConfigError);
+    fs.writeFileSync(badJson, '{ PRIVATE_MARKER', 'utf-8');
+    expect(() => loadUserConfig({ configPath: badJson, env: {} })).not.toThrow(/PRIVATE_MARKER/);
+    expect(() => loadUserConfig({ configPath: badJson, env: {} })).toThrow(ConfigError);
 
     const badRoot = path.join(dir, 'array.json');
     fs.writeFileSync(badRoot, '[]', 'utf-8');
-    expect(() => loadUserConfig({ configPath: badRoot, env: {} })).toThrow(UserConfigError);
+    expect(() => loadUserConfig({ configPath: badRoot, env: {} })).toThrow(ConfigError);
 
     const badBool = path.join(dir, 'bad-bool.json');
     fs.writeFileSync(badBool, JSON.stringify({ disableBuiltins: 'yes' }), 'utf-8');
-    expect(() => loadUserConfig({ configPath: badBool, env: {} })).toThrow(UserConfigError);
+    expect(() => loadUserConfig({ configPath: badBool, env: {} })).toThrow(ConfigError);
 
     const badSites = path.join(dir, 'bad-sites.json');
     fs.writeFileSync(badSites, JSON.stringify({ disabledSites: 'amazon' }), 'utf-8');
-    expect(() => loadUserConfig({ configPath: badSites, env: {} })).toThrow(UserConfigError);
+    expect(() => loadUserConfig({ configPath: badSites, env: {} })).toThrow(ConfigError);
 
     const emptySite = path.join(dir, 'empty-site.json');
     fs.writeFileSync(emptySite, JSON.stringify({ disabledSites: ['  '] }), 'utf-8');
-    expect(() => loadUserConfig({ configPath: emptySite, env: {} })).toThrow(UserConfigError);
+    expect(() => loadUserConfig({ configPath: emptySite, env: {} })).toThrow(ConfigError);
 
     expect(() => loadUserConfig({
       configPath: path.join(dir, 'missing.json'),
       env: { OPENCLI_DISABLE_BUILTINS: 'maybe' },
-    })).toThrow(UserConfigError);
+    })).toThrow(ConfigError);
   });
 });

@@ -13,12 +13,11 @@ if (process.platform !== 'win32') {
 }
 
 import * as fs from 'node:fs';
-import * as os from 'node:os';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { getCompletionsFromManifest, hasAllManifests, printCompletionScriptFast } from './completion-fast.js';
-import { getUserClisDir } from './config-paths.js';
-import { loadUserConfig, UserConfigError, type OpenCliUserConfig } from './user-config.js';
+import { getCompletionsFromManifest, printCompletionScriptFast } from './completion-fast.js';
+import { loadUserConfig } from './user-config.js';
+import { getPluginsDir, getUserClisDir } from './config-paths.js';
 import { findPackageRoot, getCliManifestPath } from './package-paths.js';
 import { PKG_VERSION } from './version.js';
 import { EXIT_CODES } from './errors.js';
@@ -47,17 +46,6 @@ if (!isIgnorableDaemonPortEnv(process.env.OPENCLI_DAEMON_PORT)) {
   process.exit(EXIT_CODES.CONFIG_ERROR);
 }
 
-let userConfig: OpenCliUserConfig;
-try {
-  userConfig = loadUserConfig();
-} catch (err) {
-  const { emitFailure } = await import('./command-output.js');
-  const message = err instanceof Error ? err.message : String(err);
-  const hint = err instanceof UserConfigError ? err.hint : undefined;
-  emitFailure({ code: 'CONFIG', message, ...(hint ? { hint } : {}) }, EXIT_CODES.CONFIG_ERROR);
-  process.exit(EXIT_CODES.CONFIG_ERROR);
-}
-
 // Fast path: --version (only when it's the top-level intent, not passed to a subcommand)
 // e.g. `opencli --version` or `opencli -V`, but NOT `opencli browser --version`
 if (argv[0] === '--version' || argv[0] === '-V') {
@@ -73,47 +61,45 @@ if (argv[0] === 'completion' && argv.length >= 2) {
   // Unknown shell — fall through to full path for proper error handling
 }
 
-// Fast path: --get-completions — read from manifest, skip discovery
-const getCompIdx = process.argv.indexOf('--get-completions');
-if (getCompIdx !== -1) {
-  // Only include manifests that actually exist on disk.
-  // With sparse override, the user clis dir may exist but have no manifest.
-  const builtinManifestPath = getCliManifestPath(BUILTIN_CLIS);
-  const manifestPaths: string[] = [];
-  if (!userConfig.disableBuiltins) {
-    manifestPaths.push(builtinManifestPath);
+function parseCompletionArgs(args: string[]) {
+  const words: string[] = [];
+  let cursor: number | undefined;
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === '--cursor' && i + 1 < args.length) cursor = Number.parseInt(args[++i], 10);
+    else words.push(args[i]);
   }
-  const userManifest = getCliManifestPath(USER_CLIS);
-  try { fs.accessSync(userManifest); manifestPaths.push(userManifest); } catch { /* no user manifest */ }
-  if (hasAllManifests(manifestPaths)) {
-    const rest = process.argv.slice(getCompIdx + 1);
-    let cursor: number | undefined;
-    const words: string[] = [];
-    for (let i = 0;i < rest.length;i++) {
-      if (rest[i] === '--cursor' && i + 1 < rest.length) {
-        cursor = parseInt(rest[i + 1], 10);
-        i++;
-      } else {
-        words.push(rest[i]);
-      }
-    }
-    if (cursor === undefined) cursor = words.length;
-    const excludeSitesByManifest = !userConfig.disableBuiltins && userConfig.disabledSites.size > 0
-      ? new Map([[builtinManifestPath, userConfig.disabledSites]])
-      : undefined;
-    const candidates = getCompletionsFromManifest(words, cursor, manifestPaths, { excludeSitesByManifest });
-    if (candidates !== null) {
-      process.stdout.write(candidates.join('\n') + '\n');
-      process.exit(EXIT_CODES.SUCCESS);
-    }
-  }
-  // Manifest unavailable or invalid — fall through to full discovery below.
+  return { words, cursor: cursor ?? words.length };
 }
 
-// ── Full startup path ───────────────────────────────────────────────────
-// Dynamic imports: these are deferred so the fast path above never pays the cost.
+function hasLocalEntries(dir: string): boolean {
+  try { return fs.readdirSync(dir).some(name => !name.startsWith('.')); }
+  catch (err) { return (err as NodeJS.ErrnoException).code !== 'ENOENT'; }
+}
+
 try {
-  const { discoverClis, discoverClisWithOptions, discoverPlugins, ensureUserCliCompatShims, ensureUserAdapters } = await import('./discovery.js');
+  const skipUserDiscovery = argv[0] === 'convention-audit';
+  const config = skipUserDiscovery ? undefined : loadUserConfig();
+  const getCompIdx = process.argv.indexOf('--get-completions');
+  const completion = getCompIdx === -1 ? undefined : parseCompletionArgs(process.argv.slice(getCompIdx + 1));
+  if (completion && config) {
+    const builtin = getCliManifestPath(BUILTIN_CLIS);
+    const user = getCliManifestPath(USER_CLIS);
+    const paths = config.disableBuiltins ? [] : [builtin];
+    const userManifest = fs.existsSync(user);
+    if (userManifest) paths.push(user);
+    // A manifest cannot represent local plugins or uncompiled user adapters.
+    if ((userManifest || !hasLocalEntries(USER_CLIS)) && !hasLocalEntries(getPluginsDir())) {
+      const candidates = getCompletionsFromManifest(completion.words, completion.cursor, paths, {
+        excludeSitesByManifest: new Map([[builtin, config.disabledSites]]),
+      });
+      if (candidates !== null) {
+        process.stdout.write(candidates.join('\n') + '\n');
+        process.exit(EXIT_CODES.SUCCESS);
+      }
+    }
+  }
+
+  const { discoverClis, discoverCliRoot, discoverPlugins, ensureUserCliCompatShims, ensureUserAdapters } = await import('./discovery.js');
   const { getCompletions } = await import('./completion.js');
   const { runCli } = await import('./cli.js');
   const { emitHook } = await import('./hooks.js');
@@ -130,19 +116,15 @@ try {
   //    user-CLI discovery MUST run after built-in discovery to preserve the
   //    intended override order (user adapters override built-in ones).
   //  - discoverPlugins runs last: plugins may override both built-in and user CLIs.
-  const skipUserDiscovery = argv[0] === 'convention-audit';
   const { getRegistry, snapshotCanonicalCommands, stampDiscoveredOrigins } = await import('./registry.js');
   if (skipUserDiscovery) {
     await discoverClis(BUILTIN_CLIS);
     stampDiscoveredOrigins(getRegistry(), new Map(), 'builtin');
   } else {
-    const builtinDiscovery = userConfig.disableBuiltins
-      ? Promise.resolve()
-      : discoverClisWithOptions([BUILTIN_CLIS], { disabledSites: userConfig.disabledSites });
     const [userRuntimeReady] = await Promise.all([
       ensureUserCliCompatShims(),
       ensureUserAdapters(),
-      builtinDiscovery,
+      config?.disableBuiltins ? undefined : discoverCliRoot(BUILTIN_CLIS, config?.disabledSites),
     ]);
     const registry = getRegistry();
     stampDiscoveredOrigins(registry, new Map(), 'builtin');
@@ -162,20 +144,8 @@ try {
   checkForUpdateBackground();
 
   // ── Fallback completion: manifest unavailable, use full registry ─────────
-  if (getCompIdx !== -1) {
-    const rest = process.argv.slice(getCompIdx + 1);
-    let cursor: number | undefined;
-    const words: string[] = [];
-    for (let i = 0;i < rest.length;i++) {
-      if (rest[i] === '--cursor' && i + 1 < rest.length) {
-        cursor = parseInt(rest[i + 1], 10);
-        i++;
-      } else {
-        words.push(rest[i]);
-      }
-    }
-    if (cursor === undefined) cursor = words.length;
-    const candidates = getCompletions(words, cursor);
+  if (completion) {
+    const candidates = getCompletions(completion.words, completion.cursor);
     process.stdout.write(candidates.join('\n') + '\n');
     process.exit(EXIT_CODES.SUCCESS);
   }

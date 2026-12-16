@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { discoverClis, discoverClisWithOptions, discoverPlugins, ensureUserCliCompatShims, ensureUserAdapters, PLUGINS_DIR } from './discovery.js';
+import { discoverClis, discoverCliRoot, discoverPlugins, ensureUserCliCompatShims, ensureUserAdapters, PLUGINS_DIR } from './discovery.js';
 import { executeCommand } from './execution.js';
 import { getRegistry, cli, Strategy } from './registry.js';
 import { clearAllHooks, onAfterExecute } from './hooks.js';
@@ -519,7 +519,7 @@ cli({
         ]),
         'utf-8',
       );
-      await discoverClisWithOptions([manifestClis], { disabledSites: new Set(['blocked-site']) });
+      await discoverCliRoot(manifestClis, new Set(['blocked-site']));
       expect(getRegistry().has('kept-site/ping')).toBe(true);
       expect(getRegistry().has('blocked-site/ping')).toBe(false);
 
@@ -532,11 +532,11 @@ cli({
       );
       await fs.promises.writeFile(
         path.join(fsClis, 'fs-blocked', 'boom.js'),
-        `throw new Error('disabled site module should never be imported');\n`,
+        `import { writeFileSync } from 'node:fs'; writeFileSync(${JSON.stringify(path.join(tempRoot, 'imported'))}, 'yes');\n`,
       );
-      await discoverClisWithOptions([fsClis], { disabledSites: new Set(['fs-blocked']) });
+      await discoverCliRoot(fsClis, new Set(['fs-blocked']));
       expect(getRegistry().has('fs-kept/hello')).toBe(true);
-      expect(getRegistry().has('fs-blocked/boom')).toBe(false);
+      expect(fs.existsSync(path.join(tempRoot, 'imported'))).toBe(false);
     } finally {
       getRegistry().delete('kept-site/ping');
       getRegistry().delete('blocked-site/ping');

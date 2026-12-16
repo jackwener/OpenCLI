@@ -43,6 +43,8 @@ opencli browser --session baidu get title
 opencli browser --session baidu tab close <targetId>
 ```
 
+Use `open <url> --fresh` for a new tab and a new document. It skips the saved selection for this command. It cannot be combined with `--tab` or used in a session bound to a user tab. The tab still shares the Chrome profile. Use the returned `page` to target it.
+
 Key rules:
 
 - `opencli browser --session <session> open <url>` and `opencli browser --session <session> tab new [url]` return a `targetId`.

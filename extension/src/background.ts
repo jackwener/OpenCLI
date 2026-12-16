@@ -474,6 +474,23 @@ function leaseKeyFromAlarmName(name: string): string | null {
   }
 }
 
+// Bound the actual call, not the queue. A timed-out continuation must never
+// acquire a lease or dispatch the next mutation when Chrome eventually replies.
+async function chromeMutation<T>(method: string, dispatch: () => Promise<T>, cmd?: Command): Promise<T> {
+  const cap = 30_000;
+  const timeout = Math.min(cap, (cmd && commandBudgetMs(cmd)) ?? cap);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const expired = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new CommandFailure(
+      'chrome_call_timeout',
+      `chrome.${method} did not return within ${timeout}ms. The outcome is unknown.`,
+      'Check the window or tab in Chrome before retrying. Restart Chrome if calls remain unresponsive.',
+    )), timeout);
+  });
+  try { return await Promise.race([dispatch(), expired]); }
+  finally { clearTimeout(timer); }
+}
+
 function withLeaseMutation<T>(fn: () => Promise<T>): Promise<T> {
   const run = leaseMutationQueue.then(fn, fn);
   leaseMutationQueue = run.then(() => undefined, () => undefined);
@@ -912,6 +929,7 @@ async function ensureOwnedContainerGroup(
 async function ensureOwnedContainerWindow(
   role: OwnedWindowRole,
   mode: WindowMode,
+  cmd?: Command,
 ): Promise<OwnedWindow> {
   const container = ownedContainers[role];
   const idle = await findIdleWindow(role, getReservedIdleTabs(), tabGroupsAvailable);
@@ -947,11 +965,11 @@ async function ensureOwnedContainerWindow(
   // both focused and bounds when minimizing. Other platforms keep their size.
   const minimize = mode === 'background'
     && (await chrome.runtime.getPlatformInfo?.().catch(() => undefined))?.os === 'mac';
-  const win = await chrome.windows.create({
+  const win = await chromeMutation('windows.create', () => chrome.windows.create({
     url: BLANK_PAGE,
     type: 'normal',
     ...(minimize ? { state: 'minimized' as const } : { focused: mode === 'foreground', width: 1280, height: 900 }),
-  });
+  }), cmd);
   container.windowId = win.id!;
   // Persist windowId before any further awaits so a worker crash between
   // `windows.create` returning and the subsequent `tabs.group` call still
@@ -994,11 +1012,12 @@ function initialTabIsAvailable(tabId: number | undefined): tabId is number {
   return true;
 }
 
-async function createOwnedTabLease(leaseKey: string, initialUrl?: string, placement?: TargetLease): Promise<ResolvedTab> {
-  return withLeaseMutation(() => createOwnedTabLeaseUnlocked(leaseKey, initialUrl, placement));
+async function createOwnedTabLease(leaseKey: string, initialUrl?: string, placement?: TargetLease, cmd?: Command): Promise<ResolvedTab> {
+  return withLeaseMutation(() => createOwnedTabLeaseUnlocked(leaseKey, initialUrl, placement, cmd));
 }
 
-async function createOwnedTabLeaseUnlocked(leaseKey: string, initialUrl?: string, placement?: TargetLease): Promise<ResolvedTab> {
+async function createOwnedTabLeaseUnlocked(leaseKey: string, initialUrl?: string, placement?: TargetLease, cmd?: Command): Promise<ResolvedTab> {
+  if (cmd) commandBudgetMs(cmd); // Recheck expiry after waiting in the lease queue.
   const current = automationSessions.get(leaseKey);
   if (current && !current.owned) {
     throw new CommandFailure('bound_tab_mutation_blocked', 'This session is now bound to a user tab.', 'Unbind the session before creating a tab.');
@@ -1009,28 +1028,43 @@ async function createOwnedTabLeaseUnlocked(leaseKey: string, initialUrl?: string
   if (placement && current === placement) ownedContainers[role].windowId ??= placement.windowId;
   // Container creation must not start the lease's navigation as well. A slow
   // initial load can still expose about:blank, causing a duplicate tabs.update.
-  const { windowId, initialTabId, idle } = await ensureOwnedContainerWindow(role, getWindowMode(leaseKey));
+  const { windowId, initialTabId, idle } = await ensureOwnedContainerWindow(role, getWindowMode(leaseKey), cmd);
   let tab: chrome.tabs.Tab;
-
-  if (initialTabIsAvailable(initialTabId)) {
-    tab = await chrome.tabs.get(initialTabId);
-    if (idle) {
-      await consumeIdlePlaceholder(role, tab, windowId, idle.groupId);
-      ownedContainers[role].groupId = idle.groupId;
-    }
+  const fresh = cmd?.op === 'new-fresh';
+  const initial = initialTabIsAvailable(initialTabId) ? await chrome.tabs.get(initialTabId) : undefined;
+  const markerUrl = idle && initial?.url;
+  if (initial && idle) {
+    await consumeIdlePlaceholder(role, initial, windowId, idle.groupId);
+    ownedContainers[role].groupId = idle.groupId;
+  }
+  // A new window's initial tab is already fresh. An idle placeholder isn't.
+  if (initial && initialTabId !== undefined && !(fresh && idle)) {
+    tab = initial;
     if (!isTargetUrl(tab.url, targetUrl)) {
-      tab = await chrome.tabs.update(initialTabId, { url: targetUrl });
+      tab = await chromeMutation('tabs.update', () => chrome.tabs.update(initialTabId, { url: targetUrl }), cmd);
       await new Promise(resolve => setTimeout(resolve, 300));
       tab = await chrome.tabs.get(initialTabId);
     }
   } else {
-    tab = await chrome.tabs.create({ windowId, url: targetUrl, active: true });
+    tab = await chromeMutation('tabs.create', () => chrome.tabs.create({ windowId, url: targetUrl, active: true }), cmd);
   }
   const tabId = tab.id;
   if (!tabId) throw new Error('Failed to create tab lease in automation container');
   const group = await ensureOwnedContainerGroup(role, windowId, [tabId]);
   const sessionWindowId = group?.windowId ?? tab.windowId;
   if (tab.windowId !== sessionWindowId) tab = await chrome.tabs.get(tabId);
+  if (fresh && idle && initial && idle.tabId !== tabId && windowId === sessionWindowId) {
+    // Creation and grouping yielded to Chrome. Never close a marker the user
+    // has since navigated, moved or regrouped, or the last tab in a window.
+    const live = await chrome.tabs.query({ windowId }).catch(() => []);
+    const old = live.find(t => t.id === idle.tabId);
+    if (old && !old.pendingUrl && !old.incognito && old.url === markerUrl
+      && (old.groupId ?? -1) === (idle.groupId ?? -1) && live.some(t => t.id === tabId)) {
+      await chromeMutation('tabs.remove', () => chrome.tabs.remove(idle.tabId), cmd).catch(() => {
+        // Tab creation succeeded. An unused marker must not turn it into a retry.
+      });
+    }
+  }
 
   setLeaseSession(leaseKey, {
     session: getSessionFromKey(leaseKey),
@@ -1427,7 +1461,7 @@ type ResolvedTab = { tabId: number; tab: chrome.tabs.Tab | null };
  * Resolve target tab for the session lease, returning both the tabId and
  * the Tab object (when available) so callers can skip a redundant chrome.tabs.get().
  */
-async function resolveTab(tabId: number | undefined, leaseKey: string, initialUrl?: string): Promise<ResolvedTab> {
+async function resolveTab(tabId: number | undefined, leaseKey: string, initialUrl?: string, cmd?: Command): Promise<ResolvedTab> {
   const existingSession = automationSessions.get(leaseKey);
   // Even when an explicit tabId is provided, validate it is still debuggable.
   if (tabId !== undefined) {
@@ -1506,18 +1540,18 @@ async function resolveTab(tabId: number | undefined, leaseKey: string, initialUr
           'Run "opencli browser bind" again, then retry the command.',
         );
       }
-      return createOwnedTabLease(leaseKey, initialUrl);
+      return createOwnedTabLease(leaseKey, initialUrl, undefined, cmd);
     }
   }
 
   if (!existingSession || (existingSession.owned && existingSession.preferredTabId === null)) {
-    return createOwnedTabLease(leaseKey, initialUrl);
+    return createOwnedTabLease(leaseKey, initialUrl, undefined, cmd);
   }
 
   // A non-debuggable preferred tab cannot authorize a neighboring page.
   // The replacement must itself become the preferred target of this lease.
   if (!existingSession.owned) throw new CommandFailure('bound_tab_gone', 'The bound tab is unavailable. Bind the session again.');
-  return createOwnedTabLease(leaseKey, initialUrl, existingSession);
+  return createOwnedTabLease(leaseKey, initialUrl, existingSession, cmd);
 }
 
 /** Build a page-scoped success result with targetId resolved from tabId */
@@ -1527,9 +1561,13 @@ async function pageScopedResult(id: string, tabId: number, data?: unknown): Prom
 }
 
 /** Convenience wrapper returning just the tabId (used by most handlers) */
-async function resolveTabId(tabId: number | undefined, leaseKey: string, initialUrl?: string): Promise<number> {
-  const resolved = await resolveTab(tabId, leaseKey, initialUrl);
+async function resolveTabId(tabId: number | undefined, leaseKey: string, initialUrl?: string, cmd?: Command): Promise<number> {
+  const resolved = await resolveTab(tabId, leaseKey, initialUrl, cmd);
   return resolved.tabId;
+}
+
+async function resolvePageTabId(cmd: Command, leaseKey: string): Promise<number> {
+  return resolveTabId(await resolveCommandTabId(cmd), leaseKey, undefined, cmd);
 }
 
 async function listAutomationTabs(leaseKey: string): Promise<chrome.tabs.Tab[]> {
@@ -1564,7 +1602,7 @@ async function listAutomationWebTabs(leaseKey: string): Promise<chrome.tabs.Tab[
  * Returns undefined when the command carries neither — callers fall back to
  * the executor's default deadline.
  */
-function commandCdpTimeoutMs(cmd: Command): number | undefined {
+function commandBudgetMs(cmd: Command): number | undefined {
   if (typeof cmd.deadlineAt === 'number' && cmd.deadlineAt > 0) {
     const remaining = cmd.deadlineAt - Date.now();
     if (remaining <= 0) throw new CommandFailure('command_expired', 'Command expired before dispatch.');
@@ -1618,7 +1656,7 @@ async function settleAfterNavigation(cmd: Command, leaseKey: string, tabId: numb
   const initial = await chrome.tabs.get(tabId);
   if (!matchesLease(initial) || initial.pendingUrl) throw new CommandFailure('stale_page', 'Navigation target is no longer available.');
   const url = initial.url;
-  const run = () => executor.evaluateAsync(tabId, code, getSurfaceFromKey(leaseKey) === 'browser', commandCdpTimeoutMs(cmd));
+  const run = () => executor.evaluateAsync(tabId, code, getSurfaceFromKey(leaseKey) === 'browser', commandBudgetMs(cmd));
   let cancellation: Result | undefined;
   const onDetach = (source: chrome.debugger.Debuggee, reason: string) => {
     if (reason === 'canceled_by_user' && (source.tabId === tabId || source.targetId === cmd.page)) {
@@ -1662,7 +1700,7 @@ async function handleExec(cmd: Command, leaseKey: string): Promise<Result> {
       if (cmdTabId === undefined || cmd.frameIndex != null) throw new CommandFailure('stale_page', 'Expected the navigation target.');
       return await settleAfterNavigation(cmd, leaseKey, cmdTabId, cmd.code);
     }
-    const tabId = await resolveTabId(cmdTabId, leaseKey);
+    const tabId = await resolveTabId(cmdTabId, leaseKey, undefined, cmd);
     const aggressive = getSurfaceFromKey(leaseKey) === 'browser';
     if (cmd.frameIndex != null) {
       const tree = await executor.getFrameTree(tabId);
@@ -1670,10 +1708,10 @@ async function handleExec(cmd: Command, leaseKey: string): Promise<Result> {
       if (cmd.frameIndex < 0 || cmd.frameIndex >= frames.length) {
         return { id: cmd.id, ok: false, error: `Frame index ${cmd.frameIndex} out of range (${frames.length} cross-origin frames available)` };
       }
-      const data = await executor.evaluateInFrame(tabId, cmd.code, frames[cmd.frameIndex].frameId, aggressive, commandCdpTimeoutMs(cmd));
+      const data = await executor.evaluateInFrame(tabId, cmd.code, frames[cmd.frameIndex].frameId, aggressive, commandBudgetMs(cmd));
       return pageScopedResult(cmd.id, tabId, data);
     }
-    const data = await executor.evaluateAsync(tabId, cmd.code, aggressive, commandCdpTimeoutMs(cmd));
+    const data = await executor.evaluateAsync(tabId, cmd.code, aggressive, commandBudgetMs(cmd));
     return pageScopedResult(cmd.id, tabId, data);
   } catch (err) {
     return errorResult(cmd.id, err);
@@ -1681,8 +1719,7 @@ async function handleExec(cmd: Command, leaseKey: string): Promise<Result> {
 }
 
 async function handleFrames(cmd: Command, leaseKey: string): Promise<Result> {
-  const cmdTabId = await resolveCommandTabId(cmd);
-  const tabId = await resolveTabId(cmdTabId, leaseKey);
+  const tabId = await resolvePageTabId(cmd, leaseKey);
   try {
     const tree = await executor.getFrameTree(tabId);
     return { id: cmd.id, ok: true, data: enumerateCrossOriginFrames(tree) };
@@ -1713,7 +1750,7 @@ async function handleNavigate(cmd: Command, leaseKey: string): Promise<Result> {
   // Passing cmd.url into lease creation issues the same request twice while
   // the first load is pending, which Chromium can reject (#2487).
   const cmdTabId = await resolveCommandTabId(cmd);
-  const resolved = await resolveTab(cmdTabId, leaseKey);
+  const resolved = await resolveTab(cmdTabId, leaseKey, undefined, cmd);
   const tabId = resolved.tabId;
 
   const beforeTab = resolved.tab ?? await chrome.tabs.get(tabId);
@@ -1737,7 +1774,7 @@ async function handleNavigate(cmd: Command, leaseKey: string): Promise<Result> {
     await executor.detach(tabId);
   }
 
-  await chrome.tabs.update(tabId, { url: targetUrl });
+  await chromeMutation('tabs.update', () => chrome.tabs.update(tabId, { url: targetUrl }), cmd);
 
   // Wait until navigation completes. Resolve when status is 'complete' AND either:
   // - the URL matches the target (handles same-URL / canonicalized navigations), OR
@@ -1837,11 +1874,12 @@ async function handleTabs(cmd: Command, leaseKey: string): Promise<Result> {
       }));
       return { id: cmd.id, ok: true, data };
     }
-    case 'new': {
+    case 'new':
+    case 'new-fresh': {
       if (cmd.url && !isSafeNavigationUrl(cmd.url)) {
         return { id: cmd.id, ok: false, error: 'Blocked URL scheme -- only http:// and https:// are allowed' };
       }
-      const created = await createOwnedTabLease(leaseKey, cmd.url, session);
+      const created = await createOwnedTabLease(leaseKey, cmd.url, session, cmd);
       return pageScopedResult(cmd.id, created.tabId, { url: created.tab?.url });
     }
     case 'close': {
@@ -1887,8 +1925,7 @@ async function handleTabs(cmd: Command, leaseKey: string): Promise<Result> {
         }
         return { id: cmd.id, ok: true, data: { closed: closedPage } };
       }
-      const cmdTabId = await resolveCommandTabId(cmd);
-      const tabId = await resolveTabId(cmdTabId, leaseKey);
+      const tabId = await resolvePageTabId(cmd, leaseKey);
       const closedPage = await identity.resolveTargetId(tabId).catch(() => undefined);
       const currentSession = automationSessions.get(leaseKey);
       if (currentSession?.preferredTabId === tabId) {
@@ -1951,8 +1988,7 @@ async function handleCookies(cmd: Command): Promise<Result> {
 }
 
 async function handleScreenshot(cmd: Command, leaseKey: string): Promise<Result> {
-  const cmdTabId = await resolveCommandTabId(cmd);
-  const tabId = await resolveTabId(cmdTabId, leaseKey);
+  const tabId = await resolvePageTabId(cmd, leaseKey);
   try {
     const data = await executor.screenshot(tabId, {
       format: cmd.format,
@@ -2002,8 +2038,7 @@ async function handleCdp(cmd: Command, leaseKey: string): Promise<Result> {
   if (!CDP_ALLOWLIST.has(cmd.cdpMethod)) {
     return { id: cmd.id, ok: false, error: `CDP method not permitted: ${cmd.cdpMethod}` };
   }
-  const cmdTabId = await resolveCommandTabId(cmd);
-  const tabId = await resolveTabId(cmdTabId, leaseKey);
+  const tabId = await resolvePageTabId(cmd, leaseKey);
   try {
     const aggressive = getSurfaceFromKey(leaseKey) === 'browser';
     await executor.ensureAttached(tabId, aggressive);
@@ -2013,12 +2048,12 @@ async function handleCdp(cmd: Command, leaseKey: string): Promise<Result> {
       : undefined;
     const routeTargetUrl = typeof params.targetUrl === 'string' ? params.targetUrl : undefined;
     const data = routeFrameId
-      ? await executor.sendCommandInFrameTarget(tabId, routeFrameId, cmd.cdpMethod, stripOpenCliFrameRoutingParams(params, true), aggressive, commandCdpTimeoutMs(cmd) ?? 30_000, routeTargetUrl)
+      ? await executor.sendCommandInFrameTarget(tabId, routeFrameId, cmd.cdpMethod, stripOpenCliFrameRoutingParams(params, true), aggressive, commandBudgetMs(cmd) ?? 30_000, routeTargetUrl)
       : await executor.sendDebuggerCommand(
         { tabId },
         cmd.cdpMethod,
         stripOpenCliFrameRoutingParams(params, false),
-        commandCdpTimeoutMs(cmd),
+        commandBudgetMs(cmd),
       );
     return pageScopedResult(cmd.id, tabId, data);
   } catch (err) {
@@ -2135,8 +2170,7 @@ async function handleSetFileInput(cmd: Command, leaseKey: string): Promise<Resul
   if (!cmd.files || !Array.isArray(cmd.files) || cmd.files.length === 0) {
     return { id: cmd.id, ok: false, error: 'Missing or empty files array' };
   }
-  const cmdTabId = await resolveCommandTabId(cmd);
-  const tabId = await resolveTabId(cmdTabId, leaseKey);
+  const tabId = await resolvePageTabId(cmd, leaseKey);
   try {
     await executor.setFileInputFiles(tabId, cmd.files, cmd.selector);
     return pageScopedResult(cmd.id, tabId, { count: cmd.files.length });
@@ -2162,8 +2196,7 @@ async function handleInsertText(cmd: Command, leaseKey: string): Promise<Result>
   if (typeof cmd.text !== 'string') {
     return { id: cmd.id, ok: false, error: 'Missing text payload' };
   }
-  const cmdTabId = await resolveCommandTabId(cmd);
-  const tabId = await resolveTabId(cmdTabId, leaseKey);
+  const tabId = await resolvePageTabId(cmd, leaseKey);
   try {
     await executor.insertText(tabId, cmd.text);
     return pageScopedResult(cmd.id, tabId, { inserted: true });
@@ -2173,8 +2206,7 @@ async function handleInsertText(cmd: Command, leaseKey: string): Promise<Result>
 }
 
 async function handleNetworkCaptureStart(cmd: Command, leaseKey: string): Promise<Result> {
-  const cmdTabId = await resolveCommandTabId(cmd);
-  const tabId = await resolveTabId(cmdTabId, leaseKey);
+  const tabId = await resolvePageTabId(cmd, leaseKey);
   try {
     await executor.startNetworkCapture(tabId, cmd.pattern);
     return pageScopedResult(cmd.id, tabId, { started: true });
@@ -2184,8 +2216,7 @@ async function handleNetworkCaptureStart(cmd: Command, leaseKey: string): Promis
 }
 
 async function handleNetworkCaptureRead(cmd: Command, leaseKey: string): Promise<Result> {
-  const cmdTabId = await resolveCommandTabId(cmd);
-  const tabId = await resolveTabId(cmdTabId, leaseKey);
+  const tabId = await resolvePageTabId(cmd, leaseKey);
   try {
     const data = await executor.readNetworkCapture(tabId, cmd.retainIncomplete === true);
     return pageScopedResult(cmd.id, tabId, data);
@@ -2412,9 +2443,8 @@ async function handleInteract(cmd: Command, leaseKey: string): Promise<Result> {
   if (!locator || (!locator.css && !locator.role && !locator.name && !locator.label && !locator.text && !locator.testid)) {
     return { id: cmd.id, ok: false, error: 'interact requires locator.css or a semantic locator field' };
   }
-  const cmdTabId = await resolveCommandTabId(cmd);
-  const tabId = await resolveTabId(cmdTabId, leaseKey);
-  const cdpBudgetMs = commandCdpTimeoutMs(cmd);
+  const tabId = await resolvePageTabId(cmd, leaseKey);
+  const cdpBudgetMs = commandBudgetMs(cmd);
   const requestedTimeoutMs = typeof cmd.timeoutMs === 'number' && cmd.timeoutMs > 0 ? cmd.timeoutMs : 8_000;
   const timeoutMs = cdpBudgetMs !== undefined ? Math.min(requestedTimeoutMs, cdpBudgetMs) : requestedTimeoutMs;
   const waitExpr = locatorWaitExpression(locator, timeoutMs);
