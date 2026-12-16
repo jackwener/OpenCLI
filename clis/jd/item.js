@@ -5,23 +5,15 @@
  * 用法: opencli jd item 100291143898
  */
 import { cli, Strategy } from '@jackwener/opencli/registry';
-import { AuthRequiredError, CommandExecutionError } from '@jackwener/opencli/errors';
-import { detectJdGate } from './page-state.js';
-function normalizePositiveInt(value, fallback) {
-    const n = Number(value);
-    return Number.isFinite(n) && n >= 0 ? Math.floor(n) : fallback;
-}
+import { normalizeNumericId } from '../_shared/common.js';
+import { ArgumentError, CommandExecutionError } from '@jackwener/opencli/errors';
+import { detectJdGate, detectJdPageState, jdGateError } from './page-state.js';
+
 function normalizeJdSkuInput(input) {
-    const text = String(input || '').trim();
-    const itemMatch = text.match(/item\.jd\.com\/(\d+)\.html/i);
-    if (itemMatch)
-        return itemMatch[1];
-    if (/^\d+$/.test(text))
-        return text;
-    const paramMatch = text.match(/(?:skuId|sku|wareId|productId)[=:](\d+)/i);
-    if (paramMatch)
-        return paramMatch[1];
-    return text;
+    const text = String(input ?? '').trim();
+    const item = text.match(/^(?:(?:https?:)?\/\/)?item\.(?:m\.)?jd\.com\/(?:product\/)?(\d+)\.html(?:[?#].*)?$/i);
+    const param = text.match(/^(?:skuId|sku|wareId|productId)[=:](\d+)$/i);
+    return normalizeNumericId(item?.[1] ?? param?.[1] ?? text, 'sku', '100291143898');
 }
 function normalizeJdImageUrl(rawUrl) {
     if (!rawUrl || typeof rawUrl !== 'string')
@@ -31,8 +23,7 @@ function normalizeJdImageUrl(rawUrl) {
         return '';
     if (url.startsWith('//'))
         url = `https:${url}`;
-    if (!/^https?:\/\//.test(url))
-        return '';
+    if (!/^https?:\/\/(?:[\w-]+\.)*360buyimg\.com\//i.test(url)) return '';
     return url;
 }
 function normalizeJdImageSize(url) {
@@ -208,12 +199,24 @@ async function collectImageUrlsFromNetworkResources() {
     const entries = typeof performance !== 'undefined' && typeof performance.getEntriesByType === 'function'
         ? performance.getEntriesByType('resource')
         : [];
-    const candidates = [...new Set(entries
-            .map((entry) => entry?.name)
-            .filter((name) => typeof name === 'string' && /(?:jd\.com|360buyimg\.com)/.test(name) && /(?:detail|desc|ware|item|product|sku)/i.test(name) && !/pc_item_getWareGraphic/i.test(name)))].slice(0, 12);
+    // A performance entry records a resource, not permission to repeat an
+    // arbitrary authenticated request. Only read public detail data files.
+    const candidates = new Set();
+    for (const { name } of entries) {
+        if (!URL.canParse(name)) continue;
+        const url = new URL(name);
+        if (url.protocol === 'https:' && !url.username && !url.password && !url.port
+            && /(?:^|\.)(?:jd\.com|360buyimg\.com)$/.test(url.hostname)
+            && /(?:detail|desc|ware|item|product|sku).*\.json$/i.test(url.pathname)) {
+            candidates.add(url.href);
+        }
+        if (candidates.size === 12) break;
+    }
+    const signal = AbortSignal.timeout(3000);
     for (const url of candidates) {
+        if (signal.aborted) break;
         try {
-            const resp = await fetch(url, { credentials: 'include' });
+            const resp = await fetch(url, { credentials: 'omit', redirect: 'error', signal });
             if (!resp.ok)
                 continue;
             const text = await resp.text();
@@ -247,29 +250,17 @@ function collectImageUrlsFromWareGraphicText(text) {
     return [...new Set(collectImageUrlsFromText(graphicContent))];
 }
 async function collectImageUrlsFromWareGraphicResources(sku) {
-    const urls = [];
-    const entries = typeof performance !== 'undefined' && typeof performance.getEntriesByType === 'function'
-        ? performance.getEntriesByType('resource')
-        : [];
-    const candidates = [...new Set(entries
-            .map((entry) => entry?.name)
-            .filter((name) => typeof name === 'string' && /pc_item_getWareGraphic/i.test(name)))];
-    if (sku) {
-        const body = encodeURIComponent(JSON.stringify({ skuId: String(sku) }));
-        candidates.unshift(`https://api.m.jd.com/client.action?appid=item-v3&functionId=pc_item_getWareGraphic&client=pc&clientVersion=1.0.0&body=${body}`);
+    // Construct a read for this SKU. Resource timing may contain older
+    // listings, redirects or unrelated requests with the same function name.
+    const body = encodeURIComponent(JSON.stringify({ skuId: String(sku) }));
+    const url = `https://api.m.jd.com/client.action?appid=item-v3&functionId=pc_item_getWareGraphic&client=pc&clientVersion=1.0.0&body=${body}`;
+    try {
+        const resp = await fetch(url, { credentials: 'include', redirect: 'error', signal: AbortSignal.timeout(3000) });
+        if (resp.ok) return collectImageUrlsFromWareGraphicText(await resp.text());
+    } catch {
+        // Optional enrichment. The caller checks that a detail image exists.
     }
-    for (const url of candidates) {
-        try {
-            const resp = await fetch(url, { credentials: 'include' });
-            if (!resp.ok)
-                continue;
-            urls.push(...collectImageUrlsFromWareGraphicText(await resp.text()));
-        }
-        catch {
-            // ignore request failures and keep DOM/script fallbacks available
-        }
-    }
-    return [...new Set(urls)];
+    return [];
 }
 async function collectImageUrlsFromFallbackSources() {
     return [
@@ -339,7 +330,7 @@ function extractDetailImagesFromDom(maxImages) {
 async function extractDetailImagesFromPage(maxImages, sku) {
     const scoped = extractDetailImagesFromDom(maxImages);
     const fallback = await collectImageUrlsFromFallbackSources();
-    const wareGraphic = await collectImageUrlsFromWareGraphicResources(sku);
+    const wareGraphic = sku ? await collectImageUrlsFromWareGraphicResources(sku) : [];
     const regularImages = orderJdDetailImages([...scoped, ...fallback]);
     const wareGraphicImages = orderJdDetailImages(wareGraphic, { allowWareGraphicSku: true });
     return orderJdDetailImages([...regularImages, ...wareGraphicImages], { allowWareGraphicSku: true }).slice(0, maxImages);
@@ -439,7 +430,7 @@ async function fetchJdPrice(sku) {
     const timeout = setTimeout(() => controller.abort(), 3000);
     try {
         const resp = await fetch(`https://p.3.cn/prices/mgets?skuIds=J_${encodeURIComponent(sku)}&type=1`, {
-            credentials: 'include',
+            credentials: 'include', redirect: 'error',
             signal: controller.signal,
         });
         if (!resp.ok)
@@ -519,26 +510,6 @@ function extractSpecs() {
     }
     return specs;
 }
-// `gate` is detectJdGate()'s result, passed in because this function is
-// serialized into the page and cannot reach module imports there.
-function detectJdPageState(expectedSku, gate) {
-    const { href, title, bodyText, isLoginPage, hasSecurityChallenge } = gate;
-    const hasProductMarker = Boolean(document.querySelector('.product-title, .sku-title, #spec-list, #J-detail, #SPXQ-title, [class*="_gallery_"]'));
-    const text = `${title}\n${bodyText}`;
-    const loginOnlyWithoutProduct = /请登录|登录/.test(text) && !hasProductMarker;
-    const looksBlocked = isLoginPage || hasSecurityChallenge || loginOnlyWithoutProduct;
-    const onExpectedItemUrl = new RegExp(`item\.jd\.com/${expectedSku}\.html`).test(href);
-    return {
-        href,
-        title,
-        isProductPage: hasProductMarker && onExpectedItemUrl && !looksBlocked,
-        hasProductMarker,
-        onExpectedItemUrl,
-        looksBlocked,
-        isLoginPage,
-        hasSecurityChallenge,
-    };
-}
 cli({
     site: 'jd',
     name: 'item',
@@ -560,13 +531,16 @@ cli({
             help: '图片数量上限（默认200）',
         },
     ],
-    columns: ['title', 'price', 'shop', 'specs', 'mainImages', 'detailImages'],
+    columns: ['title', 'price', 'shop', 'specs', 'mainImages', 'detailImages', 'totalImages', 'pageState'],
     func: async (page, kwargs) => {
         const sku = normalizeJdSkuInput(kwargs.sku);
-        const maxImages = normalizePositiveInt(kwargs.images, 200);
+        const maxImages = Number(kwargs.images ?? 200);
+        if (!Number.isSafeInteger(maxImages) || maxImages < 0) {
+            throw new ArgumentError('images must be a non-negative integer.', 'Use --images 0 to skip detail image requests.');
+        }
         const url = `https://item.jd.com/${sku}.html`;
-        const currentHref = await page.evaluate(`location.href`).catch(() => '');
-        if (!currentHref.includes(`item.jd.com/${sku}.html`)) {
+        const currentHref = await page.evaluate(`location.origin + location.pathname`).catch(() => '');
+        if (currentHref.split(/[?#]/, 1)[0] !== url) {
             await page.goto(url, { waitUntil: 'load' });
             await page.wait(2);
         }
@@ -574,8 +548,13 @@ cli({
           const detectJdGate = ${detectJdGate.toString()};
           const detectJdPageState = ${detectJdPageState.toString()};
           return detectJdPageState(${JSON.stringify(sku)}, detectJdGate());
-        })()`).catch(() => null);
-        if (!initialState?.looksBlocked) {
+        })()`);
+        const initialError = jdGateError(initialState, 'JD item');
+        if (initialError) throw initialError;
+        if (!initialState?.onExpectedItemUrl) {
+            throw new CommandExecutionError('JD opened a different listing.', 'Check the SKU and the page in your browser.');
+        }
+        if (maxImages > 0) {
             await page.evaluate(`
               (async () => {
                 const scrollJdDetailIntoView = ${scrollJdDetailIntoView.toString()};
@@ -653,11 +632,12 @@ cli({
         const detectJdGate = ${detectJdGate.toString()};
         const detectJdPageState = ${detectJdPageState.toString()};
         const pageState = detectJdPageState(${JSON.stringify(sku)}, detectJdGate());
+        if (!pageState.isProductPage) return { pageState, error: 'JD product page was not loaded' };
         const normalizePriceText = ${normalizePriceText.toString()};
         const extractPriceFromDom = ${extractPriceFromDom.toString()};
         const apiPrice = await fetchJdPrice(${JSON.stringify(sku)});
         const domPrice = extractPriceFromDom(${JSON.stringify(sku)});
-        const price = apiPrice || domPrice || 'not found';
+        const price = apiPrice || domPrice || '';
 
         const title = document.querySelector('.product-title')?.textContent?.trim() ||
                       document.querySelector('.sku-title')?.textContent?.trim() ||
@@ -666,39 +646,30 @@ cli({
         const shop = document.querySelector('.J-shop-name')?.textContent?.trim() ||
                      document.querySelector('.top-name')?.textContent?.trim() ||
                      document.querySelector('[class*="shop"] [class*="name"]')?.textContent?.trim() ||
-                     '京东自营';
+                     '';
 
         const allImgs = Array.from(document.querySelectorAll('img[src*="360buyimg.com"]'));
         const srcs = allImgs.map(img => img.src).filter(Boolean);
 
         const mainImages = extractMainImages(maxImg);
-        const detailImages = await extractDetailImagesFromPage(maxImg, ${JSON.stringify(sku)});
+        const detailImages = maxImg === 0 ? [] : await extractDetailImagesFromPage(maxImg, ${JSON.stringify(sku)});
         const specs = extractSpecs();
 
-        const result = { title, price, shop, specs, mainImages, detailImages, totalImages: new Set(srcs).size, pageState };
-        if (!pageState.isProductPage) {
-          result.error = pageState.looksBlocked
-            ? 'JD page is blocked by login/security verification'
-            : 'JD product page was not loaded';
-          result.pageState = pageState;
-        }
-        return result;
+        return { title, price, shop, specs, mainImages, detailImages, totalImages: new Set(srcs).size, pageState };
       })()
     `);
-        if (data?.error) {
-            if (data?.pageState?.looksBlocked) {
-                throw new AuthRequiredError('item.jd.com', data.error);
-            }
-            throw new CommandExecutionError(data.error);
+        const gateError = jdGateError(data?.pageState, 'JD item');
+        if (gateError) throw gateError;
+        if (data?.error || !data?.pageState?.isProductPage) {
+            throw new CommandExecutionError(data?.error || 'JD product page was not loaded');
         }
-        if (maxImages > 0 && data?.pageState?.isProductPage && (!Array.isArray(data.detailImages) || data.detailImages.length === 0)) {
+        if (maxImages > 0 && (!Array.isArray(data.detailImages) || data.detailImages.length === 0)) {
             throw new CommandExecutionError('JD item detail images were not found', 'The product page loaded, but no detail images were detected from DOM, scripts, frames, page data, or WareGraphic fallback.');
         }
         return [data];
     },
 });
 export const __test__ = {
-    normalizePositiveInt,
     normalizeJdSkuInput,
     normalizeJdImageUrl,
     normalizeJdImageSize,

@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>OpenCLIApp</title>
+    <style>
+      /* Prevent blank/black WebKit frame before React mounts (#2030). */
+      html,
+      body,
+      #root {
+        margin: 0;
+        padding: 0;
+        height: 100%;
+      }
+      html[data-window="popover"],
+      body[data-window="popover"] {
+        background: transparent;
+      }
+      html:not([data-window="popover"]),
+      body:not([data-window="popover"]) {
+        background-color: #f6f6f8;
+        color: #17171b;
+      }
+      @media (prefers-color-scheme: dark) {
+        html:not([data-window="popover"]):not(.light),
+        body:not([data-window="popover"]):not(.light) {
+          background-color: #111114;
+          color: #f4f4f6;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

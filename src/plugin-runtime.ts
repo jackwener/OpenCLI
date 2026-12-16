@@ -6,6 +6,7 @@ import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getErrorMessage } from './errors.js';
 import { log } from './logger.js';
+import { getMonoreposDir } from './config-paths.js';
 
 export function resolveHostOpencliRoot(startFile = fileURLToPath(import.meta.url)): string {
   let dir = path.dirname(startFile);
@@ -49,13 +50,46 @@ function removeLink(linkPath: string): void {
   }
 }
 
+// Local plugin roots may themselves be links. Never create or replace
+// anything through a linked dependency parent beneath the selected root.
+export function hostPackagePath(root: string, createParents = false): string {
+  let dir = root;
+  for (const name of ['node_modules', '@jackwener']) {
+    dir = path.join(dir, name);
+    if (createParents && !fs.existsSync(dir)) {
+      try { fs.mkdirSync(dir); } catch (err) {
+        if (errorCode(err) !== 'EEXIST') throw err;
+      }
+    }
+    const stat = fs.lstatSync(dir, { throwIfNoEntry: false });
+    if (stat && !stat.isDirectory()) throw new Error(`Expected a real dependency directory at ${dir}`);
+  }
+  return path.join(dir, 'opencli');
+}
+
+/** Shared imports resolve from the repo root even after switching OpenCLI installations. */
+export function linkPluginRuntime(pluginDir: string): boolean {
+  try {
+    if (fs.lstatSync(pluginDir).isSymbolicLink() && fs.existsSync(getMonoreposDir())) {
+      const root = fs.realpathSync(getMonoreposDir());
+      const relative = path.relative(root, fs.realpathSync(pluginDir));
+      const [repo, ...subpath] = relative.split(path.sep);
+      if (repo && repo !== '..' && !path.isAbsolute(relative) && subpath.length &&
+          !linkHostOpencli(path.join(root, repo))) return false;
+    }
+    return linkHostOpencli(pluginDir);
+  } catch (err) {
+    log.warn(`Failed to resolve plugin ${pluginDir}: ${getErrorMessage(err)}`);
+    return false;
+  }
+}
+
 export function linkHostOpencli(pluginDir: string): boolean {
   let stagedLink: string | undefined;
-  let staleLink: string | undefined;
   try {
     const hostRoot = resolveHostOpencliRoot();
     const hostRealpath = fs.realpathSync(hostRoot);
-    const targetLink = path.join(pluginDir, 'node_modules', '@jackwener', 'opencli');
+    const targetLink = hostPackagePath(pluginDir, true);
     const resolvesToHost = (): boolean => {
       try {
         return fs.realpathSync(targetLink) === hostRealpath;
@@ -67,15 +101,18 @@ export function linkHostOpencli(pluginDir: string): boolean {
     const current = fs.lstatSync(targetLink, { throwIfNoEntry: false });
     if (current?.isSymbolicLink() && resolvesToHost()) return true;
 
-    fs.mkdirSync(path.dirname(targetLink), { recursive: true });
+    if (current && !current.isSymbolicLink()) {
+      // Only a real npm-installed copy is eligible for migration.
+      const manifest = path.join(targetLink, 'package.json');
+      if (!current.isDirectory() || !fs.lstatSync(manifest).isFile() ||
+          JSON.parse(fs.readFileSync(manifest, 'utf8')).name !== '@jackwener/opencli') {
+        throw new Error(`Refusing to replace unrelated data at ${targetLink}`);
+      }
+    }
     const linkType = process.platform === 'win32' ? 'junction' : 'dir';
     stagedLink = `${targetLink}.host-${randomUUID()}`;
     fs.symlinkSync(hostRoot, stagedLink, linkType);
-    // A real npm-installed directory needs a one-time migration first.
-    if (current?.isDirectory() && !current.isSymbolicLink()) {
-      fs.rmSync(targetLink, { recursive: true, force: true });
-    }
-    publishHostLink(stagedLink, targetLink, resolvesToHost, (link) => { staleLink = link; });
+    publishHostLink(stagedLink, targetLink, resolvesToHost, current?.isDirectory() ?? false);
     // Success means the plugin imports this host, not that some link exists.
     if (!resolvesToHost()) {
       throw new Error(`${targetLink} does not resolve to the running host ${hostRealpath}`);
@@ -83,57 +120,59 @@ export function linkHostOpencli(pluginDir: string): boolean {
     log.debug(`Linked host opencli into plugin: ${targetLink} → ${hostRoot}`);
     return true;
   } catch (err) {
-    log.warn(`Failed to link host opencli into plugin: ${getErrorMessage(err)}`);
+    log.warn(`Failed to link host opencli at ${pluginDir}: ${getErrorMessage(err)}`);
     return false;
   } finally {
-    for (const link of [stagedLink, staleLink]) {
-      if (!link) continue;
-      try { removeLink(link); } catch (err) {
-        log.debug(`Could not remove temporary host link ${link}: ${getErrorMessage(err)}`);
+    if (stagedLink) {
+      try { removeLink(stagedLink); } catch (err) {
+        log.debug(`Could not remove temporary host link ${stagedLink}: ${getErrorMessage(err)}`);
       }
     }
   }
 }
 
 function publishHostLink(
-  stagedLink: string,
-  targetLink: string,
+  staged: string,
+  target: string,
   resolvesToHost: () => boolean,
-  setStaleLink: (link: string | undefined) => void,
+  installedCopy: boolean,
 ): void {
-  // rename replaces stale or dangling symlinks without an unlink window.
-  try {
-    fs.renameSync(stagedLink, targetLink);
-    return;
-  } catch (err) {
-    // Another process may have already published a link to this host.
-    if (resolvesToHost()) return;
-    const existing = fs.lstatSync(targetLink, { throwIfNoEntry: false });
-    if (!existing?.isSymbolicLink() || !REPLACE_REFUSED.has(errorCode(err) ?? '')) throw err;
+  if (!installedCopy) {
+    try {
+      fs.renameSync(staged, target);
+      return;
+    } catch (err) {
+      if (resolvesToHost()) return;
+      // Windows cannot rename over an existing junction.
+      if (!REPLACE_REFUSED.has(errorCode(err) ?? '')) throw err;
+      const current = fs.lstatSync(target, { throwIfNoEntry: false });
+      if (current && !current.isSymbolicLink()) throw err;
+    }
   }
 
-  // Windows cannot rename over a junction: move the stale link aside, then publish.
-  const staleLink = `${targetLink}.stale-${randomUUID()}`;
-  let movedAside = false;
+  const backup = `${target}.stale-${randomUUID()}`;
+  let moved = false;
   try {
-    fs.renameSync(targetLink, staleLink);
-    movedAside = true;
-    setStaleLink(staleLink);
+    fs.renameSync(target, backup);
+    moved = true;
   } catch (err) {
     if (resolvesToHost()) return;
-    // A concurrent repair may have moved it first; anything else is a real failure.
-    if (fs.lstatSync(targetLink, { throwIfNoEntry: false })) throw err;
+    if (fs.lstatSync(target, { throwIfNoEntry: false })) throw err;
   }
   try {
-    fs.renameSync(stagedLink, targetLink);
+    fs.renameSync(staged, target);
   } catch (err) {
-    if (resolvesToHost()) return;
-    if (movedAside && !fs.lstatSync(targetLink, { throwIfNoEntry: false })) {
-      try {
-        fs.renameSync(staleLink, targetLink);
-        setStaleLink(undefined);
-      } catch {}
+    if (!resolvesToHost()) {
+      if (moved && !fs.lstatSync(target, { throwIfNoEntry: false })) fs.renameSync(backup, target);
+      throw err;
     }
-    throw err;
+  }
+  if (moved) {
+    try {
+      if (installedCopy) fs.rmSync(backup, { recursive: true, force: true });
+      else removeLink(backup);
+    } catch (err) {
+      log.warn(`Could not clean up old host package ${backup}: ${getErrorMessage(err)}`);
+    }
   }
 }

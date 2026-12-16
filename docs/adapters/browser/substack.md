@@ -7,7 +7,7 @@
 | Command | Description |
 |---------|-------------|
 | `opencli substack feed` | Substack 热门文章 Feed |
-| `opencli substack search` | 搜索 Substack 文章和 Newsletter（无需浏览器） |
+| `opencli substack search` | 搜索 Substack 文章和 Newsletter（无需浏览器），`--limit` 取 1 到 50 的整数，默认 20 |
 | `opencli substack publication` | 获取特定 Substack Newsletter 的最新文章 |
 
 ## Usage Examples

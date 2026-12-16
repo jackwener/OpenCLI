@@ -106,6 +106,19 @@ opencli plugin install github:user/opencli-plugins/polymarket
 
 OpenCLI 会把已安装 plugin 的版本记录到 `~/.opencli/plugins.lock.json`。每条记录会保存 plugin source、当前 git commit hash、安装时间，以及最近一次更新时间。只要有这份元数据，`opencli plugin list` 就会显示对应的短 commit hash。
 
+## 创建和迁移命令
+
+`opencli plugin create` 生成 `hello.js` 和 `greet.js` 两个 ESM 命令。运行本地问候示例无需编译器或浏览器。
+
+```bash
+opencli plugin create my-plugin
+cd my-plugin
+opencli plugin install "$PWD"
+opencli my-plugin greet World
+```
+
+发现命令时，OpenCLI 会警告哪些 `.yaml` 和 `.yml` 适配器被跳过。把每个命令迁到调用 `cli()` 的同名 `.js` 模块中，声明 `access` 和策略，将参数定义改为 `args` 数组，保留声明式 `pipeline` 步骤。核对模板表达式和依赖浏览器的操作，用 `opencli list --site my-plugin` 确认命令已注册，再归档原 YAML 文件。
+
 ## Pipeline plugin 示例
 
 ```text
@@ -168,8 +181,8 @@ cli({
 运行 `opencli plugin install` 时，TS plugins 会自动完成基础设置：
 
 1. 安装 plugin 自身依赖
-2. 补齐 TypeScript 运行环境
-3. 将宿主 `@jackwener/opencli` 链接到 plugin 的 `node_modules/`，保证 `@jackwener/opencli/registry` 指向当前宿主版本
+2. 将宿主 `@jackwener/opencli` 链接到 plugin 的 `node_modules/`，保证 `@jackwener/opencli/registry` 指向当前宿主版本
+3. 对缺少同名 `.js` 文件的 TypeScript 命令，尝试使用已有的 `esbuild` 编译。建议随插件提供编译好的 `.js` 文件。如果旧插件只有 TS 源码，请确保 PATH 中可用 `esbuild`，然后执行 `opencli plugin update <name>`。
 
 ## 示例 plugins
 

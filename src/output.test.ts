@@ -49,6 +49,19 @@ describe('output TTY detection', () => {
     expect(JSON.parse(out)).toEqual({ok:true,data:[{ name: 'alice', note: 'line 1\nline 2' }]});
   });
 
+  it('emits one JSONL record per row without dropping fields or adding a footer', () => {
+    const rows = [{ name: 'alice', note: 'line 1\nline 2' }, { name: 'bob', detail: { active: true } }];
+    render(rows, { fmt: 'jsonl', columns: ['name'], title: 'ignored', elapsed: 0 });
+    expect(logSpy.mock.calls).toEqual(rows.map(row => [JSON.stringify(row)]));
+  });
+
+  it('emits a single object as one record and no records for an empty result', () => {
+    render({ status: 'ready' }, { fmt: 'jsonl' });
+    render([], { fmt: 'jsonl' });
+    render(null, { fmt: 'jsonl' });
+    expect(logSpy.mock.calls).toEqual([['{"status":"ready"}']]);
+  });
+
   it('shows elapsed time when elapsed is 0', () => {
     Object.defineProperty(process.stdout, 'isTTY', { value: true, writable: true });
     render([{ name: 'alice' }], { fmt: 'table', columns: ['name'], elapsed: 0 });
@@ -65,12 +78,27 @@ describe('output TTY detection', () => {
     expect(out).toContain('alice');
   });
 
-  it('prints single markdown payloads without wrapping them in a table', () => {
-    render([{ markdown: '# Title\n\nBody' }], { fmt: 'md' });
-    const out = logSpy.mock.calls.map((c: unknown[]) => c[0]).join('\n');
-    expect(out).toBe('# Title\n\nBody');
-    expect(out).not.toContain('| markdown |');
+  it('keeps sibling fields when a response includes metadata', () => {
+    render([{ response: 'Answer', id: 7 }], { fmt: 'md' });
+    expect(logSpy).toHaveBeenCalledWith('| Answer | 7 |');
   });
+
+  // `plain` and `md` are two renderings of the same chat-style commands
+  // (claude/gemini/grok ask return `response`). A key added to one and not the
+  // other silently changes the output shape with `-f`.
+  it.each(['response', 'content', 'markdown', 'text', 'value'])(
+    'prints a single %s payload verbatim for both plain and md',
+    (key) => {
+      const payload = '# Title\n\n**bold** and a | pipe';
+      for (const fmt of ['plain', 'md']) {
+        logSpy.mockClear();
+        render([{ [key]: payload }], { fmt });
+        const out = logSpy.mock.calls.map((c: unknown[]) => c[0]).join('\n');
+        expect(out).toBe(payload);
+        expect(out).not.toContain('<br>');
+      }
+    },
+  );
 
   it('keeps markdown records on one physical row across embedded line breaks', () => {
     render([
