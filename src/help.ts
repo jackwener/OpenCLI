@@ -492,7 +492,7 @@ export function commandHelpData(cmd: CliCommand): Record<string, unknown> {
     ...compactCommand(cmd),
     common_options: COMMON_OPTIONS.map(compactCommonOption),
     ...(cmd.browser ? { browser_common_options: BROWSER_COMMON_OPTIONS.map(compactCommonOption) } : {}),
-    output_formats: ['table', 'plain', 'yaml', 'json', 'md', 'csv'],
+    output_formats: OUTPUT_FORMATS,
   };
 }
 
