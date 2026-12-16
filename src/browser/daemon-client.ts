@@ -8,7 +8,7 @@ import { sleep } from '../utils.js';
 import type { SlotGrantData, SlotPolicy } from '../site-slots.js';
 import { BrowserConnectError, SessionBusyError } from '../errors.js';
 import { COMMAND_RESULT_UNKNOWN_CODE, COMMAND_RESULT_UNKNOWN_HINT } from '../daemon-utils.js';
-import { classifyBrowserError } from './errors.js';
+import { classifyBrowserError, isUnknownOutcomeError } from './errors.js';
 import { profileRouteParams, resolveProfileSelection } from './profile.js';
 import { DEFAULT_BROWSER_CONNECT_TIMEOUT, getConfiguredBrowserCommandTimeout } from './config.js';
 import { ensureBrowserBridgeReady } from './daemon-lifecycle.js';
@@ -166,27 +166,7 @@ export function supportsCommandJournal(version: string | null | undefined, compa
   return !!compatRange && versionAtLeast(version, MIN_JOURNAL_EXTENSION_VERSION);
 }
 
-/** Error codes meaning the executor's outcome is genuinely unknown — never auto-retry. */
-const UNKNOWN_OUTCOME_CODES = new Set(['command_result_unknown', 'command_lost', 'result_evicted']);
-
-/**
- * True when a thrown error carries an unknown-outcome code — the browser-side
- * command may still be running even though the client gave up. Callers use this
- * to decide whether it is safe to release a persistent site-session lease: it is
- * not, because the still-running command keeps mutating the tab. Walks the cause
- * chain so a wrapped `BrowserCommandError` is still recognized.
- */
-export function isUnknownOutcomeError(err: unknown): boolean {
-  const seen = new Set<unknown>();
-  let current: unknown = err;
-  while (current && typeof current === 'object' && !seen.has(current)) {
-    seen.add(current);
-    const code = (current as { code?: unknown }).code;
-    if (typeof code === 'string' && UNKNOWN_OUTCOME_CODES.has(code)) return true;
-    current = (current as { cause?: unknown }).cause;
-  }
-  return false;
-}
+export { isUnknownOutcomeError } from './errors.js';
 
 /** Max transport attempts for one logical command (same id throughout). */
 const TRANSPORT_MAX_ATTEMPTS = 4;
@@ -223,7 +203,7 @@ function isPreConnectFetchError(err: unknown): boolean {
 
 export interface DaemonCommand extends Partial<SlotPolicy> {
   id: string;
-  action: 'chrome-call' | 'chrome-describe' | 'exec' | 'navigate' | 'tabs' | 'cookies' | 'screenshot' | 'close-window' | 'close-owned-tab' | 'sessions' | 'set-file-input' | 'insert-text' | 'bind' | 'network-capture-start' | 'network-capture-read' | 'wait-download' | 'cdp' | 'frames' | 'lease-release' | 'slot-acquire';
+  action: 'chrome-call' | 'chrome-describe' | 'exec' | 'navigate' | 'tabs' | 'cookies' | 'screenshot' | 'close-window' | 'close-owned-tab' | 'sessions' | 'set-file-input' | 'insert-text' | 'bind' | 'network-capture-start' | 'network-capture-read' | 'wait-download' | 'cdp' | 'frames' | 'lease-release' | 'slot-acquire' | 'interact';
   retainIncomplete?: boolean;
   /** slot-acquire: pooled site and queue wait budget (policy fields via SlotPolicy). */
   site?: string;
@@ -231,6 +211,8 @@ export interface DaemonCommand extends Partial<SlotPolicy> {
   /** Target page identity (targetId). Cross-layer contract with the extension. */
   page?: string;
   code?: string;
+  /** Internal idempotent setup after a confirmed navigate. Never set for user scripts. */
+  navigationSettle?: boolean;
   chromeMethod?: string;
   chromeArgs?: unknown[];
   session?: string;
@@ -259,6 +241,14 @@ export interface DaemonCommand extends Partial<SlotPolicy> {
   pattern?: string;
   /** Download wait timeout in milliseconds */
   timeoutMs?: number;
+  locator?: {
+    css?: string;
+    role?: string;
+    name?: string;
+    label?: string;
+    text?: string;
+    testid?: string;
+  };
   cdpMethod?: string;
   cdpParams?: Record<string, unknown>;
   /** Window foreground/background policy for owned Browser Bridge containers. */
@@ -447,7 +437,7 @@ async function sendCommandRaw(
         throw new SessionBusyError(result.error ?? 'The site session is busy.', result.errorHint);
       }
 
-      if (result.errorCode && UNKNOWN_OUTCOME_CODES.has(result.errorCode)) {
+      if (isUnknownOutcomeError({ code: result.errorCode })) {
         throw new BrowserCommandError(result.error ?? 'Browser command result is unknown', result.errorCode, result.errorHint);
       }
 
@@ -473,7 +463,7 @@ async function sendCommandRaw(
       }
 
       const advice = classifyBrowserError(new BrowserCommandError(result.error ?? '', result.errorCode));
-      if (advice.kind === 'extension-transient' && !semanticRetryUsed) {
+      if (result.errorCode && advice.kind === 'extension-transient' && !semanticRetryUsed) {
         semanticRetryUsed = true;
         id = generateId();
         await sleep(advice.delayMs);

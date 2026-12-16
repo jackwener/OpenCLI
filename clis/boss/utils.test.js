@@ -1,6 +1,82 @@
-import { describe, expect, it } from 'vitest';
+import { runInNewContext } from 'node:vm';
+import { describe, expect, it, vi } from 'vitest';
 import { AuthRequiredError, CommandExecutionError } from '@jackwener/opencli/errors';
-import { assertOk } from './utils.js';
+import { assertOk, bossFetch, bossRead } from './utils.js';
+
+function detachedMidCommandError() {
+    return Object.assign(new Error('Detached while handling command.'), {
+        code: 'detached_mid_command',
+    });
+}
+
+describe('bossFetch', () => {
+    it.each(['addMark', 'deleteMark', 'unknown'])('does not make %s replayable via read options', async action => {
+        const error = detachedMidCommandError();
+        const page = { evaluateOnce: vi.fn().mockRejectedValue(error) };
+        await expect(bossRead(page, `https://www.zhipin.com/wapi/zprelation/friend/label/${action}`)).rejects.toThrow();
+        expect(page.evaluateOnce).toHaveBeenCalledTimes(1);
+    });
+
+    it('preserves the interrupted write cause so session cleanup leaves the page available', async () => {
+        const error = detachedMidCommandError();
+        const page = { evaluateOnce: vi.fn().mockRejectedValue(error) };
+        await expect(bossFetch(page, 'https://www.zhipin.com/wapi/zprelation/friend/label/addMark'))
+            .rejects.toMatchObject({ cause: error });
+    });
+
+    it('does not return a private response preview on an invalid API reply', async () => {
+        class Request {
+            open() {}
+            setRequestHeader() {}
+            send() { this.status = 200; this.responseText = 'personal fixture'; this.onload(); }
+        }
+        const page = { evaluateOnce: script => runInNewContext('(' + script + ')()', {
+            XMLHttpRequest: Request, URL, location: { origin: 'https://www.zhipin.com' },
+        }) };
+        await expect(bossFetch(page, 'https://www.zhipin.com/wapi/zprelation/friend/label/get'))
+            .rejects.toThrow(/JSON/);
+        await expect(bossFetch(page, 'https://www.zhipin.com/wapi/zprelation/friend/label/get'))
+            .rejects.not.toThrow('personal fixture');
+    });
+
+    it('retries a detached GET once because replaying a read is safe', async () => {
+        const page = {
+            evaluateOnce: vi.fn()
+                .mockRejectedValueOnce(detachedMidCommandError())
+                .mockResolvedValueOnce({ code: 0, zpData: { jobList: [] } }),
+        };
+
+        await expect(bossRead(page, 'https://www.zhipin.com/wapi/zpgeek/search/joblist.json'))
+            .resolves.toEqual({ code: 0, zpData: { jobList: [] } });
+        expect(page.evaluateOnce).toHaveBeenCalledTimes(2);
+    });
+
+    it('propagates a second detached GET without entering a retry loop', async () => {
+        const page = { evaluateOnce: vi.fn().mockRejectedValue(detachedMidCommandError()) };
+
+        await expect(bossRead(page, 'https://www.zhipin.com/wapi/zpgeek/search/joblist.json'))
+            .rejects.toThrow('Detached while handling command');
+        expect(page.evaluateOnce).toHaveBeenCalledTimes(2);
+    });
+
+    it.each(['addMark', 'deleteMark'])('never retries the %s GET mutation', async action => {
+        const page = { evaluateOnce: vi.fn().mockRejectedValue(detachedMidCommandError()), evaluate: vi.fn() };
+        await expect(bossFetch(page, `https://www.zhipin.com/wapi/zprelation/friend/label/${action}`))
+            .rejects.toThrow('Detached while handling command');
+        expect(page.evaluate).not.toHaveBeenCalled();
+        expect(page.evaluateOnce).toHaveBeenCalledTimes(1);
+    });
+
+    it('does not retry a detached POST because its outcome may be a completed write', async () => {
+        const page = { evaluateOnce: vi.fn().mockRejectedValueOnce(detachedMidCommandError()) };
+
+        await expect(bossFetch(page, 'https://www.zhipin.com/wapi/write', {
+            method: 'POST',
+            body: 'value=1',
+        })).rejects.toThrow('Detached while handling command');
+        expect(page.evaluateOnce).toHaveBeenCalledTimes(1);
+    });
+});
 
 describe('assertOk', () => {
     it('returns silently on code 0', () => {

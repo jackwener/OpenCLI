@@ -3,7 +3,7 @@ import { cli, Strategy } from '@jackwener/opencli/registry';
 cli({
   site: 'binance',
   name: 'prices',
-    access: 'read',
+  access: 'read',
   description: 'Latest prices for all trading pairs',
   domain: 'data-api.binance.vision',
   strategy: Strategy.PUBLIC,
@@ -14,7 +14,7 @@ cli({
   columns: ['rank', 'symbol', 'price'],
   pipeline: [
     { fetch: { url: 'https://data-api.binance.vision/api/v3/ticker/price' } },
-    { map: { rank: '${{ index + 1 }}', symbol: '${{ item.symbol }}', price: '${{ item.price }}' } },
     { limit: '${{ args.limit }}' },
+    { map: { rank: '${{ index + 1 }}', symbol: '${{ item.symbol }}', price: '${{ item.price }}' } },
   ],
 });

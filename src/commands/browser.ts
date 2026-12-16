@@ -7,7 +7,7 @@ import { DEFAULT_BROWSER_CONNECT_TIMEOUT } from '../browser/config.js';
 import { bindTab, BrowserCommandError, sendCommand } from '../browser/daemon-client.js';
 import { fetchDaemonStatus, type DaemonSessionActivity } from '../browser/daemon-transport.js';
 import { buildExtractHtmlJs, runExtractFromHtml } from '../browser/extract.js';
-import { buildFindJs, buildSemanticFindJs, isFindError, type FindError, type FindResult, type SemanticFindOptions } from '../browser/find.js';
+import { buildFindJs, buildSemanticFindJs, buildSemanticLocatorWaitJs, isFindError, type FindError, type FindResult, type SemanticFindOptions } from '../browser/find.js';
 import { buildHtmlTreeJs, type HtmlTreeResult } from '../browser/html-tree.js';
 import { DEFAULT_TTL_MS, findEntry, loadNetworkCache, saveNetworkCache, type CachedNetworkEntry } from '../browser/network-cache.js';
 import { NETWORK_INTERCEPTOR_JS } from '../browser/network-interceptor.js';
@@ -18,7 +18,7 @@ import { parseFilter, shapeMatchesFilter } from '../browser/shape-filter.js';
 import { inferShape } from '../browser/shape.js';
 import { TargetError, type TargetErrorCode } from '../browser/target-errors.js';
 import { getAttributesResolvedJs, getTextResolvedJs, getValueResolvedJs, isAutocompleteResolvedJs, resolveTargetJs, selectResolvedJs, type ResolveOptions, type TargetMatchLevel } from '../browser/target-resolver.js';
-import { EXIT_CODES, getErrorMessage } from '../errors.js';
+import { CliError, EXIT_CODES, getErrorMessage } from '../errors.js';
 import { installCommanderNamespaceStructuredHelp } from '../help.js';
 import { log } from '../logger.js';
 import type { BrowserWindowMode } from '../runtime.js';
@@ -634,7 +634,17 @@ export function registerBrowserCommands(program: Command): Command {
       const output: CommandOutputCapture = {};
       await emitHook('onBeforeExecute', context);
       try {
-        await captureCommandOutput(output, () => action(...args));
+        await captureCommandOutput(output, async () => {
+          if (process.env.OPENCLI_CDP_ENDPOINT) {
+            return emitFailure(new CliError(
+              'cdp_endpoint_unsupported',
+              'The browser command group requires Browser Bridge and cannot target OPENCLI_CDP_ENDPOINT.',
+              'Use a site command for direct CDP, or unset OPENCLI_CDP_ENDPOINT to explicitly use the extension browser.',
+              EXIT_CODES.CONFIG_ERROR,
+            ));
+          }
+          return action(...args);
+        });
       } catch (error) {
         context.error = error;
         throw error;
@@ -708,7 +718,7 @@ export function registerBrowserCommands(program: Command): Command {
   browserSession.command('list')
     .description('List active automation sessions, bound tabs, and active daemon leases')
     .option('--surface <surface>', 'Filter by surface: browser or adapter')
-    .action(async (opts: { surface?: string }, command: Command) => {
+    .action(browserLifecycle(async (opts: { surface?: string }, command: Command) => {
       try {
         const rawSurface = opts.surface?.trim();
         if (rawSurface && rawSurface !== 'browser' && rawSurface !== 'adapter') {
@@ -774,7 +784,7 @@ export function registerBrowserCommands(program: Command): Command {
       } catch (err) {
         emitFailure(err);
       }
-    });
+    }));
 
   const browserTab = browser
     .command('tab')
@@ -1077,7 +1087,12 @@ export function registerBrowserCommands(program: Command): Command {
     locator: SemanticFindOptions,
     mode: 'read' | 'write',
   ): Promise<string | { target: string; total_matches?: number } | { error: { code: string; message: string; hint?: string; matches_n?: number; entries?: FindResult['entries'] } }> => {
-    const result = await page.evaluate(buildSemanticFindJs({ ...locator, limit: 6 })) as FindResult | FindError;
+    const result = await page.evaluate(buildSemanticLocatorWaitJs({
+      ...locator,
+      limit: 6,
+      timeoutMs: 8_000,
+      requireUnique: mode === 'write',
+    })) as FindResult | FindError;
     if (isFindError(result)) return result;
     if (mode === 'write' && result.matches_n !== 1) {
       return {
@@ -1353,10 +1368,11 @@ export function registerBrowserCommands(program: Command): Command {
     addSemanticLocatorOptions(get.command('text'))
       .argument('[target]', 'Numeric ref (from browser state / find), CSS selector, or omit when using --role/--name/etc.')
       .option('--nth <n>', 'Pick the nth match (0-based) when <target> is a multi-match CSS selector')
-      .description('Element text content — JSON envelope {value, matches_n}'),
+      .option('--raw', 'Read DOM textContent, including hidden text and potentially sensitive script data')
+      .description('Read rendered element text — JSON envelope {value, matches_n, match_level}'),
   )
     .action(browserAction(async (page, target, opts) =>
-      runGetCommand(page, target, opts ?? {}, getTextResolvedJs(), 'text')));
+      runGetCommand(page, target, opts ?? {}, getTextResolvedJs({ raw: Boolean(opts?.raw) }), 'text')));
 
   addBrowserTabOption(
     addSemanticLocatorOptions(get.command('value'))
@@ -1551,6 +1567,18 @@ export function registerBrowserCommands(program: Command): Command {
       .description('Click element — JSON envelope {clicked, target, matches_n}'),
   )
     .action(browserAction(async (page, target, opts) => {
+      const locator = semanticLocatorFromOptions(opts ?? {});
+      if (locator && (target == null || String(target).trim() === '') && opts?.nth == null && typeof page.locatorClick === 'function') {
+        const { matches_n, match_level, click_method } = await page.locatorClick(locator);
+        emitResult({
+          clicked: true,
+          locator,
+          matches_n,
+          match_level,
+          ...(click_method && { click_method }),
+        });
+        return;
+      }
       const resolvedTarget = await resolveExplicitOrSemanticTarget(page, target, opts ?? {}, 'write');
       if (typeof resolvedTarget !== 'string' && 'error' in resolvedTarget) {
         emitFailure(resolvedTarget.error, EXIT_CODES.USAGE_ERROR);

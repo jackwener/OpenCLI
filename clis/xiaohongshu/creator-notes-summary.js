@@ -30,10 +30,10 @@ export function summarizeCreatorNote(note, rows, rank) {
         id: note.id,
         title: note.title,
         published_at: findDetailValue(rows, 'published_at') || note.date,
-        views: findDetailValue(rows, '观看数') || String(note.views),
-        likes: findDetailValue(rows, '点赞数') || String(note.likes),
-        collects: findDetailValue(rows, '收藏数') || String(note.collects),
-        comments: findDetailValue(rows, '评论数') || String(note.comments),
+        views: findDetailValue(rows, '观看数') || String(note.views ?? ''),
+        likes: findDetailValue(rows, '点赞数') || String(note.likes ?? ''),
+        collects: findDetailValue(rows, '收藏数') || String(note.collects ?? ''),
+        comments: findDetailValue(rows, '评论数') || String(note.comments ?? ''),
         shares: findDetailValue(rows, '分享数'),
         avg_view_time: findDetailValue(rows, '平均观看时长'),
         rise_fans: findDetailValue(rows, '涨粉数'),
@@ -44,7 +44,7 @@ export function summarizeCreatorNote(note, rows, rank) {
         url: note.url,
     };
 }
-cli({
+export const creatorNotesSummaryCommand = cli({
     site: 'xiaohongshu',
     name: 'creator-notes-summary',
     access: 'read',
@@ -57,9 +57,9 @@ cli({
         { name: 'limit', type: 'int', default: 3, help: 'Number of recent notes to summarize' },
         { name: 'timeout', type: 'int', required: false, default: 180, help: 'Max seconds for the overall command (default: 180)' },
     ],
-    columns: ['rank', 'id', 'title', 'views', 'likes', 'collects', 'comments', 'shares', 'avg_view_time', 'rise_fans', 'top_source', 'top_interest', 'url'],
+    columns: ['rank', 'id', 'title', 'published_at', 'views', 'likes', 'collects', 'comments', 'shares', 'avg_view_time', 'rise_fans', 'top_source', 'top_source_pct', 'top_interest', 'top_interest_pct', 'url'],
     func: async (page, kwargs) => {
-        const limit = kwargs.limit || 3;
+        const limit = kwargs.limit ?? 3;
         const notes = await fetchCreatorNotes(page, limit);
         if (!notes.length) {
             throw new EmptyResultError('xiaohongshu creator-notes-summary', 'No notes found. Ensure you are logged into creator.xiaohongshu.com and the account has published notes.');
@@ -69,28 +69,7 @@ cli({
             if (index > 0) {
                 await page.wait({ time: 1 + Math.random() * 2 });
             }
-            if (!note.id) {
-                results.push({
-                    rank: index + 1,
-                    id: note.id,
-                    title: note.title,
-                    published_at: note.date,
-                    views: String(note.views),
-                    likes: String(note.likes),
-                    collects: String(note.collects),
-                    comments: String(note.comments),
-                    shares: '',
-                    avg_view_time: '',
-                    rise_fans: '',
-                    top_source: '',
-                    top_source_pct: '',
-                    top_interest: '',
-                    top_interest_pct: '',
-                    url: note.url,
-                });
-                continue;
-            }
-            const detailRows = await fetchCreatorNoteDetailRows(page, note.id);
+            const detailRows = note.id ? await fetchCreatorNoteDetailRows(page, note.id) : [];
             results.push(summarizeCreatorNote(note, detailRows, index + 1));
         }
         return results;

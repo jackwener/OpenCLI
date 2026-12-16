@@ -71,30 +71,22 @@ function renderTable(data: unknown, opts: RenderOptions): void {
   console.log(footer.join(' · '));
 }
 
-/**
- * Columns whose single-row output is the payload itself, not a table.
- * `plain` and `md` must agree here: they are two renderings of the same
- * chat-style commands, and a key present in one but not the other silently
- * changes the format depending on `-f`.
- */
+// Single-field chat payloads keep their line breaks in both human-readable formats.
 const SINGLE_PAYLOAD_KEYS = new Set(['response', 'content', 'markdown', 'text', 'value']);
+
+function printSinglePayload(rows: Record<string, unknown>[]): boolean {
+  if (rows.length !== 1) return false;
+  const entries = Object.entries(rows[0]);
+  if (entries.length !== 1) return false;
+  const [[key, value]] = entries;
+  if (!SINGLE_PAYLOAD_KEYS.has(key)) return false;
+  console.log(String(value ?? ''));
+  return true;
+}
 
 function renderPlain(data: unknown): void {
   const rows = normalizeRows(data);
-  if (!rows.length) return;
-
-  // Single-row single-field shortcuts for chat-style commands.
-  if (rows.length === 1) {
-    const row = rows[0];
-    const entries = Object.entries(row);
-    if (entries.length === 1) {
-      const [key, value] = entries[0];
-      if (SINGLE_PAYLOAD_KEYS.has(key)) {
-        console.log(String(value ?? ''));
-        return;
-      }
-    }
-  }
+  if (printSinglePayload(rows)) return;
 
   rows.forEach((row, index) => {
     const entries = Object.entries(row).filter(([, value]) => value !== undefined && value !== null && String(value) !== '');
@@ -105,7 +97,6 @@ function renderPlain(data: unknown): void {
   });
 }
 
-
 function markdownCell(value: unknown): string {
   return String(value ?? '').replace(/\|/g, '\\|')
     // Any embedded line break would split the physical table row.
@@ -114,17 +105,7 @@ function markdownCell(value: unknown): string {
 
 function renderMarkdown(data: unknown, opts: RenderOptions): void {
   const rows = normalizeRows(data);
-  if (!rows.length) return;
-  if (rows.length === 1) {
-    const entries = Object.entries(rows[0]);
-    if (entries.length === 1) {
-      const [key, value] = entries[0];
-      if (SINGLE_PAYLOAD_KEYS.has(key)) {
-        console.log(String(value ?? ''));
-        return;
-      }
-    }
-  }
+  if (!rows.length || printSinglePayload(rows)) return;
   const columns = resolveColumns(rows, opts);
   console.log('| ' + columns.map(markdownCell).join(' | ') + ' |');
   console.log('| ' + columns.map(() => '---').join(' | ') + ' |');

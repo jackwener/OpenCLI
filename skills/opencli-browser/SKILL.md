@@ -39,7 +39,8 @@ the affected state before retrying a write.
 - `find` locates elements. Interaction targets accept a ref, CSS selector, or
   semantic flags such as `--role`, `--name`, `--label`, `--text`, `--testid`.
 - Use `--nth` to resolve deliberate multiple matches. On stale refs, read fresh
-  state or locate the element again; refs describe the observed page.
+  state or locate the element again. Use numeric refs from `state` or `find`.
+  Array positions returned by `eval` are unrelated to those refs.
 - `fill` replaces a field and verifies its value; `type` types text. Other actions
   include `click`, `select`, `check`, `upload`, `drag`, `keys` and `dialog`.
 - `get text|value|attributes|html`, `extract`, `screenshot` and `eval` expose page data.
@@ -68,6 +69,17 @@ OPENCLI_CLOSE_OWNED_TAB=1 opencli browser close --session research
 Older Browser Bridge extensions that predate `close-owned-tab` reject this request
 without releasing the lease; if that occurs, fall back to plain
 `opencli browser close --session <name>`.
+
+## Incomplete extraction
+
+If results are empty or partial, check the URL and title with
+`opencli browser state --diagnostics --session research` using the same session.
+Confirm the intended tab before navigating a bound user page. On the right page,
+wait for the content or try `state --source ax` for text missing from the DOM view.
+
+The `extract` cursor covers only loaded text. For virtualized grids, use an export
+or data API, or verify traversal against a row count or end marker. If you cannot
+confirm coverage, report which rows you read and what remains unverified.
 
 ## Network and scripts
 

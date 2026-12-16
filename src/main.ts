@@ -112,16 +112,26 @@ try {
   //    intended override order (user adapters override built-in ones).
   //  - discoverPlugins runs last: plugins may override both built-in and user CLIs.
   const skipUserDiscovery = argv[0] === 'convention-audit';
+  const { getRegistry, snapshotCanonicalCommands, stampDiscoveredOrigins } = await import('./registry.js');
   if (skipUserDiscovery) {
     await discoverClis(BUILTIN_CLIS);
+    stampDiscoveredOrigins(getRegistry(), new Map(), 'builtin');
   } else {
-    const [, ,] = await Promise.all([
+    const [userRuntimeReady] = await Promise.all([
       ensureUserCliCompatShims(),
       ensureUserAdapters(),
       discoverClis(BUILTIN_CLIS),
     ]);
-    await discoverClis(USER_CLIS);
+    const registry = getRegistry();
+    stampDiscoveredOrigins(registry, new Map(), 'builtin');
+    const builtinCanonical = snapshotCanonicalCommands(registry);
+
+    if (userRuntimeReady) await discoverClis(USER_CLIS);
+    stampDiscoveredOrigins(registry, builtinCanonical, 'user');
+
+    const beforePlugins = snapshotCanonicalCommands(registry);
     await discoverPlugins();
+    stampDiscoveredOrigins(registry, beforePlugins, 'plugin');
   }
 
   // Register exit hook: notice appears after command output (same as npm/gh/yarn)

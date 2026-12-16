@@ -484,6 +484,26 @@ describe('executeCommand — non-browser timeout', () => {
     vi.restoreAllMocks();
   });
 
+  it.each([
+    ['ordinary', false, 1], ['ordinary', true, 0], ['command_result_unknown', false, 0],
+    ['javascript_dialog_open', false, 0], ['cdp_timeout', false, 0], ['detached_mid_command', false, 0],
+  ] as const)('owns pipeline cleanup once (%s, keepTab=%s)', async (code, keepTab, count) => {
+    const closeWindow = vi.fn().mockResolvedValue(undefined);
+    const error = new BrowserCommandError('action interrupted', code);
+    const click = vi.fn().mockRejectedValue(error);
+    vi.spyOn(runtime, 'browserSession').mockImplementation(async (_Factory, fn) =>
+      fn({ click, closeWindow } as unknown as import('./types.js').IPage));
+    vi.stubEnv('OPENCLI_SITE_SESSION', 'ephemeral');
+    const cmd = cli({
+      site: 'test-execution', name: 'browser-pipeline-cleanup', access: 'write',
+      description: 'test pipeline ownership', browser: true, strategy: Strategy.PUBLIC,
+      pipeline: [{ click: '1' }],
+    });
+    await expect(executeCommand(cmd, {}, false, { keepTab: String(keepTab) })).rejects.toBe(error);
+    expect(click).toHaveBeenCalledTimes(1);
+    expect(closeWindow).toHaveBeenCalledTimes(count);
+  });
+
   it('lets env ephemeral override persistent metadata and closes the window on failure', async () => {
     const closeWindow = vi.fn().mockResolvedValue(undefined);
     const mockPage = { closeWindow } as any;
