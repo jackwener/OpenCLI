@@ -51,6 +51,32 @@ describe('cdp attach recovery', () => {
     vi.unstubAllGlobals();
   });
 
+  it.each([{ discarded: true }, { status: 'unloaded' }])('stops on a sleeping target %o without changing browser policy or reloading', async state => {
+    const { chrome, debuggerApi } = createChromeMock();
+    const update = vi.fn(), reload = vi.fn();
+    Object.assign(chrome.tabs, { update, reload });
+    const tab = await chrome.tabs.get(1);
+    chrome.tabs.get.mockResolvedValue({ ...tab, ...state });
+    vi.stubGlobal('chrome', chrome);
+    const { ensureAttached } = await import('./cdp');
+    await expect(ensureAttached(1)).rejects.toMatchObject({ code: 'tab_discarded' });
+    expect(debuggerApi.attach).not.toHaveBeenCalled();
+    expect(update).not.toHaveBeenCalled();
+    expect(reload).not.toHaveBeenCalled();
+    chrome.tabs.get.mockResolvedValue(tab);
+    await ensureAttached(1);
+    expect(debuggerApi.attach).toHaveBeenCalledTimes(1);
+  });
+
+  it('reports a restricted attachment without retrying it or guessing which extension was responsible', async () => {
+    const { chrome, debuggerApi } = createChromeMock();
+    debuggerApi.attach.mockRejectedValue(new Error('Cannot access a chrome-extension:// URL of different extension.'));
+    vi.stubGlobal('chrome', chrome);
+    const { ensureAttached } = await import('./cdp');
+    await expect(ensureAttached(1)).rejects.toMatchObject({ code: 'attach_restricted', hint: expect.stringContaining('tab') });
+    expect(debuggerApi.attach).toHaveBeenCalledTimes(1);
+  });
+
   it('does not mutate the DOM before a successful attach', async () => {
     const { chrome, debuggerApi, scripting } = createChromeMock();
     vi.stubGlobal('chrome', chrome);
@@ -732,5 +758,52 @@ describe('cdp command deadline', () => {
     const assertion = expect(pending).rejects.toThrow(/timed out after 10s/);
     await vi.advanceTimersByTimeAsync(10_000);
     await assertion;
+  });
+});
+
+describe('frame dispatch boundaries', () => {
+  beforeEach(() => vi.resetModules());
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it('does not evaluate again when a running frame context is destroyed', async () => {
+    const { chrome, debuggerApi, debuggerEventListeners } = createChromeMock();
+    const evaluations = vi.fn();
+    debuggerApi.sendCommand = vi.fn(async (_target: unknown, method: string, params?: any) => {
+      if (method === 'Target.getTargets') return { targetInfos: [{ targetId: 'checkout', type: 'iframe' }] };
+      if (method === 'Runtime.evaluate' && params?.expression === 'submit()') {
+        evaluations();
+        if (params.contextId) throw new Error('Execution context was destroyed.');
+      }
+      return { result: { value: 'ok' } };
+    });
+    vi.stubGlobal('chrome', chrome);
+    const mod = await import('./cdp');
+    mod.registerFrameTracking();
+    for (const listener of debuggerEventListeners) {
+      listener({ tabId: 1 }, 'Runtime.executionContextCreated',
+        { context: { id: 22, auxData: { frameId: 'checkout', isDefault: true } } });
+    }
+    await expect(mod.evaluateInFrame(1, 'submit()', 'checkout')).rejects.toMatchObject({ code: 'command_result_unknown' });
+    expect(evaluations).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not dispatch after frame resolution consumed the command budget', async () => {
+    vi.useFakeTimers();
+    const { chrome, debuggerApi } = createChromeMock();
+    debuggerApi.sendCommand = vi.fn(async (_target: unknown, method: string) => {
+      if (method === 'Target.getTargets') {
+        vi.setSystemTime(Date.now() + 1000);
+        return { targetInfos: [{ targetId: 'checkout', type: 'iframe' }] };
+      }
+      return { result: { value: 'ok' } };
+    });
+    vi.stubGlobal('chrome', chrome);
+    const mod = await import('./cdp');
+    await expect(mod.evaluateInFrame(1, 'submit()', 'checkout', false, 500)).rejects.toMatchObject({ code: 'command_expired' });
+    expect(debuggerApi.sendCommand).not.toHaveBeenCalledWith(expect.anything(), 'Runtime.evaluate',
+      expect.objectContaining({ expression: 'submit()' }));
   });
 });

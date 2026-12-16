@@ -1,4 +1,6 @@
-import { describe, expect, it } from 'vitest';
+import { runInNewContext } from 'node:vm';
+import { getRegistry } from '@jackwener/opencli/registry';
+import { describe, expect, it, vi } from 'vitest';
 
 import { ArgumentError } from '@jackwener/opencli/errors';
 
@@ -44,6 +46,37 @@ function payload(tweets, users, entries) {
 }
 
 describe('twitter device-follow', () => {
+    it('distinguishes malformed timeline collections from an empty stream', () => {
+        expect(parseDeviceFollow(payload({}, {}, {}), new Set())).toBeNull();
+        expect(parseDeviceFollow(payload([], [], []), new Set())).toBeNull();
+    });
+
+    it('does not form permalinks from contradictory identities or an invalid handle', () => {
+        const t = { 1: tweet('1', 'u1') };
+        const users = { u1: user('u1', 'alice') };
+        expect(joinEntryToTweet(entry('1'), { 1: tweet('2', 'u1') }, users)).toBeNull();
+        expect(joinEntryToTweet(entry('1'), t, { u1: user('u2', 'alice') })).toBeNull();
+        expect(joinEntryToTweet(entry('1'), t, { u1: user('u1', 'alice/bob') })).toBeNull();
+        expect(joinEntryToTweet(entry('../'), { '../': tweet('../', 'u1') }, users)).toBeNull();
+    });
+
+    it('keeps the notification request on the X origin and rejects redirects', async () => {
+        const fetch = vi.fn().mockResolvedValue({ ok: true, json: async () =>
+            payload({ 1: tweet('1', 'u1') }, { u1: user('u1', 'alice') }, [entry('1')]) });
+        let location = new URL('https://other.example');
+        const page = {
+            getCookies: async () => [{ name: 'ct0', value: 'fixture' }],
+            evaluate: script => runInNewContext(`(${script})()`, { location, URL, fetch }),
+        };
+        const run = () => getRegistry().get('twitter/device-follow').func(page, {});
+        await expect(run()).rejects.toThrow(/origin/);
+        expect(fetch).not.toHaveBeenCalled();
+        location = new URL('https://x.com');
+        await expect(run()).resolves.toMatchObject([{ id: '1' }]);
+        expect(fetch).toHaveBeenCalledWith(expect.stringContaining('/i/api/2/notifications/'),
+            expect.objectContaining({ credentials: 'same-origin', redirect: 'error' }));
+    });
+
     it('parseLimit accepts 1-200 and rejects everything else without silent clamping', () => {
         expect(parseLimit(undefined)).toBe(20);
         expect(parseLimit(1)).toBe(1);
@@ -166,6 +199,32 @@ describe('twitter device-follow', () => {
             unmatchedTweetEntries: 1,
             malformedEntries: 0,
         });
+    });
+
+    it('parseDeviceFollow does not count Top/Bottom cursor entries as parser drift', () => {
+        const cursor = (id, cursorType) => ({
+            entryId: id,
+            content: { operation: { cursor: { value: 'opaque', cursorType } } },
+        });
+        const parsed = parseDeviceFollow(payload(
+            { '1': tweet('1', 'u1') },
+            { u1: user('u1', 'alice') },
+            [cursor('cursor-top-1', 'Top'), entry('1'), cursor('cursor-bottom-1', 'Bottom')],
+        ), new Set());
+        expect(parsed).toMatchObject({ entryCount: 3, unmatchedTweetEntries: 0, malformedEntries: 0 });
+        expect(parsed.rows).toHaveLength(1);
+    });
+
+    it('does not hide malformed cursor operations or discard a tweet alongside one', () => {
+        const withTweet = entry('1');
+        withTweet.content.operation = { cursor: { cursorType: 'Bottom', value: 'opaque' } };
+        const parsed = parseDeviceFollow(payload(
+            { '1': tweet('1', 'u1') },
+            { u1: user('u1', 'alice') },
+            [{ content: { operation: { cursor: {} } } }, withTweet],
+        ), new Set());
+        expect(parsed.malformedEntries).toBe(1);
+        expect(parsed.rows).toHaveLength(1);
     });
 
     it('parseDeviceFollow tracks non-empty entries without tweet identity as parser drift', () => {

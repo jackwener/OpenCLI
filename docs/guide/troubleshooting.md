@@ -5,7 +5,11 @@
 ### "Extension not connected"
 
 - Ensure the opencli Browser Bridge extension is installed and **enabled** in `chrome://extensions`.
-- Run `opencli doctor` to diagnose connectivity.
+- Run `opencli doctor` for JSON diagnostics or `opencli doctor -f plain` for a readable report.
+  The default exit code remains zero when the probe completes. Check `data.ok` for health.
+  For CI, `opencli doctor --strict` exits 1 on any reported issue, including update and
+  configuration warnings. The JSON error code is `doctor_issues` and `error.details`
+  contains the full report.
 
 ### Empty data or 'Unauthorized' error
 

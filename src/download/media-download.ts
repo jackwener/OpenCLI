@@ -9,13 +9,11 @@
 
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { getErrorMessage } from '../errors.js';
+import { ArgumentError, getErrorMessage } from '../errors.js';
 import {
   httpDownload,
+  type DownloadOptions,
   ytdlpDownload,
-  checkYtdlp,
-  getTempDir,
-  exportCookiesToNetscape,
   sanitizeFilename,
 } from './index.js';
 import type { BrowserCookie } from '../types.js';
@@ -38,9 +36,11 @@ export interface MediaDownloadOptions {
   subdir?: string;
   /** Cookie string for HTTP downloads */
   cookies?: string;
-  /** Raw browser cookies — auto-exported to Netscape for yt-dlp, auto-cleaned up */
+  /** Browser credentials scoped to the individual HTTP or yt-dlp URL */
   browserCookies?: BrowserCookie[];
-  /** Timeout in ms (default: 30000 for images, 60000 for videos) */
+  /** Applies to direct HTTP transfers, including every redirect. */
+  allowHttpUrl?: DownloadOptions['allowHttpUrl'];
+  /** HTTP idle timeout in ms (default: 30000 for images, 60000 for videos) */
   timeout?: number;
   /** File name prefix (default: 'download') */
   filenamePrefix?: string;
@@ -90,22 +90,7 @@ export async function downloadMedia(
     return [{ index: 0, type: '-', status: 'failed', size: 'No media found' }];
   }
 
-  // Create output directory
-  const outputDir = subdir ? path.join(output, subdir) : output;
-  fs.mkdirSync(outputDir, { recursive: true });
-
-  // Pre-check yt-dlp availability (once, not per-item)
-  const hasYtdlp = checkYtdlp();
-
-  // Auto-export browser cookies to Netscape format for yt-dlp
-  let cookiesFile: string | undefined;
-  const needsYtdlp = items.some(m => m.type === 'video-tweet' || m.type === 'video-ytdlp');
-  if (needsYtdlp && browserCookies && browserCookies.length > 0) {
-    const tempDir = getTempDir();
-    fs.mkdirSync(tempDir, { recursive: true });
-    cookiesFile = path.join(tempDir, `media_cookies_${Date.now()}.txt`);
-    exportCookiesToNetscape(browserCookies, cookiesFile);
-  }
+  const outputDir = mediaDirectory(output, subdir);
 
   const tracker = new DownloadProgressTracker(items.length, verbose);
   const results: MediaDownloadResult[] = [];
@@ -122,11 +107,11 @@ export async function downloadMedia(
 
       try {
         let result: { success: boolean; size: number; error?: string };
-        const useYtdlp = (media.type === 'video-tweet' || media.type === 'video-ytdlp') && hasYtdlp;
+        const useYtdlp = media.type === 'video-tweet' || media.type === 'video-ytdlp';
 
         if (useYtdlp) {
           result = await ytdlpDownload(media.url, destPath, {
-            cookiesFile,
+            browserCookies,
             extraArgs: ytdlpExtraArgs,
             onProgress: (percent) => {
               if (progressBar) progressBar.update(percent, 100);
@@ -137,6 +122,8 @@ export async function downloadMedia(
           const dlTimeout = timeout || (isVideo ? 60000 : 30000);
           result = await httpDownload(media.url, destPath, {
             cookies,
+            browserCookies,
+            allowHttpUrl: options.allowHttpUrl,
             timeout: dlTimeout,
             onProgress: (received, total) => {
               if (progressBar) progressBar.update(received, total);
@@ -170,14 +157,26 @@ export async function downloadMedia(
     }
   } finally {
     tracker.finish();
-
-    // Auto-cleanup exported cookies file
-    if (cookiesFile && fs.existsSync(cookiesFile)) {
-      fs.unlinkSync(cookiesFile);
-    }
   }
 
   return results;
+}
+
+function mediaDirectory(output: string, subdir = ''): string {
+  const parts = subdir.split(/[\\/]/);
+  if (path.win32.parse(subdir).root || parts.some(part => part === '..' || part.includes(':'))) {
+    throw new ArgumentError('Media subdirectory must be relative and stay inside the output directory');
+  }
+  let dir = output;
+  fs.mkdirSync(dir, { recursive: true });
+  for (const part of parts) {
+    if (!part || part === '.') continue;
+    dir = path.join(dir, part);
+    const stat = fs.lstatSync(dir, { throwIfNoEntry: false });
+    if (!stat) fs.mkdirSync(dir);
+    else if (!stat.isDirectory()) throw new ArgumentError('Expected a real media subdirectory inside the output directory');
+  }
+  return dir;
 }
 
 function resolveMediaFilename(filename: string | undefined, prefix: string, index: number, ext: string): string {

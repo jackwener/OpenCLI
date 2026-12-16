@@ -1,5 +1,5 @@
 import { cli, Strategy } from '@jackwener/opencli/registry';
-import { fetchLinuxDoJson } from './feed.js';
+import { fetchLinuxDoJson } from './client.js';
 cli({
     site: 'linux-do',
     name: 'tags',
@@ -11,7 +11,7 @@ cli({
     args: [
         { name: 'limit', type: 'int', default: 30, help: 'Number of tags' },
     ],
-    columns: ['rank', 'name', 'slug', 'count', 'url'],
+    columns: ['rank', 'name', 'slug', 'id', 'count', 'url'],
     func: async (page, kwargs) => {
         const data = await fetchLinuxDoJson(page, '/tags.json');
         const tags = (data?.tags || []);

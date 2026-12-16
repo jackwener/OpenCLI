@@ -14,6 +14,7 @@
  * in with OPENCLI_AX_E2E=1, like the AX smoke (this file is not wired into the
  * e2e-headed CI workflow).
  */
+import { testChromeFlags } from './bridge-install.js';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createServer, type Server } from 'node:http';
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
@@ -161,7 +162,7 @@ describe('site slot pool — real Chrome', () => {
       `--disable-extensions-except=${ext}`,
       `--load-extension=${ext}`,
       '--disable-features=DisableLoadExtensionCommandLineSwitch',
-      '--no-first-run', '--no-default-browser-check', '--disable-sync', '--no-sandbox',
+      '--no-first-run', '--no-default-browser-check', '--disable-sync', ...testChromeFlags,
       '--disable-background-networking', '--disable-component-update',
       '--window-size=1280,720',
       '--remote-debugging-port=0',
