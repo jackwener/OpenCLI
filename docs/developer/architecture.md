@@ -97,6 +97,13 @@ OpenCLI merges commands from multiple places into one registry:
 | Plugins | `~/.opencli/plugins/` | community-contributed commands |
 
 The user sees one unified command tree through `opencli list`.
+`OPENCLI_CONFIG_DIR` selects the config root (default `~/.opencli`).
+`config.json` can omit all built-in adapters (`disableBuiltins`) or named
+sites (`disabledSites`). Filtering happens on the built-in source before
+registration or filesystem import. User and plugin sources remain eligible.
+Completion uses the same exclusions and falls back to discovery when local
+sources lack a manifest. The maintainer convention audit always sees the
+entire built-in catalog.
 
 ## Connectivity Modes
 

@@ -63,39 +63,39 @@ export async function ensureUserAdapters(): Promise<void> {
   await fs.promises.mkdir(getUserClisDir(), { recursive: true });
 }
 
-/**
- * Discover and register CLI commands.
- * Uses pre-compiled manifest when available for instant startup.
- */
+/** The per-source exclusion set never applies to user adapters or plugins. */
 export async function discoverClis(...dirs: string[]): Promise<void> {
-  // Fast path: try manifest first (production / post-build)
-  for (const dir of dirs) {
-    const manifestPath = getCliManifestPath(dir);
-    try {
-      await fs.promises.access(manifestPath);
-      const loaded = await loadFromManifest(manifestPath, dir);
-      if (loaded) {
-        await warnIgnoredYamlAdaptersInCliRoot(dir, loaded.manifestFiles);
-        continue; // Skip filesystem scan only when manifest is usable
-      }
-    } catch {
-      // Fall through to filesystem scan
+  for (const dir of dirs) await discoverCliRoot(dir);
+}
+
+export async function discoverCliRoot(dir: string, disabledSites?: ReadonlySet<string>): Promise<void> {
+  const manifestPath = getCliManifestPath(dir);
+  if (fs.existsSync(manifestPath)) {
+    const loaded = await loadFromManifest(manifestPath, dir, disabledSites);
+    if (loaded) {
+      await warnIgnoredYamlAdaptersInCliRoot(dir, loaded.manifestFiles, disabledSites);
+      return;
     }
-    await discoverClisFromFs(dir);
   }
+  await discoverClisFromFs(dir, disabledSites);
 }
 
 /**
  * Fast-path: register commands from pre-compiled manifest.
  * TS modules are deferred — loaded lazily on first execution.
  */
-async function loadFromManifest(manifestPath: string, clisDir: string): Promise<{ manifestFiles: Set<string> } | null> {
+async function loadFromManifest(
+  manifestPath: string,
+  clisDir: string,
+  disabledSites?: ReadonlySet<string>,
+): Promise<{ manifestFiles: Set<string> } | null> {
   try {
     const raw = await fs.promises.readFile(manifestPath, 'utf-8');
     const manifest = JSON.parse(raw) as ManifestEntry[];
     const manifestFiles = new Set<string>();
     for (const entry of manifest) {
       if (!entry.modulePath) continue;
+      if (disabledSites?.has(entry.site.toLowerCase())) continue;
       const modulePath = path.resolve(clisDir, entry.modulePath);
       manifestFiles.add(modulePath);
       if (entry.sourceFile) manifestFiles.add(path.resolve(clisDir, entry.sourceFile));
@@ -133,12 +133,15 @@ async function loadFromManifest(manifestPath: string, clisDir: string): Promise<
 /**
  * Fallback: traditional filesystem scan (used during development with tsx).
  */
-async function discoverClisFromFs(dir: string): Promise<void> {
+async function discoverClisFromFs(
+  dir: string,
+  disabledSites?: ReadonlySet<string>,
+): Promise<void> {
   try { await fs.promises.access(dir); } catch { return; }
   const entries = await fs.promises.readdir(dir, { withFileTypes: true });
-  const siteEntries = await filterDirectoryEntries(dir, entries, (entryPath, err) => {
+  const siteEntries = (await filterDirectoryEntries(dir, entries, (entryPath, err) => {
     log.warn(`Failed to inspect adapter link ${entryPath}: ${getErrorMessage(err)}`);
-  });
+  })).filter((entry) => !disabledSites?.has(entry.name.toLowerCase()));
 
   if (await isSymbolicLinkPath(dir)) {
     await registerLinkedAdapterRoot(dir);
@@ -259,7 +262,7 @@ async function discoverPluginDir(dir: string, site: string, files: string[]): Pr
   }));
 }
 
-async function warnIgnoredYamlAdaptersInCliRoot(dir: string, manifestFiles?: Set<string>): Promise<void> {
+async function warnIgnoredYamlAdaptersInCliRoot(dir: string, manifestFiles?: Set<string>, disabledSites?: ReadonlySet<string>): Promise<void> {
   let entries: fs.Dirent[];
   try {
     entries = await fs.promises.readdir(dir, { withFileTypes: true });
@@ -268,6 +271,7 @@ async function warnIgnoredYamlAdaptersInCliRoot(dir: string, manifestFiles?: Set
   }
 
   const siteEntries = (await filterDirectoryEntries(dir, entries))
+    .filter(entry => !disabledSites?.has(entry.name.toLowerCase()))
     .sort((a, b) => a.name.localeCompare(b.name));
   for (const entry of siteEntries) {
     const siteDir = path.join(dir, entry.name);
