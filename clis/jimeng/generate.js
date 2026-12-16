@@ -20,17 +20,20 @@ async function generate(prompt, waitSec) {
         .map(img => img.currentSrc || img.src).filter(url => url.startsWith('https://'));
     // A refreshed query string on an existing thumbnail is not a new asset.
     const key = url => url.split(/[?#]/, 1)[0];
+    const route = location.href;
+    if (location.origin !== 'https://jimeng.jianying.com' || location.pathname !== '/ai-tool/generate'
+        || new URL(route).searchParams.get('type') !== 'image') return { error: 'Expected the Jimeng image workspace' };
     const editor = unique('[contenteditable="true"]');
     const submit = button();
     if (!editor || !submit) return { error: 'Expected one prompt editor and one generation button' };
     if (busy(submit) || editor.textContent.trim()) return { error: 'Generation is busy or the editor has a draft' };
     editor.focus();
     await sleep(200);
-    if (!editor.isConnected || editor.textContent.trim()) return { error: 'The editor changed before input' };
+    if (location.href !== route || !editor.isConnected || editor.textContent.trim()) return { error: 'The editor changed before input' };
     editor.textContent = prompt;
     editor.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: prompt }));
     await sleep(500);
-    if (!editor.isConnected || editor.textContent !== prompt || button() !== submit
+    if (location.href !== route || !editor.isConnected || editor.textContent !== prompt || button() !== submit
         || busy(submit) || submit.matches(':disabled, [aria-disabled=true]')) {
         return { error: 'Prompt or generation button was not ready' };
     }
@@ -41,6 +44,7 @@ async function generate(prompt, waitSec) {
     let candidate;
     while (Date.now() < deadline) {
         await sleep(Math.min(400, deadline - Date.now()));
+        if (location.href !== route) return { pending: true };
         const current = button();
         if (!current || busy(current)) {
             candidate = undefined;
@@ -83,10 +87,10 @@ cli({
         const wait = Number(args.wait ?? 40);
         if (!Number.isSafeInteger(wait) || wait < 1) throw new ArgumentError('--wait must be a positive integer.');
         await page.wait({ selector: '[contenteditable="true"]', timeout: 10 });
-        const result = await evaluateOnce(page, `(${generate.toString()})(${JSON.stringify(prompt)}, ${wait})`);
+        const result = await evaluateOnce(page, `(${generate.toString()})(${JSON.stringify(prompt)}, ${wait})`).catch(() => null);
         if (result?.error) throw new CommandExecutionError(result.error, 'Inspect the Jimeng editor. No generation was submitted.');
         if (!result?.urls?.length) {
-            throw new CliError('command_result_unknown', 'Generation was submitted but no completed image was confirmed.',
+            throw new CliError('command_result_unknown', 'Could not confirm a completed image in the requested workspace.',
                 'Check Jimeng history before submitting again. The generation may still be running.');
         }
         return [{ status: 'success', prompt: prompt.slice(0, 80), image_count: result.urls.length, image_urls: result.urls.join('\n') }];

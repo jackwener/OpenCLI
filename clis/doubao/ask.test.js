@@ -27,6 +27,7 @@ function makePage(options = {}) {
                 modeLabel: input && options.modeChanged ? 'Different mode' : '豆包 快速',
                 modeIndex: 0, modeItems: [], challenge: !!options.challenge,
                 generating: !!options.busy || (!!input && !!options.busyAfterType) || (sent && !!options.streaming),
+                knownIds: fresh ? ['new-user', 'new-reply'] : ['old-reply'],
                 users: fresh ? [{ id: 'new-user', text: 'Hello world' }] : [],
                 replies: sent && !options.oldOnly ? [{ id: 'new-reply', userId: 'new-user', text: 'Answer', links: ['https://example.com/'], done: !options.streaming }] : [{ id: 'old-reply', text: 'Old answer', links: [], done: true }],
             };
@@ -136,4 +137,37 @@ it.each(['click', 'typeText'])('never replays an uncertain %s', async step => {
     await expect(askDoubao(page, { text: 'Hello world' })).rejects.toThrow('interrupted');
     expect(page.typeText).toHaveBeenCalledTimes(1);
     expect(page.click).toHaveBeenCalledTimes(step === 'click' ? 1 : 0);
+});
+
+it.each(['other thread', 'second navigation', 'new history', 'changed id', 'unchanged draft', 'no echo'])(
+    'does not confirm a submission from %s', async change => {
+        const root = ['second navigation', 'new history'].includes(change);
+        const page = makePage({ blank: root, noSubmit: change === 'no echo' });
+        const original = page.evaluate.getMockImplementation();
+        let count = 0;
+        page.evaluate.mockImplementation(async script => {
+            const state = await original(script);
+            if (!page.click.mock.calls.length) return state;
+            count++;
+            if (change === 'other thread') state.url = 'https://www.doubao.com/chat/other';
+            if (root) state.url = 'https://www.doubao.com/chat/' + (count === 1 ? 'first' : 'second');
+            if (change === 'new history') state.users.unshift({ id: 'other', text: 'history' });
+            if (change === 'changed id' && count > 1) state.users[0].id = 'different';
+            if (change === 'unchanged draft') state.input = 'Hello world';
+            return state;
+        });
+        await expect(askDoubao(page, { text: 'Hello world', timeout: 3 })).rejects.toMatchObject({ code: 'command_result_unknown' });
+        expect(page.click).toHaveBeenCalledTimes(1);
+    },
+);
+
+it('accepts one new conversation following a blank chat submission', async () => {
+    const page = makePage({ blank: true });
+    const original = page.evaluate.getMockImplementation();
+    page.evaluate.mockImplementation(async script => {
+        const state = await original(script);
+        if (page.click.mock.calls.length) state.url = 'https://www.doubao.com/chat/new-id';
+        return state;
+    });
+    await expect(askDoubao(page, { text: 'Hello world', timeout: 4 })).resolves.toHaveLength(2);
 });

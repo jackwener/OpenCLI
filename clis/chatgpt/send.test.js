@@ -197,3 +197,31 @@ describe('chatgpt send to an existing conversation', () => {
         expect(click).toHaveBeenCalledTimes(1);
     });
 });
+
+it('pins the first assigned conversation while waiting for the user echo', async () => {
+    const f = fixture({ url: 'https://chatgpt.com/' });
+    const clicked = vi.fn(() => {
+        f.setUrl('https://chatgpt.com/c/first-chat');
+        f.page.wait.mockImplementationOnce(async () => {
+            f.setUrl('https://chatgpt.com/c/second-chat');
+            f.appendMessage('new', prompt);
+        });
+    });
+    f.send.onclick = clicked;
+    await expect(sendCommand.func(f.page, { prompt })).rejects.toMatchObject({ code: 'command_result_unknown' });
+    expect(clicked).toHaveBeenCalledTimes(1);
+});
+
+it('does not replay or report a generic failure if the click loses its result', async () => {
+    const f = fixture();
+    const clicked = vi.fn();
+    f.send.onclick = clicked;
+    const run = f.page.evaluateOnce.getMockImplementation();
+    f.page.evaluateOnce.mockImplementation(async script => {
+        const result = await run(script);
+        if (clicked.mock.calls.length) throw new Error('interrupted');
+        return result;
+    });
+    await expect(sendCommand.func(f.page, { prompt })).rejects.toMatchObject({ code: 'command_result_unknown' });
+    expect(clicked).toHaveBeenCalledTimes(1);
+});

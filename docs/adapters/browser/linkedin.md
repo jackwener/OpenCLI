@@ -174,7 +174,7 @@ verified thread. If LinkedIn shows “Press Enter to Send”, switch to “Click
 Send” in the composer options. A missing or ambiguous button stops even a
 dry run. The latest-text guard checks only the last message. Multiline text
 keeps its line breaks. The command rechecks the thread and draft at the
-click and checks for a new matching outgoing message and a cleared editor.
+click and checks for a new matching outgoing message and a cleared editor. Revealing an old message or reusing an existing event ID cannot confirm a send.
 An unrecognized sender cannot confirm delivery. After
 `command_result_unknown` inspect the thread before trying again.
 

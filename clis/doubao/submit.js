@@ -1,8 +1,14 @@
-import { ArgumentError, CommandExecutionError, TimeoutError } from '@jackwener/opencli/errors';
+import { ArgumentError, CliError, CommandExecutionError, TimeoutError } from '@jackwener/opencli/errors';
 import { DOUBAO_CHAT_URL, isDoubaoChatUrl } from './utils.js';
 import { readChatState, COMPOSER_SELECTOR, SEND_SELECTOR, selectDoubaoMode } from './chat-ui.js';
 
 const normalizeInput = value => value.replace(/\r\n?/g, '\n').trim();
+function unconfirmed(error) {
+    if (error?.code === 'command_result_unknown') throw error;
+    throw new CliError('command_result_unknown', 'Doubao submission was not confirmed',
+        'No automatic resend was attempted. Inspect the intended conversation and draft before retrying.');
+}
+
 function requireReady(state) {
     if (state.inputCount !== 1) throw new CommandExecutionError('Could not find a unique Doubao composer', 'Check login and use --window foreground.');
     if (state.input.trim()) throw new CommandExecutionError('Doubao has an unsent draft', 'Send or clear the draft before retrying.');
@@ -14,7 +20,7 @@ export async function submitDoubao(page, kwargs, waitForReply = false) {
     const timeout = kwargs.timeout ?? 60;
     const mode = kwargs.mode ?? 'current';
     if (typeof text !== 'string' || !text.trim()) throw new ArgumentError('Prompt must not be empty');
-    if (!Number.isInteger(timeout) || timeout < 1) throw new ArgumentError('--timeout must be a positive integer (seconds)');
+    if (!Number.isSafeInteger(timeout) || timeout < 1) throw new ArgumentError('--timeout must be a positive integer (seconds)');
     if (!['current', 'fast', 'expert'].includes(mode)) throw new ArgumentError('--mode must be current, fast, or expert');
 
     // Keep native input and DOM reads on the leased tab. Do not reload a warm
@@ -35,8 +41,8 @@ export async function submitDoubao(page, kwargs, waitForReply = false) {
         state = await readChatState(page, url);
         requireReady(state);
     }
-    const oldUsers = new Set(state.users.map(user => user.id).filter(Boolean));
-    const oldReplies = new Set(state.replies.map(reply => reply.id).filter(Boolean));
+    const oldUsers = state.users.map(user => user.id);
+    const oldIds = new Set(state.knownIds);
     await page.typeText(COMPOSER_SELECTOR, text, { nth: state.inputIndex });
 
     let previousPoint = null;
@@ -58,21 +64,35 @@ export async function submitDoubao(page, kwargs, waitForReply = false) {
         await page.wait(0.1);
     }
     if (!ready) throw new CommandExecutionError('Doubao send button is not stable and unobstructed', 'The draft was preserved. No send was attempted.');
-    await page.click(SEND_SELECTOR, { nth: state.sendIndex });
+    // Reject a turn added while the composer settled. Remember hidden history too.
+    for (const id of state.knownIds) oldIds.add(id);
+    if (state.users.length !== oldUsers.length || state.users.some((user, i) => user.id !== oldUsers[i])) {
+        throw new CommandExecutionError('Doubao conversation changed while typing', 'Inspect the current draft. No send was attempted.');
+    }
+    let route = new URL(url).pathname.replace(/\/$/, '');
+    await page.click(SEND_SELECTOR, { nth: state.sendIndex }).catch(unconfirmed);
     const submittedAt = Date.now();
     const deadline = submittedAt + timeout * 1000;
     let accepted;
     let lastReply = '';
     let replyStableSince = 0;
     while (Date.now() < deadline) {
-        await page.wait(0.5);
-        state = await readChatState(page);
+        await page.wait(0.5).catch(unconfirmed);
+        state = await readChatState(page).catch(unconfirmed);
+        const current = new URL(state.url).pathname.replace(/\/$/, '');
+        if (current !== route) {
+            if (route !== '/chat' || oldUsers.length || !/^\/chat\/[^/]+$/.test(current)) unconfirmed();
+            route = current;
+        }
         const user = state.users.at(-1);
-        if (user?.id && !oldUsers.has(user.id) && normalizeInput(user.text) === normalizeInput(text)) {
-            accepted ??= user.id;
+        const matches = user?.id && !oldIds.has(user.id) && normalizeInput(user.text) === normalizeInput(text)
+            && state.users.length === oldUsers.length + 1 && oldUsers.every((id, i) => state.users[i].id === id);
+        if (accepted && (!matches || user.id !== accepted)) unconfirmed();
+        if (matches && state.inputCount === 1 && !state.input.trim()) {
+            accepted = user.id;
             if (!waitForReply) return 'button';
         }
-        const reply = state.replies.findLast(candidate => candidate.userId === accepted && candidate.id && !oldReplies.has(candidate.id));
+        const reply = state.replies.findLast(candidate => candidate.userId === accepted && candidate.id && !oldIds.has(candidate.id));
         if (accepted && reply?.done && reply.text && !state.generating) {
             const signature = JSON.stringify([reply.id, reply.text, reply.links]);
             if (signature !== lastReply) { lastReply = signature; replyStableSince = Date.now(); }
@@ -82,10 +102,9 @@ export async function submitDoubao(page, kwargs, waitForReply = false) {
                 return response;
             }
         } else { lastReply = ''; replyStableSince = 0; }
-        if (!accepted && Date.now() - submittedAt >= 12000) {
-            throw new CommandExecutionError('Doubao submission was not confirmed', 'No automatic resend was attempted. Inspect the conversation and draft before retrying.');
-        }
+        if (!accepted && Date.now() - submittedAt >= 12000) unconfirmed();
     }
-    throw new TimeoutError(accepted ? 'Doubao completed response' : 'Doubao submission confirmation', timeout,
-        accepted ? 'The prompt was submitted. Inspect the conversation before retrying to avoid a duplicate.' : 'Submission was not confirmed. Inspect the conversation and draft before retrying.');
+    if (!accepted) unconfirmed();
+    throw new TimeoutError('Doubao completed response', timeout,
+        'The prompt was submitted. Inspect the conversation before retrying to avoid a duplicate.');
 }

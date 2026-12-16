@@ -1352,7 +1352,7 @@ async function submitChatGPTMessage(page, text, route) {
             const before = ${state};
             button.click();
             return before;
-        })()`));
+        })()`).catch(() => { throw unknownSubmission(); }));
         if (before === 'waiting') continue;
         if (before === 'changed') return false;
         if (!Array.isArray(before?.ids)) throw unknownSubmission();
@@ -1362,7 +1362,7 @@ async function submitChatGPTMessage(page, text, route) {
 }
 
 async function confirmSubmission(page, state, before) {
-    const isExisting = before.route.includes('/c/');
+    let pinned = before.route.includes('/c/') ? before.route : null;
     const project = projectIdFromPathname(before.route);
     for (let attempt = 0; attempt < 20; attempt++) {
         let after;
@@ -1372,8 +1372,11 @@ async function confirmSubmission(page, state, before) {
             throw unknownSubmission();
         }
         if (!after?.route || !Array.isArray(after.ids)) break;
-        if (after.route !== before.route && (isExisting || !after.route.includes('/c/')
-            || projectIdFromPathname(after.route) !== project)) break;
+        if (pinned && after.route !== pinned) break;
+        if (after.route !== before.route) {
+            if (!after.route.includes('/c/') || projectIdFromPathname(after.route) !== project) break;
+            pinned = after.route;
+        }
         const lastId = after.ids.at(-1);
         if (after.matches && after.ids.length === before.ids.length + 1
             && (!lastId || !before.ids.includes(lastId))

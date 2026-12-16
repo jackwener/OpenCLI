@@ -37,15 +37,20 @@ function threadControls(threadUrl) {
     '.msg-thread__link-to-profile, .msg-thread__topcard .msg-entity-lockup__entity-title',
   )).filter(visible).map(el => clean(el.innerText || el.textContent || el.getAttribute('aria-label'))).filter(Boolean));
   if (names.size !== 1) return { error: 'recipient_header_mismatch' };
-  const bodies = Array.from(thread.querySelectorAll('.msg-s-event-listitem__body, [data-event-urn] [data-message-body]')).filter(visible);
-  const latest = bodies.at(-1);
+  const bodies = Array.from(thread.querySelectorAll('.msg-s-event-listitem__body, [data-event-urn] [data-message-body]'));
+  const shown = bodies.filter(visible);
+  const latest = shown.at(-1);
+  const eventId = node => node?.closest('[data-event-urn]')?.getAttribute('data-event-urn');
   const buttons = Array.from(form.querySelectorAll('button')).filter(button => {
     const label = clean(button.getAttribute('aria-label') || button.innerText || button.textContent);
     return visible(button) && (button.matches('.msg-form__send-button') || /^(?:send|send message|发送|傳送)$/i.test(label));
   });
   const empty = !clean(composer.innerText || composer.textContent)
     && !composer.querySelector('img, video, [contenteditable="false"]');
-  const state = { recipient: [...names][0], count: bodies.length, latest: clean(latest?.innerText || latest?.textContent) };
+  const state = {
+    recipient: [...names][0], count: shown.length, total: bodies.length, latest: clean(latest?.innerText || latest?.textContent),
+    latestId: eventId(latest), ids: bodies.map(eventId).filter(Boolean),
+  };
   const enter = /press enter to send/i.test(form.innerText || form.textContent);
   return { composer, buttons, empty, state, latest, enter };
 }
@@ -60,12 +65,13 @@ function actionScript(threadUrl, phase, before, message) {
     if (before && state.recipient !== before.recipient) return { error: 'recipient_header_mismatch' };
     if (phase === 'confirm') {
       const composer = controls.latest;
-      return { confirmed: empty && state.count === before.count + 1
+      return { confirmed: empty && state.count === before.count + 1 && state.total === before.total + 1
+        && (!state.latestId || !before.ids.includes(state.latestId))
         && !!composer?.closest('.msg-s-message-group--self, .msg-s-event-listitem--self')
         && !composer.closest('.msg-s-message-group--other, .msg-s-event-listitem--other')
         && ${phase === 'confirm' ? matchesPromptExpression(message) : 'false'} };
     }
-    if (before && (state.latest !== before.latest || state.count !== before.count)) return { error: 'latest_message_mismatch' };
+    if (before && (state.latest !== before.latest || state.latestId !== before.latestId || state.count !== before.count)) return { error: 'latest_message_mismatch' };
     if (!buttons.length) return { error: enter ? 'enter_to_send_mode' : 'send_button_not_found' };
     if (buttons.length !== 1) return { error: 'send_button_ambiguous' };
     const composer = controls.composer;
