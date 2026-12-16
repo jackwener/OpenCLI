@@ -14,7 +14,9 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { cli, Strategy } from '@jackwener/opencli/registry';
-import { ArgumentError, CommandExecutionError } from '@jackwener/opencli/errors';
+import { evaluateOnce } from '@jackwener/opencli/browser/utils';
+import { decimalId } from '../_shared/decimal-id.js';
+import { ArgumentError, CliError, CommandExecutionError } from '@jackwener/opencli/errors';
 import { getUploadAuthV5Credentials, applyVideoUploadInner, commitVideoUploadInner } from './_shared/vod-upload.js';
 import { tosUpload } from './_shared/tos-upload.js';
 import { imagexUpload } from './_shared/imagex-upload.js';
@@ -66,7 +68,7 @@ function sleep(ms) {
 function throwIfImagexError(action, payload) {
     const error = payload?.ResponseMetadata?.Error ?? payload?.Error;
     if (error) {
-        throw new CommandExecutionError(`${action}失败: ${JSON.stringify(error)}`);
+        throw new CommandExecutionError(`${action}失败`, '检查封面是否符合上传要求。');
     }
 }
 async function tryFastDetectFetch(page, phase, body) {
@@ -173,11 +175,11 @@ cli({
             // 4A: Apply ImageX upload
             const applyUrl = `${IMAGEX_BASE}/?Action=ApplyImageUpload&ServiceId=${IMAGEX_SERVICE_ID}&Version=2018-08-01&UploadNum=1`;
             const applyJs = `fetch(${JSON.stringify(applyUrl)}, { credentials: 'include' }).then(r => r.json())`;
-            const applyRes = requireObjectEvaluateResult(await page.evaluate(applyJs), '抖音封面申请上传地址响应异常');
+            const applyRes = requireObjectEvaluateResult(await evaluateOnce(page, applyJs), '抖音封面申请上传地址响应异常');
             throwIfImagexError('抖音封面申请上传地址', applyRes);
             const imgStoreInfo = applyRes.Result?.UploadAddress?.StoreInfos?.[0];
             if (!imgStoreInfo?.UploadHost || !imgStoreInfo?.StoreUri) {
-                throw new CommandExecutionError(`抖音封面申请上传地址响应缺少 UploadHost/StoreUri: ${JSON.stringify(applyRes).slice(0, 500)}`);
+                throw new CommandExecutionError('抖音封面申请上传地址响应缺少 UploadHost/StoreUri', '检查封面格式和上传服务状态。');
             }
             const imgUploadUrl = `https://${imgStoreInfo.UploadHost}/${imgStoreInfo.StoreUri}`;
             // 4B: Upload image
@@ -196,7 +198,7 @@ cli({
           body: ${JSON.stringify(commitBody)}
         }).then(r => r.json())
       `;
-            const commitRes = requireObjectEvaluateResult(await page.evaluate(commitJs), '抖音封面提交上传响应异常');
+            const commitRes = requireObjectEvaluateResult(await evaluateOnce(page, commitJs), '抖音封面提交上传响应异常');
             throwIfImagexError('抖音封面提交上传', commitRes);
             coverUri = coverStoreUri;
         }
@@ -226,13 +228,16 @@ cli({
                     continue;
                 }
                 pollUnavailableCount = 0;
-                const pollRes = poll.value;
-                if (pollRes.status === 0 || (pollRes.has_done === true && pollRes.detect_result?.reason_code === 0 && (pollRes.detect_list?.length ?? 0) === 0)) {
+                const { status, has_done, detect_result, detect_list } = poll.value;
+                const reason = detect_result?.reason_code;
+                if (status === 1 || (reason != null && reason !== 0) || (detect_list != null && (!Array.isArray(detect_list) || detect_list.length))) {
+                    throw new CommandExecutionError('内容安全检测未通过', '请检查内容后重试。');
+                }
+                // Only a completed, consistent result may authorize creation.
+                if ((status === 0 && (has_done === true || has_done == null))
+                    || ((status === -1 || status == null) && has_done === true && reason === 0)) {
                     safetyPassed = true;
                     break;
-                }
-                if (pollRes.status === 1) {
-                    throw new CommandExecutionError('内容安全检测未通过', '请修改内容后重试。');
                 }
                 await sleep(2000);
             }
@@ -313,13 +318,21 @@ cli({
         };
         const publishUrl = `https://creator.douyin.com/web/api/media/aweme/create_v2/?read_aid=2906&${DEVICE_PARAMS}`;
         process.stderr.write('  创建定时发布...\n');
-        const publishRes = (await browserFetch(page, 'POST', publishUrl, {
-            body: publishBody,
-        }));
-        const awemeId = publishRes.aweme_id ?? publishRes.item_id;
-        if (!awemeId) {
-            throw new CommandExecutionError(`发布成功但未返回 aweme_id/item_id: ${JSON.stringify(publishRes)}`);
+        const unknown = () => new CliError('command_result_unknown', '未能确认定时发布结果。',
+            '请先在抖音创作者中心核对定时作品，不要直接重复提交。');
+        let receipt;
+        try {
+            receipt = await browserFetch(page, 'POST', publishUrl, { body: publishBody });
+        } catch (error) {
+            if (error?.code === 'COMMAND_EXEC'
+                && (!error.details || ['timeout', 'network', 'parse', 'empty'].includes(error.details.reason))) {
+                throw unknown();
+            }
+            throw error;
         }
+        const ids = [receipt?.aweme_id, receipt?.item_id].filter(id => id != null).map(decimalId);
+        const [awemeId] = ids;
+        if (!awemeId || ids.some(id => id !== awemeId)) throw unknown();
         const url = `https://www.douyin.com/video/${awemeId}`;
         const publishTimeStr = new Date(timingTs * 1000).toLocaleString('zh-CN', {
             timeZone: 'Asia/Tokyo',

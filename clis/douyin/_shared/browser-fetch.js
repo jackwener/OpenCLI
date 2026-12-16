@@ -1,3 +1,6 @@
+import { evaluateOnce } from '@jackwener/opencli/browser/utils';
+import { preserveLargeId } from '../../_shared/decimal-id.js';
+import { pageReadError } from '../../_shared/browser-errors.js';
 import { AuthRequiredError, CliError, CommandExecutionError, EXIT_CODES } from '@jackwener/opencli/errors';
 import { unwrapEvaluateResult } from './evaluate-result.js';
 
@@ -36,7 +39,7 @@ export async function browserFetch(page, method, url, options = {}) {
         if (res.status === 429) response.retryAfter = res.headers?.get('Retry-After');
         if (!text.trim()) return response;
         try {
-          return { ...response, data: JSON.parse(text) };
+          return { ...response, data: JSON.parse(text, ${preserveLargeId.toString()}) };
         } catch {
           return { ...response, bodyPreview: text.slice(0, 500) };
         }
@@ -49,11 +52,11 @@ export async function browserFetch(page, method, url, options = {}) {
   `;
     let response;
     try {
-        response = unwrapEvaluateResult(await page.evaluate(js));
+        response = unwrapEvaluateResult(await evaluateOnce(page, js));
     }
     catch (error) {
         if (error instanceof CliError) throw error;
-        throw new CommandExecutionError(`Douyin API request failed (${request})`, 'Check the active Douyin page and browser connection.');
+        throw pageReadError(error, `Douyin API request failed (${request})`, 'Check the active Douyin page and browser connection.');
     }
 
     const { httpStatus, data, bodyPreview, failure } = response ?? {};
