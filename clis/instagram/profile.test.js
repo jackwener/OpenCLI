@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { webFixture } from './__fixtures__/web.js';
+import { webFixture } from './__fixtures__/test-web.js';
 import './profile.js';
 
 const user = {
