@@ -1,114 +1,78 @@
-import { ArgumentError, CommandExecutionError } from '@jackwener/opencli/errors';
-import { cli, getRegistry, Strategy } from '@jackwener/opencli/registry';
 import { readFileSync, statSync } from 'node:fs';
+import { ArgumentError, CliError, CommandExecutionError } from '@jackwener/opencli/errors';
+import { cli, Strategy } from '@jackwener/opencli/registry';
+import { requireBoundedInteger } from '../_shared/search-adapter.js';
+import { publishTwitter } from './composer.js';
 
-const DEFAULT_DELAY_MS = 3000;
-const MAX_DELAY_MS = 60000;
-
-/**
- * Split raw text into thread segments. A line containing only `---` (optionally
- * surrounded by whitespace) is the segment delimiter; if none is present, fall
- * back to splitting on blank lines. Empty segments are dropped.
- */
 export function parseThreadSegments(raw) {
-    const text = String(raw || '').replace(/\r\n/g, '\n');
-    const hasRule = /^\s*---\s*$/m.test(text);
-    const parts = hasRule ? text.split(/^\s*---\s*$/m) : text.split(/\n\s*\n/);
-    const segments = parts.map((s) => s.trim()).filter(Boolean);
-    if (!segments.length) {
-        throw new ArgumentError('No thread segments found. Separate tweets with a line containing only "---" (or blank lines).');
+    const parts = String(raw ?? '').replace(/\r\n?/g, '\n').split(/^[ \t]*---[ \t]*$/m).map(part => part.trim());
+    if (parts.length < 2 || parts.some(part => !part || part.includes('\0'))) {
+        throw new ArgumentError('Provide at least two non-empty posts separated by a line containing only "---".',
+            'Blank lines stay inside a post. Use twitter post for one post.');
     }
-    return segments;
+    return parts;
 }
 
-function resolveSegments(kwargs) {
-    if (kwargs.file) {
-        const file = String(kwargs.file);
-        let st;
-        try {
-            st = statSync(file);
-        } catch {
-            throw new ArgumentError(`File not found: ${file}`);
-        }
-        if (!st.isFile()) {
-            throw new ArgumentError(`Not a readable file: ${file}`);
-        }
-        return parseThreadSegments(readFileSync(file, 'utf-8'));
+function threadText({ text, file }) {
+    if ((file != null) === (text != null)) throw new ArgumentError('Provide exactly one of <text> or --file.');
+    if (file == null) return text;
+    try {
+        if (!statSync(file).isFile()) throw new ArgumentError('Expected a regular text file.');
+        return new TextDecoder('utf-8', { fatal: true }).decode(readFileSync(file));
+    } catch {
+        throw new ArgumentError('Could not read the thread file.', 'Choose a readable UTF-8 text file.');
     }
-    if (typeof kwargs.text === 'string' && kwargs.text.trim()) {
-        return parseThreadSegments(kwargs.text);
-    }
-    throw new ArgumentError('Provide thread text via <text> or --file.');
 }
-
-function idFromUrl(url) {
-    const m = String(url || '').match(/\/status\/(\d+)/);
-    return m ? m[1] : '';
-}
-
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 cli({
     site: 'twitter',
     name: 'post-thread',
     access: 'write',
-    description: 'Post a multi-tweet thread: the first tweet, then each subsequent tweet as a reply to the previous one.',
+    description: 'Publish one thread by replying to each verified post in order',
     domain: 'x.com',
     strategy: Strategy.UI,
     browser: true,
+    navigateBefore: false,
     args: [
-        { name: 'text', type: 'string', positional: true, help: 'Thread text; separate tweets with a line of "---" or blank lines' },
-        { name: 'file', help: 'Path to a text file with the thread (tweets separated by "---" or blank lines)' },
-        { name: 'delay', type: 'int', default: DEFAULT_DELAY_MS, help: `Delay in ms between posts (default ${DEFAULT_DELAY_MS})` },
+        { name: 'text', type: 'string', positional: true, help: 'Separate posts with a line containing only "---". Blank lines stay inside a post.' },
+        { name: 'file', type: 'string', help: 'UTF-8 thread file instead of text' },
+        { name: 'dry-run', type: 'bool', default: false, help: 'Show the ordered segments without opening the composer or posting' },
+        { name: 'delay', type: 'int', default: 3000, help: 'Milliseconds between confirmed posts (0 to 60000)' },
+        { name: 'timeout', type: 'int', default: 600, help: 'Total thread budget in seconds' },
     ],
     columns: ['status', 'index', 'id', 'url', 'text'],
-    func: async (page, kwargs) => {
-        if (!page)
-            throw new CommandExecutionError('Browser session required for twitter post-thread');
-
-        const segments = resolveSegments(kwargs);
-        const delay = Math.min(Math.max(Number(kwargs.delay ?? DEFAULT_DELAY_MS) || 0, 0), MAX_DELAY_MS);
-
-        // Reuse the already-tested single-tweet `post` and `reply` commands so
-        // this command owns only the orchestration (chaining + pacing), not the
-        // fragile Draft.js composer handling.
-        const registry = getRegistry();
-        const post = registry.get('twitter/post');
-        const reply = registry.get('twitter/reply');
-        if (!post || !reply) {
-            throw new CommandExecutionError('twitter post/reply commands are unavailable in the registry');
-        }
+    func: async (page, args) => {
+        const delay = requireBoundedInteger(args.delay, 3000, 0, 60_000, '--delay');
+        const seconds = Number(args.timeout ?? 600);
+        if (!Number.isSafeInteger(seconds) || seconds <= 0) throw new ArgumentError('--timeout must be a positive number of seconds.');
+        const deadline = Date.now() + seconds * 1000;
+        const parts = parseThreadSegments(threadText(args));
+        if (args['dry-run']) return parts.map((text, i) => ({ index: i + 1, status: 'preview', text }));
+        if (!page) throw new CommandExecutionError('Browser session required for twitter post-thread.');
 
         const rows = [];
-        let prevUrl = '';
-        for (let i = 0; i < segments.length; i++) {
-            const text = segments[i];
-            if (i > 0 && delay) await sleep(delay);
-
-            let result;
-            if (i === 0) {
-                [result] = await post.func(page, { text });
-            } else {
-                [result] = await reply.func(page, { url: prevUrl, text });
+        const ids = new Set();
+        for (const [i, text] of parts.entries()) {
+            const parent = rows.at(-1)?.url;
+            try {
+                if (parent && delay) {
+                    if (Date.now() + delay >= deadline) throw new CommandExecutionError('Insufficient time for the next post.');
+                    await page.sleep(delay / 1000);
+                }
+                if (Date.now() >= deadline) throw new CommandExecutionError('Thread deadline reached.');
+                const [row] = await publishTwitter(page, parent ? 'reply' : 'post', { text, url: parent },
+                    { requireReceipt: true, deadline });
+                if (!row?.id || !row.url || ids.has(row.id)) {
+                    throw new CliError('command_result_unknown', 'No distinct post receipt was returned.');
+                }
+                ids.add(row.id);
+                rows.push({ index: i + 1, status: 'success', id: row.id, url: row.url, text });
+            } catch (error) {
+                if (!parent) throw error;
+                const problem = error instanceof CliError ? error : new CommandExecutionError('Could not confirm the next post.');
+                throw new CliError(problem.code, `Thread stopped at post ${i + 1} of ${parts.length}. ${problem.message}`,
+                    `Last verified post: ${parent}. Check the thread before continuing. Do not rerun the entire input.`, problem.exitCode);
             }
-
-            const ok = result?.status === 'success';
-            const url = result?.url ?? '';
-            rows.push({
-                status: result?.status ?? 'failed',
-                index: i + 1,
-                id: idFromUrl(url),
-                url,
-                text,
-            });
-
-            // Stop the chain on the first failure — later replies have no parent.
-            if (!ok || !url) {
-                rows.push({ status: 'aborted', index: i + 1, id: '', url: '',
-                    text: `Thread stopped at tweet ${i + 1}: ${result?.message ?? 'no URL returned'}` });
-                break;
-            }
-            prevUrl = url;
         }
         return rows;
     },

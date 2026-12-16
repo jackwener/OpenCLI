@@ -3,6 +3,7 @@ import { ArgumentError, CommandExecutionError, EmptyResultError } from '@jackwen
 
 const BASE_URL = 'https://www.huodongxing.com/events';
 const MAX_LIMIT = 50;
+const RESULT_CARD_SELECTOR = '.search-tab-content-item-mesh';
 export const EVENTS_COLUMNS = [
   'rank',
   'id',
@@ -82,68 +83,45 @@ function unwrapEvaluateResult(payload) {
   return payload;
 }
 
-function localDateOrdinal(date) {
-  return dateOrdinal(date.getFullYear(), date.getMonth() + 1, date.getDate());
-}
+// Huodongxing writes 今天/明天 and bare MM/DD in China time (UTC+8, no DST), whatever the machine's zone.
+const CHINA_OFFSET_MS = 8 * 3_600_000;
 
-function parseMonthDayToken(token, year) {
-  const match = cleanText(token).match(/(\d{1,2})\/(\d{1,2})/);
-  if (!match) return null;
-  return {
-    month: Number(match[1]),
-    day: Number(match[2]),
-    ordinal: dateOrdinal(year, Number(match[1]), Number(match[2])),
+function overlapsEventDates(text, start, end, today) {
+  const tokens = Array.from(cleanText(text).matchAll(/今天|明天|后天|(?:(\d{4})\/)?(\d{1,2})\/(\d{1,2})/g));
+  if (!tokens.length) return true;
+  const ordinal = (token, year) => {
+    if (!token[2]) return today + ['今天', '明天', '后天'].indexOf(token[0]);
+    return parseYmd([token[1] || year, token[2].padStart(2, '0'), token[3].padStart(2, '0')].join('-'));
   };
-}
 
-function parseEventTimeRange(timeText, options = {}) {
-  const text = cleanText(timeText);
-  if (!text) return null;
-  const filterStart = parseYmd(options.date);
-  const filterEnd = parseYmd(options.dateTo) ?? filterStart;
-  const referenceDate = options.referenceDate instanceof Date ? options.referenceDate : new Date();
-  const referenceOrdinal = localDateOrdinal(referenceDate);
-  if (/今天/.test(text)) return { start: referenceOrdinal, end: referenceOrdinal };
-  if (/明天/.test(text)) return { start: referenceOrdinal + 1, end: referenceOrdinal + 1 };
-  if (/后天/.test(text)) return { start: referenceOrdinal + 2, end: referenceOrdinal + 2 };
-
-  const baseYear = options.year ?? (
-    cleanText(options.date).match(/^(\d{4})-/)?.[1]
-      ? Number(cleanText(options.date).slice(0, 4))
-      : referenceDate.getFullYear()
-  );
-  const tokens = Array.from(text.matchAll(/(\d{1,2}\/\d{1,2})/g)).map((match) => match[1]);
-  if (tokens.length === 0) return null;
-  const start = parseMonthDayToken(tokens[0], baseYear);
-  if (!start) return null;
-  if (tokens.length === 1) return { start: start.ordinal, end: start.ordinal };
-  const endYear = parseMonthDayToken(tokens[1], baseYear)?.month < start.month ? baseYear + 1 : baseYear;
-  const end = parseMonthDayToken(tokens[1], endYear);
-  if (!end) return { start: start.ordinal, end: start.ordinal };
-
-  // If the parsed range is clearly before the requested window, try the next
-  // year. Huodongxing listings omit the year, but searches can cross New Year.
-  if (filterStart != null && end.ordinal < filterStart && start.month >= 10) {
-    const nextStart = parseMonthDayToken(tokens[0], baseYear + 1);
-    const nextEndYear = parseMonthDayToken(tokens[1], baseYear + 1)?.month < nextStart.month ? baseYear + 2 : baseYear + 1;
-    const nextEnd = parseMonthDayToken(tokens[1], nextEndYear);
-    if (nextStart && nextEnd) return { start: nextStart.ordinal, end: nextEnd.ordinal };
+  // A yearless interval can start in the preceding December. Try each
+  // overlapping calendar year without letting Date.UTC normalize invalid days.
+  const firstYear = new Date(start * 86_400_000).getUTCFullYear();
+  const lastYear = new Date(end * 86_400_000).getUTCFullYear();
+  const [first, last] = tokens;
+  for (let year = firstYear - 1; year <= lastYear; year++) {
+    const from = ordinal(first, year);
+    if (from == null || from > end) continue;
+    if (!last) {
+      if (from >= start) return true;
+      continue;
+    }
+    const date = new Date(from * 86_400_000);
+    const crossesYear = Number(last[2]) < date.getUTCMonth() + 1;
+    const to = ordinal(last, date.getUTCFullYear() + Number(crossesYear));
+    if (to != null && to >= from && to >= start) return true;
   }
-  return { start: start.ordinal, end: end.ordinal };
+  return false;
 }
 
 export function filterRowsByDateRange(rows, options = {}) {
-  requireDateRangeArgs(options);
-  const filterStart = parseYmd(options.date);
-  const filterEnd = parseYmd(options.dateTo) ?? filterStart;
-  if (filterStart == null && filterEnd == null) return rows;
-  const start = filterStart ?? filterEnd;
-  const end = filterEnd ?? filterStart;
-  const filtered = rows.filter((row) => {
-    const range = parseEventTimeRange(row.time, options);
-    if (!range) return true;
-    return range.start <= end && range.end >= start;
-  });
+  const { date, dateTo } = requireDateRangeArgs(options);
+  if (!date && !dateTo) return rows;
+  const start = parseYmd(date || dateTo);
+  const end = parseYmd(dateTo || date);
+  const reference = options.referenceDate instanceof Date ? options.referenceDate.getTime() : Date.now();
+  const today = Math.floor((reference + CHINA_OFFSET_MS) / 86_400_000);
+  const filtered = rows.filter(row => overlapsEventDates(row.time, start, end, today));
   return filtered.map((row, index) => ({ ...row, rank: index + 1 }));
 }
 
@@ -241,6 +219,14 @@ export function extractEventRowsPayload(limit = 20) {
         hint: 'Wait a few minutes and retry from a real browser session.',
       };
     }
+    if (/系统加载中|当前访问人数过多|请休息片刻重试|不要频繁刷新|系统繁忙|系统忙|系统异常|服务异常|服务繁忙|访问失败|访问异常|页面出错|系统维护|error\s*code/i.test(pageText)) {
+      return {
+        ok: false,
+        code: 'TRANSIENT_ACCESS',
+        message: 'huodongxing events page returned a temporary busy/access page',
+        hint: 'Huodongxing returned a temporary busy/access page instead of event cards. Wait and retry from the same browser session.',
+      };
+    }
     if (cards.length > 0) {
       return {
         ok: false,
@@ -259,6 +245,10 @@ export function extractEventRowsPayload(limit = 20) {
   return { ok: true, rows };
 }
 
+function isTransientAccessPayload(result) {
+  return unwrapEvaluateResult(result)?.code === 'TRANSIENT_ACCESS';
+}
+
 function requireExtractionRows(result) {
   const payload = unwrapEvaluateResult(result);
   if (payload?.ok === true && Array.isArray(payload.rows)) return payload.rows;
@@ -272,6 +262,12 @@ function requireExtractionRows(result) {
     throw new CommandExecutionError(
       payload.message || 'huodongxing events was rate limited by www.huodongxing.com',
       payload.hint || 'Wait a few minutes and retry from a real browser session.',
+    );
+  }
+  if (payload?.code === 'TRANSIENT_ACCESS') {
+    throw new CommandExecutionError(
+      payload.message || 'huodongxing events page returned a temporary busy/access page',
+      payload.hint || 'Wait and retry from the same browser session.',
     );
   }
   if (payload?.code === 'INVALID_LIMIT') {
@@ -291,6 +287,22 @@ function requireExtractionRows(result) {
 
 export function extractEventRows(limit = 20) {
   return requireExtractionRows(extractEventRowsPayload(limit));
+}
+
+async function extractEventRowsFromPage(page, limit) {
+  return page.evaluate(`(${extractEventRowsPayload.toString()})(${limit})`);
+}
+
+async function waitForEventCards(page) {
+  await page.wait({ selector: RESULT_CARD_SELECTOR, timeout: 10 }).catch(async () => {
+    await page.wait({ time: 1 });
+  });
+}
+
+async function navigateAndExtractEventRowsPayload(page, url, limit) {
+  await page.goto(url, { settleMs: 5000 });
+  await waitForEventCards(page);
+  return extractEventRowsFromPage(page, limit);
 }
 
 cli({
@@ -314,9 +326,11 @@ cli({
   func: async (page, args) => {
     const limit = requireLimit(args.limit);
     const url = buildEventsUrl(args);
-    await page.goto(url);
-    await page.wait(2);
-    const result = await page.evaluate(`(${extractEventRowsPayload.toString()})(${limit})`);
+    let result = await navigateAndExtractEventRowsPayload(page, url, limit);
+    if (isTransientAccessPayload(result)) {
+      await waitForEventCards(page);
+      result = await extractEventRowsFromPage(page, limit);
+    }
     return filterRowsByDateRange(requireExtractionRows(result), args);
   },
 });

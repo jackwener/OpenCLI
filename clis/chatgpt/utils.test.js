@@ -4,7 +4,30 @@ import path from 'node:path';
 import { JSDOM } from 'jsdom';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ArgumentError, AuthRequiredError, CommandExecutionError } from '@jackwener/opencli/errors';
-import { __test__, getChatGPTDetailRows, getChatGPTImageAssets, getChatGPTResponsePairCounts, getChatGPTVisibleImageUrls, getCurrentChatGPTModel, getCurrentChatGPTTool, isGenerating, navigateToProject, openChatGPTConversation, prepareChatGPTImagePaths, selectChatGPTModel, selectChatGPTTool, sendChatGPTMessage, uploadChatGPTImages, waitForChatGPTDetailRows, waitForChatGPTImages, waitForChatGPTResponse } from './utils.js';
+import {
+    CHATGPT_MODEL_CHOICES,
+    __test__,
+    getChatGPTDeepResearchResult,
+    getChatGPTDetailRows,
+    getChatGPTImageAssets,
+    getChatGPTResponsePairCounts,
+    getChatGPTVisibleImageUrls,
+    getCurrentChatGPTModel,
+    getCurrentChatGPTTool,
+    getVisibleMessages,
+    isGenerating,
+    navigateToProject,
+    openChatGPTConversation,
+    prepareChatGPTImagePaths,
+    selectChatGPTModel,
+    selectChatGPTTool,
+    sendChatGPTMessage,
+    uploadChatGPTImages,
+    waitForChatGPTDeepResearchResult,
+    waitForChatGPTDetailRows,
+    waitForChatGPTImages,
+    waitForChatGPTResponse,
+} from './utils.js';
 
 const tempDirs = [];
 
@@ -20,6 +43,7 @@ function createPageMock({ location = '', generating = [], imageUrls = [] } = {})
     let imageIndex = 0;
     return {
         wait: vi.fn().mockResolvedValue(undefined),
+        sleep: vi.fn().mockResolvedValue(undefined),
         goto: vi.fn().mockResolvedValue(undefined),
         evaluate: vi.fn((script) => {
             if (script === 'window.location.href') return Promise.resolve(location);
@@ -56,6 +80,12 @@ function createDomEvaluatePage(html) {
 }
 
 describe('chatgpt image wait contract', () => {
+    it.each(['local-chatgpt:synthetic', 'local-chatgpt%3Asynthetic'])('keeps a rendering draft when %s becomes a persisted ID', async id => {
+        const page = createPageMock({ location: 'https://chatgpt.com/c/persisted-test', generating: [false], imageUrls: [['blob:https://chatgpt.com/synthetic-image']] });
+        await expect(waitForChatGPTImages(page, [], 18, `https://chatgpt.com/c/${id}`)).resolves.toEqual(['blob:https://chatgpt.com/synthetic-image']);
+        expect(page.goto).not.toHaveBeenCalled();
+    });
+
     it('does not periodically reload the conversation while generation is still active', async () => {
         const convUrl = 'https://chatgpt.com/c/demo';
         const page = createPageMock({
@@ -63,8 +93,80 @@ describe('chatgpt image wait contract', () => {
             generating: [true, true, true, true, true, true],
         });
 
-        await expect(waitForChatGPTImages(page, [], 18, convUrl)).resolves.toEqual([]);
+        await expect(waitForChatGPTImages(page, [], 18, convUrl)).rejects.toThrow(/chatgpt image timed out/);
         expect(page.goto).not.toHaveBeenCalled();
+    });
+
+    it('does not return a frozen canvas snapshot as a generated image', async () => {
+        const convUrl = 'https://chatgpt.com/c/demo';
+        const page = createPageMock({
+            location: convUrl,
+            generating: [false],
+            imageUrls: [['data:image/png;base64,halfdrawnframe']],
+        });
+
+        await expect(waitForChatGPTImages(page, [], 9, convUrl)).rejects.toThrow(/chatgpt image timed out/);
+    });
+
+    it('rejects data URL completion candidates case-insensitively', async () => {
+        const convUrl = 'https://chatgpt.com/c/demo';
+        const page = createPageMock({
+            location: convUrl,
+            generating: [false],
+            imageUrls: [['DATA:image/png;base64,halfdrawnframe']],
+        });
+
+        await expect(waitForChatGPTImages(page, [], 9, convUrl)).rejects.toThrow(/chatgpt image timed out/);
+    });
+
+    it('keeps only backend-served URLs when a canvas frame renders alongside them', async () => {
+        const convUrl = 'https://chatgpt.com/c/demo';
+        const page = createPageMock({
+            location: convUrl,
+            generating: [false],
+            imageUrls: [['data:image/png;base64,halfdrawnframe', 'https://cdn.openai.com/generated/demo.png']],
+        });
+
+        await expect(waitForChatGPTImages(page, [], 9, convUrl)).resolves.toEqual([
+            'https://cdn.openai.com/generated/demo.png',
+        ]);
+    });
+
+    it('drops the canvas frame from a deadline capture that also has a backend URL', async () => {
+        const convUrl = 'https://chatgpt.com/c/demo';
+        const page = createPageMock({
+            location: convUrl,
+            generating: [false],
+            imageUrls: [['data:image/png;base64,halfdrawnframe', 'https://cdn.openai.com/generated/demo.png']],
+        });
+
+        await expect(waitForChatGPTImages(page, [], 3, convUrl)).resolves.toEqual([
+            'https://cdn.openai.com/generated/demo.png',
+        ]);
+    });
+
+    it('returns the captured URLs when generation resumes until the deadline', async () => {
+        const convUrl = 'https://chatgpt.com/c/demo';
+        const page = createPageMock({
+            location: convUrl,
+            generating: [false, true],
+            imageUrls: [['https://cdn.openai.com/generated/demo.png']],
+        });
+
+        await expect(waitForChatGPTImages(page, [], 9, convUrl)).resolves.toEqual([
+            'https://cdn.openai.com/generated/demo.png',
+        ]);
+    });
+
+    it('still resolves empty when the conversation finishes with no image', async () => {
+        const convUrl = 'https://chatgpt.com/c/demo';
+        const page = createPageMock({
+            location: convUrl,
+            generating: [false],
+            imageUrls: [[]],
+        });
+
+        await expect(waitForChatGPTImages(page, [], 9, convUrl)).resolves.toEqual([]);
     });
 
     it('jumps back to the captured conversation when the page drifts away', async () => {
@@ -188,6 +290,41 @@ function makeDeepResearchPayload(report = makeDeepResearchReport(), { conversati
     return payload;
 }
 
+function makeDeepResearchProgressPayload() {
+    return {
+        mapping: {
+            progress_node: {
+                message: {
+                    metadata: {
+                        chatgpt_sdk: {
+                            widget_state: JSON.stringify({
+                                status: 'waiting_for_user_response_on_plan',
+                                waiting_for_user_response_on_plan_until: '2026-07-02T02:29:48.298274Z',
+                                plan: {
+                                    plan_id: 'plan-demo',
+                                    title: 'LLM 不确定性推理调研计划',
+                                    steps: [
+                                        { id: 'step-1', title: 'Collect sources', status: 'pending' },
+                                    ],
+                                },
+                                step_statuses_by_plan: {
+                                    'step-1': 'pending',
+                                },
+                            }),
+                            response_metadata: {
+                                async_task_conversation_id: '6a45ccdd-811c-83e8-af35-ca4df176e91e',
+                                'openai/widgetSessionId': 'a9c86290-7600-4c7b-a4cb-11229ff0fa4c',
+                                'openai/asyncStatus': 7,
+                                venus_message_type: 'initial_loading_message',
+                            },
+                        },
+                    },
+                },
+            },
+        },
+    };
+}
+
 describe('chatgpt deep research result extraction', () => {
     it('extracts report markdown and sources from conversation widget_state', () => {
         const result = __test__.extractDeepResearchFromConversationPayload(makeDeepResearchPayload());
@@ -234,16 +371,24 @@ describe('chatgpt deep research result extraction', () => {
         )).toThrow(CommandExecutionError);
     });
 
-    it('typed-fails malformed source rows instead of silently dropping them', () => {
-        const payload = makeDeepResearchPayload();
-        const widget = JSON.parse(payload.mapping.report_node.message.metadata.chatgpt_sdk.widget_state);
-        widget.report_message.metadata.search_result_groups = [
-            { entries: [{ title: 'Source without URL' }] },
-        ];
-        payload.mapping.report_node.message.metadata.chatgpt_sdk.widget_state = JSON.stringify(widget);
+    it('keeps the completed report and valid sources when a source has no URL', () => {
+        const report = makeDeepResearchReport();
+        const payload = makeDeepResearchPayload(report);
+        const sdk = payload.mapping.report_node.message.metadata.chatgpt_sdk;
+        const widget = JSON.parse(sdk.widget_state);
+        widget.report_message.metadata.search_result_groups[0].entries.unshift({ title: 'Source without URL' });
+        sdk.widget_state = JSON.stringify(widget);
 
-        expect(() => __test__.extractDeepResearchFromConversationPayload(payload))
-            .toThrow(CommandExecutionError);
+        expect(__test__.extractDeepResearchFromConversationPayload(payload)).toMatchObject({
+            status: 'completed',
+            report,
+            sources: [
+                { title: 'Reference A', url: 'https://example.com/a' },
+                { title: 'Matched B', url: 'https://example.com/b' },
+                { title: '', url: 'https://example.com/c' },
+                { title: 'Reference D', url: 'https://example.com/d' },
+            ],
+        });
     });
 
     it('typed-fails malformed conversation payloads instead of treating them as empty reports', () => {
@@ -251,12 +396,149 @@ describe('chatgpt deep research result extraction', () => {
             .toThrow(CommandExecutionError);
     });
 
+    it('extracts waiting-for-user progress from widget metadata without a report', () => {
+        const result = __test__.extractDeepResearchFromConversationPayload(makeDeepResearchProgressPayload());
+
+        expect(result).toMatchObject({
+            status: 'waiting_for_user',
+            method: 'conversation-widget-progress',
+            asyncTaskConversationId: '6a45ccdd-811c-83e8-af35-ca4df176e91e',
+            widgetSessionId: 'a9c86290-7600-4c7b-a4cb-11229ff0fa4c',
+            asyncStatus: 7,
+            venusMessageType: 'initial_loading_message',
+            venusStatus: 'waiting_for_user_response_on_plan',
+            waitingForUserUntil: '2026-07-02T02:29:48.298274Z',
+            planId: 'plan-demo',
+            planTitle: 'LLM 不确定性推理调研计划',
+        });
+        expect(result.report).toBe('');
+        expect(result.progress.planSteps).toEqual([
+            { id: 'step-1', title: 'Collect sources', status: 'pending' },
+        ]);
+    });
+
     it('ignores short widget previews that are not completed reports', () => {
         expect(__test__.extractDeepResearchFromConversationPayload(makeDeepResearchPayload('short preview'))).toBeNull();
+    });
+
+    it('uses only the conversation cookies on a bearer retry, with no additional jar scan', async () => {
+        const fetchMock = vi.spyOn(globalThis, 'fetch')
+            .mockResolvedValueOnce(new Response('', { status: 404 }))
+            .mockResolvedValueOnce(Response.json({ accessToken: 'fixture' }))
+            .mockResolvedValueOnce(Response.json(makeDeepResearchProgressPayload()));
+        const id = '6a45ccd8-23b8-83ee-9dbc-6a51d1c8195e';
+        const page = {
+            getCookies: vi.fn().mockResolvedValue([
+                { name: 'auth', value: '1', domain: 'chatgpt.com', path: '/api/auth' },
+                { name: 'chat', value: '2', domain: 'chatgpt.com', path: '/backend-api/conversation' },
+                { name: 'other', value: '3', domain: 'other.chatgpt.com' },
+            ]),
+            evaluate: vi.fn().mockResolvedValueOnce({ url: `https://chatgpt.com/c/${id}`, iframes: [] }).mockResolvedValue(false),
+        };
+        const result = await getChatGPTDeepResearchResult(page, { conversationId: id });
+        expect(result.status).toBe('waiting_for_user');
+        expect(page.getCookies).toHaveBeenCalledTimes(2);
+        expect(fetchMock.mock.calls.map(([, options]) => options.headers.cookie)).toEqual(['chat=2', 'auth=1', 'chat=2']);
+        expect(fetchMock.mock.calls.map(([, options]) => options.redirect)).toEqual(['error', 'error', 'error']);
+        expect(fetchMock.mock.calls[0][1].headers.authorization).toBeUndefined();
+        expect(fetchMock.mock.calls[2][1].headers.authorization).toBe('Bearer fixture');
+    });
+
+    it('stops waiting immediately when widget state needs user input', async () => {
+        const page = {
+            getCookies: vi.fn().mockResolvedValue([]),
+            wait: vi.fn().mockResolvedValue(undefined),
+            sleep: vi.fn().mockResolvedValue(undefined),
+            evaluate: vi.fn((script) => {
+                const source = String(script);
+                if (source.includes("document.querySelectorAll('iframe')")) {
+                    return Promise.resolve({
+                        url: 'https://chatgpt.com/c/6a45ccd8-23b8-83ee-9dbc-6a51d1c8195e',
+                        title: 'ChatGPT',
+                        iframes: [],
+                        deepResearchIframe: null,
+                    });
+                }
+                if (source.includes('Stop generating') || source.includes('Thinking')) {
+                    return Promise.resolve(false);
+                }
+                if (source.includes('/backend-api/conversation/')) {
+                    return Promise.resolve({
+                        ok: true,
+                        status: 200,
+                        contentType: 'application/json',
+                        text: JSON.stringify(makeDeepResearchProgressPayload()),
+                    });
+                }
+                return Promise.resolve(undefined);
+            }),
+        };
+
+        const result = await waitForChatGPTDeepResearchResult(page, { timeoutSeconds: 180, stableSeconds: 3 });
+
+        expect(result.status).toBe('waiting_for_user');
+        expect(result.venusStatus).toBe('waiting_for_user_response_on_plan');
+        expect(page.wait).not.toHaveBeenCalledWith(3);
+    });
+
+    it('polls deep research progress with pure client-side sleeps', async () => {
+        let now = 0;
+        vi.spyOn(Date, 'now').mockImplementation(() => {
+            now += 2000;
+            return now;
+        });
+        const payload = makeDeepResearchProgressPayload();
+        const widgetState = JSON.parse(payload.mapping.progress_node.message.metadata.chatgpt_sdk.widget_state);
+        widgetState.status = 'running';
+        payload.mapping.progress_node.message.metadata.chatgpt_sdk.widget_state = JSON.stringify(widgetState);
+        const page = {
+            getCookies: vi.fn().mockResolvedValue([]),
+            wait: vi.fn().mockResolvedValue(undefined),
+            sleep: vi.fn().mockResolvedValue(undefined),
+            evaluate: vi.fn((script) => {
+                const source = String(script);
+                if (source.includes("document.querySelectorAll('iframe')")) {
+                    return Promise.resolve({
+                        url: 'https://chatgpt.com/c/6a45ccd8-23b8-83ee-9dbc-6a51d1c8195e',
+                        title: 'ChatGPT',
+                        iframes: [],
+                        deepResearchIframe: null,
+                    });
+                }
+                if (source.includes('Stop generating') || source.includes('Thinking')) {
+                    return Promise.resolve(false);
+                }
+                if (source.includes('/backend-api/conversation/')) {
+                    return Promise.resolve({
+                        ok: true,
+                        status: 200,
+                        contentType: 'application/json',
+                        text: JSON.stringify(payload),
+                    });
+                }
+                return Promise.resolve(undefined);
+            }),
+        };
+
+        await expect(waitForChatGPTDeepResearchResult(page, { timeoutSeconds: 5, stableSeconds: 3 }))
+            .rejects.toThrow(/deep-research-result timed out/);
+
+        expect(page.sleep).toHaveBeenCalledWith(3);
+        expect(page.wait).not.toHaveBeenCalledWith(3);
     });
 });
 
 describe('chatgpt model selection validation', () => {
+    it('offers practical GPT-5.6 Pro aliases to CLI callers', () => {
+        expect(CHATGPT_MODEL_CHOICES).toEqual(expect.arrayContaining([
+            'gpt-5.6-pro',
+            'gpt-5-6-pro',
+            'gpt-5.6-sol-pro',
+            'gpt-5.6',
+            '5.6',
+        ]));
+    });
+
     it('rejects unknown model names', async () => {
         await expect(selectChatGPTModel({ nativeClick: vi.fn() }, 'unknown'))
             .rejects.toBeInstanceOf(ArgumentError);
@@ -279,6 +561,7 @@ describe('chatgpt model selection validation', () => {
             nativeClick: vi.fn().mockResolvedValue(undefined),
             evaluate: vi.fn((script) => {
                 if (script === 'window.location.href') return Promise.resolve('https://chatgpt.com/c/demo');
+                if (String(script).includes("const buttons = reasoningMatches('button[data-selected-reasoning-effort]')")) return Promise.resolve({ found: false });
                 objectCall += 1;
                 if (objectCall === 1) return Promise.resolve({ isLoggedIn: true, hasLoginGate: false, hasComposer: true });
                 if (objectCall === 2) return Promise.resolve({ model: 'balanced', label: 'Balanced' });
@@ -294,7 +577,53 @@ describe('chatgpt model selection validation', () => {
         expect(page.nativeClick).toHaveBeenNthCalledWith(2, 30, 40);
     });
 
-    it('sets Advanced through the ChatGPT model config API when browser cookies are available', async () => {
+    it.each([false, true])('scopes the model preference request and respects an interrupted reload (%s)', async interrupted => {
+        const fetchMock = vi.spyOn(globalThis, 'fetch')
+            .mockResolvedValueOnce(new Response(JSON.stringify({ accessToken: 'token' }), { status: 200 }))
+            .mockResolvedValueOnce(new Response(JSON.stringify({ success: true }), { status: 200 }));
+        let objectCall = 0;
+        const page = {
+            goto: vi.fn().mockResolvedValue(undefined),
+            wait: vi.fn().mockResolvedValue(undefined),
+            nativeClick: vi.fn().mockResolvedValue(undefined),
+            getCookies: vi.fn().mockResolvedValue([
+                { name: 'root', value: '1', domain: '.chatgpt.com' },
+                { name: 'session', value: '2', domain: 'chatgpt.com', path: '/api/auth' },
+                { name: 'model', value: '3', domain: 'chatgpt.com', path: '/backend-api/settings' },
+                { name: 'extra', value: '4', domain: 'other.example' },
+            ]),
+            evaluate: vi.fn((script) => {
+                if (script === 'window.location.href') return Promise.resolve('https://chatgpt.com/c/demo');
+                if (String(script).includes("const buttons = reasoningMatches('button[data-selected-reasoning-effort]')")) return Promise.resolve({ found: false });
+                if (String(script).includes('oai-last-model-config')) return Promise.resolve(true);
+                objectCall += 1;
+                if (objectCall === 1) return Promise.resolve({ isLoggedIn: true, hasLoginGate: false, hasComposer: true });
+                if (objectCall === 2) return Promise.resolve({ model: 'balanced', label: 'Balanced' });
+                if (objectCall === 3) return Promise.resolve({ isLoggedIn: true, hasLoginGate: false, hasComposer: true });
+                if (objectCall === 4) return Promise.resolve({ model: 'advanced', label: 'Advanced' });
+                return Promise.resolve({});
+            }),
+        };
+
+        if (interrupted) {
+            const error = Object.assign(new Error('Browser action interrupted'), { code: 'command_result_unknown' });
+            page.evaluateOnce = vi.fn().mockRejectedValue(error);
+            await expect(selectChatGPTModel(page, 'thinking')).rejects.toBe(error);
+            expect(page.evaluateOnce).toHaveBeenCalledTimes(1);
+        } else {
+            await expect(selectChatGPTModel(page, 'thinking')).resolves.toEqual({ Status: 'Success', Model: 'Advanced' });
+        }
+        expect(fetchMock.mock.calls[1][0]).toContain('/backend-api/settings/user_last_used_model_config');
+        expect(fetchMock.mock.calls[1][0]).toContain('model_slug=gpt-5-5-thinking');
+        expect(fetchMock.mock.calls[1][0]).toContain('thinking_effort=extended');
+        expect(page.getCookies).toHaveBeenCalledTimes(2);
+        expect(fetchMock.mock.calls[0][1]).toMatchObject({ redirect: 'error', headers: { cookie: 'root=1; session=2' } });
+        expect(fetchMock.mock.calls[1][1]).toMatchObject({ redirect: 'error', headers: { cookie: 'root=1; model=3' } });
+        for (const [url] of fetchMock.mock.calls) expect(page.getCookies).toHaveBeenCalledWith({ url });
+        expect(page.nativeClick).not.toHaveBeenCalled();
+    });
+
+    it('sets GPT-5.6 Pro through the exact ChatGPT model config slug', async () => {
         const fetchMock = vi.spyOn(globalThis, 'fetch')
             .mockResolvedValueOnce(new Response(JSON.stringify({ accessToken: 'token' }), { status: 200 }))
             .mockResolvedValueOnce(new Response(JSON.stringify({ success: true }), { status: 200 }));
@@ -306,21 +635,51 @@ describe('chatgpt model selection validation', () => {
             getCookies: vi.fn().mockResolvedValue([{ name: '__Secure-next-auth.session-token', value: 'cookie', domain: '.chatgpt.com' }]),
             evaluate: vi.fn((script) => {
                 if (script === 'window.location.href') return Promise.resolve('https://chatgpt.com/c/demo');
+                if (String(script).includes("const buttons = reasoningMatches('button[data-selected-reasoning-effort]')")) return Promise.resolve({ found: false });
                 if (String(script).includes('oai-last-model-config')) return Promise.resolve(true);
                 objectCall += 1;
                 if (objectCall === 1) return Promise.resolve({ isLoggedIn: true, hasLoginGate: false, hasComposer: true });
                 if (objectCall === 2) return Promise.resolve({ model: 'balanced', label: 'Balanced' });
                 if (objectCall === 3) return Promise.resolve({ isLoggedIn: true, hasLoginGate: false, hasComposer: true });
-                if (objectCall === 4) return Promise.resolve({ model: 'advanced', label: 'Advanced' });
+                if (objectCall === 4) return Promise.resolve({ model: 'gpt-5.6-pro', label: 'GPT-5.6 Pro' });
                 return Promise.resolve({});
             }),
         };
 
-        await expect(selectChatGPTModel(page, 'thinking')).resolves.toEqual({ Status: 'Success', Model: 'Advanced' });
-        expect(fetchMock.mock.calls[1][0]).toContain('/backend-api/settings/user_last_used_model_config');
-        expect(fetchMock.mock.calls[1][0]).toContain('model_slug=gpt-5-5-thinking');
-        expect(fetchMock.mock.calls[1][0]).toContain('thinking_effort=extended');
+        await expect(selectChatGPTModel(page, 'gpt-5.6-pro'))
+            .resolves.toEqual({ Status: 'Success', Model: 'GPT-5.6 Pro' });
+        expect(fetchMock.mock.calls[1][0]).toContain('model_slug=gpt-5-6-pro');
+        expect(fetchMock.mock.calls[1][0]).toContain('thinking_effort=standard');
         expect(page.nativeClick).not.toHaveBeenCalled();
+    });
+
+    it('does not accept generic Pro read-back as proof of GPT-5.6 Pro selection', async () => {
+        vi.spyOn(globalThis, 'fetch')
+            .mockResolvedValueOnce(new Response(JSON.stringify({ accessToken: 'token' }), { status: 200 }))
+            .mockResolvedValueOnce(new Response(JSON.stringify({ success: true }), { status: 200 }));
+        let objectCall = 0;
+        const page = {
+            goto: vi.fn().mockResolvedValue(undefined),
+            wait: vi.fn().mockResolvedValue(undefined),
+            nativeClick: vi.fn().mockResolvedValue(undefined),
+            getCookies: vi.fn().mockResolvedValue([{ name: '__Secure-next-auth.session-token', value: 'cookie', domain: '.chatgpt.com' }]),
+            evaluate: vi.fn((script) => {
+                if (script === 'window.location.href') return Promise.resolve('https://chatgpt.com/c/demo');
+                if (String(script).includes("const buttons = reasoningMatches('button[data-selected-reasoning-effort]')")) return Promise.resolve({ found: false });
+                if (String(script).includes('oai-last-model-config')) return Promise.resolve(true);
+                objectCall += 1;
+                if (objectCall === 1) return Promise.resolve({ isLoggedIn: true, hasLoginGate: false, hasComposer: true });
+                if (objectCall === 2) return Promise.resolve({ model: 'pro', label: 'Pro' });
+                if (objectCall === 3) return Promise.resolve({ isLoggedIn: true, hasLoginGate: false, hasComposer: true });
+                if (objectCall === 4) return Promise.resolve({ model: 'pro', label: 'Pro' });
+                if (objectCall === 5) return Promise.resolve({ found: true, x: 10, y: 20 });
+                return Promise.resolve({ found: false });
+            }),
+        };
+
+        await expect(selectChatGPTModel(page, 'gpt-5.6'))
+            .rejects.toBeInstanceOf(CommandExecutionError);
+        expect(page.nativeClick).toHaveBeenCalledWith(10, 20);
     });
 
     it('falls back to the visible picker when the model config API does not prove selection', async () => {
@@ -335,6 +694,7 @@ describe('chatgpt model selection validation', () => {
             getCookies: vi.fn().mockResolvedValue([{ name: '__Secure-next-auth.session-token', value: 'cookie', domain: '.chatgpt.com' }]),
             evaluate: vi.fn((script) => {
                 if (script === 'window.location.href') return Promise.resolve('https://chatgpt.com/c/demo');
+                if (String(script).includes("const buttons = reasoningMatches('button[data-selected-reasoning-effort]')")) return Promise.resolve({ found: false });
                 if (String(script).includes('oai-last-model-config')) return Promise.resolve(true);
                 objectCall += 1;
                 if (objectCall === 1) return Promise.resolve({ isLoggedIn: true, hasLoginGate: false, hasComposer: true });
@@ -364,6 +724,7 @@ describe('chatgpt model selection validation', () => {
             getCookies: vi.fn().mockResolvedValue([{ name: '__Secure-next-auth.session-token', value: 'cookie', domain: '.chatgpt.com' }]),
             evaluate: vi.fn((script) => {
                 if (script === 'window.location.href') return Promise.resolve('https://chatgpt.com/c/demo');
+                if (String(script).includes("const buttons = reasoningMatches('button[data-selected-reasoning-effort]')")) return Promise.resolve({ found: false });
                 objectCall += 1;
                 if (objectCall === 1) return Promise.resolve({ isLoggedIn: true, hasLoginGate: false, hasComposer: true });
                 if (objectCall === 2) return Promise.resolve({ model: 'balanced', label: 'Balanced' });
@@ -390,6 +751,7 @@ describe('chatgpt model selection validation', () => {
             getCookies: vi.fn().mockResolvedValue([{ name: '__Secure-next-auth.session-token', value: 'cookie', domain: '.chatgpt.com' }]),
             evaluate: vi.fn((script) => {
                 if (script === 'window.location.href') return Promise.resolve('https://chatgpt.com/c/demo');
+                if (String(script).includes("const buttons = reasoningMatches('button[data-selected-reasoning-effort]')")) return Promise.resolve({ found: false });
                 objectCall += 1;
                 if (objectCall === 1) return Promise.resolve({ isLoggedIn: true, hasLoginGate: false, hasComposer: true });
                 if (objectCall === 2) return Promise.resolve({ model: 'balanced', label: 'Balanced' });
@@ -625,6 +987,7 @@ describe('chatgpt model selection validation', () => {
             nativeClick: vi.fn().mockResolvedValue(undefined),
             evaluate: vi.fn((script) => {
                 if (script === 'window.location.href') return Promise.resolve('https://chatgpt.com/c/demo');
+                if (String(script).includes("const buttons = reasoningMatches('button[data-selected-reasoning-effort]')")) return Promise.resolve({ found: false });
                 objectCall += 1;
                 if (objectCall === 1) return Promise.resolve({ isLoggedIn: true, hasLoginGate: false, hasComposer: true });
                 if (objectCall === 2) return Promise.resolve({ model: 'balanced', label: 'Balanced' });
@@ -662,6 +1025,7 @@ describe('chatgpt detail completion state', () => {
     function createDetailPageMock({ generating = false, messages = [] } = {}) {
         return {
             wait: vi.fn().mockResolvedValue(undefined),
+            sleep: vi.fn().mockResolvedValue(undefined),
             evaluate: vi.fn((script) => {
                 if (script.includes('Stop generating') || script.includes('Thinking')) {
                     return Promise.resolve(generating);
@@ -721,6 +1085,7 @@ describe('chatgpt ask response extraction boundary', () => {
         let messageIndex = 0;
         return {
             wait: vi.fn().mockResolvedValue(undefined),
+            sleep: vi.fn().mockResolvedValue(undefined),
             evaluate: vi.fn((script) => {
                 if (script === 'window.location.href') return Promise.resolve(url);
                 if (script.includes('Stop generating') || script.includes('Thinking')) {
@@ -747,6 +1112,16 @@ describe('chatgpt ask response extraction boundary', () => {
             return now;
         });
     }
+
+    it('never pairs an unanswered prompt with the answer to a later user turn', async () => {
+        mockAdvancingClock();
+        const page = createResponseWaitPage([[
+            { Role: 'User', Text: 'mine' },
+            { Role: 'User', Text: 'another question' },
+            { Role: 'Assistant', Text: 'a different reply' },
+        ]]);
+        await expect(waitForChatGPTResponse(page, 0, 'mine', 6)).rejects.toThrow(/timed out/);
+    });
 
     it('does not return a stale baseline assistant pair for repeated prompts', async () => {
         mockAdvancingClock();
@@ -856,6 +1231,48 @@ describe('chatgpt ask response extraction boundary', () => {
             conversationUrl: 'https://chatgpt.com/c/demo',
         })).rejects.toThrow(/navigated away from the target conversation/);
     });
+
+    it('polls with pure client-side sleeps instead of the DOM-stable numeric wait', async () => {
+        mockAdvancingClock();
+        const page = createResponseWaitPage([[], [], []]);
+
+        await expect(waitForChatGPTResponse(page, 0, 'unmatched prompt', 4, {}))
+            .rejects.toThrow(/chatgpt ask timed out/);
+
+        // The poll interval must not hit page.wait(number), whose DOM-stable
+        // path installs a whole-body MutationObserver and pins renderer CPU
+        // for the full 10-20 min a streamed answer takes to settle.
+        expect(page.sleep).toHaveBeenCalled();
+        expect(page.wait).not.toHaveBeenCalled();
+    });
+
+    it('uses textContent instead of layout-triggering innerText in text-only message polls', async () => {
+        const page = createDomEvaluatePage(`
+            <article data-testid="conversation-turn-2">
+              <div data-message-author-role="assistant">
+                <div class="markdown">done answer</div>
+              </div>
+            </article>
+        `);
+        for (const node of page.dom.window.document.querySelectorAll('*')) {
+            node.getBoundingClientRect = () => ({ width: 120, height: 36 });
+        }
+        Object.defineProperty(page.dom.window.HTMLElement.prototype, 'innerText', {
+            configurable: true,
+            get() {
+                throw new Error('innerText should not be read during text-only polls');
+            },
+        });
+
+        await expect(getVisibleMessages(page, { textOnly: true })).resolves.toEqual([
+            {
+                Index: 1,
+                Role: 'Assistant',
+                Text: 'done answer',
+                Html: '',
+            },
+        ]);
+    });
 });
 
 describe('chatgpt generation state', () => {
@@ -869,9 +1286,96 @@ describe('chatgpt generation state', () => {
 
         await expect(isGenerating(page)).resolves.toBe(true);
     });
+
+    it('detects a plain-text thinking pill inside a bare [data-message-author-role] turn', async () => {
+        // Regression: the scoped scan must cover both message shapes from
+        // CONVERSATION_MESSAGE_SELECTOR, not just article conversation turns —
+        // with no stop button and no aria-label, a plain-text pill in the
+        // role-attribute shape must still read as generating.
+        const page = createDomEvaluatePage(`
+            <div data-message-author-role="assistant">正在思考中…部分回答内容</div>
+        `);
+
+        await expect(isGenerating(page)).resolves.toBe(true);
+    });
+
+    it('detects a plain-text Thinking pill inside the last article turn', async () => {
+        const page = createDomEvaluatePage(`
+            <article data-testid="conversation-turn-2">
+              <div data-message-author-role="assistant">partial answer</div>
+              <div>Thinking</div>
+            </article>
+        `);
+
+        await expect(isGenerating(page)).resolves.toBe(true);
+    });
+
+    it('reports idle when no generation indicator is present in either shape', async () => {
+        const page = createDomEvaluatePage(`
+            <div data-message-author-role="assistant">done answer</div>
+        `);
+
+        await expect(isGenerating(page)).resolves.toBe(false);
+    });
+
+    it('stays idle when the composer shows Thinking as the selected model', async () => {
+        // Regression: 'Thinking' is a supported idle model label (see
+        // CHATGPT_MODEL_TARGETS.advanced), rendered as a composer-form button
+        // with or without an aria-label. It must not read as generating.
+        const page = createDomEvaluatePage(`
+            <article data-testid="conversation-turn-2">
+              <div data-message-author-role="assistant"><div class="markdown"><p>done answer</p></div></div>
+            </article>
+            <form>
+              <div id="prompt-textarea" contenteditable="true"></div>
+              <button aria-label="Thinking"><span data-testid="model-switcher-gpt-5-5-thinking">Thinking</span></button>
+            </form>
+        `);
+
+        await expect(isGenerating(page)).resolves.toBe(false);
+    });
+
+    it('ignores answers that merely mention Thinking in prose or code spans', async () => {
+        // Regression: a finished review of isGenerating itself contains the
+        // literal words "Thinking" / "正在思考" in prose and backticked code
+        // spans inside .markdown. That is message content, not a status pill —
+        // reading it as generating would block every follow-up send.
+        const page = createDomEvaluatePage(`
+            <article data-testid="conversation-turn-2">
+              <div data-message-author-role="assistant">
+                <div class="markdown">
+                  <p>这个 PR 修改了检测逻辑，旧代码对全页文本匹配 Thinking 与正在思考，存在误报，建议改为在局部范围内检查停止生成按钮的状态。</p>
+                  <p>位置见 <code>isGenerating</code>，匹配词是 <code>Thinking</code> 和 <code>正在思考</code>。</p>
+                </div>
+              </div>
+            </article>
+        `);
+
+        await expect(isGenerating(page)).resolves.toBe(false);
+    });
 });
 
 describe('chatgpt current model detection', () => {
+    it.each([
+        ['6Pro', false, 'pro'],
+        ['6Advanced', false, 'advanced'],
+        ['6Profile', false, null],
+        ['Pro', true, null],
+    ])('reads a compact tier only from the closed composer menu (%s, expanded=%s)', async (label, expanded, model) => {
+        const page = createDomEvaluatePage(`<form>
+          <button class="__composer-pill" aria-haspopup="menu" aria-expanded="${expanded}">${label}</button>
+          <button>Upgrade to Pro</button>
+        </form>`);
+        await expect(getCurrentChatGPTModel(page)).resolves.toMatchObject({ model });
+    });
+
+    it.each(['<form><button>6Pro</button></form>', '<nav><button>Upgrade to Pro</button></nav>'])(
+        'does not infer a tier from a different control (%s)', async html => {
+            const page = createDomEvaluatePage(html);
+            await expect(getCurrentChatGPTModel(page)).resolves.toEqual({ model: null, label: null });
+        },
+    );
+
     it.each([
         ['Instant', { model: 'fast', label: 'Fast' }],
         ['Medium', { model: 'balanced', label: 'Balanced' }],
@@ -903,6 +1407,30 @@ describe('chatgpt current model detection', () => {
         await expect(getCurrentChatGPTModel(page)).resolves.toEqual({ model: 'pro', label: 'Pro' });
     });
 
+    it('distinguishes the GPT-5.6 Pro test id from the generic Pro level', async () => {
+        const page = createDomEvaluatePage(`
+            <form>
+              <button type="button">
+                <span data-testid="model-switcher-gpt-5-6-pro">Pro</span>
+              </button>
+            </form>
+        `);
+
+        await expect(getCurrentChatGPTModel(page))
+            .resolves.toEqual({ model: 'gpt-5.6-pro', label: 'GPT-5.6 Pro' });
+    });
+
+    it('recognizes the GPT-5.6 Sol Pro visible label', async () => {
+        const page = createDomEvaluatePage(`
+            <form>
+              <button type="button">GPT-5.6 Sol Pro</button>
+            </form>
+        `);
+
+        await expect(getCurrentChatGPTModel(page))
+            .resolves.toEqual({ model: 'gpt-5.6-pro', label: 'GPT-5.6 Pro' });
+    });
+
     it('returns null fields when the model selector is missing', async () => {
         const page = createDomEvaluatePage('<form><button>Send</button></form>');
 
@@ -915,8 +1443,10 @@ describe('chatgpt current model detection', () => {
 
 describe('chatgpt current tool detection', () => {
     it.each([
+        ['深入研究', { tool: 'deep-research', label: 'Deep Research' }],
         ['深度研究', { tool: 'deep-research', label: 'Deep Research' }],
         ['Deep Research', { tool: 'deep-research', label: 'Deep Research' }],
+        ['網頁搜尋', { tool: 'web-search', label: 'Web Search' }],
         ['网页搜索', { tool: 'web-search', label: 'Web Search' }],
         ['搜索', { tool: 'web-search', label: 'Web Search' }],
         ['Web Search', { tool: 'web-search', label: 'Web Search' }],
@@ -956,46 +1486,19 @@ describe('chatgpt send selectors', () => {
         expect(result).toBe(true);
     });
 
-    it('keeps locale-independent send-button selector before aria-label fallbacks', async () => {
-        const page = {
-            wait: vi.fn().mockResolvedValue(undefined),
-            nativeClick: vi.fn().mockResolvedValue(undefined),
-            nativeType: vi.fn().mockResolvedValue(undefined),
-            evaluate: vi.fn((script) => {
-                if (script.includes('findComposer')) return Promise.resolve({ ready: true, x: 12, y: 34 });
-                if (script.includes('sendBtnFound')) {
-                    expect(script).toContain('data-testid=\\\"send-button\\\"');
-                    return Promise.resolve({ sendBtnFound: true });
-                }
-                if (script.includes('if (sendBtn) sendBtn.click')) {
-                    expect(script).toContain('data-testid=\\\"send-button\\\"');
-                }
-                return Promise.resolve(undefined);
-            }),
-        };
-
-        await expect(sendChatGPTMessage(page, 'hello')).resolves.toBe(true);
-        expect(page.nativeClick).toHaveBeenCalledWith(12, 34);
+    it('prefers the site send control over other localized buttons', async () => {
+        const { clicked, page } = createSendDomPage(composerForm.replace('<button', '<button type="button" aria-label="Send">Other</button><button'));
+        await expect(sendChatGPTMessage(page, 'hello')).resolves.toMatchObject({ conversationId: 'test-conv' });
+        expect(clicked).toEqual(['send-button']);
     });
 
-    it('uses the composer submit fallback consistently for readiness and click', async () => {
-        const page = {
-            wait: vi.fn().mockResolvedValue(undefined),
-            nativeType: vi.fn().mockResolvedValue(undefined),
-            evaluate: vi.fn((script) => {
-                if (script.includes('findComposer')) return Promise.resolve({ ready: true, x: 12, y: 34 });
-                if (script.includes('sendBtnFound')) {
-                    expect(script).toContain('#composer-submit-button:not([disabled])');
-                    return Promise.resolve({ sendBtnFound: true });
-                }
-                if (script.includes('if (sendBtn) sendBtn.click')) {
-                    expect(script).toContain('#composer-submit-button:not([disabled])');
-                }
-                return Promise.resolve(undefined);
-            }),
-        };
-
-        await expect(sendChatGPTMessage(page, 'hello')).resolves.toBe(true);
+    it('scopes an explicit submit to the composer and retries only while absent', async () => {
+        const { clicked, page, document } = createSendDomPage(composerForm.replace('type="button" data-testid="send-button"', 'disabled type="submit" aria-label="送出"'));
+        page.wait.mockImplementation(async seconds => {
+            if (seconds === 0.5 && page.wait.mock.calls.length > 2) document.querySelector('button').disabled = false;
+        });
+        await expect(sendChatGPTMessage(page, 'first\nsecond')).resolves.toMatchObject({ conversationId: 'test-conv' });
+        expect(clicked).toEqual(['送出']);
     });
 
     it('keeps zh-CN aria and placeholder fallbacks without replacing English selectors', () => {
@@ -1008,8 +1511,120 @@ describe('chatgpt send selectors', () => {
         ]));
         expect(__test__.SEND_BUTTON_SELECTOR).toBe('button[data-testid="send-button"]:not([disabled])');
         expect(__test__.SEND_BUTTON_FALLBACK_SELECTORS).toContain('#composer-submit-button:not([disabled])');
-        expect(__test__.SEND_BUTTON_LABELS).toEqual(expect.arrayContaining(['Send prompt', 'Send message', 'Send', '发送', '发送消息', '发送提示']));
+        expect(__test__.SEND_BUTTON_LABELS).toEqual(expect.arrayContaining(['Send prompt', 'Send message', 'Send', '发送', '发送消息', '发送提示', 'Envoyer']));
         expect(__test__.CLOSE_SIDEBAR_LABELS).toEqual(expect.arrayContaining(['Close sidebar', '关闭边栏']));
+    });
+
+    function createSendDomPage(html) {
+        const dom = new JSDOM(html, { url: 'https://chatgpt.com/c/test-conv', runScripts: 'outside-only' });
+        dom.window.HTMLElement.prototype.scrollIntoView = () => { };
+        dom.window.document.execCommand = () => true;
+        for (const el of dom.window.document.querySelectorAll('div, button')) {
+            el.getBoundingClientRect = () => ({ width: 40, height: 40, left: 0, top: 0, right: 40, bottom: 40 });
+        }
+        const clicked = [];
+        let prompt;
+        dom.window.document.querySelectorAll('button').forEach((btn) => {
+            btn.addEventListener('click', (e) => {
+                e.preventDefault();
+                const message = dom.window.document.createElement('div');
+                message.setAttribute('data-message-author-role', 'user');
+                message.textContent = prompt || Array.from(dom.window.document.querySelectorAll('#prompt-textarea p'), p => p.lastChild.textContent.trim()).join('\n');
+                message.getBoundingClientRect = () => ({ width: 80, height: 24 });
+                dom.window.document.body.append(message);
+                clicked.push(btn.getAttribute('aria-label') || btn.getAttribute('data-testid'));
+            });
+        });
+        return {
+            clicked, document: dom.window.document,
+            page: {
+                wait: vi.fn().mockResolvedValue(undefined),
+                nativeClick: vi.fn().mockResolvedValue(undefined),
+                nativeType: vi.fn(async text => { prompt = text; dom.window.document.activeElement.textContent = text; }),
+                evaluate: vi.fn((script) => Promise.resolve(dom.window.eval(String(script)))),
+            },
+        };
+    }
+
+    const composerForm = '<form><div id="prompt-textarea" contenteditable="true" role="textbox"></div><button type="button" data-testid="send-button">Send</button></form>';
+
+    it.each(['nativeType', 'nativeClick'])('stops on interrupted %s without sending a second time', async phase => {
+        const { clicked, page } = createSendDomPage(composerForm);
+        const error = Object.assign(new Error('interrupted'), { code: 'command_result_unknown' });
+        page[phase].mockRejectedValueOnce(error);
+        await expect(sendChatGPTMessage(page, 'hello')).rejects.toBe(error);
+        expect(clicked).toEqual([]);
+    });
+
+    it('does not send after an acknowledged insertion with the wrong contents', async () => {
+        const { clicked, page } = createSendDomPage(composerForm);
+        page.nativeType.mockImplementationOnce(async () => {});
+        await expect(sendChatGPTMessage(page, 'hello')).resolves.toBe(false);
+        expect(clicked).toEqual([]);
+    });
+    it('checks rich text across paragraphs without treating an attachment chip as prompt text', async () => {
+        const { clicked, page, document } = createSendDomPage(composerForm);
+        page.nativeType.mockImplementationOnce(async () => {
+            document.activeElement.innerHTML = '<p><span contenteditable="false">file.pdf</span> first</p><p>second</p>';
+        });
+        await expect(sendChatGPTMessage(page, 'first\nsecond')).resolves.toMatchObject({ conversationId: 'test-conv' });
+        expect(clicked).toEqual(['send-button']);
+    });
+
+    it('does not use a Send feedback button to submit a prompt', async () => {
+        const { clicked, page } = createSendDomPage(composerForm.replace('data-testid="send-button">Send', 'aria-label="Send feedback">Send feedback'));
+        await expect(sendChatGPTMessage(page, 'hello')).resolves.toBe(false);
+        expect(clicked).toEqual([]);
+    });
+
+    it('rejects a typed message when the button label conflicts with its id', async () => {
+        const { clicked, page } = createSendDomPage(composerForm.replace('>Send<', ' aria-label="Stop generating">Stop<'));
+        await expect(sendChatGPTMessage(page, 'hello')).resolves.toBe(false);
+        expect(clicked).toEqual([]);
+    });
+
+    it('clicks French aria-label="Envoyer" button without data-testid/id in real JSDOM', async () => {
+        const { clicked, page } = createSendDomPage(`
+            <!doctype html>
+            <form data-chatgpt-composer>
+                <div id="prompt-textarea" class="ProseMirror" contenteditable="true" role="textbox"><p><br></p></div>
+                <button type="button" aria-label="Ajouter des fichiers et plus encore">+</button>
+                <button type="button" aria-label="Sélectionner le modèle ChatGPT">GPT</button>
+                <button type="button" aria-label="Dicter">Mic</button>
+                <button type="button" aria-label="Envoyer">Up</button>
+            </form>
+        `);
+
+        await expect(sendChatGPTMessage(page, 'Bonjour')).resolves.toMatchObject({ conversationId: 'test-conv' });
+        expect(clicked).toEqual(['Envoyer']);
+    });
+
+    it('falls back to unambiguous explicit button[type="submit"] inside composer form for any locale while excluding stop/voice controls', async () => {
+        const { clicked, page } = createSendDomPage(`
+            <!doctype html>
+            <form data-chatgpt-composer>
+                <div id="prompt-textarea" class="ProseMirror" contenteditable="true" role="textbox"><p><br></p></div>
+                <button type="button" aria-label="Прикрепить файл">+</button>
+                <button type="submit" data-testid="voice-button" aria-label="Voice">Mic</button>
+                <button type="submit" aria-label="Отправить">↑</button>
+            </form>
+        `);
+
+        await expect(sendChatGPTMessage(page, 'Привет')).resolves.toMatchObject({ conversationId: 'test-conv' });
+        expect(clicked).toEqual(['Отправить']);
+    });
+
+    it('does not treat a streaming stop button as the send button', async () => {
+        const { clicked, page } = createSendDomPage(`
+            <!doctype html>
+            <form data-chatgpt-composer>
+                <div id="prompt-textarea" class="ProseMirror" contenteditable="true" role="textbox"><p><br></p></div>
+                <button type="submit" data-testid="stop-button" aria-label="Arrêter la diffusion">Stop</button>
+            </form>
+        `);
+
+        await expect(sendChatGPTMessage(page, 'hello')).resolves.toBe(false);
+        expect(clicked).toEqual([]);
     });
 });
 
@@ -1134,6 +1749,62 @@ describe('chatgpt generated image detection', () => {
         ]);
     });
 
+    it('ignores user-uploaded previews labeled by the Chinese UI', async () => {
+        const page = createDomPage(`
+            <!doctype html>
+            <button aria-label="打开图片 1 / 2 用户上传的图片">
+              <img alt="" src="https://chatgpt.com/backend-api/files/reference">
+            </button>
+            <section data-testid="conversation-turn-2">
+              <h4>ChatGPT said:</h4>
+              <img alt="generated image" src="https://chatgpt.com/backend-api/generated/foo.webp">
+            </section>
+        `, (window) => {
+            for (const img of window.document.querySelectorAll('img')) {
+                Object.defineProperty(img, 'naturalWidth', { configurable: true, value: 512 });
+                Object.defineProperty(img, 'naturalHeight', { configurable: true, value: 512 });
+                img.getBoundingClientRect = () => ({ width: 512, height: 512 });
+            }
+        });
+
+        await expect(getChatGPTVisibleImageUrls(page)).resolves.toEqual([
+            'https://chatgpt.com/backend-api/generated/foo.webp',
+        ]);
+    });
+
+    it('ignores multiple upload-preview thumbnails via data-turn before their alt/aria-label metadata populate', async () => {
+        // Reproduces a real regression: uploading 2+ reference images made
+        // waitForChatGPTImages return the just-uploaded thumbnails instead of
+        // the actual generated image. Right after upload, a thumbnail's alt
+        // text and "Open image N of M: <name>" aria-label haven't populated
+        // yet, so the old alt/aria-label-only fallback couldn't tell them
+        // apart from a real result during that window. `data-turn` on the
+        // turn <section> is set immediately and must be checked first.
+        const page = createDomPage(`
+            <!doctype html>
+            <section data-testid="conversation-turn-1" data-turn="user">
+              <h4>You said:</h4>
+              <img alt="" src="https://chatgpt.com/backend-api/uploaded/ref-1.png">
+              <img alt="" src="https://chatgpt.com/backend-api/uploaded/ref-2.png">
+              <img alt="" src="https://chatgpt.com/backend-api/uploaded/ref-3.png">
+            </section>
+            <section data-testid="conversation-turn-2" data-turn="assistant">
+              <h4>ChatGPT said:</h4>
+              <img alt="Generated image: result" src="https://chatgpt.com/backend-api/generated/foo.webp">
+            </section>
+        `, (window) => {
+            for (const img of window.document.querySelectorAll('img')) {
+                Object.defineProperty(img, 'naturalWidth', { configurable: true, value: 512 });
+                Object.defineProperty(img, 'naturalHeight', { configurable: true, value: 512 });
+                img.getBoundingClientRect = () => ({ width: 512, height: 512 });
+            }
+        });
+
+        await expect(getChatGPTVisibleImageUrls(page)).resolves.toEqual([
+            'https://chatgpt.com/backend-api/generated/foo.webp',
+        ]);
+    });
+
     it('keeps assistant generated images even when they are inside an open-image button', async () => {
         const page = createDomPage(`
             <!doctype html>
@@ -1153,6 +1824,24 @@ describe('chatgpt generated image detection', () => {
         await expect(getChatGPTVisibleImageUrls(page)).resolves.toEqual([
             'https://chatgpt.com/backend-api/generated/foo.webp',
         ]);
+    });
+
+    it('recognizes the "Open image N of M: name" aria-label ChatGPT uses for multi-attachment uploads', async () => {
+        const page = createDomPage(`
+            <!doctype html>
+            <section data-testid="conversation-turn-1">
+              <button aria-label="Open image 1 of 3: reference.png">
+                <img alt="" src="https://chatgpt.com/backend-api/uploaded/reference.png">
+              </button>
+            </section>
+        `, (window) => {
+            const img = window.document.querySelector('img');
+            Object.defineProperty(img, 'naturalWidth', { configurable: true, value: 512 });
+            Object.defineProperty(img, 'naturalHeight', { configurable: true, value: 512 });
+            img.getBoundingClientRect = () => ({ width: 512, height: 512 });
+        });
+
+        await expect(getChatGPTVisibleImageUrls(page)).resolves.toEqual([]);
     });
 
     it('exports assets for generated CSS background images', async () => {
@@ -1181,6 +1870,23 @@ describe('chatgpt generated image detection', () => {
 });
 
 describe('chatgpt image upload helper', () => {
+    it('recognizes exact visible attachment labels inside the composer, not history or hidden chips', async () => {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-chatgpt-'));
+        tempDirs.push(dir);
+        const filePath = path.join(dir, 'cat.png');
+        fs.writeFileSync(filePath, 'fake-png');
+        for (const state of ['ready', 'hidden', 'wrong-name', 'history']) {
+            const dom = new JSDOM(`<main><section id="history"></section><form><div role="group" aria-label="${state === 'wrong-name' ? 'not-cat.png' : 'cat.png'}" style="${state === 'hidden' ? 'display:none' : ''}"></div><div id="prompt-textarea" contenteditable="true"></div></form></main>`, { url: 'https://chatgpt.com/new', runScripts: 'outside-only' });
+            const chip = dom.window.document.querySelector('[role="group"]');
+            chip.getBoundingClientRect = () => ({ width: 100, height: 30 });
+            if (state === 'history') dom.window.document.querySelector('#history').append(chip);
+            const page = { setFileInput: vi.fn(), wait: vi.fn(), sleep: vi.fn(), evaluate: vi.fn(script => dom.window.eval(script)) };
+            const result = await uploadChatGPTImages(page, [filePath]);
+            expect(result.ok, state).toBe(state === 'ready');
+            dom.window.close();
+        }
+    });
+
     it('validates local images without a browser page', async () => {
         const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-chatgpt-'));
         tempDirs.push(dir);
@@ -1203,6 +1909,7 @@ describe('chatgpt image upload helper', () => {
         const page = {
             setFileInput: vi.fn().mockResolvedValue(undefined),
             wait: vi.fn().mockResolvedValue(undefined),
+            sleep: vi.fn().mockResolvedValue(undefined),
             evaluate: vi.fn().mockResolvedValue(true),
         };
 
@@ -1254,6 +1961,7 @@ describe('chatgpt image upload helper', () => {
         const page = {
             setFileInput: vi.fn().mockRejectedValue(new Error('No element found')),
             wait: vi.fn().mockResolvedValue(undefined),
+            sleep: vi.fn().mockResolvedValue(undefined),
             evaluate: vi.fn((script) => {
                 if (String(script).includes('new DataTransfer()')) {
                     return Promise.resolve({ ok: true });
@@ -1262,6 +1970,7 @@ describe('chatgpt image upload helper', () => {
             }),
         };
 
+        page.evaluateOnce = page.evaluate;
         const result = await uploadChatGPTImages(page, [filePath]);
 
         expect(result).toEqual({ ok: true, files: [filePath] });
@@ -1289,6 +1998,7 @@ describe('chatgpt image upload helper', () => {
         const page = {
             setFileInput: vi.fn().mockResolvedValue(undefined),
             wait: vi.fn().mockResolvedValue(undefined),
+            sleep: vi.fn().mockResolvedValue(undefined),
             evaluate: vi.fn((script) => Promise.resolve(dom.window.eval(String(script)))),
         };
 
@@ -1319,6 +2029,7 @@ describe('chatgpt image upload helper', () => {
         const page = {
             setFileInput: vi.fn().mockResolvedValue(undefined),
             wait: vi.fn().mockResolvedValue(undefined),
+            sleep: vi.fn().mockResolvedValue(undefined),
             evaluate: vi.fn((script) => Promise.resolve(dom.window.eval(String(script)))),
         };
 
@@ -1414,10 +2125,6 @@ describe('chatgpt project file upload helper', () => {
         expect(__test__.mimeFromFilePath('/tmp/code.py')).toBe('text/x-python');
         expect(__test__.mimeFromFilePath('/tmp/image.png')).toBe('image/png');
         expect(__test__.mimeFromFilePath('/tmp/unknown.xyz')).toBe('application/octet-stream');
-    });
-
-    it('exposes PROJECT_LINK_SELECTOR for project link extraction', () => {
-        expect(__test__.PROJECT_LINK_SELECTOR).toBe('a[href*="/g/g-p-"]');
     });
 
     it('extracts visible project anchors from the sidebar without React Fiber internals', async () => {
@@ -1533,7 +2240,7 @@ describe('chatgpt project file upload helper', () => {
         expect(sourcesTab.dataset.clicked).toBe('true');
     });
 
-    it('projects file upload uses dialog file input selectors and waits for filename confirmation', async () => {
+    it.each(['No element found', 'Page.fileChooserOpened not received within 5s'])('project upload falls back on %s and waits for filename confirmation', async (message) => {
         const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-chatgpt-'));
         tempDirs.push(dir);
         const filePath = path.join(dir, 'report.pdf');
@@ -1543,7 +2250,7 @@ describe('chatgpt project file upload helper', () => {
             goto: vi.fn().mockResolvedValue(undefined),
             wait: vi.fn().mockResolvedValue(undefined),
             nativeType: vi.fn(),
-            setFileInput: vi.fn().mockRejectedValue(new Error('No element found')),
+            setFileInput: vi.fn().mockRejectedValue(new Error(message)),
             evaluate: vi.fn((script) => {
                 const s = String(script);
                 // getPageState returns a specific object
@@ -1648,5 +2355,78 @@ describe('chatgpt project file upload helper', () => {
             ok: false,
             reason: expect.stringContaining('project knowledge surface'),
         });
+    });
+});
+
+describe('chatgpt October 2026 redesign markup', () => {
+    it('keeps identical turns while deduplicating nested markup and reading the role suffix', async () => {
+        const page = createDomEvaluatePage([0, 1].map(index => `
+            <article data-testid="conversation-turn-${index}" data-chatgpt-search-unit-key="assistant-topic-${index}:user">
+                <div data-message-author-role="user"><div class="markdown">Again</div></div>
+            </article>
+            <article data-chatgpt-search-unit-key="turn-${index}:assistant">
+                <div data-message-author-role="assistant"><div class="markdown">Same answer</div></div>
+            </article>
+        `).join(''));
+        for (const node of page.dom.window.document.querySelectorAll('*')) {
+            node.getBoundingClientRect = () => ({ width: 120, height: 36 });
+        }
+        try {
+            const rows = await getVisibleMessages(page, { textOnly: true });
+            expect(rows.map(row => [row.Role, row.Text])).toEqual([
+                ['User', 'Again'], ['Assistant', 'Same answer'],
+                ['User', 'Again'], ['Assistant', 'Same answer'],
+            ]);
+        } finally { page.dom.window.close(); }
+    });
+
+    it('reads search-unit turns and strips tool chips from the user prompt', async () => {
+        const page = createDomEvaluatePage(`
+            <div data-chatgpt-search-unit-key="fallback-turn-0:0:user">
+              <div data-user-message-bubble="true">
+                <div data-search-result-target="">
+                  <p><span data-prompt-link-href="chatgpt-system-hint://search" data-prompt-link-label="Web search">Web search</span>find the release date</p>
+                </div>
+                <button aria-label="Copy message">copy</button>
+              </div>
+            </div>
+            <div data-chatgpt-search-unit-key="fallback-turn-0:2:assistant">
+              <h4 data-conversation-role="assistant">ChatGPT said:</h4>
+              <div data-markdown-copy="contents"><p>It shipped on 6 May 2025.</p></div>
+            </div>
+        `);
+        for (const node of page.dom.window.document.querySelectorAll('*')) {
+            node.getBoundingClientRect = () => ({ width: 120, height: 36 });
+        }
+
+        await expect(getVisibleMessages(page, { textOnly: true })).resolves.toEqual([
+            { Index: 1, Role: 'User', Text: 'find the release date', Html: '' },
+            { Index: 2, Role: 'Assistant', Text: 'It shipped on 6 May 2025.', Html: '' },
+        ]);
+    });
+
+    it('reads Deep Research sources from report_message citations', () => {
+        const payload = makeDeepResearchPayload();
+        const state = JSON.parse(payload.mapping.report_node.message.metadata.chatgpt_sdk.widget_state);
+        state.report_message.metadata = {
+            citations: [{ metadata: { title: 'Cited E', url: 'https://example.com/e#:~:text=quote' } }],
+        };
+        payload.mapping.report_node.message.metadata.chatgpt_sdk.widget_state = JSON.stringify(state);
+
+        const result = __test__.extractDeepResearchFromConversationPayload(payload);
+
+        expect(result.sources).toEqual([{ title: 'Cited E', url: 'https://example.com/e' }]);
+    });
+
+    it('ignores conversation sub-resource responses in network capture', () => {
+        const result = __test__.extractDeepResearchFromNetworkEntries([
+            { url: 'https://chatgpt.com/backend-api/conversation/requested123/stream_status', responsePreview: '{"status":"done"}' },
+            {
+                url: 'https://chatgpt.com/backend-api/conversation/requested123',
+                responsePreview: JSON.stringify(makeDeepResearchPayload(makeDeepResearchReport(), { conversationId: 'requested123' })),
+            },
+        ], { expectedConversationId: 'requested123' });
+
+        expect(result.status).toBe('completed');
     });
 });

@@ -46,6 +46,13 @@ describe('classifyBrowserError', () => {
     expect(advice.delayMs).toBe(200);
   });
 
+  it.each(['command_result_unknown', 'javascript_dialog_open', 'evaluation_failed', 'new_remote_code'])(
+    'treats %s as authoritative even when the text looks transient', code => {
+      const error = Object.assign(new Error('attach failed: Inspected target navigated or closed'), { code });
+      expect(isTransientBrowserError(error)).toBe(false);
+    },
+  );
+
   it('returns non-retryable for unrelated errors', () => {
     for (const msg of ['Permission denied', 'malformed exec payload', 'SyntaxError']) {
       const advice = classifyBrowserError(new Error(msg));

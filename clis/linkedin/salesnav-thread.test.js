@@ -1,5 +1,6 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { ArgumentError, CommandExecutionError } from '@jackwener/opencli/errors';
+import { getRegistry } from '@jackwener/opencli/registry';
 import './salesnav-thread.js';
 
 const {
@@ -75,5 +76,45 @@ describe('linkedin salesnav-thread command', () => {
     expect(threadMatchesInput(row, ['recipient_urn', 'urn:li:fs_salesProfile:(P1,NAME_SEARCH,T1)'])).toBe(true);
     expect(threadMatchesInput(row, ['name', 'rachael stolberg'])).toBe(true);
     expect(salesnavThreadUrl('2-thread')).toBe('https://www.linkedin.com/sales/inbox/2-thread');
+  });
+});
+
+describe('Sales Navigator thread lookup', () => {
+  const run = (page, input) => getRegistry().get('linkedin/salesnav-thread').func(page, { 'thread-or-recipient': input });
+  function fixture(ids, responseId = '2-first') {
+    return {
+      goto: vi.fn(), wait: vi.fn(),
+      getCookies: vi.fn().mockResolvedValue([{ name: 'JSESSIONID', value: '"ajax:fixture"' }]),
+      evaluate: vi.fn().mockResolvedValueOnce({ json: { elements: ids.map(id => ({
+        id, participantsResolutionResults: { lead: { fullName: 'Sam Lee', degree: 1 } },
+      })) } }).mockResolvedValueOnce({ json: { id: responseId, totalMessageCount: 1, messages: [{ id: 'm1', body: 'hello' }] } }),
+    };
+  }
+
+  it('resolves and reads a unique recipient with one cookie lookup', async () => {
+    const page = fixture(['2-first']);
+    await expect(run(page, 'Sam Lee')).resolves.toMatchObject([{ thread_id: '2-first', message_id: 'm1' }]);
+    expect(page.getCookies).toHaveBeenCalledTimes(1);
+  });
+
+  it('requires an explicit thread when two conversations match a recipient', async () => {
+    const page = fixture(['2-first', '2-second']);
+    await expect(run(page, 'Sam Lee')).rejects.toThrow(ArgumentError);
+    expect(page.evaluate).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not treat a match on a truncated inbox scan as unique', async () => {
+    const page = fixture([]);
+    page.evaluate.mockReset().mockResolvedValue({ json: { elements: [{
+      id: '2-first', participantsResolutionResults: { lead: { fullName: 'Sam Lee' } }, nextPageStartsAt: 1000,
+    }] } });
+    const cmd = getRegistry().get('linkedin/salesnav-thread');
+    await expect(cmd.func(page, { 'thread-or-recipient': 'Sam Lee', 'max-pages': 1 })).rejects.toThrow(CommandExecutionError);
+    expect(page.evaluate).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects a response belonging to another thread', async () => {
+    const page = fixture(['2-first'], '2-other');
+    await expect(run(page, 'Sam Lee')).rejects.toThrow(CommandExecutionError);
   });
 });

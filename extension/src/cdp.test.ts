@@ -51,6 +51,32 @@ describe('cdp attach recovery', () => {
     vi.unstubAllGlobals();
   });
 
+  it.each([{ discarded: true }, { status: 'unloaded' }])('stops on a sleeping target %o without changing browser policy or reloading', async state => {
+    const { chrome, debuggerApi } = createChromeMock();
+    const update = vi.fn(), reload = vi.fn();
+    Object.assign(chrome.tabs, { update, reload });
+    const tab = await chrome.tabs.get(1);
+    chrome.tabs.get.mockResolvedValue({ ...tab, ...state });
+    vi.stubGlobal('chrome', chrome);
+    const { ensureAttached } = await import('./cdp');
+    await expect(ensureAttached(1)).rejects.toMatchObject({ code: 'tab_discarded' });
+    expect(debuggerApi.attach).not.toHaveBeenCalled();
+    expect(update).not.toHaveBeenCalled();
+    expect(reload).not.toHaveBeenCalled();
+    chrome.tabs.get.mockResolvedValue(tab);
+    await ensureAttached(1);
+    expect(debuggerApi.attach).toHaveBeenCalledTimes(1);
+  });
+
+  it('reports a restricted attachment without retrying it or guessing which extension was responsible', async () => {
+    const { chrome, debuggerApi } = createChromeMock();
+    debuggerApi.attach.mockRejectedValue(new Error('Cannot access a chrome-extension:// URL of different extension.'));
+    vi.stubGlobal('chrome', chrome);
+    const { ensureAttached } = await import('./cdp');
+    await expect(ensureAttached(1)).rejects.toMatchObject({ code: 'attach_restricted', hint: expect.stringContaining('tab') });
+    expect(debuggerApi.attach).toHaveBeenCalledTimes(1);
+  });
+
   it('does not mutate the DOM before a successful attach', async () => {
     const { chrome, debuggerApi, scripting } = createChromeMock();
     vi.stubGlobal('chrome', chrome);
@@ -476,11 +502,11 @@ describe('cdp network capture correctness', () => {
   });
 
   function createNetworkMock() {
-    const onEventListeners = [];
+    const onEventListeners: Array<(source: chrome.debugger.Debuggee, method: string, params: Record<string, unknown>) => void | Promise<void>> = [];
     const debuggerApi = {
       attach: vi.fn(async () => {}),
       detach: vi.fn(async () => {}),
-      sendCommand: vi.fn(async (_target, method, params) => {
+      sendCommand: vi.fn(async (_target: unknown, method: string, params?: { expression?: string }): Promise<unknown> => {
         if (method === 'Runtime.evaluate' && params?.expression === '1') return { result: { value: '1' } };
         if (method === 'Network.getRequestPostData') return {}; // no override; use inline postData
         return {};
@@ -493,7 +519,7 @@ describe('cdp network capture correctness', () => {
       onRemoved: { addListener: vi.fn() },
       onUpdated: { addListener: vi.fn() },
     };
-    const fire = async (method, params) => {
+    const fire = async (method: string, params: Record<string, unknown>) => {
       for (const fn of onEventListeners) await fn({ tabId: 1 }, method, params);
     };
     return {
@@ -528,8 +554,46 @@ describe('cdp network capture correctness', () => {
     expect(entries[0].requestBodyKind).toBe('string');
   });
 
-  it('does not create an orphan entry from a response after the request was drained', async () => {
+  it('keeps default drain behavior and does not resurrect a late response', async () => {
     const mock = createNetworkMock();
+    vi.stubGlobal('chrome', mock.chrome);
+    const mod = await import('./cdp');
+    mod.registerListeners();
+    await mod.startNetworkCapture(1, 'api.example');
+    await mock.fire('Network.requestWillBeSent', { requestId: 'drain', request: { url: 'https://api.example/x', method: 'GET' } });
+    expect(await mod.readNetworkCapture(1)).toHaveLength(1);
+    await mock.fire('Network.responseReceived', { requestId: 'drain', response: { status: 200 } });
+    await mock.fire('Network.loadingFinished', { requestId: 'drain' });
+    expect(await mod.readNetworkCapture(1, true)).toEqual([]);
+  });
+
+  it('reindexes pending requests after failed captures are drained', async () => {
+    const mock = createNetworkMock();
+    mock.chrome.debugger.sendCommand = vi.fn(async (_target: unknown, method: string) =>
+      method === 'Network.getResponseBody' ? { body: 'body' } : {});
+    vi.stubGlobal('chrome', mock.chrome);
+    const mod = await import('./cdp');
+    mod.registerListeners();
+    await mod.startNetworkCapture(1, 'api.example');
+    for (const requestId of ['done', 'pending']) {
+      await mock.fire('Network.requestWillBeSent', { requestId, request: { url: 'https://api.example/' + requestId, method: 'GET' } });
+    }
+    await mock.fire('Network.loadingFailed', { requestId: 'done' });
+    expect(await mod.readNetworkCapture(1, true)).toHaveLength(2);
+    await mock.fire('Network.responseReceived', { requestId: 'pending', response: { status: 201 } });
+    await mock.fire('Network.loadingFinished', { requestId: 'pending' });
+    expect(await mod.readNetworkCapture(1, true)).toEqual([
+      expect.objectContaining({ requestId: 'pending', responseStatus: 201, responsePreview: 'body', captureComplete: true }),
+    ]);
+    expect(await mod.readNetworkCapture(1, true)).toEqual([]);
+  });
+
+  it('retains an in-flight entry until its response body is captured', async () => {
+    const mock = createNetworkMock();
+    let releaseBody!: (value: unknown) => void;
+    const body = new Promise(resolve => { releaseBody = resolve; });
+    mock.chrome.debugger.sendCommand = vi.fn(async (_target: unknown, method: string) =>
+      method === 'Network.getResponseBody' ? body : {});
     vi.stubGlobal('chrome', mock.chrome);
     const mod = await import('./cdp');
     mod.registerListeners();
@@ -539,17 +603,59 @@ describe('cdp network capture correctness', () => {
       requestId: 'r2',
       request: { url: 'https://api.example/x', method: 'GET' },
     });
-    // Read drains entries + clears requestToIndex while the request is in flight.
-    const first = await mod.readNetworkCapture(1);
+    const first = await mod.readNetworkCapture(1, true);
     expect(first).toHaveLength(1);
+    expect(first[0].captureComplete).not.toBe(true);
 
-    // Late response for the drained request must not resurrect a half-entry.
     await mock.fire('Network.responseReceived', {
       requestId: 'r2',
       response: { url: 'https://api.example/x', status: 200, mimeType: 'text/html' },
     });
-    const second = await mod.readNetworkCapture(1);
-    expect(second).toEqual([]);
+    const finishing = mock.fire('Network.loadingFinished', { requestId: 'r2' });
+    const second = await mod.readNetworkCapture(1, true);
+    expect(second[0].responseStatus).toBe(200);
+    expect(second[0].responsePreview).toBeUndefined();
+    releaseBody({ body: '{"ok":true}', base64Encoded: false });
+    await finishing;
+    const completed = await mod.readNetworkCapture(1, true);
+    expect(completed).toHaveLength(1);
+    expect(completed[0].responsePreview).toBe('{"ok":true}');
+    expect(completed[0].captureComplete).toBe(true);
+    expect(completed[0].requestId).toBe('r2');
+    expect(await mod.readNetworkCapture(1, true)).toEqual([]);
+  });
+
+  it('does not drain a response before delayed request post data arrives', async () => {
+    const mock = createNetworkMock();
+    let releasePostData!: (value: unknown) => void;
+    const postData = new Promise(resolve => { releasePostData = resolve; });
+    mock.chrome.debugger.sendCommand = vi.fn(async (_target: unknown, method: string) => {
+      if (method === 'Network.getRequestPostData') return postData;
+      if (method === 'Network.getResponseBody') return { body: '{"clips":[]}', base64Encoded: false };
+      return {};
+    });
+    vi.stubGlobal('chrome', mock.chrome);
+    const mod = await import('./cdp');
+    mod.registerListeners();
+    await mod.startNetworkCapture(1, 'api.example');
+    const requesting = mock.fire('Network.requestWillBeSent', {
+      requestId: 'r3',
+      request: { url: 'https://api.example/generate', method: 'POST', hasPostData: true },
+    });
+    await mock.fire('Network.responseReceived', {
+      requestId: 'r3', response: { url: 'https://api.example/generate', status: 200 },
+    });
+    await mock.fire('Network.loadingFinished', { requestId: 'r3' });
+    const early = await mod.readNetworkCapture(1, true);
+    expect(early[0].responsePreview).toBe('{"clips":[]}');
+    expect(early[0].requestBodyPreview).toBe('');
+    expect(early[0].captureComplete).not.toBe(true);
+    releasePostData({ postData: '{"prompt":"test"}' });
+    await requesting;
+    const completed = await mod.readNetworkCapture(1, true);
+    expect(completed[0].requestBodyPreview).toBe('{"prompt":"test"}');
+    expect(completed[0].captureComplete).toBe(true);
+    expect(await mod.readNetworkCapture(1, true)).toEqual([]);
   });
 });
 
@@ -563,7 +669,7 @@ describe('cdp evaluateInFrame stale context fallback', () => {
   });
 
   it('falls back to the frame target when the cached context id went stale', async () => {
-    const debuggerEventListeners = [];
+    const debuggerEventListeners: Array<(source: chrome.debugger.Debuggee, method: string, params: Record<string, unknown>) => void> = [];
     const debuggerApi = {
       attach: vi.fn(async () => {}),
       detach: vi.fn(async () => {}),
@@ -606,5 +712,98 @@ describe('cdp evaluateInFrame stale context fallback', () => {
 
     expect(result).toBe('frame-ok');
     expect(debuggerApi.attach).toHaveBeenCalledWith({ targetId: 'stale-frame' }, '1.3');
+  });
+});
+
+describe('cdp command deadline', () => {
+  beforeEach(() => {
+    vi.resetModules();
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  });
+
+  function createHangingChromeMock() {
+    const { chrome, debuggerApi } = createChromeMock();
+    // A page-blocking native dialog (alert/confirm) makes Runtime.evaluate
+    // never resolve; every other command still works.
+    debuggerApi.sendCommand = vi.fn((_target: unknown, method: string) => {
+      if (method === 'Runtime.evaluate') return new Promise<never>(() => {});
+      return Promise.resolve({});
+    }) as typeof debuggerApi.sendCommand;
+    return { chrome, debuggerApi };
+  }
+
+  it('evaluate rejects instead of hanging forever when Runtime.evaluate never resolves', async () => {
+    vi.useFakeTimers();
+    const { chrome } = createHangingChromeMock();
+    vi.stubGlobal('chrome', chrome);
+
+    const mod = await import('./cdp');
+    const pending = mod.evaluate(1, 'alert("blocked")');
+    const assertion = expect(pending).rejects.toThrow(/timed out after 60s/);
+    await vi.advanceTimersByTimeAsync(60_000);
+    await assertion;
+  });
+
+  it('evaluate honors a caller-supplied deadline from the command timeout', async () => {
+    vi.useFakeTimers();
+    const { chrome } = createHangingChromeMock();
+    vi.stubGlobal('chrome', chrome);
+
+    const mod = await import('./cdp');
+    const pending = mod.evaluate(1, 'alert("blocked")', false, 10_000);
+    const assertion = expect(pending).rejects.toThrow(/timed out after 10s/);
+    await vi.advanceTimersByTimeAsync(10_000);
+    await assertion;
+  });
+});
+
+describe('frame dispatch boundaries', () => {
+  beforeEach(() => vi.resetModules());
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it('does not evaluate again when a running frame context is destroyed', async () => {
+    const { chrome, debuggerApi, debuggerEventListeners } = createChromeMock();
+    const evaluations = vi.fn();
+    debuggerApi.sendCommand = vi.fn(async (_target: unknown, method: string, params?: any) => {
+      if (method === 'Target.getTargets') return { targetInfos: [{ targetId: 'checkout', type: 'iframe' }] };
+      if (method === 'Runtime.evaluate' && params?.expression === 'submit()') {
+        evaluations();
+        if (params.contextId) throw new Error('Execution context was destroyed.');
+      }
+      return { result: { value: 'ok' } };
+    });
+    vi.stubGlobal('chrome', chrome);
+    const mod = await import('./cdp');
+    mod.registerFrameTracking();
+    for (const listener of debuggerEventListeners) {
+      listener({ tabId: 1 }, 'Runtime.executionContextCreated',
+        { context: { id: 22, auxData: { frameId: 'checkout', isDefault: true } } });
+    }
+    await expect(mod.evaluateInFrame(1, 'submit()', 'checkout')).rejects.toMatchObject({ code: 'command_result_unknown' });
+    expect(evaluations).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not dispatch after frame resolution consumed the command budget', async () => {
+    vi.useFakeTimers();
+    const { chrome, debuggerApi } = createChromeMock();
+    debuggerApi.sendCommand = vi.fn(async (_target: unknown, method: string) => {
+      if (method === 'Target.getTargets') {
+        vi.setSystemTime(Date.now() + 1000);
+        return { targetInfos: [{ targetId: 'checkout', type: 'iframe' }] };
+      }
+      return { result: { value: 'ok' } };
+    });
+    vi.stubGlobal('chrome', chrome);
+    const mod = await import('./cdp');
+    await expect(mod.evaluateInFrame(1, 'submit()', 'checkout', false, 500)).rejects.toMatchObject({ code: 'command_expired' });
+    expect(debuggerApi.sendCommand).not.toHaveBeenCalledWith(expect.anything(), 'Runtime.evaluate',
+      expect.objectContaining({ expression: 'submit()' }));
   });
 });

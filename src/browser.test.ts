@@ -1,6 +1,5 @@
 import { afterEach, describe, it, expect, vi } from 'vitest';
-import { BrowserBridge, generateStealthJs } from './browser/index.js';
-import { extractTabEntries, diffTabIndexes, appendLimited } from './browser/tabs.js';
+import { BrowserBridge } from './browser/index.js';
 import { withTimeoutMs } from './runtime.js';
 import { __test__ as cdpTest } from './browser/cdp.js';
 import { classifyBrowserError } from './browser/errors.js';
@@ -9,47 +8,10 @@ import * as daemonLifecycle from './browser/daemon-lifecycle.js';
 
 afterEach(() => {
   vi.restoreAllMocks();
+  vi.unstubAllEnvs();
 });
 
 describe('browser helpers', () => {
-  it('extracts tab entries from string snapshots', () => {
-    const entries = extractTabEntries('Tab 0 https://example.com\nTab 1 Chrome Extension');
-
-    expect(entries).toEqual([
-      { index: 0, identity: 'https://example.com' },
-      { index: 1, identity: 'Chrome Extension' },
-    ]);
-  });
-
-  it('extracts tab entries from MCP markdown format', () => {
-    const entries = extractTabEntries(
-      '- 0: (current) [Playwright MCP extension](chrome-extension://abc/connect.html)\n- 1: [知乎 - 首页](https://www.zhihu.com/)'
-    );
-
-    expect(entries).toEqual([
-      { index: 0, identity: '(current) [Playwright MCP extension](chrome-extension://abc/connect.html)' },
-      { index: 1, identity: '[知乎 - 首页](https://www.zhihu.com/)' },
-    ]);
-  });
-
-  it('closes only tabs that were opened during the session', () => {
-    const tabsToClose = diffTabIndexes(
-      ['https://example.com', 'Chrome Extension'],
-      [
-        { index: 0, identity: 'https://example.com' },
-        { index: 1, identity: 'Chrome Extension' },
-        { index: 2, identity: 'https://target.example/page' },
-        { index: 3, identity: 'chrome-extension://bridge' },
-      ],
-    );
-
-    expect(tabsToClose).toEqual([3, 2]);
-  });
-
-  it('keeps only the tail of stderr buffers', () => {
-    expect(appendLimited('12345', '67890', 8)).toBe('34567890');
-  });
-
   it('times out slow promises', async () => {
     await expect(withTimeoutMs(new Promise(() => {}), 10, 'timeout')).rejects.toThrow('timeout');
   });
@@ -70,7 +32,7 @@ describe('browser helpers', () => {
     expect(classifyBrowserError(new Error('Permission denied')).kind).toBe('non-retryable');
   });
 
-  it('prefers the real Electron app target over DevTools and blank pages', () => {
+  it('prefers the browser page target over DevTools and blank pages', () => {
     const target = cdpTest.selectCDPTarget([
       {
         type: 'page',
@@ -85,8 +47,8 @@ describe('browser helpers', () => {
         webSocketDebuggerUrl: 'ws://127.0.0.1:9224/blank',
       },
       {
-        type: 'app',
-        title: 'Antigravity',
+        type: 'page',
+        title: 'Example',
         url: 'http://localhost:3000/',
         webSocketDebuggerUrl: 'ws://127.0.0.1:9224/app',
       },
@@ -95,26 +57,60 @@ describe('browser helpers', () => {
     expect(target?.webSocketDebuggerUrl).toBe('ws://127.0.0.1:9224/app');
   });
 
+  it.each(['page', 'other'])('excludes Chrome toolbar targets reported as %s', (type) => {
+    vi.stubEnv('OPENCLI_CDP_TARGET', 'toolbar');
+    const toolbar = {
+      type,
+      title: 'Toolbar',
+      url: 'chrome://webui-toolbar.top-chrome/',
+      webSocketDebuggerUrl: 'ws://127.0.0.1:9222/toolbar',
+    };
+    const blank = { type: 'page', url: 'about:blank', webSocketDebuggerUrl: 'ws://127.0.0.1:9222/blank' };
+    expect(cdpTest.selectCDPTarget([toolbar, blank])).toBe(blank);
+    expect(cdpTest.selectCDPTarget([toolbar])).toBeUndefined();
+    expect(cdpTest.selectCDPTarget([{ ...toolbar, url: 'chrome-untrusted://side-panel.top-chrome/' }, blank])).toBe(blank);
+  });
+
   it('honors OPENCLI_CDP_TARGET when multiple inspectable targets exist', () => {
-    vi.stubEnv('OPENCLI_CDP_TARGET', 'codex');
+    vi.stubEnv('OPENCLI_CDP_TARGET', 'docs');
 
     const target = cdpTest.selectCDPTarget([
       {
-        type: 'app',
-        title: 'Cursor',
-        url: 'http://localhost:3000/cursor',
-        webSocketDebuggerUrl: 'ws://127.0.0.1:9226/cursor',
+        type: 'page',
+        title: 'Example',
+        url: 'http://localhost:3000/example',
+        webSocketDebuggerUrl: 'ws://127.0.0.1:9226/example',
       },
       {
-        type: 'app',
-        title: 'OpenAI Codex',
-        url: 'http://localhost:3000/codex',
-        webSocketDebuggerUrl: 'ws://127.0.0.1:9226/codex',
+        type: 'page',
+        title: 'Documentation',
+        url: 'http://localhost:3000/docs',
+        webSocketDebuggerUrl: 'ws://127.0.0.1:9226/docs',
       },
     ]);
 
-    expect(target?.webSocketDebuggerUrl).toBe('ws://127.0.0.1:9226/codex');
+    expect(target?.webSocketDebuggerUrl).toBe('ws://127.0.0.1:9226/docs');
   });
+
+  it('leaves http tabs in document order when one carries a query string', () => {
+    const target = cdpTest.selectCDPTarget([
+      {
+        type: 'page',
+        title: 'Example',
+        url: 'https://example.com/app?q=1',
+        webSocketDebuggerUrl: 'ws://127.0.0.1:9222/query',
+      },
+      {
+        type: 'page',
+        title: 'Example',
+        url: 'https://example.com/app',
+        webSocketDebuggerUrl: 'ws://127.0.0.1:9222/plain',
+      },
+    ]);
+
+    expect(target?.webSocketDebuggerUrl).toBe('ws://127.0.0.1:9222/query');
+  });
+
 });
 
 describe('BrowserBridge state', () => {
@@ -168,6 +164,31 @@ describe('BrowserBridge state', () => {
     const bridge = new BrowserBridge();
 
     await expect(bridge.connect({ timeout: 0.1 })).rejects.toThrow('Browser Bridge extension not connected');
+  });
+
+  it('threads preferredContextId into every readiness health read', async () => {
+    const { PKG_VERSION } = await import('./version.js');
+    const spy = vi.spyOn(daemonTransport, 'getDaemonHealth').mockResolvedValue({
+      state: 'no-extension',
+      status: {
+        ok: true,
+        pid: 999999,
+        uptime: 0,
+        daemonVersion: PKG_VERSION,
+        extensionConnected: false,
+        pending: 0,
+        memoryMB: 0,
+        port: 0,
+      },
+    });
+
+    const bridge = new BrowserBridge();
+
+    await expect(bridge.connect({ timeout: 0.1, preferredContextId: 'zvypsyje' })).rejects.toThrow('Browser Bridge extension not connected');
+    expect(spy.mock.calls.length).toBeGreaterThan(1);
+    for (const call of spy.mock.calls) {
+      expect(call[0]).toMatchObject({ preferredContextId: 'zvypsyje' });
+    }
   });
 
   it('attempts stale daemon replacement when daemonVersion is missing', async () => {
@@ -237,6 +258,31 @@ describe('BrowserBridge state', () => {
     await expect(bridge.connect({ timeout: 0.1 })).rejects.toThrow('Stale daemon could not be replaced');
   });
 
+  it('keeps a daemon owned by a newer CLI instead of replacing it (#2761)', async () => {
+    vi.spyOn(daemonTransport, 'getDaemonHealth').mockResolvedValue({
+      state: 'ready',
+      status: {
+        ok: true,
+        pid: 999999,
+        uptime: 0,
+        daemonVersion: '999.0.0',
+        extensionConnected: true,
+        pending: 0,
+        memoryMB: 0,
+        port: 0,
+      },
+    });
+    const shutdown = vi.spyOn(daemonLifecycle.daemonLifecycleHooks, 'requestDaemonShutdown').mockResolvedValue(true);
+    const spawn = vi.spyOn(daemonLifecycle.daemonLifecycleHooks, 'spawnDaemonProcess');
+    const killSpy = vi.spyOn(process, 'kill').mockImplementation(() => true);
+
+    await expect(daemonLifecycle.ensureBrowserBridgeReady({ timeoutSeconds: 0.1, verbose: false }))
+      .resolves.toMatchObject({ state: 'ready' });
+    expect(shutdown).not.toHaveBeenCalled();
+    expect(spawn).not.toHaveBeenCalled();
+    expect(killSpy).not.toHaveBeenCalled();
+  });
+
   it('falls back to SIGKILL when stale daemon refuses graceful shutdown', async () => {
     vi.spyOn(daemonTransport, 'getDaemonHealth').mockResolvedValue({
       state: 'no-extension',
@@ -291,55 +337,5 @@ describe('BrowserBridge state', () => {
     const bridge = new BrowserBridge();
 
     await expect(bridge.connect({ timeout: 0.1 })).rejects.toThrow('Stale daemon could not be replaced');
-  });
-});
-
-describe('stealth anti-detection', () => {
-  it('generates non-empty JS string', () => {
-    const js = generateStealthJs();
-    expect(typeof js).toBe('string');
-    expect(js.length).toBeGreaterThan(100);
-  });
-
-  it('contains all 7 anti-detection patches', () => {
-    const js = generateStealthJs();
-    // 1. webdriver
-    expect(js).toContain('navigator');
-    expect(js).toContain('webdriver');
-    // 2. chrome stub
-    expect(js).toContain('window.chrome');
-    // 3. plugins
-    expect(js).toContain('plugins');
-    expect(js).toContain('PDF Viewer');
-    // 4. languages
-    expect(js).toContain('languages');
-    // 5. permissions
-    expect(js).toContain('Permissions');
-    expect(js).toContain('notifications');
-    // 6. automation artifacts (dynamic cdc_ scan)
-    expect(js).toContain('__playwright');
-    expect(js).toContain('__puppeteer');
-    expect(js).toContain('getOwnPropertyNames');
-    expect(js).toContain('cdc_');
-    // 7. CDP stack trace cleanup
-    expect(js).toContain('Error.prototype');
-    expect(js).toContain('puppeteer_evaluation_script');
-    expect(js).toContain('getOwnPropertyDescriptor');
-  });
-
-  it('includes guard flag to prevent double-injection', () => {
-    const js = generateStealthJs();
-    // Guard uses a non-enumerable property on a built-in prototype
-    expect(js).toContain("EventTarget.prototype");
-    // Guard should check early and return 'skipped'
-    expect(js).toContain("return 'skipped'");
-    // Normal path returns 'applied'
-    expect(js).toContain("return 'applied'");
-  });
-
-  it('generates syntactically valid JS', () => {
-    const js = generateStealthJs();
-    // Should not throw when parsed
-    expect(() => new Function(js)).not.toThrow();
   });
 });
