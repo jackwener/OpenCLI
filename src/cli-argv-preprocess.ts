@@ -1,22 +1,13 @@
-/** Escape leading-dash adapter positional arguments. */
-import { RESERVED_ARG_SHORTS, resolveArgShort } from './arg-short.js';
-/**
- * Minimal manifest shape consumed by escapeLeadingDashPositional. Imported
- * lazily by main.ts so this module stays dependency-free.
- */
-export interface DashPositionalManifestEntry {
-  site: string;
-  name: string;
-  args?: Array<{ name: string; short?: string; positional?: boolean; required?: boolean; valueRequired?: boolean; default?: unknown }>;
-  browser?: boolean;
-}
+import type { CliCommand } from './registry.js';
+
+type CommandOptions = Pick<CliCommand, 'args'> & { browser?: boolean };
 
 const ROOT_VALUE_FLAGS: ReadonlySet<string> = new Set(['--profile']);
 
 type OptionValueMode = 'none' | 'required' | 'optional';
 type OptionParse = { values: string[]; nextIndex: number };
 
-function knownCommandOptions(cmd: DashPositionalManifestEntry): Map<string, OptionValueMode> {
+function knownCommandOptions(cmd: CommandOptions): Map<string, OptionValueMode> {
   const options = new Map<string, OptionValueMode>([
     ['-h', 'none'],
     ['--help', 'none'],
@@ -31,19 +22,13 @@ function knownCommandOptions(cmd: DashPositionalManifestEntry): Map<string, Opti
     options.set('--site-session', 'required');
     options.set('--keep-tab', 'required');
   }
-  // Seed with the reserved shorts (-f/-v/-h above) so an arg's `short` resolves
-  // identically to commanderAdapter — otherwise the pre-processor would treat a
-  // short it doesn't recognize as a dash-leading positional and never hand it to
-  // Commander.
-  const usedShorts = new Set(RESERVED_ARG_SHORTS);
   for (const arg of cmd.args ?? []) {
     if (arg.positional) continue;
     // Keep in sync with commanderAdapter.ts:
     // required/valueRequired -> `<value>`; otherwise -> `[value]`.
     const mode: OptionValueMode = arg.required || arg.valueRequired ? 'required' : 'optional';
     options.set(`--${arg.name}`, mode);
-    const short = resolveArgShort(arg.short, usedShorts);
-    if (short) options.set(`-${short}`, mode);
+    if (arg.short) options.set(`-${arg.short}`, mode);
   }
   return options;
 }
@@ -89,14 +74,9 @@ function consumeKnownOption(argv: readonly string[], index: number, options: Rea
  */
 export function escapeLeadingDashPositional(
   argv: readonly string[],
-  manifest: readonly DashPositionalManifestEntry[],
+  commands: ReadonlyMap<string, CommandOptions>,
 ): string[] {
   const result = [...argv];
-  const requiredFirstPositional = new Map<string, DashPositionalManifestEntry>();
-  for (const cmd of manifest) {
-    const first = cmd.args?.find((a) => a.positional);
-    if (first?.required) requiredFirstPositional.set(cmd.site + '/' + cmd.name, cmd);
-  }
   let i = 0;
   while (i < result.length) {
     const tok = result[i];
@@ -109,8 +89,8 @@ export function escapeLeadingDashPositional(
   const cmd = result[i + 1];
   const positionalIdx = i + 2;
   if (!site || !cmd || positionalIdx >= result.length) return result;
-  const entry = requiredFirstPositional.get(site + '/' + cmd);
-  if (!entry) return result;
+  const entry = commands.get(site + '/' + cmd);
+  if (!entry?.args.find(arg => arg.positional)?.required) return result;
   const options = knownCommandOptions(entry);
 
   const beforePositional: string[] = [];

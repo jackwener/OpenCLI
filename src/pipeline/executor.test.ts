@@ -200,3 +200,35 @@ describe('executePipeline', () => {
     expect(page.goto).toHaveBeenCalledWith('https://example.com');
   });
 });
+
+describe('pipeline action outcomes', () => {
+  it.each(['command_result_unknown', 'detached_mid_command', 'cdp_timeout', 'javascript_dialog_open'])(
+    'keeps the target available after %s', async code => {
+      const error = Object.assign(new Error('interrupted'), { code });
+      const page = createMockPage({ click: vi.fn().mockRejectedValue(error), closeWindow: vi.fn() });
+      await expect(executePipeline(page, [{ click: '1' }])).rejects.toBe(error);
+      expect(page.click).toHaveBeenCalledTimes(1);
+      expect(page.closeWindow).not.toHaveBeenCalled();
+    },
+  );
+
+  it('does not replay a click after a document change even with step retries', async () => {
+    const error = Object.assign(new Error('Inspected target navigated or closed'), { code: 'target_navigated' });
+    const page = createMockPage({ click: vi.fn().mockRejectedValueOnce(error).mockResolvedValue(undefined) });
+    await expect(executePipeline(page, [{ click: '1' }], { stepRetries: 1 })).rejects.toBe(error);
+    expect(page.click).toHaveBeenCalledTimes(1);
+  });
+
+  it('retains retry for a read-only snapshot', async () => {
+    const page = createMockPage({ snapshot: vi.fn().mockRejectedValueOnce(new Error('Extension disconnected')).mockResolvedValue('ok') });
+    vi.useFakeTimers();
+    try {
+      const result = executePipeline(page, [{ snapshot: {} }]);
+      await vi.advanceTimersByTimeAsync(1000);
+      await expect(result).resolves.toBe('ok');
+      expect(page.snapshot).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});

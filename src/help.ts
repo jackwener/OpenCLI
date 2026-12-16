@@ -156,6 +156,7 @@ export function formatRootAdapterHelpText(groups: RootAdapterGroups): string {
 function compactArg(arg: Arg): Record<string, unknown> {
   return {
     name: arg.name,
+    ...(arg.short ? { short: arg.short } : {}),
     ...(arg.type && arg.type !== 'string' ? { type: arg.type } : {}),
     ...(arg.positional ? { positional: true } : {}),
     ...(arg.required ? { required: true } : {}),
@@ -408,9 +409,9 @@ function formatPositionals(args: readonly Arg[]): string {
     .join(' ');
 }
 
-function formatCommandOptionTerm(arg: Arg): string {
-  if (arg.required || arg.valueRequired) return `--${arg.name} <value>`;
-  return `--${arg.name} [value]`;
+export function formatCommandOptionTerm(arg: Arg): string {
+  const prefix = arg.short ? `-${arg.short}, ` : '';
+  return `${prefix}--${arg.name} ${arg.required || arg.valueRequired ? '<value>' : '[value]'}`;
 }
 
 export function formatCommandListTerm(cmd: CliCommand): string {

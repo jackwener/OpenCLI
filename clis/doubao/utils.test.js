@@ -46,6 +46,51 @@ describe('parseDoubaoConversationId', () => {
     });
 });
 describe('doubao send strategy', () => {
+    it.each(['nativeType', 'nativeKeyPress', 'ambiguous result'])('stops on interrupted %s', async phase => {
+        const page = createPageMock();
+        const error = Object.assign(new Error('interrupted'), { code: 'command_result_unknown' });
+        if (page[phase]) page[phase].mockRejectedValueOnce(error);
+        const state = { hasText: true, text: 'hello' };
+        page.evaluate.mockResolvedValueOnce('https://www.doubao.com/chat')
+            .mockResolvedValueOnce({ ok: true }).mockResolvedValueOnce(state).mockResolvedValueOnce(state)
+            .mockResolvedValueOnce(phase === 'ambiguous result' ? null : false);
+        await expect(sendDoubaoMessage(page, 'hello')).rejects.toThrow(phase === 'ambiguous result' ? /submit/i : 'interrupted');
+        expect(page.pressKey).not.toHaveBeenCalled();
+        expect(page.nativeKeyPress).toHaveBeenCalledTimes(phase === 'nativeKeyPress' ? 1 : 0);
+    });
+
+    it('does not send a prompt to an unrelated URL containing the chat URL', async () => {
+        const page = createPageMock();
+        page.evaluate.mockResolvedValue('https://example.org/?next=https://www.doubao.com/chat');
+        page.tabs.mockResolvedValue([{ url: 'https://example.org/?next=https://www.doubao.com/chat' }]);
+        await expect(sendDoubaoMessage(page, 'hello')).rejects.toThrow();
+        expect(page.goto).toHaveBeenCalled();
+        expect(page.selectTab).not.toHaveBeenCalled();
+        expect(page.nativeType).not.toHaveBeenCalled();
+    });
+    it.each([false, true])('verifies the current prompt before clicking only its form button (changed=%s)', async changed => {
+        const dom = new JSDOM('<button id="flow-end-msg-send"></button><form><textarea data-testid="chat_input_input"></textarea><button type="button">发送</button></form>',
+            { url: 'https://www.doubao.com/chat/42', runScripts: 'outside-only' });
+        try {
+            const { document } = dom.window;
+            for (const el of document.querySelectorAll('*')) el.getBoundingClientRect = () => ({ width: 10, height: 20 });
+            const wrong = document.querySelector('#flow-end-msg-send');
+            const right = document.querySelector('form button');
+            right.onclick = vi.fn();
+            wrong.onclick = vi.fn();
+            const page = {
+                evaluate: async js => dom.window.eval(js),
+                nativeType: async text => { document.activeElement.value = changed ? 'different' : text; },
+                wait: async () => {},
+            };
+            const result = sendDoubaoMessage(page, 'hello\nthere');
+            if (changed) await expect(result).rejects.toThrow(/composer/);
+            else await expect(result).resolves.toBe('button');
+            expect(right.onclick).toHaveBeenCalledTimes(changed ? 0 : 1);
+            expect(wrong.onclick).not.toHaveBeenCalled();
+        } finally { dom.window.close(); }
+    });
+
     it('prefers native CDP text insertion and button submission when a send button is available', async () => {
         const page = createPageMock();
         const evaluate = vi.mocked(page.evaluate);
@@ -336,6 +381,52 @@ describe('waitForDoubaoResponse', () => {
         const evaluate = vi.mocked(page.evaluate);
         evaluate.mockResolvedValueOnce({ detected: true, reason: '请完成安全验证' });
         await expect(waitForDoubaoResponse(page, [], [], '你好', 2)).rejects.toBeInstanceOf(CommandExecutionError);
+    });
+});
+describe('doubao verification detection', () => {
+    // Each element reports its box via a data-rect="left,top,width,height" attribute.
+    function runVerificationScript(html) {
+        const dom = new JSDOM(html, { url: 'https://www.doubao.com/chat', runScripts: 'outside-only' });
+        Object.defineProperty(dom.window.HTMLElement.prototype, 'innerText', {
+            configurable: true,
+            get() {
+                return this.textContent || '';
+            },
+        });
+        dom.window.HTMLElement.prototype.getBoundingClientRect = function () {
+            const [left, top, width, height] = (this.getAttribute('data-rect') || '0,0,0,0').split(',').map(Number);
+            return { left, top, width, height, right: left + width, bottom: top + height, x: left, y: top, toJSON: () => ({}) };
+        };
+        try {
+            return dom.window.eval(__test__.detectDoubaoVerificationScript());
+        } finally {
+            dom.window.close();
+        }
+    }
+    it('detects a captcha iframe that is actually shown to the user', () => {
+        const result = runVerificationScript('<body><iframe src="https://verify.example/captcha" data-rect="300,200,340,280"></iframe></body>');
+        expect(result.detected).toBe(true);
+        expect(result.reason).toBe('iframe[src*="captcha"]');
+    });
+    it('ignores a preloaded captcha iframe that is fully transparent', () => {
+        const result = runVerificationScript('<body><div style="opacity:0"><iframe src="https://verify.example/captcha" data-rect="300,200,340,280"></iframe></div></body>');
+        expect(result.detected).toBe(false);
+    });
+    it('ignores a captcha iframe parked off-screen', () => {
+        const result = runVerificationScript('<body><iframe src="https://verify.example/captcha" data-rect="-9999,-9999,340,280"></iframe></body>');
+        expect(result.detected).toBe(false);
+    });
+    it('ignores a tiny captcha iframe used only as a tracking pixel', () => {
+        const result = runVerificationScript('<body><iframe src="https://verify.example/captcha" data-rect="10,10,1,1"></iframe></body>');
+        expect(result.detected).toBe(false);
+    });
+    it('ignores an invisible challenge dialog and detects a visible compact verification field', () => {
+        expect(runVerificationScript('<div role="dialog" style="opacity:0" data-rect="20,30,300,200">完成安全验证</div>').detected).toBe(false);
+        expect(runVerificationScript('<input placeholder="验证码" data-rect="20,30,160,18">').detected).toBe(true);
+    });
+    it('reports no challenge on a normal page', () => {
+        const result = runVerificationScript('<body><div data-rect="0,0,100,100">hello</div></body>');
+        expect(result.detected).toBe(false);
     });
 });
 describe('mergeTranscriptSnapshots', () => {

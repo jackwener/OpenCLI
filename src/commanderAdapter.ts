@@ -11,11 +11,12 @@
  */
 
 import { Command } from 'commander';
+import { loadLazyCommand } from './adapter-loader.js';
 import { emitFailure } from './command-output.js';
-import { RESERVED_ARG_SHORTS, resolveArgShort } from './arg-short.js';
 import { executeCommand, prepareCommandArgs } from './execution.js';
 import {
   commandHelpData,
+  formatCommandOptionTerm,
   formatCommandHelpText,
   formatCommandListTerm,
   formatSiteCommandDescription,
@@ -38,10 +39,6 @@ export function registerCommandToProgram(siteCmd: Command, cmd: CliCommand): voi
   const subCmd = siteCmd.command(cmd.name).description(formatSiteCommandDescription(cmd));
   if (cmd.aliases?.length) subCmd.aliases(cmd.aliases);
 
-  // Reserve the global short flags this subcommand adds below (-f/--format,
-  // -v/--verbose) plus Commander's built-in -h/--help, so an adapter's `short`
-  // can never clobber them — Commander throws on a duplicate flag.
-  const usedShorts = new Set(RESERVED_ARG_SHORTS);
   // Register positional args first, then named options
   const positionalArgs: typeof cmd.args = [];
   for (const arg of cmd.args) {
@@ -50,12 +47,7 @@ export function registerCommandToProgram(siteCmd: Command, cmd: CliCommand): voi
       subCmd.argument(bracket, arg.help ?? '');
       positionalArgs.push(arg);
     } else {
-      const expectsValue = arg.required || arg.valueRequired;
-      const short = resolveArgShort(arg.short, usedShorts);
-      const longSpec = expectsValue ? `--${arg.name} <value>` : `--${arg.name} [value]`;
-      // Commander maps both -x and --name to the same long-name key, so short
-      // aliases populate the canonical kwargs.<name> with no extra wiring.
-      const flag = short ? `-${short}, ${longSpec}` : longSpec;
+      const flag = formatCommandOptionTerm(arg);
       if (arg.required) subCmd.requiredOption(flag, arg.help ?? '');
       else if (arg.default != null) subCmd.option(flag, arg.help ?? '', String(arg.default));
       else subCmd.option(flag, arg.help ?? '');
@@ -111,14 +103,15 @@ export function registerCommandToProgram(siteCmd: Command, cmd: CliCommand): voi
       if (Object.keys(optionSources).length > 0) {
         rawKwargs.__opencliOptionSources = optionSources;
       }
-      const kwargs = prepareCommandArgs(cmd, rawKwargs);
+      const resolved = await loadLazyCommand(cmd);
+      const kwargs = prepareCommandArgs(resolved, rawKwargs);
 
       const verbose = optionsRecord.verbose === true;
       const format = typeof optionsRecord.format === 'string' ? optionsRecord.format : 'json';
       const formatExplicit = subCmd.getOptionValueSource('format') === 'cli';
       if (verbose) process.env.OPENCLI_VERBOSE = '1';
       const globals = typeof subCmd.optsWithGlobals === 'function' ? subCmd.optsWithGlobals() as Record<string, unknown> : {};
-      const result = await executeCommand(cmd, kwargs, verbose, {
+      const result = await executeCommand(resolved, kwargs, verbose, {
         prepared: true,
         ...(typeof globals.profile === 'string' && globals.profile.trim() ? { profile: globals.profile.trim() } : {}),
         ...(typeof optionsRecord.trace === 'string' && optionsRecord.trace !== 'off' ? { trace: optionsRecord.trace } : {}),
@@ -132,7 +125,6 @@ export function registerCommandToProgram(siteCmd: Command, cmd: CliCommand): voi
         return;
       }
 
-      const resolved = getRegistry().get(fullName(cmd)) ?? cmd;
       if (verbose && (!result || (Array.isArray(result) && result.length === 0))) {
         log.warn('Command returned an empty result.');
       }
