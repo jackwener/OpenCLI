@@ -105,8 +105,11 @@ The user sees one unified command tree through `opencli list`.
 `config.json` can omit all built-in adapters (`disableBuiltins`) or named
 sites (`disabledSites`). Filtering happens on the built-in source before
 registration or filesystem import. User and plugin sources remain eligible.
-Completion uses the same exclusions and falls back to discovery when local
-sources lack a manifest. The maintainer convention audit always sees the
+Each manifest is validated as a batch before it can replace a command or
+retire aliases. An invalid manifest falls back to filesystem discovery without
+leaving partially registered entries. Only the built-in catalog alone can use
+manifest-only completion. Local sources use the resolved registry so completion
+honors overrides, aliases and the same site exclusions as execution. The maintainer convention audit always sees the
 entire built-in catalog.
 
 ## Connectivity Modes

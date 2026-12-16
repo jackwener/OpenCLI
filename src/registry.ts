@@ -295,48 +295,37 @@ function assertSiteSession(cmd: Pick<RawCliCommand, 'site' | 'name'> & { siteSes
 }
 
 export function registerCommand(cmd: RawCliCommand): void {
-  const registry = getRegistry();
-  const normalized = normalizeCommand(cmd);
-  const canonicalKey = fullName(normalized);
-  const existing = registry.get(canonicalKey);
-  if (existing) {
-    if (fullName(existing) === canonicalKey) {
-      if (existing.aliases) {
-        for (const alias of existing.aliases) {
-          const aliasKey = `${existing.site}/${alias}`;
-          if (registry.get(aliasKey) === existing) {
-            registry.delete(aliasKey);
-          }
-        }
-      }
-    } else if (existing.aliases) {
-      const remaining = existing.aliases.filter(alias => `${existing.site}/${alias}` !== canonicalKey);
-      existing.aliases = remaining.length > 0 ? remaining : undefined;
-    }
-  }
+  installCommand(getRegistry(), normalizeCommand(cmd));
+}
 
-  const aliases = normalizeAliases(normalized.aliases, normalized.name);
-  normalized.aliases = aliases.length > 0 ? aliases : undefined;
-  registry.set(canonicalKey, normalized);
-  for (const alias of aliases) {
-    const aliasKey = `${normalized.site}/${alias}`;
-    const prevAtAlias = registry.get(aliasKey);
-    if (prevAtAlias && prevAtAlias !== normalized) {
-      if (fullName(prevAtAlias) === aliasKey) {
-        if (prevAtAlias.aliases) {
-          for (const prevAlias of prevAtAlias.aliases) {
-            const prevAliasKey = `${prevAtAlias.site}/${prevAlias}`;
-            if (registry.get(prevAliasKey) === prevAtAlias) {
-              registry.delete(prevAliasKey);
-            }
-          }
+/** Validate the entire source before it can displace any earlier command or alias. */
+export function registerCommands(commands: readonly RawCliCommand[]): void {
+  const normalized = commands.map(normalizeCommand);
+  const registry = getRegistry();
+  for (const cmd of normalized) installCommand(registry, cmd);
+}
+
+function installCommand(registry: Map<string, CliCommand>, command: CliCommand): void {
+  const aliases = normalizeAliases(command.aliases, command.name);
+  command.aliases = aliases.length ? aliases : undefined;
+
+  // Replacing a canonical entry retires all of its surviving aliases.
+  // Replacing an alias leaves its original command and other aliases intact.
+  for (const name of [command.name, ...aliases]) {
+    const key = `${command.site}/${name}`;
+    const previous = registry.get(key);
+    if (previous?.aliases) {
+      if (fullName(previous) === key) {
+        for (const alias of previous.aliases) {
+          const oldKey = `${previous.site}/${alias}`;
+          if (registry.get(oldKey) === previous) registry.delete(oldKey);
         }
-      } else if (prevAtAlias.aliases) {
-        const remaining = prevAtAlias.aliases.filter(a => `${prevAtAlias.site}/${a}` !== aliasKey);
-        prevAtAlias.aliases = remaining.length > 0 ? remaining : undefined;
+      } else {
+        const kept = previous.aliases.filter(alias => alias !== name);
+        previous.aliases = kept.length ? kept : undefined;
       }
     }
-    registry.set(aliasKey, normalized);
+    registry.set(key, command);
   }
 }
 

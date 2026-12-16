@@ -303,6 +303,31 @@ describe('disable built-in adapters E2E (#1423)', () => {
     }
   });
 
+  it('completes only live aliases after a local manifest overrides a built-in command', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'opencli-override-completion-'));
+    const env = { HOME: root, USERPROFILE: root, OPENCLI_CONFIG_DIR: root };
+    try {
+      mkdirSync(join(root, 'clis', 'autohome'), { recursive: true });
+      const local = { site: 'autohome', name: 'brand', aliases: ['mine'], access: 'read', browser: false, modulePath: 'autohome/brand.js' };
+      writeFileSync(join(root, 'cli-manifest.json'), JSON.stringify([local]));
+      const names = async () => {
+        const result = await runCli(['--get-completions', 'autohome', '--cursor', '2'], { env });
+        expect(result.code).toBe(0);
+        return result.stdout.trim().split('\n');
+      };
+      const replaced = await names();
+      expect(replaced).toContain('mine');
+      expect(replaced).not.toContain('series');
+      writeFileSync(join(root, 'cli-manifest.json'), JSON.stringify([local, { ...local, name: 'bad', access: 'unrecognized' }]));
+      const restored = await names();
+      expect(restored).toContain('series');
+      expect(restored).not.toContain('mine');
+      expect(restored).not.toContain('bad');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it('honors config.json disabledSites for built-ins while allowing user overrides of the same site', async () => {
     const root = mkdtempSync(join(tmpdir(), 'opencli-disabled-sites-e2e-'));
     const home = join(root, 'home');

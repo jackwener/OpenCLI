@@ -502,6 +502,30 @@ cli({
     }
   });
 
+  it.each([
+    { access: 'bad' }, { args: [{ name: 'limit', short: 'h' }] }, { name: null }, { modulePath: '' },
+  ])('discards every registration from a rejected manifest, including alias edits (%j)', async invalid => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-rejected-source-'));
+    const dir = path.join(root, 'clis');
+    fs.mkdirSync(dir);
+    const original = cli({ site: 'manifest-fallback', name: 'item', aliases: ['detail'], access: 'read', browser: false });
+    const entry = { site: original.site, access: 'read', browser: false, modulePath: 'item.js' };
+    try {
+      fs.writeFileSync(path.join(root, 'cli-manifest.json'), JSON.stringify([
+        { ...entry, name: 'detail', aliases: ['partial'] },
+        { ...entry, name: 'other', ...invalid },
+      ]));
+      const { writes } = await captureStderr(() => discoverCliRoot(dir));
+      expect(getRegistry().get('manifest-fallback/detail')).toBe(original);
+      expect(original.aliases).toEqual(['detail']);
+      expect(getRegistry().has('manifest-fallback/partial')).toBe(false);
+      expect(writes.join('')).toContain('Failed to load manifest');
+    } finally {
+      for (const k of getRegistry().keys()) if (k.startsWith('manifest-fallback/')) getRegistry().delete(k);
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it('skips disabledSites on both manifest fast-path and filesystem fallback (#1423)', async () => {
     const tempRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'opencli-disabled-sites-'));
     const manifestRoot = path.join(tempRoot, 'with-manifest');
