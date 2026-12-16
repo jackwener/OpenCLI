@@ -88,6 +88,7 @@ export const chatStateScript = `(() => {
         generating: [...document.querySelectorAll('[data-streaming="true"]')].some(visible),
         users,
         replies,
+        knownIds: [...document.querySelectorAll('[data-message-id]')].map(el => el.getAttribute('data-message-id')),
     };
 })()`;
 

@@ -53,7 +53,7 @@ the prompt is sent. A selected mode is left in place after the command.
 - Doubao commands default to persistent site sessions, so consecutive `doubao ask` / `doubao read` / `doubao detail` invocations continue in the same Doubao page. Pass `--site-session ephemeral` for a one-shot tab.
 - `new` first tries the visible "New Chat / 新对话" button, then falls back to the new-thread route
 - `ask` uses DOM polling, so very long generations may need a larger `--timeout`
-- `ask` and `send` leave drafts untouched, submit once and require a matching new user message. `ask` returns only a new, completed
+- `ask` and `send` leave drafts untouched, submit once and require a cleared editor and a matching new user message in the intended chat. A blank chat may acquire one conversation ID. `ask` returns only a new, completed
   assistant reply. Homepage suggestions and sidebar text are not answer fallbacks.
 - If submission or completion cannot be confirmed, inspect the conversation before
   retrying. The prompt may already have been sent. There is no automatic resend.

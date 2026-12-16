@@ -166,3 +166,19 @@ describe('jimeng generate', () => {
         expect(h.clicks()).toBe(1);
     });
 });
+
+it.each([0, 1, 2])('stops on a workspace switch during step %s', async index => {
+    const steps = [() => {}, () => {}, () => {}];
+    steps[index] = ({ doc }) => doc.defaultView.history.replaceState({}, '', '/ai-tool/generate?type=image&workspace=2');
+    steps.push(({ feed }) => { feed.innerHTML = '<img src="https://p3-sign.dreamina-sign/elsewhere.jpg">'; });
+    const h = createHarness({ steps, waitSec: 3 });
+    await expect(h.result).rejects.toMatchObject({ code: index < 2 ? 'COMMAND_EXEC' : 'command_result_unknown' });
+    expect(h.clicks()).toBe(index < 2 ? 0 : 1);
+    if (!index) expect(h.inputEvents).toHaveLength(0);
+});
+
+it('treats transport loss during generation as uncertain', async () => {
+    const evaluateOnce = async () => { throw new Error('page changed'); };
+    await expect(command.func({ wait: async () => {}, evaluateOnce }, { prompt: PROMPT }))
+        .rejects.toMatchObject({ code: 'command_result_unknown' });
+});

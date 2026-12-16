@@ -160,3 +160,22 @@ describe('LinkedIn safe-send', () => {
     expect(wrong).not.toHaveBeenCalled();
   });
 });
+
+it.each(['revealed', 'duplicate id'])('rejects a %s message even if its text and author match', async change => {
+  const { page, composer, click, document } = fixture();
+  const last = document.querySelectorAll('.msg-s-event-listitem__body')[1];
+  last.setAttribute('data-event-urn', 'old');
+  const body = document.createElement('div');
+  body.className = 'msg-s-event-listitem__body msg-s-event-listitem--self';
+  body.textContent = args.message;
+  body.hidden = true;
+  if (change === 'revealed') last.after(body);
+  else body.setAttribute('data-event-urn', 'old');
+  click.mockImplementationOnce(() => {
+    last.after(body);
+    body.hidden = false;
+    composer.textContent = '';
+  });
+  await expect(command.func(page, { ...args, send: true })).rejects.toMatchObject({ code: 'command_result_unknown' });
+  expect(click).toHaveBeenCalledTimes(1);
+});

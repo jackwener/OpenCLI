@@ -31,7 +31,7 @@ opencli jimeng history --limit 10
 | `--wait` | Wait seconds for generation (default: 40) |
 
 Generation can consume credits. The command uses the model selected in Jimeng
-and leaves a non-empty draft alone. If the result is `command_result_unknown`,
+and leaves a non-empty draft alone. Keep the same image workspace open until the result appears. If the result is `command_result_unknown`,
 check generation history before retrying.
 
 ## Prerequisites
