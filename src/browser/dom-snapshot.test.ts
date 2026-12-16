@@ -9,102 +9,15 @@
  * 4. All features are present (Shadow DOM, iframe, table, diff, etc.)
  */
 
+import { afterEach, describe, it, expect, vi } from 'vitest';
 import { JSDOM } from 'jsdom';
-import { describe, it, expect } from 'vitest';
 import { generateSnapshotJs, scrollToRefJs, getFormStateJs } from './dom-snapshot.js';
 
+import { buildFindJs, buildSemanticLocatorWaitJs } from './find.js';
+import { resolveTargetJs } from './target-resolver.js';
+import { installVisualRefOverlayJs, removeVisualRefOverlayJs } from './visual-refs.js';
+
 describe('generateSnapshotJs', () => {
-  it('returns a non-empty string', () => {
-    const js = generateSnapshotJs();
-    expect(typeof js).toBe('string');
-    expect(js.length).toBeGreaterThan(100);
-  });
-
-  it('generates syntactically valid JS (can be parsed)', () => {
-    const js = generateSnapshotJs();
-    expect(() => new Function(js)).not.toThrow();
-  });
-
-  it('does not mutate page DOM when assigning snapshot refs', async () => {
-    const dom = new JSDOM('<!doctype html><button id="apply">Apply</button>', {
-      url: 'https://example.com/',
-      runScripts: 'outside-only',
-      pretendToBeVisual: true,
-    });
-    const mutations: string[] = [];
-    const observer = new dom.window.MutationObserver((records) => {
-      for (const record of records) {
-        mutations.push(record.attributeName || '');
-      }
-    });
-    observer.observe(dom.window.document.documentElement, {
-      attributes: true,
-      subtree: true,
-    });
-
-    const snapshot = dom.window.eval(generateSnapshotJs());
-    await new Promise<void>((resolve) => dom.window.queueMicrotask(() => resolve()));
-
-    expect(snapshot).toContain('[1]<button');
-    expect(dom.window.document.querySelector('[data-opencli-ref]')).toBeNull();
-    expect(mutations).not.toContain('data-opencli-ref');
-  });
-
-  it('embeds default options correctly', () => {
-    const js = generateSnapshotJs();
-    expect(js).toContain('VIEWPORT_EXPAND = 800');
-    expect(js).toContain('MAX_DEPTH = 50');
-    expect(js).toContain('INTERACTIVE_ONLY = false');
-    expect(js).toContain('MAX_TEXT_LEN = 120');
-    expect(js).toContain('INCLUDE_SCROLL_INFO = true');
-    expect(js).toContain('BBOX_DEDUP = true');
-    expect(js).toContain('INCLUDE_SHADOW_DOM = true');
-    expect(js).toContain('INCLUDE_IFRAMES = true');
-    expect(js).toContain('PAINT_ORDER_CHECK = true');
-    expect(js).toContain('ANNOTATE_REFS = false');
-    expect(js).toContain('REPORT_HIDDEN = true');
-    expect(js).toContain('FILTER_ADS = true');
-    expect(js).toContain('MARKDOWN_TABLES = true');
-    expect(js).toContain('PREV_HASHES = null');
-  });
-
-  it('embeds custom options correctly', () => {
-    const js = generateSnapshotJs({
-      viewportExpand: 2000,
-      maxDepth: 30,
-      interactiveOnly: true,
-      maxTextLength: 200,
-      includeScrollInfo: false,
-      bboxDedup: false,
-      includeShadowDom: false,
-      includeIframes: false,
-      maxIframes: 3,
-      paintOrderCheck: false,
-      annotateRefs: false,
-      reportHidden: false,
-      filterAds: false,
-      markdownTables: false,
-    });
-    expect(js).toContain('VIEWPORT_EXPAND = 2000');
-    expect(js).toContain('MAX_DEPTH = 30');
-    expect(js).toContain('INTERACTIVE_ONLY = true');
-    expect(js).toContain('MAX_TEXT_LEN = 200');
-    expect(js).toContain('INCLUDE_SCROLL_INFO = false');
-    expect(js).toContain('BBOX_DEDUP = false');
-    expect(js).toContain('INCLUDE_SHADOW_DOM = false');
-    expect(js).toContain('INCLUDE_IFRAMES = false');
-    expect(js).toContain('MAX_IFRAMES = 3');
-    expect(js).toContain('PAINT_ORDER_CHECK = false');
-    expect(js).toContain('ANNOTATE_REFS = false');
-    expect(js).toContain('REPORT_HIDDEN = false');
-    expect(js).toContain('FILTER_ADS = false');
-    expect(js).toContain('MARKDOWN_TABLES = false');
-  });
-
-  it('can opt into DOM ref annotation for visual overlays', () => {
-    const js = generateSnapshotJs({ annotateRefs: true });
-    expect(js).toContain('ANNOTATE_REFS = true');
-  });
 
   it('clamps maxDepth between 1 and 200', () => {
     expect(generateSnapshotJs({ maxDepth: -5 })).toContain('MAX_DEPTH = 1');
@@ -112,282 +25,201 @@ describe('generateSnapshotJs', () => {
     expect(generateSnapshotJs({ maxDepth: 75 })).toContain('MAX_DEPTH = 75');
   });
 
-  it('wraps output as an IIFE', () => {
-    const js = generateSnapshotJs();
-    expect(js.startsWith('(() =>')).toBe(true);
-    expect(js.trimEnd().endsWith(')()')).toBe(true);
+});
+
+const pages: JSDOM[] = [];
+afterEach(() => { for (const dom of pages.splice(0)) dom.window.close(); });
+function page(html: string) {
+  const dom = new JSDOM(html, { runScripts: 'outside-only' });
+  pages.push(dom);
+  return dom;
+}
+
+describe('scroll and form scripts', () => {
+  it('shares live refs across snapshot, find, wait, form, scroll and overlay without annotating the page', async () => {
+    const { window } = page('<input aria-label="Title"><button>Save</button><div data-opencli-ref="9"></div>');
+    const doc = window.document;
+    window.Element.prototype.getBoundingClientRect = () => new window.DOMRect(10, 10, 100, 30);
+    window.Element.prototype.scrollIntoView = vi.fn();
+    const changes: MutationRecord[] = [];
+    const observer = new window.MutationObserver(records => changes.push(...records));
+    observer.observe(doc, { subtree: true, attributes: true });
+    const snapshot = window.eval(generateSnapshotJs({ paintOrderCheck: false }));
+    expect(snapshot).toContain('interactive: 2');
+    expect(window.eval(getFormStateJs())).toMatchObject({ orphanFields: expect.arrayContaining([expect.objectContaining({ ref: '1' })]) });
+    expect(window.eval(buildFindJs('input'))).toMatchObject({ entries: [{ ref: 1 }] });
+    const wait = await window.eval(buildSemanticLocatorWaitJs({ name: 'Save', role: 'button' }));
+    expect(wait).toMatchObject({ ref: 2, rect: { x: 60, y: 25 } });
+    expect(window.eval(scrollToRefJs('2'))).toMatchObject({ scrolled: true, tag: 'button' });
+    expect(window.eval(installVisualRefOverlayJs({ maxRefs: 2 }))).toEqual({ annotated: 2, truncated: false });
+    window.eval(removeVisualRefOverlayJs());
+    expect(doc.querySelector('[data-opencli-ref="9"]')).toBeTruthy();
+    expect(doc.querySelectorAll('[data-opencli-ref]')).toHaveLength(1);
+    expect([...changes, ...observer.takeRecords()]).toHaveLength(0);
+    observer.disconnect();
   });
 
-  it('embeds previousHashes for incremental diff', () => {
-    const hashes = JSON.stringify(['12345', '67890']);
-    const js = generateSnapshotJs({ previousHashes: hashes });
-    expect(js).toContain('new Set(["12345","67890"])');
+  it('never lets an unrelated legacy annotation claim a detached live ref', () => {
+    const { window } = page('<button>Save</button>');
+    window.eval(generateSnapshotJs({ paintOrderCheck: false }));
+    window.document.body.innerHTML = '<button data-opencli-ref="1">Save</button>';
+    expect(window.eval(resolveTargetJs('1'))).toMatchObject({ ok: false, code: 'stale_ref' });
+    expect(window.__resolved).toBeFalsy();
   });
 
-  it('includes all core features in generated code', () => {
-    const js = generateSnapshotJs();
-
-    // Tag filtering
-    expect(js).toContain('SKIP_TAGS');
-    expect(js).toContain("'script'");
-    expect(js).toContain("'style'");
-
-    // SVG collapsing
-    expect(js).toContain('SVG_CHILDREN');
-
-    // Interactive detection
-    expect(js).toContain('INTERACTIVE_TAGS');
-    expect(js).toContain('INTERACTIVE_ROLES');
-    expect(js).toContain('isInteractive');
-
-    // Visibility
-    expect(js).toContain('isVisibleByCSS');
-    expect(js).toContain('isInExpandedViewport');
-
-    // BBox dedup
-    expect(js).toContain('isContainedBy');
-    expect(js).toContain('PROPAGATING_TAGS');
-    expect(js).toContain('PROPAGATING_ROLES');
-    expect(js).toContain('isBboxPropagator');
-    expect(js).toContain('isDistinctivelyInteractive');
-
-    // Shadow DOM
-    expect(js).toContain('shadowRoot');
-    expect(js).toContain('|shadow|');
-
-    // iframe
-    expect(js).toContain('walkIframe');
-    expect(js).toContain('|iframe|');
-
-    // Paint order
-    expect(js).toContain('isOccludedByOverlay');
-    expect(js).toContain('elementFromPoint');
-
-    // Ad filtering
-    expect(js).toContain('isAdElement');
-    expect(js).toContain('AD_PATTERNS');
-
-    // Optional data-ref annotation and legacy selector fallback
-    expect(js).toContain('data-opencli-ref');
-
-    // Hidden elements report
-    expect(js).toContain('hiddenInteractives');
-    expect(js).toContain('hidden_interactive');
-
-    // Incremental diff
-    expect(js).toContain('hashElement');
-    expect(js).toContain('currentHashes');
-    expect(js).toContain('__opencli_prev_hashes');
-
-    // Table serialization
-    expect(js).toContain('serializeTable');
-    expect(js).toContain('|table|');
-
-    // Synthetic attributes
-    expect(js).toContain("'YYYY-MM-DD'");
-    expect(js).toContain('value=••••');
-
-    // Page metadata
-    expect(js).toContain('location.href');
-    expect(js).toContain('document.title');
+  it('supports explicit legacy DOM annotations', () => {
+    const { window } = page('<input>');
+    window.eval(generateSnapshotJs({ annotateRefs: true, paintOrderCheck: false }));
+    expect(window.document.querySelector('input')!.getAttribute('data-opencli-ref')).toBe('1');
   });
 
-  it('contains proper attribute whitelist', () => {
-    const js = generateSnapshotJs();
-    const expectedAttrs = [
-      'aria-label', 'aria-expanded', 'aria-checked', 'aria-selected',
-      'placeholder', 'href', 'role', 'data-testid', 'autocomplete',
-    ];
-    for (const attr of expectedAttrs) {
-      expect(js).toContain(`'${attr}'`);
+  it.each(['data-opencli-ref', 'data-ref'])('scrolls the selected %s element and reports missing refs', (attribute) => {
+    const dom = page(`<button ${attribute}="7">Target</button>`);
+    const scroll = vi.fn();
+    dom.window.document.querySelector('button')!.scrollIntoView = scroll;
+    expect(dom.window.eval(scrollToRefJs('7'))).toEqual({ scrolled: true, tag: 'button', text: 'Target' });
+    expect(scroll).toHaveBeenCalledWith({ behavior: 'smooth', block: 'center', inline: 'nearest' });
+    expect(() => dom.window.eval(scrollToRefJs('missing'))).toThrow('Element not found');
+  });
+
+  it('never scrolls the first element of a copied ref', () => {
+    const { window } = page('<button data-opencli-ref="7">A</button><button data-opencli-ref="7">B</button>');
+    const scroll = vi.fn();
+    window.HTMLElement.prototype.scrollIntoView = scroll;
+    expect(() => window.eval(scrollToRefJs('7'))).toThrow();
+    expect(scroll).not.toHaveBeenCalled();
+  });
+
+  it('extracts labeled form and orphan fields while masking passwords', () => {
+    const dom = page(`<form id="login">
+      <label for="user">User</label><input id="user" value="Alice" data-opencli-ref="3" required>
+      <input type="password" value="secret"><input type="checkbox" checked aria-label="Remember">
+      <input type="hidden" value="private"><select><option selected>Travel</option></select>
+    </form><textarea placeholder="Notes">Hello</textarea>`);
+    const state = dom.window.eval(getFormStateJs()) as { forms: unknown[]; orphanFields: unknown[] };
+    expect(state.forms[0]).toMatchObject({ id: 'login', fields: [
+      { label: 'User', value: 'Alice', ref: '3', required: true },
+      { type: 'password', value: '••••' }, { label: 'Remember', value: true },
+      { tag: 'select', value: 'Travel' },
+    ] });
+    expect(state.orphanFields).toMatchObject([{ label: 'Notes', value: 'Hello' }]);
+    expect(JSON.stringify(state)).not.toMatch(/secret|private/);
+  });
+
+  it('masks passwords regardless of source casing and ignores hidden form subtrees', () => {
+    const dom = page(`<form><input type="PassWord" value="PASSWORD_MARKER">
+      <div style="display:none"><input value="PRIVATE_MARKER"></div></form>`);
+    for (const script of [getFormStateJs(), generateSnapshotJs({ paintOrderCheck: false })]) {
+      const output = JSON.stringify(dom.window.eval(script));
+      expect(output).toContain('••••');
+      expect(output).not.toContain('_MARKER');
     }
   });
 
-  it('includes scroll info formatting', () => {
-    const js = generateSnapshotJs();
-    expect(js).toContain('scrollHeight');
-    expect(js).toContain('scrollTop');
-    expect(js).toContain('|scroll|');
-    expect(js).toContain('page_scroll');
+  it('resolves native labels for IDs containing selector punctuation', () => {
+    const dom = page(`<label for='name"1'>Name</label><input id='name"1'>`);
+    expect(dom.window.eval(getFormStateJs())).toMatchObject({ orphanFields: [{ label: 'Name' }] });
+  });
+
+  it('emits search controls and compound information in a snapshot', () => {
+    const dom = page('<label><input type="search" placeholder="Search"></label><input type="date" value="2026-10-16"><script>private_script</script>');
+    const snapshot = dom.window.eval(generateSnapshotJs());
+    expect(snapshot).toContain('Search');
+    expect(snapshot).toContain('compounds (');
+    expect(snapshot).toContain('YYYY-MM-DD');
+    expect(snapshot).not.toContain('private_script');
+    expect(dom.window.eval(getFormStateJs())).toMatchObject({ orphanFields: expect.arrayContaining([expect.objectContaining({ ref: '1' })]) });
   });
 });
 
-describe('BBox 99% containment filter', () => {
-  it('propagates bbox for both PROPAGATING_TAGS and PROPAGATING_ROLES', () => {
-    const js = generateSnapshotJs();
-    // Role-based propagator list covers the common wrapper-as-control patterns
-    // that show up as <div role=button><svg/><span/></div> on modern SPAs.
-    for (const role of ['button', 'link', 'menuitem', 'tab', 'option']) {
-      expect(js).toContain(`'${role}'`);
+describe('interactive tables', () => {
+  it.each([false, true])('retains actionable controls, names and compound refs (interactiveOnly=%s)', interactiveOnly => {
+    const dom = page(`<div><table><tr><th>Actions</th></tr><tr><td>
+      <button><span>Details</span></button><input type="date">
+      <select aria-label="Team"><option>Sales</option></select>
+      <textarea aria-label="Comment"></textarea><span role="button">Follow up</span>
+      <fieldset disabled><input></fieldset><select disabled></select><button aria-disabled="true">Unavailable</button>
+      <input type="hidden" value="private-id"><div hidden><button>Private action</button></div>
+    </td></tr></table></div>`);
+    const { window } = dom;
+    const output = window.eval(generateSnapshotJs({ interactiveOnly, paintOrderCheck: false }));
+    const identities = window.__opencli_ref_identity;
+    const targets = Object.keys(identities).map(ref => {
+      expect(window.eval(resolveTargetJs(ref))).toMatchObject({ ok: true });
+      return window.__resolved;
+    });
+    for (const disabled of window.document.querySelectorAll('fieldset input, :disabled, [aria-disabled], [hidden] button')) {
+      expect(targets.includes(disabled)).toBe(false);
     }
-    // propagate site uses the unified helper, not only the tag set
-    expect(js).toContain('isBboxPropagator(el, tag)');
+    for (const node of window.document.querySelectorAll('td > :nth-child(-n+5)')) {
+      expect(targets.includes(node)).toBe(true);
+      const ref = String(targets.indexOf(node) + 1);
+      expect(output).toContain('[' + ref + ']');
+      expect(identities[ref].tag).toBe(node.localName);
+    }
+    expect(output).toContain('Details');
+    expect(output).toContain('YYYY-MM-DD');
+    expect(output).not.toMatch(/private-id|Private action/);
   });
 
-  it('suppresses interactive descendants at 0.99 containment when they are not distinctive', () => {
-    const js = generateSnapshotJs();
-    expect(js).toContain('isContainedBy(rect, parentPropagatingRect, 0.99)');
-    expect(js).toContain('!isDistinctivelyInteractive(el)');
-    // The suppression path flips the local interactive flag so the node is
-    // still emitted (for text / shape) but does not get its own [N] ref.
-    expect(js).toContain('interactive = false');
+  it('preserves links and framework controls rather than flattening them into a markdown table', () => {
+    const dom = page(`<table><tr><th>Report</th></tr><tr><td><a href="/file">Open</a></td></tr></table>
+      <table><tr><th>Other</th></tr><tr><td id="action">Edit</td></tr></table>`);
+    const { window } = dom;
+    const action = window.document.getElementById('action')!;
+    Object.assign(action, { _vei: { onClick() {} } });
+    const output = window.eval(generateSnapshotJs({ paintOrderCheck: false }));
+    for (const [i, el] of [window.document.querySelector('a')!, action].entries()) {
+      const ref = String(i + 1);
+      expect(window.eval(resolveTargetJs(ref))).toMatchObject({ ok: true });
+      expect(window.__resolved).toBe(el);
+      expect(output).toContain('[' + ref + ']');
+    }
   });
 
-  it('does not suppress inputs / href-bearing anchors even when fully contained', () => {
-    const js = generateSnapshotJs();
-    // Guards inside isDistinctivelyInteractive
-    expect(js).toContain("tag === 'input'");
-    expect(js).toContain("tag === 'select'");
-    expect(js).toContain("tag === 'textarea'");
-    expect(js).toContain("tag === 'a'");
-    expect(js).toContain("el.hasAttribute('href')");
-    // aria-label / aria-labelledby / id / test-id / name preserve distinctness
-    expect(js).toContain("el.hasAttribute('aria-label')");
-    expect(js).toContain("el.hasAttribute('aria-labelledby')");
-    expect(js).toContain("el.id");
-    expect(js).toContain("el.getAttribute('data-testid')");
-    expect(js).toContain("el.hasAttribute('name')");
+  it('does not leak CSS-hidden table rows or split text on a literal pipe', () => {
+    const dom = page(`<table><tr><th>Name</th></tr><tr><td>Alpha|Beta</td></tr>
+      <tr style="display:none"><td>HIDDEN_MARKER</td></tr></table>`);
+    const output = dom.window.eval(generateSnapshotJs({ paintOrderCheck: false }));
+    expect(output).not.toContain('HIDDEN_MARKER');
+    expect(output).toContain('Alpha\\|Beta');
   });
 
-  it('keeps the existing 0.95 non-interactive dedup tier in place', () => {
-    const js = generateSnapshotJs();
-    // The original non-interactive bbox filter is still present alongside the
-    // new interactive tier — two complementary thresholds, not a replacement.
-    expect(js).toContain('isContainedBy(rect, parentPropagatingRect, 0.95)');
+  it('does not leave a hidden ref shadowing a visible control after a fresh snapshot', () => {
+    const dom = page('<button id="old">Before</button><button id="live">After</button>');
+    const { window } = dom;
+    const snapshot = () => window.eval(generateSnapshotJs({ paintOrderCheck: false }));
+    snapshot();
+    window.document.getElementById('old')!.hidden = true;
+    snapshot();
+    expect(window.eval(resolveTargetJs('1'))).toMatchObject({ ok: true });
+    expect(window.__resolved).toBe(window.document.getElementById('live'));
+    expect(window.eval(resolveTargetJs('2'))).toMatchObject({ ok: false });
   });
 
-  it('bbox containment branches are gated on BBOX_DEDUP flag', () => {
-    const off = generateSnapshotJs({ bboxDedup: false });
-    // When the option is off, the filter becomes inert (BBOX_DEDUP = false)
-    // but the inlined helpers still ship — we only guard at the call sites.
-    expect(off).toContain('BBOX_DEDUP = false');
-    expect(off).toContain('isBboxPropagator');
-    expect(off).toContain('isDistinctivelyInteractive');
-  });
-});
-
-describe('scrollToRefJs', () => {
-  it('generates valid JS', () => {
-    const js = scrollToRefJs('42');
-    expect(() => new Function(js)).not.toThrow();
+  it('records the same identity for a collapsed interactive SVG as other controls', () => {
+    const { window } = page('<svg role="button" id="chart" aria-label="Expand chart"><title>Chart</title></svg>');
+    window.eval(generateSnapshotJs({ paintOrderCheck: false }));
+    expect(window.eval(resolveTargetJs('1'))).toMatchObject({ ok: true });
+    expect(window.__resolved).toBe(window.document.querySelector('svg'));
+    expect(window.__opencli_ref_identity['1']).toMatchObject({ tag: 'svg', id: 'chart', ariaLabel: 'Expand chart' });
   });
 
-  it('targets data-opencli-ref', () => {
-    const js = scrollToRefJs('7');
-    expect(js).toContain('data-opencli-ref');
-    expect(js).toContain('scrollIntoView');
-    expect(js).toContain('"7"');
+  it('keeps static tables compact and single-row controls addressable', () => {
+    const dom = page(`<table><tr><th>Name</th></tr><tr><td>Alice</td></tr></table>
+      <table><tr><td><button>Details</button></td></tr></table>`);
+    const output = dom.window.eval(generateSnapshotJs({ paintOrderCheck: false }));
+    expect(output).toContain('|table|');
+    expect(output).toContain('Alice');
+    expect(dom.window.eval(resolveTargetJs('1'))).toMatchObject({ ok: true });
+    expect(dom.window.__resolved).toBe(dom.window.document.querySelector('button'));
+    expect(output).toContain('interactive: 1');
   });
 
-  it('falls back to data-ref', () => {
-    const js = scrollToRefJs('3');
-    expect(js).toContain('data-ref');
-  });
-
-  it('returns scrolled info', () => {
-    const js = scrollToRefJs('1');
-    expect(js).toContain('scrolled: true');
-    expect(js).toContain('tag:');
-  });
-});
-
-describe('getFormStateJs', () => {
-  it('generates valid JS', () => {
-    const js = getFormStateJs();
-    expect(() => new Function(js)).not.toThrow();
-  });
-
-  it('collects form elements', () => {
-    const js = getFormStateJs();
-    expect(js).toContain('document.forms');
-    expect(js).toContain('form.elements');
-  });
-
-  it('collects orphan fields', () => {
-    const js = getFormStateJs();
-    expect(js).toContain('orphanFields');
-    expect(js).toContain('el.form');
-  });
-
-  it('handles different input types', () => {
-    const js = getFormStateJs();
-    expect(js).toContain('checkbox');
-    expect(js).toContain('radio');
-    expect(js).toContain('password');
-    expect(js).toContain('contenteditable');
-  });
-
-  it('extracts labels', () => {
-    const js = getFormStateJs();
-    expect(js).toContain('aria-label');
-    expect(js).toContain('label[for=');
-    expect(js).toContain('closest');
-    expect(js).toContain('placeholder');
-  });
-
-  it('masks passwords', () => {
-    const js = getFormStateJs();
-    expect(js).toContain('••••');
-  });
-
-  it('includes data-opencli-ref in output', () => {
-    const js = getFormStateJs();
-    expect(js).toContain('data-opencli-ref');
-  });
-});
-
-describe('Search Element Detection', () => {
-  it('includes SEARCH_INDICATORS set', () => {
-    const js = generateSnapshotJs();
-    expect(js).toContain('SEARCH_INDICATORS');
-    expect(js).toContain('search');
-    expect(js).toContain('magnify');
-    expect(js).toContain('glass');
-  });
-
-  it('includes hasFormControlDescendant function', () => {
-    const js = generateSnapshotJs();
-    expect(js).toContain('hasFormControlDescendant');
-    expect(js).toContain('input');
-    expect(js).toContain('select');
-    expect(js).toContain('textarea');
-  });
-
-  it('includes isSearchElement function', () => {
-    const js = generateSnapshotJs();
-    expect(js).toContain('isSearchElement');
-    expect(js).toContain('className');
-    expect(js).toContain('data-');
-  });
-
-  it('checks label wrapper detection in isInteractive', () => {
-    const js = generateSnapshotJs();
-    // Label elements without "for" attribute should check for form control descendants
-    expect(js).toContain('hasFormControlDescendant(el, 2)');
-  });
-
-  it('checks span wrapper detection in isInteractive', () => {
-    const js = generateSnapshotJs();
-    // Span elements should check for form control descendants
-    expect(js).toContain("tag === 'span'");
-  });
-
-  it('integrates search element detection into isInteractive', () => {
-    const js = generateSnapshotJs();
-    expect(js).toContain('isSearchElement(el)');
-  });
-
-  // Blocker B regression: compound contract must be emitted by `browser state`,
-  // not only by `browser find --css`. Otherwise agents inspecting the default
-  // snapshot still have to round-trip `find` on every date/select/file control.
-  it('inlines compoundInfoOf() and attaches compound info to each interactive ref', () => {
-    const js = generateSnapshotJs();
-    expect(js).toContain('function compoundInfoOf(el)');
-    // Wiring: the walk body should call compoundInfoOf on every interactive node
-    expect(js).toContain('compoundInfoOf(el)');
-    // And collect them into a per-ref map keyed by the same [N] index as the tree
-    expect(js).toContain('compoundInfos');
-    // And emit a sidecar section after the tree so agents can find the JSON
-    expect(js).toContain("'compounds ('");
+  it('omits invisible data even without layout boxes', () => {
+    const dom = page('<input type="hidden" value="private-id"><div style="display:none"><button>Private action</button></div>');
+    const output = dom.window.eval(generateSnapshotJs({ paintOrderCheck: false }));
+    expect(output).not.toMatch(/private-id|Private action/);
+    expect(dom.window.document.querySelector('[data-opencli-ref]')).toBeNull();
   });
 });

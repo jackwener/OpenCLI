@@ -1,5 +1,6 @@
 import { cli, Strategy } from '@jackwener/opencli/registry';
 import { ArgumentError, AuthRequiredError, CommandExecutionError } from '@jackwener/opencli/errors';
+import { escapeRestliValue, linkedInFetch, normalizeWhitespace, requireLinkedInCookie } from './shared.js';
 const LINKEDIN_DOMAIN = 'linkedin.com';
 const MIN_LIMIT = 1;
 const MAX_LIMIT = 100;
@@ -67,9 +68,6 @@ function mapFilterValues(input, mapping, label) {
     });
     return [...new Set(resolved)];
 }
-function normalizeWhitespace(value) {
-    return String(value ?? '').replace(/\s+/g, ' ').trim();
-}
 function parseIntegerArg(value, label, fallback, min, max = Infinity) {
     if (value === undefined || value === null || value === '')
         return fallback;
@@ -103,10 +101,10 @@ function buildVoyagerSearchQuery(input) {
         input.remoteTypes.length;
     const parts = [
         'origin:' + (hasFilters ? 'JOB_SEARCH_PAGE_JOB_FILTER' : 'JOB_SEARCH_PAGE_OTHER_ENTRY'),
-        'keywords:' + input.keywords,
+        'keywords:' + escapeRestliValue(input.keywords),
     ];
     if (input.location) {
-        parts.push('locationUnion:(seoLocation:(location:' + input.location + '))');
+        parts.push('locationUnion:(seoLocation:(location:' + escapeRestliValue(input.location) + '))');
     }
     const filters = [];
     if (input.companyIds.length)
@@ -130,6 +128,8 @@ function buildVoyagerUrl(input, offset, count) {
         count: String(count),
         q: 'jobSearch',
     });
+    // Only structural characters are restored; values were Rest.li-escaped
+    // first, so their %2C etc. stay encoded as %252C.
     const query = encodeURIComponent(buildVoyagerSearchQuery(input))
         .replace(/%3A/gi, ':')
         .replace(/%2C/gi, ',')
@@ -245,19 +245,12 @@ async function fetchJobCards(page, input) {
     const MAX_BATCH = 25;
     const allJobs = [];
     let offset = input.start;
-    // Read JSESSIONID directly from the cookie store via CDP — zero page.evaluate round-trip
-    const cookies = await page.getCookies({ url: 'https://www.linkedin.com' });
-    const jsession = cookies.find((c) => c.name === 'JSESSIONID')?.value;
-    if (!jsession) {
-        throw new AuthRequiredError(LINKEDIN_DOMAIN, 'LinkedIn JSESSIONID cookie not found. Please sign in to LinkedIn in the browser.');
-    }
-    const csrf = jsession.replace(/^"|"$/g, '');
+    const csrf = await requireLinkedInCookie(page, 'linkedin search');
     while (allJobs.length < input.limit) {
         const count = Math.min(MAX_BATCH, input.limit - allJobs.length);
         const apiPath = buildVoyagerUrl(input, offset, count);
         const batch = await page.evaluate(`(async () => {
-      const res = await fetch(${JSON.stringify(apiPath)}, {
-        credentials: 'include',
+      const res = await (${linkedInFetch.toString()})(${JSON.stringify(apiPath)}, {
         headers: { 'csrf-token': ${JSON.stringify(csrf)}, 'x-restli-protocol-version': '2.0.0' },
       });
       if (res.status === 401 || res.status === 403) {
@@ -313,6 +306,38 @@ async function fetchJobCards(page, input) {
     }));
 }
 // ── Job detail enrichment (--details flag) ────────────────────────────
+// The job description is located by its English "About the job" heading when
+// present, otherwise by LinkedIn's description container classes, so localized
+// UIs (e.g. "Sobre a vaga") still resolve. Runs inside the browser; keep it
+// self-contained for script injection.
+function findJobDescriptionRoot(doc) {
+    const norm = (v) => (v || '').replace(/\s+/g, ' ').trim();
+    const heading = [...doc.querySelectorAll('h1,h2,h3,h4')]
+        .find(el => norm(el.textContent).toLowerCase() === 'about the job');
+    // Nearest (most specific) container led by that heading, avoiding outer
+    // wrappers that include unrelated text.
+    for (let el = heading?.parentElement; el; el = el.parentElement) {
+        if (el.matches('div, section, article') && el.querySelector('h1,h2,h3,h4') === heading
+            && norm(el.innerText || el.textContent).length > 'About the job'.length)
+            return el;
+    }
+    return [...doc.querySelectorAll('#job-details, .jobs-description-content__text, .jobs-box__html-content, .jobs-description__content')]
+        .find(el => norm(el.innerText || el.textContent)) || null;
+}
+// Waits until the description is rendered. Not fatal on timeout: the
+// extraction then reports detail_error "missing description".
+function buildJobDescriptionWaitScript(timeoutMs) {
+    return `(async () => {
+      const find = ${findJobDescriptionRoot.toString()};
+      const deadline = Date.now() + ${timeoutMs};
+      while (Date.now() < deadline) {
+        if (find(document)) return true;
+        await new Promise(resolve => setTimeout(resolve, 250));
+      }
+      return false;
+    })()`;
+}
+//
 //
 // Per-row failures should NOT abort the whole list (--details enriches N rows;
 // partial failure is expected). But silent empty-string fields hide the failure
@@ -338,12 +363,11 @@ async function enrichJobDetails(page, jobs) {
         try {
             await page.goto(job.url);
             await assertLinkedInAuthenticated(page, 'LinkedIn job detail');
-            await page.wait({ text: 'About the job', timeout: 8 });
+            await page.evaluate(buildJobDescriptionWaitScript(8000));
             // Expand "Show more" button if present
             await page.evaluate(`(() => {
         const norm = (v) => (v || '').replace(/\\s+/g, ' ').trim().toLowerCase();
-        const section = [...document.querySelectorAll('div, section, article')]
-          .find(el => norm(el.querySelector('h1,h2,h3,h4')?.textContent || '') === 'about the job');
+        const section = (${findJobDescriptionRoot.toString()})(document);
         const btn = [...(section?.querySelectorAll('button, a[role="button"]') || [])]
           .find(el => /more/.test(norm(el.textContent || '')) || /more/.test(norm(el.getAttribute('aria-label') || '')));
         if (btn) btn.click();
@@ -352,17 +376,8 @@ async function enrichJobDetails(page, jobs) {
             // Extract description and apply URL
             const detail = await page.evaluate(`(() => {
         const norm = (v) => (v || '').replace(/\\s+/g, ' ').trim();
-        // Find the most specific (shortest) container with "About the job" heading
-        // Shortest = most specific DOM node, avoiding outer wrappers that include unrelated text
-        const candidates = [...document.querySelectorAll('div, section, article')]
-          .map(el => ({
-            heading: norm(el.querySelector('h1,h2,h3,h4')?.textContent || ''),
-            text: norm(el.innerText || ''),
-          }))
-          .filter(c => c.text && c.heading.toLowerCase() === 'about the job' && c.text.length > 'About the job'.length)
-          .sort((a, b) => a.text.length - b.text.length);
-
-        const description = candidates[0]?.text.replace(/^About the job\\s*/i, '') || '';
+        const root = (${findJobDescriptionRoot.toString()})(document);
+        const description = norm(root?.innerText || root?.textContent || '').replace(/^About the job\\s*/i, '');
         const applyLink = [...document.querySelectorAll('a[href]')]
           .map(a => ({ href: a.href || '', text: norm(a.textContent || ''), aria: norm(a.getAttribute('aria-label') || '') }))
           .find(a => /apply/i.test(a.text) || /apply/i.test(a.aria));
@@ -427,7 +442,6 @@ cli({
             searchParams.set('location', location);
         await page.goto(`https://www.linkedin.com/jobs/search/?${searchParams.toString()}`);
         await assertLinkedInAuthenticated(page, 'LinkedIn search');
-        await page.wait({ text: 'Jobs', timeout: 10 });
         const companyIds = await resolveCompanyIds(page, kwargs.company);
         const input = {
             keywords,
@@ -455,6 +469,8 @@ export const __test__ = {
     looksLinkedInAuthWallText,
     assertLinkedInAuthenticated,
     enrichJobDetails,
+    findJobDescriptionRoot,
+    buildVoyagerUrl,
     EXPERIENCE_LEVELS,
     JOB_TYPES,
     DATE_POSTED,

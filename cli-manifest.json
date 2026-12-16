@@ -954,7 +954,7 @@
     "description": "获取36氪文章正文内容",
     "access": "read",
     "domain": "www.36kr.com",
-    "strategy": "intercept",
+    "strategy": "ui",
     "browser": true,
     "args": [
       {
@@ -1650,881 +1650,6 @@
     "sourceFile": "amazon/auth.js",
     "navigateBefore": false,
     "siteSession": "persistent"
-  },
-  {
-    "site": "antigravity",
-    "name": "add-context",
-    "description": "Click the Add context button in the composer (opens file/URL picker for context attachment).",
-    "access": "write",
-    "domain": "127.0.0.1",
-    "strategy": "ui",
-    "browser": true,
-    "args": [],
-    "columns": [
-      "Status"
-    ],
-    "type": "js",
-    "modulePath": "antigravity/audit-extras.js",
-    "sourceFile": "antigravity/audit-extras.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "antigravity",
-    "name": "cookies",
-    "description": "List cookies on the Antigravity renderer (JS-visible via document.cookie).",
-    "access": "read",
-    "domain": "127.0.0.1",
-    "strategy": "ui",
-    "browser": true,
-    "args": [],
-    "columns": [
-      "Index",
-      "Key",
-      "Bytes",
-      "Name",
-      "Preview",
-      "Database",
-      "Version",
-      "Kind",
-      "Path",
-      "Workspace Id",
-      "Folder",
-      "Modified",
-      "Field",
-      "Value"
-    ],
-    "type": "js",
-    "modulePath": "antigravity/storage.js",
-    "sourceFile": "antigravity/storage.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "antigravity",
-    "name": "copy-code",
-    "description": "Return the text of a code block in the current conversation. Default: last code block; pass --index N (1-based from top) to pick a specific one.",
-    "access": "read",
-    "domain": "127.0.0.1",
-    "strategy": "ui",
-    "browser": true,
-    "args": [
-      {
-        "name": "index",
-        "type": "int",
-        "required": false,
-        "help": "1-based index of code block (default: last)"
-      }
-    ],
-    "columns": [
-      "Field",
-      "Value"
-    ],
-    "type": "js",
-    "modulePath": "antigravity/audit-extras.js",
-    "sourceFile": "antigravity/audit-extras.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "antigravity",
-    "name": "copy-message",
-    "description": "Return the text of the last assistant message (best-effort: walks up from the last visible Copy button).",
-    "access": "write",
-    "domain": "127.0.0.1",
-    "strategy": "ui",
-    "browser": true,
-    "args": [
-      {
-        "name": "click-button",
-        "type": "boolean",
-        "default": false,
-        "required": false,
-        "help": "Also click the in-UI Copy button"
-      }
-    ],
-    "columns": [
-      "Field",
-      "Value"
-    ],
-    "type": "js",
-    "modulePath": "antigravity/audit-extras.js",
-    "sourceFile": "antigravity/audit-extras.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "antigravity",
-    "name": "delete",
-    "description": "Delete an Antigravity conversation by ID. Antigravity asks for confirmation; we click through it. Require --yes to actually delete.",
-    "access": "write",
-    "domain": "127.0.0.1",
-    "strategy": "ui",
-    "browser": true,
-    "args": [
-      {
-        "name": "id",
-        "type": "string",
-        "required": true,
-        "positional": true,
-        "help": "Conversation UUID (the part after \"convo-pill-\" in the sidebar testid)"
-      },
-      {
-        "name": "yes",
-        "type": "boolean",
-        "default": false,
-        "required": false,
-        "help": "Actually delete (default: dry-run preview)"
-      }
-    ],
-    "columns": [
-      "status",
-      "id"
-    ],
-    "type": "js",
-    "modulePath": "antigravity/delete.js",
-    "sourceFile": "antigravity/delete.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "antigravity",
-    "name": "display-options",
-    "description": "Open the Display Options menu and list its items.",
-    "access": "read",
-    "domain": "127.0.0.1",
-    "strategy": "ui",
-    "browser": true,
-    "args": [],
-    "columns": [
-      "Index",
-      "Item"
-    ],
-    "type": "js",
-    "modulePath": "antigravity/audit-extras.js",
-    "sourceFile": "antigravity/audit-extras.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "antigravity",
-    "name": "dump",
-    "description": "Dump the DOM to help AI understand the UI",
-    "access": "read",
-    "domain": "localhost",
-    "strategy": "ui",
-    "browser": true,
-    "args": [],
-    "columns": [
-      "htmlFile",
-      "snapFile"
-    ],
-    "type": "js",
-    "modulePath": "antigravity/dump.js",
-    "sourceFile": "antigravity/dump.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "antigravity",
-    "name": "extract-code",
-    "description": "Extract multi-line code blocks from the current Antigravity conversation",
-    "access": "read",
-    "domain": "localhost",
-    "strategy": "ui",
-    "browser": true,
-    "args": [],
-    "columns": [
-      "code"
-    ],
-    "type": "js",
-    "modulePath": "antigravity/extract-code.js",
-    "sourceFile": "antigravity/extract-code.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "antigravity",
-    "name": "history",
-    "description": "List visible Antigravity conversations from the sidebar",
-    "access": "read",
-    "domain": "127.0.0.1",
-    "strategy": "ui",
-    "browser": true,
-    "args": [
-      {
-        "name": "limit",
-        "type": "int",
-        "default": 50,
-        "required": false,
-        "help": "Max conversations to return"
-      }
-    ],
-    "columns": [
-      "Index",
-      "Id",
-      "Title"
-    ],
-    "type": "js",
-    "modulePath": "antigravity/history.js",
-    "sourceFile": "antigravity/history.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "antigravity",
-    "name": "idb-list",
-    "description": "List IndexedDB databases on the Antigravity renderer.",
-    "access": "read",
-    "domain": "127.0.0.1",
-    "strategy": "ui",
-    "browser": true,
-    "args": [],
-    "columns": [
-      "Index",
-      "Key",
-      "Bytes",
-      "Name",
-      "Preview",
-      "Database",
-      "Version",
-      "Kind",
-      "Path",
-      "Workspace Id",
-      "Folder",
-      "Modified",
-      "Field",
-      "Value"
-    ],
-    "type": "js",
-    "modulePath": "antigravity/storage.js",
-    "sourceFile": "antigravity/storage.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "antigravity",
-    "name": "mark-read",
-    "description": "Mark an unread Antigravity conversation as read. Fails if the row is already read or the postcondition cannot be verified.",
-    "access": "write",
-    "domain": "127.0.0.1",
-    "strategy": "ui",
-    "browser": true,
-    "args": [
-      {
-        "name": "id",
-        "type": "string",
-        "required": true,
-        "positional": true,
-        "help": "Conversation UUID (the part after \"convo-pill-\" in the sidebar testid)"
-      }
-    ],
-    "columns": [
-      "status",
-      "id",
-      "clicked"
-    ],
-    "type": "js",
-    "modulePath": "antigravity/mark-read.js",
-    "sourceFile": "antigravity/mark-read.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "antigravity",
-    "name": "model",
-    "description": "Read or switch the active model in Antigravity. Without arguments, reports the current model. With <name> (substring, case-insensitive), switches.",
-    "access": "write",
-    "domain": "127.0.0.1",
-    "strategy": "ui",
-    "browser": true,
-    "args": [
-      {
-        "name": "name",
-        "type": "str",
-        "required": false,
-        "positional": true,
-        "help": "Substring (case-insensitive) of target model name. Omit to read current."
-      },
-      {
-        "name": "list",
-        "type": "boolean",
-        "default": false,
-        "required": false,
-        "help": "List models in the picker (does not switch)"
-      }
-    ],
-    "columns": [
-      "Status",
-      "Model"
-    ],
-    "type": "js",
-    "modulePath": "antigravity/model.js",
-    "sourceFile": "antigravity/model.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "antigravity",
-    "name": "nav",
-    "description": "Click Go Back or Go Forward (Antigravity in-app history).",
-    "access": "write",
-    "domain": "127.0.0.1",
-    "strategy": "ui",
-    "browser": true,
-    "args": [
-      {
-        "name": "direction",
-        "type": "str",
-        "required": true,
-        "positional": true,
-        "help": "back or forward"
-      }
-    ],
-    "columns": [
-      "Status"
-    ],
-    "type": "js",
-    "modulePath": "antigravity/audit-extras.js",
-    "sourceFile": "antigravity/audit-extras.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "antigravity",
-    "name": "new",
-    "description": "Start a new conversation / clear context in Antigravity",
-    "access": "read",
-    "domain": "localhost",
-    "strategy": "ui",
-    "browser": true,
-    "args": [],
-    "columns": [
-      "status"
-    ],
-    "type": "js",
-    "modulePath": "antigravity/new.js",
-    "sourceFile": "antigravity/new.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "antigravity",
-    "name": "react",
-    "description": "Click \"Good response\" or \"Bad response\" on the LAST assistant message.",
-    "access": "write",
-    "domain": "127.0.0.1",
-    "strategy": "ui",
-    "browser": true,
-    "args": [
-      {
-        "name": "kind",
-        "type": "str",
-        "required": true,
-        "positional": true,
-        "help": "good or bad"
-      }
-    ],
-    "columns": [
-      "Status",
-      "Reaction"
-    ],
-    "type": "js",
-    "modulePath": "antigravity/audit-extras.js",
-    "sourceFile": "antigravity/audit-extras.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "antigravity",
-    "name": "read",
-    "description": "Read the latest chat messages from Antigravity AI",
-    "access": "read",
-    "domain": "localhost",
-    "strategy": "ui",
-    "browser": true,
-    "args": [
-      {
-        "name": "last",
-        "type": "str",
-        "required": false,
-        "help": "Number of recent messages to read (not fully implemented due to generic structure, currently returns full history text or latest chunk)"
-      }
-    ],
-    "columns": [
-      "role",
-      "content"
-    ],
-    "type": "js",
-    "modulePath": "antigravity/read.js",
-    "sourceFile": "antigravity/read.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "antigravity",
-    "name": "recent-paths",
-    "description": "Show Antigravity's recently-opened folders/files (history.recentlyOpenedPathsList).",
-    "access": "read",
-    "domain": "localhost",
-    "strategy": "local",
-    "browser": false,
-    "args": [
-      {
-        "name": "limit",
-        "type": "int",
-        "default": 20,
-        "required": false,
-        "help": "Max rows to return"
-      }
-    ],
-    "columns": [
-      "Index",
-      "Key",
-      "Bytes",
-      "Name",
-      "Preview",
-      "Database",
-      "Version",
-      "Kind",
-      "Path",
-      "Workspace Id",
-      "Folder",
-      "Modified",
-      "Field",
-      "Value"
-    ],
-    "type": "js",
-    "modulePath": "antigravity/storage.js",
-    "sourceFile": "antigravity/storage.js"
-  },
-  {
-    "site": "antigravity",
-    "name": "rename",
-    "description": "Rename an Antigravity conversation by ID (NOT YET IMPLEMENTED — see source comment).",
-    "access": "write",
-    "domain": "127.0.0.1",
-    "strategy": "ui",
-    "browser": true,
-    "args": [
-      {
-        "name": "id",
-        "type": "string",
-        "required": true,
-        "positional": true,
-        "help": "Conversation UUID (the part after \"convo-pill-\" in the sidebar testid)"
-      },
-      {
-        "name": "title",
-        "type": "string",
-        "required": true,
-        "positional": true,
-        "help": "New title"
-      }
-    ],
-    "columns": [
-      "status"
-    ],
-    "type": "js",
-    "modulePath": "antigravity/rename.js",
-    "sourceFile": "antigravity/rename.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "antigravity",
-    "name": "revert",
-    "description": "Click the revert button (per-message revert for agent changes). Requires --yes (this modifies your workspace).",
-    "access": "write",
-    "domain": "127.0.0.1",
-    "strategy": "ui",
-    "browser": true,
-    "args": [
-      {
-        "name": "yes",
-        "type": "boolean",
-        "default": false,
-        "required": false,
-        "help": "Actually revert (default: dry-run)"
-      }
-    ],
-    "columns": [
-      "Status"
-    ],
-    "type": "js",
-    "modulePath": "antigravity/audit-extras.js",
-    "sourceFile": "antigravity/audit-extras.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "antigravity",
-    "name": "send",
-    "description": "Send a message to Antigravity AI via the internal Lexical editor",
-    "access": "write",
-    "domain": "localhost",
-    "strategy": "ui",
-    "browser": true,
-    "args": [
-      {
-        "name": "message",
-        "type": "str",
-        "required": true,
-        "positional": true,
-        "help": "The message text to send"
-      }
-    ],
-    "columns": [
-      "Status",
-      "Message"
-    ],
-    "type": "js",
-    "modulePath": "antigravity/send.js",
-    "sourceFile": "antigravity/send.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "antigravity",
-    "name": "settings",
-    "description": "Click the Antigravity settings button (matched by data-testid=\"settings-button\").",
-    "access": "write",
-    "domain": "127.0.0.1",
-    "strategy": "ui",
-    "browser": true,
-    "args": [],
-    "columns": [
-      "Status"
-    ],
-    "type": "js",
-    "modulePath": "antigravity/audit-extras.js",
-    "sourceFile": "antigravity/audit-extras.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "antigravity",
-    "name": "settings-read",
-    "description": "Read Antigravity's user settings.json (theme, proxy, agCockpit, tfa.system.autoAccept, etc.).",
-    "access": "read",
-    "domain": "localhost",
-    "strategy": "local",
-    "browser": false,
-    "args": [],
-    "columns": [
-      "Index",
-      "Key",
-      "Bytes",
-      "Name",
-      "Preview",
-      "Database",
-      "Version",
-      "Kind",
-      "Path",
-      "Workspace Id",
-      "Folder",
-      "Modified",
-      "Field",
-      "Value"
-    ],
-    "type": "js",
-    "modulePath": "antigravity/storage.js",
-    "sourceFile": "antigravity/storage.js"
-  },
-  {
-    "site": "antigravity",
-    "name": "sidebar-toggle",
-    "description": "Click Toggle Sidebar (collapses/expands the Antigravity sidebar).",
-    "access": "write",
-    "domain": "127.0.0.1",
-    "strategy": "ui",
-    "browser": true,
-    "args": [],
-    "columns": [
-      "Status"
-    ],
-    "type": "js",
-    "modulePath": "antigravity/audit-extras.js",
-    "sourceFile": "antigravity/audit-extras.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "antigravity",
-    "name": "state-get",
-    "description": "Read one value from Antigravity's state.vscdb. Pass --workspace <id> for per-workspace.",
-    "access": "read",
-    "domain": "localhost",
-    "strategy": "local",
-    "browser": false,
-    "args": [
-      {
-        "name": "key",
-        "type": "str",
-        "required": true,
-        "positional": true,
-        "help": "Storage key name"
-      },
-      {
-        "name": "workspace",
-        "type": "str",
-        "required": false,
-        "help": "Workspace id (from workspaces-list) to query per-workspace DB"
-      },
-      {
-        "name": "max-bytes",
-        "type": "int",
-        "default": 8000,
-        "required": false,
-        "help": "Truncate value to this many chars"
-      }
-    ],
-    "columns": [
-      "Index",
-      "Key",
-      "Bytes",
-      "Name",
-      "Preview",
-      "Database",
-      "Version",
-      "Kind",
-      "Path",
-      "Workspace Id",
-      "Folder",
-      "Modified",
-      "Field",
-      "Value"
-    ],
-    "type": "js",
-    "modulePath": "antigravity/storage.js",
-    "sourceFile": "antigravity/storage.js"
-  },
-  {
-    "site": "antigravity",
-    "name": "state-keys",
-    "description": "List keys in Antigravity's globalStorage state.vscdb (VSCode-style). Pass --workspace <id> to query a per-workspace DB. Works while Antigravity is closed.",
-    "access": "read",
-    "domain": "localhost",
-    "strategy": "local",
-    "browser": false,
-    "args": [
-      {
-        "name": "filter",
-        "type": "str",
-        "required": false,
-        "help": "Case-insensitive substring filter over keys"
-      },
-      {
-        "name": "workspace",
-        "type": "str",
-        "required": false,
-        "help": "Workspace id (from workspaces-list) to query per-workspace DB"
-      },
-      {
-        "name": "limit",
-        "type": "int",
-        "default": 200,
-        "required": false,
-        "help": "Max rows to return"
-      }
-    ],
-    "columns": [
-      "Index",
-      "Key",
-      "Bytes",
-      "Name",
-      "Preview",
-      "Database",
-      "Version",
-      "Kind",
-      "Path",
-      "Workspace Id",
-      "Folder",
-      "Modified",
-      "Field",
-      "Value"
-    ],
-    "type": "js",
-    "modulePath": "antigravity/storage.js",
-    "sourceFile": "antigravity/storage.js"
-  },
-  {
-    "site": "antigravity",
-    "name": "status",
-    "description": "Check Antigravity CDP connection and get current page state",
-    "access": "read",
-    "domain": "localhost",
-    "strategy": "ui",
-    "browser": true,
-    "args": [],
-    "columns": [
-      "status",
-      "url",
-      "title"
-    ],
-    "type": "js",
-    "modulePath": "antigravity/status.js",
-    "sourceFile": "antigravity/status.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "antigravity",
-    "name": "storage-get",
-    "description": "Read a single localStorage / sessionStorage value on the Antigravity renderer.",
-    "access": "read",
-    "domain": "127.0.0.1",
-    "strategy": "ui",
-    "browser": true,
-    "args": [
-      {
-        "name": "key",
-        "type": "str",
-        "required": true,
-        "positional": true,
-        "help": "Storage key name"
-      },
-      {
-        "name": "storage",
-        "type": "str",
-        "default": "local",
-        "required": false,
-        "help": "\"local\" or \"session\""
-      },
-      {
-        "name": "max-bytes",
-        "type": "int",
-        "default": 4000,
-        "required": false,
-        "help": "Truncate value to this many chars"
-      }
-    ],
-    "columns": [
-      "Index",
-      "Key",
-      "Bytes",
-      "Name",
-      "Preview",
-      "Database",
-      "Version",
-      "Kind",
-      "Path",
-      "Workspace Id",
-      "Folder",
-      "Modified",
-      "Field",
-      "Value"
-    ],
-    "type": "js",
-    "modulePath": "antigravity/storage.js",
-    "sourceFile": "antigravity/storage.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "antigravity",
-    "name": "storage-keys",
-    "description": "List localStorage / sessionStorage keys on the Antigravity renderer (CDP).",
-    "access": "read",
-    "domain": "127.0.0.1",
-    "strategy": "ui",
-    "browser": true,
-    "args": [
-      {
-        "name": "storage",
-        "type": "str",
-        "default": "local",
-        "required": false,
-        "help": "\"local\" or \"session\""
-      },
-      {
-        "name": "filter",
-        "type": "str",
-        "required": false,
-        "help": "Case-insensitive substring filter"
-      },
-      {
-        "name": "limit",
-        "type": "int",
-        "default": 100,
-        "required": false,
-        "help": "Max rows to return"
-      }
-    ],
-    "columns": [
-      "Index",
-      "Key",
-      "Bytes",
-      "Name",
-      "Preview",
-      "Database",
-      "Version",
-      "Kind",
-      "Path",
-      "Workspace Id",
-      "Folder",
-      "Modified",
-      "Field",
-      "Value"
-    ],
-    "type": "js",
-    "modulePath": "antigravity/storage.js",
-    "sourceFile": "antigravity/storage.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "antigravity",
-    "name": "toggle-aux",
-    "description": "Toggle the Auxiliary Pane (Antigravity's secondary panel for code/preview).",
-    "access": "write",
-    "domain": "127.0.0.1",
-    "strategy": "ui",
-    "browser": true,
-    "args": [],
-    "columns": [
-      "Status"
-    ],
-    "type": "js",
-    "modulePath": "antigravity/audit-extras.js",
-    "sourceFile": "antigravity/audit-extras.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "antigravity",
-    "name": "watch",
-    "description": "Stream new chat messages from Antigravity in real-time",
-    "access": "read",
-    "domain": "localhost",
-    "strategy": "ui",
-    "browser": true,
-    "args": [
-      {
-        "name": "timeout",
-        "type": "int",
-        "default": 86400,
-        "required": false,
-        "help": "Max seconds to keep watching (default: 86400 — 24h)"
-      }
-    ],
-    "columns": [],
-    "type": "js",
-    "modulePath": "antigravity/watch.js",
-    "sourceFile": "antigravity/watch.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "antigravity",
-    "name": "workspaces-list",
-    "description": "List Antigravity workspaceStorage entries (each represents a previously-opened folder).",
-    "access": "read",
-    "domain": "localhost",
-    "strategy": "local",
-    "browser": false,
-    "args": [
-      {
-        "name": "limit",
-        "type": "int",
-        "default": 50,
-        "required": false,
-        "help": "Max rows to return"
-      }
-    ],
-    "columns": [
-      "Index",
-      "Key",
-      "Bytes",
-      "Name",
-      "Preview",
-      "Database",
-      "Version",
-      "Kind",
-      "Path",
-      "Workspace Id",
-      "Folder",
-      "Modified",
-      "Field",
-      "Value"
-    ],
-    "type": "js",
-    "modulePath": "antigravity/storage.js",
-    "sourceFile": "antigravity/storage.js"
   },
   {
     "site": "apple-podcasts",
@@ -3533,7 +2658,7 @@
   {
     "site": "bilibili",
     "name": "comments",
-    "description": "获取 B站视频评论（官方 API；用 --parent <rpid> 读取某条评论下的「楼中楼」回复）",
+    "description": "获取 B站视频评论（官方 API；用 --parent <rpid> 读取某条评论下的「楼中楼」回复；用 --top 只看置顶评论）",
     "access": "read",
     "domain": "www.bilibili.com",
     "strategy": "cookie",
@@ -3551,6 +2676,13 @@
         "type": "int",
         "required": false,
         "help": "rpid of a comment — fetch the replies under it instead of top-level comments"
+      },
+      {
+        "name": "top",
+        "type": "boolean",
+        "default": false,
+        "required": false,
+        "help": "只返回置顶评论（与 --parent 互斥）"
       },
       {
         "name": "limit",
@@ -3573,6 +2705,35 @@
     "modulePath": "bilibili/comments.js",
     "sourceFile": "bilibili/comments.js",
     "navigateBefore": "https://www.bilibili.com"
+  },
+  {
+    "site": "bilibili",
+    "name": "creator-stats",
+    "description": "读取当前账号最近稿件的核心创作指标（需登录创作中心）",
+    "access": "read",
+    "example": "opencli bilibili creator-stats <bvid-or-video-url> -f json",
+    "domain": "member.bilibili.com",
+    "strategy": "cookie",
+    "browser": true,
+    "args": [
+      {
+        "name": "bvid",
+        "type": "string",
+        "required": true,
+        "positional": true,
+        "help": "Exact case-sensitive BV ID or bilibili.com video URL"
+      }
+    ],
+    "columns": [
+      "bvid",
+      "metric",
+      "value",
+      "unit"
+    ],
+    "type": "js",
+    "modulePath": "bilibili/creator-stats.js",
+    "sourceFile": "bilibili/creator-stats.js",
+    "navigateBefore": "https://member.bilibili.com/platform/home"
   },
   {
     "site": "bilibili",
@@ -3741,11 +2902,22 @@
     "columns": [
       "rank",
       "time",
+      "pub_ts",
       "author",
+      "mid",
       "title",
       "type",
+      "duration",
+      "duration_sec",
+      "plays",
+      "danmaku",
       "likes",
-      "url"
+      "url",
+      "bvid",
+      "cover",
+      "face",
+      "desc",
+      "only_fans"
     ],
     "type": "js",
     "modulePath": "bilibili/feed.js",
@@ -4028,14 +3200,32 @@
         "default": 20,
         "required": false,
         "help": "Number of results"
+      },
+      {
+        "name": "within-days",
+        "type": "int",
+        "default": 0,
+        "required": false,
+        "help": "Video search only: keep videos published in the last N days (0 = no limit); results stay in relevance order"
       }
     ],
     "columns": [
       "rank",
       "title",
       "author",
+      "mid",
       "score",
-      "url"
+      "plays",
+      "likes",
+      "danmaku",
+      "favorites",
+      "duration",
+      "duration_sec",
+      "pubdate_ts",
+      "url",
+      "cover",
+      "face",
+      "desc"
     ],
     "type": "js",
     "modulePath": "bilibili/search.js",
@@ -4075,7 +3265,9 @@
       "index",
       "from",
       "to",
-      "content"
+      "content",
+      "language",
+      "track_type"
     ],
     "type": "js",
     "modulePath": "bilibili/subtitle.js",
@@ -4179,8 +3371,18 @@
       "title",
       "plays",
       "likes",
+      "likes_known",
+      "comments",
+      "danmaku",
       "date",
-      "url"
+      "created_ts",
+      "duration",
+      "duration_sec",
+      "url",
+      "bvid",
+      "cover",
+      "desc",
+      "is_pay"
     ],
     "type": "js",
     "modulePath": "bilibili/user-videos.js",
@@ -5469,7 +4671,7 @@
     "description": "BOSS直聘查看职位详情",
     "access": "read",
     "domain": "www.zhipin.com",
-    "strategy": "cookie",
+    "strategy": "ui",
     "browser": true,
     "args": [
       {
@@ -5477,7 +4679,7 @@
         "type": "str",
         "required": true,
         "positional": true,
-        "help": "Security ID from search results (securityId field)"
+        "help": "Security ID from search results (security_id field)"
       }
     ],
     "columns": [
@@ -5486,7 +4688,7 @@
       "experience",
       "degree",
       "city",
-      "district",
+      "address",
       "description",
       "skills",
       "welfare",
@@ -5497,13 +4699,14 @@
       "industry",
       "scale",
       "stage",
-      "address",
       "url"
     ],
     "type": "js",
     "modulePath": "boss/detail.js",
     "sourceFile": "boss/detail.js",
-    "navigateBefore": false
+    "navigateBefore": false,
+    "siteSession": "persistent",
+    "defaultWindowMode": "background"
   },
   {
     "site": "boss",
@@ -5794,7 +4997,7 @@
     "description": "BOSS直聘搜索职位（不带关键词时返回为你推荐职位）",
     "access": "read",
     "domain": "www.zhipin.com",
-    "strategy": "cookie",
+    "strategy": "intercept",
     "browser": true,
     "args": [
       {
@@ -5877,7 +5080,9 @@
     "type": "js",
     "modulePath": "boss/search.js",
     "sourceFile": "boss/search.js",
-    "navigateBefore": false
+    "navigateBefore": false,
+    "siteSession": "persistent",
+    "defaultWindowMode": "background"
   },
   {
     "site": "boss",
@@ -6243,6 +5448,70 @@
     "type": "js",
     "modulePath": "chatgpt/ask.js",
     "sourceFile": "chatgpt/ask.js",
+    "navigateBefore": false,
+    "siteSession": "persistent"
+  },
+  {
+    "site": "chatgpt",
+    "name": "ask-file",
+    "description": "Send a prompt to ChatGPT with attached local file(s) (images, documents, code) and return the assistant response",
+    "access": "write",
+    "domain": "chatgpt.com",
+    "strategy": "cookie",
+    "browser": true,
+    "args": [
+      {
+        "name": "prompt",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "Prompt to send"
+      },
+      {
+        "name": "file",
+        "type": "str",
+        "required": true,
+        "help": "Local file path(s) to attach, comma-separated (e.g. \"screenshot.png,notes.txt\")"
+      },
+      {
+        "name": "timeout",
+        "type": "int",
+        "default": 120,
+        "required": false,
+        "help": "Max seconds to wait for response (default: 120)"
+      },
+      {
+        "name": "new",
+        "type": "boolean",
+        "default": false,
+        "required": false,
+        "help": "Start a new chat before sending"
+      },
+      {
+        "name": "conversation",
+        "type": "str",
+        "required": false,
+        "valueRequired": true,
+        "help": "Continue an existing ChatGPT conversation ID or /c/<id> URL"
+      },
+      {
+        "name": "project",
+        "type": "str",
+        "required": false,
+        "valueRequired": true,
+        "help": "Start a new chat inside a ChatGPT project ID or /g/g-p-<id> URL"
+      }
+    ],
+    "columns": [
+      "conversation_id",
+      "conversation_url",
+      "attachments",
+      "response"
+    ],
+    "defaultFormat": "plain",
+    "type": "js",
+    "modulePath": "chatgpt/ask-file.js",
+    "sourceFile": "chatgpt/ask-file.js",
     "navigateBefore": false,
     "siteSession": "persistent"
   },
@@ -6759,390 +6028,6 @@
     "siteSession": "persistent"
   },
   {
-    "site": "chatgpt-app",
-    "name": "ask",
-    "description": "Send a prompt and wait for the AI response (send + wait + read)",
-    "access": "write",
-    "domain": "localhost",
-    "strategy": "public",
-    "browser": false,
-    "args": [
-      {
-        "name": "text",
-        "type": "str",
-        "required": true,
-        "positional": true,
-        "help": "Prompt to send"
-      },
-      {
-        "name": "model",
-        "type": "str",
-        "required": false,
-        "help": "Model/mode to use: auto, instant, thinking, 5.2-instant, 5.2-thinking",
-        "choices": [
-          "auto",
-          "instant",
-          "thinking",
-          "5.2-instant",
-          "5.2-thinking"
-        ]
-      },
-      {
-        "name": "timeout",
-        "type": "int",
-        "default": 30,
-        "required": false,
-        "help": "Max seconds to wait for response (default: 30)"
-      },
-      {
-        "name": "image",
-        "type": "str",
-        "required": false,
-        "help": "Path to local image to attach (optional)"
-      }
-    ],
-    "columns": [
-      "Role",
-      "Text"
-    ],
-    "type": "js",
-    "modulePath": "chatgpt-app/ask.js",
-    "sourceFile": "chatgpt-app/ask.js"
-  },
-  {
-    "site": "chatgpt-app",
-    "name": "model",
-    "description": "Switch ChatGPT Desktop model/mode (auto, instant, thinking, 5.2-instant, 5.2-thinking)",
-    "access": "read",
-    "domain": "localhost",
-    "strategy": "public",
-    "browser": false,
-    "args": [
-      {
-        "name": "model",
-        "type": "str",
-        "required": true,
-        "positional": true,
-        "help": "Model to switch to",
-        "choices": [
-          "auto",
-          "instant",
-          "thinking",
-          "5.2-instant",
-          "5.2-thinking"
-        ]
-      }
-    ],
-    "columns": [
-      "Status",
-      "Model"
-    ],
-    "type": "js",
-    "modulePath": "chatgpt-app/model.js",
-    "sourceFile": "chatgpt-app/model.js"
-  },
-  {
-    "site": "chatgpt-app",
-    "name": "new",
-    "description": "Open a new chat in ChatGPT Desktop App",
-    "access": "write",
-    "domain": "localhost",
-    "strategy": "public",
-    "browser": false,
-    "args": [
-      {
-        "name": "temp",
-        "type": "boolean",
-        "default": false,
-        "required": false,
-        "help": "Open a temporary chat with privacy protection"
-      }
-    ],
-    "columns": [
-      "Status"
-    ],
-    "type": "js",
-    "modulePath": "chatgpt-app/new.js",
-    "sourceFile": "chatgpt-app/new.js"
-  },
-  {
-    "site": "chatgpt-app",
-    "name": "read",
-    "description": "Read the last visible message from the focused ChatGPT Desktop window",
-    "access": "read",
-    "domain": "localhost",
-    "strategy": "public",
-    "browser": false,
-    "args": [],
-    "columns": [
-      "Role",
-      "Text"
-    ],
-    "type": "js",
-    "modulePath": "chatgpt-app/read.js",
-    "sourceFile": "chatgpt-app/read.js"
-  },
-  {
-    "site": "chatgpt-app",
-    "name": "send",
-    "description": "Send a message to the active ChatGPT Desktop App window",
-    "access": "write",
-    "domain": "localhost",
-    "strategy": "public",
-    "browser": false,
-    "args": [
-      {
-        "name": "text",
-        "type": "str",
-        "required": true,
-        "positional": true,
-        "help": "Message to send"
-      },
-      {
-        "name": "model",
-        "type": "str",
-        "required": false,
-        "help": "Model/mode to use: auto, instant, thinking, 5.2-instant, 5.2-thinking",
-        "choices": [
-          "auto",
-          "instant",
-          "thinking",
-          "5.2-instant",
-          "5.2-thinking"
-        ]
-      }
-    ],
-    "columns": [
-      "Status"
-    ],
-    "type": "js",
-    "modulePath": "chatgpt-app/send.js",
-    "sourceFile": "chatgpt-app/send.js"
-  },
-  {
-    "site": "chatgpt-app",
-    "name": "status",
-    "description": "Check if ChatGPT Desktop App is running natively on macOS",
-    "access": "read",
-    "domain": "localhost",
-    "strategy": "public",
-    "browser": false,
-    "args": [],
-    "columns": [
-      "Status"
-    ],
-    "type": "js",
-    "modulePath": "chatgpt-app/status.js",
-    "sourceFile": "chatgpt-app/status.js"
-  },
-  {
-    "site": "chatwise",
-    "name": "ask",
-    "description": "Send a prompt and wait for the AI response (send + wait + read)",
-    "access": "write",
-    "domain": "localhost",
-    "strategy": "ui",
-    "browser": true,
-    "args": [
-      {
-        "name": "text",
-        "type": "str",
-        "required": true,
-        "positional": true,
-        "help": "Prompt to send"
-      },
-      {
-        "name": "timeout",
-        "type": "int",
-        "default": 30,
-        "required": false,
-        "help": "Max seconds to wait (default: 30)"
-      }
-    ],
-    "columns": [
-      "Role",
-      "Text"
-    ],
-    "type": "js",
-    "modulePath": "chatwise/ask.js",
-    "sourceFile": "chatwise/ask.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "chatwise",
-    "name": "export",
-    "description": "Export the current ChatWise conversation to a Markdown file",
-    "access": "read",
-    "domain": "localhost",
-    "strategy": "ui",
-    "browser": true,
-    "args": [
-      {
-        "name": "output",
-        "type": "str",
-        "required": false,
-        "help": "Output file (default: /tmp/chatwise-export.md)"
-      }
-    ],
-    "columns": [
-      "Status",
-      "File",
-      "Messages"
-    ],
-    "type": "js",
-    "modulePath": "chatwise/export.js",
-    "sourceFile": "chatwise/export.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "chatwise",
-    "name": "history",
-    "description": "List conversation history in ChatWise sidebar",
-    "access": "read",
-    "domain": "localhost",
-    "strategy": "ui",
-    "browser": true,
-    "args": [],
-    "columns": [
-      "Index",
-      "Title"
-    ],
-    "type": "js",
-    "modulePath": "chatwise/history.js",
-    "sourceFile": "chatwise/history.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "chatwise",
-    "name": "model",
-    "description": "Get or switch the active AI model in ChatWise",
-    "access": "read",
-    "domain": "localhost",
-    "strategy": "ui",
-    "browser": true,
-    "args": [
-      {
-        "name": "model-name",
-        "type": "str",
-        "required": false,
-        "positional": true,
-        "help": "Model to switch to (e.g. gpt-4, claude-3)"
-      }
-    ],
-    "columns": [
-      "Status",
-      "Model"
-    ],
-    "type": "js",
-    "modulePath": "chatwise/model.js",
-    "sourceFile": "chatwise/model.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "chatwise",
-    "name": "new",
-    "description": "Start a new ChatWise conversation session",
-    "access": "write",
-    "domain": "localhost",
-    "strategy": "ui",
-    "browser": true,
-    "args": [],
-    "columns": [
-      "Status"
-    ],
-    "type": "js",
-    "modulePath": "chatwise/new.js",
-    "sourceFile": "chatwise/new.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "chatwise",
-    "name": "read",
-    "description": "Read the current ChatWise conversation history",
-    "access": "read",
-    "domain": "localhost",
-    "strategy": "ui",
-    "browser": true,
-    "args": [],
-    "columns": [
-      "Content"
-    ],
-    "type": "js",
-    "modulePath": "chatwise/read.js",
-    "sourceFile": "chatwise/read.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "chatwise",
-    "name": "screenshot",
-    "description": "Capture a snapshot of the current ChatWise window (DOM + Accessibility tree)",
-    "access": "read",
-    "domain": "localhost",
-    "strategy": "ui",
-    "browser": true,
-    "args": [
-      {
-        "name": "output",
-        "type": "str",
-        "required": false,
-        "help": "Output file path (default: /tmp/chatwise-snapshot.txt)"
-      }
-    ],
-    "columns": [
-      "Status",
-      "File"
-    ],
-    "type": "js",
-    "modulePath": "chatwise/screenshot.js",
-    "sourceFile": "chatwise/screenshot.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "chatwise",
-    "name": "send",
-    "description": "Send a message to the active ChatWise conversation",
-    "access": "write",
-    "domain": "localhost",
-    "strategy": "ui",
-    "browser": true,
-    "args": [
-      {
-        "name": "text",
-        "type": "str",
-        "required": true,
-        "positional": true,
-        "help": "Message to send"
-      }
-    ],
-    "columns": [
-      "Status",
-      "InjectedText"
-    ],
-    "type": "js",
-    "modulePath": "chatwise/send.js",
-    "sourceFile": "chatwise/send.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "chatwise",
-    "name": "status",
-    "description": "Check active CDP connection to ChatWise Desktop",
-    "access": "read",
-    "domain": "localhost",
-    "strategy": "ui",
-    "browser": true,
-    "args": [],
-    "columns": [
-      "Status",
-      "Url",
-      "Title"
-    ],
-    "type": "js",
-    "modulePath": "chatwise/status.js",
-    "sourceFile": "chatwise/status.js",
-    "navigateBefore": true
-  },
-  {
     "site": "chess",
     "name": "analyze",
     "description": "Open a Chess.com game in the browser analysis board",
@@ -7583,585 +6468,6 @@
     "modulePath": "cnki/search.js",
     "sourceFile": "cnki/search.js",
     "navigateBefore": false
-  },
-  {
-    "site": "codex",
-    "name": "archive",
-    "description": "Archive (Codex's term for delete) the selected conversation via the Chat actions header menu. No confirmation in UI — pass --yes to actually archive.",
-    "access": "write",
-    "domain": "localhost",
-    "strategy": "ui",
-    "browser": true,
-    "args": [
-      {
-        "name": "yes",
-        "type": "boolean",
-        "default": false,
-        "required": false,
-        "help": "Actually archive (default: dry-run preview)"
-      },
-      {
-        "name": "project",
-        "type": "str",
-        "required": false,
-        "help": "Project label or path to select before running the command"
-      },
-      {
-        "name": "conversation",
-        "type": "str",
-        "required": false,
-        "help": "Conversation title to select within --project"
-      },
-      {
-        "name": "index",
-        "type": "str",
-        "required": false,
-        "help": "1-based conversation index within --project"
-      },
-      {
-        "name": "thread-id",
-        "type": "str",
-        "required": false,
-        "help": "Exact Codex thread id to select"
-      }
-    ],
-    "columns": [
-      "status",
-      "thread_id",
-      "project",
-      "conversation"
-    ],
-    "type": "js",
-    "modulePath": "codex/archive.js",
-    "sourceFile": "codex/archive.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "codex",
-    "name": "ask",
-    "description": "Send a prompt to the current or selected Codex conversation and wait for the AI response",
-    "access": "write",
-    "domain": "localhost",
-    "strategy": "ui",
-    "browser": true,
-    "args": [
-      {
-        "name": "text",
-        "type": "str",
-        "required": true,
-        "positional": true,
-        "help": "Prompt to send"
-      },
-      {
-        "name": "timeout",
-        "type": "int",
-        "default": 60,
-        "required": false,
-        "help": "Max seconds to wait for response (default: 60)"
-      },
-      {
-        "name": "project",
-        "type": "str",
-        "required": false,
-        "help": "Project label or path to select before running the command"
-      },
-      {
-        "name": "conversation",
-        "type": "str",
-        "required": false,
-        "help": "Conversation title to select within --project"
-      },
-      {
-        "name": "index",
-        "type": "str",
-        "required": false,
-        "help": "1-based conversation index within --project"
-      },
-      {
-        "name": "thread-id",
-        "type": "str",
-        "required": false,
-        "help": "Exact Codex thread id to select"
-      }
-    ],
-    "columns": [
-      "Role",
-      "Project",
-      "Conversation",
-      "Text"
-    ],
-    "type": "js",
-    "modulePath": "codex/ask.js",
-    "sourceFile": "codex/ask.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "codex",
-    "name": "dump",
-    "description": "Dump the DOM and Accessibility tree of codex for reverse-engineering",
-    "access": "read",
-    "domain": "localhost",
-    "strategy": "ui",
-    "browser": true,
-    "args": [],
-    "columns": [
-      "action",
-      "files"
-    ],
-    "type": "js",
-    "modulePath": "codex/dump.js",
-    "sourceFile": "codex/dump.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "codex",
-    "name": "export",
-    "description": "Export the current Codex conversation to a Markdown file",
-    "access": "read",
-    "domain": "localhost",
-    "strategy": "ui",
-    "browser": true,
-    "args": [
-      {
-        "name": "output",
-        "type": "str",
-        "required": false,
-        "help": "Output file (default: /tmp/codex-export.md)"
-      }
-    ],
-    "columns": [
-      "Status",
-      "File",
-      "Messages"
-    ],
-    "type": "js",
-    "modulePath": "codex/export.js",
-    "sourceFile": "codex/export.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "codex",
-    "name": "extract-diff",
-    "description": "Extract visual code review diff patches from Codex",
-    "access": "read",
-    "domain": "localhost",
-    "strategy": "ui",
-    "browser": true,
-    "args": [],
-    "columns": [
-      "File",
-      "Diff"
-    ],
-    "type": "js",
-    "modulePath": "codex/extract-diff.js",
-    "sourceFile": "codex/extract-diff.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "codex",
-    "name": "history",
-    "description": "List visible Codex conversation threads grouped by project",
-    "access": "read",
-    "domain": "localhost",
-    "strategy": "ui",
-    "browser": true,
-    "args": [
-      {
-        "name": "project",
-        "type": "str",
-        "required": false,
-        "help": "Filter by project label or path"
-      },
-      {
-        "name": "limit",
-        "type": "str",
-        "required": false,
-        "help": "Max conversations per project"
-      }
-    ],
-    "columns": [
-      "Project",
-      "Index",
-      "Title",
-      "Updated",
-      "Active"
-    ],
-    "type": "js",
-    "modulePath": "codex/history.js",
-    "sourceFile": "codex/history.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "codex",
-    "name": "model",
-    "description": "Read, list, or switch the active model / reasoning level in Codex Desktop. The composer toolbar button toggles a menu that mixes model variants (GPT-5.5, Speed) with reasoning levels (Low/Medium/High/Extra High).",
-    "access": "write",
-    "domain": "localhost",
-    "strategy": "ui",
-    "browser": true,
-    "args": [
-      {
-        "name": "name",
-        "type": "str",
-        "required": false,
-        "positional": true,
-        "help": "Substring (case-insensitive) of a model / reasoning level to switch to. Omit to read current."
-      },
-      {
-        "name": "list",
-        "type": "boolean",
-        "default": false,
-        "required": false,
-        "help": "List all menu options (does not switch)"
-      }
-    ],
-    "columns": [
-      "Status",
-      "Model"
-    ],
-    "type": "js",
-    "modulePath": "codex/model.js",
-    "sourceFile": "codex/model.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "codex",
-    "name": "new",
-    "description": "Start a new Codex conversation session",
-    "access": "write",
-    "domain": "localhost",
-    "strategy": "ui",
-    "browser": true,
-    "args": [],
-    "columns": [
-      "Status"
-    ],
-    "type": "js",
-    "modulePath": "codex/new.js",
-    "sourceFile": "codex/new.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "codex",
-    "name": "pin",
-    "description": "Pin the selected Codex conversation via the Chat actions header menu.",
-    "access": "write",
-    "domain": "localhost",
-    "strategy": "ui",
-    "browser": true,
-    "args": [
-      {
-        "name": "project",
-        "type": "str",
-        "required": false,
-        "help": "Project label or path to select before running the command"
-      },
-      {
-        "name": "conversation",
-        "type": "str",
-        "required": false,
-        "help": "Conversation title to select within --project"
-      },
-      {
-        "name": "index",
-        "type": "str",
-        "required": false,
-        "help": "1-based conversation index within --project"
-      },
-      {
-        "name": "thread-id",
-        "type": "str",
-        "required": false,
-        "help": "Exact Codex thread id to select"
-      }
-    ],
-    "columns": [
-      "status",
-      "thread_id",
-      "project",
-      "conversation"
-    ],
-    "type": "js",
-    "modulePath": "codex/pin.js",
-    "sourceFile": "codex/pin.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "codex",
-    "name": "projects",
-    "description": "List Codex projects and visible conversations from the sidebar",
-    "access": "read",
-    "domain": "localhost",
-    "strategy": "ui",
-    "browser": true,
-    "args": [
-      {
-        "name": "project",
-        "type": "str",
-        "required": false,
-        "help": "Filter by project label or path"
-      },
-      {
-        "name": "limit",
-        "type": "str",
-        "required": false,
-        "help": "Max conversations per project"
-      }
-    ],
-    "columns": [
-      "Project",
-      "Index",
-      "Title",
-      "Updated",
-      "Active"
-    ],
-    "type": "js",
-    "modulePath": "codex/projects.js",
-    "sourceFile": "codex/projects.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "codex",
-    "name": "read",
-    "description": "Read the contents of the current or selected Codex conversation thread",
-    "access": "read",
-    "domain": "localhost",
-    "strategy": "ui",
-    "browser": true,
-    "args": [
-      {
-        "name": "project",
-        "type": "str",
-        "required": false,
-        "help": "Project label or path to select before running the command"
-      },
-      {
-        "name": "conversation",
-        "type": "str",
-        "required": false,
-        "help": "Conversation title to select within --project"
-      },
-      {
-        "name": "index",
-        "type": "str",
-        "required": false,
-        "help": "1-based conversation index within --project"
-      },
-      {
-        "name": "thread-id",
-        "type": "str",
-        "required": false,
-        "help": "Exact Codex thread id to select"
-      }
-    ],
-    "columns": [
-      "Project",
-      "Conversation",
-      "Content"
-    ],
-    "type": "js",
-    "modulePath": "codex/read.js",
-    "sourceFile": "codex/read.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "codex",
-    "name": "rename",
-    "description": "Rename the selected Codex conversation. Opens the Chat actions menu → \"Rename chat\", then types the new title.",
-    "access": "write",
-    "domain": "localhost",
-    "strategy": "ui",
-    "browser": true,
-    "args": [
-      {
-        "name": "title",
-        "type": "str",
-        "required": true,
-        "positional": true,
-        "help": "New title (single line, no newlines)"
-      },
-      {
-        "name": "project",
-        "type": "str",
-        "required": false,
-        "help": "Project label or path to select before running the command"
-      },
-      {
-        "name": "conversation",
-        "type": "str",
-        "required": false,
-        "help": "Conversation title to select within --project"
-      },
-      {
-        "name": "index",
-        "type": "str",
-        "required": false,
-        "help": "1-based conversation index within --project"
-      },
-      {
-        "name": "thread-id",
-        "type": "str",
-        "required": false,
-        "help": "Exact Codex thread id to select"
-      }
-    ],
-    "columns": [
-      "status",
-      "title",
-      "thread_id",
-      "project"
-    ],
-    "type": "js",
-    "modulePath": "codex/rename.js",
-    "sourceFile": "codex/rename.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "codex",
-    "name": "screenshot",
-    "description": "Capture a snapshot of the current Codex window (DOM + Accessibility tree)",
-    "access": "read",
-    "domain": "localhost",
-    "strategy": "ui",
-    "browser": true,
-    "args": [
-      {
-        "name": "output",
-        "type": "str",
-        "required": false,
-        "help": "Output file path (default: /tmp/codex-snapshot.txt)"
-      }
-    ],
-    "columns": [
-      "Status",
-      "File"
-    ],
-    "type": "js",
-    "modulePath": "codex/screenshot.js",
-    "sourceFile": "codex/screenshot.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "codex",
-    "name": "send",
-    "description": "Send text/commands to the current or selected Codex AI composer",
-    "access": "write",
-    "domain": "localhost",
-    "strategy": "ui",
-    "browser": true,
-    "args": [
-      {
-        "name": "text",
-        "type": "str",
-        "required": true,
-        "positional": true,
-        "help": "Text, command (e.g. /review), or skill (e.g. $imagegen)"
-      },
-      {
-        "name": "pick",
-        "type": "str",
-        "required": false,
-        "help": "Picker option label to select when a slash command opens the picker (e.g. \"Review Agent\")"
-      },
-      {
-        "name": "project",
-        "type": "str",
-        "required": false,
-        "help": "Project label or path to select before running the command"
-      },
-      {
-        "name": "conversation",
-        "type": "str",
-        "required": false,
-        "help": "Conversation title to select within --project"
-      },
-      {
-        "name": "index",
-        "type": "str",
-        "required": false,
-        "help": "1-based conversation index within --project"
-      },
-      {
-        "name": "thread-id",
-        "type": "str",
-        "required": false,
-        "help": "Exact Codex thread id to select"
-      }
-    ],
-    "columns": [
-      "Status",
-      "Project",
-      "Conversation",
-      "InjectedText"
-    ],
-    "type": "js",
-    "modulePath": "codex/send.js",
-    "sourceFile": "codex/send.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "codex",
-    "name": "status",
-    "description": "Check active CDP connection to OpenAI Codex App",
-    "access": "read",
-    "domain": "localhost",
-    "strategy": "ui",
-    "browser": true,
-    "args": [],
-    "columns": [
-      "Status",
-      "Url",
-      "Title"
-    ],
-    "type": "js",
-    "modulePath": "codex/status.js",
-    "sourceFile": "codex/status.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "codex",
-    "name": "unpin",
-    "description": "Unpin the selected Codex conversation via the Chat actions header menu.",
-    "access": "write",
-    "domain": "localhost",
-    "strategy": "ui",
-    "browser": true,
-    "args": [
-      {
-        "name": "project",
-        "type": "str",
-        "required": false,
-        "help": "Project label or path to select before running the command"
-      },
-      {
-        "name": "conversation",
-        "type": "str",
-        "required": false,
-        "help": "Conversation title to select within --project"
-      },
-      {
-        "name": "index",
-        "type": "str",
-        "required": false,
-        "help": "1-based conversation index within --project"
-      },
-      {
-        "name": "thread-id",
-        "type": "str",
-        "required": false,
-        "help": "Exact Codex thread id to select"
-      }
-    ],
-    "columns": [
-      "status",
-      "thread_id",
-      "project",
-      "conversation"
-    ],
-    "type": "js",
-    "modulePath": "codex/pin.js",
-    "sourceFile": "codex/pin.js",
-    "navigateBefore": true
   },
   {
     "site": "coingecko",
@@ -9069,7 +7375,7 @@
     "description": "搜索携程一程机票（按出发/到达 IATA 三字码 + 日期）",
     "access": "read",
     "domain": "flights.ctrip.com",
-    "strategy": "cookie",
+    "strategy": "intercept",
     "browser": true,
     "args": [
       {
@@ -9118,7 +7424,8 @@
     "type": "js",
     "modulePath": "ctrip/flight.js",
     "sourceFile": "ctrip/flight.js",
-    "navigateBefore": false
+    "navigateBefore": false,
+    "defaultWindowMode": "foreground"
   },
   {
     "site": "ctrip",
@@ -9556,282 +7863,13 @@
     "siteSession": "persistent"
   },
   {
-    "site": "cursor",
-    "name": "ask",
-    "description": "Send a prompt and wait for the AI response (send + wait + read)",
-    "access": "write",
-    "domain": "localhost",
-    "strategy": "ui",
-    "browser": true,
-    "args": [
-      {
-        "name": "text",
-        "type": "str",
-        "required": true,
-        "positional": true,
-        "help": "Prompt to send"
-      },
-      {
-        "name": "timeout",
-        "type": "int",
-        "default": 30,
-        "required": false,
-        "help": "Max seconds to wait for response (default: 30)"
-      }
-    ],
-    "columns": [
-      "Role",
-      "Text"
-    ],
-    "type": "js",
-    "modulePath": "cursor/ask.js",
-    "sourceFile": "cursor/ask.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "cursor",
-    "name": "composer",
-    "description": "Send a prompt directly into Cursor Composer (Cmd+I shortcut)",
-    "access": "write",
-    "domain": "localhost",
-    "strategy": "ui",
-    "browser": true,
-    "args": [
-      {
-        "name": "text",
-        "type": "str",
-        "required": true,
-        "positional": true,
-        "help": "Text to send into Composer"
-      }
-    ],
-    "columns": [
-      "Status",
-      "InjectedText"
-    ],
-    "type": "js",
-    "modulePath": "cursor/composer.js",
-    "sourceFile": "cursor/composer.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "cursor",
-    "name": "dump",
-    "description": "Dump the DOM and Accessibility tree of cursor for reverse-engineering",
-    "access": "read",
-    "domain": "localhost",
-    "strategy": "ui",
-    "browser": true,
-    "args": [],
-    "columns": [
-      "action",
-      "files"
-    ],
-    "type": "js",
-    "modulePath": "cursor/dump.js",
-    "sourceFile": "cursor/dump.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "cursor",
-    "name": "export",
-    "description": "Export the current cursor conversation to a Markdown file",
-    "access": "read",
-    "domain": "localhost",
-    "strategy": "ui",
-    "browser": true,
-    "args": [
-      {
-        "name": "output",
-        "type": "str",
-        "required": false,
-        "help": "Output file (default: /tmp/cursor-export.md)"
-      }
-    ],
-    "columns": [
-      "Status",
-      "File",
-      "Messages"
-    ],
-    "type": "js",
-    "modulePath": "cursor/export.js",
-    "sourceFile": "cursor/export.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "cursor",
-    "name": "extract-code",
-    "description": "Extract multi-line code blocks from the current Cursor conversation",
-    "access": "read",
-    "domain": "localhost",
-    "strategy": "ui",
-    "browser": true,
-    "args": [],
-    "columns": [
-      "Code"
-    ],
-    "type": "js",
-    "modulePath": "cursor/extract-code.js",
-    "sourceFile": "cursor/extract-code.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "cursor",
-    "name": "history",
-    "description": "List recent chat sessions from the Cursor sidebar",
-    "access": "read",
-    "domain": "localhost",
-    "strategy": "ui",
-    "browser": true,
-    "args": [],
-    "columns": [
-      "Index",
-      "Title"
-    ],
-    "type": "js",
-    "modulePath": "cursor/history.js",
-    "sourceFile": "cursor/history.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "cursor",
-    "name": "model",
-    "description": "Get or switch the currently active AI model in Cursor",
-    "access": "read",
-    "domain": "localhost",
-    "strategy": "ui",
-    "browser": true,
-    "args": [
-      {
-        "name": "model-name",
-        "type": "str",
-        "required": false,
-        "positional": true,
-        "help": "The ID of the model to switch to (e.g. claude-3.5-sonnet)"
-      }
-    ],
-    "columns": [
-      "Status",
-      "Model"
-    ],
-    "type": "js",
-    "modulePath": "cursor/model.js",
-    "sourceFile": "cursor/model.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "cursor",
-    "name": "new",
-    "description": "Start a new Cursor chat or Composer session",
-    "access": "write",
-    "domain": "localhost",
-    "strategy": "ui",
-    "browser": true,
-    "args": [],
-    "columns": [
-      "Status"
-    ],
-    "type": "js",
-    "modulePath": "cursor/new.js",
-    "sourceFile": "cursor/new.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "cursor",
-    "name": "read",
-    "description": "Read the current Cursor chat/composer conversation history",
-    "access": "read",
-    "domain": "localhost",
-    "strategy": "ui",
-    "browser": true,
-    "args": [],
-    "columns": [
-      "Role",
-      "Text"
-    ],
-    "type": "js",
-    "modulePath": "cursor/read.js",
-    "sourceFile": "cursor/read.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "cursor",
-    "name": "screenshot",
-    "description": "Capture a snapshot of the current cursor window (DOM + Accessibility tree)",
-    "access": "read",
-    "domain": "localhost",
-    "strategy": "ui",
-    "browser": true,
-    "args": [
-      {
-        "name": "output",
-        "type": "str",
-        "required": false,
-        "help": "Output file path (default: /tmp/cursor-snapshot.txt)"
-      }
-    ],
-    "columns": [
-      "Status",
-      "File"
-    ],
-    "type": "js",
-    "modulePath": "cursor/screenshot.js",
-    "sourceFile": "cursor/screenshot.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "cursor",
-    "name": "send",
-    "description": "Send a prompt directly into Cursor Composer/Chat",
-    "access": "write",
-    "domain": "localhost",
-    "strategy": "ui",
-    "browser": true,
-    "args": [
-      {
-        "name": "text",
-        "type": "str",
-        "required": true,
-        "positional": true,
-        "help": "Text to send into Cursor"
-      }
-    ],
-    "columns": [
-      "Status",
-      "InjectedText"
-    ],
-    "type": "js",
-    "modulePath": "cursor/send.js",
-    "sourceFile": "cursor/send.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "cursor",
-    "name": "status",
-    "description": "Check active CDP connection to Cursor AI Editor",
-    "access": "read",
-    "domain": "localhost",
-    "strategy": "ui",
-    "browser": true,
-    "args": [],
-    "columns": [
-      "Status",
-      "Url",
-      "Title"
-    ],
-    "type": "js",
-    "modulePath": "cursor/status.js",
-    "sourceFile": "cursor/status.js",
-    "navigateBefore": true
-  },
-  {
     "site": "dblp",
     "name": "author",
     "description": "List dblp publications by a given author (newest first; resolves to top PID match)",
     "access": "read",
     "domain": "dblp.org",
     "strategy": "public",
-    "browser": false,
+    "browser": true,
     "args": [
       {
         "name": "author",
@@ -9868,7 +7906,8 @@
     ],
     "type": "js",
     "modulePath": "dblp/author.js",
-    "sourceFile": "dblp/author.js"
+    "sourceFile": "dblp/author.js",
+    "navigateBefore": false
   },
   {
     "site": "dblp",
@@ -9881,7 +7920,7 @@
     "access": "read",
     "domain": "dblp.org",
     "strategy": "public",
-    "browser": false,
+    "browser": true,
     "args": [
       {
         "name": "key",
@@ -9905,7 +7944,8 @@
     ],
     "type": "js",
     "modulePath": "dblp/paper.js",
-    "sourceFile": "dblp/paper.js"
+    "sourceFile": "dblp/paper.js",
+    "navigateBefore": false
   },
   {
     "site": "dblp",
@@ -9914,7 +7954,7 @@
     "access": "read",
     "domain": "dblp.org",
     "strategy": "public",
-    "browser": false,
+    "browser": true,
     "args": [
       {
         "name": "query",
@@ -9944,7 +7984,8 @@
     ],
     "type": "js",
     "modulePath": "dblp/search.js",
-    "sourceFile": "dblp/search.js"
+    "sourceFile": "dblp/search.js",
+    "navigateBefore": false
   },
   {
     "site": "dblp",
@@ -9953,7 +7994,7 @@
     "access": "read",
     "domain": "dblp.org",
     "strategy": "public",
-    "browser": false,
+    "browser": true,
     "args": [
       {
         "name": "query",
@@ -9979,7 +8020,8 @@
     ],
     "type": "js",
     "modulePath": "dblp/venue.js",
-    "sourceFile": "dblp/venue.js"
+    "sourceFile": "dblp/venue.js",
+    "navigateBefore": false
   },
   {
     "site": "deepseek",
@@ -10014,9 +8056,8 @@
       {
         "name": "model",
         "type": "str",
-        "default": "instant",
         "required": false,
-        "help": "Model to use: instant, expert, or vision",
+        "help": "Explicitly select a model; omitted uses the current DeepSeek model",
         "choices": [
           "instant",
           "expert",
@@ -10140,7 +8181,7 @@
     "site": "deepseek",
     "name": "new",
     "description": "Start a new conversation in DeepSeek",
-    "access": "read",
+    "access": "write",
     "domain": "chat.deepseek.com",
     "strategy": "cookie",
     "browser": true,
@@ -10748,361 +8789,6 @@
     "type": "js",
     "modulePath": "dictionary/synonyms.js",
     "sourceFile": "dictionary/synonyms.js"
-  },
-  {
-    "site": "discord-app",
-    "name": "channels",
-    "description": "List channels in the current Discord server",
-    "access": "read",
-    "domain": "localhost",
-    "strategy": "ui",
-    "browser": true,
-    "args": [],
-    "columns": [
-      "Index",
-      "Channel",
-      "Type",
-      "guild_id",
-      "channel_id",
-      "url"
-    ],
-    "type": "js",
-    "modulePath": "discord-app/channels.js",
-    "sourceFile": "discord-app/channels.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "discord-app",
-    "name": "delete",
-    "description": "Delete a message by its ID in the active Discord channel",
-    "access": "write",
-    "domain": "localhost",
-    "strategy": "ui",
-    "browser": true,
-    "args": [
-      {
-        "name": "message_id",
-        "type": "string",
-        "required": true,
-        "positional": true,
-        "help": "The ID of the message to delete (visible via Developer Mode or the read command)"
-      }
-    ],
-    "columns": [
-      "status",
-      "message"
-    ],
-    "type": "js",
-    "modulePath": "discord-app/delete.js",
-    "sourceFile": "discord-app/delete.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "discord-app",
-    "name": "goto",
-    "description": "Open a Discord channel by id/name/url without sending messages",
-    "access": "read",
-    "domain": "localhost",
-    "strategy": "ui",
-    "browser": true,
-    "args": [
-      {
-        "name": "guild",
-        "type": "str",
-        "required": false,
-        "help": "Guild/server id or visible name"
-      },
-      {
-        "name": "channel",
-        "type": "str",
-        "required": false,
-        "help": "Channel id or visible name"
-      },
-      {
-        "name": "url",
-        "type": "str",
-        "required": false,
-        "help": "Discord channel URL"
-      },
-      {
-        "name": "timeout",
-        "type": "str",
-        "default": "8",
-        "required": false,
-        "help": "Seconds to wait for Discord to show the route (default: 8)"
-      }
-    ],
-    "columns": [
-      "Status",
-      "guild_id",
-      "channel_id",
-      "url"
-    ],
-    "type": "js",
-    "modulePath": "discord-app/goto.js",
-    "sourceFile": "discord-app/goto.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "discord-app",
-    "name": "members",
-    "description": "List online members in the current Discord channel",
-    "access": "read",
-    "domain": "localhost",
-    "strategy": "ui",
-    "browser": true,
-    "args": [],
-    "columns": [
-      "Index",
-      "Name",
-      "Status"
-    ],
-    "type": "js",
-    "modulePath": "discord-app/members.js",
-    "sourceFile": "discord-app/members.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "discord-app",
-    "name": "read",
-    "description": "Read recent messages from the active or targeted Discord channel",
-    "access": "read",
-    "domain": "localhost",
-    "strategy": "ui",
-    "browser": true,
-    "args": [
-      {
-        "name": "count",
-        "type": "str",
-        "default": "20",
-        "required": false,
-        "help": "Number of messages to read (default: 20)"
-      },
-      {
-        "name": "guild",
-        "type": "str",
-        "required": false,
-        "help": "Guild/server id or visible name for targeted reads"
-      },
-      {
-        "name": "channel",
-        "type": "str",
-        "required": false,
-        "help": "Channel id or visible name for targeted reads"
-      },
-      {
-        "name": "url",
-        "type": "str",
-        "required": false,
-        "help": "Discord channel URL to open before reading"
-      }
-    ],
-    "columns": [
-      "Author",
-      "Time",
-      "Message",
-      "channel_id",
-      "message_id"
-    ],
-    "type": "js",
-    "modulePath": "discord-app/read.js",
-    "sourceFile": "discord-app/read.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "discord-app",
-    "name": "search",
-    "description": "Search messages in the current Discord server/channel (Cmd+F)",
-    "access": "read",
-    "domain": "localhost",
-    "strategy": "ui",
-    "browser": true,
-    "args": [
-      {
-        "name": "query",
-        "type": "str",
-        "required": true,
-        "positional": true,
-        "help": "Search query"
-      }
-    ],
-    "columns": [
-      "Index",
-      "Author",
-      "Message"
-    ],
-    "type": "js",
-    "modulePath": "discord-app/search.js",
-    "sourceFile": "discord-app/search.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "discord-app",
-    "name": "send",
-    "description": "Send a message in the active Discord channel",
-    "access": "write",
-    "domain": "localhost",
-    "strategy": "ui",
-    "browser": true,
-    "args": [
-      {
-        "name": "text",
-        "type": "str",
-        "required": true,
-        "positional": true,
-        "help": "Message to send"
-      }
-    ],
-    "columns": [
-      "Status"
-    ],
-    "type": "js",
-    "modulePath": "discord-app/send.js",
-    "sourceFile": "discord-app/send.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "discord-app",
-    "name": "servers",
-    "description": "List all Discord servers (guilds) in the sidebar",
-    "access": "read",
-    "domain": "localhost",
-    "strategy": "ui",
-    "browser": true,
-    "args": [],
-    "columns": [
-      "Index",
-      "Server",
-      "guild_id",
-      "url"
-    ],
-    "type": "js",
-    "modulePath": "discord-app/servers.js",
-    "sourceFile": "discord-app/servers.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "discord-app",
-    "name": "status",
-    "description": "Check active CDP connection to Discord Desktop",
-    "access": "read",
-    "domain": "localhost",
-    "strategy": "ui",
-    "browser": true,
-    "args": [],
-    "columns": [
-      "Status",
-      "Url",
-      "Title"
-    ],
-    "type": "js",
-    "modulePath": "discord-app/status.js",
-    "sourceFile": "discord-app/status.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "discord-app",
-    "name": "thread-read",
-    "description": "Read recent messages from a Discord thread/post by id or URL",
-    "access": "read",
-    "domain": "localhost",
-    "strategy": "ui",
-    "browser": true,
-    "args": [
-      {
-        "name": "thread",
-        "type": "str",
-        "required": false,
-        "help": "Thread/post id, or a full Discord thread/post URL"
-      },
-      {
-        "name": "count",
-        "type": "str",
-        "default": "20",
-        "required": false,
-        "help": "Number of messages to read (default: 20)"
-      },
-      {
-        "name": "guild",
-        "type": "str",
-        "required": false,
-        "help": "Parent guild/server id or visible name"
-      },
-      {
-        "name": "channel",
-        "type": "str",
-        "required": false,
-        "help": "Parent forum/channel id or visible name"
-      },
-      {
-        "name": "url",
-        "type": "str",
-        "required": false,
-        "help": "Discord thread/post URL"
-      }
-    ],
-    "columns": [
-      "Author",
-      "Time",
-      "Message",
-      "channel_id",
-      "message_id"
-    ],
-    "type": "js",
-    "modulePath": "discord-app/thread-read.js",
-    "sourceFile": "discord-app/thread-read.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "discord-app",
-    "name": "threads",
-    "description": "List visible Discord forum/thread posts in the active or targeted channel",
-    "access": "read",
-    "domain": "localhost",
-    "strategy": "ui",
-    "browser": true,
-    "args": [
-      {
-        "name": "limit",
-        "type": "str",
-        "default": "30",
-        "required": false,
-        "help": "Maximum thread/post cards to return (default: 30)"
-      },
-      {
-        "name": "guild",
-        "type": "str",
-        "required": false,
-        "help": "Guild/server id or visible name for targeted thread listing"
-      },
-      {
-        "name": "channel",
-        "type": "str",
-        "required": false,
-        "help": "Forum/channel id or visible name for targeted thread listing"
-      },
-      {
-        "name": "url",
-        "type": "str",
-        "required": false,
-        "help": "Discord forum/channel URL to open before listing threads"
-      }
-    ],
-    "columns": [
-      "Index",
-      "Thread",
-      "Author",
-      "Updated",
-      "Preview",
-      "guild_id",
-      "channel_id",
-      "thread_id",
-      "url"
-    ],
-    "type": "js",
-    "modulePath": "discord-app/threads.js",
-    "sourceFile": "discord-app/threads.js",
-    "navigateBefore": true
   },
   {
     "site": "dockerhub",
@@ -11819,7 +9505,7 @@
   {
     "site": "doubao",
     "name": "ask",
-    "description": "Send a prompt and wait for the Doubao response",
+    "description": "Send a prompt in the selected Doubao mode and wait for a completed response",
     "access": "write",
     "domain": "www.doubao.com",
     "strategy": "cookie",
@@ -11837,7 +9523,19 @@
         "type": "int",
         "default": 60,
         "required": false,
-        "help": "Max seconds to wait (default: 60)"
+        "help": "Max seconds to wait for the response (default: 60)"
+      },
+      {
+        "name": "mode",
+        "type": "str",
+        "default": "current",
+        "required": false,
+        "help": "Keep the current mode, or select fast/expert through the page menu",
+        "choices": [
+          "current",
+          "fast",
+          "expert"
+        ]
       }
     ],
     "columns": [
@@ -11848,7 +9546,8 @@
     "modulePath": "doubao/ask.js",
     "sourceFile": "doubao/ask.js",
     "navigateBefore": false,
-    "siteSession": "persistent"
+    "siteSession": "persistent",
+    "defaultWindowMode": "foreground"
   },
   {
     "site": "doubao",
@@ -12069,7 +9768,8 @@
     "modulePath": "doubao/send.js",
     "sourceFile": "doubao/send.js",
     "navigateBefore": false,
-    "siteSession": "persistent"
+    "siteSession": "persistent",
+    "defaultWindowMode": "foreground"
   },
   {
     "site": "doubao",
@@ -12112,162 +9812,6 @@
     "sourceFile": "doubao/auth.js",
     "navigateBefore": false,
     "siteSession": "persistent"
-  },
-  {
-    "site": "doubao-app",
-    "name": "ask",
-    "description": "Send a message to Doubao desktop app and wait for the AI response",
-    "access": "write",
-    "domain": "doubao-app",
-    "strategy": "ui",
-    "browser": true,
-    "args": [
-      {
-        "name": "text",
-        "type": "str",
-        "required": true,
-        "positional": true,
-        "help": "Prompt to send"
-      },
-      {
-        "name": "timeout",
-        "type": "int",
-        "default": 30,
-        "required": false,
-        "help": "Max seconds to wait for response"
-      }
-    ],
-    "columns": [
-      "Role",
-      "Text"
-    ],
-    "type": "js",
-    "modulePath": "doubao-app/ask.js",
-    "sourceFile": "doubao-app/ask.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "doubao-app",
-    "name": "dump",
-    "description": "Dump Doubao desktop app DOM and snapshot to /tmp for debugging",
-    "access": "read",
-    "domain": "doubao-app",
-    "strategy": "ui",
-    "browser": true,
-    "args": [],
-    "columns": [
-      "Status",
-      "File"
-    ],
-    "type": "js",
-    "modulePath": "doubao-app/dump.js",
-    "sourceFile": "doubao-app/dump.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "doubao-app",
-    "name": "new",
-    "description": "Start a new chat in Doubao desktop app",
-    "access": "read",
-    "domain": "doubao-app",
-    "strategy": "ui",
-    "browser": true,
-    "args": [],
-    "columns": [
-      "Status"
-    ],
-    "type": "js",
-    "modulePath": "doubao-app/new.js",
-    "sourceFile": "doubao-app/new.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "doubao-app",
-    "name": "read",
-    "description": "Read chat history from Doubao desktop app",
-    "access": "read",
-    "domain": "doubao-app",
-    "strategy": "ui",
-    "browser": true,
-    "args": [],
-    "columns": [
-      "Role",
-      "Text"
-    ],
-    "type": "js",
-    "modulePath": "doubao-app/read.js",
-    "sourceFile": "doubao-app/read.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "doubao-app",
-    "name": "screenshot",
-    "description": "Capture a screenshot of the Doubao desktop app window",
-    "access": "read",
-    "domain": "doubao-app",
-    "strategy": "ui",
-    "browser": true,
-    "args": [
-      {
-        "name": "output",
-        "type": "str",
-        "required": false,
-        "help": "Output file path (default: /tmp/doubao-screenshot.png)"
-      }
-    ],
-    "columns": [
-      "Status",
-      "File"
-    ],
-    "type": "js",
-    "modulePath": "doubao-app/screenshot.js",
-    "sourceFile": "doubao-app/screenshot.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "doubao-app",
-    "name": "send",
-    "description": "Send a message to Doubao desktop app",
-    "access": "write",
-    "domain": "doubao-app",
-    "strategy": "ui",
-    "browser": true,
-    "args": [
-      {
-        "name": "text",
-        "type": "str",
-        "required": true,
-        "positional": true,
-        "help": "Message text to send"
-      }
-    ],
-    "columns": [
-      "Status",
-      "Text"
-    ],
-    "type": "js",
-    "modulePath": "doubao-app/send.js",
-    "sourceFile": "doubao-app/send.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "doubao-app",
-    "name": "status",
-    "description": "Check CDP connection to Doubao desktop app",
-    "access": "read",
-    "domain": "doubao-app",
-    "strategy": "ui",
-    "browser": true,
-    "args": [],
-    "columns": [
-      "Status",
-      "Url",
-      "Title"
-    ],
-    "type": "js",
-    "modulePath": "doubao-app/status.js",
-    "sourceFile": "doubao-app/status.js",
-    "navigateBefore": true
   },
   {
     "site": "douyin",
@@ -12340,6 +9884,46 @@
     "sourceFile": "douyin/delete.js",
     "navigateBefore": "https://creator.douyin.com",
     "siteSession": "persistent"
+  },
+  {
+    "site": "douyin",
+    "name": "detail",
+    "description": "单条视频全解（短链/链接/ID → 文案、互动数据、作者、下载地址、图文图集）",
+    "access": "read",
+    "example": "opencli douyin detail \"https://v.douyin.com/xxxx/\" -f yaml",
+    "domain": "www.douyin.com",
+    "strategy": "cookie",
+    "browser": true,
+    "args": [
+      {
+        "name": "target",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "分享短链 / 视频链接 / 纯数字 ID"
+      }
+    ],
+    "columns": [
+      "aweme_id",
+      "desc",
+      "author",
+      "author_sec_uid",
+      "digg",
+      "comment",
+      "collect",
+      "share",
+      "created",
+      "duration_s",
+      "music",
+      "play_url",
+      "cover",
+      "images",
+      "share_url"
+    ],
+    "type": "js",
+    "modulePath": "douyin/detail.js",
+    "sourceFile": "douyin/detail.js",
+    "navigateBefore": "https://www.douyin.com"
   },
   {
     "site": "douyin",
@@ -12731,7 +10315,7 @@
   {
     "site": "douyin",
     "name": "stats",
-    "description": "作品数据分析",
+    "description": "获取单个作品的创作者中心深层指标",
     "access": "read",
     "domain": "creator.douyin.com",
     "strategy": "cookie",
@@ -12911,6 +10495,401 @@
     "type": "js",
     "modulePath": "douyin/auth.js",
     "sourceFile": "douyin/auth.js",
+    "navigateBefore": false,
+    "siteSession": "persistent"
+  },
+  {
+    "site": "dribbble",
+    "name": "collection",
+    "description": "List public collections curated by a Dribbble designer",
+    "access": "read",
+    "domain": "dribbble.com",
+    "strategy": "ui",
+    "browser": true,
+    "args": [
+      {
+        "name": "designer",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "Dribbble username or profile slug"
+      },
+      {
+        "name": "limit",
+        "type": "int",
+        "default": 20,
+        "required": false,
+        "help": "Number of collections (max 30)"
+      }
+    ],
+    "columns": [
+      "rank",
+      "id",
+      "title",
+      "shotCount",
+      "designerCount",
+      "url"
+    ],
+    "type": "js",
+    "modulePath": "dribbble/collection.js",
+    "sourceFile": "dribbble/collection.js",
+    "navigateBefore": true
+  },
+  {
+    "site": "dribbble",
+    "name": "designer",
+    "description": "Browse Dribbble designers and freelance agencies",
+    "access": "read",
+    "domain": "dribbble.com",
+    "strategy": "ui",
+    "browser": true,
+    "args": [
+      {
+        "name": "query",
+        "type": "string",
+        "default": "",
+        "required": false,
+        "help": "Optional designer or skill keyword"
+      },
+      {
+        "name": "limit",
+        "type": "int",
+        "default": 20,
+        "required": false,
+        "help": "Number of designers (max 30)"
+      }
+    ],
+    "columns": [
+      "rank",
+      "id",
+      "username",
+      "name",
+      "rating",
+      "projectCount",
+      "budgetText",
+      "location",
+      "responseTime",
+      "serviceCount",
+      "skills",
+      "url",
+      "avatarUrl"
+    ],
+    "type": "js",
+    "modulePath": "dribbble/designer.js",
+    "sourceFile": "dribbble/designer.js",
+    "navigateBefore": true
+  },
+  {
+    "site": "dribbble",
+    "name": "login",
+    "description": "Open dribbble login and wait until the browser session is authenticated",
+    "access": "write",
+    "domain": "dribbble.com",
+    "strategy": "cookie",
+    "browser": true,
+    "args": [
+      {
+        "name": "timeout",
+        "type": "int",
+        "default": 300,
+        "required": false,
+        "help": "Maximum seconds to wait for the user to finish login"
+      }
+    ],
+    "columns": [
+      "status",
+      "logged_in",
+      "site",
+      "username",
+      "profile_url"
+    ],
+    "type": "js",
+    "modulePath": "dribbble/auth.js",
+    "sourceFile": "dribbble/auth.js",
+    "navigateBefore": false,
+    "siteSession": "persistent",
+    "defaultWindowMode": "foreground"
+  },
+  {
+    "site": "dribbble",
+    "name": "member",
+    "description": "List public members of a Dribbble team profile",
+    "access": "read",
+    "domain": "dribbble.com",
+    "strategy": "ui",
+    "browser": true,
+    "args": [
+      {
+        "name": "designer",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "Dribbble team username or profile slug"
+      },
+      {
+        "name": "limit",
+        "type": "int",
+        "default": 20,
+        "required": false,
+        "help": "Number of members (max 30)"
+      }
+    ],
+    "columns": [
+      "rank",
+      "username",
+      "name",
+      "location",
+      "url",
+      "avatarUrl",
+      "recentShotUrls"
+    ],
+    "type": "js",
+    "modulePath": "dribbble/member.js",
+    "sourceFile": "dribbble/member.js",
+    "navigateBefore": true
+  },
+  {
+    "site": "dribbble",
+    "name": "portfolio",
+    "description": "List a Dribbble designer's published or liked shots",
+    "access": "read",
+    "domain": "dribbble.com",
+    "strategy": "ui",
+    "browser": true,
+    "args": [
+      {
+        "name": "designer",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "Dribbble username or profile slug"
+      },
+      {
+        "name": "type",
+        "type": "string",
+        "default": "work",
+        "required": false,
+        "help": "Portfolio type: work or likes",
+        "choices": [
+          "work",
+          "likes"
+        ]
+      },
+      {
+        "name": "limit",
+        "type": "int",
+        "default": 20,
+        "required": false,
+        "help": "Number of shots (max 30)"
+      }
+    ],
+    "columns": [
+      "rank",
+      "id",
+      "title",
+      "designer",
+      "likes",
+      "views",
+      "imageUrl",
+      "url"
+    ],
+    "type": "js",
+    "modulePath": "dribbble/portfolio.js",
+    "sourceFile": "dribbble/portfolio.js",
+    "navigateBefore": true
+  },
+  {
+    "site": "dribbble",
+    "name": "profile",
+    "description": "Show a public Dribbble designer profile",
+    "access": "read",
+    "domain": "dribbble.com",
+    "strategy": "ui",
+    "browser": true,
+    "args": [
+      {
+        "name": "designer",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "Dribbble username or profile slug (for example: halolab)"
+      }
+    ],
+    "columns": [
+      "username",
+      "name",
+      "intro",
+      "biography",
+      "followersCount",
+      "followingCount",
+      "likesCount",
+      "availableForWork",
+      "location",
+      "memberSince",
+      "skills",
+      "languages",
+      "socialLinks",
+      "website",
+      "url",
+      "avatarUrl"
+    ],
+    "type": "js",
+    "modulePath": "dribbble/profile.js",
+    "sourceFile": "dribbble/profile.js",
+    "navigateBefore": true
+  },
+  {
+    "site": "dribbble",
+    "name": "service",
+    "description": "List services offered by a Dribbble designer",
+    "access": "read",
+    "domain": "dribbble.com",
+    "strategy": "ui",
+    "browser": true,
+    "args": [
+      {
+        "name": "designer",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "Dribbble username or profile slug (for example: halolab)"
+      },
+      {
+        "name": "query",
+        "type": "string",
+        "default": "",
+        "required": false,
+        "help": "Optional service title filter"
+      },
+      {
+        "name": "limit",
+        "type": "int",
+        "default": 20,
+        "required": false,
+        "help": "Number of services (max 30)"
+      }
+    ],
+    "columns": [
+      "rank",
+      "id",
+      "title",
+      "priceText",
+      "duration",
+      "description",
+      "quickHire",
+      "url",
+      "imageUrl",
+      "designer"
+    ],
+    "type": "js",
+    "modulePath": "dribbble/service.js",
+    "sourceFile": "dribbble/service.js",
+    "navigateBefore": true
+  },
+  {
+    "site": "dribbble",
+    "name": "shot",
+    "description": "Search public Dribbble shots by keyword",
+    "access": "read",
+    "domain": "dribbble.com",
+    "strategy": "ui",
+    "browser": true,
+    "args": [
+      {
+        "name": "query",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "Search keyword"
+      },
+      {
+        "name": "sort",
+        "type": "string",
+        "default": "popular",
+        "required": false,
+        "help": "Sort order: following, popular, or recent (New & Noteworthy)",
+        "choices": [
+          "following",
+          "popular",
+          "recent"
+        ]
+      },
+      {
+        "name": "limit",
+        "type": "int",
+        "default": 20,
+        "required": false,
+        "help": "Number of shots (max 30)"
+      }
+    ],
+    "columns": [
+      "rank",
+      "id",
+      "title",
+      "designer",
+      "likes",
+      "views",
+      "imageUrl",
+      "url"
+    ],
+    "type": "js",
+    "modulePath": "dribbble/shot.js",
+    "sourceFile": "dribbble/shot.js",
+    "navigateBefore": true
+  },
+  {
+    "site": "dribbble",
+    "name": "shot-detail",
+    "description": "Show details and media for a Dribbble shot",
+    "access": "read",
+    "domain": "dribbble.com",
+    "strategy": "ui",
+    "browser": true,
+    "args": [
+      {
+        "name": "shot",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "Numeric shot id or dribbble.com/shots URL"
+      }
+    ],
+    "columns": [
+      "id",
+      "title",
+      "designer",
+      "designerUrl",
+      "team",
+      "description",
+      "imageUrl",
+      "mediaUrls",
+      "colors",
+      "availableForWork",
+      "url"
+    ],
+    "type": "js",
+    "modulePath": "dribbble/shot-detail.js",
+    "sourceFile": "dribbble/shot-detail.js",
+    "navigateBefore": true
+  },
+  {
+    "site": "dribbble",
+    "name": "whoami",
+    "description": "Show the current logged-in dribbble account",
+    "access": "read",
+    "domain": "dribbble.com",
+    "strategy": "cookie",
+    "browser": true,
+    "args": [],
+    "columns": [
+      "logged_in",
+      "site",
+      "username",
+      "profile_url"
+    ],
+    "type": "js",
+    "modulePath": "dribbble/auth.js",
+    "sourceFile": "dribbble/auth.js",
     "navigateBefore": false,
     "siteSession": "persistent"
   },
@@ -14219,7 +12198,7 @@
         "type": "str",
         "default": null,
         "required": false,
-        "help": "Thinking level: standard or extended (omitted = leave unchanged)"
+        "help": "Thinking level: low, medium, high, standard or extended (omitted = leave unchanged)"
       }
     ],
     "columns": [
@@ -15088,6 +13067,596 @@
     "sourceFile": "github-trending/repos.js"
   },
   {
+    "site": "gmail",
+    "name": "attachments",
+    "description": "List attachment metadata for a Gmail thread",
+    "access": "read",
+    "domain": "mail.google.com",
+    "strategy": "intercept",
+    "browser": true,
+    "args": [
+      {
+        "name": "thread",
+        "type": "string",
+        "required": true,
+        "positional": true,
+        "help": "Thread id from gmail search, legacy id, or Gmail thread URL"
+      },
+      {
+        "name": "account",
+        "type": "int",
+        "default": 0,
+        "required": false,
+        "help": "Gmail account index from the /mail/u/<index>/ URL"
+      }
+    ],
+    "columns": [
+      "messageId",
+      "attachmentId",
+      "name",
+      "mimeType",
+      "size"
+    ],
+    "type": "js",
+    "modulePath": "gmail/attachments.js",
+    "sourceFile": "gmail/attachments.js",
+    "navigateBefore": false,
+    "siteSession": "persistent"
+  },
+  {
+    "site": "gmail",
+    "name": "drafts",
+    "description": "List Gmail draft threads",
+    "access": "read",
+    "domain": "mail.google.com",
+    "strategy": "intercept",
+    "browser": true,
+    "args": [
+      {
+        "name": "limit",
+        "type": "int",
+        "default": 20,
+        "required": false,
+        "help": "Maximum threads to return (1-200)"
+      },
+      {
+        "name": "account",
+        "type": "int",
+        "default": 0,
+        "required": false,
+        "help": "Gmail account index from the /mail/u/<index>/ URL"
+      }
+    ],
+    "columns": [
+      "threadId",
+      "subject",
+      "from",
+      "fromName",
+      "snippet",
+      "messageCount",
+      "unread",
+      "starred",
+      "date",
+      "labels"
+    ],
+    "type": "js",
+    "modulePath": "gmail/search.js",
+    "sourceFile": "gmail/search.js",
+    "navigateBefore": false,
+    "siteSession": "persistent"
+  },
+  {
+    "site": "gmail",
+    "name": "important",
+    "description": "List important Gmail threads",
+    "access": "read",
+    "domain": "mail.google.com",
+    "strategy": "intercept",
+    "browser": true,
+    "args": [
+      {
+        "name": "limit",
+        "type": "int",
+        "default": 20,
+        "required": false,
+        "help": "Maximum threads to return (1-200)"
+      },
+      {
+        "name": "account",
+        "type": "int",
+        "default": 0,
+        "required": false,
+        "help": "Gmail account index from the /mail/u/<index>/ URL"
+      }
+    ],
+    "columns": [
+      "threadId",
+      "subject",
+      "from",
+      "fromName",
+      "snippet",
+      "messageCount",
+      "unread",
+      "starred",
+      "date",
+      "labels"
+    ],
+    "type": "js",
+    "modulePath": "gmail/search.js",
+    "sourceFile": "gmail/search.js",
+    "navigateBefore": false,
+    "siteSession": "persistent"
+  },
+  {
+    "site": "gmail",
+    "name": "inbox",
+    "description": "List Gmail inbox threads",
+    "access": "read",
+    "domain": "mail.google.com",
+    "strategy": "intercept",
+    "browser": true,
+    "args": [
+      {
+        "name": "limit",
+        "type": "int",
+        "default": 20,
+        "required": false,
+        "help": "Maximum threads to return (1-200)"
+      },
+      {
+        "name": "account",
+        "type": "int",
+        "default": 0,
+        "required": false,
+        "help": "Gmail account index from the /mail/u/<index>/ URL"
+      }
+    ],
+    "columns": [
+      "threadId",
+      "subject",
+      "from",
+      "fromName",
+      "snippet",
+      "messageCount",
+      "unread",
+      "starred",
+      "date",
+      "labels"
+    ],
+    "type": "js",
+    "modulePath": "gmail/search.js",
+    "sourceFile": "gmail/search.js",
+    "navigateBefore": false,
+    "siteSession": "persistent"
+  },
+  {
+    "site": "gmail",
+    "name": "labels",
+    "description": "List Gmail system and user labels with counts",
+    "access": "read",
+    "domain": "mail.google.com",
+    "strategy": "intercept",
+    "browser": true,
+    "args": [
+      {
+        "name": "account",
+        "type": "int",
+        "default": 0,
+        "required": false,
+        "help": "Gmail account index from the /mail/u/<index>/ URL"
+      }
+    ],
+    "columns": [
+      "id",
+      "name",
+      "type",
+      "unreadCount",
+      "totalCount"
+    ],
+    "type": "js",
+    "modulePath": "gmail/labels.js",
+    "sourceFile": "gmail/labels.js",
+    "navigateBefore": false,
+    "siteSession": "persistent"
+  },
+  {
+    "site": "gmail",
+    "name": "login",
+    "description": "Open gmail login and wait until the browser session is authenticated",
+    "access": "write",
+    "domain": "mail.google.com",
+    "strategy": "cookie",
+    "browser": true,
+    "args": [
+      {
+        "name": "timeout",
+        "type": "int",
+        "default": 300,
+        "required": false,
+        "help": "Maximum seconds to wait for the user to finish login"
+      }
+    ],
+    "columns": [
+      "status",
+      "logged_in",
+      "site",
+      "email",
+      "name"
+    ],
+    "type": "js",
+    "modulePath": "gmail/auth.js",
+    "sourceFile": "gmail/auth.js",
+    "navigateBefore": false,
+    "siteSession": "persistent",
+    "defaultWindowMode": "foreground"
+  },
+  {
+    "site": "gmail",
+    "name": "search",
+    "description": "Search Gmail using Gmail search syntax",
+    "access": "read",
+    "domain": "mail.google.com",
+    "strategy": "intercept",
+    "browser": true,
+    "args": [
+      {
+        "name": "query",
+        "type": "string",
+        "required": true,
+        "positional": true,
+        "help": "Gmail search query"
+      },
+      {
+        "name": "limit",
+        "type": "int",
+        "default": 20,
+        "required": false,
+        "help": "Maximum threads to return (1-200)"
+      },
+      {
+        "name": "account",
+        "type": "int",
+        "default": 0,
+        "required": false,
+        "help": "Gmail account index from the /mail/u/<index>/ URL"
+      }
+    ],
+    "columns": [
+      "threadId",
+      "subject",
+      "from",
+      "fromName",
+      "snippet",
+      "messageCount",
+      "unread",
+      "starred",
+      "date",
+      "labels"
+    ],
+    "type": "js",
+    "modulePath": "gmail/search.js",
+    "sourceFile": "gmail/search.js",
+    "navigateBefore": false,
+    "siteSession": "persistent"
+  },
+  {
+    "site": "gmail",
+    "name": "sent",
+    "description": "List sent Gmail threads",
+    "access": "read",
+    "domain": "mail.google.com",
+    "strategy": "intercept",
+    "browser": true,
+    "args": [
+      {
+        "name": "limit",
+        "type": "int",
+        "default": 20,
+        "required": false,
+        "help": "Maximum threads to return (1-200)"
+      },
+      {
+        "name": "account",
+        "type": "int",
+        "default": 0,
+        "required": false,
+        "help": "Gmail account index from the /mail/u/<index>/ URL"
+      }
+    ],
+    "columns": [
+      "threadId",
+      "subject",
+      "from",
+      "fromName",
+      "snippet",
+      "messageCount",
+      "unread",
+      "starred",
+      "date",
+      "labels"
+    ],
+    "type": "js",
+    "modulePath": "gmail/search.js",
+    "sourceFile": "gmail/search.js",
+    "navigateBefore": false,
+    "siteSession": "persistent"
+  },
+  {
+    "site": "gmail",
+    "name": "snoozed",
+    "description": "List snoozed Gmail threads",
+    "access": "read",
+    "domain": "mail.google.com",
+    "strategy": "intercept",
+    "browser": true,
+    "args": [
+      {
+        "name": "limit",
+        "type": "int",
+        "default": 20,
+        "required": false,
+        "help": "Maximum threads to return (1-200)"
+      },
+      {
+        "name": "account",
+        "type": "int",
+        "default": 0,
+        "required": false,
+        "help": "Gmail account index from the /mail/u/<index>/ URL"
+      }
+    ],
+    "columns": [
+      "threadId",
+      "subject",
+      "from",
+      "fromName",
+      "snippet",
+      "messageCount",
+      "unread",
+      "starred",
+      "date",
+      "labels"
+    ],
+    "type": "js",
+    "modulePath": "gmail/search.js",
+    "sourceFile": "gmail/search.js",
+    "navigateBefore": false,
+    "siteSession": "persistent"
+  },
+  {
+    "site": "gmail",
+    "name": "spam",
+    "description": "List Gmail spam threads",
+    "access": "read",
+    "domain": "mail.google.com",
+    "strategy": "intercept",
+    "browser": true,
+    "args": [
+      {
+        "name": "limit",
+        "type": "int",
+        "default": 20,
+        "required": false,
+        "help": "Maximum threads to return (1-200)"
+      },
+      {
+        "name": "account",
+        "type": "int",
+        "default": 0,
+        "required": false,
+        "help": "Gmail account index from the /mail/u/<index>/ URL"
+      }
+    ],
+    "columns": [
+      "threadId",
+      "subject",
+      "from",
+      "fromName",
+      "snippet",
+      "messageCount",
+      "unread",
+      "starred",
+      "date",
+      "labels"
+    ],
+    "type": "js",
+    "modulePath": "gmail/search.js",
+    "sourceFile": "gmail/search.js",
+    "navigateBefore": false,
+    "siteSession": "persistent"
+  },
+  {
+    "site": "gmail",
+    "name": "starred",
+    "description": "List starred Gmail threads",
+    "access": "read",
+    "domain": "mail.google.com",
+    "strategy": "intercept",
+    "browser": true,
+    "args": [
+      {
+        "name": "limit",
+        "type": "int",
+        "default": 20,
+        "required": false,
+        "help": "Maximum threads to return (1-200)"
+      },
+      {
+        "name": "account",
+        "type": "int",
+        "default": 0,
+        "required": false,
+        "help": "Gmail account index from the /mail/u/<index>/ URL"
+      }
+    ],
+    "columns": [
+      "threadId",
+      "subject",
+      "from",
+      "fromName",
+      "snippet",
+      "messageCount",
+      "unread",
+      "starred",
+      "date",
+      "labels"
+    ],
+    "type": "js",
+    "modulePath": "gmail/search.js",
+    "sourceFile": "gmail/search.js",
+    "navigateBefore": false,
+    "siteSession": "persistent"
+  },
+  {
+    "site": "gmail",
+    "name": "thread",
+    "description": "Read every message in a Gmail thread",
+    "access": "read",
+    "domain": "mail.google.com",
+    "strategy": "intercept",
+    "browser": true,
+    "args": [
+      {
+        "name": "thread",
+        "type": "string",
+        "required": true,
+        "positional": true,
+        "help": "Thread id from gmail search, legacy id, or Gmail thread URL"
+      },
+      {
+        "name": "account",
+        "type": "int",
+        "default": 0,
+        "required": false,
+        "help": "Gmail account index from the /mail/u/<index>/ URL"
+      }
+    ],
+    "columns": [
+      "messageId",
+      "legacyMessageId",
+      "threadId",
+      "subject",
+      "from",
+      "fromName",
+      "to",
+      "cc",
+      "date",
+      "snippet",
+      "body",
+      "attachments"
+    ],
+    "type": "js",
+    "modulePath": "gmail/thread.js",
+    "sourceFile": "gmail/thread.js",
+    "navigateBefore": false,
+    "siteSession": "persistent"
+  },
+  {
+    "site": "gmail",
+    "name": "trash",
+    "description": "List Gmail trash threads",
+    "access": "read",
+    "domain": "mail.google.com",
+    "strategy": "intercept",
+    "browser": true,
+    "args": [
+      {
+        "name": "limit",
+        "type": "int",
+        "default": 20,
+        "required": false,
+        "help": "Maximum threads to return (1-200)"
+      },
+      {
+        "name": "account",
+        "type": "int",
+        "default": 0,
+        "required": false,
+        "help": "Gmail account index from the /mail/u/<index>/ URL"
+      }
+    ],
+    "columns": [
+      "threadId",
+      "subject",
+      "from",
+      "fromName",
+      "snippet",
+      "messageCount",
+      "unread",
+      "starred",
+      "date",
+      "labels"
+    ],
+    "type": "js",
+    "modulePath": "gmail/search.js",
+    "sourceFile": "gmail/search.js",
+    "navigateBefore": false,
+    "siteSession": "persistent"
+  },
+  {
+    "site": "gmail",
+    "name": "unread",
+    "description": "List unread Gmail threads",
+    "access": "read",
+    "domain": "mail.google.com",
+    "strategy": "intercept",
+    "browser": true,
+    "args": [
+      {
+        "name": "limit",
+        "type": "int",
+        "default": 20,
+        "required": false,
+        "help": "Maximum threads to return (1-200)"
+      },
+      {
+        "name": "account",
+        "type": "int",
+        "default": 0,
+        "required": false,
+        "help": "Gmail account index from the /mail/u/<index>/ URL"
+      }
+    ],
+    "columns": [
+      "threadId",
+      "subject",
+      "from",
+      "fromName",
+      "snippet",
+      "messageCount",
+      "unread",
+      "starred",
+      "date",
+      "labels"
+    ],
+    "type": "js",
+    "modulePath": "gmail/search.js",
+    "sourceFile": "gmail/search.js",
+    "navigateBefore": false,
+    "siteSession": "persistent"
+  },
+  {
+    "site": "gmail",
+    "name": "whoami",
+    "description": "Show the current logged-in gmail account",
+    "access": "read",
+    "domain": "mail.google.com",
+    "strategy": "cookie",
+    "browser": true,
+    "args": [],
+    "columns": [
+      "logged_in",
+      "site",
+      "email",
+      "name"
+    ],
+    "type": "js",
+    "modulePath": "gmail/auth.js",
+    "sourceFile": "gmail/auth.js",
+    "navigateBefore": false,
+    "siteSession": "persistent"
+  },
+  {
     "site": "google",
     "name": "images",
     "description": "Search Google Images for photos and image results",
@@ -15216,12 +13785,26 @@
         "default": "en",
         "required": false,
         "help": "Language short code (e.g. en, zh)"
+      },
+      {
+        "name": "tbs",
+        "type": "str",
+        "required": false,
+        "valueRequired": true,
+        "help": "Time range filter: d (past day), w (past week), m (past month), y (past year)",
+        "choices": [
+          "d",
+          "w",
+          "m",
+          "y"
+        ]
       }
     ],
     "columns": [
       "type",
       "title",
       "url",
+      "date",
       "snippet"
     ],
     "type": "js",
@@ -18941,12 +17524,13 @@
       "following",
       "posts",
       "verified",
-      "bio"
+      "bio",
+      "avatar_url"
     ],
     "type": "js",
     "modulePath": "instagram/profile.js",
     "sourceFile": "instagram/profile.js",
-    "navigateBefore": "https://www.instagram.com"
+    "navigateBefore": false
   },
   {
     "site": "instagram",
@@ -19080,7 +17664,7 @@
         "type": "int",
         "default": 10,
         "required": false,
-        "help": "Number of results"
+        "help": "Number of results (the search box returns about 5)"
       }
     ],
     "columns": [
@@ -19089,12 +17673,13 @@
       "name",
       "verified",
       "private",
-      "url"
+      "url",
+      "avatar_url"
     ],
     "type": "js",
     "modulePath": "instagram/search.js",
     "sourceFile": "instagram/search.js",
-    "navigateBefore": "https://www.instagram.com"
+    "navigateBefore": false
   },
   {
     "site": "instagram",
@@ -19259,7 +17844,7 @@
     "type": "js",
     "modulePath": "instagram/user.js",
     "sourceFile": "instagram/user.js",
-    "navigateBefore": "https://www.instagram.com"
+    "navigateBefore": false
   },
   {
     "site": "instagram",
@@ -19402,7 +17987,9 @@
       "shop",
       "specs",
       "mainImages",
-      "detailImages"
+      "detailImages",
+      "totalImages",
+      "pageState"
     ],
     "type": "js",
     "modulePath": "jd/item.js",
@@ -20286,6 +18873,12 @@
         "default": 100,
         "required": false,
         "help": "Max comments to include (1-100)"
+      },
+      {
+        "name": "fields",
+        "type": "string",
+        "required": false,
+        "help": "Fields to request, comma-separated, or auto for all fields"
       }
     ],
     "columns": [
@@ -23162,10 +21755,10 @@
   {
     "site": "linkedin",
     "name": "thread-snapshot",
-    "description": "Load a LinkedIn messaging thread, scroll for available history, and return a full context snapshot",
+    "description": "Load a LinkedIn messaging thread and return a structured conversation snapshot",
     "access": "read",
     "domain": "www.linkedin.com",
-    "strategy": "ui",
+    "strategy": "cookie",
     "browser": true,
     "args": [
       {
@@ -23179,7 +21772,7 @@
         "type": "number",
         "default": 30,
         "required": false,
-        "help": "Maximum upward scroll attempts to load older messages"
+        "help": "Maximum upward scroll attempts used to request older message pages"
       },
       {
         "name": "json",
@@ -23199,7 +21792,7 @@
     "type": "js",
     "modulePath": "linkedin/thread-snapshot.js",
     "sourceFile": "linkedin/thread-snapshot.js",
-    "navigateBefore": true
+    "navigateBefore": "https://www.linkedin.com"
   },
   {
     "site": "linkedin",
@@ -23541,8 +22134,8 @@
       "url"
     ],
     "type": "js",
-    "modulePath": "linux-do/categories.js",
-    "sourceFile": "linux-do/categories.js",
+    "modulePath": "linux-do/feed.js",
+    "sourceFile": "linux-do/feed.js",
     "navigateBefore": "https://linux.do"
   },
   {
@@ -23635,6 +22228,7 @@
       "rank",
       "name",
       "slug",
+      "id",
       "count",
       "url"
     ],
@@ -25471,6 +24065,153 @@
     "siteSession": "persistent"
   },
   {
+    "site": "minimax",
+    "name": "music",
+    "description": "Generate music for legacy paid MiniMax Music API accounts",
+    "access": "write",
+    "domain": "api.minimax.io",
+    "strategy": "public",
+    "browser": false,
+    "args": [
+      {
+        "name": "prompt",
+        "type": "str",
+        "required": false,
+        "positional": true,
+        "help": "Music style, mood, and scenario (max 2000 characters)"
+      },
+      {
+        "name": "lyrics",
+        "type": "str",
+        "required": false,
+        "help": "Lyrics with section tags and newlines (max 3500 characters)"
+      },
+      {
+        "name": "model",
+        "type": "str",
+        "default": "music-3.0",
+        "required": false,
+        "help": "Legacy paid generation model",
+        "choices": [
+          "music-3.0",
+          "music-2.6"
+        ]
+      },
+      {
+        "name": "region",
+        "type": "str",
+        "default": "global",
+        "required": false,
+        "help": "API deployment: global or cn",
+        "choices": [
+          "global",
+          "cn"
+        ]
+      },
+      {
+        "name": "output-format",
+        "type": "str",
+        "default": "url",
+        "required": false,
+        "help": "Return a 24-hour URL or save inline hex audio",
+        "choices": [
+          "url",
+          "hex"
+        ]
+      },
+      {
+        "name": "audio-format",
+        "type": "str",
+        "default": "mp3",
+        "required": false,
+        "help": "Rendered audio format",
+        "choices": [
+          "mp3",
+          "wav",
+          "pcm"
+        ]
+      },
+      {
+        "name": "sample-rate",
+        "type": "int",
+        "required": false,
+        "help": "Audio sample rate in Hz",
+        "choices": [
+          "16000",
+          "24000",
+          "32000",
+          "44100"
+        ]
+      },
+      {
+        "name": "bitrate",
+        "type": "int",
+        "required": false,
+        "help": "Audio bitrate in bps",
+        "choices": [
+          "32000",
+          "64000",
+          "128000",
+          "256000"
+        ]
+      },
+      {
+        "name": "instrumental",
+        "type": "boolean",
+        "default": false,
+        "required": false,
+        "help": "Generate instrumental music; requires prompt and forbids lyrics"
+      },
+      {
+        "name": "lyrics-optimizer",
+        "type": "boolean",
+        "default": false,
+        "required": false,
+        "help": "Generate lyrics from prompt when --lyrics is omitted"
+      },
+      {
+        "name": "aigc-watermark",
+        "type": "boolean",
+        "default": false,
+        "required": false,
+        "help": "CN-only audio watermark"
+      },
+      {
+        "name": "op",
+        "type": "str",
+        "required": false,
+        "help": "Directory for --output-format hex (default: ~/Music/minimax)"
+      },
+      {
+        "name": "timeout",
+        "type": "int",
+        "default": 600,
+        "required": false,
+        "help": "HTTP generation timeout in seconds (1-1800)"
+      },
+      {
+        "name": "execute",
+        "type": "boolean",
+        "default": false,
+        "required": false,
+        "help": "Submit the billable generation request"
+      }
+    ],
+    "columns": [
+      "status",
+      "model",
+      "region",
+      "output_format",
+      "audio_format",
+      "audio_url",
+      "file",
+      "expires_in_hours"
+    ],
+    "type": "js",
+    "modulePath": "minimax/music.js",
+    "sourceFile": "minimax/music.js"
+  },
+  {
     "site": "mubu",
     "name": "doc",
     "description": "读取幕布文档内容（默认输出 Markdown，可用 --output text 输出纯文本）",
@@ -25678,7 +24419,7 @@
     "name": "add-source",
     "description": "Add a URL, text, or local file source to an existing NotebookLM notebook",
     "access": "write",
-    "domain": "notebooklm.google.com",
+    "domain": "notebook.google.com",
     "strategy": "cookie",
     "browser": true,
     "args": [
@@ -25743,7 +24484,7 @@
     "name": "create",
     "description": "Create a new NotebookLM notebook with the given title",
     "access": "write",
-    "domain": "notebooklm.google.com",
+    "domain": "notebook.google.com",
     "strategy": "cookie",
     "browser": true,
     "args": [
@@ -25783,7 +24524,7 @@
     "name": "current",
     "description": "Show metadata for the currently opened NotebookLM notebook tab",
     "access": "read",
-    "domain": "notebooklm.google.com",
+    "domain": "notebook.google.com",
     "strategy": "cookie",
     "browser": true,
     "args": [],
@@ -25803,7 +24544,7 @@
     "name": "generate-audio",
     "description": "Trigger an Audio Overview (Deep Dive podcast) generation for a NotebookLM notebook, using all of its sources",
     "access": "write",
-    "domain": "notebooklm.google.com",
+    "domain": "notebook.google.com",
     "strategy": "cookie",
     "browser": true,
     "args": [
@@ -25838,7 +24579,7 @@
     "name": "generate-slides",
     "description": "Trigger a Slide Deck (AI presentation) generation for a NotebookLM notebook, using all of its sources",
     "access": "write",
-    "domain": "notebooklm.google.com",
+    "domain": "notebook.google.com",
     "strategy": "cookie",
     "browser": true,
     "args": [
@@ -25888,7 +24629,7 @@
     ],
     "description": "Get rich metadata for the currently opened NotebookLM notebook",
     "access": "read",
-    "domain": "notebooklm.google.com",
+    "domain": "notebook.google.com",
     "strategy": "cookie",
     "browser": true,
     "args": [],
@@ -25912,7 +24653,7 @@
     "name": "history",
     "description": "List NotebookLM conversation history threads in the current notebook",
     "access": "read",
-    "domain": "notebooklm.google.com",
+    "domain": "notebook.google.com",
     "strategy": "cookie",
     "browser": true,
     "args": [],
@@ -25934,7 +24675,7 @@
     "name": "list",
     "description": "List NotebookLM notebooks via in-page batchexecute RPC in the current logged-in session",
     "access": "read",
-    "domain": "notebooklm.google.com",
+    "domain": "notebook.google.com",
     "strategy": "cookie",
     "browser": true,
     "args": [],
@@ -25956,7 +24697,7 @@
     "name": "login",
     "description": "Open notebooklm login and wait until the browser session is authenticated",
     "access": "write",
-    "domain": "google.com",
+    "domain": "notebooklm.google.com",
     "strategy": "cookie",
     "browser": true,
     "args": [
@@ -25990,7 +24731,7 @@
     ],
     "description": "List saved notes from the Studio panel of the current NotebookLM notebook",
     "access": "read",
-    "domain": "notebooklm.google.com",
+    "domain": "notebook.google.com",
     "strategy": "cookie",
     "browser": true,
     "args": [],
@@ -26010,7 +24751,7 @@
     "name": "notes-get",
     "description": "Get one note from the current NotebookLM notebook by title from the visible note editor",
     "access": "read",
-    "domain": "notebooklm.google.com",
+    "domain": "notebook.google.com",
     "strategy": "cookie",
     "browser": true,
     "args": [
@@ -26041,7 +24782,7 @@
     ],
     "description": "Open one NotebookLM notebook in the adapter session by id or URL",
     "access": "read",
-    "domain": "notebooklm.google.com",
+    "domain": "notebook.google.com",
     "strategy": "cookie",
     "browser": true,
     "args": [
@@ -26069,7 +24810,7 @@
     "name": "source-fulltext",
     "description": "Get the extracted fulltext for one source in the currently opened NotebookLM notebook",
     "access": "read",
-    "domain": "notebooklm.google.com",
+    "domain": "notebook.google.com",
     "strategy": "cookie",
     "browser": true,
     "args": [
@@ -26098,7 +24839,7 @@
     "name": "source-get",
     "description": "Get one source from the currently opened NotebookLM notebook by id or title",
     "access": "read",
-    "domain": "notebooklm.google.com",
+    "domain": "notebook.google.com",
     "strategy": "cookie",
     "browser": true,
     "args": [
@@ -26130,7 +24871,7 @@
     "name": "source-guide",
     "description": "Get the guide summary and keywords for one source in the currently opened NotebookLM notebook",
     "access": "read",
-    "domain": "notebooklm.google.com",
+    "domain": "notebook.google.com",
     "strategy": "cookie",
     "browser": true,
     "args": [
@@ -26161,7 +24902,7 @@
     "name": "source-list",
     "description": "List sources for the currently opened NotebookLM notebook",
     "access": "read",
-    "domain": "notebooklm.google.com",
+    "domain": "notebook.google.com",
     "strategy": "cookie",
     "browser": true,
     "args": [],
@@ -26185,7 +24926,7 @@
     "name": "status",
     "description": "Check NotebookLM page availability and login state in the current Chrome session",
     "access": "read",
-    "domain": "notebooklm.google.com",
+    "domain": "notebook.google.com",
     "strategy": "cookie",
     "browser": true,
     "args": [],
@@ -26207,7 +24948,7 @@
     "name": "summary",
     "description": "Get the summary block from the currently opened NotebookLM notebook",
     "access": "read",
-    "domain": "notebooklm.google.com",
+    "domain": "notebook.google.com",
     "strategy": "cookie",
     "browser": true,
     "args": [],
@@ -26227,7 +24968,7 @@
     "name": "whoami",
     "description": "Show the current logged-in notebooklm account",
     "access": "read",
-    "domain": "google.com",
+    "domain": "notebooklm.google.com",
     "strategy": "cookie",
     "browser": true,
     "args": [],
@@ -26248,7 +24989,7 @@
     "name": "write-note",
     "description": "Create a Studio note in an existing NotebookLM notebook with the given title and Markdown content",
     "access": "write",
-    "domain": "notebooklm.google.com",
+    "domain": "notebook.google.com",
     "strategy": "cookie",
     "browser": true,
     "args": [
@@ -26347,7 +25088,7 @@
   {
     "site": "nowcoder",
     "name": "detail",
-    "description": "Post detail view (supports ID / UUID / URL)",
+    "description": "Content or moment detail (use an ID or URL returned by search/experience)",
     "access": "read",
     "domain": "www.nowcoder.com",
     "strategy": "cookie",
@@ -26358,12 +25099,19 @@
         "type": "str",
         "required": true,
         "positional": true,
-        "help": "Post ID, UUID, or URL"
+        "help": "Numeric content ID, moment UUID, or canonical URL"
       }
     ],
     "columns": [
+      "post_type",
+      "id",
+      "uuid",
+      "entity_id",
+      "url",
       "title",
       "author",
+      "author_id",
+      "author_url",
       "school",
       "content",
       "likes",
@@ -26375,12 +25123,12 @@
     "type": "js",
     "modulePath": "nowcoder/detail.js",
     "sourceFile": "nowcoder/detail.js",
-    "navigateBefore": "https://www.nowcoder.com"
+    "navigateBefore": false
   },
   {
     "site": "nowcoder",
     "name": "experience",
-    "description": "Interview experience posts",
+    "description": "Interview experience content and moment posts",
     "access": "read",
     "domain": "www.nowcoder.com",
     "strategy": "cookie",
@@ -26391,30 +25139,38 @@
         "type": "int",
         "default": 1,
         "required": false,
-        "help": "Page number"
+        "help": "Page number (1-1000)"
       },
       {
         "name": "limit",
         "type": "int",
         "default": 15,
         "required": false,
-        "help": "Number of items"
+        "help": "Number of posts (1-50)"
       }
     ],
     "columns": [
       "rank",
+      "post_type",
+      "id",
+      "uuid",
+      "entity_id",
+      "url",
       "title",
       "author",
+      "author_id",
+      "author_url",
       "school",
+      "content",
       "likes",
       "comments",
       "views",
-      "id"
+      "time"
     ],
     "type": "js",
     "modulePath": "nowcoder/experience.js",
     "sourceFile": "nowcoder/experience.js",
-    "navigateBefore": "https://www.nowcoder.com"
+    "navigateBefore": false
   },
   {
     "site": "nowcoder",
@@ -26705,7 +25461,7 @@
   {
     "site": "nowcoder",
     "name": "search",
-    "description": "Full-text search",
+    "description": "Search content and moment posts",
     "access": "read",
     "domain": "www.nowcoder.com",
     "strategy": "cookie",
@@ -26721,30 +25477,40 @@
       {
         "name": "type",
         "type": "str",
-        "default": "all",
+        "default": "post",
         "required": false,
-        "help": "Search type (all/post/question/user/job)"
+        "help": "Post search scope (post/all)"
       },
       {
         "name": "limit",
         "type": "int",
         "default": 10,
         "required": false,
-        "help": "Number of results"
+        "help": "Number of posts (1-50)"
       }
     ],
     "columns": [
       "rank",
+      "post_type",
+      "id",
+      "uuid",
+      "entity_id",
+      "url",
       "title",
       "author",
+      "author_id",
+      "author_url",
       "school",
       "content",
-      "id"
+      "likes",
+      "comments",
+      "views",
+      "time"
     ],
     "type": "js",
     "modulePath": "nowcoder/search.js",
     "sourceFile": "nowcoder/search.js",
-    "navigateBefore": "https://www.nowcoder.com"
+    "navigateBefore": false
   },
   {
     "site": "nowcoder",
@@ -28141,6 +26907,46 @@
     "sourceFile": "paperreview/submit.js"
   },
   {
+    "site": "pinduoduo",
+    "name": "search",
+    "description": "拼多多商品搜索（H5 首屏，需要登录态）",
+    "access": "read",
+    "domain": "mobile.yangkeduo.com",
+    "strategy": "cookie",
+    "browser": true,
+    "args": [
+      {
+        "name": "query",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "搜索关键词"
+      },
+      {
+        "name": "limit",
+        "type": "int",
+        "default": 10,
+        "required": false,
+        "help": "返回条数 (1-20，首屏上限)"
+      }
+    ],
+    "columns": [
+      "rank",
+      "title",
+      "price",
+      "price_label",
+      "group_price",
+      "sales",
+      "tags",
+      "goods_id",
+      "url"
+    ],
+    "type": "js",
+    "modulePath": "pinduoduo/search.js",
+    "sourceFile": "pinduoduo/search.js",
+    "navigateBefore": false
+  },
+  {
     "site": "pinterest",
     "name": "board-create",
     "description": "Create a new board on your account",
@@ -28923,6 +27729,137 @@
   },
   {
     "site": "pixiv",
+    "name": "bookmark-download",
+    "description": "Batch download current Pixiv account bookmarks for illustrations or novels",
+    "access": "read",
+    "domain": "www.pixiv.net",
+    "strategy": "cookie",
+    "browser": true,
+    "args": [
+      {
+        "name": "type",
+        "type": "str",
+        "default": "illust",
+        "required": false,
+        "help": "Bookmark type: illust or novel"
+      },
+      {
+        "name": "limit",
+        "type": "int",
+        "default": 20,
+        "required": false,
+        "help": "Number of bookmarks to download"
+      },
+      {
+        "name": "offset",
+        "type": "int",
+        "default": 0,
+        "required": false,
+        "help": "Pagination offset"
+      },
+      {
+        "name": "visibility",
+        "type": "str",
+        "default": "show",
+        "required": false,
+        "help": "Bookmark visibility: show(public) or hide(private)"
+      },
+      {
+        "name": "output",
+        "type": "str",
+        "default": "./pixiv-downloads/bookmarks",
+        "required": false,
+        "help": "Output directory"
+      },
+      {
+        "name": "file-format",
+        "type": "str",
+        "default": "txt",
+        "required": false,
+        "help": "Novel output file format: txt or md"
+      },
+      {
+        "name": "execute",
+        "type": "boolean",
+        "default": false,
+        "required": false,
+        "help": "Actually write the local archive"
+      }
+    ],
+    "columns": [
+      "rank",
+      "type",
+      "id",
+      "title",
+      "download_status",
+      "path"
+    ],
+    "type": "js",
+    "modulePath": "pixiv/bookmark-download.js",
+    "sourceFile": "pixiv/bookmark-download.js",
+    "navigateBefore": "https://www.pixiv.net"
+  },
+  {
+    "site": "pixiv",
+    "name": "bookmarks",
+    "description": "List the current Pixiv account bookmarks for illustrations or novels",
+    "access": "read",
+    "domain": "www.pixiv.net",
+    "strategy": "cookie",
+    "browser": true,
+    "args": [
+      {
+        "name": "type",
+        "type": "str",
+        "default": "illust",
+        "required": false,
+        "help": "Bookmark type: illust or novel"
+      },
+      {
+        "name": "limit",
+        "type": "int",
+        "default": 20,
+        "required": false,
+        "help": "Number of bookmarks to list"
+      },
+      {
+        "name": "offset",
+        "type": "int",
+        "default": 0,
+        "required": false,
+        "help": "Pagination offset"
+      },
+      {
+        "name": "visibility",
+        "type": "str",
+        "default": "show",
+        "required": false,
+        "help": "Bookmark visibility: show(public) or hide(private)"
+      }
+    ],
+    "columns": [
+      "rank",
+      "type",
+      "bookmark_owner_id",
+      "title",
+      "author",
+      "user_id",
+      "illust_id",
+      "novel_id",
+      "pages",
+      "words",
+      "bookmarks",
+      "tags",
+      "created",
+      "url"
+    ],
+    "type": "js",
+    "modulePath": "pixiv/bookmarks.js",
+    "sourceFile": "pixiv/bookmarks.js",
+    "navigateBefore": "https://www.pixiv.net"
+  },
+  {
+    "site": "pixiv",
     "name": "detail",
     "description": "View illustration details (tags, stats, URLs)",
     "access": "read",
@@ -28970,7 +27907,7 @@
         "type": "str",
         "required": true,
         "positional": true,
-        "help": "Illustration ID"
+        "help": "Illustration ID or Pixiv artwork URL"
       },
       {
         "name": "output",
@@ -29060,6 +27997,156 @@
     "navigateBefore": false,
     "siteSession": "persistent",
     "defaultWindowMode": "foreground"
+  },
+  {
+    "site": "pixiv",
+    "name": "me",
+    "description": "Show the currently logged-in Pixiv account",
+    "access": "read",
+    "domain": "www.pixiv.net",
+    "strategy": "cookie",
+    "browser": true,
+    "args": [],
+    "columns": [
+      "user_id",
+      "name",
+      "premium",
+      "profile_image",
+      "url"
+    ],
+    "type": "js",
+    "modulePath": "pixiv/me.js",
+    "sourceFile": "pixiv/me.js",
+    "navigateBefore": "https://www.pixiv.net"
+  },
+  {
+    "site": "pixiv",
+    "name": "novel",
+    "description": "View Pixiv novel metadata (title, author, series, tags, stats)",
+    "access": "read",
+    "domain": "www.pixiv.net",
+    "strategy": "cookie",
+    "browser": true,
+    "args": [
+      {
+        "name": "id",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "Novel ID"
+      }
+    ],
+    "columns": [
+      "novel_id",
+      "title",
+      "author",
+      "user_id",
+      "series_id",
+      "series_title",
+      "series_order",
+      "words",
+      "characters",
+      "bookmarks",
+      "likes",
+      "views",
+      "tags",
+      "created",
+      "url"
+    ],
+    "type": "js",
+    "modulePath": "pixiv/novel.js",
+    "sourceFile": "pixiv/novel.js",
+    "navigateBefore": "https://www.pixiv.net"
+  },
+  {
+    "site": "pixiv",
+    "name": "novel-download",
+    "description": "Download Pixiv novel text as txt or markdown",
+    "access": "read",
+    "domain": "www.pixiv.net",
+    "strategy": "cookie",
+    "browser": true,
+    "args": [
+      {
+        "name": "novel-id",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "Novel ID"
+      },
+      {
+        "name": "output",
+        "type": "str",
+        "default": "./pixiv-downloads/novels",
+        "required": false,
+        "help": "Output directory"
+      },
+      {
+        "name": "file-format",
+        "type": "str",
+        "default": "txt",
+        "required": false,
+        "help": "Output file format: txt or md"
+      },
+      {
+        "name": "execute",
+        "type": "boolean",
+        "default": false,
+        "required": false,
+        "help": "Actually write the local novel file"
+      }
+    ],
+    "columns": [
+      "novel_id",
+      "title",
+      "format",
+      "status",
+      "path"
+    ],
+    "type": "js",
+    "modulePath": "pixiv/novel-download.js",
+    "sourceFile": "pixiv/novel-download.js",
+    "navigateBefore": "https://www.pixiv.net"
+  },
+  {
+    "site": "pixiv",
+    "name": "novels",
+    "description": "List a Pixiv user's novels",
+    "access": "read",
+    "domain": "www.pixiv.net",
+    "strategy": "cookie",
+    "browser": true,
+    "args": [
+      {
+        "name": "user-id",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "Pixiv user ID"
+      },
+      {
+        "name": "limit",
+        "type": "int",
+        "default": 20,
+        "required": false,
+        "help": "Number of results"
+      }
+    ],
+    "columns": [
+      "rank",
+      "title",
+      "novel_id",
+      "words",
+      "characters",
+      "bookmarks",
+      "tags",
+      "created",
+      "url"
+    ],
+    "type": "js",
+    "modulePath": "pixiv/novels.js",
+    "sourceFile": "pixiv/novels.js",
+    "navigateBefore": "https://www.pixiv.net"
   },
   {
     "site": "pixiv",
@@ -29339,7 +28426,7 @@
     "description": "Best products in a Product Hunt category",
     "access": "read",
     "domain": "www.producthunt.com",
-    "strategy": "intercept",
+    "strategy": "ui",
     "browser": true,
     "args": [
       {
@@ -29375,7 +28462,7 @@
     "description": "Today's top Product Hunt launches with vote counts",
     "access": "read",
     "domain": "www.producthunt.com",
-    "strategy": "intercept",
+    "strategy": "ui",
     "browser": true,
     "args": [
       {
@@ -29460,6 +28547,118 @@
     "type": "js",
     "modulePath": "producthunt/today.js",
     "sourceFile": "producthunt/today.js"
+  },
+  {
+    "site": "proton",
+    "name": "inbox",
+    "description": "List sender-filtered inbox metadata via API; optionally read the newest message for a code",
+    "access": "read",
+    "example": "opencli proton inbox --from ifood --read-code -f json",
+    "domain": "mail.proton.me",
+    "strategy": "cookie",
+    "browser": true,
+    "args": [
+      {
+        "name": "from",
+        "type": "str",
+        "required": false,
+        "help": "Case-insensitive substring of the sender name or address"
+      },
+      {
+        "name": "limit",
+        "type": "int",
+        "default": 20,
+        "required": false,
+        "help": "Maximum matching messages (1..100)"
+      },
+      {
+        "name": "since",
+        "type": "int",
+        "default": 0,
+        "required": false,
+        "help": "Only messages at or after this Unix timestamp (seconds)"
+      },
+      {
+        "name": "read-code",
+        "type": "bool",
+        "default": false,
+        "required": false,
+        "help": "Open the newest match and extract a code; may mark that message read"
+      },
+      {
+        "name": "timeout",
+        "type": "int",
+        "default": 30,
+        "required": false,
+        "help": "Seconds to wait for selected message decryption (1..900)"
+      }
+    ],
+    "columns": [
+      "id",
+      "sender",
+      "subject",
+      "time",
+      "code"
+    ],
+    "type": "js",
+    "modulePath": "proton/inbox.js",
+    "sourceFile": "proton/inbox.js",
+    "navigateBefore": false,
+    "siteSession": "persistent"
+  },
+  {
+    "site": "proton",
+    "name": "login",
+    "description": "Open proton login and wait until the browser session is authenticated",
+    "access": "write",
+    "domain": "mail.proton.me",
+    "strategy": "cookie",
+    "browser": true,
+    "args": [
+      {
+        "name": "timeout",
+        "type": "int",
+        "default": 300,
+        "required": false,
+        "help": "Maximum seconds to wait for the user to finish login"
+      }
+    ],
+    "columns": [
+      "status",
+      "logged_in",
+      "site",
+      "id",
+      "username",
+      "email"
+    ],
+    "type": "js",
+    "modulePath": "proton/login.js",
+    "sourceFile": "proton/login.js",
+    "navigateBefore": false,
+    "siteSession": "persistent",
+    "defaultWindowMode": "foreground"
+  },
+  {
+    "site": "proton",
+    "name": "whoami",
+    "description": "Show the Proton account verified by the authenticated Mail API",
+    "access": "read",
+    "domain": "mail.proton.me",
+    "strategy": "cookie",
+    "browser": true,
+    "args": [],
+    "columns": [
+      "logged_in",
+      "site",
+      "id",
+      "username",
+      "email"
+    ],
+    "type": "js",
+    "modulePath": "proton/whoami.js",
+    "sourceFile": "proton/whoami.js",
+    "navigateBefore": false,
+    "siteSession": "persistent"
   },
   {
     "site": "pubmed",
@@ -30126,402 +29325,6 @@
     "type": "js",
     "modulePath": "pypi/package.js",
     "sourceFile": "pypi/package.js"
-  },
-  {
-    "site": "qoder",
-    "name": "account",
-    "description": "Click the account button (username) in the Qoder sidebar and return the visible account dropdown items.",
-    "access": "read",
-    "domain": "localhost",
-    "strategy": "ui",
-    "browser": true,
-    "args": [
-      {
-        "name": "username",
-        "type": "str",
-        "required": false,
-        "help": "Username text shown in the sidebar (default: tries common short labels)"
-      }
-    ],
-    "columns": [
-      "Field",
-      "Value"
-    ],
-    "type": "js",
-    "modulePath": "qoder/ui.js",
-    "sourceFile": "qoder/ui.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "qoder",
-    "name": "add-workspace",
-    "description": "Click \"Add Workspace\" — opens the folder picker. Note: this opens a system file-picker dialog that Qoder controls; the actual folder selection must be done in the UI by the user.",
-    "access": "write",
-    "domain": "localhost",
-    "strategy": "ui",
-    "browser": true,
-    "args": [],
-    "columns": [
-      "Status"
-    ],
-    "type": "js",
-    "modulePath": "qoder/ui.js",
-    "sourceFile": "qoder/ui.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "qoder",
-    "name": "ask",
-    "description": "Send a prompt to Qoder and wait up to --timeout seconds for the reply (best-effort: polls for the chat turn count to grow + stabilize).",
-    "access": "write",
-    "domain": "localhost",
-    "strategy": "ui",
-    "browser": true,
-    "args": [
-      {
-        "name": "text",
-        "type": "str",
-        "required": true,
-        "positional": true,
-        "help": "Prompt text"
-      },
-      {
-        "name": "timeout",
-        "type": "int",
-        "default": 120,
-        "required": false,
-        "help": "Max seconds to wait"
-      }
-    ],
-    "columns": [
-      "Role",
-      "Text",
-      "WaitedSeconds"
-    ],
-    "type": "js",
-    "modulePath": "qoder/quest.js",
-    "sourceFile": "qoder/quest.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "qoder",
-    "name": "credits",
-    "description": "Click \"Credits Usage\" and return the credits-usage display text.",
-    "access": "read",
-    "domain": "localhost",
-    "strategy": "ui",
-    "browser": true,
-    "args": [],
-    "columns": [
-      "Field",
-      "Value"
-    ],
-    "type": "js",
-    "modulePath": "qoder/ui.js",
-    "sourceFile": "qoder/ui.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "qoder",
-    "name": "history",
-    "description": "List Quests visible in the Qoder sidebar. Returns title + visible metadata.",
-    "access": "read",
-    "domain": "localhost",
-    "strategy": "ui",
-    "browser": true,
-    "args": [
-      {
-        "name": "limit",
-        "type": "int",
-        "default": 50,
-        "required": false,
-        "help": ""
-      }
-    ],
-    "columns": [
-      "Index",
-      "Title"
-    ],
-    "type": "js",
-    "modulePath": "qoder/history.js",
-    "sourceFile": "qoder/history.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "qoder",
-    "name": "knowledge",
-    "description": "Open the Knowledge view (Qoder's personal/team knowledge base).",
-    "access": "write",
-    "domain": "localhost",
-    "strategy": "ui",
-    "browser": true,
-    "args": [],
-    "columns": [
-      "Status"
-    ],
-    "type": "js",
-    "modulePath": "qoder/ui.js",
-    "sourceFile": "qoder/ui.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "qoder",
-    "name": "marketplace",
-    "description": "Open the Qoder Marketplace.",
-    "access": "write",
-    "domain": "localhost",
-    "strategy": "ui",
-    "browser": true,
-    "args": [],
-    "columns": [
-      "Status"
-    ],
-    "type": "js",
-    "modulePath": "qoder/ui.js",
-    "sourceFile": "qoder/ui.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "qoder",
-    "name": "more-actions",
-    "description": "Click the \"More Actions\" button and list its menu items.",
-    "access": "read",
-    "domain": "localhost",
-    "strategy": "ui",
-    "browser": true,
-    "args": [],
-    "columns": [
-      "Index",
-      "Item"
-    ],
-    "type": "js",
-    "modulePath": "qoder/ui.js",
-    "sourceFile": "qoder/ui.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "qoder",
-    "name": "new",
-    "description": "Start a new Qoder Quest (conversation). Clicks the \"New Quest\" button in the sidebar (or its ⌘N variant).",
-    "access": "write",
-    "domain": "localhost",
-    "strategy": "ui",
-    "browser": true,
-    "args": [],
-    "columns": [
-      "Status"
-    ],
-    "type": "js",
-    "modulePath": "qoder/quest.js",
-    "sourceFile": "qoder/quest.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "qoder",
-    "name": "open-editor",
-    "description": "Click \"Open Editor\" — opens the current draft in a full editor pane.",
-    "access": "write",
-    "domain": "localhost",
-    "strategy": "ui",
-    "browser": true,
-    "args": [],
-    "columns": [
-      "Status"
-    ],
-    "type": "js",
-    "modulePath": "qoder/composer.js",
-    "sourceFile": "qoder/composer.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "qoder",
-    "name": "open-panel",
-    "description": "Open / close the Qoder bottom panel (Output / Terminal / Debug Console). ⌥⌘B equivalent.",
-    "access": "write",
-    "domain": "localhost",
-    "strategy": "ui",
-    "browser": true,
-    "args": [],
-    "columns": [
-      "Status"
-    ],
-    "type": "js",
-    "modulePath": "qoder/ui.js",
-    "sourceFile": "qoder/ui.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "qoder",
-    "name": "prompt-enhance",
-    "description": "Click \"Prompt Enhance\" — Qoder rewrites the current composer draft for better LLM consumption.",
-    "access": "write",
-    "domain": "localhost",
-    "strategy": "ui",
-    "browser": true,
-    "args": [],
-    "columns": [
-      "Status"
-    ],
-    "type": "js",
-    "modulePath": "qoder/composer.js",
-    "sourceFile": "qoder/composer.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "qoder",
-    "name": "read",
-    "description": "Read messages in the current Qoder Quest. Returns role + text for each visible turn.",
-    "access": "read",
-    "domain": "localhost",
-    "strategy": "ui",
-    "browser": true,
-    "args": [
-      {
-        "name": "limit",
-        "type": "int",
-        "default": 30,
-        "required": false,
-        "help": ""
-      }
-    ],
-    "columns": [
-      "Index",
-      "Role",
-      "Text"
-    ],
-    "type": "js",
-    "modulePath": "qoder/read.js",
-    "sourceFile": "qoder/read.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "qoder",
-    "name": "search",
-    "description": "Open Qoder Search palette (⌘P), type a query, return matched options.",
-    "access": "read",
-    "domain": "localhost",
-    "strategy": "ui",
-    "browser": true,
-    "args": [
-      {
-        "name": "query",
-        "type": "str",
-        "required": true,
-        "positional": true,
-        "help": "Search text"
-      },
-      {
-        "name": "limit",
-        "type": "int",
-        "default": 20,
-        "required": false,
-        "help": ""
-      }
-    ],
-    "columns": [
-      "Index",
-      "Item"
-    ],
-    "type": "js",
-    "modulePath": "qoder/ui.js",
-    "sourceFile": "qoder/ui.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "qoder",
-    "name": "send",
-    "description": "Type text into the Qoder composer and click \"Send message\" (fire-and-forget).",
-    "access": "write",
-    "domain": "localhost",
-    "strategy": "ui",
-    "browser": true,
-    "args": [
-      {
-        "name": "text",
-        "type": "str",
-        "required": true,
-        "positional": true,
-        "help": "Text to send"
-      }
-    ],
-    "columns": [
-      "Status",
-      "Length"
-    ],
-    "type": "js",
-    "modulePath": "qoder/quest.js",
-    "sourceFile": "qoder/quest.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "qoder",
-    "name": "settings",
-    "description": "Click the Settings button in the Qoder sidebar.",
-    "access": "write",
-    "domain": "localhost",
-    "strategy": "ui",
-    "browser": true,
-    "args": [],
-    "columns": [
-      "Status"
-    ],
-    "type": "js",
-    "modulePath": "qoder/ui.js",
-    "sourceFile": "qoder/ui.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "qoder",
-    "name": "sidebar-toggle",
-    "description": "Collapse / Expand the Qoder Quest List sidebar (⌘B).",
-    "access": "write",
-    "domain": "localhost",
-    "strategy": "ui",
-    "browser": true,
-    "args": [],
-    "columns": [
-      "Status"
-    ],
-    "type": "js",
-    "modulePath": "qoder/ui.js",
-    "sourceFile": "qoder/ui.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "qoder",
-    "name": "status",
-    "description": "Check Qoder CDP connection and report the current renderer URL + title.",
-    "access": "read",
-    "domain": "localhost",
-    "strategy": "ui",
-    "browser": true,
-    "args": [],
-    "columns": [
-      "Status",
-      "Url",
-      "Title"
-    ],
-    "type": "js",
-    "modulePath": "qoder/status.js",
-    "sourceFile": "qoder/status.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "qoder",
-    "name": "view-all",
-    "description": "Click \"View all\" to show all Quests.",
-    "access": "write",
-    "domain": "localhost",
-    "strategy": "ui",
-    "browser": true,
-    "args": [],
-    "columns": [
-      "Status"
-    ],
-    "type": "js",
-    "modulePath": "qoder/ui.js",
-    "sourceFile": "qoder/ui.js",
-    "navigateBefore": true
   },
   {
     "site": "quark",
@@ -31479,6 +30282,13 @@
         "default": 2,
         "required": false,
         "help": "Max expansion passes when --expand-more is on (1–5; each round can fan out new \"more\" stubs)"
+      },
+      {
+        "name": "allow-partial",
+        "type": "bool",
+        "default": false,
+        "required": false,
+        "help": "With --expand-more: if Reddit denies /api/morechildren (HTTP 401/403, network-security block, or rate limit), keep the comments already loaded and append a NOTICE row instead of failing"
       }
     ],
     "columns": [
@@ -31596,7 +30406,7 @@
     "name": "search",
     "description": "Search Reddit Posts",
     "access": "read",
-    "domain": "reddit.com",
+    "domain": "www.reddit.com",
     "strategy": "cookie",
     "browser": true,
     "args": [
@@ -31654,7 +30464,7 @@
     "type": "js",
     "modulePath": "reddit/search.js",
     "sourceFile": "reddit/search.js",
-    "navigateBefore": "https://reddit.com"
+    "navigateBefore": false
   },
   {
     "site": "reddit",
@@ -32014,6 +30824,8 @@
     "columns": [
       "rank",
       "author",
+      "userId",
+      "profileUrl",
       "text",
       "likes",
       "time",
@@ -32202,6 +31014,16 @@
         "help": "Search keyword"
       },
       {
+        "name": "sort",
+        "type": "str",
+        "required": false,
+        "help": "Select latest or popular (comprehensive). Omit to keep the page order.",
+        "choices": [
+          "latest",
+          "popular"
+        ]
+      },
+      {
         "name": "limit",
         "type": "int",
         "default": 20,
@@ -32244,7 +31066,14 @@
         "type": "int",
         "default": 15,
         "required": false,
-        "help": "Number of notes to return"
+        "help": "Number of notes to return (1-1000)"
+      },
+      {
+        "name": "timeout",
+        "type": "int",
+        "default": 300,
+        "required": false,
+        "help": "Maximum loading time in seconds (1-1800)"
       }
     ],
     "columns": [
@@ -32939,9 +31768,9 @@
     "name": "rolling-news",
     "description": "新浪财经滚动新闻",
     "access": "read",
-    "domain": "finance.sina.com.cn/roll",
-    "strategy": "cookie",
-    "browser": true,
+    "domain": "feed.mix.sina.com.cn",
+    "strategy": "public",
+    "browser": false,
     "args": [],
     "columns": [
       "column",
@@ -32951,8 +31780,7 @@
     ],
     "type": "js",
     "modulePath": "sinafinance/rolling-news.js",
-    "sourceFile": "sinafinance/rolling-news.js",
-    "navigateBefore": "https://finance.sina.com.cn/roll"
+    "sourceFile": "sinafinance/rolling-news.js"
   },
   {
     "site": "sinafinance",
@@ -36026,6 +34854,37 @@
   },
   {
     "site": "taobao",
+    "name": "sku",
+    "description": "淘宝商品规格、价格与库存",
+    "access": "read",
+    "domain": "item.taobao.com",
+    "strategy": "cookie",
+    "browser": true,
+    "args": [
+      {
+        "name": "id",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "商品 ID"
+      }
+    ],
+    "columns": [
+      "item_id",
+      "sku_id",
+      "spec",
+      "price",
+      "sub_price",
+      "stock",
+      "saleable"
+    ],
+    "type": "js",
+    "modulePath": "taobao/sku.js",
+    "sourceFile": "taobao/sku.js",
+    "navigateBefore": false
+  },
+  {
+    "site": "taobao",
     "name": "whoami",
     "description": "Show the current logged-in taobao account",
     "access": "read",
@@ -36778,7 +35637,7 @@
   {
     "site": "tiktok",
     "name": "user",
-    "description": "Get recent videos from a TikTok user via page-context APIs",
+    "description": "Get recent videos from a TikTok user from page-rendered responses",
     "access": "read",
     "domain": "www.tiktok.com",
     "strategy": "cookie",
@@ -36817,7 +35676,7 @@
     "type": "js",
     "modulePath": "tiktok/user.js",
     "sourceFile": "tiktok/user.js",
-    "navigateBefore": "https://www.tiktok.com"
+    "navigateBefore": false
   },
   {
     "site": "tiktok",
@@ -36994,1336 +35853,6 @@
     "sourceFile": "toutiao/auth.js",
     "navigateBefore": false,
     "siteSession": "persistent"
-  },
-  {
-    "site": "trae-cn",
-    "name": "activity",
-    "description": "Read the current Trae CN task/activity state, including in-progress steps when visible",
-    "access": "read",
-    "example": "OPENCLI_CDP_ENDPOINT=http://127.0.0.1:39240 OPENCLI_CDP_TARGET=talk opencli trae-cn activity --max-chars 1200 -f json",
-    "domain": "localhost",
-    "strategy": "ui",
-    "browser": true,
-    "args": [
-      {
-        "name": "max-chars",
-        "type": "int",
-        "default": 1200,
-        "required": false,
-        "help": "Max chars per text field; 0 returns full text (default: 1200)"
-      }
-    ],
-    "columns": [
-      "Status",
-      "Workspace",
-      "Model",
-      "Agent",
-      "LatestRole",
-      "TurnIndex",
-      "MessageId",
-      "Progress",
-      "ActiveStep",
-      "CompletedSteps",
-      "PendingSteps",
-      "TotalSteps",
-      "ApprovalPending",
-      "ApprovalKind",
-      "ApprovalButton",
-      "Thinking",
-      "LatestText",
-      "TextChars",
-      "UpdatedAt"
-    ],
-    "type": "js",
-    "modulePath": "trae-cn/activity.js",
-    "sourceFile": "trae-cn/activity.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "trae-cn",
-    "name": "approve",
-    "description": "Approve visible Trae CN permission prompts such as terminal-run, high-risk command, or delete confirmations",
-    "access": "write",
-    "example": "OPENCLI_CDP_ENDPOINT=http://127.0.0.1:39240 OPENCLI_CDP_TARGET=talk opencli trae-cn approve --approve-kinds terminal,delete -f json",
-    "domain": "localhost",
-    "strategy": "ui",
-    "browser": true,
-    "args": [
-      {
-        "name": "approve-kinds",
-        "type": "string",
-        "default": "terminal,delete",
-        "required": false,
-        "help": "Comma-separated approval categories: terminal,delete,keep,all (default: terminal,delete; keep is not default)"
-      },
-      {
-        "name": "limit",
-        "type": "int",
-        "default": 1,
-        "required": false,
-        "help": "Max visible prompts to approve in this pass (default: 1)"
-      },
-      {
-        "name": "max-chars",
-        "type": "int",
-        "default": 600,
-        "required": false,
-        "help": "Max chars to return from prompt text; 0 returns full text (default: 600)"
-      },
-      {
-        "name": "dry-run",
-        "type": "boolean",
-        "default": false,
-        "required": false,
-        "help": "Detect matching prompts without clicking them (default: false)"
-      }
-    ],
-    "columns": [
-      "Status",
-      "Kind",
-      "Button",
-      "Prompt",
-      "Selector",
-      "Action"
-    ],
-    "type": "js",
-    "modulePath": "trae-cn/approve.js",
-    "sourceFile": "trae-cn/approve.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "trae-cn",
-    "name": "ask",
-    "description": "Send a prompt to Trae CN, wait for the assistant result without treating approval cards as final, and return it",
-    "access": "write",
-    "example": "OPENCLI_CDP_ENDPOINT=http://127.0.0.1:39240 OPENCLI_CDP_TARGET=talk opencli trae-cn ask \"请只回复 OK\" --timeout 120 -f json",
-    "domain": "localhost",
-    "strategy": "ui",
-    "browser": true,
-    "args": [
-      {
-        "name": "text",
-        "type": "str",
-        "required": true,
-        "positional": true,
-        "help": "Prompt to send into Trae CN"
-      },
-      {
-        "name": "timeout",
-        "type": "int",
-        "default": 60,
-        "required": false,
-        "help": "Max seconds to wait for response (default: 60)"
-      },
-      {
-        "name": "max-chars",
-        "type": "int",
-        "default": 12000,
-        "required": false,
-        "help": "Max chars to return from the assistant response; 0 returns full text (default: 12000)"
-      },
-      {
-        "name": "auto-approve",
-        "type": "boolean",
-        "default": false,
-        "required": false,
-        "help": "While waiting, approve visible terminal/delete prompts, including high-risk terminal confirmation layers (default: false)"
-      },
-      {
-        "name": "approve-kinds",
-        "type": "string",
-        "default": "terminal,delete",
-        "required": false,
-        "help": "Comma-separated approval categories for --auto-approve: terminal,delete,keep,all (default: terminal,delete; keep is not default)"
-      }
-    ],
-    "columns": [
-      "Role",
-      "Text",
-      "TextChars",
-      "Truncated",
-      "TurnIndex",
-      "MessageId"
-    ],
-    "type": "js",
-    "modulePath": "trae-cn/ask.js",
-    "sourceFile": "trae-cn/ask.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "trae-cn",
-    "name": "dump",
-    "description": "Dump the DOM and Accessibility tree of trae-cn for reverse-engineering",
-    "access": "read",
-    "domain": "localhost",
-    "strategy": "ui",
-    "browser": true,
-    "args": [],
-    "columns": [
-      "action",
-      "files"
-    ],
-    "type": "js",
-    "modulePath": "trae-cn/dump.js",
-    "sourceFile": "trae-cn/dump.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "trae-cn",
-    "name": "export",
-    "description": "Export the current Trae CN conversation to Markdown",
-    "access": "read",
-    "example": "OPENCLI_CDP_ENDPOINT=http://127.0.0.1:39240 OPENCLI_CDP_TARGET=talk opencli trae-cn export --limit 20 --output /tmp/trae-cn-export.md",
-    "domain": "localhost",
-    "strategy": "ui",
-    "browser": true,
-    "args": [
-      {
-        "name": "output",
-        "type": "str",
-        "required": false,
-        "help": "Output file (default: /tmp/trae-cn-export.md)"
-      },
-      {
-        "name": "limit",
-        "type": "int",
-        "default": 50,
-        "required": false,
-        "help": "Max recent turns to export (default: 50)"
-      }
-    ],
-    "columns": [
-      "Status",
-      "File",
-      "Messages"
-    ],
-    "type": "js",
-    "modulePath": "trae-cn/export.js",
-    "sourceFile": "trae-cn/export.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "trae-cn",
-    "name": "model",
-    "description": "Read the model label currently shown in the Trae CN chat input",
-    "access": "read",
-    "example": "OPENCLI_CDP_ENDPOINT=http://127.0.0.1:39240 OPENCLI_CDP_TARGET=talk opencli trae-cn model -f json",
-    "domain": "localhost",
-    "strategy": "ui",
-    "browser": true,
-    "args": [],
-    "columns": [
-      "Model",
-      "Agent",
-      "Workspace"
-    ],
-    "type": "js",
-    "modulePath": "trae-cn/model.js",
-    "sourceFile": "trae-cn/model.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "trae-cn",
-    "name": "new",
-    "description": "Start a new Trae CN task in the current workspace, optionally sending the first prompt",
-    "access": "write",
-    "example": "OPENCLI_CDP_ENDPOINT=http://127.0.0.1:39240 OPENCLI_CDP_TARGET=talk opencli trae-cn new \"请执行你的任务\" -f json",
-    "domain": "localhost",
-    "strategy": "ui",
-    "browser": true,
-    "args": [
-      {
-        "name": "prompt",
-        "type": "str",
-        "required": false,
-        "positional": true,
-        "help": "Optional first prompt to send after creating the task"
-      },
-      {
-        "name": "timeout",
-        "type": "int",
-        "default": 10,
-        "required": false,
-        "help": "Max seconds to wait for a fresh task composer (default: 10)"
-      }
-    ],
-    "columns": [
-      "Status",
-      "Action",
-      "Workspace",
-      "Model",
-      "Agent",
-      "FreshTaskConfirmed",
-      "TurnsBeforeSubmit",
-      "Turns",
-      "ComposerReady",
-      "SubmitMode"
-    ],
-    "type": "js",
-    "modulePath": "trae-cn/new.js",
-    "sourceFile": "trae-cn/new.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "trae-cn",
-    "name": "read",
-    "description": "Read the current Trae CN chat conversation",
-    "access": "read",
-    "example": "OPENCLI_CDP_ENDPOINT=http://127.0.0.1:39240 OPENCLI_CDP_TARGET=talk opencli trae-cn read --limit 5 --max-chars 12000 -f json",
-    "domain": "localhost",
-    "strategy": "ui",
-    "browser": true,
-    "args": [
-      {
-        "name": "limit",
-        "type": "int",
-        "default": 20,
-        "required": false,
-        "help": "Max recent turns to return (default: 20)"
-      },
-      {
-        "name": "max-chars",
-        "type": "int",
-        "default": 6000,
-        "required": false,
-        "help": "Max chars per turn; 0 returns full text (default: 6000)"
-      }
-    ],
-    "columns": [
-      "Role",
-      "Text",
-      "TextChars",
-      "Truncated",
-      "TurnIndex",
-      "MessageId"
-    ],
-    "type": "js",
-    "modulePath": "trae-cn/read.js",
-    "sourceFile": "trae-cn/read.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "trae-cn",
-    "name": "screenshot",
-    "description": "Capture a snapshot of the current Trae CN window (DOM + Accessibility tree)",
-    "access": "read",
-    "example": "OPENCLI_CDP_ENDPOINT=http://127.0.0.1:39240 OPENCLI_CDP_TARGET=talk opencli trae-cn screenshot --output /tmp/trae-cn-snapshot.txt",
-    "domain": "localhost",
-    "strategy": "ui",
-    "browser": true,
-    "args": [
-      {
-        "name": "output",
-        "type": "str",
-        "required": false,
-        "help": "Output file path (default: /tmp/trae-cn-snapshot.txt)"
-      }
-    ],
-    "columns": [
-      "Status",
-      "File"
-    ],
-    "type": "js",
-    "modulePath": "trae-cn/screenshot.js",
-    "sourceFile": "trae-cn/screenshot.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "trae-cn",
-    "name": "select-model",
-    "description": "Select a model in the current Trae CN chat input",
-    "access": "write",
-    "example": "OPENCLI_CDP_ENDPOINT=http://127.0.0.1:39240 OPENCLI_CDP_TARGET=talk opencli trae-cn select-model \"GPT 5.4\" -f json",
-    "domain": "localhost",
-    "strategy": "ui",
-    "browser": true,
-    "args": [
-      {
-        "name": "name",
-        "type": "str",
-        "required": true,
-        "positional": true,
-        "help": "Model label, for example GPT 5.4 or GPT-5.4"
-      }
-    ],
-    "columns": [
-      "Status",
-      "Requested",
-      "Selected",
-      "Workspace",
-      "Agent"
-    ],
-    "type": "js",
-    "modulePath": "trae-cn/select-model.js",
-    "sourceFile": "trae-cn/select-model.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "trae-cn",
-    "name": "send",
-    "description": "Send a prompt into the current Trae CN chat input",
-    "access": "write",
-    "example": "OPENCLI_CDP_ENDPOINT=http://127.0.0.1:39240 OPENCLI_CDP_TARGET=talk opencli trae-cn send \"请执行你的任务\" -f json",
-    "domain": "localhost",
-    "strategy": "ui",
-    "browser": true,
-    "args": [
-      {
-        "name": "text",
-        "type": "str",
-        "required": true,
-        "positional": true,
-        "help": "Text to send into Trae CN"
-      }
-    ],
-    "columns": [
-      "Status",
-      "InjectedText",
-      "SubmitMode"
-    ],
-    "type": "js",
-    "modulePath": "trae-cn/send.js",
-    "sourceFile": "trae-cn/send.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "trae-cn",
-    "name": "setup",
-    "description": "Show local setup commands for controlling Trae CN with OpenCLI",
-    "access": "read",
-    "example": "opencli trae-cn setup -f table",
-    "strategy": "local",
-    "browser": false,
-    "args": [],
-    "columns": [
-      "Step",
-      "Command",
-      "Purpose"
-    ],
-    "type": "js",
-    "modulePath": "trae-cn/setup.js",
-    "sourceFile": "trae-cn/setup.js"
-  },
-  {
-    "site": "trae-cn",
-    "name": "status",
-    "description": "Check active CDP connection to Trae CN and summarize the current workspace/model",
-    "access": "read",
-    "example": "OPENCLI_CDP_ENDPOINT=http://127.0.0.1:39240 OPENCLI_CDP_TARGET=talk opencli trae-cn status -f json",
-    "domain": "localhost",
-    "strategy": "ui",
-    "browser": true,
-    "args": [],
-    "columns": [
-      "Status",
-      "Title",
-      "Workspace",
-      "Model",
-      "Agent",
-      "Turns",
-      "ComposerReady",
-      "Url"
-    ],
-    "type": "js",
-    "modulePath": "trae-cn/status.js",
-    "sourceFile": "trae-cn/status.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "trae-cn",
-    "name": "targets",
-    "description": "List Trae CN CDP targets and show which workspace/window is waiting",
-    "access": "read",
-    "example": "OPENCLI_CDP_ENDPOINT=http://127.0.0.1:39240 opencli trae-cn targets -f table",
-    "strategy": "local",
-    "browser": false,
-    "args": [
-      {
-        "name": "endpoint",
-        "type": "string",
-        "required": false,
-        "help": "CDP endpoint (default: OPENCLI_CDP_ENDPOINT)"
-      },
-      {
-        "name": "probe-activity",
-        "type": "boolean",
-        "default": true,
-        "required": false,
-        "help": "Probe each target for Trae activity state (default: true)"
-      },
-      {
-        "name": "max-chars",
-        "type": "int",
-        "default": 240,
-        "required": false,
-        "help": "Max chars for approval prompt/activity snippets (default: 240)"
-      }
-    ],
-    "columns": [
-      "Index",
-      "SelectedHint",
-      "RecommendedTarget",
-      "Title",
-      "Workspace",
-      "Status",
-      "ApprovalPending",
-      "ApprovalKind",
-      "ApprovalButton",
-      "Model",
-      "Agent",
-      "Type",
-      "Url"
-    ],
-    "type": "js",
-    "modulePath": "trae-cn/targets.js",
-    "sourceFile": "trae-cn/targets.js"
-  },
-  {
-    "site": "trae-cn",
-    "name": "watch",
-    "description": "Sample Trae CN activity over time to monitor long-running tasks; optionally approve visible terminal/delete prompts",
-    "access": "write",
-    "example": "OPENCLI_CDP_ENDPOINT=http://127.0.0.1:39240 OPENCLI_CDP_TARGET=talk opencli trae-cn watch --stream true --duration 120",
-    "domain": "localhost",
-    "strategy": "ui",
-    "browser": true,
-    "args": [
-      {
-        "name": "duration",
-        "type": "int",
-        "default": 30,
-        "required": false,
-        "help": "Seconds to observe (default: 30)"
-      },
-      {
-        "name": "interval",
-        "type": "int",
-        "default": 2,
-        "required": false,
-        "help": "Seconds between samples (default: 2)"
-      },
-      {
-        "name": "max-chars",
-        "type": "int",
-        "default": 600,
-        "required": false,
-        "help": "Max chars per text field; 0 returns full text (default: 600)"
-      },
-      {
-        "name": "timeout",
-        "type": "int",
-        "default": 86400,
-        "required": false,
-        "help": "Max seconds for the overall watch command (default: 86400)"
-      },
-      {
-        "name": "stream",
-        "type": "boolean",
-        "default": false,
-        "required": false,
-        "help": "Write each sample immediately as JSONL and skip result rendering (default: false)"
-      },
-      {
-        "name": "stop-on-complete",
-        "type": "boolean",
-        "default": true,
-        "required": false,
-        "help": "Stop watching after the first completed sample (default: true)"
-      },
-      {
-        "name": "auto-approve",
-        "type": "boolean",
-        "default": false,
-        "required": false,
-        "help": "Approve visible terminal/delete prompts before each sample, including high-risk terminal confirmation layers (default: false)"
-      },
-      {
-        "name": "approve-kinds",
-        "type": "string",
-        "default": "terminal,delete",
-        "required": false,
-        "help": "Comma-separated approval categories for --auto-approve: terminal,delete,keep,all (default: terminal,delete; keep is not default)"
-      }
-    ],
-    "columns": [
-      "Sample",
-      "ElapsedSec",
-      "Changed",
-      "Status",
-      "Progress",
-      "ActiveStep",
-      "ApprovalPending",
-      "ApprovalKind",
-      "ApprovalButton",
-      "AutoApproved",
-      "LatestRole",
-      "TurnIndex",
-      "MessageId",
-      "TextChars",
-      "LatestText",
-      "UpdatedAt"
-    ],
-    "type": "js",
-    "modulePath": "trae-cn/watch.js",
-    "sourceFile": "trae-cn/watch.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "trae-solo",
-    "name": "automation-list",
-    "description": "List Trae SOLO Automation tab content. Default tab is \"Configured\"; pass --tab to switch.",
-    "access": "read",
-    "domain": "localhost",
-    "strategy": "ui",
-    "browser": true,
-    "args": [
-      {
-        "name": "tab",
-        "type": "str",
-        "default": "configured",
-        "required": false,
-        "help": "Tab to view: configured / run-history / task-template"
-      },
-      {
-        "name": "limit",
-        "type": "int",
-        "default": 50,
-        "required": false,
-        "help": ""
-      }
-    ],
-    "columns": [
-      "Index",
-      "Title",
-      "Summary"
-    ],
-    "type": "js",
-    "modulePath": "trae-solo/automation.js",
-    "sourceFile": "trae-solo/automation.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "trae-solo",
-    "name": "cookies",
-    "description": "List cookies on the Trae SOLO renderer (JS-visible via document.cookie; httpOnly cookies not shown).",
-    "access": "read",
-    "domain": "localhost",
-    "strategy": "ui",
-    "browser": true,
-    "args": [],
-    "columns": [
-      "Index",
-      "Key",
-      "Bytes",
-      "Name",
-      "Preview",
-      "Database",
-      "Version"
-    ],
-    "type": "js",
-    "modulePath": "trae-solo/renderer-storage.js",
-    "sourceFile": "trae-solo/renderer-storage.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "trae-solo",
-    "name": "extensions-list",
-    "description": "List VSCode extensions installed in Trae SOLO (~/.trae/extensions/extensions.json). Works while Trae is closed.",
-    "access": "read",
-    "domain": "localhost",
-    "strategy": "local",
-    "browser": false,
-    "args": [],
-    "columns": [
-      "Index",
-      "Workspace Id",
-      "Kind",
-      "Target",
-      "Modified",
-      "Id",
-      "Version",
-      "Source",
-      "Installed"
-    ],
-    "type": "js",
-    "modulePath": "trae-solo/workspaces-fs.js",
-    "sourceFile": "trae-solo/workspaces-fs.js"
-  },
-  {
-    "site": "trae-solo",
-    "name": "history",
-    "description": "List Trae SOLO projects and the tasks within each (from the project-list view sidebar).",
-    "access": "read",
-    "domain": "localhost",
-    "strategy": "ui",
-    "browser": true,
-    "args": [
-      {
-        "name": "project",
-        "type": "str",
-        "required": false,
-        "help": "Filter by project name (substring, case-insensitive)"
-      },
-      {
-        "name": "limit",
-        "type": "int",
-        "default": 100,
-        "required": false,
-        "help": "Max tasks per project"
-      }
-    ],
-    "columns": [
-      "Project",
-      "Task Index",
-      "Task"
-    ],
-    "type": "js",
-    "modulePath": "trae-solo/history.js",
-    "sourceFile": "trae-solo/history.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "trae-solo",
-    "name": "idb-list",
-    "description": "List IndexedDB databases on the Trae SOLO renderer. Trae ships an @byted/ve-rtc DB used by the Volcengine RTC voice/video infrastructure.",
-    "access": "read",
-    "domain": "localhost",
-    "strategy": "ui",
-    "browser": true,
-    "args": [],
-    "columns": [
-      "Index",
-      "Key",
-      "Bytes",
-      "Name",
-      "Preview",
-      "Database",
-      "Version"
-    ],
-    "type": "js",
-    "modulePath": "trae-solo/renderer-storage.js",
-    "sourceFile": "trae-solo/renderer-storage.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "trae-solo",
-    "name": "mode",
-    "description": "Read or switch TRAE SOLO between Code mode and Work mode.",
-    "access": "write",
-    "domain": "localhost",
-    "strategy": "ui",
-    "browser": true,
-    "args": [
-      {
-        "name": "target",
-        "type": "str",
-        "required": false,
-        "positional": true,
-        "help": "Target mode: code or work. Omit to read current."
-      }
-    ],
-    "columns": [
-      "Status",
-      "Mode"
-    ],
-    "type": "js",
-    "modulePath": "trae-solo/mode.js",
-    "sourceFile": "trae-solo/mode.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "trae-solo",
-    "name": "model",
-    "description": "Read or switch the current AI model in TRAE SOLO. Without arguments, reports the current model. With <name> argument (substring, case-insensitive), switches to a matching model. Pass --list to enumerate available models.",
-    "access": "write",
-    "domain": "localhost",
-    "strategy": "ui",
-    "browser": true,
-    "args": [
-      {
-        "name": "name",
-        "type": "str",
-        "required": false,
-        "positional": true,
-        "help": "Target model name (substring match, case-insensitive). Omit to read current."
-      },
-      {
-        "name": "list",
-        "type": "boolean",
-        "default": false,
-        "required": false,
-        "help": "List all available models (does not switch)"
-      }
-    ],
-    "columns": [
-      "Status",
-      "Model"
-    ],
-    "type": "js",
-    "modulePath": "trae-solo/model.js",
-    "sourceFile": "trae-solo/model.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "trae-solo",
-    "name": "recent-workspaces",
-    "description": "Show Trae SOLO's recently-opened workspaces (the File → Open Recent menu, stored under key \"history.recentlyOpenedPathsList\" in state.vscdb).",
-    "access": "read",
-    "domain": "localhost",
-    "strategy": "local",
-    "browser": false,
-    "args": [
-      {
-        "name": "limit",
-        "type": "int",
-        "default": 20,
-        "required": false,
-        "help": ""
-      }
-    ],
-    "columns": [
-      "Index",
-      "Key",
-      "Kind",
-      "Path"
-    ],
-    "type": "js",
-    "modulePath": "trae-solo/state-fs.js",
-    "sourceFile": "trae-solo/state-fs.js"
-  },
-  {
-    "site": "trae-solo",
-    "name": "settings-read",
-    "description": "Parse and pretty-print Trae SOLO user settings.json (~/Library/Application Support/TRAE SOLO/User/settings.json). Handles VSCode JSONC syntax (line comments + trailing commas).",
-    "access": "read",
-    "domain": "localhost",
-    "strategy": "local",
-    "browser": false,
-    "args": [],
-    "columns": [
-      "Field",
-      "Value"
-    ],
-    "type": "js",
-    "modulePath": "trae-solo/settings.js",
-    "sourceFile": "trae-solo/settings.js"
-  },
-  {
-    "site": "trae-solo",
-    "name": "skill-category",
-    "description": "Filter Skills Marketplace by category. Pass --list to see categories.",
-    "access": "read",
-    "domain": "localhost",
-    "strategy": "ui",
-    "browser": true,
-    "args": [
-      {
-        "name": "name",
-        "type": "str",
-        "required": false,
-        "positional": true,
-        "help": "Category name (substring; case-insensitive). Common: All / Developer Tools / Data Analysis / UI Design / Content Creation / Productivity"
-      },
-      {
-        "name": "list",
-        "type": "boolean",
-        "default": false,
-        "required": false,
-        "help": "List available categories"
-      },
-      {
-        "name": "limit",
-        "type": "int",
-        "default": 100,
-        "required": false,
-        "help": ""
-      }
-    ],
-    "columns": [
-      "Index",
-      "Name",
-      "Description"
-    ],
-    "type": "js",
-    "modulePath": "trae-solo/skill.js",
-    "sourceFile": "trae-solo/skill.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "trae-solo",
-    "name": "skill-fs-installed",
-    "description": "List INSTALLED Trae SOLO skills (managedSkills entry in ~/.trae/skill-config.json).",
-    "access": "read",
-    "domain": "localhost",
-    "strategy": "local",
-    "browser": false,
-    "args": [],
-    "columns": [
-      "Index",
-      "Name",
-      "Description",
-      "Source"
-    ],
-    "type": "js",
-    "modulePath": "trae-solo/skill-fs.js",
-    "sourceFile": "trae-solo/skill-fs.js"
-  },
-  {
-    "site": "trae-solo",
-    "name": "skill-fs-list",
-    "description": "List all Trae SOLO skills present on disk under ~/.trae/skills/. Reads SKILL.md front-matter for descriptions. Works while Trae is closed.",
-    "access": "read",
-    "domain": "localhost",
-    "strategy": "local",
-    "browser": false,
-    "args": [
-      {
-        "name": "limit",
-        "type": "int",
-        "default": 200,
-        "required": false,
-        "help": "Max rows"
-      }
-    ],
-    "columns": [
-      "Index",
-      "Name",
-      "Description",
-      "Source"
-    ],
-    "type": "js",
-    "modulePath": "trae-solo/skill-fs.js",
-    "sourceFile": "trae-solo/skill-fs.js"
-  },
-  {
-    "site": "trae-solo",
-    "name": "skill-fs-show",
-    "description": "Print a skill's SKILL.md content + on-disk path.",
-    "access": "read",
-    "domain": "localhost",
-    "strategy": "local",
-    "browser": false,
-    "args": [
-      {
-        "name": "name",
-        "type": "str",
-        "required": true,
-        "positional": true,
-        "help": "Skill name (folder under ~/.trae/skills/)"
-      }
-    ],
-    "columns": [
-      "Field",
-      "Value"
-    ],
-    "type": "js",
-    "modulePath": "trae-solo/skill-fs.js",
-    "sourceFile": "trae-solo/skill-fs.js"
-  },
-  {
-    "site": "trae-solo",
-    "name": "skill-list",
-    "description": "List Trae SOLO Skills — by default the Marketplace; pass --installed to list installed ones.",
-    "access": "read",
-    "domain": "localhost",
-    "strategy": "ui",
-    "browser": true,
-    "args": [
-      {
-        "name": "installed",
-        "type": "boolean",
-        "default": false,
-        "required": false,
-        "help": "List installed skills instead of the marketplace"
-      },
-      {
-        "name": "limit",
-        "type": "int",
-        "default": 100,
-        "required": false,
-        "help": "Max rows to return"
-      }
-    ],
-    "columns": [
-      "Index",
-      "Name",
-      "Description"
-    ],
-    "type": "js",
-    "modulePath": "trae-solo/skill.js",
-    "sourceFile": "trae-solo/skill.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "trae-solo",
-    "name": "skill-search",
-    "description": "Filter Skills Marketplace by keyword.",
-    "access": "read",
-    "domain": "localhost",
-    "strategy": "ui",
-    "browser": true,
-    "args": [
-      {
-        "name": "keyword",
-        "type": "str",
-        "required": true,
-        "positional": true,
-        "help": "Search keyword (substring)"
-      },
-      {
-        "name": "limit",
-        "type": "int",
-        "default": 50,
-        "required": false,
-        "help": "Max rows"
-      }
-    ],
-    "columns": [
-      "Index",
-      "Name",
-      "Description"
-    ],
-    "type": "js",
-    "modulePath": "trae-solo/skill.js",
-    "sourceFile": "trae-solo/skill.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "trae-solo",
-    "name": "state-get",
-    "description": "Read a single key from Trae SOLO's globalStorage state.vscdb. Pass --workspace <ws-id> to query a per-workspace DB instead. Returns parsed JSON if the value is JSON.",
-    "access": "read",
-    "domain": "localhost",
-    "strategy": "local",
-    "browser": false,
-    "args": [
-      {
-        "name": "key",
-        "type": "str",
-        "required": true,
-        "positional": true,
-        "help": "State key (use state-keys to discover)"
-      },
-      {
-        "name": "workspace",
-        "type": "str",
-        "required": false,
-        "help": "Workspace id (from workspaces-list) to query a per-workspace DB"
-      },
-      {
-        "name": "max-bytes",
-        "type": "int",
-        "default": 8000,
-        "required": false,
-        "help": "Truncate value to this many bytes"
-      }
-    ],
-    "columns": [
-      "Field",
-      "Value"
-    ],
-    "type": "js",
-    "modulePath": "trae-solo/state-fs.js",
-    "sourceFile": "trae-solo/state-fs.js"
-  },
-  {
-    "site": "trae-solo",
-    "name": "state-keys",
-    "description": "List all keys present in Trae SOLO's globalStorage state.vscdb (VSCode-style UI/agent state). Pass --workspace <ws-id> to query a per-workspace DB instead. Use state-get to read a specific value. (See renderer storage-keys for browser-side LS/SS.)",
-    "access": "read",
-    "domain": "localhost",
-    "strategy": "local",
-    "browser": false,
-    "args": [
-      {
-        "name": "filter",
-        "type": "str",
-        "required": false,
-        "help": "Case-insensitive substring filter over keys"
-      },
-      {
-        "name": "workspace",
-        "type": "str",
-        "required": false,
-        "help": "Workspace id (from workspaces-list) to query a per-workspace DB"
-      },
-      {
-        "name": "limit",
-        "type": "int",
-        "default": 200,
-        "required": false,
-        "help": ""
-      }
-    ],
-    "columns": [
-      "Index",
-      "Key",
-      "Kind",
-      "Path"
-    ],
-    "type": "js",
-    "modulePath": "trae-solo/state-fs.js",
-    "sourceFile": "trae-solo/state-fs.js"
-  },
-  {
-    "site": "trae-solo",
-    "name": "status",
-    "description": "Check active CDP connection to Trae SOLO Desktop",
-    "access": "read",
-    "domain": "localhost",
-    "strategy": "ui",
-    "browser": true,
-    "args": [],
-    "columns": [
-      "Status",
-      "Url",
-      "Title"
-    ],
-    "type": "js",
-    "modulePath": "trae-solo/status.js",
-    "sourceFile": "trae-solo/status.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "trae-solo",
-    "name": "storage-get",
-    "description": "Read a single localStorage / sessionStorage value on the Trae SOLO renderer.",
-    "access": "read",
-    "domain": "localhost",
-    "strategy": "ui",
-    "browser": true,
-    "args": [
-      {
-        "name": "key",
-        "type": "str",
-        "required": true,
-        "positional": true,
-        "help": "Storage key (use storage-keys to discover)"
-      },
-      {
-        "name": "storage",
-        "type": "str",
-        "default": "local",
-        "required": false,
-        "help": "\"local\" or \"session\""
-      },
-      {
-        "name": "max-bytes",
-        "type": "int",
-        "default": 4000,
-        "required": false,
-        "help": "Truncate value to this many chars"
-      }
-    ],
-    "columns": [
-      "Field",
-      "Value"
-    ],
-    "type": "js",
-    "modulePath": "trae-solo/renderer-storage.js",
-    "sourceFile": "trae-solo/renderer-storage.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "trae-solo",
-    "name": "storage-keys",
-    "description": "List localStorage / sessionStorage keys on the Trae SOLO renderer (CDP). For the on-disk VSCode state.vscdb, see state-keys.",
-    "access": "read",
-    "domain": "localhost",
-    "strategy": "ui",
-    "browser": true,
-    "args": [
-      {
-        "name": "storage",
-        "type": "str",
-        "default": "local",
-        "required": false,
-        "help": "\"local\" or \"session\""
-      },
-      {
-        "name": "filter",
-        "type": "str",
-        "required": false,
-        "help": "Case-insensitive substring filter"
-      },
-      {
-        "name": "limit",
-        "type": "int",
-        "default": 100,
-        "required": false,
-        "help": "Max rows to return"
-      }
-    ],
-    "columns": [
-      "Index",
-      "Key",
-      "Bytes",
-      "Name",
-      "Preview",
-      "Database",
-      "Version"
-    ],
-    "type": "js",
-    "modulePath": "trae-solo/renderer-storage.js",
-    "sourceFile": "trae-solo/renderer-storage.js",
-    "navigateBefore": true
-  },
-  {
-    "site": "trae-solo",
-    "name": "task-fs-list",
-    "description": "List Trae SOLO task ids from disk (snapshot/<uuid> + agentconfig/<uuid>.json). Works while Trae is closed.",
-    "access": "read",
-    "domain": "localhost",
-    "strategy": "local",
-    "browser": false,
-    "args": [
-      {
-        "name": "limit",
-        "type": "int",
-        "default": 100,
-        "required": false,
-        "help": ""
-      }
-    ],
-    "columns": [
-      "Index",
-      "Task Id",
-      "Has Snapshot",
-      "Has Config",
-      "Modified",
-      "Phase",
-      "Turn Id",
-      "Commit"
-    ],
-    "type": "js",
-    "modulePath": "trae-solo/task-fs.js",
-    "sourceFile": "trae-solo/task-fs.js"
-  },
-  {
-    "site": "trae-solo",
-    "name": "task-fs-show",
-    "description": "Show the workspace tree at a given chat-turn ref (via git ls-tree). Pass --turn <turn-id> to pick a turn; otherwise the latest after-chat-turn ref.",
-    "access": "read",
-    "domain": "localhost",
-    "strategy": "local",
-    "browser": false,
-    "args": [
-      {
-        "name": "task-id",
-        "type": "str",
-        "required": true,
-        "positional": true,
-        "help": "Task UUID"
-      },
-      {
-        "name": "turn",
-        "type": "str",
-        "required": false,
-        "help": "Specific turn id (omit for latest after-chat-turn)"
-      },
-      {
-        "name": "limit",
-        "type": "int",
-        "default": 50,
-        "required": false,
-        "help": ""
-      }
-    ],
-    "columns": [
-      "Mode",
-      "Path",
-      "Size"
-    ],
-    "type": "js",
-    "modulePath": "trae-solo/task-fs.js",
-    "sourceFile": "trae-solo/task-fs.js"
-  },
-  {
-    "site": "trae-solo",
-    "name": "task-fs-turns",
-    "description": "Show the chat-turn timeline for a Trae SOLO task as git tags (before-chat-turn-* / after-chat-turn-*).",
-    "access": "read",
-    "domain": "localhost",
-    "strategy": "local",
-    "browser": false,
-    "args": [
-      {
-        "name": "task-id",
-        "type": "str",
-        "required": true,
-        "positional": true,
-        "help": "Task UUID (folder name under snapshot/)"
-      },
-      {
-        "name": "limit",
-        "type": "int",
-        "default": 50,
-        "required": false,
-        "help": ""
-      }
-    ],
-    "columns": [
-      "Index",
-      "Task Id",
-      "Has Snapshot",
-      "Has Config",
-      "Modified",
-      "Phase",
-      "Turn Id",
-      "Commit"
-    ],
-    "type": "js",
-    "modulePath": "trae-solo/task-fs.js",
-    "sourceFile": "trae-solo/task-fs.js"
-  },
-  {
-    "site": "trae-solo",
-    "name": "user-rules",
-    "description": "Print Trae SOLO user rules (~/.trae/user_rules.md).",
-    "access": "read",
-    "domain": "localhost",
-    "strategy": "local",
-    "browser": false,
-    "args": [],
-    "columns": [
-      "Field",
-      "Value"
-    ],
-    "type": "js",
-    "modulePath": "trae-solo/user-rules.js",
-    "sourceFile": "trae-solo/user-rules.js"
-  },
-  {
-    "site": "trae-solo",
-    "name": "workspaces-list",
-    "description": "List Trae SOLO workspaceStorage entries (~/Library/.../TRAE SOLO/User/workspaceStorage/<uuid>/), resolving each workspace.json to its single-folder path or multi-folder workspace target. Works while Trae is closed.",
-    "access": "read",
-    "domain": "localhost",
-    "strategy": "local",
-    "browser": false,
-    "args": [
-      {
-        "name": "limit",
-        "type": "int",
-        "default": 100,
-        "required": false,
-        "help": ""
-      }
-    ],
-    "columns": [
-      "Index",
-      "Workspace Id",
-      "Kind",
-      "Target",
-      "Modified",
-      "Id",
-      "Version",
-      "Source",
-      "Installed"
-    ],
-    "type": "js",
-    "modulePath": "trae-solo/workspaces-fs.js",
-    "sourceFile": "trae-solo/workspaces-fs.js"
   },
   {
     "site": "trip",
@@ -39135,7 +36664,8 @@
       "url",
       "has_media",
       "media_urls",
-      "media_posters"
+      "media_posters",
+      "media_durations"
     ],
     "type": "js",
     "modulePath": "twitter/bookmark-folder.js",
@@ -39222,7 +36752,8 @@
       "url",
       "has_media",
       "media_urls",
-      "media_posters"
+      "media_posters",
+      "media_durations"
     ],
     "type": "js",
     "modulePath": "twitter/bookmarks.js",
@@ -39457,7 +36988,7 @@
     "description": "Get accounts following a Twitter/X user (defaults to the logged-in user when no user is given)",
     "access": "read",
     "domain": "x.com",
-    "strategy": "ui",
+    "strategy": "intercept",
     "browser": true,
     "args": [
       {
@@ -39478,7 +37009,8 @@
     "columns": [
       "screen_name",
       "name",
-      "bio"
+      "bio",
+      "verified"
     ],
     "type": "js",
     "modulePath": "twitter/followers.js",
@@ -39513,7 +37045,8 @@
       "screen_name",
       "name",
       "bio",
-      "followers"
+      "followers",
+      "verified"
     ],
     "type": "js",
     "modulePath": "twitter/following.js",
@@ -39639,7 +37172,8 @@
       "url",
       "has_media",
       "media_urls",
-      "media_posters"
+      "media_posters",
+      "media_durations"
     ],
     "type": "js",
     "modulePath": "twitter/likes.js",
@@ -39820,6 +37354,43 @@
   },
   {
     "site": "twitter",
+    "name": "list-members",
+    "description": "List the member accounts of a Twitter/X list",
+    "access": "read",
+    "domain": "x.com",
+    "strategy": "cookie",
+    "browser": true,
+    "args": [
+      {
+        "name": "listId",
+        "type": "string",
+        "required": true,
+        "positional": true,
+        "help": "Numeric ID of a Twitter/X list (e.g. from `opencli twitter lists`)"
+      },
+      {
+        "name": "limit",
+        "type": "int",
+        "default": 100,
+        "required": false,
+        "help": "Maximum number of members to return (default 100). Must be a positive integer."
+      }
+    ],
+    "columns": [
+      "screen_name",
+      "name",
+      "bio",
+      "followers",
+      "verified",
+      "user_id"
+    ],
+    "type": "js",
+    "modulePath": "twitter/list-members.js",
+    "sourceFile": "twitter/list-members.js",
+    "navigateBefore": "https://x.com"
+  },
+  {
+    "site": "twitter",
     "name": "list-remove",
     "description": "Remove a user from a Twitter/X list you own (toggles via UI; no-op if not currently a member)",
     "access": "write",
@@ -39938,16 +37509,19 @@
     "columns": [
       "id",
       "author",
+      "author_avatar",
       "bio",
       "text",
       "likes",
       "retweets",
       "replies",
+      "views",
       "created_at",
       "url",
       "has_media",
       "media_urls",
       "media_posters",
+      "media_durations",
       "card",
       "quoted_tweet"
     ],
@@ -40015,6 +37589,33 @@
     "navigateBefore": false,
     "siteSession": "persistent",
     "defaultWindowMode": "foreground"
+  },
+  {
+    "site": "twitter",
+    "name": "mute-word",
+    "description": "Add a muted word or phrase on Twitter/X",
+    "access": "write",
+    "domain": "x.com",
+    "strategy": "ui",
+    "browser": true,
+    "args": [
+      {
+        "name": "keyword",
+        "type": "string",
+        "required": true,
+        "positional": true,
+        "help": "Word or phrase to mute"
+      }
+    ],
+    "columns": [
+      "keyword",
+      "status",
+      "message"
+    ],
+    "type": "js",
+    "modulePath": "twitter/mute-word.js",
+    "sourceFile": "twitter/mute-word.js",
+    "navigateBefore": true
   },
   {
     "site": "twitter",
@@ -40371,17 +37972,22 @@
     "columns": [
       "id",
       "author",
+      "author_avatar",
       "bio",
       "text",
       "created_at",
       "likes",
+      "retweets",
+      "replies",
       "views",
       "url",
       "has_media",
       "media_urls",
       "media_posters",
+      "media_durations",
       "card",
-      "quoted_tweet"
+      "quoted_tweet",
+      "author_verified"
     ],
     "type": "js",
     "modulePath": "twitter/search.js",
@@ -40422,16 +38028,20 @@
     "columns": [
       "id",
       "author",
+      "author_avatar",
       "bio",
       "text",
       "likes",
       "retweets",
+      "views",
       "url",
       "has_media",
       "media_urls",
       "media_posters",
+      "media_durations",
       "card",
-      "quoted_tweet"
+      "quoted_tweet",
+      "author_verified"
     ],
     "type": "js",
     "modulePath": "twitter/thread.js",
@@ -40487,8 +38097,10 @@
       "has_media",
       "media_urls",
       "media_posters",
+      "media_durations",
       "card",
-      "quoted_tweet"
+      "quoted_tweet",
+      "author_verified"
     ],
     "type": "js",
     "modulePath": "twitter/timeline.js",
@@ -40574,6 +38186,7 @@
       "has_media",
       "media_urls",
       "media_posters",
+      "media_durations",
       "quoted_tweet"
     ],
     "type": "js",
@@ -42165,6 +39778,52 @@
   },
   {
     "site": "weixin",
+    "name": "create-sticker",
+    "description": "创建微信公众号贴图草稿（支持多图，描述按换行分段）",
+    "access": "write",
+    "example": "opencli weixin create-sticker \"描述\" --images a.png,b.png --title 标题",
+    "domain": "mp.weixin.qq.com",
+    "strategy": "cookie",
+    "browser": true,
+    "args": [
+      {
+        "name": "content",
+        "type": "str",
+        "required": false,
+        "positional": true,
+        "help": "贴图描述 (最多1000字)"
+      },
+      {
+        "name": "images",
+        "type": "str",
+        "required": true,
+        "help": "贴图图片路径，逗号分隔，按顺序上传 (bmp/gif/jpg/png/webp)"
+      },
+      {
+        "name": "title",
+        "type": "str",
+        "required": false,
+        "help": "贴图标题 (最多20字，选填)"
+      },
+      {
+        "name": "timeout",
+        "type": "int",
+        "default": 180,
+        "required": false,
+        "help": "Max seconds for the overall command (default: 180)"
+      }
+    ],
+    "columns": [
+      "status",
+      "detail"
+    ],
+    "type": "js",
+    "modulePath": "weixin/create-sticker.js",
+    "sourceFile": "weixin/create-sticker.js",
+    "navigateBefore": false
+  },
+  {
+    "site": "weixin",
     "name": "download",
     "description": "下载微信公众号文章为 Markdown 格式",
     "access": "read",
@@ -42191,6 +39850,13 @@
         "default": true,
         "required": false,
         "help": "Download images locally"
+      },
+      {
+        "name": "verification-timeout",
+        "type": "int",
+        "default": 15,
+        "required": false,
+        "help": "Seconds to wait for the WeChat captcha to auto-resolve before failing (0 disables the wait)"
       }
     ],
     "columns": [
@@ -42245,7 +39911,7 @@
     "name": "search",
     "description": "使用搜狗微信搜索公众号文章；如需导出正文 Markdown，请使用 weixin download 处理公众号文章链接",
     "access": "read",
-    "domain": "weixin.sogou.com",
+    "domain": "www.sogou.com",
     "strategy": "public",
     "browser": true,
     "args": [
@@ -44030,6 +41696,89 @@
   },
   {
     "site": "xiaohongshu",
+    "name": "comment",
+    "description": "在小红书笔记下发表评论（走页面自带的已签名请求层，需 --execute 才会真的发出）",
+    "access": "write",
+    "domain": "www.xiaohongshu.com",
+    "strategy": "cookie",
+    "browser": true,
+    "args": [
+      {
+        "name": "note",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "Full note URL with xsec_token (preferred), or a 24-char hex note ID"
+      },
+      {
+        "name": "text",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "Comment text to post"
+      },
+      {
+        "name": "execute",
+        "type": "boolean",
+        "required": false,
+        "help": "Actually post the comment. Without it the command refuses to write."
+      }
+    ],
+    "columns": [
+      "status",
+      "comment_id",
+      "url",
+      "message",
+      "verified"
+    ],
+    "type": "js",
+    "modulePath": "xiaohongshu/comment.js",
+    "sourceFile": "xiaohongshu/comment.js",
+    "navigateBefore": false
+  },
+  {
+    "site": "xiaohongshu",
+    "name": "comment-delete",
+    "description": "删除自己在小红书笔记下的评论（走页面自带的已签名请求层，需 --execute 才会真的删除）",
+    "access": "write",
+    "domain": "www.xiaohongshu.com",
+    "strategy": "cookie",
+    "browser": true,
+    "args": [
+      {
+        "name": "note",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "Full note URL with xsec_token (preferred), or a 24-char hex note ID"
+      },
+      {
+        "name": "comment-id",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "The comment ID to delete (as printed by `xiaohongshu comment`)"
+      },
+      {
+        "name": "execute",
+        "type": "boolean",
+        "required": false,
+        "help": "Actually delete the comment. Without it the command refuses to write."
+      }
+    ],
+    "columns": [
+      "status",
+      "comment_id",
+      "note_id",
+      "url"
+    ],
+    "type": "js",
+    "modulePath": "xiaohongshu/comment-delete.js",
+    "sourceFile": "xiaohongshu/comment-delete.js",
+    "navigateBefore": false
+  },
+  {
+    "site": "xiaohongshu",
     "name": "comments",
     "description": "获取小红书笔记评论（支持楼中楼子回复）",
     "access": "read",
@@ -44133,8 +41882,8 @@
       "url"
     ],
     "type": "js",
-    "modulePath": "xiaohongshu/creator-notes-summary.js",
-    "sourceFile": "xiaohongshu/creator-notes-summary.js",
+    "modulePath": "xiaohongshu/creator-notes.js",
+    "sourceFile": "xiaohongshu/creator-notes.js",
     "navigateBefore": false
   },
   {
@@ -44165,6 +41914,7 @@
       "rank",
       "id",
       "title",
+      "published_at",
       "views",
       "likes",
       "collects",
@@ -44173,7 +41923,9 @@
       "avg_view_time",
       "rise_fans",
       "top_source",
+      "top_source_pct",
       "top_interest",
+      "top_interest_pct",
       "url"
     ],
     "type": "js",
@@ -44754,6 +42506,70 @@
         "default": 20,
         "required": false,
         "help": "Number of results"
+      },
+      {
+        "name": "sort",
+        "type": "string",
+        "default": "comprehensive",
+        "required": false,
+        "help": "Sort order",
+        "choices": [
+          "comprehensive",
+          "latest",
+          "most-liked",
+          "most-commented",
+          "most-collected"
+        ]
+      },
+      {
+        "name": "note-type",
+        "type": "string",
+        "default": "all",
+        "required": false,
+        "help": "Note type",
+        "choices": [
+          "all",
+          "video",
+          "image"
+        ]
+      },
+      {
+        "name": "publish-time",
+        "type": "string",
+        "default": "anytime",
+        "required": false,
+        "help": "Publish time range",
+        "choices": [
+          "anytime",
+          "day",
+          "week",
+          "half-year"
+        ]
+      },
+      {
+        "name": "scope",
+        "type": "string",
+        "default": "all",
+        "required": false,
+        "help": "Search scope",
+        "choices": [
+          "all",
+          "seen",
+          "unseen",
+          "following"
+        ]
+      },
+      {
+        "name": "location",
+        "type": "string",
+        "default": "all",
+        "required": false,
+        "help": "Location distance",
+        "choices": [
+          "all",
+          "same-city",
+          "nearby"
+        ]
       }
     ],
     "columns": [
@@ -44761,8 +42577,11 @@
       "title",
       "author",
       "likes",
+      "collects",
+      "comments",
       "published_at",
-      "url"
+      "url",
+      "author_url"
     ],
     "type": "js",
     "modulePath": "xiaohongshu/search.js",
@@ -44817,7 +42636,14 @@
         "type": "int",
         "default": 15,
         "required": false,
-        "help": "Number of notes to return"
+        "help": "Number of notes to return (1-1000)"
+      },
+      {
+        "name": "timeout",
+        "type": "int",
+        "default": 300,
+        "required": false,
+        "help": "Maximum loading time in seconds (1-1800)"
       }
     ],
     "columns": [
@@ -44917,6 +42743,55 @@
     "type": "js",
     "modulePath": "xiaoyuzhou/episode.js",
     "sourceFile": "xiaoyuzhou/episode.js"
+  },
+  {
+    "site": "xiaoyuzhou",
+    "name": "history",
+    "description": "List playback history for the logged-in Xiaoyuzhou account",
+    "access": "read",
+    "domain": "api.xiaoyuzhoufm.com",
+    "strategy": "local",
+    "browser": false,
+    "args": [
+      {
+        "name": "limit",
+        "type": "int",
+        "default": 20,
+        "required": false,
+        "help": "Maximum rows to return (default 20, max 5000). Ignored with --all."
+      },
+      {
+        "name": "all",
+        "type": "bool",
+        "default": false,
+        "required": false,
+        "help": "Fetch every history page until the API cursor is exhausted."
+      },
+      {
+        "name": "max-pages",
+        "type": "int",
+        "default": 500,
+        "required": false,
+        "help": "Pagination safety limit (default 500, max 1000)."
+      }
+    ],
+    "columns": [
+      "rank",
+      "eid",
+      "pid",
+      "title",
+      "podcast",
+      "durationSec",
+      "progressSec",
+      "progressPct",
+      "playedAt",
+      "pubDate",
+      "finished",
+      "url"
+    ],
+    "type": "js",
+    "modulePath": "xiaoyuzhou/history.js",
+    "sourceFile": "xiaoyuzhou/history.js"
   },
   {
     "site": "xiaoyuzhou",
@@ -46196,7 +44071,7 @@
         "type": "str",
         "required": true,
         "positional": true,
-        "help": "Channel ID (UCxxxx) or handle (@name)"
+        "help": "Channel ID (UCxxxx) or handle (@name or name)"
       },
       {
         "name": "limit",
@@ -46214,6 +44089,48 @@
     "modulePath": "youtube/channel.js",
     "sourceFile": "youtube/channel.js",
     "navigateBefore": "https://www.youtube.com"
+  },
+  {
+    "site": "youtube",
+    "name": "comment",
+    "description": "Post a top-level comment on a YouTube video (requires --execute)",
+    "access": "write",
+    "domain": "www.youtube.com",
+    "strategy": "cookie",
+    "browser": true,
+    "args": [
+      {
+        "name": "url",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "YouTube video URL or video ID"
+      },
+      {
+        "name": "text",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "Comment text to post"
+      },
+      {
+        "name": "execute",
+        "type": "boolean",
+        "required": false,
+        "help": "Actually post the comment. Without it the command refuses to write."
+      }
+    ],
+    "columns": [
+      "status",
+      "comment_id",
+      "url",
+      "message",
+      "verified"
+    ],
+    "type": "js",
+    "modulePath": "youtube/comment.js",
+    "sourceFile": "youtube/comment.js",
+    "navigateBefore": false
   },
   {
     "site": "youtube",
@@ -46273,6 +44190,7 @@
       "rank",
       "title",
       "channel",
+      "channel_avatar",
       "video_id",
       "views",
       "duration",
@@ -46411,7 +44329,7 @@
   {
     "site": "youtube",
     "name": "search",
-    "description": "Search YouTube videos",
+    "description": "Search YouTube videos, Shorts, channels, and playlists",
     "access": "read",
     "domain": "www.youtube.com",
     "strategy": "cookie",
@@ -46451,12 +44369,21 @@
         "default": "",
         "required": false,
         "help": "Sort by: relevance, date, views, rating"
+      },
+      {
+        "name": "partial",
+        "type": "boolean",
+        "default": false,
+        "required": false,
+        "help": "Keep available rows at the continuation cap or on a repeated cursor"
       }
     ],
     "columns": [
       "rank",
       "title",
       "channel",
+      "channel_avatar",
+      "video_id",
       "views",
       "duration",
       "published",
@@ -46994,7 +44921,7 @@
   {
     "site": "zhihu",
     "name": "answer-comments",
-    "description": "知乎回答评论列表",
+    "description": "知乎回答评论列表（保留回复层级）",
     "access": "read",
     "domain": "www.zhihu.com",
     "strategy": "cookie",
@@ -47020,6 +44947,17 @@
         "default": 3,
         "required": false,
         "help": "Number of replies to include per top-level comment (max 100)"
+      },
+      {
+        "name": "order",
+        "type": "str",
+        "default": "score",
+        "required": false,
+        "help": "Root comment order",
+        "choices": [
+          "score",
+          "latest"
+        ]
       }
     ],
     "columns": [
@@ -47209,9 +45147,9 @@
   {
     "site": "zhihu",
     "name": "download",
-    "description": "导出知乎文章为 Markdown 格式",
+    "description": "导出知乎专栏文章或回答为 Markdown 格式",
     "access": "read",
-    "domain": "zhuanlan.zhihu.com",
+    "domain": "www.zhihu.com",
     "strategy": "cookie",
     "browser": true,
     "args": [
@@ -47219,7 +45157,7 @@
         "name": "url",
         "type": "str",
         "required": true,
-        "help": "Article URL (zhuanlan.zhihu.com/p/xxx)"
+        "help": "Column article URL, answer ID, typed target, or answer URL"
       },
       {
         "name": "output",
@@ -47246,7 +45184,7 @@
     "type": "js",
     "modulePath": "zhihu/download.js",
     "sourceFile": "zhihu/download.js",
-    "navigateBefore": "https://zhuanlan.zhihu.com"
+    "navigateBefore": false
   },
   {
     "site": "zhihu",

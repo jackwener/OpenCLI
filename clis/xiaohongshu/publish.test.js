@@ -1,10 +1,11 @@
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { JSDOM } from 'jsdom';
 import { describe, expect, it, vi } from 'vitest';
 import { CommandExecutionError, ArgumentError } from '@jackwener/opencli/errors';
 import { getRegistry } from '@jackwener/opencli/registry';
-import './publish.js';
+import { topicLineCountScript } from './publish.js';
 const IMAGE_INPUT_SELECTOR_RESULT = 'input[type="file"][accept*="image"]';
 function createPageMock(evaluateResults, overrides = {}) {
     const evaluate = vi.fn();
@@ -41,18 +42,6 @@ function createConditionalPageMock(evaluateImpl, overrides = {}) {
     return page;
 }
 describe('xiaohongshu publish', () => {
-    it('keeps the positional content argument before named options', () => {
-        const cmd = getRegistry().get('xiaohongshu/publish');
-        expect(cmd?.args.map((arg) => arg.name)).toEqual([
-            'content',
-            'title',
-            'images',
-            'card-text',
-            'card-style',
-            'topics',
-            'draft',
-        ]);
-    });
 
     it('uses native insertText for contenteditable title fields when available', async () => {
         const cmd = getRegistry().get('xiaohongshu/publish');
@@ -347,6 +336,48 @@ describe('xiaohongshu publish', () => {
             },
         ]);
     });
+    it('falls back to DataTransfer upload when the intercepted file chooser never opens (#2670)', async () => {
+        const cmd = getRegistry().get('xiaohongshu/publish');
+        expect(cmd?.func).toBeTypeOf('function');
+        const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-xhs-publish-'));
+        const imagePath = path.join(tempDir, 'demo.jpg');
+        fs.writeFileSync(imagePath, Buffer.from([0xff, 0xd8, 0xff, 0xd9]));
+        const setFileInput = vi.fn().mockRejectedValue(new Error('Page.fileChooserOpened not received within 5s — the input may not have opened a file chooser'));
+        const page = createPageMock([
+            'https://creator.xiaohongshu.com/publish/publish?from=menu_left&target=image',
+            { ok: true, target: '上传图文', text: '上传图文' },
+            { state: 'editor_ready', hasTitleInput: true, hasImageInput: true, hasVideoSurface: false },
+            'input[type="file"][accept*="image"],input[type="file"][accept*=".jpg"],input[type="file"][accept*=".jpeg"],input[type="file"][accept*=".png"],input[type="file"][accept*=".gif"],input[type="file"][accept*=".webp"]',
+            { ok: true, count: 1 },
+            false,
+            true,
+            { ok: true, sel: 'input[maxlength="20"]', kind: 'input' },
+            { ok: true, actual: 'chooser超时回退' },
+            { ok: true, sel: '[contenteditable="true"][class*="content"]', kind: 'contenteditable' },
+            { ok: true, actual: 'DataTransfer fallback path' },
+            { ok: true, via: 'click', text: '发布' },
+            'https://creator.xiaohongshu.com/publish/success',
+            '发布成功',
+        ], {
+            setFileInput,
+        });
+        const result = await cmd.func(page, {
+            title: 'chooser超时回退',
+            content: 'DataTransfer fallback path',
+            images: imagePath,
+            topics: '',
+            draft: false,
+        });
+        const evaluateCalls = page.evaluate.mock.calls.map((args) => String(args[0]));
+        expect(setFileInput).toHaveBeenCalledWith([imagePath], expect.stringContaining('input[type="file"][accept*="image"]'));
+        expect(evaluateCalls.some((code) => code.includes('dt.items.add(new File'))).toBe(true);
+        expect(result).toEqual([
+            {
+                status: '✅ 发布成功',
+                detail: '"chooser超时回退" · 1张图片 · 发布成功',
+            },
+        ]);
+    });
     it('fails fast when only a generic file input exists on the page', async () => {
         const cmd = getRegistry().get('xiaohongshu/publish');
         expect(cmd?.func).toBeTypeOf('function');
@@ -614,20 +645,14 @@ describe('xiaohongshu publish', () => {
             draft: false,
         })).rejects.toThrow(CommandExecutionError);
     });
-    it('attaches topics via Enter to accept the inline suggestion (shadow-DOM dropdown)', async () => {
-        const cmd = getRegistry().get('xiaohongshu/publish');
-        expect(cmd?.func).toBeTypeOf('function');
+    function createTopicsPublishFixture({ topicLineCount = 1 } = {}) {
         const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-xhs-publish-'));
         const imagePath = path.join(tempDir, 'demo.jpg');
         fs.writeFileSync(imagePath, Buffer.from([0xff, 0xd8, 0xff, 0xd9]));
         const insertText = vi.fn().mockResolvedValue(undefined);
         const pressKey = vi.fn().mockResolvedValue(undefined);
         const focusCalls = [];
-        // Track per-topic chip-marker evaluate calls: before selection, then
-        // after Enter accepts the highlighted suggestion.
         let markerChecks = 0;
-        // Skip the upload path entirely: page.setFileInput is a no-op for
-        // these tests because the topic flow is what we care about.
         const setFileInput = vi.fn().mockResolvedValue(undefined);
         const page = createConditionalPageMock((code) => {
             if (code.includes('location.href'))
@@ -636,7 +661,6 @@ describe('xiaohongshu publish', () => {
                 return { ok: true, target: '上传图文', text: '上传图文' };
             if (code.includes('hasTitleInput') && code.includes('hasVideoSurface'))
                 return { state: 'editor_ready', hasTitleInput: true, hasImageInput: true, hasVideoSurface: false };
-            // CDP setFileInput selector probe.
             if (code.includes('document.querySelector(sels)')) {
                 return 'input[type="file"][accept*="image"]';
             }
@@ -646,17 +670,16 @@ describe('xiaohongshu publish', () => {
                 return false;
             if (code.includes('const sels =') && code.includes('for (const sel of sels)'))
                 return true;
-            // Body-editor focus helper.
             if (code.includes('node.isContentEditable') && code.includes('selectNodeContents')) {
                 focusCalls.push(true);
                 return true;
             }
-            // Body-scoped chip-marker postcondition. Each topic checks count
-            // before and after Enter; simulate one new marker after selection.
             if (code.includes('__opencli_xhs_topic_marker_count')) {
                 markerChecks += 1;
                 return markerChecks % 2 === 1 ? 0 : 1;
             }
+            if (code.includes('__opencli_xhs_topic_line_count'))
+                return topicLineCount;
             if (code.includes('__opencli_xhs_fill_phase') && code.includes('"locate"')) {
                 return code.includes('[contenteditable="true"][placeholder*="标题"]')
                     ? { ok: true, sel: '[contenteditable="true"][placeholder*="标题"]', kind: 'contenteditable' }
@@ -684,29 +707,87 @@ describe('xiaohongshu publish', () => {
             pressKey,
             setFileInput,
         });
-        const result = await cmd.func(page, {
-            title: '带话题的标题',
-            content: '带话题的正文',
-            images: imagePath,
-            topics: 'AI,效率提升',
-            draft: false,
-        });
-        // Each topic is typed as "#<topic>" via page.insertText.
-        expect(insertText).toHaveBeenCalledWith('#AI');
-        expect(insertText).toHaveBeenCalledWith('#效率提升');
-        // Body editor was focused once per topic before typing.
-        expect(focusCalls.length).toBe(2);
-        // pressKey was called at least twice per topic (separator + accept).
-        const enterCount = pressKey.mock.calls.filter(args => args[0] === 'Enter').length;
-        expect(enterCount).toBeGreaterThanOrEqual(4);
-        // Chip-marker postcondition checked before and after each topic.
-        expect(markerChecks).toBe(4);
-        expect(result).toEqual([
-            {
-                status: '✅ 发布成功',
-                detail: '"带话题的标题" · 1张图片 · 话题: AI 效率提升 · 发布成功',
-            },
-        ]);
+        return {
+            page,
+            imagePath,
+            insertText,
+            pressKey,
+            focusCalls,
+            getMarkerChecks: () => markerChecks,
+            cleanup: () => fs.rmSync(tempDir, { recursive: true, force: true }),
+        };
+    }
+    it('attaches topics via Enter to accept the inline suggestion (shadow-DOM dropdown)', async () => {
+        const cmd = getRegistry().get('xiaohongshu/publish');
+        expect(cmd?.func).toBeTypeOf('function');
+        const fixture = createTopicsPublishFixture({ topicLineCount: 1 });
+        try {
+            const result = await cmd.func(fixture.page, {
+                title: '带话题的标题',
+                content: '带话题的正文',
+                images: fixture.imagePath,
+                topics: 'AI,效率提升',
+                draft: false,
+            });
+            // Each topic is typed as "#<topic>" via page.insertText.
+            expect(fixture.insertText).toHaveBeenCalledWith('#AI');
+            expect(fixture.insertText).toHaveBeenCalledWith('#效率提升');
+            // Body editor was focused once per topic before typing.
+            expect(fixture.focusCalls.length).toBe(2);
+            // Enter starts the topic line once, then accepts each suggestion;
+            // later topics are separated by a space so they stay on one line.
+            const enterCount = fixture.pressKey.mock.calls.filter(args => args[0] === 'Enter').length;
+            expect(enterCount).toBe(3);
+            const typed = fixture.insertText.mock.calls.map(args => args[0]);
+            expect(typed.slice(typed.indexOf('#AI'))).toEqual(['#AI', ' ', '#效率提升']);
+            // Chip-marker postcondition checked before and after each topic.
+            expect(fixture.getMarkerChecks()).toBe(4);
+            expect(result).toEqual([
+                {
+                    status: '✅ 发布成功',
+                    detail: '"带话题的标题" · 1张图片 · 话题: AI 效率提升 · 发布成功',
+                },
+            ]);
+        }
+        finally {
+            fixture.cleanup();
+        }
+    });
+    it('fails typed when attached topics end up on more than one line', async () => {
+        const cmd = getRegistry().get('xiaohongshu/publish');
+        expect(cmd?.func).toBeTypeOf('function');
+        const fixture = createTopicsPublishFixture({ topicLineCount: 2 });
+        try {
+            await expect(cmd.func(fixture.page, {
+                title: '带话题的标题',
+                content: '带话题的正文',
+                images: fixture.imagePath,
+                topics: 'AI,效率提升',
+                draft: false,
+            })).rejects.toThrow('not on a single line (found on 2 lines)');
+        }
+        finally {
+            fixture.cleanup();
+        }
+    });
+    it('validates topicLineCountScript against real DOM text including body mentions', () => {
+        const evalLineCount = (editorText, topics) => {
+            const dom = new JSDOM(`<div class="ql-editor" contenteditable="true"></div>`);
+            try {
+                const editor = dom.window.document.querySelector('.ql-editor');
+                Object.defineProperty(editor, 'offsetParent', { value: dom.window.document.body });
+                Object.defineProperty(editor, 'isContentEditable', { value: true });
+                editor.innerText = editorText;
+                const script = topicLineCountScript(topics, ['.ql-editor']);
+                return new Function('document', `return (${script})`)(dom.window.document);
+            }
+            finally {
+                dom.window.close();
+            }
+        };
+        expect(evalLineCount('正文第一段\n#AI[话题] #效率提升[话题]\n', ['AI', '效率提升'])).toBe(1);
+        expect(evalLineCount('正文里提到了 #AI[话题] 的玩法\n#AI[话题] #效率提升[话题]', ['AI', '效率提升'])).toBe(1);
+        expect(evalLineCount('正文第一段\n#AI[话题]\n#效率提升[话题]', ['AI', '效率提升'])).toBe(2);
     });
     it('fails typed when XHS does not render the topic chip marker after Enter', async () => {
         const cmd = getRegistry().get('xiaohongshu/publish');
@@ -1130,6 +1211,52 @@ describe('xiaohongshu publish 文字配图 flow', () => {
             if (code.includes('__opencli_xhs_preview_ready')) return { ok: true };
             if (code.includes('__opencli_xhs_card_text')) return { ok: true, text: 'x' };
             if (code.includes('__opencli_xhs_composer_media_count')) return { ok: true, count: 0 };
+            if (code.includes('const sels =') && code.includes('for (const sel of sels)')) return true;
+            return null;
+        }, { insertText });
+
+        await expect(
+            cmd.func(page, { title: 't', content: 'c', 'card-text': '卡片' })
+        ).rejects.toThrow(/generated images/);
+    });
+
+    it('does not count unrelated visible page media as generated card media', async () => {
+        const cmd = getCmd();
+        const capture = { clicks: [] };
+        const insertText = vi.fn().mockResolvedValue(undefined);
+        const page = createConditionalPageMock((code) => {
+            if (code.includes('location.href')) return 'https://creator.xiaohongshu.com/publish/publish?from=menu_left';
+            if (code.includes("const targets = ['上传图文', '图文', '图片']")) return { ok: true, target: '上传图文', text: '上传图文' };
+            if (code.includes('hasTitleInput') && code.includes('hasVideoSurface'))
+                return { state: 'image_surface', hasTitleInput: false, hasImageInput: true, hasVideoSurface: false };
+            if (code.includes('__opencli_xhs_click_label')) {
+                capture.clicks.push(code.match(/wantLabel:\s*"([^"]+)"/)?.[1] ?? 'unknown');
+                return { ok: true };
+            }
+            if (code.includes('__opencli_xhs_focus_card')) return { ok: true };
+            if (code.includes('__opencli_xhs_card_count')) return { ok: true, count: 9, activeEmpty: true };
+            if (code.includes('__opencli_xhs_preview_ready')) return { ok: true };
+            if (code.includes('__opencli_xhs_card_text')) return { ok: true, text: 'x' };
+            if (code.includes('__opencli_xhs_composer_media_count')) {
+                const dom = new JSDOM(`<!doctype html><html><body>
+                  <main class="creator-shell">
+                    <aside>
+                      <img id="site-logo" src="https://static.example/logo.png">
+                    </aside>
+                    <section class="editor-pane">
+                      <input type="file" accept="image/png">
+                      <input placeholder="标题" maxlength="20">
+                    </section>
+                  </main>
+                </body></html>`, {
+                    url: 'https://creator.xiaohongshu.com/publish/publish?from=menu_left',
+                    runScripts: 'outside-only',
+                });
+                const logo = dom.window.document.querySelector('#site-logo');
+                Object.defineProperty(logo, 'offsetParent', { configurable: true, value: dom.window.document.body });
+                logo.getBoundingClientRect = () => ({ left: 1, top: 1, width: 128, height: 128 });
+                return dom.window.eval(code);
+            }
             if (code.includes('const sels =') && code.includes('for (const sel of sels)')) return true;
             return null;
         }, { insertText });

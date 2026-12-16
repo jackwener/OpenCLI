@@ -1,5 +1,6 @@
 import { cli, Strategy } from '@jackwener/opencli/registry';
-import { DOUBAO_DOMAIN, sendDoubaoMessage } from './utils.js';
+import { DOUBAO_DOMAIN } from './utils.js';
+import { submitDoubao } from './submit.js';
 export const sendCommand = cli({
     site: 'doubao',
     name: 'send',
@@ -10,11 +11,12 @@ export const sendCommand = cli({
     browser: true,
     siteSession: 'persistent',
     navigateBefore: false,
+    defaultWindowMode: 'foreground',
     args: [{ name: 'text', required: true, positional: true, help: 'Message to send' }],
     columns: ['Status', 'SubmittedBy', 'InjectedText'],
     func: async (page, kwargs) => {
         const text = kwargs.text;
-        const submittedBy = await sendDoubaoMessage(page, text);
+        const submittedBy = await submitDoubao(page, { text });
         return [{
                 Status: 'Success',
                 SubmittedBy: submittedBy,

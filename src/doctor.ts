@@ -4,13 +4,13 @@
  * Simplified for the daemon-based architecture.
  */
 
+import { release } from 'node:os';
 import { DEFAULT_DAEMON_PORT } from './constants.js';
-import { BrowserBridge } from './browser/index.js';
-import { setDaemonCommandTimeoutSeconds } from './browser/daemon-client.js';
+import { MIN_JOURNAL_EXTENSION_VERSION, sendCommand, setDaemonCommandTimeoutSeconds, supportsCommandJournal } from './browser/daemon-client.js';
 import { getDaemonHealth } from './browser/daemon-transport.js';
 import { getErrorMessage } from './errors.js';
 import { getRuntimeLabel } from './runtime-detect.js';
-import { getCachedLatestExtensionVersion } from './update-check.js';
+import { getCachedLatestExtensionVersion, isAppManagedRuntime } from './update-check.js';
 import type { BrowserProfileStatus } from './browser/daemon-transport.js';
 import { aliasForContextId, loadProfileConfig, profileRouteParams, resolveProfileSelection } from './browser/profile.js';
 import { formatDaemonVersion, isDaemonStale, staleDaemonIssue } from './browser/daemon-version.js';
@@ -60,6 +60,8 @@ export type ConnectivityResult = {
 
 
 export type DoctorReport = {
+  /** True when the diagnostics found no issues, including update and configuration warnings. */
+  ok: boolean;
   cliVersion?: string;
   daemonRunning: boolean;
   daemonFlaky?: boolean;
@@ -68,6 +70,7 @@ export type DoctorReport = {
   extensionConnected: boolean;
   extensionFlaky?: boolean;
   extensionVersion?: string;
+  extensionOutdated?: boolean;
   latestExtensionVersion?: string;
   connectivity?: ConnectivityResult;
   profiles?: BrowserProfileStatus[];
@@ -76,7 +79,8 @@ export type DoctorReport = {
 };
 
 /**
- * Test connectivity by attempting a real browser command.
+ * Test connectivity with a daemon-to-extension command that does not resolve a
+ * page or create a Browser Bridge container window.
  */
 export async function checkConnectivity(opts?: { timeout?: number }): Promise<ConnectivityResult> {
   const start = Date.now();
@@ -85,19 +89,11 @@ export async function checkConnectivity(opts?: { timeout?: number }): Promise<Co
   // hung daemon/extension fails the check in seconds, not the default 120s.
   setDaemonCommandTimeoutSeconds(timeoutSeconds);
   try {
-    const bridge = new BrowserBridge();
-    const page = await bridge.connect({
-      timeout: timeoutSeconds,
+    await sendCommand('cookies', {
+      domain: 'opencli-probe.invalid',
       session: DOCTOR_SESSION,
       surface: 'browser',
     });
-    try {
-      // Try a simple eval to verify end-to-end connectivity.
-      await page.evaluate('1 + 1');
-      await page.closeWindow?.();
-    } finally {
-      await bridge.close();
-    }
     return { ok: true, durationMs: Date.now() - start };
   } catch (err) {
     return { ok: false, error: getErrorMessage(err), durationMs: Date.now() - start };
@@ -106,9 +102,15 @@ export async function checkConnectivity(opts?: { timeout?: number }): Promise<Co
   }
 }
 
+function isWslEnvironment(): boolean {
+  return process.platform === 'linux' && Boolean(
+    process.env.WSL_DISTRO_NAME?.trim() || process.env.WSL_INTEROP?.trim() || /microsoft/i.test(release()),
+  );
+}
+
 export async function runBrowserDoctor(opts: DoctorOptions = {}): Promise<DoctorReport> {
-  // Live connectivity check is the core of doctor — it doubles as auto-start
-  // (bridge.connect spawns daemon) and validates end-to-end browser bridge health.
+  // Live connectivity is the core of doctor. The command transport doubles as
+  // daemon auto-start and validates end-to-end Browser Bridge health.
   const connectivity = await checkConnectivity();
 
   // Single status read *after* connectivity side-effects settle. Threads the
@@ -118,10 +120,11 @@ export async function runBrowserDoctor(opts: DoctorOptions = {}): Promise<Doctor
   const daemonRunning = health.state !== 'stopped';
   const extensionConnected = health.state === 'ready';
   const daemonFlaky = connectivity.ok && !daemonRunning;
-  const extensionFlaky = connectivity.ok && daemonRunning && !extensionConnected;
+  const extensionFlaky = connectivity.ok && health.state === 'no-extension';
   const daemonStale = isDaemonStale(health.status, opts.cliVersion);
   const profiles = health.status?.profiles;
   const extensionVersion = health.status?.extensionVersion;
+  let extensionOutdated = false;
   const adapterShadows = findShadowedUserAdapters();
 
   const issues: string[] = [];
@@ -163,6 +166,12 @@ export async function runBrowserDoctor(opts: DoctorOptions = {}): Promise<Doctor
       );
     }
   }
+  if (health.state === 'no-extension' && isWslEnvironment()) {
+    issues.push(
+      'WSL detected. If Chrome runs on Windows, check the networking mode with wslinfo --networking-mode. '
+      + 'Compare opencli doctor from a native Windows shell to isolate a Windows-to-WSL connection issue.',
+    );
+  }
   if (extensionConnected && !extensionVersion) {
     issues.push(
       'Extension is connected but did not report a version.\n' +
@@ -194,27 +203,28 @@ export async function runBrowserDoctor(opts: DoctorOptions = {}): Promise<Doctor
   const extensionCompatRange = health.status?.extensionCompatRange;
   if (extensionVersion && opts.cliVersion && extensionCompatRange) {
     if (!satisfiesRange(opts.cliVersion, extensionCompatRange)) {
+      const updateHint = isAppManagedRuntime()
+        ? '  Update OpenCLIApp via Settings → System → Check Updates (npm install -g only updates an external CLI)\n'
+        : '  Update the CLI: npm install -g @jackwener/opencli\n';
       issues.push(
         `CLI version incompatible with extension: extension v${extensionVersion} requires CLI ${extensionCompatRange}, but CLI is v${opts.cliVersion}\n` +
-        '  Update the CLI: npm install -g @jackwener/opencli\n' +
+        updateHint +
         '  Or download a compatible extension from: https://github.com/jackwener/opencli/releases',
       );
     }
-  } else if (extensionVersion && opts.cliVersion) {
-    // Fallback for older extensions that don't send compatRange
-    const extMajor = extensionVersion.split('.')[0];
-    const cliMajor = opts.cliVersion.split('.')[0];
-    if (extMajor !== cliMajor) {
-      issues.push(
-        `Extension major version mismatch: extension v${extensionVersion} ≠ CLI v${opts.cliVersion}\n` +
-        '  Download the latest extension from: https://github.com/jackwener/opencli/releases',
-      );
-    }
+  }
+  if (extensionVersion && !supportsCommandJournal(extensionVersion, health.status?.extensionCompatRange)) {
+    extensionOutdated = true;
+    issues.push(
+      `Extension v${extensionVersion} does not report command journal support (introduced in v${MIN_JOURNAL_EXTENSION_VERSION}).\n` +
+      '  Automatic retries are limited; update the extension from: https://github.com/jackwener/opencli/releases',
+    );
   }
 
   // Extension update check (from cached background fetch)
   const latestExtensionVersion = getCachedLatestExtensionVersion();
   if (extensionVersion && latestExtensionVersion && isNewerVersion(latestExtensionVersion, extensionVersion)) {
+    extensionOutdated = true;
     issues.push(
       `Extension update available: v${extensionVersion} → v${latestExtensionVersion}\n` +
       '  Download from: https://github.com/jackwener/opencli/releases',
@@ -225,6 +235,7 @@ export async function runBrowserDoctor(opts: DoctorOptions = {}): Promise<Doctor
   }
 
   return {
+    ok: issues.length === 0,
     cliVersion: opts.cliVersion,
     daemonRunning,
     daemonFlaky,
@@ -233,6 +244,7 @@ export async function runBrowserDoctor(opts: DoctorOptions = {}): Promise<Doctor
     extensionConnected,
     extensionFlaky,
     extensionVersion,
+    extensionOutdated,
     latestExtensionVersion,
     connectivity,
     profiles,
@@ -260,7 +272,7 @@ export function renderBrowserDoctorReport(report: DoctorReport): string {
   lines.push(`${daemonIcon} Daemon: ${daemonLabel}`);
 
   // Extension status
-  const extIcon = report.extensionFlaky || (report.extensionConnected && !report.extensionVersion)
+  const extIcon = report.extensionFlaky || report.extensionOutdated || (report.extensionConnected && !report.extensionVersion)
     ? '[WARN]'
     : report.extensionConnected ? '[OK]' : '[MISSING]';
   const extUpdateHint = report.extensionVersion && report.latestExtensionVersion && isNewerVersion(report.latestExtensionVersion, report.extensionVersion)

@@ -1,4 +1,5 @@
 import * as fs from 'node:fs';
+import * as http from 'node:http';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -36,6 +37,24 @@ async function runAndRead(
 }
 
 describe('downloadArticle', () => {
+  it.each(['$&', '$`', "$'", '$$'])(
+    'preserves replacement token %s literally in restored code blocks', async (token) => {
+      const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'opencli-article-code-'));
+      tempDirs.push(tempDir);
+      const code = `console.log("${token}");`;
+      const result = await downloadArticle({
+        title: 'Literal code',
+        contentHtml: '<p>before</p><p>CODEBLOCK-PLACEHOLDER-0</p><p>after</p>',
+        codeBlocks: [{ lang: 'javascript', code }],
+      }, { output: tempDir, downloadImages: false });
+      const markdown = fs.readFileSync(result[0].saved, 'utf8');
+      expect(markdown).toContain('```javascript\n' + code + '\n```');
+      expect(markdown).not.toContain('CODEBLOCK-PLACEHOLDER-0');
+      expect(markdown.match(/before/g)).toHaveLength(1);
+      expect(markdown.match(/after/g)).toHaveLength(1);
+    },
+  );
+
   it('returns the saved markdown file path on success', async () => {
     const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'opencli-article-'));
     tempDirs.push(tempDir);
@@ -57,6 +76,83 @@ describe('downloadArticle', () => {
     expect(path.extname(result[0].saved)).toBe('.md');
     expect(fs.existsSync(result[0].saved)).toBe(true);
     expect(fs.readFileSync(result[0].saved, 'utf8')).toContain('Hello world');
+  });
+
+  it('opts into supported image MIME extensions without changing existing callers', async () => {
+    const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'opencli-article-'));
+    tempDirs.push(tempDir);
+    const server = http.createServer((req, res) => {
+      if (req.url === '/redirect') {
+        res.writeHead(302, { Location: '/equation' });
+        res.end();
+        return;
+      }
+      if (req.url === '/photo.jpeg') {
+        res.writeHead(200, { 'Content-Type': 'image/png' });
+        res.end('png bytes');
+        return;
+      }
+      if (req.url === '/error') {
+        res.writeHead(200, { 'Content-Type': 'text/html' });
+        res.end('<html>not an image</html>');
+        return;
+      }
+      if (req.url === '/unknown') {
+        res.writeHead(200, { 'Content-Type': 'application/octet-stream' });
+        res.end('unknown bytes');
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'image/svg+xml; charset=utf-8' });
+      res.end('<svg xmlns="http://www.w3.org/2000/svg"><circle r="2"/></svg>');
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+
+    try {
+      const address = server.address();
+      if (!address || typeof address === 'string') throw new Error('test server did not expose a TCP port');
+      const baseUrl = `http://127.0.0.1:${address.port}`;
+      const imageUrl = `${baseUrl}/redirect`;
+      const extensionUrl = `${baseUrl}/photo.jpeg`;
+      const errorUrl = `${baseUrl}/error`;
+      const unknownUrl = `${baseUrl}/unknown`;
+      const result = await downloadArticle({
+        title: 'SVG Article',
+        contentHtml: [
+          `<p><img alt="formula" src="${imageUrl}"></p>`,
+          `<p><img alt="extension" src="${extensionUrl}"></p>`,
+          `<p><img alt="error" src="${errorUrl}"></p>`,
+          `<p><img alt="unknown" src="${unknownUrl}"></p>`,
+        ].join(''),
+        imageUrls: [imageUrl, extensionUrl, errorUrl, unknownUrl],
+      }, {
+        output: tempDir,
+        downloadImages: true,
+        requireImageContentType: true,
+      });
+
+      const markdown = fs.readFileSync(result[0].saved, 'utf8');
+      expect(markdown).toContain('![formula](images/img_001.svg)');
+      expect(markdown).toContain('![extension](images/img_002.jpeg)');
+      expect(markdown).toContain(`![error](${errorUrl})`);
+      expect(markdown).toContain(`![unknown](${unknownUrl})`);
+      expect(fs.readFileSync(path.join(path.dirname(result[0].saved), 'images', 'img_001.svg'), 'utf8'))
+        .toContain('<svg');
+      expect(fs.existsSync(path.join(path.dirname(result[0].saved), 'images', 'img_003.jpg'))).toBe(false);
+      expect(fs.existsSync(path.join(path.dirname(result[0].saved), 'images', 'img_004.jpg'))).toBe(false);
+
+      const legacyResult = await downloadArticle({
+        title: 'Legacy Article',
+        contentHtml: `<p><img alt="legacy" src="${baseUrl}/declared.png"></p>`,
+        imageUrls: [`${baseUrl}/declared.png`],
+      }, {
+        output: tempDir,
+        downloadImages: true,
+      });
+      const legacyMarkdown = fs.readFileSync(legacyResult[0].saved, 'utf8');
+      expect(legacyMarkdown).toContain('![legacy](images/img_001.png)');
+    } finally {
+      await new Promise<void>((resolve, reject) => server.close((err) => err ? reject(err) : resolve()));
+    }
   });
 
   describe('markdown pipeline', () => {
@@ -318,5 +414,41 @@ describe('downloadArticle', () => {
         process.stdout.write = originalWrite;
       }
     });
+  });
+});
+
+describe('downloadArticle output paths', () => {
+  it.each(['..', '.', '???'])('keeps a %s title inside the output directory', async (title) => {
+    const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'opencli-article-path-'));
+    tempDirs.push(root);
+    const tempDir = path.join(root, 'out');
+
+    const result = await downloadArticle({ title, contentHtml: '<p>body</p>' }, {
+      output: tempDir,
+      downloadImages: false,
+    });
+
+    expect(result[0].status).toBe('success');
+    expect(fs.existsSync(result[0].saved)).toBe(true);
+    // Never the output directory itself or its parent.
+    const folder = path.dirname(result[0].saved);
+    expect(path.dirname(folder)).toBe(tempDir);
+    expect(path.basename(folder)).toMatch(/^untitled-/);
+    expect(fs.readdirSync(tempDir)).toEqual([path.basename(folder)]);
+  });
+
+  it('keeps distinct punctuation-only articles and gives each a stable fallback name', async () => {
+    const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'opencli-article-dupe-'));
+    tempDirs.push(tempDir);
+
+    const first = await downloadArticle({ title: '???', contentHtml: '<p>first</p>' }, { output: tempDir, downloadImages: false });
+    const second = await downloadArticle({ title: '***', contentHtml: '<p>second</p>' }, { output: tempDir, downloadImages: false });
+
+    const again = await downloadArticle({ title: '???', contentHtml: '<p>first</p>' }, { output: tempDir, downloadImages: false });
+
+    expect(first[0].saved).not.toBe(second[0].saved);
+    expect(again[0].saved).toBe(first[0].saved);
+    expect(fs.readFileSync(first[0].saved, 'utf8')).toContain('first');
+    expect(fs.readFileSync(second[0].saved, 'utf8')).toContain('second');
   });
 });
