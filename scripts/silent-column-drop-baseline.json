@@ -697,13 +697,6 @@
     ]
   },
   {
-    "command": "xueqiu/comments",
-    "file": "clis/xueqiu/comments.js",
-    "missing": [
-      "id"
-    ]
-  },
-  {
     "command": "xueqiu/earnings-date",
     "file": "clis/xueqiu/earnings-date.js",
     "missing": [
