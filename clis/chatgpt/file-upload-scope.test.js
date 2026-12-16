@@ -198,7 +198,7 @@ describe('ChatGPT file upload scope',()=>{
   });
   it('fallback input and submission use the same visible composer despite hidden and unrelated candidates',async()=>{
     const f=fixture('<form id="unrelated"><button data-testid="send-button">Wrong</button></form><div contenteditable="true" role="textbox" style="display:none">Hidden</div>');
-    f.document.execCommand=vi.fn(()=>true);
+    f.document.execCommand=vi.fn((_command, _ui, text) => { f.document.activeElement.textContent = text; return true; });
     const correct=vi.fn();const wrong=vi.fn();f.scope.querySelector('button').onclick=correct;f.document.querySelector('#unrelated button').onclick=wrong;
     await expect(sendChatGPTMessage(f.page,'Synthetic prompt')).resolves.toBe(true);
     expect(f.document.activeElement).toBe(f.scope.querySelector('[contenteditable]'));

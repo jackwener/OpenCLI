@@ -120,3 +120,10 @@ Unsupported initial web markup falls back to legacy search ranking with a warnin
 Login/challenge responses, HTTP failures (including 429), pagination errors and
 hydration failures do not trigger that fallback. Posts omitted by hydration are
 skipped with a warning while retaining the order of available posts.
+
+If Reddit denies the optional post details request with `SECURITY_BLOCK`,
+`search` stops making requests. It can still return the ranked cards already
+received, with a warning that body and media may be absent. Each result must
+have either full details or a matching card with a title, community, permalink,
+timestamp and both counts. Otherwise the command reports the original error.
+A blocked search page or a rate limit always stops the command with an error.

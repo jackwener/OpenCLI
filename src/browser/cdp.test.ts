@@ -73,6 +73,16 @@ describe('CDPBridge cookies', () => {
     ]);
   });
 
+  it('does not query storage without a scope', async () => {
+    vi.stubEnv('OPENCLI_CDP_ENDPOINT', 'ws://127.0.0.1:9222/devtools/page/1');
+    const bridge = new CDPBridge();
+    vi.spyOn(bridge, 'send').mockResolvedValue({ cookies: [] });
+    const page = await bridge.connect();
+    await expect(page.getCookies()).rejects.toMatchObject({ code: 'ARGUMENT' });
+    expect(bridge.send).not.toHaveBeenCalledWith('Storage.getCookies', expect.anything());
+    await bridge.close();
+  });
+
   it.each([{}, { cookies: null }, { cookies: [null] }])('rejects malformed cookie responses %j', async result => {
     vi.stubEnv('OPENCLI_CDP_ENDPOINT', 'ws://127.0.0.1:9222/devtools/page/1');
     const bridge = new CDPBridge();

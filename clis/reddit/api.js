@@ -21,10 +21,10 @@ export async function redditFetchJson(path, init) {
     const url = response.url || path;
     const trimmed = text.replace(/^\s+/, '');
     const isHtml = /text\/html/i.test(contentType) || trimmed.startsWith('<');
+    if (status === 429) return { ok: false, failure: { reason: 'rate-limited', status, url } };
     if (isHtml && /blocked by network security/i.test(text)) {
         return { ok: false, failure: { reason: 'blocked', status, url } };
     }
-    if (status === 429) return { ok: false, failure: { reason: 'rate-limited', status, url } };
     if (isHtml) {
         return { ok: false, failure: { reason: 'html', status, url, contentType, bodyPreview: trimmed.slice(0, 100) } };
     }

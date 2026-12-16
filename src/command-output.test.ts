@@ -35,7 +35,7 @@ describe('CLI result contract', () => {
     expect(result().error).toMatchObject({ code: 'usage_error', exitCode: 2 });
     expect(process.exitCode).toBe(2);
   });
-  it.each(['command_result_unknown', 'command_lost', 'result_evicted', 'outcome_unknown', 'detached_mid_command', 'cdp_timeout'])('marks unknown write outcomes: %s', code => {
+  it.each(['command_result_unknown', 'command_lost', 'result_evicted', 'outcome_unknown', 'detached_mid_command', 'cdp_timeout', 'chrome_call_timeout'])('marks unknown write outcomes: %s', code => {
     emitFailure({ code, message: 'Inspect state before retrying' });
     expect(result().error.outcome).toBe('unknown');
   });

@@ -42,14 +42,14 @@ npm run test:all
 
 `npm run build` 已包含 TypeScript 检查。只需要类型反馈时可单独运行 `npm run typecheck`。
 E2E 运行构建后的 CLI，修改源码后先重新 build。
-`e2e-fixed-port` 使用固定端口，运行前确认不会与正在使用的 daemon 冲突。
+`e2e-fixed-port` 沿用原项目名。标签页与传输测试在临时目录运行 CLI 和 daemon 副本，各自分配回环端口，不会关闭正在使用的 daemon。`OPENCLI_P0_E2E=1` 的 Chrome 测试还会为同一端口复制扩展。
 
 ## 如何避免重复测试
 
 - 共享 helper 的完整边界矩阵放在 helper 所在层；各 command 保留必要 wiring 验证。
 - Adapter test 覆盖站点 response shape 和解析边界；E2E 保留代表性的成功、typed error、exit code 与跨层连接验证，不复制整套解析矩阵。
 - CLI 输出格式入口统一放在 `tests/e2e/management.test.ts`；具体格式渲染逻辑放在 `src/output.test.ts`。
-- 不逐 command 抄录 columns、strategy、默认值做静态断言；manifest 一致性、全量 `validate` 与 column lint 统一负责声明检查。站点测试应调用行为；特有的 session/navigation contract 仍可保留。
+- 不逐 command 抄录 columns、strategy、默认值做静态断言；manifest 一致性、全量 `opencli adapter check` 与 column lint 统一负责声明检查。站点测试应调用行为；特有的 session/navigation contract 仍可保留。
 - 相同 test body 如果调用不同 command，并不自动构成重复。
 - 不添加“非零退出时只要有文字就通过”的 auth test：未知命令和程序崩溃也能满足这种断言。应检查具体错误类型、状态或输出内容。
 - 不为了验证 auth 自动执行创建、删除、发布或付费操作；使用隔离 fixture 验证这些分支。
