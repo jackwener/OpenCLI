@@ -22,12 +22,13 @@ import {
 import type { IPage } from './types.js';
 import * as crypto from 'node:crypto';
 import { executePipeline } from './pipeline/index.js';
-import { ArgumentError, CommandExecutionError, SessionBusyError, attachTraceReceipt, getErrorMessage } from './errors.js';
+import { ArgumentError, CommandExecutionError, SessionBusyError, TimeoutError, attachTraceReceipt, getErrorMessage } from './errors.js';
 import { shouldUseBrowserSession } from './capabilityRouting.js';
 import { getBrowserFactory, browserSession, runWithTimeout, DEFAULT_BROWSER_COMMAND_TIMEOUT, type BrowserWindowMode } from './runtime.js';
 import { profileRouteParams, resolveProfileSelection } from './browser/profile.js';
 import { SLOT_WAIT_DEFAULT_MS, MAX_SLOT_DELAY_MS, parseSlotPolicy, type SlotPolicy } from './site-slots.js';
-import { isUnknownOutcomeError, shouldPreservePage } from './browser/errors.js';
+import { browserCommandScope, withBrowserCommand } from './browser/command-scope.js';
+import { isUnknownOutcomeError, recoverProbe, shouldPreservePage } from './browser/errors.js';
 import { acquireSiteSlot, clearDaemonRunContext, generateRunId, releaseSiteSessionLease, setDaemonCommandTimeoutSeconds, setDaemonRunContext } from './browser/daemon-client.js';
 import { emitHook, type HookContext } from './hooks.js';
 import { log } from './logger.js';
@@ -148,7 +149,7 @@ function isDomainRootPreNav(preNavUrl: string, domain: string | undefined): bool
 async function shouldRunPreNav(cmd: CliCommand, page: IPage, siteSession: SiteSessionMode, preNavUrl: string): Promise<boolean> {
   if (siteSession !== 'persistent' || !cmd.domain) return true;
   if (!isDomainRootPreNav(preNavUrl, cmd.domain)) return true;
-  const currentUrl = await page.getCurrentUrl?.().catch(() => null);
+  const currentUrl = await page.getCurrentUrl?.().catch(recoverProbe);
   return !urlMatchesDomain(currentUrl, cmd.domain);
 }
 
@@ -171,20 +172,21 @@ async function preNavigate(page: IPage, url: string, observation: ObservationSes
   }
 }
 
-export async function executeCommand(
-  cmd: CliCommand,
-  rawKwargs: CommandArgs,
-  debug: boolean = false,
-  opts: {
-    prepared?: boolean;
-    profile?: string;
-    trace?: string;
-    keepTab?: string;
-    windowMode?: string;
-    siteSession?: string;
-    onTraceExport?: (trace: ObservationExportResult) => void;
-  } = {},
-): Promise<unknown> {
+interface ExecuteOptions {
+  prepared?: boolean;
+  profile?: string;
+  trace?: string;
+  keepTab?: string;
+  windowMode?: string;
+  siteSession?: string;
+  onTraceExport?: (trace: ObservationExportResult) => void;
+}
+
+export async function executeCommand(cmd: CliCommand, rawKwargs: CommandArgs, debug = false, opts: ExecuteOptions = {}): Promise<unknown> {
+  return withBrowserCommand(() => executeInScope(cmd, rawKwargs, debug, opts));
+}
+
+async function executeInScope(cmd: CliCommand, rawKwargs: CommandArgs, debug: boolean, opts: ExecuteOptions): Promise<unknown> {
   if ((cmd as InternalCliCommand)._lazy) cmd = await loadLazyCommand(cmd);
   // Resolve browser-only configuration before argument hooks or any browser
   // lifecycle setup. Non-browser commands must not be affected by browser
@@ -213,8 +215,7 @@ export async function executeCommand(
   const userTimeoutSec = readUserTimeoutSeconds(cmd, kwargs);
   // Propagate --timeout to the daemon transport so its per-command deadline
   // (and the derived extension/HTTP deadlines) honor the user's value instead
-  // of the default. Set unconditionally so a previous command's value never
-  // leaks into this one.
+  // of the default. The value belongs only to this invocation.
   setDaemonCommandTimeoutSeconds(userTimeoutSec);
   const traceMode = normalizeTraceMode(opts.trace);
 
@@ -296,11 +297,11 @@ export async function executeCommand(
               phase: 'start',
               data: { args: kwargs },
             });
-            await page.startNetworkCapture?.().catch(() => false);
           }
           let preservePage = false;
           let commandSettled = true;
           try {
+            if (observation) await page.startNetworkCapture?.().catch(recoverProbe);
             if (slotPolicy) await activateSlotTab(page);
             const url = resolvePreNav(cmd);
             if (url && await shouldRunPreNav(cmd, page, siteSession, url)) {
@@ -318,6 +319,7 @@ export async function executeCommand(
             const result = await runWithTimeout(commandRun, {
               timeout: browserTimeout,
               label: fullName(cmd),
+              ...(cmd.access === 'write' && { hint: 'The action may already have taken effect. Inspect the page before retrying.' }),
             });
             observation?.record({
               stream: 'action',
@@ -331,6 +333,10 @@ export async function executeCommand(
             return result;
           } catch (err) {
             adapterStillRunning = !commandSettled;
+            if (adapterStillRunning) {
+              browserCommandScope().expired = true;
+              if (err instanceof TimeoutError) Object.assign(err, { outcome: 'unknown' });
+            }
             preservePage = adapterStillRunning || err instanceof SessionBusyError || shouldPreservePage(err);
             if (err instanceof SessionBusyError) throw err;
             if (observation) {
@@ -347,7 +353,7 @@ export async function executeCommand(
                 ...(err instanceof CommandExecutionError && { code: err.code, hint: err.hint }),
               });
               if (traceMode === 'on' || traceMode === 'retain-on-failure') {
-                await collectObservationEvidence(observation, page).catch(() => {});
+                if (!preservePage) await collectObservationEvidence(observation, page).catch(() => {});
                 exportTraceArtifact(observation, 'failure', err, opts.onTraceExport);
               }
             }
@@ -360,24 +366,9 @@ export async function executeCommand(
         browserRunError = err;
         throw err;
       } finally {
-        // Clear the run identity whether the command succeeded or failed, then
-        // release the lease so a retry succeeds immediately. Best-effort: TTL
-        // reclaims it if the release is lost.
-        //
-        // Exceptions — cases where the session may still be driven, so an
-        // immediate explicit release would hand the lease to a challenger that
-        // then collides with the stale work (the very collision this lease
-        // prevents):
-        // - A CLI-layer timeout does not cancel the adapter promise, and the
-        //   process only exits when the event loop drains, so the adapter may
-        //   keep driving the tab for minutes. Keep the run identity bound: its
-        //   follow-up commands heartbeat the lease (challengers stay blocked
-        //   past the TTL), and cleanup runs when the adapter finally settles.
-        //   If the process dies first, the daemon TTL reclaims the lease.
-        // - An unknown-outcome failure (result-unknown / command-lost /
-        //   result-evicted, anywhere in the cause chain) means the browser-side
-        //   command may STILL be running against the persistent tab; there is
-        //   nothing to await client-side, so the TTL is the quiet period.
+        // Expiry blocks new work, but a request already in flight may still own
+        // the page. Wait for settlement before releasing. Unknown outcomes leave
+        // the lease to the daemon TTL, including late failures after a timeout.
         if (leaseRun) {
           if (adapterStillRunning && adapterRun) {
             const runId = leaseRun.runId;

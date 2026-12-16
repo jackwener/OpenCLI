@@ -644,6 +644,13 @@ describe('daemon-backed native input visibility', () => {
     expect(sendCommandMock.mock.calls.every(([action]) => action === 'exec')).toBe(true);
     expect(sendCommandMock.mock.calls.every(([, args]) => args.code.includes('document.visibilityState'))).toBe(true);
   });
+  it('keeps the lifetime signal when a visibility probe is interrupted', async () => {
+    const error = Object.assign(new Error('interrupted'), { code: 'cdp_timeout' });
+    sendCommandMock.mockRejectedValue(error);
+    await expect(new Page('input').nativeKeyPress('Enter')).rejects.toBe(error);
+    expect(sendCommandMock).toHaveBeenCalledTimes(1);
+  });
+
   it('does not dispatch input when the visibility probe fails', async () => {
     sendCommandMock.mockRejectedValue(new Error('Execution context unavailable'));
     const page = new Page('unavailable-session');
@@ -676,6 +683,33 @@ describe('bridge action fallback', () => {
     await expect(page.clickWithQuads('1')).rejects.toMatchObject({ code: 'stale_ref' });
     expect(cdp).not.toHaveBeenCalled();
   });
+
+  it('does not retarget a navigation from a typed unknown result containing stale identity text', async () => {
+    const error = Object.assign(new Error('Page not found: original — stale page identity'), { code: 'command_result_unknown' });
+    const page = new Page('test');
+    page.setActivePage('original');
+    sendCommandFullMock.mockReset().mockRejectedValue(error);
+    await expect(page.goto('https://example.org')).rejects.toBe(error);
+    expect(sendCommandFullMock).toHaveBeenCalledTimes(1);
+    expect(page.getActivePage()).toBe('original');
+  });
+
+  it.each(['DOM.enable', 'DOM.getDocument', 'DOM.getContentQuads', 'DOM.getBoxModel'])(
+    'stops quad click after an interrupted %s', async method => {
+      const page = new Page('test');
+      const error = Object.assign(new Error('interrupted'), { code: 'detached_mid_command' });
+      sendCommandMock.mockReset().mockResolvedValueOnce('visible')
+        .mockResolvedValueOnce({ ok: true, matches_n: 1, match_level: 'exact' })
+        .mockResolvedValue({ status: 'clicked' });
+      vi.spyOn(page, 'evaluateWithArgs').mockResolvedValue({ ok: true });
+      const cdp = vi.spyOn(page, 'cdp').mockImplementation(async op => {
+        if (method === op) throw error;
+        return { root: { nodeId: 1 }, nodeIds: [2] };
+      });
+      await expect(page.clickWithQuads('1')).rejects.toBe(error);
+      expect(cdp.mock.calls.at(-1)?.[0]).toBe(method);
+      expect(sendCommandMock).toHaveBeenCalledTimes(3);
+    });
 
   it('does not try a second geometry method after dispatching a quad click', async () => {
     const page = new Page('test-once');
@@ -788,5 +822,25 @@ describe('Page.locatorClick acknowledgement', () => {
     const click = vi.spyOn(page, 'click').mockResolvedValue({ matches_n: 1, match_level: 'exact', click_method: 'js' });
     await expect(page.locatorClick({ css: '#submit' })).resolves.toMatchObject({ click_method: 'js' });
     expect(click).toHaveBeenCalledExactlyOnceWith('#submit');
+  });
+});
+
+describe('input and page continuity', () => {
+  it.each([null, { count: 1 }, { count: '2' }])('requires acknowledgement for every requested file (%#)', async ack => {
+    sendCommandMock.mockReset().mockResolvedValue(ack);
+    await expect(new Page('work').setFileInput(['one.png', 'two.png'])).rejects.toMatchObject({ code: 'command_result_unknown' });
+    expect(sendCommandMock).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([undefined, { inserted: 'false' }])('rejects a missing or malformed insertion acknowledgement (%#)', async ack => {
+    sendCommandMock.mockReset().mockResolvedValue(ack);
+    await expect(new Page('work').insertText('example')).rejects.toMatchObject({ code: 'command_result_unknown' });
+    expect(sendCommandMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('stops probing a tab that no longer belongs to the session', async () => {
+    const lost = Object.assign(new Error('wrong page'), { code: 'bind_identity_mismatch' });
+    sendCommandMock.mockReset().mockRejectedValue(lost);
+    await expect(new Page('work').getCurrentUrl()).rejects.toBe(lost);
   });
 });

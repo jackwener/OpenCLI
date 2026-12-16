@@ -573,7 +573,7 @@ describe('background tab isolation', () => {
 
     it('keeps the original CDP error when file access is on', async () => {
       const { result, setFileInputFiles } = await upload(async () => true, new Error('{"code":-32000,"message":"Not allowed"}'));
-      expect(setFileInputFiles).toHaveBeenCalledWith(1, ['/tmp/a.mp4'], undefined);
+      expect(setFileInputFiles).toHaveBeenCalledWith(1, ['/tmp/a.mp4'], undefined, undefined);
       expect(result).toMatchObject({ ok: false, error: '{"code":-32000,"message":"Not allowed"}' });
       expect(result).not.toHaveProperty('errorHint');
     });
@@ -2881,6 +2881,75 @@ describe('background tab isolation', () => {
     expect(result.errorCode).toBe('bind_identity_mismatch');
   });
 
+  it.each([
+    ['expired locator', 'command_expired', []],
+    ['changed origin', 'bind_identity_mismatch', []],
+    ['covered after hover', 'target_navigated', ['mouseMoved']],
+    ['expired after click', 'command_result_unknown', ['mouseMoved', 'mousePressed', 'mouseReleased']],
+    ['detached on release', 'command_result_unknown', ['mouseMoved', 'mousePressed', 'mouseReleased']],
+    ['unknown operation', 'invalid_interaction', []],
+  ] as const)('stops an interrupted gesture (%s)', async (scenario, errorCode, expected) => {
+    vi.useFakeTimers();
+    const { chrome, tabs } = createChromeMock();
+    vi.stubGlobal('chrome', chrome);
+    const mouse: string[] = [];
+    const deadlineAt = Date.now() + 5_000;
+    chrome.debugger.sendCommand.mockImplementation(async (target: any, method: string, params?: any) => {
+      if (method === 'Runtime.evaluate' && params?.expression.includes('nativeRole')) {
+        if (scenario === 'expired locator') vi.setSystemTime(deadlineAt + 1);
+        if (scenario === 'changed origin') tabs.find(tab => tab.id === target.tabId)!.url = 'https://other.example/';
+        return { result: { value: { matches_n: 1, match_level: 'exact', rect: { x: 12, y: 34, w: 40, h: 10 }, visibilityState: 'visible' } } };
+      }
+      if (scenario === 'covered after hover' && mouse.length && method === 'Runtime.evaluate') {
+        return { result: { value: false } };
+      }
+      if (method === 'Input.dispatchMouseEvent') {
+        mouse.push(params.type);
+        if (params.type === 'mouseReleased') {
+          if (scenario === 'expired after click') vi.setSystemTime(deadlineAt + 1);
+          if (scenario === 'detached on release') throw new Error('Debugger is not attached to the tab');
+        }
+      }
+      return { result: { value: true } };
+    });
+    const { __test__: bridge } = await import('./background');
+    await bridge.handleBind({ id: 'bind', action: 'bind', session: 'default' }, browserKey('default'));
+    const result = await bridge.handleCommand({
+      id: 'click', action: 'interact', op: scenario === 'unknown operation' ? 'select' : 'dblclick',
+      deadlineAt, session: 'default', surface: 'browser', locator: { role: 'button', name: 'Save' },
+    });
+    expect(result).toMatchObject({ ok: false, errorCode });
+    expect(mouse).toEqual(expected);
+  });
+
+  it.each(['insert-text', 'set-file-input'] as const)('does not dispatch %s after attachment uses the budget', async action => {
+    vi.useFakeTimers();
+    const { chrome } = createChromeMock();
+    vi.stubGlobal('chrome', chrome);
+    const { __test__: bridge } = await import('./background');
+    await bridge.handleBind({ id: 'bind', action: 'bind', session: 'default' }, browserKey('default'));
+    const deadlineAt = Date.now() + 1_000;
+    chrome.debugger.sendCommand.mockResolvedValue({});
+    chrome.debugger.attach.mockImplementation(async () => { vi.setSystemTime(deadlineAt + 1); });
+    const result = await bridge.handleCommand({
+      id: 'input', action, text: 'sample', files: ['/tmp/example.png'], session: 'default', deadlineAt, surface: 'browser',
+    });
+    expect(result, JSON.stringify(result)).toMatchObject({ ok: false, errorCode: 'command_expired' });
+    expect(chrome.debugger.sendCommand.mock.calls.map(call => call[1])).not.toContain('Input.insertText');
+    expect(chrome.debugger.sendCommand.mock.calls.map(call => call[1])).not.toContain('Page.setInterceptFileChooserDialog');
+  });
+
+  it('keeps a lost page receipt after execution out of the pre-dispatch retry path', async () => {
+    const { chrome } = createChromeMock();
+    vi.stubGlobal('chrome', chrome);
+    chrome.debugger.sendCommand.mockResolvedValue({ result: { value: 1 } });
+    const { __test__: bridge } = await import('./background');
+    await bridge.handleBind({ id: 'bind', action: 'bind', session: 'default' }, browserKey('default'));
+    vi.spyOn(await import('./identity'), 'resolveTargetId').mockRejectedValueOnce(new Error('No tab with id: 2'));
+    const result = await bridge.handleCommand({ id: 'save', action: 'exec', session: 'default', code: 'save()' });
+    expect(result).toMatchObject({ ok: false, errorCode: 'command_result_unknown' });
+  });
+
   it('interact waits for a locator then clicks via CDP mouse events', async () => {
     const { chrome } = createChromeMock();
     vi.stubGlobal('chrome', chrome);
@@ -2889,7 +2958,7 @@ describe('background tab isolation', () => {
       if (method === 'Runtime.evaluate' && expression.includes('nativeRole')) {
         return { result: { value: { matches_n: 1, match_level: 'exact', rect: { x: 12, y: 34, w: 40, h: 10 }, visibilityState: 'visible' } } };
       }
-      if (method === 'Runtime.evaluate') return { result: { value: 1 } };
+      if (method === 'Runtime.evaluate') return { result: { value: true } };
       return {};
     });
     const mod = await import('./background');

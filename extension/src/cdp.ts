@@ -363,16 +363,21 @@ export async function setFileInputFiles(
   tabId: number,
   files: string[],
   selector?: string,
+  timeoutMs: number = CDP_COMMAND_TIMEOUT_MS,
 ): Promise<void> {
+  const expiresAt = Date.now() + timeoutMs;
   await ensureAttached(tabId);
 
+  const send = async (method: string, params?: Record<string, unknown>) =>
+    sendDebuggerCommand({ tabId }, method, params, remainingBudget(expiresAt));
+
   // Enable DOM + Page domains. Page is needed for file-chooser interception.
-  await sendDebuggerCommand({ tabId }, 'DOM.enable');
-  await sendDebuggerCommand({ tabId }, 'Page.enable');
+  await send('DOM.enable');
+  await send('Page.enable');
 
   // Find the file input element (used to trigger the chooser).
   const query = selector || 'input[type="file"]';
-  const found = await sendDebuggerCommand({ tabId }, 'Runtime.evaluate', {
+  const found = await send('Runtime.evaluate', {
     expression: `!!document.querySelector(${JSON.stringify(query)})`,
     returnByValue: true,
   }) as { result?: { value?: boolean } };
@@ -385,13 +390,15 @@ export async function setFileInputFiles(
   // allowed"). The only accepted path is file-chooser interception: enable it,
   // programmatically open the chooser, and use the backendNodeId that the
   // intercepted Page.fileChooserOpened event hands back. See issue #2108.
-  await sendDebuggerCommand({ tabId }, 'Page.setInterceptFileChooserDialog', { enabled: true });
+  await send('Page.setInterceptFileChooserDialog', { enabled: true });
   try {
     const backendNodeId = await new Promise<number>((resolve, reject) => {
+      const budget = remainingBudget(expiresAt);
       const timer = setTimeout(() => {
         cleanup();
-        reject(new Error('Page.fileChooserOpened not received within 5s — the input may not have opened a file chooser'));
-      }, 5000);
+        reject(budget <= 5_000 ? new CommandFailure('command_expired', 'File selection expired before dispatch.')
+          : new Error('Page.fileChooserOpened not received within 5s — the input may not have opened a file chooser'));
+      }, Math.min(5_000, budget));
       const listener = (source: chrome.debugger.Debuggee, method: string, params: unknown) => {
         if (source.tabId !== tabId || method !== 'Page.fileChooserOpened') return;
         // This is our chooser event — settle now either way, so a malformed
@@ -409,7 +416,7 @@ export async function setFileInputFiles(
       // Open the chooser programmatically — interception suppresses the native
       // dialog and fires Page.fileChooserOpened instead. Chrome requires user
       // activation even for visible inputs; hidden inputs need no style changes.
-      void sendDebuggerCommand({ tabId }, 'Runtime.evaluate', {
+      void send('Runtime.evaluate', {
         expression: `document.querySelector(${JSON.stringify(query)}).click()`,
         userGesture: true,
       }).catch((err) => {
@@ -419,7 +426,7 @@ export async function setFileInputFiles(
     });
 
     // backendNodeId from the intercepted chooser IS accepted by Chrome.
-    await sendDebuggerCommand({ tabId }, 'DOM.setFileInputFiles', {
+    await send('DOM.setFileInputFiles', {
       files,
       backendNodeId,
     });
@@ -625,9 +632,11 @@ export async function sendCommandInFrameTarget(
 export async function insertText(
   tabId: number,
   text: string,
+  timeoutMs: number = CDP_COMMAND_TIMEOUT_MS,
 ): Promise<void> {
+  const expiresAt = Date.now() + timeoutMs;
   await ensureAttached(tabId);
-  await sendDebuggerCommand({ tabId }, 'Input.insertText', { text });
+  await sendDebuggerCommand({ tabId }, 'Input.insertText', { text }, remainingBudget(expiresAt));
 }
 
 export function registerFrameTracking(): void {

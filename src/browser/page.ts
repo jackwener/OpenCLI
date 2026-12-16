@@ -18,12 +18,18 @@ import { generateStealthJs } from './stealth.js';
 import { waitForDomStableJs } from './dom-helpers.js';
 import { CDPBasePage, runResolve, unconfirmedInput } from './base-page.js';
 import { CHECK_CLICK_TARGET_JS } from './target-resolver.js';
-import { classifyBrowserError } from './errors.js';
+import { classifyBrowserError, recoverProbe } from './errors.js';
 import { CommandExecutionError } from '../errors.js';
 import { log } from '../logger.js';
 
+// Message matching is for old extensions that did not return an error code.
+function legacyErrorMessage(err: unknown): string {
+  if (err && typeof err === 'object' && 'code' in err && err.code != null) return '';
+  return err instanceof Error ? err.message : String(err);
+}
+
 function isUnsupportedNetworkCaptureError(err: unknown): boolean {
-  const message = err instanceof Error ? err.message : String(err);
+  const message = legacyErrorMessage(err);
   const normalized = message.toLowerCase();
   return (normalized.includes('unknown action') && normalized.includes('network-capture'))
     || (normalized.includes('network capture') && normalized.includes('not supported'));
@@ -35,8 +41,8 @@ function isUnsupportedNetworkCaptureError(err: unknown): boolean {
 // Detect that signature so goto() can drop the stale id and let resolveTab fall back
 // to the session lease (or create a fresh tab).
 function isStalePageIdentityError(err: unknown): boolean {
-  const message = err instanceof Error ? err.message : String(err);
-  return message.includes('stale page identity') || /^Page not found:\s*\S+\s*$/.test(message);
+  const message = legacyErrorMessage(err);
+  return /^Page not found:\s*\S+(?: — stale page identity)?\s*$/.test(message);
 }
 
 /**
@@ -151,8 +157,8 @@ export class Page extends CDPBasePage {
           code: generateStealthJs(),
           ...this._cmdOpts(),
         });
-      } catch {
-        // Non-fatal: stealth is best-effort
+      } catch (err) {
+        recoverProbe(err);
       }
     }
   }
@@ -238,7 +244,7 @@ export class Page extends CDPBasePage {
         ...this._sessionOpts(),
       });
     } catch (err) {
-      if (options?.fresh && err instanceof Error && /Unknown tabs op:\s*new-fresh/i.test(err.message)) {
+      if (options?.fresh && /^Unknown tabs op:\s*new-fresh$/i.test(legacyErrorMessage(err))) {
         throw new CommandExecutionError(
           'Browser Bridge extension does not support --fresh tabs.',
           'Update or reload the Browser Bridge extension, then retry.',
@@ -345,9 +351,7 @@ export class Page extends CDPBasePage {
       selector,
       ...this._cmdOpts(),
     }) as { count?: number };
-    if (!result?.count) {
-      throw new Error('setFileInput returned no count — command may not be supported by the extension');
-    }
+    if (!files.length || result?.count !== files.length) throw unconfirmedInput('file selection');
   }
 
   async insertText(text: string): Promise<void> {
@@ -355,9 +359,7 @@ export class Page extends CDPBasePage {
       text,
       ...this._cmdOpts(),
     }) as { inserted?: boolean };
-    if (!result?.inserted) {
-      throw new Error('insertText returned no inserted flag — command may not be supported by the extension');
-    }
+    if (result?.inserted !== true) throw unconfirmedInput('text insertion');
   }
 
   async frames(): Promise<Array<{ index: number; frameId: string; url: string; name: string }>> {
@@ -447,7 +449,7 @@ export class Page extends CDPBasePage {
       ${CHECK_CLICK_TARGET_JS}
       el.scrollIntoView({ behavior: 'instant', block: 'center' });
     })()`);
-    const point = await this.elementCenter().catch(() => null);
+    const point = await this.elementCenter().catch(recoverProbe);
     if (point && await this.tryNativeClick(point.x, point.y)) return;
     await this.clickResolvedElement(true);
   }
@@ -455,7 +457,7 @@ export class Page extends CDPBasePage {
   private async elementCenter(): Promise<{ x: number; y: number } | null> {
     const nodeId = await this.resolvedNodeId();
     if (!nodeId) return null;
-    const quads = await this.cdp('DOM.getContentQuads', { nodeId }).catch(() => null) as { quads?: unknown[] } | null;
+    const quads = await this.cdp('DOM.getContentQuads', { nodeId }).catch(recoverProbe) as { quads?: unknown[] } | null;
     const center = this.quadCenter(quads?.quads?.[0]);
     if (center) return center;
     const box = await this.cdp('DOM.getBoxModel', { nodeId }) as { model?: { content?: unknown[] } };

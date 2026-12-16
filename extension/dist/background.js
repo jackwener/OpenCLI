@@ -365,25 +365,28 @@ async function screenshot(tabId, options = {}) {
     }
   }
 }
-async function setFileInputFiles(tabId, files, selector) {
+async function setFileInputFiles(tabId, files, selector, timeoutMs = CDP_COMMAND_TIMEOUT_MS) {
+  const expiresAt = Date.now() + timeoutMs;
   await ensureAttached(tabId);
-  await sendDebuggerCommand({ tabId }, "DOM.enable");
-  await sendDebuggerCommand({ tabId }, "Page.enable");
+  const send = async (method, params) => sendDebuggerCommand({ tabId }, method, params, remainingBudget(expiresAt));
+  await send("DOM.enable");
+  await send("Page.enable");
   const query = selector || 'input[type="file"]';
-  const found = await sendDebuggerCommand({ tabId }, "Runtime.evaluate", {
+  const found = await send("Runtime.evaluate", {
     expression: `!!document.querySelector(${JSON.stringify(query)})`,
     returnByValue: true
   });
   if (!found.result?.value) {
     throw new Error(`No element found matching selector: ${query}`);
   }
-  await sendDebuggerCommand({ tabId }, "Page.setInterceptFileChooserDialog", { enabled: true });
+  await send("Page.setInterceptFileChooserDialog", { enabled: true });
   try {
     const backendNodeId = await new Promise((resolve, reject) => {
+      const budget = remainingBudget(expiresAt);
       const timer = setTimeout(() => {
         cleanup();
-        reject(new Error("Page.fileChooserOpened not received within 5s — the input may not have opened a file chooser"));
-      }, 5e3);
+        reject(budget <= 5e3 ? new CommandFailure("command_expired", "File selection expired before dispatch.") : new Error("Page.fileChooserOpened not received within 5s — the input may not have opened a file chooser"));
+      }, Math.min(5e3, budget));
       const listener = (source, method, params) => {
         if (source.tabId !== tabId || method !== "Page.fileChooserOpened") return;
         cleanup();
@@ -396,7 +399,7 @@ async function setFileInputFiles(tabId, files, selector) {
         chrome.debugger.onEvent.removeListener(listener);
       };
       chrome.debugger.onEvent.addListener(listener);
-      void sendDebuggerCommand({ tabId }, "Runtime.evaluate", {
+      void send("Runtime.evaluate", {
         expression: `document.querySelector(${JSON.stringify(query)}).click()`,
         userGesture: true
       }).catch((err) => {
@@ -404,7 +407,7 @@ async function setFileInputFiles(tabId, files, selector) {
         reject(err instanceof Error ? err : new Error(String(err)));
       });
     });
-    await sendDebuggerCommand({ tabId }, "DOM.setFileInputFiles", {
+    await send("DOM.setFileInputFiles", {
       files,
       backendNodeId
     });
@@ -572,9 +575,10 @@ async function sendCommandInFrameTarget(tabId, frameId, method, params = {}, agg
   const target = { targetId };
   return sendDebuggerCommand(target, method, params, remainingBudget(expiresAt));
 }
-async function insertText(tabId, text) {
+async function insertText(tabId, text, timeoutMs = CDP_COMMAND_TIMEOUT_MS) {
+  const expiresAt = Date.now() + timeoutMs;
   await ensureAttached(tabId);
-  await sendDebuggerCommand({ tabId }, "Input.insertText", { text });
+  await sendDebuggerCommand({ tabId }, "Input.insertText", { text }, remainingBudget(expiresAt));
 }
 function registerFrameTracking() {
   registerFrameTargetCleanup();
@@ -1138,6 +1142,17 @@ function locatorWaitExpression(locator, timeoutMs, forClick = true) {
       };
     })()
   `;
+}
+function locatorConfirmExpression(x, y, click) {
+  return `(() => {
+    const el = window.__resolved;
+    if (!el?.isConnected || el.closest(':disabled, [aria-disabled="true"], [inert]')) return false;
+    if (!el.contains(document.elementFromPoint(${x}, ${y}))) return false;
+    if (!${click}) return document.visibilityState === 'visible';
+    if (typeof el.click !== 'function') return false;
+    el.click();
+    return true;
+  })()`;
 }
 function cursorOverlayExpression(x, y) {
   return `
@@ -2280,8 +2295,15 @@ async function resolveTab(tabId, leaseKey, initialUrl, cmd) {
   return createOwnedTabLease(leaseKey, initialUrl, existingSession, cmd);
 }
 async function pageScopedResult(id, tabId, data) {
-  const page = await resolveTargetId(tabId);
-  return { id, ok: true, data, page };
+  try {
+    return { id, ok: true, data, page: await resolveTargetId(tabId) };
+  } catch {
+    throw new CommandFailure(
+      "command_result_unknown",
+      "The page identity was lost after dispatch.",
+      "Verify the action in Chrome before retrying."
+    );
+  }
 }
 async function resolveTabId(tabId, leaseKey, initialUrl, cmd) {
   const resolved = await resolveTab(tabId, leaseKey, initialUrl, cmd);
@@ -2813,7 +2835,7 @@ async function handleSetFileInput(cmd, leaseKey) {
   }
   const tabId = await resolvePageTabId(cmd, leaseKey);
   try {
-    await setFileInputFiles(tabId, cmd.files, cmd.selector);
+    await setFileInputFiles(tabId, cmd.files, cmd.selector, commandBudgetMs(cmd));
     return pageScopedResult(cmd.id, tabId, { count: cmd.files.length });
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
@@ -2836,7 +2858,7 @@ async function handleInsertText(cmd, leaseKey) {
   }
   const tabId = await resolvePageTabId(cmd, leaseKey);
   try {
-    await insertText(tabId, cmd.text);
+    await insertText(tabId, cmd.text, commandBudgetMs(cmd));
     return pageScopedResult(cmd.id, tabId, { inserted: true });
   } catch (err) {
     return errorResult(cmd.id, err);
@@ -3045,13 +3067,19 @@ async function handleInteract(cmd, leaseKey) {
   if (!locator || !locator.css && !locator.role && !locator.name && !locator.label && !locator.text && !locator.testid) {
     return { id: cmd.id, ok: false, error: "interact requires locator.css or a semantic locator field" };
   }
+  const op = cmd.op ?? "click";
+  if (op !== "click" && op !== "dblclick" && op !== "hover" && op !== "resolve") {
+    throw new CommandFailure("invalid_interaction", "Expected click, dblclick, hover or resolve.");
+  }
   const tabId = await resolvePageTabId(cmd, leaseKey);
+  const lease = automationSessions.get(leaseKey);
   const cdpBudgetMs = commandBudgetMs(cmd);
   const requestedTimeoutMs = typeof cmd.timeoutMs === "number" && cmd.timeoutMs > 0 ? cmd.timeoutMs : 8e3;
   const timeoutMs = cdpBudgetMs !== void 0 ? Math.min(requestedTimeoutMs, cdpBudgetMs) : requestedTimeoutMs;
-  const waitExpr = locatorWaitExpression(locator, timeoutMs, cmd.op !== "resolve" && cmd.op !== "hover");
+  const waitExpr = locatorWaitExpression(locator, timeoutMs, op === "click" || op === "dblclick");
   const aggressive = getSurfaceFromKey(leaseKey) === "browser";
-  const waited = await evaluateAsync(tabId, waitExpr, aggressive, timeoutMs + 2e3);
+  const waitBudget = Math.min(cdpBudgetMs ?? Infinity, timeoutMs + 2e3);
+  const waited = await evaluateAsync(tabId, waitExpr, aggressive, waitBudget);
   if (waited?.error) {
     return {
       id: cmd.id,
@@ -3065,7 +3093,6 @@ async function handleInteract(cmd, leaseKey) {
   if (waited?.matches_n !== 1 || waited.match_level !== "exact" || !rect || !Number.isFinite(rect.x) || !Number.isFinite(rect.y) || !(rect.w > 0) || !(rect.h > 0)) {
     return { id: cmd.id, ok: false, error: "Locator resolved without a clickable rect", errorCode: "locator_timeout" };
   }
-  const op = cmd.op === "hover" || cmd.op === "dblclick" || cmd.op === "resolve" ? cmd.op : "click";
   if (op === "resolve") {
     return pageScopedResult(cmd.id, tabId, {
       matches_n: 1,
@@ -3074,24 +3101,40 @@ async function handleInteract(cmd, leaseKey) {
       tag: waited.tag
     });
   }
-  const isVisibleDocument = waited.visibilityState === "visible";
-  if (!isVisibleDocument) {
-    if (!aggressive && op === "click") {
-      const clicked = await evaluateAsync(
-        tabId,
-        `(() => { const el = window.__resolved; if (!el?.isConnected || typeof el.click !== "function" || el.closest(':disabled, [aria-disabled="true"], [inert]')) return false; el.click(); return true; })()`,
-        false,
-        2e3
-      );
-      if (clicked === true) {
-        return pageScopedResult(cmd.id, tabId, {
-          clicked: true,
-          matches_n: 1,
-          match_level: waited.match_level,
-          click_method: "js",
-          rect
-        });
-      }
+  const tab = await chrome.tabs.get(tabId);
+  if (!lease || automationSessions.get(leaseKey) !== lease || tab.pendingUrl) {
+    throw new CommandFailure("target_navigated", "The locator page changed while waiting.");
+  }
+  assertBoundTabIdentity(leaseKey, lease, tab);
+  const target = { tabId };
+  const interrupted = () => new CommandFailure(
+    "command_result_unknown",
+    "The browser did not confirm the complete gesture.",
+    "Inspect the page before retrying."
+  );
+  const checkPoint = async (click) => {
+    const result = await sendDebuggerCommand(
+      target,
+      "Runtime.evaluate",
+      {
+        expression: locatorConfirmExpression(rect.x, rect.y, click),
+        returnByValue: true
+      },
+      commandBudgetMs(cmd)
+    );
+    if (click && (result.exceptionDetails || typeof result.result?.value !== "boolean")) throw interrupted();
+    return result.result?.value === true;
+  };
+  commandBudgetMs(cmd);
+  if (waited.visibilityState !== "visible") {
+    if (!aggressive && op === "click" && await checkPoint(true)) {
+      return pageScopedResult(cmd.id, tabId, {
+        clicked: true,
+        matches_n: 1,
+        match_level: waited.match_level,
+        click_method: "js",
+        rect
+      });
     }
     return {
       id: cmd.id,
@@ -3102,27 +3145,36 @@ async function handleInteract(cmd, leaseKey) {
     };
   }
   if (cmd.windowMode === "foreground") {
-    await evaluateAsync(tabId, cursorOverlayExpression(rect.x, rect.y), aggressive, 2e3).catch(() => void 0);
+    await sendDebuggerCommand(
+      target,
+      "Runtime.evaluate",
+      { expression: cursorOverlayExpression(rect.x, rect.y) },
+      Math.min(commandBudgetMs(cmd) ?? Infinity, 2e3)
+    );
   }
-  await ensureAttached(tabId, aggressive);
-  const target = { tabId };
-  await sendDebuggerCommand(target, "Input.dispatchMouseEvent", { type: "mouseMoved", x: rect.x, y: rect.y });
-  if (op === "hover") {
-    return pageScopedResult(cmd.id, tabId, {
-      hovered: true,
-      matches_n: 1,
-      match_level: waited.match_level,
-      click_method: "cdp",
-      rect
-    });
-  }
-  const clicks = op === "dblclick" ? 2 : 1;
-  for (let n = 1; n <= clicks; n++) {
-    await sendDebuggerCommand(target, "Input.dispatchMouseEvent", { type: "mousePressed", x: rect.x, y: rect.y, button: "left", clickCount: n });
-    await sendDebuggerCommand(target, "Input.dispatchMouseEvent", { type: "mouseReleased", x: rect.x, y: rect.y, button: "left", clickCount: n });
+  const mouse = (type, clickCount) => sendDebuggerCommand(target, "Input.dispatchMouseEvent", {
+    type,
+    x: rect.x,
+    y: rect.y,
+    ...clickCount && { button: "left", clickCount }
+  }, commandBudgetMs(cmd));
+  await mouse("mouseMoved");
+  const clicks = op === "hover" ? 0 : op === "dblclick" ? 2 : 1;
+  let pressed = false;
+  try {
+    for (let n = 1; n <= clicks; n++) {
+      if (!await checkPoint(false)) throw new CommandFailure("target_navigated", "The click target changed after hover.");
+      const press = mouse("mousePressed", n);
+      pressed = true;
+      await press;
+      await mouse("mouseReleased", n);
+    }
+  } catch (err) {
+    if (pressed) throw interrupted();
+    throw err;
   }
   return pageScopedResult(cmd.id, tabId, {
-    clicked: true,
+    ...op === "hover" ? { hovered: true } : { clicked: true },
     matches_n: 1,
     match_level: waited.match_level,
     click_method: "cdp",
