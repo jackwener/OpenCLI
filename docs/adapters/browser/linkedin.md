@@ -164,6 +164,15 @@ Returns `rank`, `title`, `date_range`, `associated_with`, `description`, `skills
 
 `connect` and `safe-send` are write commands but dry-run by default. They only click LinkedIn write actions when `--send` is explicitly passed. `connect` requires an exact `https://www.linkedin.com/in/<profile>/` URL and verifies the landed profile plus visible name before sending. `safe-send` requires an exact `https://www.linkedin.com/messaging/thread/<id>/` URL and verifies the landed thread, visible recipient name, composer presence, and optional latest-message guard before filling or sending.
 
+`safe-send` requires one empty editor with a visible Send button in the
+verified thread. If LinkedIn shows “Press Enter to Send”, switch to “Click
+Send” in the composer options. A missing or ambiguous button stops even a
+dry run. The latest-text guard checks only the last message. Multiline text
+keeps its line breaks. The command rechecks the thread and draft at the
+click and checks for a new matching outgoing message and a cleared editor.
+An unrecognized sender cannot confirm delivery. After
+`command_result_unknown` inspect the thread before trying again.
+
 `thread-snapshot` opens an exact messaging thread URL, validates `--max-scrolls` before navigation, scrolls for available history, and returns a JSON snapshot suitable for caller-side recipient safety checks.
 
 ### Sales Navigator commands

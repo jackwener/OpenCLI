@@ -21421,7 +21421,7 @@
     "type": "js",
     "modulePath": "linkedin/safe-send.js",
     "sourceFile": "linkedin/safe-send.js",
-    "navigateBefore": true
+    "navigateBefore": false
   },
   {
     "site": "linkedin",
