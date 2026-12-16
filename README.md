@@ -308,11 +308,13 @@ opencli xiaoyuzhou transcript 69dd0c98e2c8be31551f6a33 --output ./xiaoyuzhou-tra
 
 ## Output Formats
 
-All built-in commands support `--format` / `-f` with `json` (default), `table`, `yaml`, `md`, and `csv`.
+Adapter commands support `--format` / `-f` with `json` (default), `table`, `plain`, `yaml`, `md`, `csv`, and `jsonl` (one JSON value per line). `list --catalog` accepts `json`, `jsonl` and `yaml`.
 
 ```bash
 opencli bilibili hot -f json    # Pipe to jq or LLMs
 opencli bilibili hot -f csv     # Spreadsheet-friendly
+opencli bilibili hot -f jsonl   # One result per line
+opencli list --catalog -f jsonl # One command per line
 opencli bilibili hot -v         # Verbose: show pipeline debug steps
 ```
 

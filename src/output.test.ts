@@ -49,6 +49,19 @@ describe('output TTY detection', () => {
     expect(JSON.parse(out)).toEqual({ok:true,data:[{ name: 'alice', note: 'line 1\nline 2' }]});
   });
 
+  it('emits one JSONL record per row without dropping fields or adding a footer', () => {
+    const rows = [{ name: 'alice', note: 'line 1\nline 2' }, { name: 'bob', detail: { active: true } }];
+    render(rows, { fmt: 'jsonl', columns: ['name'], title: 'ignored', elapsed: 0 });
+    expect(logSpy.mock.calls).toEqual(rows.map(row => [JSON.stringify(row)]));
+  });
+
+  it('emits a single object as one record and no records for an empty result', () => {
+    render({ status: 'ready' }, { fmt: 'jsonl' });
+    render([], { fmt: 'jsonl' });
+    render(null, { fmt: 'jsonl' });
+    expect(logSpy.mock.calls).toEqual([['{"status":"ready"}']]);
+  });
+
   it('shows elapsed time when elapsed is 0', () => {
     Object.defineProperty(process.stdout, 'isTTY', { value: true, writable: true });
     render([{ name: 'alice' }], { fmt: 'table', columns: ['name'], elapsed: 0 });

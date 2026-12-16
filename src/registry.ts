@@ -1,8 +1,8 @@
 /**
  * Core registry: Strategy enum, Arg/CliCommand interfaces, cli() registration.
  */
-
 import { AsyncLocalStorage } from 'node:async_hooks';
+import type { OutputFormat } from './output-format.js';
 import type { IPage } from './types.js';
 
 export enum Strategy {
@@ -76,7 +76,7 @@ interface BaseCliCommand {
   /** Default browser window mode for commands whose UX requires visibility. */
   defaultWindowMode?: 'foreground' | 'background';
   /** Override the default CLI output format when the user does not pass -f/--format. */
-  defaultFormat?: 'table' | 'plain' | 'json' | 'yaml' | 'yml' | 'md' | 'markdown' | 'csv';
+  defaultFormat?: OutputFormat;
   /** Optional auth-status metadata attached by shared auth adapters. */
   authStatus?: AuthStatusMetadata;
 }

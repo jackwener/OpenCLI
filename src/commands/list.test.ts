@@ -1,5 +1,5 @@
 import { Command } from 'commander';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ArgumentError } from '../errors.js';
 import { registerListCommand, serializeAdapterCatalog } from './list.js';
 import {
@@ -224,13 +224,27 @@ describe('registerCommand alias/canonical collision handling', () => {
 });
 
 describe('list --catalog argument validation', () => {
-  it('rejects --limit / --offset and tabular formats with ArgumentError when --catalog is set', async () => {
-    const build = () => {
-      const program = new Command().exitOverride();
-      registerListCommand(program);
-      return program;
-    };
+  function build() {
+    const program = new Command().exitOverride();
+    registerListCommand(program);
+    return program;
+  }
 
+  it('emits a catalog entry without the success envelope in JSON Lines mode', async () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const registry = getRegistry();
+    try {
+      registerCommand({ site: 'example-jsonl', name: 'one', description: 'One', access: 'read', browser: false, args: [] });
+      await build().parseAsync(['node', 'opencli', 'list', '--catalog', '--site', 'example-jsonl', '-f', 'jsonl']);
+      expect(log).toHaveBeenCalledTimes(1);
+      expect(JSON.parse(log.mock.calls[0][0])).toMatchObject({ site: 'example-jsonl', name: 'one' });
+    } finally {
+      log.mockRestore();
+      registry.delete('example-jsonl/one');
+    }
+  });
+
+  it('rejects pagination and tabular formats for the full catalog', async () => {
     await expect(
       build().parseAsync(['node', 'opencli', 'list', '--catalog', '--limit', '5']),
     ).rejects.toThrow(ArgumentError);

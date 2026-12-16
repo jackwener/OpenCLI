@@ -1,5 +1,5 @@
 /**
- * Output formatting: table, JSON, Markdown, CSV, YAML.
+ * Output formatting: table, JSON, JSON Lines, Markdown, CSV, YAML.
  */
 
 import { emitResult } from './command-output.js';
@@ -32,11 +32,19 @@ export function render(data: unknown, opts: RenderOptions = {}): void {
   const fmt = normalizeOutputFormat(opts.fmt ?? 'json');
   if (fmt === 'json') { emitResult(data); return; }
   switch (fmt) {
+    case 'jsonl': renderJsonLines(data); break;
     case 'plain': renderPlain(data); break;
-    case 'md': case 'markdown': renderMarkdown(data, opts); break;
+    case 'md': renderMarkdown(data, opts); break;
     case 'csv': renderCsv(data, opts); break;
-    case 'yaml': case 'yml': renderYaml(data); break;
+    case 'yaml': renderYaml(data); break;
     default: renderTable(data, opts); break;
+  }
+}
+
+function renderJsonLines(data: unknown): void {
+  if (data == null) return;
+  for (const row of Array.isArray(data) ? data : [data]) {
+    console.log(JSON.stringify(row) ?? 'null');
   }
 }
 

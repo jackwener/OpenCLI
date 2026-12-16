@@ -47,10 +47,13 @@ opencli zhihu hot -f json                 # JSON 输出
 ```bash
 opencli bilibili hot -f table   # 默认：终端表格
 opencli bilibili hot -f json    # JSON
+opencli bilibili hot -f jsonl   # 每行一条 JSON 记录
 opencli bilibili hot -f yaml    # YAML
 opencli bilibili hot -f md      # Markdown
 opencli bilibili hot -f csv     # CSV
 ```
+
+使用 `-f jsonl` 可以逐行处理结果，无需解析外层 JSON 对象。空列表不输出任何行。失败时标准输出保留 JSON 错误包络，退出码非零。
 
 ## 终端自动补全
 
