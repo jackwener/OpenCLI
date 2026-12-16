@@ -65,13 +65,13 @@ describe('chatgpt send to an existing conversation', () => {
 
         const result = sendCommand.func(f.page, { prompt, conversation: target });
         await vi.waitFor(() => {
-            expect(f.page.goto).toHaveBeenCalledExactlyOnceWith(target, { settleMs: 2000, forceReload: true });
+            expect(f.page.goto).toHaveBeenCalledExactlyOnceWith(projectConversation, { settleMs: 2000 });
         });
         expect(f.page.nativeType).not.toHaveBeenCalled();
         expect(click).not.toHaveBeenCalled();
         finishNavigation();
 
-        await expect(result).resolves.toEqual([{ Status: 'Success', InjectedText: prompt }]);
+        await expect(result).resolves.toEqual([{ Status: 'Success', InjectedText: prompt, conversation_id: 'synthetic-chat', conversation_url: projectConversation }]);
         expect(click).toHaveBeenCalledTimes(1);
     });
 
@@ -91,16 +91,38 @@ describe('chatgpt send to an existing conversation', () => {
         expect(click).not.toHaveBeenCalled();
     });
 
-    it('does not send when refreshing the reused conversation fails', async () => {
+    it('preserves an idle draft without typing or clicking', async () => {
         const f = fixture();
-        f.page.goto.mockRejectedValue(new Error('Forced navigation timed out'));
+        f.composer.value = 'Unsent draft';
         const click = vi.fn();
         f.send.onclick = click;
-
-        await expect(sendCommand.func(f.page, { prompt })).rejects.toThrow('Forced navigation timed out');
-        expect(f.page.goto).toHaveBeenCalledExactlyOnceWith(projectConversation, { settleMs: 2000, forceReload: true });
+        await expect(sendCommand.func(f.page, { prompt })).rejects.toThrow(/draft/i);
+        expect(f.composer.value).toBe('Unsent draft');
         expect(f.page.nativeType).not.toHaveBeenCalled();
         expect(click).not.toHaveBeenCalled();
+    });
+
+    it('does not click if the conversation changes during input', async () => {
+        const f = fixture();
+        const click = vi.fn();
+        f.send.onclick = click;
+        f.page.nativeType.mockImplementationOnce(async text => {
+            f.composer.value = text;
+            f.setUrl('https://chatgpt.com/c/other-chat');
+        });
+        await expect(sendCommand.func(f.page, { prompt })).rejects.toThrow(/conversation|composer/i);
+        expect(click).not.toHaveBeenCalled();
+    });
+
+    it('rejects a matching echo in another conversation without clicking again', async () => {
+        const f = fixture();
+        const click = vi.fn(() => {
+            f.setUrl('https://chatgpt.com/c/other-chat');
+            f.appendMessage('new', prompt);
+        });
+        f.send.onclick = click;
+        await expect(sendCommand.func(f.page, { prompt })).rejects.toMatchObject({ code: 'command_result_unknown' });
+        expect(click).toHaveBeenCalledTimes(1);
     });
 
     it('leaves a busy conversation and its draft intact', async () => {
@@ -114,36 +136,6 @@ describe('chatgpt send to an existing conversation', () => {
         expect(f.page.goto).not.toHaveBeenCalled();
         expect(f.page.nativeType).not.toHaveBeenCalled();
         expect(f.composer.value).toBe('Synthetic draft');
-        expect(click).not.toHaveBeenCalled();
-    });
-
-    it('does not fill a different conversation if the reused tab drifts after refresh', async () => {
-        const f = fixture();
-        const evaluate = f.page.evaluate.getMockImplementation();
-        f.page.evaluate.mockImplementation(async (script) => {
-            if (script.includes('const composerSelectors')) {
-                f.setUrl(projectConversation.replace('synthetic-chat', 'different-chat'));
-            }
-            return evaluate(script);
-        });
-
-        await expect(sendCommand.func(f.page, { prompt })).rejects.toThrow('not on the expected page');
-        expect(f.page.nativeType).not.toHaveBeenCalled();
-        expect(f.page.evaluateOnce).not.toHaveBeenCalled();
-    });
-
-    it('does not confirm a click when the send control disappears after readiness', async () => {
-        const f = fixture();
-        f.appendMessage('old', prompt);
-        const click = vi.fn();
-        f.send.onclick = click;
-        const evaluateOnce = f.page.evaluateOnce.getMockImplementation();
-        f.page.evaluateOnce.mockImplementation(async (script) => {
-            f.send.remove();
-            return evaluateOnce(script);
-        });
-
-        await expect(sendCommand.func(f.page, { prompt })).rejects.toThrow('Could not confirm a new outgoing message');
         expect(click).not.toHaveBeenCalled();
     });
 
@@ -161,9 +153,8 @@ describe('chatgpt send to an existing conversation', () => {
             });
             f.send.onclick = click;
 
-            await expect(sendCommand.func(f.page, { prompt })).rejects.toThrow('Could not confirm a new outgoing message');
+            await expect(sendCommand.func(f.page, { prompt })).rejects.toMatchObject({ code: 'command_result_unknown' });
             expect(click).toHaveBeenCalledTimes(1);
-            expect(f.page.evaluateOnce).toHaveBeenCalledTimes(1);
         },
     );
 
@@ -183,9 +174,9 @@ describe('chatgpt send to an existing conversation', () => {
             f.send.onclick = click;
 
             await expect(sendCommand.func(f.page, { prompt })).resolves.toEqual([
-                { Status: 'Success', InjectedText: prompt },
+                { Status: 'Success', InjectedText: prompt, conversation_id: 'synthetic-chat', conversation_url: projectConversation },
             ]);
-            expect(f.page.goto).toHaveBeenCalledExactlyOnceWith(projectConversation, { settleMs: 2000, forceReload: true });
+            expect(f.page.goto).not.toHaveBeenCalled();
             expect(click).toHaveBeenCalledTimes(1);
             expect(decoyClick).not.toHaveBeenCalled();
         },
@@ -200,7 +191,7 @@ describe('chatgpt send to an existing conversation', () => {
         f.send.onclick = click;
 
         await expect(sendCommand.func(f.page, { prompt })).resolves.toEqual([
-            { Status: 'Success', InjectedText: prompt },
+            { Status: 'Success', InjectedText: prompt, conversation_id: 'synthetic-chat', conversation_url: 'https://chatgpt.com/c/synthetic-chat' },
         ]);
         expect(f.page.goto).not.toHaveBeenCalled();
         expect(click).toHaveBeenCalledTimes(1);

@@ -69,16 +69,8 @@ export interface FetchJsonOptions {
 
 export type BrowserEvaluateFunction<Args extends unknown[] = unknown[], Result = unknown> = (...args: Args) => Result | Promise<Result>;
 
-export interface NavigateOptions {
-  waitUntil?: 'load' | 'none';
-  settleMs?: number;
-  allowBoundNavigation?: boolean;
-  /** Require a completed navigation, reloading the leased tab if it is already at the target. */
-  forceReload?: boolean;
-}
-
 export interface IPage {
-  goto(url: string, options?: NavigateOptions): Promise<void>;
+  goto(url: string, options?: { waitUntil?: 'load' | 'none'; settleMs?: number; allowStaleRetry?: boolean }): Promise<void>;
   evaluate<T = any>(js: string): Promise<T>;
   evaluate<Args extends unknown[], T>(fn: BrowserEvaluateFunction<Args, T>, ...args: Args): Promise<Awaited<T>>;
   /** Execute a write without replaying page code after navigation; throws on an unknown outcome. */
@@ -94,6 +86,19 @@ export interface IPage {
   getCookies(opts?: { domain?: string; url?: string }): Promise<BrowserCookie[]>;
   snapshot(opts?: SnapshotOptions): Promise<any>;
   click(ref: string, opts?: { nth?: number; firstOnMulti?: boolean }): Promise<{ matches_n: number; match_level: 'exact' | 'stable' | 'reidentified'; click_method?: 'cdp' | 'js' | 'ax'; hit?: 'target' | 'ancestor' | 'other' | 'none'; retargeted?: boolean }>;
+  /**
+   * Wait for a unique locator on the extension debugger session, then click.
+   * Falls back to CLI-side find+click when the extension has no `interact` action.
+   */
+  locatorClick?(locator: {
+    css?: string;
+    role?: string;
+    name?: string;
+    label?: string;
+    text?: string;
+    testid?: string;
+    timeoutMs?: number;
+  }): Promise<{ matches_n: number; match_level: 'exact' | 'stable' | 'reidentified'; click_method?: 'cdp' | 'js' | 'ax' }>;
   dblClick?(ref: string, opts?: { nth?: number; firstOnMulti?: boolean }): Promise<{ matches_n: number; match_level: 'exact' | 'stable' | 'reidentified' }>;
   hover?(ref: string, opts?: { nth?: number; firstOnMulti?: boolean }): Promise<{ matches_n: number; match_level: 'exact' | 'stable' | 'reidentified' }>;
   focus?(ref: string, opts?: { nth?: number; firstOnMulti?: boolean }): Promise<{ focused: boolean; matches_n: number; match_level: 'exact' | 'stable' | 'reidentified' }>;
@@ -120,12 +125,13 @@ export interface IPage {
   waitForDownload?(pattern?: string, timeoutMs?: number): Promise<BrowserDownloadWaitResult>;
   tabs(): Promise<any>;
   closeTab?(target?: number | string): Promise<void>;
-  newTab?(url?: string): Promise<string | undefined>;
+  newTab?(url?: string, options?: { fresh?: boolean }): Promise<string | undefined>;
   selectTab(target: number | string): Promise<void>;
   networkRequests(includeStatic?: boolean): Promise<any>;
   consoleMessages(level?: string): Promise<any>;
   scroll(direction?: string, amount?: number): Promise<void>;
   autoScroll(options?: { times?: number; delayMs?: number }): Promise<void>;
+  /** Observe future requests in the current document only. Navigation replaces the hook. */
   installInterceptor(pattern: string): Promise<void>;
   getInterceptedRequests(): Promise<any[]>;
   waitForCapture(timeout?: number): Promise<void>;

@@ -44,41 +44,6 @@ vi.mock('ws', () => ({
 
 import { CDPBridge, CDP_REQUEST_BODY_CAPTURE_LIMIT } from './cdp.js';
 
-describe('CDPBridge forced navigation', () => {
-  const url = 'https://example.test/conversation';
-
-  it.each(['new document', 'old document', 'timeout'] as const)('checks the reload for %s', async (outcome) => {
-    vi.useFakeTimers();
-    const bridge = new CDPBridge();
-    let loaderId = 'before';
-    const send = vi.spyOn(bridge, 'send').mockImplementation(async (method) => {
-      if (method === 'Page.getFrameTree') return { frameTree: { frame: { loaderId, url } } };
-      if (method === 'Runtime.evaluate') return { result: { value: 'complete' } };
-      return {};
-    });
-    const page = await bridge.connect({ cdpEndpoint: 'ws://example.test/devtools/page/1' });
-    try {
-      const navigation = page.goto(url, { forceReload: true, waitUntil: 'none' });
-      const result = outcome === 'new document'
-        ? expect(navigation).resolves.toBeUndefined()
-        : expect(navigation).rejects.toThrow(outcome === 'timeout' ? 'timed out' : 'newly loaded document');
-      await vi.advanceTimersByTimeAsync(0);
-      expect(send).toHaveBeenCalledWith('Page.reload', { ignoreCache: true });
-
-      if (outcome === 'new document') loaderId = 'after';
-      if (outcome === 'timeout') {
-        await vi.advanceTimersByTimeAsync(30_000);
-      } else {
-        MockWebSocket.lastInstance?.emit('message', JSON.stringify({ method: 'Page.loadEventFired', params: {} }));
-      }
-      await result;
-    } finally {
-      await bridge.close();
-      vi.useRealTimers();
-    }
-  });
-});
-
 describe('CDPBridge cookies', () => {
   beforeEach(() => {
     vi.unstubAllEnvs();
@@ -106,6 +71,16 @@ describe('CDPBridge cookies', () => {
       { name: 'exact', value: '2', domain: 'example.com' },
       { name: 'child', value: '4', domain: 'account.example.com' },
     ]);
+  });
+
+  it('does not query storage without a scope', async () => {
+    vi.stubEnv('OPENCLI_CDP_ENDPOINT', 'ws://127.0.0.1:9222/devtools/page/1');
+    const bridge = new CDPBridge();
+    vi.spyOn(bridge, 'send').mockResolvedValue({ cookies: [] });
+    const page = await bridge.connect();
+    await expect(page.getCookies()).rejects.toMatchObject({ code: 'ARGUMENT' });
+    expect(bridge.send).not.toHaveBeenCalledWith('Storage.getCookies', expect.anything());
+    await bridge.close();
   });
 
   it.each([{}, { cookies: null }, { cookies: [null] }])('rejects malformed cookie responses %j', async result => {

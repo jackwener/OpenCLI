@@ -146,7 +146,7 @@ cli({
         const displayTitle = partTitle || data?.title || 'video';
         const title = sanitizeFilename(displayTitle);
         // Extract cookies for yt-dlp
-        const browserCookies = await page.getCookies({ domain: 'bilibili.com' });
+        const browserCookies = await page.getCookies({ url: watchUrl });
         // Build yt-dlp format string based on quality
         let format = 'bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best';
         if (quality === '1080p') {

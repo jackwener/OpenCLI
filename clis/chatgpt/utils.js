@@ -3,8 +3,10 @@
  * Cross-platform: works on Linux/macOS/Windows via OpenCLI's CDP browser automation.
  */
 
+import { cookieHeaderForUrl, evaluateOnce, tryNativeInput } from '@jackwener/opencli/browser/utils';
+import { matchesPromptExpression } from '../_shared/composer.js';
 import { htmlToMarkdown } from '@jackwener/opencli/utils';
-import { ArgumentError, AuthRequiredError, CommandExecutionError, TimeoutError } from '@jackwener/opencli/errors';
+import { ArgumentError, AuthRequiredError, CliError, CommandExecutionError, TimeoutError } from '@jackwener/opencli/errors';
 
 export const CHATGPT_DOMAIN = 'chatgpt.com';
 export const CHATGPT_URL = 'https://chatgpt.com';
@@ -74,8 +76,8 @@ function debugChatGPTModel(message) {
 }
 
 const CHATGPT_TOOL_OPTIONS = {
-    'deep-research': { label: 'Deep Research', labels: ['深度研究', 'Deep Research'] },
-    'web-search': { label: 'Web Search', labels: ['网页搜索', '搜索', 'Web Search', 'Search'] },
+    'deep-research': { label: 'Deep Research', labels: ['深入研究', '深度研究', 'Deep Research'] },
+    'web-search': { label: 'Web Search', labels: ['網頁搜尋', '网页搜索', '搜索', 'Web Search', 'Search'] },
 };
 export const CHATGPT_TOOL_CHOICES = Object.keys(CHATGPT_TOOL_OPTIONS);
 
@@ -103,7 +105,18 @@ const SEND_BUTTON_LABELS = [
     '发送',
     '发送消息',
     '发送提示',
+    'Envoyer',
+    'Envoyer le prompt',
+    'Envoyer le message',
+    'Senden',
+    'Enviar',
+    'Invia',
+    '送信',
+    '전송',
 ];
+const SEND_BUTTON_LABEL_PATTERN_SOURCE = '^(?:send(?: (?:message|prompt))?|envoyer(?: le (?:message|prompt))?|senden|enviar|invia|发送(?:消息|提示)?|傳送(?:訊息|提示)?|送信|전송)(?:\\s*\\(enter\\))?$';
+const NON_SEND_TESTID_PATTERN_SOURCE = 'stop|voice|speech|dictat|mic|attach|upload|file|plus|model|menu|tool';
+const NON_SEND_LABEL_PATTERN_SOURCE = '(?:\\b(?:stop\\w*|cancel\\w*|detener|interrompre|voice|vocal|speech|dictat\\w*|dicter|micro\\w*|attach\\w*|upload\\w*|ajouter|joindre|arr[eê]ter|annuler|mod[eè]le|model|menu|feedback)\\b|反馈|回饋|停止|中止|중지|语音|听写|上传|附加|添加文件|选择模型)';
 const CLOSE_SIDEBAR_LABELS = [
     'Close sidebar',
     '关闭边栏',
@@ -283,10 +296,8 @@ export async function currentChatGPTUrl(page) {
 }
 
 export async function isOnChatGPT(page) {
-    return isChatGPTUrl(await currentChatGPTUrl(page));
-}
-
-function isChatGPTUrl(url) {
+    const url = await currentChatGPTUrl(page);
+    if (!url) return false;
     try {
         const host = new URL(url).hostname;
         return host === CHATGPT_DOMAIN || host.endsWith(`.${CHATGPT_DOMAIN}`);
@@ -302,10 +313,23 @@ function isChatGPTUrl(url) {
 const COMPOSER_WAIT_SELECTOR = '#prompt-textarea, [data-testid="prompt-textarea"]';
 const CONVERSATION_LINK_SELECTOR = 'a[href*="/c/"]';
 const PROJECT_LINK_SELECTOR = 'a[href*="/g/g-p-"]';
-// Selector used by detail.js to wait for at least one rendered message bubble
-// after navigating to /c/<id>; mirrors the markup queried by getVisibleMessages.
-// 2026-10 redesign: turns are [data-chatgpt-search-unit-key="…:user|:assistant"].
-export const CONVERSATION_MESSAGE_SELECTOR = '[data-message-author-role], article[data-testid*="conversation-turn"], [data-chatgpt-search-unit-key]';
+const TURN_SELECTOR = 'article[data-testid*="conversation-turn"], section[data-testid*="conversation-turn"], [data-chatgpt-search-unit-key]';
+export const CONVERSATION_MESSAGE_SELECTOR = '[data-message-author-role], ' + TURN_SELECTOR;
+
+// Read-only content can live inside a display:contents wrapper. Keep the
+// stricter hit-target checks for composer controls and clicks.
+function renderedContent(node) {
+    if (!(node instanceof HTMLElement) || node.closest('[hidden], [inert], [aria-hidden="true"]')) return false;
+    const hasBox = element => {
+        const rect = element.getBoundingClientRect();
+        return rect.height > 0 && (rect.width > 0 || document.documentElement.clientWidth === 0);
+    };
+    const style = getComputedStyle(node);
+    if (style.display === 'none' || style.visibility === 'hidden') return false;
+    if (hasBox(node)) return true;
+    return Array.from(node.querySelectorAll('span, p, div, [data-message-author-role]')).some(child =>
+        !child.closest('[hidden], [inert], [aria-hidden="true"]') && hasBox(child) && getComputedStyle(child).visibility !== 'hidden');
+}
 
 async function activateChatGPTSessionTab(page) {
     if (typeof page.tabs !== 'function' || typeof page.selectTab !== 'function') return;
@@ -322,38 +346,16 @@ async function activateChatGPTSessionTab(page) {
     }
 }
 
-async function enterChatGPT(page) {
+export async function ensureOnChatGPT(page) {
     await activateChatGPTSessionTab(page);
-    const url = await currentChatGPTUrl(page);
-    if (isChatGPTUrl(url)) return url;
+    if (await isOnChatGPT(page)) return false;
     await page.goto(CHATGPT_URL, { settleMs: 2000 });
     try {
         await page.wait({ selector: COMPOSER_WAIT_SELECTOR, timeout: 8 });
     } catch {
         // Composer didn't mount; downstream ensureChatGPTLogin / ensureChatGPTComposer surfaces a typed error.
     }
-    return '';
-}
-
-export async function ensureOnChatGPT(page) {
-    return !await enterChatGPT(page);
-}
-
-/** Prepare the prompt destination and return the expected route for an existing conversation. */
-export async function prepareChatGPTPromptTarget(page, { conversation, project, new: newChat }) {
-    if (project) {
-        await navigateToProject(page, project);
-        return;
-    }
-    if (normalizeBooleanFlag(newChat)) {
-        await startNewChat(page);
-        return;
-    }
-    const target = conversation || await enterChatGPT(page);
-    if (conversation || conversationTarget(target)) {
-        await openChatGPTConversation(page, target);
-        return target;
-    }
+    return true;
 }
 
 export async function startNewChat(page) {
@@ -366,51 +368,79 @@ export async function startNewChat(page) {
     }
 }
 
-export async function openChatGPTConversation(page, value) {
-    const url = requestedConversationUrl(value);
-    const target = conversationTarget(url.href);
-    const current = conversationTarget(await currentChatGPTUrl(page));
-    if (current?.id === target.id && await isGenerating(page)) {
-        throw new CommandExecutionError('ChatGPT conversation is still generating; wait for it to finish before sending another message.');
-    }
-    await page.goto(url.href, { settleMs: 2000, forceReload: true });
-    try {
-        await page.wait({ selector: COMPOSER_WAIT_SELECTOR, timeout: 8 });
-    } catch {
-        // Composer didn't mount; downstream ensureChatGPTLogin / ensureChatGPTComposer surfaces a typed error.
-    }
-    if (!matchesConversationTarget(conversationTarget(await currentChatGPTUrl(page)), target)) {
-        throw new CommandExecutionError('ChatGPT did not open the requested conversation.');
-    }
-    // Let the existing transcript mount before the submission baseline is read.
-    await page.wait({ selector: CONVERSATION_MESSAGE_SELECTOR, timeout: 8 });
-    if (!matchesConversationTarget(conversationTarget(await currentChatGPTUrl(page)), target)) {
-        throw new CommandExecutionError('ChatGPT did not stay on the requested conversation.');
-    }
-    return target.id;
-}
-
-function requestedConversationUrl(value) {
+function conversationRoute(value) {
     const id = parseChatGPTConversationId(value);
     const raw = String(value).trim();
-    return new URL(raw === id ? `/c/${id}` : raw, CHATGPT_URL);
-}
-
-function conversationTarget(value) {
-    try {
-        const url = new URL(value);
-        const id = parseChatGPTConversationId(url.href);
-        const project = url.pathname.startsWith('/g/')
-            ? projectIdFromPathname(url.pathname) || url.pathname.split('/')[2]
-            : '';
-        return { id, project };
-    } catch {
-        return null;
+    if (raw === id) return '/c/' + id;
+    const url = new URL(raw, CHATGPT_URL);
+    if (url.origin !== CHATGPT_URL || url.username || url.password) {
+        throw new ArgumentError('Use a conversation ID or an HTTPS link on chatgpt.com.');
     }
+    return url.pathname;
 }
 
-function matchesConversationTarget(actual, expected) {
-    return actual?.id === expected.id && (!expected.project || actual.project === expected.project);
+export async function openChatGPTConversation(page, value) {
+    const route = conversationRoute(value);
+    await page.goto(CHATGPT_URL + route, { settleMs: 2000 });
+    await page.wait({ selector: COMPOSER_WAIT_SELECTOR, timeout: 8 });
+    return parseChatGPTConversationId(route);
+}
+
+async function composerRoute(page) {
+    const url = await currentChatGPTUrl(page);
+    if (url && URL.canParse(url)) {
+        const parsed = new URL(url);
+        if (parsed.origin === CHATGPT_URL && !parsed.username && !parsed.password) {
+            return parsed.pathname;
+        }
+    }
+    throw new CommandExecutionError('Could not verify the active ChatGPT conversation.');
+}
+
+export async function prepareChatGPTPromptTarget(page, kwargs, command) {
+    const fresh = normalizeBooleanFlag(kwargs.new);
+    if (kwargs.conversation && (fresh || kwargs.project)) {
+        throw new ArgumentError(`chatgpt ${command} cannot use ${fresh ? '--new' : '--project'} and --conversation together`);
+    }
+    let expected;
+    if (kwargs.conversation) {
+        expected = conversationRoute(kwargs.conversation);
+        await openChatGPTConversation(page, expected);
+    } else if (kwargs.project) {
+        await navigateToProject(page, kwargs.project);
+    } else if (fresh) {
+        await startNewChat(page);
+    } else {
+        await ensureOnChatGPT(page);
+    }
+    const route = await composerRoute(page);
+    if ((expected && expected !== route)
+        || (kwargs.project && (projectIdFromPathname(route) !== parseChatGPTProjectId(kwargs.project) || route.includes('/c/')))
+        || (!kwargs.project && fresh && route !== '/' && route !== '/new')) {
+        throw new CommandExecutionError('ChatGPT did not open the requested conversation.');
+    }
+    await ensureChatGPTComposer(page, `ChatGPT ${command} requires a logged-in session with a visible composer.`);
+    if (await isGenerating(page)) {
+        throw new CommandExecutionError('ChatGPT is still generating.', 'Wait for the current response to finish.');
+    }
+    const empty = await page.evaluate(`(() => {
+        ${buildComposerLocatorScript()}
+        return location.origin === 'https://chatgpt.com' && location.pathname === ${JSON.stringify(route)}
+            && (${emptyComposer.toString()})(findComposer());
+    })()`);
+    if (unwrapEvaluateResult(empty) !== true) throw new CommandExecutionError(
+        'The ChatGPT draft is not empty or the conversation changed.',
+        'Check the current chat and save or clear any unsent draft before continuing.',
+    );
+    return route;
+}
+
+function emptyComposer(composer) {
+    if (!composer) return false;
+    if (typeof composer.value === 'string') return !composer.value.trim();
+    const draft = composer.cloneNode(true);
+    draft.querySelectorAll('[contenteditable="false"]').forEach(chip => chip.remove());
+    return !draft.textContent.trim();
 }
 
 export async function getPageState(page) {
@@ -580,31 +610,13 @@ export async function getCurrentChatGPTModel(page) {
     })()`)), 'chatgpt current model');
 }
 
-async function buildChatGPTBackendHeaders(page, { includeAuthorization = false } = {}) {
-    if (typeof page.getCookies !== 'function') {
-        return { ok: false, status: 0, reason: 'missing-cookie-api' };
-    }
-    const cookieLists = await Promise.all([
-        page.getCookies({ url: CHATGPT_URL }).catch(() => []),
-        page.getCookies({ url: `${CHATGPT_URL}/api/auth/session` }).catch(() => []),
-        page.getCookies({ domain: CHATGPT_DOMAIN }).catch(() => []),
-        page.getCookies({ domain: `.${CHATGPT_DOMAIN}` }).catch(() => []),
-        page.getCookies().catch(() => []),
-    ]);
-    const cookiesByName = new Map();
-    for (const cookie of cookieLists.flat()) {
-        if (!cookie?.name || typeof cookie.value !== 'string') continue;
-        if (!cookiesByName.has(cookie.name) || cookie.domain === CHATGPT_DOMAIN || cookie.domain === `.${CHATGPT_DOMAIN}`) {
-            cookiesByName.set(cookie.name, cookie);
-        }
-    }
-    const cookieHeader = Array.from(cookiesByName.values())
-        .map((cookie) => `${cookie.name}=${cookie.value}`)
-        .join('; ');
-    if (!cookieHeader) return { ok: false, status: 0, reason: 'missing-cookies' };
-    const headers = {
+async function chatGPTHeaders(page, url) {
+    if (typeof page.getCookies !== 'function') return null;
+    const cookie = cookieHeaderForUrl(await page.getCookies({ url }), url);
+    if (!cookie) return null;
+    return {
         accept: 'application/json',
-        cookie: cookieHeader,
+        cookie,
         origin: CHATGPT_URL,
         referer: `${CHATGPT_URL}/`,
         'accept-language': 'zh-CN,zh;q=0.9,en;q=0.8',
@@ -613,10 +625,15 @@ async function buildChatGPTBackendHeaders(page, { includeAuthorization = false }
         'sec-fetch-site': 'same-origin',
         'user-agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/139.0.0.0 Safari/537.36',
     };
-    if (!includeAuthorization) return { ok: true, status: 200, headers };
+}
 
-    const sessionResponse = await fetch(`${CHATGPT_URL}/api/auth/session`, {
+async function chatGPTAuthorization(page) {
+    const url = `${CHATGPT_URL}/api/auth/session`;
+    const headers = await chatGPTHeaders(page, url);
+    if (!headers) return { ok: false, status: 0, reason: 'missing-cookies' };
+    const sessionResponse = await fetch(url, {
         headers,
+        redirect: 'error',
         signal: AbortSignal.timeout(10000),
     });
     if (!sessionResponse.ok) {
@@ -628,39 +645,35 @@ async function buildChatGPTBackendHeaders(page, { includeAuthorization = false }
     } catch {
         return { ok: false, status: sessionResponse.status, reason: 'session-json' };
     }
-    const accessToken = session?.accessToken;
-    if (!accessToken) return { ok: false, status: 0, reason: 'missing-access-token' };
-    return {
-        ok: true,
-        status: 200,
-        headers: {
-            ...headers,
-            authorization: `Bearer ${accessToken}`,
-        },
-    };
+    const token = session?.accessToken;
+    if (typeof token !== 'string' || !token) return { ok: false, status: 0, reason: 'missing-access-token' };
+    return { ok: true, authorization: `Bearer ${token}` };
 }
 
 async function setChatGPTModelConfig(page, target) {
     if (!target.modelConfig) return null;
-    const auth = await buildChatGPTBackendHeaders(page, { includeAuthorization: true });
-    if (!auth.ok) return auth;
-
     const modelSlug = target.modelConfig.modelSlug;
     const effort = target.modelConfig.effort;
     const patchUrl = `${CHATGPT_URL}/backend-api/settings/user_last_used_model_config`
         + `?model_slug=${encodeURIComponent(modelSlug)}`
         + `&thinking_effort=${encodeURIComponent(effort)}`;
+    const auth = await chatGPTAuthorization(page);
+    if (!auth.ok) return auth;
+    const headers = await chatGPTHeaders(page, patchUrl);
+    if (!headers) return { ok: false, status: 0, reason: 'missing-cookies' };
     const response = await fetch(patchUrl, {
         method: 'PATCH',
-        headers: auth.headers,
+        redirect: 'error',
+        headers: { ...headers, authorization: auth.authorization },
         signal: AbortSignal.timeout(10000),
     });
     let body = null;
     try { body = await response.json(); } catch {}
     if (!response.ok || body?.success !== true) {
-        return { ok: false, status: response.status, reason: 'patch', body };
+        return { ok: false, status: response.status, reason: 'patch' };
     }
-    await page.evaluate(`(() => {
+    const refreshed = unwrapEvaluateResult(await evaluateOnce(page, `(() => {
+        if (location.origin !== ${JSON.stringify(CHATGPT_URL)}) return false;
         const value = encodeURIComponent(JSON.stringify({ model: ${JSON.stringify(modelSlug)}, effort: ${JSON.stringify(effort)} }));
         for (const domain of ['; domain=.chatgpt.com', '; domain=chatgpt.com', '']) {
             document.cookie = 'oai-last-model-config=; path=/' + domain + '; max-age=0; SameSite=Lax';
@@ -670,7 +683,10 @@ async function setChatGPTModelConfig(page, target) {
         if (window.location.pathname === '/new') window.location.reload();
         else window.location.assign('/new');
         return true;
-    })()`).catch(() => true);
+    })()`));
+    if (refreshed !== true) {
+        throw new CommandExecutionError('ChatGPT saved the model preference but the tab changed before refresh.', 'Check the current model in ChatGPT.');
+    }
     return { ok: true, status: response.status, modelSlug, effort };
 }
 
@@ -1161,8 +1177,9 @@ export function parseChatGPTProjectId(value) {
 
 async function closeChatGPTSidebar(page) {
     // Close sidebar if open (it can cover the chat composer)
-    await page.evaluate(`
+    await evaluateOnce(page, `
         (() => {
+            if (location.origin !== 'https://chatgpt.com') return;
             const labels = ${JSON.stringify(CLOSE_SIDEBAR_LABELS)};
             const closeBtn = Array.from(document.querySelectorAll('button')).find(b => labels.includes(b.getAttribute('aria-label') || ''));
             if (closeBtn) closeBtn.click();
@@ -1171,54 +1188,22 @@ async function closeChatGPTSidebar(page) {
 }
 
 /**
- * Clear and fill the ChatGPT composer without submitting it.
+ * Fill an empty composer only while its destination remains unchanged.
  * Returns true if the composer was ready and the text was inserted.
  */
 async function fillChatGPTMessage(page, text, route) {
+    const ready = `location.origin === 'https://chatgpt.com' && location.pathname === ${JSON.stringify(route)} && (${emptyComposer.toString()})(composer)`;
     await closeChatGPTSidebar(page);
-    // The previous 0.5 s + 1.5 s pre-composer settles are dropped: the next
-    // page.evaluate roundtrip flushes the close-sidebar React update and
-    // findComposer() retries inside a single CDP call, so no fixed sleep is
-    // needed before reading the composer.
-
-    const typeResult = requireObjectEvaluateResult(unwrapEvaluateResult(await page.evaluate(`
+    const typeResult = requireObjectEvaluateResult(unwrapEvaluateResult(await evaluateOnce(page, `
         (() => {
-            if (location.origin + location.pathname !== ${JSON.stringify(route)}) return { ready: false };
             ${buildComposerLocatorScript()}
             const composer = findComposer();
-            if (!composer) return { ready: false };
+            if (!(${ready})) return { ready: false };
             composer.focus();
-            if (composer instanceof HTMLTextAreaElement || composer instanceof HTMLInputElement) {
-                composer.value = '';
-            } else if (composer.isContentEditable) {
-                const preserved = Array.from(composer.querySelectorAll('[contenteditable="false"]')).map((node) => node.cloneNode(true));
-                if (preserved.length) {
-                    const p = document.createElement('p');
-                    for (const node of preserved) {
-                        p.appendChild(node);
-                        p.appendChild(document.createTextNode(' '));
-                    }
-                    composer.replaceChildren(p);
-                } else {
-                    composer.textContent = '';
-                    composer.innerHTML = '<p><br></p>';
-                }
-                const range = document.createRange();
-                range.selectNodeContents(composer);
-                range.collapse(false);
-                const selection = window.getSelection();
-                selection?.removeAllRanges();
-                selection?.addRange(range);
-            } else {
-                composer.textContent = '';
-            }
-            composer.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'deleteContentBackward', data: null }));
-            composer.dispatchEvent(new Event('change', { bubbles: true }));
             composer.scrollIntoView({ block: 'center', inline: 'center' });
             const rect = composer.getBoundingClientRect();
             return {
                 ready: true,
-                contentEditable: !!composer.isContentEditable,
                 x: Math.round(rect.left + Math.max(8, Math.min(rect.width / 2, rect.width - 8))),
                 y: Math.round(rect.top + Math.max(8, Math.min(rect.height / 2, rect.height - 8))),
             };
@@ -1227,157 +1212,186 @@ async function fillChatGPTMessage(page, text, route) {
 
     if (!typeResult.ready) return false;
 
-    // Use page.type() which is Playwright's native method
-    try {
-        if (page.nativeType) {
-            if (typeof page.nativeClick === 'function') {
-                await page.nativeClick(Number(typeResult.x), Number(typeResult.y));
-                await page.wait(0.2);
-            }
-            if (typeResult.contentEditable) {
-                await page.evaluate(`
-                    (() => {
-                        ${buildComposerLocatorScript()}
-                        const composer = findComposer();
-                        if (!composer || !composer.isContentEditable) return;
-                        composer.focus();
-                        const range = document.createRange();
-                        range.selectNodeContents(composer);
-                        range.collapse(false);
-                        const selection = window.getSelection();
-                        selection?.removeAllRanges();
-                        selection?.addRange(range);
-                    })()
-                `);
-            }
-            await page.nativeType(text);
-        } else {
-            throw new Error('nativeType unavailable');
+    if (page.nativeType) {
+        if (page.nativeClick && await tryNativeInput(() => page.nativeClick(typeResult.x, typeResult.y))) {
+            await page.wait(0.2);
         }
-    } catch (e) {
-        // Fallback: use execCommand
-        await page.evaluate(`
+        const focused = await evaluateOnce(page, `
             (() => {
                 ${buildComposerLocatorScript()}
                 const composer = findComposer();
-                if (!composer) return;
+                if (!(${ready})) return false;
                 composer.focus();
-                document.execCommand('insertText', false, ${JSON.stringify(text)});
+                if (composer.isContentEditable) {
+                    const range = document.createRange();
+                    range.selectNodeContents(composer);
+                    range.collapse(false);
+                    const selection = window.getSelection();
+                    selection?.removeAllRanges();
+                    selection?.addRange(range);
+                }
+                return document.activeElement === composer;
             })()
         `);
+        if (unwrapEvaluateResult(focused) !== true) return false;
+        if (await tryNativeInput(() => page.nativeType(text))) return true;
     }
-
-    return true;
-}
-
-function buildSendButtonScript(route, click) {
-    return `
+    const inserted = await evaluateOnce(page, `
         (() => {
-            if (location.origin + location.pathname !== ${JSON.stringify(route)}) return { sendBtnFound: false };
             ${buildComposerLocatorScript()}
             const composer = findComposer();
-            if (!composer) return { sendBtnFound: false };
-            const root = composer.closest('form') || document.body;
-            const controls = Array.from(root.querySelectorAll('button'));
-            const isBusy = (button) => button.matches('[data-testid="stop-button"]')
-                || /stop generating|停止生成/i.test(button.getAttribute('aria-label') || '');
-            if (controls.some(button => isVisible(button) && isBusy(button))) return { sendBtnFound: false };
-            const isUsable = (button) => button && isVisible(button)
-                && !button.matches(':disabled') && button.getAttribute('aria-disabled') !== 'true'
-                && !/stop|voice|停止|语音/i.test(button.getAttribute('aria-label') || '');
-            const selectors = ${JSON.stringify([SEND_BUTTON_SELECTOR, ...SEND_BUTTON_FALLBACK_SELECTORS])};
-            const labels = ${JSON.stringify(SEND_BUTTON_LABELS)};
-            const sendBtn = selectors.map(selector => root.querySelector(selector)).find(isUsable)
-                || controls.find(button => isUsable(button) && (
-                    labels.includes(button.getAttribute('aria-label') || '')
-                    || labels.includes((button.innerText || button.textContent || '').trim())
-                ));
-            if (!sendBtn) return { sendBtnFound: false };
-            ${click ? `
-                const baseline = ${buildVisibleMessagesScript({ textOnly: true, outgoingOnly: true })};
-                sendBtn.click();
-                return { sendBtnFound: true, baseline };
-            ` : 'return { sendBtnFound: true };'}
+            if (!(${ready})) return false;
+            composer.focus();
+            return document.execCommand('insertText', false, ${JSON.stringify(text)});
         })()
-    `;
+    `);
+    return unwrapEvaluateResult(inserted) === true;
 }
 
-async function submitChatGPTMessage(page, text, route, continuing) {
-    for (let attempt = 0; attempt < 20; attempt += 1) {
-        await page.wait(0.5);
-        const readiness = requireObjectEvaluateResult(
-            unwrapEvaluateResult(await page.evaluate(buildSendButtonScript(route, false))),
-            'chatgpt send button readiness',
-        );
-        if (!readiness.sendBtnFound) continue;
-
-        const evaluateOnce = page.evaluateOnce ?? page.evaluate;
-        const submission = requireObjectEvaluateResult(
-            unwrapEvaluateResult(await evaluateOnce.call(page, buildSendButtonScript(route, true))),
-            'chatgpt message submission',
-        );
-        if (!submission.sendBtnFound) return false;
-        const baseline = requireArrayEvaluateResult(submission.baseline, 'chatgpt outgoing message baseline');
-        return waitForOutgoingMessage(page, text, baseline, continuing ? route : null);
-    }
-    return false;
-}
-
-async function waitForOutgoingMessage(page, text, baseline, route) {
-    const expected = cleanPromptText(text);
-    const previousIds = new Set(baseline.map(message => message.id).filter(Boolean));
-    const readMessages = buildVisibleMessagesScript({ textOnly: true, outgoingOnly: true });
-    const readEcho = route
-        ? `location.origin + location.pathname === ${JSON.stringify(route)} ? ${readMessages} : []`
-        : readMessages;
-    for (let attempt = 0; attempt < 20; attempt += 1) {
-        const messages = requireArrayEvaluateResult(unwrapEvaluateResult(await page.evaluate(readEcho)), 'chatgpt outgoing messages');
-        const latest = messages.at(-1);
-        // Keep the old transcript prefix intact, and exclude previously seen IDs
-        // even if the UI rerenders or duplicates one of those turns.
-        if (messages.length > baseline.length && latest.visible && cleanPromptText(latest.text) === expected
-            && !previousIds.has(latest.id) && baseline.every((message, index) => {
-                const current = messages[index];
-                return message.text === current.text && (!message.id || message.id === current.id);
-            })) return true;
-        await page.wait(0.5);
-    }
-    return false;
-}
-
-/** Submit once and confirm a newly rendered outgoing user message. */
-export async function sendChatGPTMessage(page, text, { conversation } = {}) {
-    const currentUrl = await currentChatGPTUrl(page);
-    const target = conversationTarget(currentUrl);
-    if (!currentUrl.startsWith('https://') || !isChatGPTUrl(currentUrl) || (conversation
-        && !matchesConversationTarget(target, conversationTarget(requestedConversationUrl(conversation).href)))) {
-        throw new CommandExecutionError('ChatGPT is not on the expected page for sending.');
-    }
-    if (await isGenerating(page)) {
-        throw new CommandExecutionError('ChatGPT conversation is still generating; wait for it to finish before sending another message.');
-    }
-
-    const { origin, pathname } = new URL(currentUrl);
-    const route = origin + pathname;
-    if (!await fillChatGPTMessage(page, text, route)) return false;
-    return submitChatGPTMessage(page, text, route, Boolean(target));
-}
-
-function buildVisibleMessagesScript({ textOnly = false, outgoingOnly = false } = {}) {
-    // textOnly skips the per-turn innerHTML read (used only for --markdown
-    // rendering) so poll loops that need only role + text don't allocate a
-    // second conversation-sized string on every tick.
-    const includeHtml = textOnly ? 'false' : 'true';
-    return `(() => {
-        const includeHtml = ${includeHtml};
-        const outgoingOnly = ${outgoingOnly};
+function buildSendButtonLocatorScript() {
+    return `
         const isVisible = (el) => {
-            if (!(el instanceof HTMLElement)) return false;
+            if (!(el instanceof HTMLElement) || el.closest('[hidden], [inert], [aria-hidden="true"]')) return false;
             const style = window.getComputedStyle(el);
             if (style.display === 'none' || style.visibility === 'hidden') return false;
             const rect = el.getBoundingClientRect();
             return rect.width > 0 && rect.height > 0;
         };
+        const isUsable = (button) => Boolean(button)
+            && isVisible(button)
+            && !button.disabled
+            && button.getAttribute('aria-disabled') !== 'true';
+        const nonSendTestIdRe = new RegExp(${JSON.stringify(NON_SEND_TESTID_PATTERN_SOURCE)}, 'i');
+        const nonSendLabelRe = new RegExp(${JSON.stringify(NON_SEND_LABEL_PATTERN_SOURCE)}, 'i');
+        const sendLabelRe = new RegExp(${JSON.stringify(SEND_BUTTON_LABEL_PATTERN_SOURCE)}, 'i');
+        const isNonSendControl = (button) => {
+            const testid = button.getAttribute('data-testid') || '';
+            if (testid && nonSendTestIdRe.test(testid)) return true;
+            const aria = button.getAttribute('aria-label') || '';
+            const title = button.getAttribute('title') || '';
+            return (aria && nonSendLabelRe.test(aria)) || (title && nonSendLabelRe.test(title));
+        };
+        const composer = (() => {
+            ${buildComposerLocatorScript()}
+            return findComposer();
+        })();
+        const findSendButton = () => {
+            if (!composer) return null;
+            const form = composer.closest('form');
+            const root = form || composer.closest('[data-type="unified-composer"], [data-chatgpt-composer]')
+                || composer.parentElement?.parentElement || composer.parentElement;
+            const primary = root.querySelector(${JSON.stringify(SEND_BUTTON_SELECTOR)})
+                || ${JSON.stringify(SEND_BUTTON_FALLBACK_SELECTORS)}.map(selector => root.querySelector(selector)).find(Boolean);
+            if (isUsable(primary) && !isNonSendControl(primary)) return primary;
+
+            const btns = Array.from(root.querySelectorAll('button'));
+            const labels = ${JSON.stringify(SEND_BUTTON_LABELS)};
+            const looksLikeSend = (button) => {
+                if (isNonSendControl(button)) return false;
+                const label = (button.getAttribute('aria-label') || '').trim();
+                const title = (button.getAttribute('title') || '').trim();
+                const text = (button.innerText || button.textContent || '').replace(/\\s+/g, ' ').trim();
+                const name = label || title || text;
+                return labels.includes(name) || sendLabelRe.test(name);
+            };
+            const labeled = btns.filter(b => isUsable(b) && looksLikeSend(b));
+            if (labeled.length) return labeled.length === 1 ? labeled[0] : null;
+
+            // Locale-independent structural fallback: an unambiguous explicit
+            // button[type="submit"] inside the composer's <form>.
+            if (form) {
+                const explicitSubmitBtns = Array.from(form.querySelectorAll('button[type="submit"]'))
+                    .filter(b => isUsable(b) && !isNonSendControl(b));
+                if (explicitSubmitBtns.length === 1) return explicitSubmitBtns[0];
+            }
+            return null;
+        };
+    `;
+}
+
+// The first observation and the click share an evaluation. Only identities
+// and a match bit cross the bridge, never the previous prompts.
+function outgoingStateScript(text) {
+    return `(() => {
+        const turns = ${visibleMessagesScript({ textOnly: true, outgoing: true })};
+        const latest = turns.at(-1);
+        const normalize = ${cleanPromptText.toString()};
+        return {
+            route: location.origin === 'https://chatgpt.com' ? location.pathname : '',
+            ids: turns.map(turn => turn.id),
+            matches: latest?.visible && normalize(latest.text) === normalize(${JSON.stringify(text)}),
+        };
+    })()`;
+}
+
+function unknownSubmission() {
+    return new CliError('command_result_unknown', 'ChatGPT submission could not be confirmed.',
+        'The message may already have been submitted. Check the intended chat before sending again.');
+}
+
+async function submitChatGPTMessage(page, text, route) {
+    const state = outgoingStateScript(text);
+    for (let attempt = 0; attempt < 20; attempt++) {
+        await page.wait(0.5);
+        const before = unwrapEvaluateResult(await evaluateOnce(page, `(() => {
+            ${buildSendButtonLocatorScript()}
+            if (location.origin !== 'https://chatgpt.com' || location.pathname !== ${JSON.stringify(route)}
+                || document.querySelector('[data-testid="stop-button"]') || !${matchesPromptExpression(text)}) return 'changed';
+            const button = findSendButton();
+            if (!button) return 'waiting';
+            const before = ${state};
+            button.click();
+            return before;
+        })()`));
+        if (before === 'waiting') continue;
+        if (before === 'changed') return false;
+        if (!Array.isArray(before?.ids)) throw unknownSubmission();
+        return confirmSubmission(page, state, before);
+    }
+    return false;
+}
+
+async function confirmSubmission(page, state, before) {
+    const isExisting = before.route.includes('/c/');
+    const project = projectIdFromPathname(before.route);
+    for (let attempt = 0; attempt < 20; attempt++) {
+        let after;
+        try {
+            after = unwrapEvaluateResult(await page.evaluate(state));
+        } catch {
+            throw unknownSubmission();
+        }
+        if (!after?.route || !Array.isArray(after.ids)) break;
+        if (after.route !== before.route && (isExisting || !after.route.includes('/c/')
+            || projectIdFromPathname(after.route) !== project)) break;
+        const lastId = after.ids.at(-1);
+        if (after.matches && after.ids.length === before.ids.length + 1
+            && (!lastId || !before.ids.includes(lastId))
+            && before.ids.every((id, i) => id === after.ids[i])) {
+            const match = after.route.match(/^\/(?:g\/g-p-[^/]+\/)?c\/([A-Za-z0-9_-]{8,})$/);
+            if (match) return { conversationId: match[1], conversationUrl: CHATGPT_URL + after.route };
+        }
+        await page.wait(0.5);
+    }
+    throw unknownSubmission();
+}
+
+export async function sendChatGPTMessage(page, text, route) {
+    if (typeof text !== 'string' || !text.trim()) throw new ArgumentError('A non-empty ChatGPT prompt is required');
+    const expected = route ?? await composerRoute(page);
+    if (!await fillChatGPTMessage(page, text, expected)) return false;
+    return submitChatGPTMessage(page, text, expected);
+}
+
+function visibleMessagesScript({ textOnly, outgoing = false }) {
+    // textOnly skips the per-turn innerHTML read (used only for --markdown
+    // rendering) so poll loops that need only role + text don't allocate a
+    // second conversation-sized string on every tick.
+    const includeHtml = textOnly ? 'false' : 'true';
+    return `(() => {
+        const outgoing = ${outgoing};
+        const includeHtml = ${includeHtml};
+        const isVisible = ${renderedContent.toString()};
         const normalize = (value) => String(value || '').replace(/\\u00a0/g, ' ').replace(/[ \\t]+\\n/g, '\\n').replace(/\\n{3,}/g, '\\n\\n').trim();
         const roleOf = (node) => {
             const attr = node.getAttribute('data-message-author-role') || node.getAttribute('data-author') || '';
@@ -1395,19 +1409,25 @@ function buildVisibleMessagesScript({ textOnly = false, outgoingOnly = false } =
             return '';
         };
 
-        const userSelector = '[data-message-author-role="user"], [data-author="user"], [data-chatgpt-search-unit-key$=":user"]';
-        const nodes = Array.from(document.querySelectorAll(outgoingOnly ? userSelector : ${JSON.stringify(CONVERSATION_MESSAGE_SELECTOR)}))
-            .filter(node => node instanceof HTMLElement && (outgoingOnly || isVisible(node)));
-
+        const nodes = document.querySelectorAll(${JSON.stringify(CONVERSATION_MESSAGE_SELECTOR)});
         const rows = [];
         const seen = new Set();
         for (const node of nodes) {
+            if (!outgoing && !isVisible(node)) continue;
             let role = roleOf(node);
             const roleNode = node.querySelector('[data-message-author-role], [data-author]');
             if (!role && roleNode) role = roleOf(roleNode);
-            if (!role || (outgoingOnly && (role !== 'User' || node.parentElement?.closest(userSelector)))) continue;
+            // Only the turn's own heading labels a role. A quoted heading
+            // inside Markdown is message content.
+            const heading = !role && node.matches('article, section') && node.querySelector(':scope > :is(h1,h2,h3,h4,h5,h6):first-child');
+            if (heading) {
+                const label = heading.textContent.trim();
+                if (/^(?:chatgpt|assistant|助理|助手)\\s*(?:said|說|说)?[：:]?$/i.test(label)) role = 'Assistant';
+                if (/^(?:you|user|你|您)\\s*(?:said|說|说)?[：:]?$/i.test(label)) role = 'User';
+            }
+            if (!role || (outgoing && role !== 'User')) continue;
 
-            let contentNode = node.querySelector('[data-markdown-copy="contents"], [data-markdown-text-style="assistant-message"], [data-user-message-bubble] [data-search-result-target]')
+            let contentNode = node.querySelector('[data-markdown-copy="contents"], [data-markdown-text-style="assistant-message"], [data-user-message-bubble] [data-search-result-target], [data-testid="collapsible-user-message-content"]')
                 || node.querySelector('[data-message-author-role] .markdown')
                 || node.querySelector('.markdown')
                 || node.querySelector('[data-message-author-role]')
@@ -1415,8 +1435,14 @@ function buildVisibleMessagesScript({ textOnly = false, outgoingOnly = false } =
             // Deduplicate overlapping markup by node identity, preserving repeated turns.
             if (seen.has(contentNode)) continue;
             seen.add(contentNode);
-            const visible = outgoingOnly && isVisible(contentNode)
-                && !contentNode.closest('[hidden], [inert], [aria-hidden="true"]');
+            const id = outgoing && ((roleNode || node).closest('[data-message-id]')?.getAttribute('data-message-id')
+                || node.closest('[data-chatgpt-search-unit-key]')?.getAttribute('data-chatgpt-search-unit-key') || '');
+            const visible = outgoing && isVisible(contentNode);
+            if (contentNode === node && heading) {
+                contentNode = node.cloneNode(true);
+                contentNode.firstElementChild.remove();
+                contentNode.querySelectorAll('button, [role="button"], [hidden], [aria-hidden="true"]').forEach(control => control.remove());
+            }
             // Tool chips ("Web search", "Deep research") render inside the user prompt; drop them so it matches the sent text.
             if (role === 'User' && contentNode.querySelector('[data-prompt-link-href]')) {
                 contentNode = contentNode.cloneNode(true);
@@ -1424,27 +1450,20 @@ function buildVisibleMessagesScript({ textOnly = false, outgoingOnly = false } =
             }
             const html = includeHtml && contentNode instanceof HTMLElement ? (contentNode.innerHTML || '') : '';
             const rawText = contentNode instanceof HTMLElement
-                ? (includeHtml || outgoingOnly ? (contentNode.innerText || contentNode.textContent || '') : (contentNode.textContent || ''))
+                ? (includeHtml || outgoing ? (contentNode.innerText || contentNode.textContent || '') : (contentNode.textContent || ''))
                 : '';
             const text = normalize(rawText);
-            if (!text && !outgoingOnly) continue;
-            if (outgoingOnly) {
-                const id = (roleNode || node).closest('[data-message-id]')?.getAttribute('data-message-id')
-                    || node.closest('[data-chatgpt-search-unit-key]')?.getAttribute('data-chatgpt-search-unit-key') || '';
-                rows.push({ id, text, visible });
-            } else {
-                rows.push({ role, text, html });
-            }
+            if (outgoing) rows.push({ id, text, visible });
+            else if (text) rows.push({ role, text, html });
         }
         return rows;
     })()`;
 }
 
 export async function getVisibleMessages(page, { textOnly = false } = {}) {
-    const result = requireArrayEvaluateResult(
-        unwrapEvaluateResult(await page.evaluate(buildVisibleMessagesScript({ textOnly }))),
-        'chatgpt visible messages',
-    );
+    const result = requireArrayEvaluateResult(unwrapEvaluateResult(
+        await page.evaluate(visibleMessagesScript({ textOnly })),
+    ), 'chatgpt visible messages');
     return result.map((item, index) => ({
         Index: index + 1,
         Role: item?.role === 'Assistant' ? 'Assistant' : 'User',
@@ -1556,13 +1575,9 @@ function extractDeepResearchSourcesFromReportMessage(reportMessage) {
             throw new CommandExecutionError(`Malformed ChatGPT Deep Research ${label}: expected object source row.`);
         }
         const rawUrl = String(source.url || source.href || source.safe_url || '').trim();
+        // Some references are text-only. They are not links, but the report is still valid.
+        if (!rawUrl) return;
         const title = String(source.title || source.name || source.text || '').trim();
-        if (!rawUrl) {
-            if (title || source.matched_text || source.metadata) {
-                throw new CommandExecutionError(`Malformed ChatGPT Deep Research ${label}: missing source URL.`);
-            }
-            return;
-        }
         if (!/^https?:\/\//i.test(rawUrl)) {
             throw new CommandExecutionError(`Malformed ChatGPT Deep Research ${label}: invalid source URL.`);
         }
@@ -1832,129 +1847,58 @@ function conversationIdFromUrl(url) {
     return match?.[1] || '';
 }
 
-async function buildChatGPTConversationHeaders(page, { includeAuthorization = false } = {}) {
-    if (typeof page.getCookies !== 'function') {
-        return { ok: false, status: 0, reason: 'missing-cookie-api' };
-    }
-    const cookieLists = await Promise.all([
-        page.getCookies({ url: CHATGPT_URL }).catch(() => []),
-        page.getCookies({ url: `${CHATGPT_URL}/api/auth/session` }).catch(() => []),
-        page.getCookies({ domain: CHATGPT_DOMAIN }).catch(() => []),
-        page.getCookies({ domain: `.${CHATGPT_DOMAIN}` }).catch(() => []),
-        page.getCookies().catch(() => []),
-    ]);
-    const cookiesByName = new Map();
-    for (const cookie of cookieLists.flat()) {
-        if (!cookie?.name || typeof cookie.value !== 'string') continue;
-        if (!cookiesByName.has(cookie.name) || cookie.domain === CHATGPT_DOMAIN || cookie.domain === `.${CHATGPT_DOMAIN}`) {
-            cookiesByName.set(cookie.name, cookie);
-        }
-    }
-    const cookieHeader = Array.from(cookiesByName.values())
-        .map((cookie) => `${cookie.name}=${cookie.value}`)
-        .join('; ');
-    if (!cookieHeader) return { ok: false, status: 0, reason: 'missing-cookies' };
-    const headers = {
-        accept: 'application/json',
-        cookie: cookieHeader,
-        origin: CHATGPT_URL,
-        referer: `${CHATGPT_URL}/`,
-        'accept-language': 'zh-CN,zh;q=0.9,en;q=0.8',
-        'sec-fetch-dest': 'empty',
-        'sec-fetch-mode': 'cors',
-        'sec-fetch-site': 'same-origin',
-        'user-agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/139.0.0.0 Safari/537.36',
-    };
-    if (!includeAuthorization) return { ok: true, status: 200, headers };
-
-    const sessionResponse = await fetch(`${CHATGPT_URL}/api/auth/session`, {
-        headers,
-        signal: AbortSignal.timeout(10000),
-    });
-    if (!sessionResponse.ok) {
-        return { ok: false, status: sessionResponse.status, reason: 'session' };
-    }
-    const session = await sessionResponse.json();
-    const accessToken = session?.accessToken;
-    if (!accessToken) return { ok: false, status: 0, reason: 'missing-access-token' };
-    return {
-        ok: true,
-        status: 200,
-        headers: {
-            ...headers,
-            authorization: `Bearer ${accessToken}`,
-        },
-    };
-}
-
 async function fetchChatGPTConversationPayload(page, conversationId) {
     if (!conversationId) return null;
+    const url = `${CHATGPT_URL}/backend-api/conversation/${encodeURIComponent(conversationId)}`;
     const errors = [];
     try {
-        const cookieAuth = await buildChatGPTConversationHeaders(page, { includeAuthorization: false });
-        if (cookieAuth.ok) {
-            const response = await fetch(`${CHATGPT_URL}/backend-api/conversation/${conversationId}`, {
-                headers: {
-                    ...cookieAuth.headers,
-                    referer: `${CHATGPT_URL}/c/${conversationId}`,
-                },
-                signal: AbortSignal.timeout(8000),
-            });
-            const text = await response.text();
-            if (response.ok) {
-                const payload = parseJsonMaybe(text);
-                if (payload) {
-                    return {
+        const headers = await chatGPTHeaders(page, url);
+        if (headers) {
+            headers.referer = `${CHATGPT_URL}/c/${encodeURIComponent(conversationId)}`;
+            for (const mode of ['cookie', 'bearer']) {
+                let requestHeaders = headers;
+                if (mode === 'bearer') {
+                    const auth = await chatGPTAuthorization(page);
+                    if (!auth.ok) {
+                        errors.push(`node bearer auth ${auth.reason}`);
+                        break;
+                    }
+                    requestHeaders = { ...headers, authorization: auth.authorization };
+                }
+                const response = await fetch(url, {
+                    headers: requestHeaders,
+                    redirect: 'error',
+                    signal: AbortSignal.timeout(8000),
+                });
+                const text = await response.text();
+                if (response.ok) {
+                    const payload = parseJsonMaybe(text);
+                    if (payload) return {
                         payload,
                         status: response.status,
                         contentType: response.headers.get('content-type') || '',
-                        transport: 'node-fetch-cookie',
+                        transport: `node-fetch-${mode}`,
                     };
+                    errors.push(`node ${mode} fetch returned non-json`);
+                    break;
                 }
-                errors.push('node fetch returned non-json');
-            // Cookie-only requests now get 404 conversation_inaccessible instead of 401/403.
-            } else if (response.status === 401 || response.status === 403 || response.status === 404) {
-                errors.push(`node cookie fetch status ${response.status}`);
-                const bearerAuth = await buildChatGPTConversationHeaders(page, { includeAuthorization: true });
-                if (bearerAuth.ok) {
-                    const bearerResponse = await fetch(`${CHATGPT_URL}/backend-api/conversation/${conversationId}`, {
-                        headers: {
-                            ...bearerAuth.headers,
-                            referer: `${CHATGPT_URL}/c/${conversationId}`,
-                        },
-                        signal: AbortSignal.timeout(8000),
-                    });
-                    const bearerText = await bearerResponse.text();
-                    if (bearerResponse.ok) {
-                        const payload = parseJsonMaybe(bearerText);
-                        if (payload) {
-                            return {
-                                payload,
-                                status: bearerResponse.status,
-                                contentType: bearerResponse.headers.get('content-type') || '',
-                                transport: 'node-fetch-bearer',
-                            };
-                        }
-                        errors.push('node bearer fetch returned non-json');
-                    } else {
-                        errors.push(`node bearer fetch status ${bearerResponse.status}`);
-                    }
-                } else {
-                    errors.push(`node bearer auth ${bearerAuth.reason || bearerAuth.status || 'failed'}`);
-                }
-            } else {
-                errors.push(`node fetch status ${response.status}`);
+                errors.push(`node ${mode} fetch status ${response.status}`);
+                // A cookie-only request can return 404 conversation_inaccessible.
+                if (![401, 403, 404].includes(response.status)) break;
             }
         } else {
-            errors.push(`node cookie auth ${cookieAuth.reason || cookieAuth.status || 'failed'}`);
+            errors.push('node cookie auth unavailable');
         }
-    } catch (error) {
-        errors.push(`node fetch ${String(error?.message || error)}`);
+    } catch {
+        errors.push('node conversation request failed');
     }
 
     const result = unwrapEvaluateResult(await withTimeout(page.evaluate(`(async () => {
-        const response = await fetch('/backend-api/conversation/${conversationId}', {
-            credentials: 'include',
+        if (location.origin !== ${JSON.stringify(CHATGPT_URL)}) return { ok: false, status: 0 };
+        const response = await fetch(${JSON.stringify(url)}, {
+            credentials: 'same-origin',
+            mode: 'same-origin',
+            redirect: 'error',
             headers: { accept: 'application/json' },
         });
         const text = await response.text();
@@ -2375,8 +2319,8 @@ export function getChatGPTResponsePairKeys(messages, prompt) {
     for (let index = 0; index < messages.length; index += 1) {
         const user = messages[index];
         if (user?.Role !== 'User' || cleanPromptText(user.Text) !== promptKey) continue;
-        const assistant = messages.slice(index + 1).find((message) => message?.Role === 'Assistant');
-        if (!assistant || !String(assistant.Text || '').trim()) continue;
+        const assistant = messages[index + 1];
+        if (assistant?.Role !== 'Assistant' || !String(assistant.Text || '').trim()) continue;
         keys.push(responsePairKey(user, assistant));
     }
     return keys;
@@ -2396,24 +2340,13 @@ function normalizeBaselinePairCounts(options) {
 }
 
 function findLatestNewAssistantResponse(messages, prompt, baselinePairCounts) {
-    const promptKey = cleanPromptText(prompt);
-    if (!promptKey) return '';
-    const currentPairCounts = getChatGPTResponsePairCounts(messages, prompt);
-    for (let index = messages.length - 1; index >= 0; index -= 1) {
-        const user = messages[index];
-        if (user?.Role !== 'User' || cleanPromptText(user.Text) !== promptKey) continue;
-        const assistantIndex = messages.findIndex((message, candidateIndex) => (
-            candidateIndex > index
-            && message?.Role === 'Assistant'
-            && String(message.Text || '').trim()
-        ));
-        if (assistantIndex < 0) continue;
-        const assistant = messages[assistantIndex];
-        const key = responsePairKey(user, assistant);
-        if ((currentPairCounts.get(key) || 0) <= (baselinePairCounts.get(key) || 0)) continue;
-        return String(assistant.Text || '').trim();
-    }
-    return '';
+    const index = messages.findLastIndex(message => message.Role === 'User');
+    if (index < 0 || cleanPromptText(messages[index].Text) !== cleanPromptText(prompt)) return '';
+    const assistant = messages[index + 1];
+    if (assistant?.Role !== 'Assistant') return '';
+    const key = responsePairKey(messages[index], assistant);
+    const count = getChatGPTResponsePairCounts(messages, prompt).get(key) || 0;
+    return count > (baselinePairCounts.get(key) || 0) ? String(assistant.Text || '').trim() : '';
 }
 
 export async function waitForChatGPTResponse(page, baselineCount, prompt, timeoutSeconds, options = {}) {
@@ -2426,9 +2359,10 @@ export async function waitForChatGPTResponse(page, baselineCount, prompt, timeou
         await page.sleep(3);
         if (options.conversationUrl) {
             const currentUrl = await currentChatGPTUrl(page);
-            if (currentUrl && !isSameChatGPTConversation(currentUrl, options.conversationUrl)) {
+            if (!isSameChatGPTConversation(currentUrl, options.conversationUrl)) {
                 throw new CommandExecutionError(
-                    `ChatGPT navigated away from the target conversation (${options.conversationUrl}); current URL is ${currentUrl}`,
+                    'ChatGPT navigated away from the target conversation or its URL could not be verified.',
+                    'Check the intended conversation before sending again.',
                 );
             }
         }
@@ -2439,7 +2373,10 @@ export async function waitForChatGPTResponse(page, baselineCount, prompt, timeou
 
         const messages = await getVisibleMessages(page, { textOnly: true });
         const candidate = findLatestNewAssistantResponse(messages, prompt, baselinePairCounts);
-        if (!candidate || candidate === String(prompt || '').trim()) continue;
+        if (!candidate) {
+            stableCount = 0;
+            continue;
+        }
 
         if (candidate === lastText) {
             stableCount += 1;
@@ -2457,75 +2394,45 @@ export async function waitForChatGPTResponse(page, baselineCount, prompt, timeou
     );
 }
 
-export async function getConversationList(page) {
-    // ensureOnChatGPT already waits for the composer selector after navigation,
-    // so the previous standalone 2 s settle is redundant.
-    await ensureOnChatGPT(page);
-
-    const openSidebar = requireBooleanEvaluateResult(unwrapEvaluateResult(await page.evaluate(`(() => {
+async function openSidebarIfClosed(page) {
+    return requireBooleanEvaluateResult(unwrapEvaluateResult(await evaluateOnce(page, `(() => {
         const button = Array.from(document.querySelectorAll('button'))
-            .find((node) => /^(?:open|show) sidebar$|^(?:打开|展开)(?:侧边栏|边栏)$/i.test(node.getAttribute('aria-label') || ''));
+            .find((node) => /^(?:open|show) sidebar$|^(?:打开|展开|開啟|展開)(?:侧边栏|边栏|側邊欄|邊欄)$/i.test(node.getAttribute('aria-label') || ''));
         if (button instanceof HTMLElement) {
             button.click();
             return true;
         }
         return false;
     })()`)), 'chatgpt sidebar open state');
-    if (openSidebar) {
+}
+
+export async function getConversationList(page) {
+    if (await openSidebarIfClosed(page)) {
         try {
             await page.wait({ selector: CONVERSATION_LINK_SELECTOR, timeout: 3 });
         } catch {
-            // Sidebar slide-in didn't surface conversation links; extractConversationLinks below tolerates empty and falls back to home goto.
+            // A title-only sidebar may have no link. Do not abandon the active chat.
         }
     }
-
-    let items = await extractConversationLinks(page);
-    if (!items.length) {
-        await page.goto(CHATGPT_URL, { settleMs: 2000 });
-        try {
-            await page.wait({ selector: CONVERSATION_LINK_SELECTOR, timeout: 8 });
-        } catch {
-            // No conversation links visible after fallback goto; extractConversationLinks returns empty.
-        }
-        items = await extractConversationLinks(page);
-    }
-
-    return items;
-}
-
-async function extractConversationLinks(page) {
     const items = requireArrayEvaluateResult(unwrapEvaluateResult(await page.evaluate(`(() => {
-        const isVisible = (el) => {
-            if (!(el instanceof HTMLElement)) return false;
-            const style = window.getComputedStyle(el);
-            if (style.display === 'none' || style.visibility === 'hidden') return false;
-            const rect = el.getBoundingClientRect();
-            return rect.width > 0 && rect.height > 0;
-        };
-        const links = Array.from(document.querySelectorAll('a[href*="/c/"]'))
-            .filter((link) => link instanceof HTMLAnchorElement && isVisible(link));
-        const seen = new Set();
+        const isVisible = ${renderedContent.toString()};
         const rows = [];
-        for (const link of links) {
-            const href = link.getAttribute('href') || '';
-            const match = href.match(/\\/c\\/([^/?#]+)/);
+        const seen = new Set();
+        for (const link of document.querySelectorAll(${JSON.stringify(CONVERSATION_LINK_SELECTOR)})) {
+            if (!(link instanceof HTMLAnchorElement) || !isVisible(link)) continue;
+            if (!link.closest('nav, aside, [role="navigation"], [data-sidebar-item], #history, #stage-slideover-sidebar')) continue;
+            let url;
+            try { url = new URL(link.href); } catch { continue; }
+            if (url.origin !== '${CHATGPT_URL}' || url.username || url.password) continue;
+            const match = url.pathname.match(/^\\/(?:g\\/g-p-[^/]+\\/)?c\\/([A-Za-z0-9_-]{8,})$/);
             if (!match || seen.has(match[1])) continue;
             seen.add(match[1]);
-            const title = (link.innerText || link.textContent || '').replace(/\\s+/g, ' ').trim() || '(untitled)';
-            rows.push({
-                Id: match[1],
-                Title: title,
-                Url: href.startsWith('http') ? href : ('${CHATGPT_URL}' + href),
-            });
+            const title = (link.getAttribute('aria-label') || link.innerText || link.textContent || '').replace(/\\s+/g, ' ').trim();
+            rows.push({ Id: match[1], Title: title, Url: url.origin + url.pathname });
         }
         return rows;
     })()`)), 'chatgpt conversation link extraction');
-    return items.map((item, index) => ({
-        Index: index + 1,
-        Id: String(item?.Id || ''),
-        Title: String(item?.Title || '(untitled)').trim() || '(untitled)',
-        Url: String(item?.Url || ''),
-    })).filter((item) => item.Id);
+    return items.map((item, index) => ({ Index: index + 1, ...item }));
 }
 
 function imageMimeFromPath(filePath) {
@@ -2747,13 +2654,17 @@ const CHATGPT_ATTACHMENT_CARD_JS = `
 `;
 
 /** Attach documents to the active composer and verify new, ready attachment chips. */
-export async function uploadChatGPTFiles(page, filePaths) {
+export async function uploadChatGPTFiles(page, filePaths, route) {
     const path = await import('node:path');
     const prepared = await prepareChatGPTFilePaths(filePaths);
     if (!prepared.ok) return prepared;
     const names = prepared.paths.map(file => path.default.basename(file));
     if (new Set(names).size !== names.length) return { ok: false, reason: 'Attachments must have distinct filenames' };
     const target = requireObjectEvaluateResult(unwrapEvaluateResult(await page.evaluate(`(() => {
+        const route = ${JSON.stringify(route ?? null)};
+        if (location.origin !== 'https://chatgpt.com' || (route && route !== location.pathname)) {
+            return { ok: false, reason: 'ChatGPT conversation changed before attachment.' };
+        }
         ${buildComposerLocatorScript()}
         const composer = findComposer();
         const scope = composer?.closest('form');
@@ -2876,7 +2787,7 @@ export async function isGenerating(page) {
             // [data-message-author-role] nodes when articles are absent.
             // Bare 'Thinking' only counts inside the last turn — the composer
             // area shows 'Thinking' as an idle model label.
-            const turns = document.querySelectorAll('article[data-testid*="conversation-turn"], [data-chatgpt-search-unit-key]');
+            const turns = document.querySelectorAll(${JSON.stringify(TURN_SELECTOR)});
             const messages = turns.length ? turns : document.querySelectorAll('[data-message-author-role]');
             if (messages.length) scopes.push([messages[messages.length - 1], /正在思考|停止生成|Thinking/]);
             const composer = document.querySelector('#prompt-textarea, [aria-label="Chat with ChatGPT"]');
@@ -3126,19 +3037,7 @@ export async function waitForChatGPTImages(page, beforeUrls, timeoutSeconds, con
 export async function getProjectList(page) {
     await ensureOnChatGPT(page);
 
-    // Ensure sidebar is open
-    const openSidebar = requireBooleanEvaluateResult(unwrapEvaluateResult(await page.evaluate(`(() => {
-        const button = Array.from(document.querySelectorAll('button'))
-            .find((node) => /^(?:open|show) sidebar$|^(?:打开|展开)(?:侧边栏|边栏)$/i.test(node.getAttribute('aria-label') || ''));
-        if (button instanceof HTMLElement) {
-            button.click();
-            return true;
-        }
-        return false;
-    })()`)), 'chatgpt sidebar open state');
-    if (openSidebar) {
-        await page.wait(0.5);
-    }
+    if (await openSidebarIfClosed(page)) await page.wait(0.5);
 
     // Click "Show more" to reveal all projects
     await page.evaluate(`(() => {

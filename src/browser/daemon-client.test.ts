@@ -8,7 +8,6 @@ import {
   isUnknownOutcomeError,
   requestDaemonShutdown,
   sendCommand,
-  sendCommandFull,
   setDaemonCommandTimeoutSeconds,
   setDaemonRunContext,
 } from './daemon-client.js';
@@ -56,19 +55,6 @@ describe('daemon-client', () => {
     vi.mocked(fetch).mockRejectedValue(new Error('ECONNREFUSED'));
 
     await expect(fetchDaemonStatus()).resolves.toBeNull();
-  });
-
-  it('sends forced navigation and the leased page in the daemon request', async () => {
-    const data = { timedOut: false, forceReload: true };
-    const fetchMock = vi.mocked(fetch);
-    fetchMock.mockResolvedValue({
-      json: async () => ({ ok: true, page: 'target-1', data }),
-    } as Response);
-
-    const params = { url: 'https://example.com/conversation', page: 'target-1', forceReload: true };
-    await expect(sendCommandFull('navigate', params)).resolves.toEqual({ page: 'target-1', data });
-    const [, options] = fetchMock.mock.calls[0];
-    expect(JSON.parse(String(options?.body))).toMatchObject({ action: 'navigate', ...params });
   });
 
   it('requestDaemonShutdown POSTs to the shared shutdown endpoint', async () => {
@@ -731,6 +717,31 @@ describe('daemon-client', () => {
     expect(body.timeout).toBe(300);
   });
 
+  it('honors OPENCLI_BROWSER_COMMAND_TIMEOUT for the daemon transport deadline when --timeout is not set', async () => {
+    const fetchMock = vi.mocked(fetch);
+    fetchMock.mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: () => Promise.resolve({ id: 'server', ok: true, data: 1 }),
+    } as Response);
+
+    vi.stubEnv('OPENCLI_BROWSER_COMMAND_TIMEOUT', '240');
+    try {
+      await sendCommand('navigate', { url: 'https://www.xiaohongshu.com' });
+      const envBody = JSON.parse(String(fetchMock.mock.calls[0][1]?.body)) as { timeout?: number };
+      expect(envBody.timeout).toBe(240);
+
+      // Explicit --timeout still takes precedence over the env var.
+      setDaemonCommandTimeoutSeconds(360);
+      await sendCommand('navigate', { url: 'https://www.xiaohongshu.com' });
+      const cliBody = JSON.parse(String(fetchMock.mock.calls[1][1]?.body)) as { timeout?: number };
+      expect(cliBody.timeout).toBe(360);
+    } finally {
+      setDaemonCommandTimeoutSeconds(null);
+      vi.unstubAllEnvs();
+    }
+  });
+
   it('client HTTP abort fires only after the daemon timer margin (timeout*1000 + 10s)', async () => {
     vi.useFakeTimers();
     try {
@@ -779,7 +790,7 @@ describe('daemon-client', () => {
 
 describe('isUnknownOutcomeError', () => {
   it('is true for each unknown-outcome code', () => {
-    for (const code of ['command_result_unknown', 'command_lost', 'result_evicted']) {
+    for (const code of ['command_result_unknown', 'command_lost', 'result_evicted', 'detached_mid_command', 'cdp_timeout', 'chrome_call_timeout']) {
       expect(isUnknownOutcomeError(new BrowserCommandError('unknown', code))).toBe(true);
     }
   });

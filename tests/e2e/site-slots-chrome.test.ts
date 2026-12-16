@@ -14,6 +14,7 @@
  * in with OPENCLI_AX_E2E=1, like the AX smoke (this file is not wired into the
  * e2e-headed CI workflow).
  */
+import { testChromeFlags } from './bridge-install.js';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createServer, type Server } from 'node:http';
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
@@ -161,7 +162,7 @@ describe('site slot pool — real Chrome', () => {
       `--disable-extensions-except=${ext}`,
       `--load-extension=${ext}`,
       '--disable-features=DisableLoadExtensionCommandLineSwitch',
-      '--no-first-run', '--no-default-browser-check', '--disable-sync', '--no-sandbox',
+      '--no-first-run', '--no-default-browser-check', '--disable-sync', ...testChromeFlags,
       '--disable-background-networking', '--disable-component-update',
       '--window-size=1280,720',
       '--remote-debugging-port=0',
@@ -232,34 +233,6 @@ describe('site slot pool — real Chrome', () => {
     expect([a.search, b.search]).toEqual(['?run=a', '?run=b']);
     const urls = await launchedPageUrls(userDataDir);
     expect(urls).toEqual(expect.arrayContaining([`${base}/?run=a`, `${base}/?run=b`]));
-  }, 60_000);
-
-  it('reloads a reused tab only when explicitly requested', async (ctx) => {
-    if (skipReason) ctx.skip(skipReason);
-    const url = `${base}/?refresh-fixture`;
-    const command = cli({
-      site: 'refresh-e2e', name: 'probe', access: 'read', description: 'same-tab reload probe',
-      browser: true, strategy: Strategy.PUBLIC, navigateBefore: false, siteSession: 'persistent',
-      func: async (page: IPage) => {
-        await page.goto(url);
-        const first = await page.evaluate('performance.timeOrigin');
-        await page.evaluate('window.__reloadFixture = 42');
-        await page.goto(url);
-        const reused = await page.evaluate('({ timeOrigin: performance.timeOrigin, marker: window.__reloadFixture })');
-        await page.goto(url, { forceReload: true });
-        const reloaded = await page.evaluate('({ timeOrigin: performance.timeOrigin, marker: window.__reloadFixture ?? null, ready: document.readyState })');
-        return [{ first, reused, reloaded }];
-      },
-    });
-    const [result] = await executeCommand(command, {}, false, { profile: contextId }) as Array<{
-      first: number; reused: {timeOrigin: number; marker: number}; reloaded: {timeOrigin: number; marker: null; ready: string};
-    }>;
-    expect(result.reused).toEqual({ timeOrigin: result.first, marker: 42 });
-    expect(result.reloaded.timeOrigin).toBeGreaterThan(result.first);
-    expect(result.reloaded.marker).toBeNull();
-    expect(result.reloaded.ready).toBe('complete');
-    const urls = await launchedPageUrls(userDataDir);
-    expect(urls.filter(u => u === url)).toHaveLength(1);
   }, 60_000);
 
   it('brings a warm slot tab back to the front after another session took it', async (ctx) => {

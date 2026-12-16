@@ -30,7 +30,7 @@
 | `opencli twitter list-add-batch` | Add multiple users to a Twitter/X list you own from a comma-separated username list |
 | `opencli twitter list-remove` | |
 | `opencli twitter list-remove-batch` | Remove multiple users from a Twitter/X list you own from a comma-separated username list |
-| `opencli twitter article` | |
+| `opencli twitter article` | Export by tweet ID, status URL or `https://x.com/i/article/<id>`. For ambiguous article links, use the parent status URL. |
 | `opencli twitter follow` | |
 | `opencli twitter unfollow` | |
 | `opencli twitter bookmark` | |
