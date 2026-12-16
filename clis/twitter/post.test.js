@@ -62,7 +62,10 @@ describe('twitter post command', () => {
 
         expect(result).toEqual([{ status: 'success', message: 'Tweet posted successfully.', text: 'hello world' }]);
         expect(page.goto).toHaveBeenCalledWith('https://x.com/compose/post', { waitUntil: 'load', settleMs: 2500 });
-        expect(page.wait).toHaveBeenNthCalledWith(1, { selector: '[data-testid="tweetTextarea_0"]', timeout: 15 });
+        expect(page.wait).toHaveBeenNthCalledWith(1, {
+            selector: '[data-testid="tweetTextarea_0"], [role="dialog"] textarea, [role="dialog"] [role="textbox"][contenteditable="true"]',
+            timeout: 15,
+        });
         expect(page.insertText).toHaveBeenCalledWith('hello world');
     });
 
@@ -152,7 +155,7 @@ describe('twitter post command', () => {
         const result = await command.func(page, { text: 'with fallback', images: 'a.png' });
 
         expect(result).toEqual([{ status: 'success', message: 'Tweet posted successfully.', text: 'with fallback' }]);
-        expect(setFileInput).toHaveBeenCalledWith(['/abs/a.png'], 'input[type="file"][data-testid="fileInput"]');
+        expect(setFileInput).toHaveBeenCalledWith(['/abs/a.png'], 'input[type="file"][data-testid="fileInput"], [role="dialog"] input[type="file"]');
         expect(page.evaluate.mock.calls[0][0]).toContain('new DataTransfer()');
     });
 
@@ -172,7 +175,7 @@ describe('twitter post command', () => {
 
         const result = await command.func(page, { text: 'image + text', images: 'a.png' });
         expect(result).toEqual([{ status: 'success', message: 'Tweet posted successfully.', text: 'image + text' }]);
-        expect(setFileInput).toHaveBeenCalledWith(['/abs/a.png'], 'input[type="file"][data-testid="fileInput"]');
+        expect(setFileInput).toHaveBeenCalledWith(['/abs/a.png'], 'input[type="file"][data-testid="fileInput"], [role="dialog"] input[type="file"]');
         expect(page.evaluate.mock.calls[0][0]).toContain('new DataTransfer()');
         expect(page.insertText).toHaveBeenCalledWith('image + text');
     });
@@ -190,8 +193,8 @@ describe('twitter post command', () => {
         const result = await command.func(page, { text: 'with images', images: 'a.png,b.png' });
 
         expect(result).toEqual([{ status: 'success', message: 'Tweet posted successfully.', text: 'with images' }]);
-        expect(page.wait).toHaveBeenNthCalledWith(2, { selector: 'input[type="file"][data-testid="fileInput"]', timeout: 20 });
-        expect(page.setFileInput).toHaveBeenCalledWith(['/abs/a.png', '/abs/b.png'], 'input[type="file"][data-testid="fileInput"]');
+        expect(page.wait).toHaveBeenNthCalledWith(2, { selector: 'input[type="file"][data-testid="fileInput"], [role="dialog"] input[type="file"]', timeout: 20 });
+        expect(page.setFileInput).toHaveBeenCalledWith(['/abs/a.png', '/abs/b.png'], 'input[type="file"][data-testid="fileInput"], [role="dialog"] input[type="file"]');
         expect(page.insertText).toHaveBeenCalledWith('with images');
         expect(page.setFileInput.mock.invocationCallOrder[0]).toBeLessThan(page.insertText.mock.invocationCallOrder[0]);
 
@@ -529,5 +532,232 @@ describe('twitter post command', () => {
     it('throws when no browser session', async () => {
         const command = getCommand();
         await expect(command.func(null, { text: 'hi' })).rejects.toThrow('Browser session required for twitter post');
+    });
+
+    describe('redesigned X compose dialog without data-testid (#2861)', () => {
+        function makeRedesignedDom({
+            postButtonDisabled = false,
+            buttonLabel = 'Post',
+            onPostClick,
+            transport = 'fetch',
+        } = {}) {
+            const dom = new JSDOM(`<!doctype html><body>
+                <nav>
+                    <input data-testid="SearchBox_Search_Input" />
+                    <button id="sidebar-post">Post</button>
+                </nav>
+                <div role="dialog">
+                    <textarea aria-label="What's happening?"></textarea>
+                    <input type="file" accept="image/jpeg,image/png,image/webp,image/gif,video/mp4" />
+                    <button type="button" aria-haspopup="menu">More</button>
+                    <button id="dialog-post" type="button" ${postButtonDisabled ? 'disabled' : ''}>${buttonLabel}</button>
+                </div>
+            </body>`, {
+                url: 'https://x.com/compose/post',
+                runScripts: 'outside-only',
+            });
+            dom.window.HTMLElement.prototype.getClientRects = () => [{ width: 100, height: 32 }];
+            dom.window.setTimeout = (callback) => {
+                callback();
+                return 0;
+            };
+            const sidebarClicks = vi.fn();
+            const dialogClicks = vi.fn();
+            dom.window.document.getElementById('sidebar-post').addEventListener('click', sidebarClicks);
+
+            class FakeXHR {
+                constructor() { this.listeners = {}; this.status = 200; this.responseText = ''; }
+                open(_method, url) { this.url = url; }
+                addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); }
+                send() {
+                    for (const fn of this.listeners.load || []) fn();
+                }
+            }
+            dom.window.XMLHttpRequest = FakeXHR;
+            dom.window.fetch = vi.fn(async (_url) => {
+                const reply = dom.window.__nextFetchReply || { status: 200, body: '{}' };
+                return {
+                    status: reply.status ?? 200,
+                    clone() {
+                        return { text: async () => reply.body ?? '{}' };
+                    },
+                };
+            });
+
+            dom.window.document.getElementById('dialog-post').addEventListener('click', () => {
+                dialogClicks();
+                if (onPostClick) onPostClick(dom, transport);
+            });
+
+            return { dom, sidebarClicks, dialogClicks };
+        }
+
+        it('types into plain textarea, clicks dialog Post (not sidebar Post), confirms via CreateTweet rest_id, and restores hooks', async () => {
+            const { dom, sidebarClicks, dialogClicks } = makeRedesignedDom({
+                onPostClick: (d) => {
+                    d.window.__nextFetchReply = {
+                        status: 200,
+                        body: JSON.stringify({
+                            data: {
+                                create_tweet: {
+                                    tweet_results: {
+                                        result: {
+                                            rest_id: '2099111222333444555',
+                                            core: { user_results: { result: { legacy: { screen_name: 'leo_dev' } } } },
+                                        },
+                                    },
+                                },
+                            },
+                        }),
+                    };
+                    d.window.fetch('https://x.com/i/api/graphql/abc123/CreateTweet', { method: 'POST' });
+                },
+            });
+            const origFetch = dom.window.fetch;
+            const origXhrSend = dom.window.XMLHttpRequest.prototype.send;
+
+            const page = {
+                goto: vi.fn().mockResolvedValue(undefined),
+                wait: vi.fn().mockResolvedValue(undefined),
+                insertText: vi.fn(async (text) => {
+                    const ta = dom.window.document.querySelector('[role="dialog"] textarea');
+                    // Plain textarea keeps text in .value, leaving innerText/textContent empty.
+                    ta.value = text;
+                }),
+                evaluate: vi.fn(async (script) => dom.window.eval(script)),
+            };
+
+            const result = await getCommand().func(page, { text: 'hello redesigned X' });
+
+            expect(result).toEqual([{
+                status: 'success',
+                message: 'Tweet posted successfully.',
+                text: 'hello redesigned X',
+                id: '2099111222333444555',
+                url: 'https://x.com/leo_dev/status/2099111222333444555',
+            }]);
+            expect(dialogClicks).toHaveBeenCalledTimes(1);
+            expect(sidebarClicks).not.toHaveBeenCalled();
+            expect(dom.window.fetch).toBe(origFetch);
+            expect(dom.window.XMLHttpRequest.prototype.send).toBe(origXhrSend);
+            expect(dom.window.__opencli_tw_create_tweet).toBeUndefined();
+        });
+
+        it('falls back to /i/status/<id> via XHR CreateTweet when screen_name is absent and supports DOM textarea insertion', async () => {
+            const { dom, dialogClicks } = makeRedesignedDom({
+                onPostClick: (d) => {
+                    const xhr = new d.window.XMLHttpRequest();
+                    xhr.status = 200;
+                    xhr.responseText = JSON.stringify({
+                        data: { create_tweet: { tweet_results: { result: { rest_id: '2099000000000000001' } } } },
+                    });
+                    xhr.open('POST', '/i/api/graphql/xyz/CreateTweet');
+                    xhr.send('{}');
+                },
+            });
+            const page = {
+                goto: vi.fn().mockResolvedValue(undefined),
+                wait: vi.fn().mockResolvedValue(undefined),
+                evaluate: vi.fn(async (script) => dom.window.eval(script)),
+            };
+
+            const result = await getCommand().func(page, { text: 'dom fallback textarea' });
+
+            expect(dialogClicks).toHaveBeenCalledTimes(1);
+            expect(dom.window.document.querySelector('[role="dialog"] textarea').value).toBe('dom fallback textarea');
+            expect(result).toEqual([{
+                status: 'success',
+                message: 'Tweet posted successfully.',
+                text: 'dom fallback textarea',
+                id: '2099000000000000001',
+                url: 'https://x.com/i/status/2099000000000000001',
+            }]);
+        });
+
+        it('fails explicitly when CreateTweet returns a GraphQL error and restores hooks', async () => {
+            const { dom } = makeRedesignedDom({
+                onPostClick: (d) => {
+                    d.window.__nextFetchReply = {
+                        status: 200,
+                        body: JSON.stringify({ errors: [{ message: 'Status is a duplicate.' }] }),
+                    };
+                    d.window.fetch('/i/api/graphql/abc/CreateTweet', { method: 'POST' });
+                },
+            });
+            const origFetch = dom.window.fetch;
+            const page = {
+                goto: vi.fn().mockResolvedValue(undefined),
+                wait: vi.fn().mockResolvedValue(undefined),
+                insertText: vi.fn(async (text) => {
+                    dom.window.document.querySelector('[role="dialog"] textarea').value = text;
+                }),
+                evaluate: vi.fn(async (script) => dom.window.eval(script)),
+            };
+
+            await expect(getCommand().func(page, { text: 'dup tweet' })).rejects.toMatchObject({
+                code: 'COMMAND_EXEC',
+                message: 'Status is a duplicate.',
+            });
+            expect(dom.window.fetch).toBe(origFetch);
+        });
+
+        it('does not click a disabled dialog Post button even when a sidebar Post button is enabled', async () => {
+            const { dom, sidebarClicks, dialogClicks } = makeRedesignedDom({ postButtonDisabled: true });
+            const page = {
+                goto: vi.fn().mockResolvedValue(undefined),
+                wait: vi.fn().mockResolvedValue(undefined),
+                insertText: vi.fn(async (text) => {
+                    dom.window.document.querySelector('[role="dialog"] textarea').value = text;
+                }),
+                evaluate: vi.fn(async (script) => dom.window.eval(script)),
+            };
+
+            await expect(getCommand().func(page, { text: 'blocked' })).rejects.toThrow('Tweet button is disabled or not found.');
+            expect(dialogClicks).not.toHaveBeenCalled();
+            expect(sidebarClicks).not.toHaveBeenCalled();
+        });
+
+        it('attaches images via [role="dialog"] input[type="file"] and verifies preview without data-testid', async () => {
+            const { dom, dialogClicks } = makeRedesignedDom({
+                onPostClick: (d) => {
+                    d.window.__nextFetchReply = {
+                        status: 200,
+                        body: JSON.stringify({
+                            data: { create_tweet: { tweet_results: { result: { rest_id: '2099000000000000099' } } } },
+                        }),
+                    };
+                    d.window.fetch('/i/api/graphql/img/CreateTweet', { method: 'POST' });
+                },
+            });
+            // Simulate X rendering a blob preview when the dialog file input fires 'change'.
+            const fileInput = dom.window.document.querySelector('[role="dialog"] input[type="file"]');
+            fileInput.addEventListener('change', () => {
+                const img = dom.window.document.createElement('img');
+                img.setAttribute('src', 'blob:https://x.com/preview-1');
+                dom.window.document.querySelector('[role="dialog"]').appendChild(img);
+            });
+            // Minimal DataTransfer polyfill for JSDOM.
+            dom.window.DataTransfer = class {
+                constructor() { this._files = []; this.items = { add: (f) => this._files.push(f) }; }
+                get files() { return this._files; }
+            };
+
+            const page = {
+                goto: vi.fn().mockResolvedValue(undefined),
+                wait: vi.fn().mockResolvedValue(undefined),
+                evaluate: vi.fn(async (script) => dom.window.eval(script)),
+            };
+
+            const result = await getCommand().func(page, { text: 'with redesigned image', images: 'a.png' });
+
+            expect(dialogClicks).toHaveBeenCalledTimes(1);
+            expect(result).toEqual([{
+                status: 'success',
+                message: 'Tweet posted successfully.',
+                text: 'with redesigned image',
+                id: '2099000000000000099',
+                url: 'https://x.com/i/status/2099000000000000099',
+            }]);
+        });
     });
 });
