@@ -17,6 +17,9 @@
 | `opencli chatgpt status` | Check page and login state |
 | `opencli chatgpt image <prompt>` | Generate images in ChatGPT web and optionally save them locally |
 | `opencli chatgpt model <level>` | Switch the ChatGPT web intelligence level |
+| `opencli chatgpt dot-read` | Read the latest messages in your dot's conversation |
+| `opencli chatgpt dot-send <prompt>` | Send a message to your dot without waiting |
+| `opencli chatgpt dot-ask <prompt>` | Send a message to your dot and wait for its reply |
 
 ## Usage Examples
 
@@ -46,6 +49,15 @@ opencli chatgpt new
 # Generate an image and save it to the default directory
 opencli chatgpt image "a cyberpunk city at night"
 
+# Read what your dot (ChatGPT's always-on agent) reported most recently
+opencli chatgpt dot-read --limit 10
+
+# Give your dot a task without waiting for the reply
+opencli chatgpt dot-send "Keep the launch checklist current and draft a summary"
+
+# Ask your dot something and wait for its reply
+opencli chatgpt dot-ask "What needs my decision today?" --timeout 600
+
 # Switch ChatGPT's intelligence level
 opencli chatgpt model fast
 opencli chatgpt model balanced
@@ -70,13 +82,15 @@ opencli chatgpt image "a tiny watercolor fox" --sd true
 
 | Option | Description |
 |--------|-------------|
-| `prompt` | Prompt to send (required for `ask`, `send`, and `image`) |
+| `prompt` | Prompt to send (required for `ask`, `send`, `dot-send`, `dot-ask`, and `image`) |
 | `--timeout` | Max seconds for `ask` to wait for a response (default: `120`) |
+| `--timeout` | Max seconds for `dot-ask` to wait for the dot's reply (default: `300`) |
 | `--wait` | For `deep-research-result`, wait until a Deep Research report completes or becomes extractable |
 | `--stable` | For `deep-research-result`, seconds the report text must remain unchanged when waiting (default: `6`) |
+| `--stable` | For `dot-ask`, seconds the dot conversation must remain unchanged after the dot replies (default: `10`) |
 | `--new` | Start a new conversation before `ask` / `send` |
-| `--markdown` | Convert assistant message HTML to Markdown for `read` / `detail` |
-| `--limit` | Max visible history conversations to return (default: `20`) |
+| `--markdown` | Convert assistant or dot message HTML to Markdown for `read` / `detail` / `dot-read` / `dot-ask` |
+| `--limit` | Max visible history conversations or latest dot messages to return (default: `20`) |
 | `--image` | Local image path to attach before prompting; comma-separated paths are supported |
 | `--op` | Output directory for downloaded images (default: `~/Pictures/chatgpt`) |
 | `--sd` | Skip download and only print the ChatGPT conversation link |
@@ -88,6 +102,9 @@ opencli chatgpt image "a tiny watercolor fox" --sd true
 - `ask` waits for the first stable assistant response after sending. `send` submits only and returns immediately.
 - `ask-file` targets the active composer, selects a compatible document input, and waits for new, visible attachment chips with exact filenames or standard numeric deduplication suffixes. Historical filename text, existing attachments, unrelated media, pending uploads, and error chips do not confirm this upload. The prompt is not sent if readiness cannot be confirmed. Older Browser Bridge versions use the same pinned file input through a compatibility path that transfers bounded chunks before a single file assignment, limited to 25 MB per file; larger files require current native file-input support.
 - `history` reads visible `/c/<id>` links from the ChatGPT sidebar; it does not use private backend APIs.
+- `dot-read`, `dot-send`, and `dot-ask` open `chatgpt.com/dots`, the conversation with your dot. That thread is not a regular `/c/<id>` chat: `history` does not list it and `detail` cannot open it. They read the rendered thread and type into its composer; they do not use private backend APIs.
+- `dot-read` returns the newest rendered messages oldest first with absolute `Time` values. ChatGPT renders the newest messages first and adds older ones afterwards, so a long thread can return fewer messages than `--limit` asks for, and `Index` only counts the returned messages.
+- `dot-ask` returns once the dot has replied, is not shown typing, and the thread has then stayed unchanged for `--stable` seconds. The page shows nothing while a dot thinks or works between messages, so raise `--stable` for dots that answer in several parts, and use `dot-read` for anything that arrives later.
 - `deep-research-result` opens the requested conversation and extracts completed Deep Research output from that conversation's `/backend-api/conversation/<id>` payload, especially `metadata.chatgpt_sdk.widget_state.report_message`. It does not return a success row when no completed report is present.
 - `model` switches the visible ChatGPT web intelligence level. It recognizes the current English labels (`Fast`, `Balanced`, `Advanced`, `Very High`, `Pro`), legacy labels (`Instant`, `Medium`, `High`, `Extra High`), and Chinese labels (`极速`, `均衡`, `高级`, `超高`, `专业`). Advanced and Pro first try ChatGPT's authenticated backend model preference update, then the adapter falls back to the visible picker for UI-only levels. If labels are localized differently, it only falls back to option order after confirming the guarded five-option ChatGPT intelligence picker structure.
 - On the Power slider UI, `fast`, `balanced`, `advanced`, and `very-high` select Low, Medium, High, and Extra High reasoning effort for the current model. Selection uses the visible slider and verifies its resulting value; unavailable levels fail explicitly.
@@ -107,6 +124,7 @@ opencli chatgpt image "a tiny watercolor fox" --sd true
 ## Caveats
 
 - This adapter targets the ChatGPT web UI, not the macOS desktop app.
+- The dot commands need a dot created on the account. Without one they return `EMPTY_RESULT` instead of a success row, and a thread that is still loading after 30 seconds is a `TIMEOUT` error.
 - It depends on the current browser session and can fail if ChatGPT shows login, challenge, quota, or other gating UI.
 - DOM or product changes on ChatGPT can break composer detection, image detection, or export behavior.
 
@@ -114,4 +132,4 @@ opencli chatgpt image "a tiny watercolor fox" --sd true
 
 Identical questions and answers in separate turns are retained by the upstream content-node message reader. Reused inactive ChatGPT automation tabs are activated within their own session.
 
-After a timeout, check `opencli chatgpt read` before sending again: the original message may already have been submitted.
+After a timeout, check `opencli chatgpt read` (or `opencli chatgpt dot-read` for `dot-ask`) before sending again: the original message may already have been submitted.
