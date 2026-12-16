@@ -81,3 +81,10 @@ describe('Instagram user grid', () => {
         }
     });
 });
+
+it('rejects already-rounded XHR numbers and preserves exact composite IDs', async () => {
+    const wrong = webFixture('user', [[{ ...grid([post(9007199254740992)]), responseType: 'json' }]]);
+    await expect(wrong.run()).rejects.toMatchObject({ code: 'COMMAND_EXEC' });
+    const exact = webFixture('user', [[{ ...grid([{ id: '9007199254740993_1', media_type: 1 }]), responseType: 'json' }]]);
+    await expect(exact.run()).resolves.toMatchObject([{ id: '9007199254740993' }]);
+});

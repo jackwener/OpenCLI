@@ -17,7 +17,7 @@
 | `opencli instagram collection-create` | Create a new saved-posts collection |
 | `opencli instagram collection-delete` | Delete a saved-posts collection by name or id |
 
-Profile, user and search use the Instagram web page. If Instagram asks for login or verification, complete it in your browser. A rate limit stops the read. A failed web request does not establish that the username is missing. Grid rows include the media `id` and the post `url` when available. Hidden counts stay null. A stalled grid or page cap raises an error if the requested limit is still unmet.
+Profile, user and search use the Instagram web page. If Instagram asks for login or verification, complete it in your browser. A rate limit stops the read. A failed web request does not establish that the username is missing. Grid rows include the media `id` and the post `url` when available. Hidden counts stay null. An ambiguous multi-part response, invalid account name or imprecise media ID stops the read. A stalled grid or page cap raises an error if the requested limit is still unmet.
 
 For stories, give `instagram download` the account link `https://www.instagram.com/stories/<username>/` or append `<story_id>/` for one item. Files use the exact story ID under `<path>/stories/<username>/`. The command reads media included in the requested page. If the page provides only an account ID, the command reports missing metadata. Highlights are unsupported.
 

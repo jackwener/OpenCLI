@@ -18,6 +18,8 @@ export function webFixture(command, batches, { username = 'fixture', limit = 12,
             requests.push(this.url);
             const { json, text, status = 200 } = this.reply;
             this.status = status;
+            this.responseType = this.reply.responseType ?? 'text';
+            this.response = json;
             this.responseText = text ?? JSON.stringify(json);
             this.dispatchEvent(new window.Event('load'));
         }

@@ -216,3 +216,34 @@ it('follows the main feed without claiming that other branches were consumed', a
 it('does not certify an unrecognized tweet page as empty', async () => {
     await expect(runThread(fakePage([pageOf({ entryId: 'tweet-1', content: {} })]), { coverage: true })).rejects.toThrow();
 });
+
+describe('timeline shape boundaries', () => {
+    it.each([
+        {}, { content: {} }, { entryId: 'module', content: { items: {} } },
+        { content: { itemContent: { tweet_results: { result: { rest_id: '1', __typename: 'TweetUnavailable' } } } } },
+        tweetEntry(9007199254740992), cursorEntry('bottom', '  '),
+    ])('does not certify malformed entries even without a cursor (%#)', async entry => {
+        await expect(runThread(fakePage([pageOf(entry)]), { coverage: true })).rejects.toThrow();
+    });
+
+    it('retains good rows but leaves cursor state unknown for an unreadable branch', async () => {
+        const p = pageOf(tweetEntry('1'), { content: { items: [{}] } });
+        const result = await runThread(fakePage([p]), { coverage: true });
+        expect(result.posts.map(row => row.id)).toEqual(['1']);
+        expect(result.receipt).toMatchObject({ stop_reason: 'upstream_partial', completed: false, has_remaining_cursor: null });
+        await expect(runThread(fakePage([p]))).rejects.toMatchObject({ code: 'COMMAND_EXEC' });
+    });
+
+    it('distinguishes a valid empty response and non-post items from missing data', async () => {
+        const suggestions = { content: { itemContent: { itemType: 'TimelineUser' } } };
+        for (const page of [pageOf(), pageOf(suggestions)]) {
+            expect((await runThread(fakePage([page]), { coverage: true })).receipt)
+                .toMatchObject({ completed: true, has_remaining_cursor: false, rows_seen: 0 });
+        }
+    });
+});
+
+it.each([{ __typename: 'TimelineTimelineItem' }, { __typename: 'TimelineTimelineModule', items: false },
+    { itemContent: { itemType: 'TimelineTweetTombstone' } }])('does not treat a typed container as a non-post (%#)', async content => {
+    await expect(runThread(fakePage([pageOf({ content })]), { coverage: true })).rejects.toThrow();
+});

@@ -182,3 +182,8 @@ it('does not expose upstream error details', async () => {
     await expect(result).rejects.toMatchObject({ code: 'COMMAND_EXEC' });
     await expect(result).rejects.not.toThrow('private detail');
 });
+
+it.each([22, '../other', '  '])('rejects unchainable account handles (%#)', async username => {
+    const f = fixture({ reply: () => [{ response: connection([{ user: { username } }]) }] });
+    await expect(f.run('search')).rejects.toMatchObject({ code: 'COMMAND_EXEC' });
+});

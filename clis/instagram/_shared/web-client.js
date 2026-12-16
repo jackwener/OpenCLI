@@ -1,10 +1,13 @@
+import { evaluateOnce, pageLifetimeCode } from '@jackwener/opencli/browser/utils';
 import { ArgumentError, AuthRequiredError, CliError, CommandExecutionError, EmptyResultError, TimeoutError } from '@jackwener/opencli/errors';
 import { unwrapBrowserResult } from '../../_shared/search-adapter.js';
 import { gotoInstagramHome } from './navigation.js';
 
+export const instagramHandle = /^(?=.*[a-z0-9_])[a-z0-9._]{1,30}$/i;
+
 export function normalizeInstagramUsername(value) {
     const username = String(value ?? '').trim().replace(/^@/, '');
-    if (!/^(?=.*[a-z0-9_])[a-z0-9._]{1,30}$/i.test(username)) {
+    if (!instagramHandle.test(username)) {
         throw new ArgumentError('Invalid Instagram username.', 'Use letters, numbers, underscores and periods.');
     }
     return username;
@@ -57,7 +60,7 @@ async function observeQuery({ operation, username, query, limit, timeoutMs }, re
             if (this.responseURL && !matches(this.responseURL)) return;
             if (this.responseType && !['text', 'json'].includes(this.responseType)) return;
             const text = this.responseType === 'json' ? JSON.stringify(this.response) : this.responseText;
-            queue.push({ target, text, status: this.status });
+            queue.push({ target, text, status: this.status, parsed: this.responseType === 'json' });
         }, { once: true });
         return send.apply(this, arguments);
     }
@@ -78,25 +81,39 @@ async function observeQuery({ operation, username, query, limit, timeoutMs }, re
             if (login()) throw 'auth';
             if (location.origin !== origin || location.pathname.toLowerCase() !== route.toLowerCase()) throw 'route';
             if (!queue.length) { await wait(); continue; }
-            const { target, text, status } = queue.shift();
+            const { target, text, status, parsed } = queue.shift();
             if ((target.after ?? null) !== after) continue;
             if (status === 401 || status === 403) throw 'auth';
             if (status === 429) throw 'rate';
             if (status >= 400) throw 'http';
             if (/^\s*</.test(text)) throw /accounts\/login|challenge_required|checkpoint_required/i.test(text) ? 'auth' : 'malformed';
             const raw = String(text).replace(/^for \(;;\);/, '');
-            const parse = part => JSON.parse(part, (key, value, context) =>
-                (key === 'pk' || key === 'id') && typeof value === 'number'
-                    ? context?.source ?? (Number.isSafeInteger(value) ? String(value) : null) : value);
-            let json;
-            try { json = parse(raw); }
-            catch { try { json = parse(raw.split('\n')[0]); } catch { throw 'malformed'; } }
-            const message = json?.errors?.[0]?.message ?? json?.message;
-            if (json?.challenge || /login_required|challenge_required|checkpoint_required/i.test(message)) throw 'auth';
-            if (/wait a few minutes|rate.?limit|too many/i.test(message)) throw 'rate';
-            if (json?.errors?.length || json?.status === 'fail') throw 'graphql';
-            if (!json?.data) throw 'malformed';
-            return { data: json.data, target };
+            const parse = part => JSON.parse(part, (key, value, context) => {
+                if ((key !== 'pk' && key !== 'id') || typeof value !== 'number') return value;
+                // An XHR JSON object was already rounded by the browser. Only
+                // the original response text can recover the source digits.
+                if (!parsed && context?.source) return context.source;
+                return Number.isSafeInteger(value) ? String(value) : null;
+            });
+            let records;
+            try { records = [parse(raw)]; }
+            catch {
+                try { records = raw.split('\n').filter(line => line.trim()).map(parse); }
+                catch { throw 'malformed'; }
+            }
+            let data;
+            for (const json of records) {
+                if (!json || (json.errors != null && !Array.isArray(json.errors))) throw 'malformed';
+                const messages = [json.message, ...(json.errors ?? []).map(error => error?.message)];
+                if (json.challenge || messages.some(m => /login_required|challenge_required|checkpoint_required/i.test(m))) throw 'auth';
+                if (messages.some(m => /wait a few minutes|rate.?limit|too many/i.test(m))) throw 'rate';
+                if (json.errors?.length || json.status === 'fail') throw 'graphql';
+                if (json.extensions && !('data' in json) && Object.keys(json).length === 1) continue;
+                if (data || !json.data || json.incremental || json.hasNext === true) throw 'malformed';
+                data = json.data;
+            }
+            if (!data) throw 'malformed';
+            return { data, target };
         }
         throw 'timeout';
     };
@@ -122,9 +139,12 @@ export async function readInstagramWeb(page, options, read) {
     await gotoInstagramHome(page, true);
     let result;
     try {
-        result = unwrapBrowserResult(await page.evaluate(`(${observeQuery.toString()})(${JSON.stringify(settings)}, ${read.toString()})`));
-    } catch {
-        throw new CommandExecutionError('Instagram page request failed.', 'Check the target page in your browser before retrying.');
+        result = unwrapBrowserResult(await evaluateOnce(page, `(${observeQuery.toString()})(${JSON.stringify(settings)}, ${read.toString()})`));
+    } catch (error) {
+        const code = pageLifetimeCode(error);
+        const hint = 'Check the target page in your browser before retrying.';
+        if (code) throw new CliError(code, 'Instagram page request interrupted.', hint);
+        throw new CommandExecutionError('Instagram page request failed.', hint);
     }
     const hint = 'Check the requested page in Instagram. Wait before retrying.';
     switch (result?.kind) {
