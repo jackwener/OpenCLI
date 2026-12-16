@@ -426,7 +426,7 @@ describe('youtube search', () => {
         expect(page.__fetchMock).toHaveBeenCalledTimes(10);
     });
 
-    it('returns accumulated rows at the page cap when --partial is set, including the last fetched page', async () => {
+    it.each([false, true])('reads the last fetched page in both modes (partial=%s)', async (partial) => {
         const responses = Array.from({ length: 10 }, (_, index) =>
             response(payload(index === 9
                 ? [video('last'), continuation('cursor-10')]
@@ -435,7 +435,7 @@ describe('youtube search', () => {
             initialData: payload([video('first'), continuation('cursor-0')]),
             responses,
         });
-        const rows = await getRegistry().get('youtube/search').func(page, { query: 'test', limit: 5, partial: true });
+        const rows = await getRegistry().get('youtube/search').func(page, { query: 'test', limit: partial ? 5 : 2, partial });
         expect(rows.map(row => row.video_id)).toEqual(['first', 'last']);
         expect(rows.map(row => row.rank)).toEqual([1, 2]);
         expect(page.__fetchMock).toHaveBeenCalledTimes(10);

@@ -11,6 +11,7 @@
  */
 
 import { Command } from 'commander';
+import { loadLazyCommand } from './adapter-loader.js';
 import { emitFailure } from './command-output.js';
 import { executeCommand, prepareCommandArgs } from './execution.js';
 import {
@@ -102,14 +103,15 @@ export function registerCommandToProgram(siteCmd: Command, cmd: CliCommand): voi
       if (Object.keys(optionSources).length > 0) {
         rawKwargs.__opencliOptionSources = optionSources;
       }
-      const kwargs = prepareCommandArgs(cmd, rawKwargs);
+      const resolved = await loadLazyCommand(cmd);
+      const kwargs = prepareCommandArgs(resolved, rawKwargs);
 
       const verbose = optionsRecord.verbose === true;
       const format = typeof optionsRecord.format === 'string' ? optionsRecord.format : 'json';
       const formatExplicit = subCmd.getOptionValueSource('format') === 'cli';
       if (verbose) process.env.OPENCLI_VERBOSE = '1';
       const globals = typeof subCmd.optsWithGlobals === 'function' ? subCmd.optsWithGlobals() as Record<string, unknown> : {};
-      const result = await executeCommand(cmd, kwargs, verbose, {
+      const result = await executeCommand(resolved, kwargs, verbose, {
         prepared: true,
         ...(typeof globals.profile === 'string' && globals.profile.trim() ? { profile: globals.profile.trim() } : {}),
         ...(typeof optionsRecord.trace === 'string' && optionsRecord.trace !== 'off' ? { trace: optionsRecord.trace } : {}),
@@ -123,7 +125,6 @@ export function registerCommandToProgram(siteCmd: Command, cmd: CliCommand): voi
         return;
       }
 
-      const resolved = getRegistry().get(fullName(cmd)) ?? cmd;
       if (verbose && (!result || (Array.isArray(result) && result.length === 0))) {
         log.warn('Command returned an empty result.');
       }

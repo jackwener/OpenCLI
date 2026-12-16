@@ -4,6 +4,7 @@ import { TWITTER_BEARER_TOKEN } from './utils.js';
 const QUERY_ID_PATTERN = /^[A-Za-z0-9_-]+$/;
 const SCREEN_NAME_PATTERN = /^[A-Za-z0-9_]{1,15}$/;
 const TWEET_PATH_PATTERN = /^\/(?:[^/]+|i)\/status\/(\d+)\/?$/;
+const TWEET_MEDIA_PATH_PATTERN = /^(\/(?:[^/]+|i)\/status\/(\d+))(?:\/(?:photo|video)\/\d+)?\/?$/;
 const TWEET_HOSTS = new Set(['x.com', 'twitter.com']);
 const SCREEN_NAME_HOSTS = new Set(['x.com', 'twitter.com', 'mobile.twitter.com']);
 const USER_BY_SCREEN_NAME_FEATURES = {
@@ -45,7 +46,7 @@ function isTwitterHost(hostname) {
         || hostname.endsWith('.twitter.com');
 }
 
-export function parseTweetUrl(rawUrl) {
+export function parseTweetUrl(rawUrl, options = {}) {
     const value = String(rawUrl ?? '').trim();
     if (!value) {
         throw new ArgumentError('twitter tweet URL cannot be empty', 'Example: opencli twitter retweet https://x.com/jack/status/20');
@@ -60,6 +61,21 @@ export function parseTweetUrl(rawUrl) {
     const hostname = parsed.hostname.toLowerCase();
     if (parsed.protocol !== 'https:' || !isTwitterHost(hostname)) {
         throw new ArgumentError(`Invalid tweet URL host: ${value}`, 'Use a full https://x.com/<user>/status/<id> URL');
+    }
+    if (options.allowMediaSuffix) {
+        const match = parsed.pathname.match(TWEET_MEDIA_PATH_PATTERN);
+        if (!match?.[2]) {
+            throw new ArgumentError(`Could not extract tweet ID from URL: ${value}`, 'Use a full https://x.com/<user>/status/<id> URL');
+        }
+        // Strip optional /photo/<n> or /video/<n> media lightbox suffix so
+        // media downloaders always navigate to the canonical status URL.
+        if (parsed.pathname !== match[1]) {
+            parsed.pathname = match[1];
+        }
+        return {
+            id: match[2],
+            url: parsed.toString(),
+        };
     }
     const match = parsed.pathname.match(TWEET_PATH_PATTERN);
     if (!match?.[1]) {

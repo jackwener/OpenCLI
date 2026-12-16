@@ -12,12 +12,12 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { execSync, execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { PLUGINS_DIR } from './discovery.js';
-import { managedPluginPath } from './plugin-path.js';
+import { getMonoreposDir as resolveMonoreposDir, getPluginLockFilePath, getPluginsDir } from './config-paths.js';
+import { isPluginSwap, managedPluginPath } from './plugin-path.js';
 import { getErrorMessage, PluginError } from './errors.js';
 import { log } from './logger.js';
 import { isRecord } from './utils.js';
-import { linkHostOpencli, resolveHostOpencliRoot } from './plugin-runtime.js';
+import { hostPackagePath, linkHostOpencli, resolveHostOpencliRoot } from './plugin-runtime.js';
 import {
   readPluginManifest,
   isMonorepo,
@@ -30,18 +30,23 @@ const isWindows = process.platform === 'win32';
 const LOCAL_PLUGIN_SOURCE_PREFIX = 'local:';
 
 /** Get home directory, respecting HOME environment variable for test isolation. */
+/** Resolve home directory, preferring HOME / USERPROFILE over os.homedir() so test overrides work on Windows too. */
 function getHomeDir(): string {
   return process.env.HOME || process.env.USERPROFILE || os.homedir();
 }
 
-/** Path to the lock file that tracks installed plugin versions. */
-export function getLockFilePath(): string {
-  return path.join(getHomeDir(), '.opencli', 'plugins.lock.json');
+function pluginsDir(): string {
+  return getPluginsDir(getHomeDir());
 }
 
-/** Monorepo clones directory: ~/.opencli/monorepos/ */
+/** Path to the lock file that tracks installed plugin versions. */
+export function getLockFilePath(): string {
+  return getPluginLockFilePath(getHomeDir());
+}
+
+/** Monorepo clones directory: $OPENCLI_CONFIG_DIR/monorepos or ~/.opencli/monorepos/ */
 export function getMonoreposDir(): string {
-  return path.join(getHomeDir(), '.opencli', 'monorepos');
+  return resolveMonoreposDir(getHomeDir());
 }
 
 export type PluginSourceRecord =
@@ -195,15 +200,65 @@ function resolveStoredPluginSource(lockEntry: LockEntry | undefined, pluginDir: 
 // ── Filesystem helpers ──────────────────────────────────────────────────────
 
 /**
- * Move a directory, with EXDEV fallback.
+ * Windows antivirus / search indexers transiently hold open handles on freshly
+ * written directories, causing fs.renameSync to fail with EPERM/EBUSY/EACCES (#2940).
+ */
+const WINDOWS_TRANSIENT_RENAME_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
+const WINDOWS_RENAME_RETRY_DELAYS_MS = [50, 100, 200] as const;
+
+interface RenameRetryOptions {
+  platform?: NodeJS.Platform;
+  sleepMs?: (ms: number) => void;
+}
+
+function sleepSyncMs(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+function renameSyncWithRetry(
+  from: string,
+  to: string,
+  fsOps: Pick<typeof fs, 'renameSync'> = fs,
+  opts: RenameRetryOptions = {},
+): void {
+  const platform = opts.platform ?? process.platform;
+  const sleep = opts.sleepMs ?? sleepSyncMs;
+  const delays = WINDOWS_RENAME_RETRY_DELAYS_MS;
+
+  for (let attempt = 0; ; attempt++) {
+    try {
+      fsOps.renameSync(from, to);
+      return;
+    } catch (err: unknown) {
+      const code = (err as NodeJS.ErrnoException | null)?.code;
+      if (
+        platform !== 'win32'
+        || attempt >= delays.length
+        || !code
+        || !WINDOWS_TRANSIENT_RENAME_CODES.has(code)
+      ) {
+        throw err;
+      }
+      sleep(delays[attempt]);
+    }
+  }
+}
+
+/**
+ * Move a directory, with EXDEV fallback and bounded Windows transient rename retry.
  * fs.renameSync fails when source and destination are on different
  * filesystems (e.g. /tmp → ~/.opencli). In that case we copy then remove.
  */
 type MoveDirFsOps = Pick<typeof fs, 'renameSync' | 'cpSync' | 'rmSync'>;
 
-function moveDir(src: string, dest: string, fsOps: MoveDirFsOps = fs): void {
+function moveDir(
+  src: string,
+  dest: string,
+  fsOps: MoveDirFsOps = fs,
+  retryOpts: RenameRetryOptions = {},
+): void {
   try {
-    fsOps.renameSync(src, dest);
+    renameSyncWithRetry(src, dest, fsOps, retryOpts);
   } catch (err: unknown) {
     if ((err as NodeJS.ErrnoException).code === 'EXDEV') {
       try {
@@ -336,6 +391,7 @@ function beginReplaceDir(
   stagingDir: string,
   dest: string,
   fsOps: ReplaceDirFsOps = fs,
+  retryOpts: RenameRetryOptions = {},
 ): TransactionHandle {
   const destExisted = fsOps.existsSync(dest);
   fsOps.mkdirSync(path.dirname(dest), { recursive: true });
@@ -345,15 +401,15 @@ function beginReplaceDir(
   let settled = false;
 
   try {
-    moveDir(stagingDir, tempDest, fsOps);
+    moveDir(stagingDir, tempDest, fsOps, retryOpts);
     if (backupDest) {
-      fsOps.renameSync(dest, backupDest);
+      renameSyncWithRetry(dest, backupDest, fsOps, retryOpts);
     }
-    fsOps.renameSync(tempDest, dest);
+    renameSyncWithRetry(tempDest, dest, fsOps, retryOpts);
   } catch (err) {
     try { fsOps.rmSync(tempDest, { recursive: true, force: true }); } catch {}
     if (backupDest && !fsOps.existsSync(dest)) {
-      try { fsOps.renameSync(backupDest, dest); } catch {}
+      try { renameSyncWithRetry(backupDest, dest, fsOps, retryOpts); } catch {}
     }
     throw err;
   }
@@ -371,7 +427,7 @@ function beginReplaceDir(
       settled = true;
       try { fsOps.rmSync(dest, { recursive: true, force: true }); } catch {}
       if (backupDest) {
-        try { fsOps.renameSync(backupDest, dest); } catch {}
+        try { renameSyncWithRetry(backupDest, dest, fsOps, retryOpts); } catch {}
       }
       try { fsOps.rmSync(tempDest, { recursive: true, force: true }); } catch {}
     },
@@ -394,13 +450,13 @@ function beginReplaceSymlink(target: string, linkPath: string): TransactionHandl
   try {
     fs.symlinkSync(target, tempLink, linkType);
     if (backupLink) {
-      fs.renameSync(linkPath, backupLink);
+      renameSyncWithRetry(linkPath, backupLink);
     }
-    fs.renameSync(tempLink, linkPath);
+    renameSyncWithRetry(tempLink, linkPath);
   } catch (err) {
     removePathSync(tempLink);
     if (backupLink && !pathExistsSync(linkPath)) {
-      try { fs.renameSync(backupLink, linkPath); } catch {}
+      try { renameSyncWithRetry(backupLink, linkPath); } catch {}
     }
     throw err;
   }
@@ -418,7 +474,7 @@ function beginReplaceSymlink(target: string, linkPath: string): TransactionHandl
       settled = true;
       removePathSync(linkPath);
       if (backupLink && !pathExistsSync(linkPath)) {
-        try { fs.renameSync(backupLink, linkPath); } catch {}
+        try { renameSyncWithRetry(backupLink, linkPath); } catch {}
       }
       removePathSync(tempLink);
     },
@@ -486,7 +542,7 @@ function writeLockFileWithFs(
 
   try {
     fsOps.writeFileSync(tempPath, JSON.stringify(lock, null, 2) + '\n');
-    fsOps.renameSync(tempPath, lockPath);
+    renameSyncWithRetry(tempPath, lockPath, fsOps);
   } catch (err) {
     try { fsOps.rmSync(tempPath, { force: true }); } catch {}
     throw err;
@@ -566,6 +622,12 @@ function installDependencies(dir: string): void {
   if (!fs.existsSync(pkgJsonPath)) return;
 
   try {
+    hostPackagePath(dir);
+  } catch (err) {
+    throw new PluginError(`Failed to link the host OpenCLI package into ${dir}: ${getErrorMessage(err)}`,
+      'Use real directories for node_modules and its @jackwener scope.');
+  }
+  try {
     // --ignore-scripts is a security boundary, not an optimization: the plugin
     // repo was just cloned from an untrusted third-party Git URL, and without
     // this flag npm would execute preinstall/install/postinstall lifecycle
@@ -584,7 +646,7 @@ function installDependencies(dir: string): void {
   }
 }
 
-function finalizePluginRuntime(pluginDir: string): void {
+function requireHostLink(pluginDir: string): void {
   // Symlink host opencli so TS plugins resolve '@jackwener/opencli/registry'
   // against the running host, not a stale npm-published version.
   if (!linkHostOpencli(pluginDir)) {
@@ -593,7 +655,10 @@ function finalizePluginRuntime(pluginDir: string): void {
       'Check that the plugin directory is writable and retry the install or update.'
     );
   }
+}
 
+function finalizePluginRuntime(pluginDir: string): void {
+  requireHostLink(pluginDir);
   // Transpile .ts → .js via esbuild (production node can't load .ts directly).
   transpilePluginTs(pluginDir);
 }
@@ -621,8 +686,11 @@ function postInstallMonorepoLifecycle(repoDir: string, pluginDirs: string[]): vo
     if (pluginDir !== repoDir && hasOwnDependencies(pluginDir)) {
       installDependencies(pluginDir);
     }
-    finalizePluginRuntime(pluginDir);
   }
+  // Workspace installs can prune links. Publish them last, including the root
+  // that Node searches when resolving imports from sibling shared packages.
+  if (!pluginDirs.includes(repoDir)) requireHostLink(repoDir);
+  for (const pluginDir of pluginDirs) finalizePluginRuntime(pluginDir);
 }
 
 function ensureStandalonePluginReady(pluginDir: string): void {
@@ -719,7 +787,7 @@ export function installPlugin(source: string): string | string[] {
 
   const { name: repoName, subPlugin } = parsed;
   managedPluginPath(getMonoreposDir(), repoName);
-  if (subPlugin !== undefined) managedPluginPath(PLUGINS_DIR, subPlugin);
+  if (subPlugin !== undefined) managedPluginPath(pluginsDir(), subPlugin);
 
   if (parsed.type === 'local') {
     return installLocalPlugin(parsed.localPath!, repoName);
@@ -752,9 +820,9 @@ function installSinglePlugin(
   manifest: PluginManifest | null,
 ): string {
   const pluginName = manifest?.name ?? name;
-  const targetDir = managedPluginPath(PLUGINS_DIR, pluginName);
+  const targetDir = managedPluginPath(pluginsDir(), pluginName);
 
-  if (fs.existsSync(targetDir)) {
+  if (pathExistsSync(targetDir)) {
     throw new PluginError(`Plugin "${pluginName}" is already installed at ${targetDir}`, 'Use "opencli plugin uninstall" first, or pick a different name.');
   }
 
@@ -798,33 +866,23 @@ function installLocalPlugin(localPath: string, name: string): string {
   }
 
   const pluginName = manifest?.name ?? name;
-  const targetDir = managedPluginPath(PLUGINS_DIR, pluginName);
+  const targetDir = managedPluginPath(pluginsDir(), pluginName);
 
-  if (fs.existsSync(targetDir)) {
+  if (pathExistsSync(targetDir)) {
     throw new PluginError(`Plugin "${pluginName}" is already installed at ${targetDir}`, 'Use "opencli plugin uninstall" first, or pick a different name.');
   }
 
-  const validation = validatePluginStructure(localPath);
-  if (!validation.valid) {
-    throw new PluginError(`Invalid plugin structure:\n- ${validation.errors.join('\n- ')}`);
-  }
-
-  fs.mkdirSync(PLUGINS_DIR, { recursive: true });
-
+  ensureStandalonePluginReady(localPath);
   const resolvedPath = path.resolve(localPath);
-  const linkType = isWindows ? 'junction' : 'dir';
-  fs.symlinkSync(resolvedPath, targetDir, linkType);
-
-  installDependencies(localPath);
-  finalizePluginRuntime(localPath);
-
   const lock = readLockFile();
-  const commitHash = getCommitHash(localPath);
   upsertLockEntry(lock, pluginName, {
     source: { kind: 'local', path: resolvedPath },
-    commitHash: commitHash ?? 'local',
+    commitHash: getCommitHash(localPath) ?? 'local',
   });
-  writeLockFile(lock);
+  runTransaction(tx => {
+    tx.track(beginReplaceSymlink(resolvedPath, targetDir));
+    writeLockFile(lock);
+  });
 
   return pluginName;
 }
@@ -872,7 +930,7 @@ function installMonorepo(
   }
 
   let pluginsToInstall = getEnabledPlugins(effectiveManifest);
-  for (const plugin of pluginsToInstall) managedPluginPath(PLUGINS_DIR, plugin.name);
+  for (const plugin of pluginsToInstall) managedPluginPath(pluginsDir(), plugin.name);
 
   // If a specific sub-plugin was requested, filter to just that one
   if (subPlugin) {
@@ -893,7 +951,7 @@ function installMonorepo(
   const lock = readLockFile();
   const eligiblePlugins: Array<{ name: string; entry: typeof pluginsToInstall[number]['entry'] }> = [];
 
-  fs.mkdirSync(PLUGINS_DIR, { recursive: true });
+  fs.mkdirSync(pluginsDir(), { recursive: true });
 
   for (const { name, entry } of pluginsToInstall) {
     // Check sub-plugin level compatibility (overrides top-level)
@@ -920,7 +978,7 @@ function installMonorepo(
       continue;
     }
 
-    const linkPath = managedPluginPath(PLUGINS_DIR, name);
+    const linkPath = managedPluginPath(pluginsDir(), name);
     if (fs.existsSync(linkPath)) {
       log.warn(`Skipping "${name}": already installed at ${linkPath}`);
       continue;
@@ -949,7 +1007,7 @@ function installMonorepo(
 
   publishMonorepoPlugins(
     repoDir,
-    PLUGINS_DIR,
+    pluginsDir(),
     publishPlugins,
     repoAlreadyInstalled ? undefined : { stagingDir: cloneDir, parentDir: monoreposDir },
     (commitHash) => {
@@ -993,7 +1051,7 @@ function collectUpdatedMonorepoPlugins(
 
   for (const [pluginName, entry] of Object.entries(lock)) {
     if (entry.source.kind !== 'monorepo' || entry.source.repoName !== monoName) continue;
-    managedPluginPath(PLUGINS_DIR, pluginName);
+    managedPluginPath(pluginsDir(), pluginName);
     const manifestEntry = manifest.plugins?.[pluginName];
     if (!manifestEntry || manifestEntry.disabled) {
       throw new Error(`Installed sub-plugin "${pluginName}" no longer exists in ${cloneUrl}`);
@@ -1063,9 +1121,11 @@ function updateStandaloneLockEntry(
  * directory when no more sub-plugins reference it.
  */
 export function uninstallPlugin(name: string): void {
-  const targetDir = managedPluginPath(PLUGINS_DIR, name);
-  if (!fs.existsSync(targetDir)) {
-    throw new Error(`Plugin "${name}" is not installed.`);
+  const targetDir = managedPluginPath(pluginsDir(), name);
+  // An installed link can outlive its target. Inspect the entry itself once.
+  const entry = fs.lstatSync(targetDir, { throwIfNoEntry: false });
+  if (!entry) {
+    throw new PluginError(`Plugin "${name}" is not installed.`, 'Run "opencli plugin list" to check installed names.');
   }
 
   const lock = readLockFile();
@@ -1075,10 +1135,7 @@ export function uninstallPlugin(name: string): void {
     ? managedPluginPath(getMonoreposDir(), lockEntry.source.repoName)
     : undefined;
 
-  // Check if this is a symlink (monorepo sub-plugin)
-  const isSymlink = isSymlinkSync(targetDir);
-
-  if (isSymlink) {
+  if (entry.isSymbolicLink()) {
     // Remove symlink only (not the actual directory)
     fs.unlinkSync(targetDir);
   } else {
@@ -1117,7 +1174,7 @@ function isSymlinkSync(p: string): boolean {
  * for all sub-plugins from the same monorepo.
  */
 export function updatePlugin(name: string): void {
-  const targetDir = managedPluginPath(PLUGINS_DIR, name);
+  const targetDir = managedPluginPath(pluginsDir(), name);
   if (!fs.existsSync(targetDir)) {
     throw new Error(`Plugin "${name}" is not installed.`);
   }
@@ -1164,7 +1221,7 @@ export function updatePlugin(name: string): void {
 
       publishMonorepoPlugins(
         monoDir,
-        PLUGINS_DIR,
+        pluginsDir(),
         updatedPlugins.map((plugin) => ({ name: plugin.name, subPath: plugin.manifestEntry.path })),
         { stagingDir: tmpCloneDir, parentDir: path.dirname(monoDir) },
         (commitHash) => {
@@ -1229,15 +1286,16 @@ export function updateAllPlugins(): UpdateResult[] {
  * Reads opencli-plugin.json for description/version when available.
  */
 export function listPlugins(): PluginInfo[] {
-  if (!fs.existsSync(PLUGINS_DIR)) return [];
+  if (!fs.existsSync(pluginsDir())) return [];
 
-  const entries = fs.readdirSync(PLUGINS_DIR, { withFileTypes: true });
+  const entries = fs.readdirSync(pluginsDir(), { withFileTypes: true });
   const lock = readLockFile();
   const plugins: PluginInfo[] = [];
 
   for (const entry of entries) {
+    if (isPluginSwap(entry.name)) continue;
     // Accept both real directories and symlinks (monorepo sub-plugins)
-    const pluginDir = path.join(PLUGINS_DIR, entry.name);
+    const pluginDir = path.join(pluginsDir(), entry.name);
     const isDir = entry.isDirectory() || isSymlinkSync(pluginDir);
     if (!isDir) continue;
 
@@ -1539,6 +1597,7 @@ export {
   installLocalPlugin as _installLocalPlugin,
   isLocalPluginSource as _isLocalPluginSource,
   moveDir as _moveDir,
+  beginReplaceDir as _beginReplaceDir,
   resolvePluginSource as _resolvePluginSource,
   resolveStoredPluginSource as _resolveStoredPluginSource,
   toStoredPluginSource as _toStoredPluginSource,

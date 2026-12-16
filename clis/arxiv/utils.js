@@ -4,15 +4,12 @@
  * arXiv exposes a public Atom/XML API — no key required.
  * https://info.arxiv.org/help/api/index.html
  */
+import { atomEntries, readPublicFeed } from '../_shared/public-feed.js';
 import { ArgumentError, CommandExecutionError } from '@jackwener/opencli/errors';
 export const ARXIV_BASE = 'https://export.arxiv.org/api/query';
 const ARXIV_CATEGORY_PATTERN = /^[a-z]+(?:-[a-z]+)*(?:\.[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*)?$/;
 export async function arxivFetch(params) {
-    const resp = await fetch(`${ARXIV_BASE}?${params}`);
-    if (!resp.ok) {
-        throw new CommandExecutionError(`arXiv API HTTP ${resp.status}`, 'Check your search term or paper ID');
-    }
-    return resp.text();
+    return readPublicFeed(`${ARXIV_BASE}?${params}`, { label: 'arXiv API', seconds: 15 });
 }
 export function normalizeArxivLimit(value, defaultValue, maxValue, label = 'limit') {
     const raw = value ?? defaultValue;
@@ -70,30 +67,21 @@ function extractAllAttr(xml, tag, attr) {
         out.push(m[1]);
     return out;
 }
-/** Find the href of the first <link> tag matching a given rel. */
-function findLinkHref(xml, rel) {
-    const re = /<link\b([^>]*)\/?>/g;
-    let m;
-    while ((m = re.exec(xml)) !== null) {
-        const attrs = m[1];
-        if (new RegExp(`\\brel="${rel}"`).test(attrs)) {
-            const h = attrs.match(/\bhref="([^"]*)"/);
-            if (h)
-                return h[1];
-        }
-    }
-    return '';
-}
-/** Parse Atom XML feed into structured entries. */
-export function parseEntries(xml) {
-    const entryRe = /<entry>([\s\S]*?)<\/entry>/g;
+export const ARXIV_ID = /^(?:\d{4}\.\d{4,5}|[a-z][\w.-]*\/\d{7})(?:v[1-9]\d*)?$/i;
+
+export function parseEntries(xml, { requestedId } = {}) {
     const entries = [];
-    let m;
-    while ((m = entryRe.exec(xml)) !== null) {
-        const e = m[1];
-        const rawId = extract(e, 'id');
-        const arxivId = rawId.replace(/^https?:\/\/arxiv\.org\/abs\//, '').replace(/v\d+$/, '');
-        const pdf = findLinkHref(e, 'related') || `https://arxiv.org/pdf/${arxivId}`;
+    for (const e of atomEntries(xml, 'arXiv')) {
+        const id = extract(e, 'id');
+        const versionedId = id.match(/^https?:\/\/arxiv\.org\/abs\/(.+)$/)?.[1];
+        if (!versionedId || !ARXIV_ID.test(versionedId)) throw new CommandExecutionError('arXiv returned a malformed entry ID');
+        const arxivId = versionedId.replace(/v\d+$/, '');
+        const linkId = /v\d+$/.test(requestedId) ? versionedId : arxivId;
+        if (requestedId && linkId !== requestedId) {
+            throw new CommandExecutionError('arXiv returned a different paper or revision', 'Verify the requested ID before retrying.');
+        }
+        // The Atom id identifies the actual revision. A related link may point elsewhere.
+        const pdf = `https://arxiv.org/pdf/${versionedId}`;
         entries.push({
             id: arxivId,
             title: decodeEntities(extract(e, 'title').replace(/\s+/g, ' ')),
@@ -105,7 +93,7 @@ export function parseEntries(xml) {
             categories: extractAllAttr(e, 'category', 'term').join(', '),
             comment: decodeEntities(extract(e, 'arxiv:comment').replace(/\s+/g, ' ')),
             pdf,
-            url: `https://arxiv.org/abs/${arxivId}`,
+            url: `https://arxiv.org/abs/${linkId}`,
         });
     }
     return entries;

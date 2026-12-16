@@ -1,18 +1,16 @@
 import { cli, Strategy } from '@jackwener/opencli/registry';
 import { ArgumentError, CommandExecutionError, EmptyResultError } from '@jackwener/opencli/errors';
+import { LINKEDIN_DOMAIN, normalizeWhitespace, parseLimit, requireLinkedInCookie } from './shared.js';
 import {
+  SALES_INBOX_URL,
   THREAD_DECORATION,
   THREADS_BASE,
   encodeRestliDecoration,
-  fetchInboxRows,
   fetchSalesnavJson,
-  getCsrf,
-  normalizeWhitespace,
-  parseLimit,
-} from './salesnav-inbox.js';
+  iterateSalesnavInbox,
+  salesnavThreadUrl,
+} from './salesnav-messaging.js';
 
-const LINKEDIN_DOMAIN = 'www.linkedin.com';
-const SALES_INBOX_URL = 'https://www.linkedin.com/sales/inbox/';
 const DEFAULT_MESSAGE_LIMIT = 200;
 const THREAD_PAGE_SIZE = 20;
 
@@ -57,10 +55,6 @@ function parseThreadInput(value) {
     // Fall through to name matching for non-URL text.
   }
   return ['name', raw.toLowerCase()];
-}
-
-function salesnavThreadUrl(threadId) {
-  return threadId ? `https://www.linkedin.com/sales/inbox/${encodeURIComponent(threadId)}` : '';
 }
 
 function threadApiUrl(threadId, messageCount) {
@@ -133,16 +127,20 @@ function threadMatchesInput(row, parsed) {
   return false;
 }
 
-async function resolveThreadId(page, input, { maxPages = 30 } = {}) {
+async function resolveThreadId(page, csrf, input, maxPages) {
   const parsed = parseThreadInput(input);
   if (parsed[0] === 'empty') throw new ArgumentError('thread or recipient is required');
   if (parsed[0] === 'thread_id') return parsed[1];
-  const inboxRows = await fetchInboxRows(page, { limit: 500, maxPages });
-  const match = inboxRows.find((row) => threadMatchesInput(row, parsed));
-  if (!match) {
-    throw new EmptyResultError('linkedin salesnav-thread', `No Sales Navigator thread matched ${input}`);
+  let threadId;
+  for await (const row of iterateSalesnavInbox(page, csrf, maxPages)) {
+    if (!threadMatchesInput(row, parsed)) continue;
+    if (threadId) {
+      throw new ArgumentError('Multiple Sales Navigator conversations match this recipient', 'Use a thread ID or inbox URL from linkedin salesnav-inbox.');
+    }
+    threadId = row.thread_id;
   }
-  return match.thread_id;
+  if (!threadId) throw new EmptyResultError('linkedin salesnav-thread', 'No Sales Navigator thread matched this recipient.');
+  return threadId;
 }
 
 async function fetchThreadWithPagination(page, csrf, threadId, limit = DEFAULT_MESSAGE_LIMIT) {
@@ -151,7 +149,8 @@ async function fetchThreadWithPagination(page, csrf, threadId, limit = DEFAULT_M
   let thread = null;
   for (let attempts = 0; attempts < 30; attempts += 1) {
     thread = await fetchSalesnavJson(page, csrf, threadApiUrl(threadId, requested), 'Sales Navigator messaging thread API');
-    const total = Number(thread?.totalMessageCount || 0);
+    if (thread?.id !== threadId) throw new CommandExecutionError('Sales Navigator returned a different thread than requested');
+    const total = Number(thread.totalMessageCount || 0);
     const have = Array.isArray(thread?.messages) ? thread.messages.length : 0;
     if (have >= limit || (total && have >= total) || requested >= limit) break;
     let nextRequested = requested + THREAD_PAGE_SIZE;
@@ -185,12 +184,12 @@ cli({
     if (!page) throw new CommandExecutionError('Browser session required for linkedin salesnav-thread');
     const input = normalizeWhitespace(args['thread-or-recipient']);
     if (!input) throw new ArgumentError('thread-or-recipient is required');
-    const limit = parseLimit(args.limit, DEFAULT_MESSAGE_LIMIT);
-    const maxPages = parseLimit(args['max-pages'], 30);
+    const limit = parseLimit(args.limit, DEFAULT_MESSAGE_LIMIT, 500);
+    const maxPages = parseLimit(args['max-pages'], 30, 500, '--max-pages');
     await page.goto(SALES_INBOX_URL);
     await page.wait(4);
-    const threadId = await resolveThreadId(page, input, { maxPages });
-    const csrf = await getCsrf(page);
+    const csrf = await requireLinkedInCookie(page, 'linkedin salesnav-thread');
+    const threadId = await resolveThreadId(page, csrf, input, maxPages);
     const thread = await fetchThreadWithPagination(page, csrf, threadId, limit);
     const messages = parseSalesnavThreadMessages(thread).slice(0, limit);
     if (messages.length === 0) throw new EmptyResultError('linkedin salesnav-thread', `No messages found for ${threadId}`);
