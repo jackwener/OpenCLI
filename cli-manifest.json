@@ -17230,7 +17230,7 @@
   {
     "site": "instagram",
     "name": "download",
-    "description": "Download images and videos from Instagram posts and reels",
+    "description": "Download images and videos from Instagram posts, reels, and stories",
     "access": "read",
     "domain": "www.instagram.com",
     "strategy": "cookie",
@@ -17241,7 +17241,7 @@
         "type": "str",
         "required": true,
         "positional": true,
-        "help": "Instagram post / reel / tv URL"
+        "help": "Instagram post / reel / tv / story URL"
       },
       {
         "name": "path",
