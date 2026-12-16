@@ -93,12 +93,19 @@ export function FeaturesPage({ language, t }: { language: Language; t: T }) {
 
   async function toggleAutostart(enabled: boolean) {
     setTogglingAutostart(true);
+    setAutostartError('');
     try {
       const next = await tauri.autostartSetEnabled(enabled);
       setAutostart(next);
-      toast.success(next.enabled ? t('launchAtLoginOn') : t('launchAtLoginOff'));
+      if (next.status === 'error') {
+        toast.error(next.message || t('launchAtLoginSaveFailed'));
+      } else if (next.status === 'enabled_pending') {
+        toast.warning(next.message || t('launchAtLoginPending'));
+      } else {
+        toast.success(next.enabled ? t('launchAtLoginOn') : t('launchAtLoginOff'));
+      }
     } catch (error) {
-      toast.error(`${t('launchAtLogin')}: ${formatError(error)}`);
+      toast.error(`${t('launchAtLoginSaveFailed')}: ${formatError(error)}`);
     } finally {
       setTogglingAutostart(false);
     }
@@ -177,7 +184,12 @@ export function FeaturesPage({ language, t }: { language: Language; t: T }) {
           </div>
           <Switch
             checked={keepAwakeEnabled}
-            disabled={togglingAwake || !keepAwakeSupported || keepAwake?.helperInstalled === false}
+            disabled={
+              togglingAwake ||
+              !keepAwake ||
+              !keepAwakeSupported ||
+              keepAwake.helperInstalled === false
+            }
             onCheckedChange={(checked) => void toggleKeepAwake(checked)}
             aria-label={t('keepAwake')}
           />
@@ -236,11 +248,15 @@ export function FeaturesPage({ language, t }: { language: Language; t: T }) {
             aria-label={t('launchAtLogin')}
           />
         </CardHeader>
-        {autostartError && (
+        {(autostartError || autostart?.status === 'error') && (
           <CardContent className="pt-1">
             <Alert variant="warning">
-              <div className="font-medium">{t('launchAtLoginLoadFailed')}</div>
-              <div className="mt-0.5 text-muted-foreground">{autostartError}</div>
+              <div className="font-medium">
+                {autostartError ? t('launchAtLoginLoadFailed') : t('launchAtLoginSaveFailed')}
+              </div>
+              <div className="mt-0.5 text-muted-foreground">
+                {autostartError || autostart?.message}
+              </div>
             </Alert>
           </CardContent>
         )}
@@ -282,6 +298,11 @@ export function FeaturesPage({ language, t }: { language: Language; t: T }) {
                   {target.linked.length > 0 && (
                     <Badge variant="accent" className="tabular text-[10.5px]">
                       {t('skillsStatusLinked').replace('{count}', String(target.linked.length))}
+                    </Badge>
+                  )}
+                  {target.unmanaged.length > 0 && (
+                    <Badge variant="warning" className="tabular text-[10.5px]">
+                      {t('skillsStatusConflict').replace('{count}', String(target.unmanaged.length))}
                     </Badge>
                   )}
                   {target.missing.length > 0 && (

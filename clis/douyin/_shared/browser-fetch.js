@@ -1,4 +1,4 @@
-import { AuthRequiredError, CliError, CommandExecutionError, EXIT_CODES, getErrorMessage } from '@jackwener/opencli/errors';
+import { AuthRequiredError, CliError, CommandExecutionError, EXIT_CODES } from '@jackwener/opencli/errors';
 import { unwrapEvaluateResult } from './evaluate-result.js';
 
 const signatureRejection = /\b(?:sign(?:ature)? invalid|invalid (?:request )?signature|signature verification failed)\b|签名(?:无效|错误|校验失败)/i;
@@ -14,7 +14,8 @@ function stripUrlQueries(text) {
  * This ensures a_bogus signing and cookies are handled automatically by the browser.
  */
 export async function browserFetch(page, method, url, options = {}) {
-    const request = `${method} ${url.split(/[?#]/, 1)[0]}`;
+    const target = new URL(url);
+    const request = `${method} ${target.origin}${target.pathname}`;
     const js = `
     (async () => {
       const controller = new AbortController();
@@ -32,7 +33,7 @@ export async function browserFetch(page, method, url, options = {}) {
         });
         const text = await res.text();
         const response = { httpStatus: res.status };
-        if (res.status === 429) response.retryAfter = res.headers.get('Retry-After');
+        if (res.status === 429) response.retryAfter = res.headers?.get('Retry-After');
         if (!text.trim()) return response;
         try {
           return { ...response, data: JSON.parse(text) };
@@ -40,7 +41,7 @@ export async function browserFetch(page, method, url, options = {}) {
           return { ...response, bodyPreview: text.slice(0, 500) };
         }
       } catch (error) {
-        return { fetchError: String(error && error.message || error) };
+        return { failure: controller.signal.aborted ? 'timeout' : 'network' };
       } finally {
         clearTimeout(timer);
       }
@@ -51,28 +52,40 @@ export async function browserFetch(page, method, url, options = {}) {
         response = unwrapEvaluateResult(await page.evaluate(js));
     }
     catch (error) {
-        throw new CommandExecutionError(`Douyin API request failed (${request}): ${stripUrlQueries(getErrorMessage(error))}`);
+        if (error instanceof CliError) throw error;
+        throw new CommandExecutionError(`Douyin API request failed (${request})`, 'Check the active Douyin page and browser connection.');
     }
 
-    const { httpStatus, data, bodyPreview, retryAfter, fetchError } = response ?? {};
-    if (fetchError !== undefined) {
-        throw new CommandExecutionError(`Douyin API error -1 at ${request}: ${stripUrlQueries(fetchError)}`);
+    const { httpStatus, data, bodyPreview, failure } = response ?? {};
+    if (failure === 'timeout' || failure === 'network') {
+        const error = new CommandExecutionError(`Douyin API ${failure} failure at ${request}`, 'Check the connection before retrying.');
+        throw Object.assign(error, { details: { reason: failure } });
+    }
+    if (!Number.isInteger(httpStatus)) {
+        throw new CommandExecutionError(`Missing HTTP status from Douyin API (${request})`);
     }
     const httpOk = httpStatus >= 200 && httpStatus < 300;
+    const details = { httpStatus };
     const businessCode = data?.status_code;
-    const details = { httpStatus, ...(['number', 'string'].includes(typeof businessCode) ? { businessCode } : {}) };
+    if (Number.isSafeInteger(businessCode) || (typeof businessCode === 'string' && /^-?\d{1,10}$/.test(businessCode))) {
+        details.businessCode = businessCode;
+    }
     if (httpStatus === 429) {
+        const value = response.retryAfter;
+        const retryAfter = typeof value === 'string' && (/^\d{1,10}$/.test(value)
+            || (Number.isFinite(Date.parse(value)) && new Date(value).toUTCString() === value)) ? value : undefined;
         const hint = retryAfter ? `Wait before retrying (Retry-After: ${retryAfter}).` : 'Wait before retrying.';
         const error = new CliError('RATE_LIMITED', `Douyin API rate limited ${request} (HTTP 429)`, hint, EXIT_CODES.TEMPFAIL);
         throw Object.assign(error, { details: { ...details, ...(retryAfter ? { retryAfter } : {}) } });
     }
 
     // A retired or gated endpoint may still answer 200 with an empty body (#1405, #1587).
-    if ((httpOk && data == null && bodyPreview === undefined) || response == null) {
-        throw new CommandExecutionError(
+    if (httpOk && data == null && bodyPreview === undefined) {
+        const error = new CommandExecutionError(
             `Empty response from Douyin API (${request})`,
-            'The endpoint may have been retired or may now require signed parameters.',
+            'Check whether this endpoint still returns data on the Douyin page.',
         );
+        throw Object.assign(error, { details: { ...details, reason: 'empty' } });
     }
     if (httpOk && bodyPreview === undefined) {
         if (Array.isArray(data) || typeof data !== 'object') {
@@ -100,7 +113,7 @@ export async function browserFetch(page, method, url, options = {}) {
         throw Object.assign(error, { details: { ...details, reason: 'verification_required' } });
     }
     if (loginRequired.test(message) || /^(?:log[ -]?in|sign[ -]?in|登录|登陆)$/i.test(title)) {
-        throw Object.assign(new AuthRequiredError('creator.douyin.com', `Douyin requires login for ${where}`), { details });
+        throw Object.assign(new AuthRequiredError(target.hostname, `Douyin requires login for ${where}`), { details });
     }
     if (httpStatus === 401 || httpStatus === 403) {
         const error = new CommandExecutionError(`Douyin API refused access to ${where}`,
@@ -109,11 +122,11 @@ export async function browserFetch(page, method, url, options = {}) {
     }
     // Do not echo HTTP error bodies or headers: they can include request data.
     if (!httpOk) {
-        throw Object.assign(new CommandExecutionError(`Douyin API request failed for ${where}`), { details });
+        throw Object.assign(new CommandExecutionError(`Douyin API request failed for ${where}`), { details: { ...details, reason: 'http' } });
     }
     if (bodyPreview !== undefined) {
-        throw new CommandExecutionError(`Douyin API error -2 at ${request}: JSON parse failed: ${stripUrlQueries(bodyPreview)}`);
+        throw Object.assign(new CommandExecutionError(`JSON parse failed for ${where}`), { details: { ...details, reason: 'parse' } });
     }
-    const detail = stripUrlQueries(String(data.status_msg ?? data.message ?? 'unknown error'));
-    throw Object.assign(new CommandExecutionError(`Douyin API error ${businessCode} at ${request}: ${detail}`), { details });
+    const label = details.businessCode === undefined ? 'Douyin API returned an invalid status' : `Douyin API error ${details.businessCode}`;
+    throw Object.assign(new CommandExecutionError(`${label} at ${where}`), { details });
 }

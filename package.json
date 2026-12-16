@@ -33,6 +33,8 @@
   "files": [
     "dist/src/",
     "clis/",
+    "docs/guide/",
+    "docs/zh/guide/",
     "skills/opencli-*/**",
     "cli-manifest.json",
     "scripts/",

@@ -35,7 +35,11 @@ export function SelectContent({
 }: BaseSelect.Popup.Props & { sideOffset?: number }) {
   return (
     <BaseSelect.Portal>
-      <BaseSelect.Positioner sideOffset={sideOffset} className="z-50 outline-none">
+      <BaseSelect.Positioner
+        sideOffset={sideOffset}
+        alignItemWithTrigger={false}
+        className="z-50 outline-none"
+      >
         <BaseSelect.Popup
           className={cn(
             'min-w-[var(--anchor-width)] max-h-72 overflow-y-auto rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-[0_10px_30px_-8px_rgb(0_0_0/0.24)] outline-none transition-all duration-120 data-[starting-style]:opacity-0 data-[starting-style]:scale-[0.97] data-[ending-style]:opacity-0 data-[ending-style]:scale-[0.97]',

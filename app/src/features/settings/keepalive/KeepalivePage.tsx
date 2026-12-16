@@ -38,7 +38,7 @@ export function KeepalivePage({ language, t }: { language: Language; t: T }) {
   const [loadingSites, setLoadingSites] = useState(true);
   const [sitesError, setSitesError] = useState('');
   const [togglingMaster, setTogglingMaster] = useState(false);
-  const [updatingTime, setUpdatingTime] = useState(false);
+  const [togglingSites, setTogglingSites] = useState<Set<string>>(() => new Set());
   const [refreshingSites, setRefreshingSites] = useState<Set<string>>(() => new Set());
 
   const loadSites = useCallback(async () => {
@@ -71,35 +71,56 @@ export function KeepalivePage({ language, t }: { language: Language; t: T }) {
   }
 
   async function updateScheduleTime(nextTime: string) {
-    setUpdatingTime(true);
     try {
       await tauri.authRefreshSetScheduleTime(nextTime);
       await refetchAuthRefresh();
     } catch (error) {
       toast.error(`${t('keepaliveScheduleTime')}: ${formatError(error)}`);
-    } finally {
-      setUpdatingTime(false);
+      throw error;
     }
   }
 
   async function toggleSite(site: string, enabled: boolean) {
+    if (togglingSites.has(site)) return;
+    setTogglingSites((prev) => new Set(prev).add(site));
     try {
       await tauri.authRefreshSetSiteEnabled(site, enabled);
       await refetchAuthRefresh();
     } catch (error) {
       toast.error(`${site}: ${formatError(error)}`);
+    } finally {
+      setTogglingSites((prev) => {
+        const next = new Set(prev);
+        next.delete(site);
+        return next;
+      });
     }
   }
 
   async function runSiteNow(site: string) {
     setRefreshingSites((prev) => new Set(prev).add(site));
     try {
-      await tauri.authRefreshRunSite(site);
-      await refetchAuthRefresh();
-      toast.success(`${site}: ${t('keepaliveStatusRefreshed')}`);
+      const nextState = await tauri.authRefreshRunSite(site);
+      const entry = nextState?.perSite?.[site];
+      const st = entry?.status;
+      if (st === 'not_logged_in') {
+        toast.warning(`${site}: ${entry?.message || t('keepaliveStatusNotLoggedIn')}`);
+      } else if (st === 'error') {
+        toast.error(`${site}: ${entry?.message || t('keepaliveStatusError')}`);
+      } else if (st === 'unsupported') {
+        toast.info(`${site}: ${entry?.message || t('keepaliveStatusUnsupported')}`);
+      } else if (st === 'touched') {
+        toast.success(`${site}: ${t('keepaliveStatusTouched')}`);
+      } else if (st === 'refreshed') {
+        toast.success(`${site}: ${t('keepaliveStatusRefreshed')}`);
+      } else {
+        toast.info(`${site}: ${entry?.message || t('keepaliveStatusPending')}`);
+      }
     } catch (error) {
       toast.error(`${site}: ${formatError(error)}`);
     } finally {
+      // Refresh status even on error because Rust persists error state & failure count.
+      await refetchAuthRefresh().catch(() => {});
       setRefreshingSites((prev) => {
         const next = new Set(prev);
         next.delete(site);
@@ -166,8 +187,8 @@ export function KeepalivePage({ language, t }: { language: Language; t: T }) {
             </div>
             <TimeInput
               value={config?.scheduleTime ?? '12:00'}
-              disabled={!config?.enabled || updatingTime}
-              onChange={(next) => void updateScheduleTime(next)}
+              disabled={!config?.enabled}
+              onChange={(next) => updateScheduleTime(next)}
               aria-label={t('keepaliveScheduleTime')}
             />
           </div>
@@ -246,7 +267,7 @@ export function KeepalivePage({ language, t }: { language: Language; t: T }) {
                     </Button>
                     <Switch
                       checked={enabled}
-                      disabled={!config?.enabled}
+                      disabled={!config?.enabled || togglingSites.has(site)}
                       onCheckedChange={(checked) => void toggleSite(site, checked)}
                       aria-label={site}
                     />

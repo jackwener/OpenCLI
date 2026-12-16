@@ -103,3 +103,24 @@ function copyToClipboard(text, btn) {
     },
   );
 }
+
+// Profile preference stays available while the daemon is offline.
+const groupingKey = 'opencli_browser_tab_groups_enabled';
+const grouping = document.getElementById('browserTabGrouping');
+const groupingError = document.getElementById('groupingError');
+chrome.storage.local.get(groupingKey).then(settings => {
+  grouping.checked = settings[groupingKey] !== false;
+  grouping.disabled = false;
+  grouping.addEventListener('change', async () => {
+    grouping.disabled = true;
+    groupingError.hidden = true;
+    try {
+      await chrome.storage.local.set({ [groupingKey]: grouping.checked });
+    } catch {
+      grouping.checked = !grouping.checked;
+      groupingError.hidden = false;
+    } finally {
+      grouping.disabled = false;
+    }
+  });
+}).catch(() => { groupingError.hidden = false; });

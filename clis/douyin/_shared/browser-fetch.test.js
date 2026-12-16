@@ -4,7 +4,7 @@ import { emitFailure, emitResult } from '../../../dist/src/command-output.js';
 import { browserFetch } from './browser-fetch.js';
 
 const endpoint = 'https://www.douyin.com/api/test';
-const creatorLoginHint = 'Please open Chrome or Chromium and log in to https://creator.douyin.com';
+const loginHint = 'Please open Chrome or Chromium and log in to https://www.douyin.com';
 
 function makeScriptPage(body, { status = 200, headers, envelope = false } = {}) {
     return {
@@ -58,7 +58,7 @@ describe('browserFetch', () => {
             hint: expect.stringContaining('Signing in again will not fix'),
             details: { reason: 'signature_rejected', httpStatus, ...(businessCode === undefined ? {} : { businessCode }) },
         });
-        expect(error.hint).not.toBe(creatorLoginHint);
+        expect(error.hint).not.toBe(loginHint);
         if (businessCode === undefined) expect(error.details).not.toHaveProperty('businessCode');
         if (httpStatus === 200) expect(error.message).not.toContain('HTTP 403');
     });
@@ -78,7 +78,7 @@ describe('browserFetch', () => {
         [403, '<html><title>Sign in</title></html>'],
     ])('preserves AUTH_REQUIRED for an explicit login signal (HTTP %s)', async (status, body) => {
         expect(await readFailure(makeScriptPage(body, { status }))).toMatchObject({
-            code: 'AUTH_REQUIRED', exitCode: 77, hint: creatorLoginHint,
+            code: 'AUTH_REQUIRED', exitCode: 77, hint: loginHint,
         });
     });
 
@@ -97,7 +97,7 @@ describe('browserFetch', () => {
     it.each([403, 200])('does not infer a login problem from permission alone (HTTP %s)', async status => {
         const error = await readFailure(makeScriptPage('{"status_code":403,"status_msg":"permission denied"}', { status }));
         expect(error).toMatchObject({ code: 'COMMAND_EXEC', details: { httpStatus: status, businessCode: 403 } });
-        expect(error.hint).not.toBe(creatorLoginHint);
+        expect(error.hint).not.toBe(loginHint);
         expect(error.message).toContain(status === 200 ? 'Douyin API error 403' : 'HTTP 403');
         if (status === 200) expect(error.message).not.toContain('HTTP 403');
     });
@@ -135,13 +135,13 @@ describe('browserFetch', () => {
     ])('keeps the HTTP 200 empty response diagnostic for %j (bridge envelope: %s)', async (body, envelope) => {
         expect(await readFailure(makeScriptPage(body, { envelope }))).toMatchObject({
             code: 'COMMAND_EXEC', message: expect.stringContaining('Empty response from Douyin API'),
-            hint: 'The endpoint may have been retired or may now require signed parameters.',
+            hint: 'Check whether this endpoint still returns data on the Douyin page.',
         });
     });
 
     it('keeps a non-JSON HTTP 200 body as a parse failure', async () => {
         expect(await readFailure(makeScriptPage('<html>gateway</html>'))).toMatchObject({
-            code: 'COMMAND_EXEC', message: expect.stringMatching(/Douyin API error -2.*JSON parse failed: <html>gateway<\/html>/),
+            code: 'COMMAND_EXEC', message: expect.stringContaining('JSON parse failed'), details: { reason: 'parse', httpStatus: 200 },
         });
     });
 
@@ -160,7 +160,24 @@ describe('browserFetch', () => {
     it('wraps a rejected browser evaluation', async () => {
         const page = { evaluate: vi.fn().mockRejectedValue(new SyntaxError('Unexpected token < in JSON')) };
         expect(await readFailure(page)).toMatchObject({
-            code: 'COMMAND_EXEC', message: `Douyin API request failed (GET ${endpoint}): Unexpected token < in JSON`,
+            code: 'COMMAND_EXEC', message: `Douyin API request failed (GET ${endpoint})`,
         });
     });
+});
+
+it.each([
+    ['<html>private-example</html>', {}],
+    ['{"status_code":404,"status_msg":"private-example"}', {}],
+    ['{"status_code":"private-example"}', {}],
+    ['error', { status: 429, headers: { 'Retry-After': 'private-example' } }],
+])('keeps untrusted response text out of the failure envelope', async (body, options) => {
+    const error = await readFailure(makeScriptPage(body, options));
+    expect(JSON.stringify(error)).not.toContain('private-example');
+});
+
+it('points login guidance to the site used by the request', async () => {
+    const body = '{"status_code":8,"status_msg":"请先登录"}';
+    expect((await readFailure(makeScriptPage(body))).hint).toContain('https://www.douyin.com');
+    expect((await readFailure(makeScriptPage(body), 'https://creator.douyin.com/api/test')).hint)
+        .toContain('https://creator.douyin.com');
 });

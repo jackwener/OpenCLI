@@ -45,7 +45,9 @@ export function SidebarNav({
   hasUpdate: boolean;
   t: T;
 }) {
-  const isMac = (status?.environment.platform ?? 'macos') === 'macos';
+  const fallbackMac =
+    typeof navigator !== 'undefined' && /macintosh|mac os x/i.test(navigator.userAgent);
+  const isMac = status ? status.environment.platform === 'macos' : fallbackMac;
   const readiness = deriveReadiness(status, t);
   const inCapabilities = CAPABILITY_PAGES.includes(page);
 
@@ -64,7 +66,7 @@ export function SidebarNav({
     <aside className="flex h-full w-[228px] shrink-0 flex-col border-r border-sidebar-border bg-sidebar text-sidebar-foreground select-none">
       {/* macOS traffic light drag strip */}
       <div
-        data-tauri-drag-region
+        data-tauri-drag-region={isMac ? '' : undefined}
         className={cn('shrink-0 px-3.5', isMac ? 'pt-9 pb-2.5' : 'pt-3.5 pb-2.5')}
       >
         <div className="flex items-center gap-2.5 pointer-events-none">

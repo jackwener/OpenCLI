@@ -18,6 +18,12 @@
     </td>
     <td valign="middle"><b>赞助商 <a href="https://niuproxy.com/?utm_source=OpenCLI&amp;utm_medium=OpenCLI&amp;ref=OpenCLI">NiuProxy</a>（Sponsor）</b> — NiuProxy Plus: 100TB $0.20/GB, 10TB $0.25/GB. PAY2: 10% off recharges. Promo: Nov 19–Dec 19, 2026.</td>
   </tr>
+  <tr>
+    <td width="252" valign="middle">
+      <a href="https://www.thordata.com/products/serp-api?op=rhea&amp;from=CLI"><img src="assets/thordata.svg" width="240" height="80" alt="Thordata"></a>
+    </td>
+    <td valign="middle"><b>赞助商 <a href="https://www.thordata.com/products/serp-api?op=rhea&amp;from=CLI">Thordata</a>（Sponsor）</b> — Give your AI agents live Google and Bing results with Thordata’s SERP API.</td>
+  </tr>
 </table>
 
 OpenCLI 是开源的 **通用浏览器自动化 CLI（AI Agent 浏览器控制与站点适配器框架）**（Apache-2.0，内置 170+ 站点适配器），可作为 **agent-browser 的替代工具**。直接复用本机已登录 Chrome 会话进行导航、点击、填表、提取和截图，无需导出 Cookie，命令本身不内置 LLM 推理开销。一行安装：`npm install -g @jackwener/opencli` · [竞品对比（browser-use / Playwright MCP / agent-browser）](https://opencli.info/compare) · [高频场景](https://opencli.info/use-cases) · [llms.txt](https://opencli.info/llms.txt) · [迁移指南](./docs/zh/guide/agent-browser-alternative.md)。
@@ -61,8 +67,8 @@ adapter 开发入口统一为 `adapter init|check|test`；`state --diagnostics` 
 OpenCLI runtime，帮你安装 / 修复受管理的 `opencli` 命令，并提供系统托盘
 UI 来做环境诊断、更新、浏览器登录态保活和网页转 Markdown。
 
-**方式 A — OpenCLIApp（已在 [`app/`](./app) 开源，macOS / Windows 推荐）：**
-从 <https://opencli.info/download> 下载最新版 App（或在 [`app/`](./app) 从源码构建），安装后打开一次，通过引导完成 `opencli` 命令、Browser Bridge（支持 Chrome / Edge / Brave / Arc / Chromium）与 Agent Skills 的配置。
+**方式 A — OpenCLIApp（已在 [`app/`](https://github.com/jackwener/OpenCLI/tree/main/app) 开源，macOS / Windows 推荐）：**
+从 <https://opencli.info/download> 下载最新版 App（或在 [`app/`](https://github.com/jackwener/OpenCLI/tree/main/app) 从源码构建），安装后打开一次，通过引导完成 `opencli` 命令、Browser Bridge（支持 Chrome / Edge / Brave / Arc / Chromium）与 Agent Skills 的配置。
 
 **方式 B — npm 全局安装（纯 CLI / CI / 服务器）：**
 通过 npm 安装时，OpenCLI 要求 **Node.js >= 20.18.1**。
@@ -90,7 +96,20 @@ OpenCLI 通过轻量 Browser Bridge 扩展和本地微型 daemon 与 Chrome/Chro
 opencli doctor
 ```
 
-### 4. 跑第一个命令
+### 4. 可选：为 Chrome profile 命名
+
+每个 Chrome profile 都有独立的 OpenCLI 扩展实例。如果你使用多个 Chrome profile，可以列出已连接的 profile，并为它们设置本地别名：
+
+```bash
+opencli profile list
+opencli profile rename <contextId> work
+opencli profile use work
+opencli --profile work browser state --session main
+```
+
+只有一个已连接的 profile 时，OpenCLI 会自动使用它。多个 profile 同时连接且未设置默认值时，OpenCLI 会提示你选择，不会自行猜测。
+
+### 5. 跑第一个命令
 
 ```bash
 opencli list
@@ -176,17 +195,20 @@ Agent 在内部自动处理所有 `opencli browser` 命令——你只需用自�
 
 当你需要的网站还没覆盖时，用 `opencli-adapter-author` skill，全流程：
 
-1. **侦察**站点，分类 pattern（SPA / SSR / JSONP / Token / Streaming）
-2. **发现** endpoint——network 精读、initial state、bundle 搜索、token 溯源，或 interceptor 兜底
+1. **检查站点**。运行 `opencli browser open https://example.com --session research` 和 `opencli browser state --diagnostics --session research`，判断站点类型和认证方式
+2. **定位接口**。用 `opencli browser network --session research` 查看捕获的请求，加 `--static` 分析已加载脚本中的候选请求。按需检查初始状态、脚本或认证流程
 3. **定认证**——`PUBLIC` / `COOKIE` / `INTERCEPT` / `UI` / `LOCAL`
 4. **字段解码** + 设计输出列
-5. `opencli browser recon analyze <url>` → `opencli browser recon init <site>/<name>` → 写适配器 → `opencli browser recon verify <site>/<name>`
-6. 站点知识沉到 `~/.opencli/sites/<site>/`，下次同站点直接吃缓存
+5. `opencli adapter init <site>/<name>` → 写适配器 → `opencli adapter check <site>/<name>` → `opencli adapter test <site>/<name>`（用 `--args` 传入命令所需参数）
+6. 按需保存可复用的站点笔记和验证样本
+
+`adapter check` 只校验定义，不执行适配器。`adapter test` 会运行命令，并可与已有样本比较。写入型适配器可能更改账号数据。
 
 ## 配置
 
 | 变量 | 默认值 | 说明 |
 |------|--------|------|
+| `OPENCLI_PROFILE` | — | 多个 Chrome profile 同时连接时，指定 Browser Bridge 使用的 profile 别名或 contextId |
 | `OPENCLI_WINDOW` | 命令默认值 | 设为 `foreground` 或 `background` 来覆盖 Browser Bridge 窗口位置。浏览器型命令也支持 `--window <foreground\|background>` |
 | `OPENCLI_SITE_SESSION` | adapter 默认值 | 设为 `ephemeral` 或 `persistent`，覆盖浏览器型 adapter 命令的 `siteSession` 元数据。`ephemeral` 会在命令结束时释放一次性标签页，自动化窗口会保留为可复用的容器；`persistent` 会复用该站点的 session。命令级 `--site-session` 优先。 |
 | `OPENCLI_CLOSE_OWNED_TAB` | `0` | 设为 `1`，显式关闭会话或一次性 adapter 清理时关闭当前租约拥有的标签，不保留空白占位页。需要支持此功能的 Browser Bridge 扩展。 |
@@ -227,7 +249,7 @@ Browser Bridge daemon 与扩展的通信端口固定为 `localhost:19825`，不�
 | **huodongxing** | `events` |
 | **midjourney** | `login` `whoami` `settings` `quota` `generate` `describe` `history` `status` `action` `download` |
 
-精选清单 — **[→ 查看全部 100+ 站点和命令](./docs/adapters/index.md)**（小红书 / B站 / 知乎 / Twitter / Reddit / 抖音 / 微博 / 微信读书 / 小宇宙 / 1688 / 夸克 / Spotify / 牛客 / arxiv / Chess.com / Bilibili / 等）。
+精选清单 — **[→ 查看全部 100+ 站点和命令](https://github.com/jackwener/OpenCLI/blob/main/docs/adapters/index.md)**（小红书 / B站 / 知乎 / Twitter / Reddit / 抖音 / 微博 / 微信读书 / 小宇宙 / 1688 / 夸克 / Spotify / 牛客 / arxiv / Chess.com / Bilibili / 等）。
 
 ## 下载支持
 
@@ -302,13 +324,15 @@ opencli weixin download --url "https://mp.weixin.qq.com/s/xxx" --output ./weixin
 
 ## 输出格式
 
-所有内置命令都支持 `--format` / `-f`，可选值为 `table`、`json`（默认）、`yaml`、`md`、`csv`。
-`list` 命令也支持同样的格式参数，同时继续兼容 `--json`。
+适配器命令支持 `--format` / `-f`，可选值为 `table`、`plain`、`json`（默认）、`yaml`、`md`、`csv`、`jsonl`（每行一个 JSON 值）。
+`list --catalog` 支持 `json`、`jsonl` 和 `yaml`。
 
 ```bash
 opencli list -f yaml            # 用 YAML 列出命令注册表
 opencli bilibili hot -f table   # 默认：富文本表格
 opencli bilibili hot -f json    # JSON（适合传给 jq 或者各类 AI Agent）
+opencli bilibili hot -f jsonl   # 每行输出一条结果
+opencli list --catalog -f jsonl # 每行输出一条命令
 opencli bilibili hot -f yaml    # YAML（更适合人类直接阅读）
 opencli bilibili hot -f md      # Markdown
 opencli bilibili hot -f csv     # CSV

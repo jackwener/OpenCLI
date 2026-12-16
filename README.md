@@ -18,6 +18,12 @@
     </td>
     <td valign="middle"><b>Sponsored by <a href="https://niuproxy.com/?utm_source=OpenCLI&amp;utm_medium=OpenCLI&amp;ref=OpenCLI">NiuProxy</a></b> — NiuProxy Plus: 100TB $0.20/GB, 10TB $0.25/GB. PAY2: 10% off recharges. Promo: Nov 19–Dec 19, 2026.</td>
   </tr>
+  <tr>
+    <td width="252" valign="middle">
+      <a href="https://www.thordata.com/products/serp-api?op=rhea&amp;from=CLI"><img src="assets/thordata.svg" width="240" height="80" alt="Thordata"></a>
+    </td>
+    <td valign="middle"><b>Sponsored by <a href="https://www.thordata.com/products/serp-api?op=rhea&amp;from=CLI">Thordata</a></b> — Give your AI agents live Google and Bing results with Thordata’s SERP API.</td>
+  </tr>
 </table>
 
 OpenCLI is a **general-purpose browser automation CLI for AI agents** and an **agent-browser alternative** (Apache-2.0, 170+ built-in site adapters). Navigate, inspect, click, fill forms, extract, and screenshot websites through your logged-in Chrome — zero cookie export and zero built-in LLM token overhead. Install: `npm install -g @jackwener/opencli` · [Compare vs browser-use / Playwright MCP / agent-browser](https://opencli.info/compare) · [Use Cases](https://opencli.info/use-cases) · [llms.txt](https://opencli.info/llms.txt) · [Migration guide](./docs/guide/agent-browser-alternative.md).
@@ -60,8 +66,8 @@ For desktop use, start with **OpenCLIApp**. It bundles the OpenCLI runtime,
 keeps the managed `opencli` command installed, and gives you a system tray UI
 for setup, diagnostics, updates, browser-login keepalive, and Web → Markdown.
 
-**Option A — OpenCLIApp (open source in [`app/`](./app), recommended for macOS / Windows):**
-Download the latest app from <https://opencli.info/download> (or build from source in [`app/`](./app)), install it, then
+**Option A — OpenCLIApp (open source in [`app/`](https://github.com/jackwener/OpenCLI/tree/main/app), recommended for macOS / Windows):**
+Download the latest app from <https://opencli.info/download> (or build from source in [`app/`](https://github.com/jackwener/OpenCLI/tree/main/app)), install it, then
 open the app once to complete the guided setup for the `opencli` command,
 Browser Bridge (Chrome, Edge, Brave, Arc, Chromium), and agent skills.
 
@@ -99,7 +105,7 @@ Each Chrome profile runs its own OpenCLI extension instance. If you use multiple
 opencli profile list
 opencli profile rename <contextId> work
 opencli profile use work
-opencli --profile work browser main state
+opencli --profile work browser state --session main
 ```
 
 With only one connected profile, OpenCLI uses it automatically. With multiple connected profiles and no default, OpenCLI asks you to choose instead of guessing.
@@ -216,12 +222,14 @@ Available browser commands include `open`, `state`, `click`, `type`, `fill`, `se
 
 When the site you need is not yet covered, use the `opencli-adapter-author` skill end-to-end:
 
-1. **Recon** the site and pick a pattern (SPA / SSR / JSONP / Token / Streaming).
-2. **Discover** the right endpoint — network inspection, initial state, bundle search, token trace, or interceptor fallback.
+1. **Inspect** the site with `opencli browser open https://example.com --session research` and `opencli browser state --diagnostics --session research`, then pick a pattern (SPA / SSR / JSONP / Token / Streaming).
+2. **Discover** the right endpoint — use `opencli browser network --session research` for captured requests or add `--static` for candidates from loaded scripts. Inspect initial state, bundles, or token flow as needed.
 3. **Pick auth** — `PUBLIC` / `COOKIE` / `INTERCEPT` / `UI` / `LOCAL`.
 4. **Decode** response fields and design output columns.
-5. `opencli browser recon analyze <url>` → `opencli browser recon init <site>/<name>` → write adapter → `opencli browser recon verify <site>/<name>`.
-6. Site knowledge persists to `~/.opencli/sites/<site>/` so the next adapter for the same site starts from context.
+5. `opencli adapter init <site>/<name>` → write adapter → `opencli adapter check <site>/<name>` → `opencli adapter test <site>/<name>` (pass required command arguments with `--args`).
+6. Keep reusable site notes and verification fixtures when they help future work.
+
+`adapter check` validates definitions without executing the adapter. `adapter test` runs the command and optionally compares an existing fixture. Write adapters can change account data.
 
 ## Configuration
 
@@ -230,7 +238,7 @@ When the site you need is not yet covered, use the `opencli-adapter-author` skil
 | `OPENCLI_PROFILE` | — | Browser Bridge profile alias/contextId to use when multiple Chrome profiles are connected |
 | `OPENCLI_WINDOW` | command default | Set to `foreground` or `background` to override Browser Bridge window placement. Browser-backed commands also accept `--window <foreground\|background>`. |
 | `OPENCLI_SITE_SESSION` | adapter default | Set to `ephemeral` or `persistent` to override `siteSession` metadata for browser-backed adapter commands. `ephemeral` releases the one-shot tab when the command finishes, and the automation window stays open as a reusable container; `persistent` reuses the site's session. Per-command `--site-session` takes precedence. |
-| `OPENCLI_CLOSE_OWNED_TAB` | `0` | Set to `1` to close the current owned tab on explicit session close or one-shot adapter cleanup instead of keeping a blank placeholder. Requires a supporting Browser Bridge extension. |
+| `OPENCLI_CLOSE_OWNED_TAB` | `0` | Set to `1` to close the current owned tab on explicit session close or one-shot adapter cleanup instead of keeping a reusable placeholder. Requires a supporting Browser Bridge extension. |
 | `OPENCLI_SITE_SLOTS` | — | Pool sites onto warm persistent tabs, e.g. `xiaohongshu:1:1500-3000,weibo:2` (`site:poolSize[:minMs[-maxMs]]`). Each command run borrows one slot tab exclusively (reads included) and queues when all are busy; the optional interval spaces runs by a jittered delay. Tabs share one automation window and only its active tab renders, so with `poolSize` > 1 render-dependent commands (lazy-loaded lists) can stall on background slots — use `1` for those and for risk-controlled sites. `--site-session ephemeral` opts one invocation out. |
 | `OPENCLI_BROWSER_CONNECT_TIMEOUT` | `45` | Seconds to wait for browser connection |
 | `OPENCLI_BROWSER_COMMAND_TIMEOUT` | `60` | Seconds to wait for a single browser command |
@@ -246,7 +254,7 @@ When the site you need is not yet covered, use the `opencli-adapter-author` skil
 
 | Site | Commands |
 |------|----------|
-| **xiaohongshu** | `search` `ask` `note` `comments` `feed` `user` `download` `publish` `follow` `unfollow` `notifications` `creator-notes` `creator-notes-summary` `creator-note-detail` `creator-profile` `creator-stats` |
+| **xiaohongshu** | `search` `ask` `note` `comments` `feed` `user` `saved` `liked` `download` `publish` `follow` `unfollow` `notifications` `creator-notes` `creator-notes-summary` `creator-note-detail` `creator-profile` `creator-stats` |
 | **bilibili** | `hot` `search` `history` `feed` `ranking` `download` `comments` `dynamic` `favorite` `following` `follow` `unfollow` `me` `subtitle` `summary` `video` `user-videos` `creator-stats` |
 | **zhihu** | `hot` `search` `question` `download` `follow` `like` `favorite` `comment` `answer` |
 | **hackernews** | `top` `new` `best` `ask` `show` `jobs` `search` `user` |
@@ -264,7 +272,7 @@ When the site you need is not yet covered, use the `opencli-adapter-author` skil
 | **huodongxing** | `events` |
 | **midjourney** | `login` `whoami` `settings` `quota` `generate` `describe` `history` `status` `action` `download` |
 
-Curated highlights — **[→ see all 100+ supported sites & commands](./docs/adapters/index.md)** (douyin / weibo / spotify / 1688 / quark / nowcoder / google-scholar / hupu / xianyu / weread / weread-official / xiaoyuzhou / Chess.com / and more).
+Curated highlights — **[→ see all 100+ supported sites & commands](https://github.com/jackwener/OpenCLI/blob/main/docs/adapters/index.md)** (douyin / weibo / spotify / 1688 / quark / nowcoder / google-scholar / hupu / xianyu / weread / weread-official / xiaoyuzhou / Chess.com / and more).
 
 ## Download Support
 
@@ -300,11 +308,13 @@ opencli xiaoyuzhou transcript 69dd0c98e2c8be31551f6a33 --output ./xiaoyuzhou-tra
 
 ## Output Formats
 
-All built-in commands support `--format` / `-f` with `json` (default), `table`, `yaml`, `md`, and `csv`.
+Adapter commands support `--format` / `-f` with `json` (default), `table`, `plain`, `yaml`, `md`, `csv`, and `jsonl` (one JSON value per line). `list --catalog` accepts `json`, `jsonl` and `yaml`.
 
 ```bash
 opencli bilibili hot -f json    # Pipe to jq or LLMs
 opencli bilibili hot -f csv     # Spreadsheet-friendly
+opencli bilibili hot -f jsonl   # One result per line
+opencli list --catalog -f jsonl # One command per line
 opencli bilibili hot -v         # Verbose: show pipeline debug steps
 ```
 
@@ -341,7 +351,7 @@ See [Plugins Guide](./docs/guide/plugins.md) for creating your own plugin.
 
 ## Testing
 
-See **[TESTING.md](./TESTING.md)** for how to run and write tests.
+See **[TESTING.md](https://github.com/jackwener/OpenCLI/blob/main/TESTING.md)** for how to run and write tests.
 
 ## Troubleshooting
 

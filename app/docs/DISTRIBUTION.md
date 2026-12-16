@@ -8,7 +8,8 @@ This document tracks macOS distribution readiness. It is not required for local 
 - The app is self-contained for command dispatch: it bundles an official SHA-256-verified Node.js binary (`24.16.0`) and the monorepo `@jackwener/opencli` package under `Contents/Resources/node_modules`.
 - The React/Tailwind/shadcn/Base UI frontend is compiled into Tauri webview assets. React, Base UI, Lucide, Tauri JS APIs, Vite, and Tailwind are build-time dependencies and must not be copied into packaged runtime `node_modules`.
 - The current resource strategy generates a production runtime tree in `.runtime-resources/node_modules` with an isolated `npm ci --omit=dev`. This avoids dev-ok/bundled-missing-module drift without shipping frontend/build dev dependencies; `scripts/prepare-runtime-resources.mjs` fails if frontend packages leak into that runtime tree. The script is Node-based so the same preparation step can run on Windows build hosts.
-- The resource preparation step removes `node/node_modules` after install because the npm `node` package hard-links the same Node binary there; Tauri resource copying breaks that hard link and would otherwise duplicate the binary in the app bundle.
+- The resource preparation step downloads the pinned official Node.js archive directly from `nodejs.org`, verifies its SHA-256 against `SHASUMS256.txt`, extracts only the target platform/arch binary (`node` / `node.exe`), and verifies its Mach-O/PE/ELF header.
+- Community/local builds use `src-tauri/tauri.conf.json` with empty updater endpoints (`endpoints: []`) so self-built binaries never auto-overwrite from upstream releases. Official signed releases merge `src-tauri/tauri.release.conf.json` (which provides the `opencli.info` updater endpoint, public key, and CSP allowlist).
 - The Settings -> Features page exposes an explicit OpenCLI Skills install action. It copies bundled `skills/opencli-*` directories into `~/.claude/skills` and `~/.agents/skills`, writes `.opencli-managed.json`, and refuses to overwrite non-managed user skill directories. This is not part of `.pkg` installation because those folders belong to the signed-in user's agent runtimes, not the root installer context.
 - The Settings -> Features page exposes an opt-in "Launch at Login" toggle. It writes a per-user LaunchAgent at `~/Library/LaunchAgents/com.opencli.browserbridge.login.plist`; the `.pkg` installer must never enable login startup by default because installer scripts run as root and do not represent a user's login preference.
 - The Settings -> System page exposes "Uninstall BrowserBridge". The UI is only the user entry point: after confirmation it asks macOS for administrator privileges, runs the bundled `Contents/Resources/uninstall.sh`, and quits when the script succeeds. OpenCLI Skills removal is explicit opt-in via checkbox and maps to `uninstall.sh --remove-skills`; default uninstall leaves user agent skill folders alone.
@@ -48,7 +49,7 @@ The validator checks:
 The `.pkg` installer is the primary path for end users. Its payload includes a root-owned, executable shim at `/usr/local/bin/opencli`:
 
 ```sh
-exec "/Applications/BrowserBridge.app/Contents/MacOS/opencli-app" __opencli_shim "$@"
+exec '/Applications/OpenCLIApp.app/Contents/MacOS/opencli-app' __opencli_shim "$@"
 ```
 
 This keeps the terminal entry point in the standard developer-tool location and avoids modifying user shell dotfiles or relying on a per-user `$HOME` from installer scripts. macOS package scripts run as root, so `$HOME` is not a reliable target user directory.
@@ -86,7 +87,7 @@ GitHub Actions or a local release machine needs:
 - `APPLE_DEVELOPER_ID_INSTALLER_CERTIFICATE_BASE64` — base64 of the `Developer ID Installer` `.p12` export
 - `APPLE_DEVELOPER_ID_INSTALLER_CERTIFICATE_PASSWORD` — password for the Installer `.p12`
 
-For local builds, the alternative to env vars / GitHub secrets is to keep the Developer ID certificates in Keychain and pass identity strings directly: `BROWSERBRIDGE_PKG_SIGNING_IDENTITY="Developer ID Installer: <Name> (<TeamID>)"` selects the Installer cert; the Tauri build picks up the Application cert from the active signing identity in `tauri.conf.json`. The notarization password should live in Keychain via `xcrun notarytool store-credentials <profile>` so subsequent `notarytool submit --keychain-profile <profile>` calls do not expose it.
+For local builds, the alternative to env vars / GitHub secrets is to keep the Developer ID certificates in Keychain and pass identity strings directly to `scripts/sign-and-notarize.sh`: `BROWSERBRIDGE_APP_SIGNING_IDENTITY="Developer ID Application: <Name> (<TeamID>)"` signs the `.app` and nested Mach-O binaries via `codesign`, while `BROWSERBRIDGE_PKG_SIGNING_IDENTITY="Developer ID Installer: <Name> (<TeamID>)"` signs the `.pkg` via `productsign`. The notarization password should live in Keychain via `xcrun notarytool store-credentials <profile>` so subsequent `notarytool submit --keychain-profile <profile>` calls do not expose it.
 
 Updater release secrets:
 
@@ -113,9 +114,9 @@ Auto-update key setup:
    npx tauri signer generate --ci -w ~/.tauri/browserbridge-updater.key
    ```
 
-   Keep the private key file off-repo. Store it as a local release-machine secret or CI secret. Put only the generated public key in `tauri.conf.json`.
+   Keep the private key file off-repo. Store it as a local release-machine secret or CI secret. Put only the generated public key in `src-tauri/tauri.release.conf.json` (default `tauri.conf.json` ships with empty updater endpoints so community self-builds do not auto-overwrite).
 
-2. The production app config must contain the public endpoint and public key:
+2. The official release config overlay (`src-tauri/tauri.release.conf.json`) contains the public endpoint and public key:
 
    ```json
    {
@@ -128,7 +129,7 @@ Auto-update key setup:
    }
    ```
 
-3. Build, sign, and notarize the app through `scripts/sign-and-notarize.sh`. The script signs the app bundle first, then builds the updater archive from that signed bundle, then builds the manual `.pkg`.
+3. Build, sign, and notarize the app through `scripts/sign-and-notarize.sh`. The script signs, notarizes, and staples the `.app` bundle first (using `src-tauri/tauri.release.conf.json`), then builds the updater archive (`.app.tar.gz` + `.sig`) from that notarized bundle, then builds, signs, and notarizes the manual `.pkg`.
 
    For macOS, the in-app updater consumes the signed Tauri updater archive (`.app.tar.gz` + `.sig`), not the manual `.pkg` installer. The `.pkg` remains the normal manual install/repair path.
 
@@ -139,14 +140,14 @@ Auto-update key setup:
    ```bash
    npm run updater:manifest -- \
      --platform darwin-aarch64 \
-    --url "https://github.com/jackwener/OpenCLI/releases/download/app-v0.1.38/OpenCLIApp_0.1.38_aarch64.app.tar.gz" \
-    --signature-file "src-tauri/target/release/bundle/macos/BrowserBridge_0.1.7_aarch64.app.tar.gz.sig" \
+     --url "https://github.com/jackwener/OpenCLI/releases/download/app-v0.1.38/OpenCLIApp_0.1.38_aarch64.app.tar.gz" \
+     --signature-file "src-tauri/target/release/bundle/macos/OpenCLIApp_0.1.38_aarch64.app.tar.gz.sig" \
      --output latest.json
    ```
 
    Upload `latest.json` to the configured endpoint (`https://opencli.info/download/latest.json`). The version in this manifest must be higher than the installed app version.
 
-6. Keep the existing `.pkg` release asset for users who install manually. Installing a newer `.pkg` over an older one replaces `/Applications/BrowserBridge.app` because the bundle identifier stays `com.opencli.browserbridge`; the package hooks also update the managed `/usr/local/bin/opencli` shim and privileged helper payload.
+6. Keep the existing `.pkg` release asset for users who install manually. Installing a newer `.pkg` over an older one replaces `/Applications/OpenCLIApp.app` (and removes any legacy `/Applications/BrowserBridge.app`) because the bundle identifier stays `com.opencli.browserbridge`; the package hooks also update the managed `/usr/local/bin/opencli` shim and privileged helper payload.
 
 7. Builds that already shipped without an updater endpoint/public key, such as 0.1.3 and 0.1.4, cannot be made self-updating retroactively. They must be updated manually to 0.1.5+ once; after that, future releases can use in-app update.
 
@@ -203,17 +204,17 @@ branch to return exactly `installed`. This validates both outcomes without
 granting a blanket takeover or depending on `npm run`'s temporary
 `node_modules/.bin` injection.
 
-For relevant pull requests and `main` pushes, `platform-validation.yml` runs
-the unsigned macOS build/test job and the native Windows artifact/install
+For relevant pull requests and `main` pushes, `.github/workflows/app-validation.yml` runs
+the unsigned macOS build/pkg/test/validation job and the native Windows artifact/install
 smoke. Both `scripts/*.sh` and `scripts/*.ps1` are workflow path triggers. The
 macOS CI job is a build and test gate only; release signing, notarization,
 stapling, and signed-artifact validation remain separate mandatory steps.
 
 ## Known Distribution Risks
 
-- The npm `node` package is a wrapper around the official Node binary. `package-lock.json` pins integrity, but Phase 5 should replace it with a build step that downloads `node-v24.16.0-darwin-*.tar.gz` directly from `nodejs.org` and verifies the official SHA256.
-- Runtime resources are generated from npm's production dependency tree. Release QA should still verify the packaged app on a clean machine because npm dependency graph changes can affect what gets copied.
+- The build downloads `node-v24.16.0-<target>.{tar.gz,zip}` directly from `nodejs.org` and verifies its SHA-256 against official `SHASUMS256.txt` before staging.
+- Runtime resources are generated from the monorepo root's production dependency tree (`npm ci --omit=dev --ignore-scripts`). Release QA should still verify the packaged app on a clean machine because dependency graph changes can affect what gets copied.
 - The monorepo `@jackwener/opencli` package ships bundled `skills/opencli-*`, so OpenCLIApp's Skills install action can install those packaged skills into the supported agent skill folders after explicit user confirmation.
-- `npm audit --omit=dev` is the distribution-relevant audit because packaged runtime resources omit dev/build dependencies. Current Vite/esbuild advisories are build/dev-surface only for this macOS app and should be handled as a separate Vite major-upgrade task, not by pulling frontend packages into runtime resources.
-- Current local build is Apple Silicon. Intel/universal distribution requires an x64 Node binary or a coordinated universal Node resource layout.
+- `npm audit --audit-level=high` runs in CI for `app/` (and frontend packages stay strictly isolated from `.runtime-resources/node_modules`).
+- Cross-arch builds (`BROWSERBRIDGE_PKG_ARCH=x64` / `aarch64`, `WINDOWS_ARCH=x64` / `arm64`) stage matching Node binaries and verify Mach-O / PE machine headers.
 - The app uses `ActivationPolicy::Accessory` and a tray popover. Release QA must verify Dock/Cmd-Tab behavior on a clean macOS user account.
