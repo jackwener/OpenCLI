@@ -71,8 +71,10 @@ export function generateInterceptorJs(
       ${DEFINE_HIDDEN}
       ${DISGUISE_FN}
 
-      if (!window.${arr}) __defHidden(window, '${arr}', []);
-      if (!window.${arr}_errors) __defHidden(window, '${arr}_errors', []);
+      // Each install owns its buffers. A late response from a previous
+      // step can only append to the old buffers, even for the same pattern.
+      __defHidden(window, '${arr}', []);
+      __defHidden(window, '${arr}_errors', []);
       __defHidden(window, '${patternVar}', ${patternExpr});
       const __checkMatch = (url) => window.${patternVar} && url.includes(window.${patternVar});
 
@@ -82,13 +84,15 @@ export function generateInterceptorJs(
         window.fetch = __disguise(async function(...args) {
           const reqUrl = typeof args[0] === 'string' ? args[0]
             : (args[0] && args[0].url) || '';
+          const rows = window.${arr};
+          const errors = window.${arr}_errors;
           const response = await __origFetch.apply(this, args);
-          if (__checkMatch(reqUrl)) {
+          if (rows === window.${arr} && __checkMatch(reqUrl)) {
             try {
               const clone = response.clone();
               const json = await clone.json();
-              window.${arr}.push(json);
-            } catch(e) { window.${arr}_errors.push({ url: reqUrl, error: String(e) }); }
+              rows.push(json);
+            } catch(e) { errors.push({ url: reqUrl, error: String(e) }); }
           }
           return response;
         }, 'fetch');
@@ -103,11 +107,14 @@ export function generateInterceptorJs(
         }, 'open');
         __XHR.send = __disguise(function() {
           if (__checkMatch(this.__iurl)) {
+            const rows = window.${arr};
+            const errors = window.${arr}_errors;
             this.addEventListener('load', function() {
+              if (rows !== window.${arr}) return;
               try {
-                window.${arr}.push(JSON.parse(this.responseText));
-              } catch(e) { window.${arr}_errors.push({ url: this.__iurl, error: String(e) }); }
-            });
+                rows.push(JSON.parse(this.responseText));
+              } catch(e) { errors.push({ url: this.__iurl, error: String(e) }); }
+            }, { once: true });
           }
           return __origSend.apply(this, arguments);
         }, 'send');
@@ -124,9 +131,8 @@ export function generateInterceptorJs(
 export function generateReadInterceptedJs(arrayName: string = '__opencli_intercepted'): string {
   return `
     () => {
-      const data = window.${arrayName} || [];
-      window.${arrayName} = [];
-      return data;
+      // Drain in place so in-flight responses still reach this step.
+      return (window.${arrayName} || []).splice(0);
     }
   `;
 }

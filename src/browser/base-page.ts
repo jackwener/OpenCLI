@@ -38,7 +38,7 @@ import {
   type TargetMatchLevel,
 } from './target-resolver.js';
 import { TargetError, type TargetErrorCode } from './target-errors.js';
-import { ArgumentError, BrowserConnectError, CliError, CommandExecutionError, SessionBusyError } from '../errors.js';
+import { ArgumentError, BrowserConnectError, CliError, CommandExecutionError, EmptyResultError, SessionBusyError } from '../errors.js';
 import { cookiesForUrl, isCookie, matchesCookieDomain, type CookieScope } from './cookies.js';
 import { pageLifetimeCode, recoverProbe } from './errors.js';
 import { formatSnapshot } from '../snapshotFormatter.js';
@@ -1134,7 +1134,7 @@ export abstract class BasePage implements IPage {
 
   async installInterceptor(pattern: string): Promise<void> {
     const { generateInterceptorJs } = await import('../interceptor.js');
-    await this.evaluate(generateInterceptorJs(JSON.stringify(pattern), {
+    await evaluateOnce(this, generateInterceptorJs(JSON.stringify(pattern), {
       arrayName: '__opencli_xhr',
       patchGuard: '__opencli_interceptor_patched',
     }));
@@ -1142,13 +1142,21 @@ export abstract class BasePage implements IPage {
 
   async getInterceptedRequests(): Promise<unknown[]> {
     const { generateReadInterceptedJs } = await import('../interceptor.js');
-    const result = await this.evaluate(generateReadInterceptedJs('__opencli_xhr'));
-    return Array.isArray(result) ? result : [];
+    const result = await evaluateOnce(this, generateReadInterceptedJs('__opencli_xhr'));
+    if (!Array.isArray(result)) {
+      throw new CommandExecutionError('Invalid response buffer.', 'Check the current document before retrying.');
+    }
+    return result;
   }
 
   async waitForCapture(timeout: number = 10): Promise<void> {
-    const maxMs = timeout * 1000;
-    await this.evaluate(waitForCaptureJs(maxMs));
+    const result = await evaluateOnce(this, waitForCaptureJs(timeout * 1000));
+    if (result === 'empty') {
+      throw new EmptyResultError('intercept', 'Check the capture pattern and trigger a new request in the current document.');
+    }
+    if (result !== 'captured') {
+      throw new CommandExecutionError('Missing capture status.', 'Check the current document before retrying.');
+    }
   }
 
   /** Fallback basic snapshot */

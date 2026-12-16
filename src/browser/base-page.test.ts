@@ -22,6 +22,20 @@ class TestPage extends BasePage {
   async selectTab(): Promise<void> {}
 }
 
+it('reports an empty response window as EMPTY_RESULT without hiding transport errors', async () => {
+  const page = new TestPage();
+  const interrupted = new CliError('target_navigated', 'interrupted');
+  const execute = vi.spyOn(page, 'evaluate')
+    .mockImplementationOnce(async source => {
+      const run = new Function('window', `return (${source})`);
+      return run({ __opencli_xhr: [] });
+    })
+    .mockRejectedValueOnce(interrupted);
+  await expect(page.waitForCapture(0.001)).rejects.toMatchObject({ code: 'EMPTY_RESULT' });
+  await expect(page.waitForCapture(1)).rejects.toBe(interrupted);
+  expect(execute).toHaveBeenCalledTimes(2);
+});
+
 class ActionPage extends BasePage {
   visibility: unknown = 'visible';
   results: unknown[] = [];

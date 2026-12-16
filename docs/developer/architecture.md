@@ -210,7 +210,7 @@ OpenCLI currently uses these access strategies:
 | `intercept` | observe app responses after a same-document action |
 | `ui` | DOM / accessibility driven interaction |
 
-`installInterceptor` belongs to one document. The pipeline `intercept` step waits for a new match there, optionally after `click:`, `scroll` or `evaluate:`. A full navigation replaces the document, so `navigate:` is rejected before the action. For initial content, navigate first and read the rendered result. Missing responses raise `EMPTY_RESULT` and never return the previous step's data.
+`installInterceptor` belongs to one document. Each installation starts an empty buffer. Late responses stay with the installation that started them. Incremental reads drain the buffer without discarding pending responses from that installation. The pipeline `intercept` step validates the trigger before installation and waits for a new match there, optionally after `click:`, `scroll` or `evaluate:`. A full navigation replaces the document, so `navigate:` is rejected before the action. For initial content, navigate first and read the rendered result. Missing responses raise `EMPTY_RESULT` and never return the previous step's data.
 
 The key distinction is operational:
 
