@@ -67,7 +67,7 @@ export function isUnknownOutcomeError(err: unknown): boolean {
   return findBrowserErrorCode(err, UNKNOWN_OUTCOME_CODES) !== undefined;
 }
 
-const PRESERVE_PAGE_CODES = new Set([...UNKNOWN_OUTCOME_CODES, 'target_navigated', 'javascript_dialog_open']);
+const PRESERVE_PAGE_CODES = new Set([...UNKNOWN_OUTCOME_CODES, 'target_navigated', 'javascript_dialog_open', 'tab_discarded', 'attach_restricted']);
 
 /** A pending decision or interrupted action needs the original page for verification. */
 export function shouldPreservePage(err: unknown): boolean {
