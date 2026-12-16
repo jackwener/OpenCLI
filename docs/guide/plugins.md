@@ -140,6 +140,19 @@ OpenCLI records installed plugin versions in `~/.opencli/plugins.lock.json`. Eac
 
 ## Creating a Plugin
 
+`opencli plugin create` generates two ESM commands, `hello.js` and `greet.js`. You can run the local greeting without a compiler or a browser.
+
+```bash
+opencli plugin create my-plugin
+cd my-plugin
+opencli plugin install "$PWD"
+opencli my-plugin greet World
+```
+
+### Migrating YAML commands
+
+Discovery warns about skipped `.yaml` and `.yml` adapters. Move each command into a same-named `.js` module that calls `cli()`. Keep declarative steps in `pipeline`, convert argument definitions to the `args` array, and declare `access` and the strategy. Check template expressions and browser-only operations before running the command. Verify registration with `opencli list --site my-plugin` before retiring your YAML files.
+
 ### Creating a TypeScript Plugin
 
 ```
@@ -197,7 +210,7 @@ When you run `opencli plugin install`, TS plugins are automatically set up:
 1. **Clone** — `git clone --depth 1` from GitHub
 2. **npm install** — Resolves regular dependencies
 3. **Host symlink** — Links the running `@jackwener/opencli` into the plugin's `node_modules/` so `import from '@jackwener/opencli/registry'` always resolves against the host
-4. **Transpile** — Compiles `.ts` → `.js` via `esbuild` (production `node` cannot load `.ts` directly)
+4. **Transpile** — For TypeScript commands missing a sibling `.js` file, OpenCLI uses `esbuild` if available. Ship compiled `.js` files for reliable installation across hosts. For an existing TS-only plugin, install `esbuild` on your PATH and run `opencli plugin update <name>`.
 
 On startup, if both `my-command.ts` and `my-command.js` exist, the `.js` version is loaded to avoid duplicate registration.
 

@@ -16,9 +16,9 @@
 | `opencli twitter followers` | |
 | `opencli twitter notifications` | |
 | `opencli twitter device-follow` | Read the /i/timeline device-follow notification stream (tweets aggregated under a bell-icon "new posts from @userA and N others" notification) |
-| `opencli twitter post` | |
-| `opencli twitter reply` | |
-| `opencli twitter delete` | |
+| `opencli twitter post` | Publish one post. Paragraph breaks stay inside the post. |
+| `opencli twitter reply` | Reply to one status. Supply `--image`, `--images` (one to four comma-separated local paths), or `--image-url`. Remote image output uses `image_url` for replies and quotes. |
+| `opencli twitter delete` | Delete only the identified post. If X does not confirm the result, check it manually before trying again. |
 | `opencli twitter like` | |
 | `opencli twitter likes` | |
 | `opencli twitter lists` | |
@@ -30,7 +30,7 @@
 | `opencli twitter list-add-batch` | Add multiple users to a Twitter/X list you own from a comma-separated username list |
 | `opencli twitter list-remove` | |
 | `opencli twitter list-remove-batch` | Remove multiple users from a Twitter/X list you own from a comma-separated username list |
-| `opencli twitter article` | |
+| `opencli twitter article` | Export by tweet ID, status URL or `https://x.com/i/article/<id>`. For ambiguous article links, use the parent status URL. |
 | `opencli twitter follow` | |
 | `opencli twitter unfollow` | |
 | `opencli twitter bookmark` | |
@@ -44,7 +44,7 @@
 | `opencli twitter unlike` | |
 | `opencli twitter retweet` | |
 | `opencli twitter unretweet` | |
-| `opencli twitter quote` | |
+| `opencli twitter quote` | Quote a specific post after its card appears in the composer. |
 
 ## Usage Examples
 
@@ -79,7 +79,7 @@ opencli twitter list-add-batch 123456789 "@alice,@bob" --interval 5
 opencli twitter list-remove 123456789 alice
 opencli twitter list-remove-batch 123456789 "@alice,@bob" --interval 5
 
-# Write actions (require login). Idempotent — calling twice is safe.
+# Write actions require login. Check unconfirmed results before retrying.
 opencli twitter like https://x.com/jack/status/20
 opencli twitter unlike https://x.com/jack/status/20
 opencli twitter retweet https://x.com/jack/status/20
@@ -99,6 +99,10 @@ opencli twitter trending -v
 - [Browser Bridge extension](/guide/browser-bridge) installed
 
 ## Notes
+
+- `post`, `reply` and `quote` check the active editor, requested target, full draft and attachment count before one submission. They leave existing drafts untouched.
+- A fresh success notification can confirm a single-line submission. Multiline text requires browser network capture so the returned post can be checked for truncation. When X supplies a verified permalink, the result includes `id` and `url` together.
+- If the outcome is `command_result_unknown`, check the account and the complete text before attempting another post. A closed editor alone cannot confirm publication.
 
 - Timeline-shaped commands emit `media_durations`, index-aligned 1:1 with `media_urls`: video length in milliseconds, `0` for photos
 - Video `media_urls` point at the highest-bitrate mp4 variant X offers (previously the lowest, 480x270)

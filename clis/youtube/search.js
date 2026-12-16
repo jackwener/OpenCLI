@@ -13,7 +13,7 @@ import { readYoutubeSapisid, SAPISID_HASH_FN } from './utils.js';
 
 const DEFAULT_LIMIT = 20;
 const MAX_LIMIT = 50;
-const MAX_PAGES = 10;
+const MAX_CONTINUATIONS = 10;
 const REQUEST_TIMEOUT_SECONDS = 15;
 
 const TYPE_FILTERS = {
@@ -68,6 +68,7 @@ cli({
         { name: 'type', default: '', help: 'Filter type: shorts, video, channel, playlist' },
         { name: 'upload', default: '', help: 'Upload date: hour, today, week, month, year' },
         { name: 'sort', default: '', help: 'Sort by: relevance, date, views, rating' },
+        { name: 'partial', type: 'boolean', default: false, help: 'Keep available rows at the continuation cap or on a repeated cursor' },
     ],
     columns: ['rank', 'title', 'channel', 'channel_avatar', 'video_id', 'views', 'duration', 'published', 'url'],
     func: async (page, kwargs) => {
@@ -77,6 +78,7 @@ cli({
         const resultType = normalizeChoice(kwargs.type, TYPE_FILTERS, 'type');
         const upload = normalizeChoice(kwargs.upload, UPLOAD_FILTERS, 'upload');
         const sort = normalizeChoice(kwargs.sort, SORT_FILTERS, 'sort');
+        const partial = kwargs.partial === true;
 
         // YouTube accepts one sp parameter. Preserve the existing priority:
         // type > upload > sort.
@@ -92,8 +94,9 @@ cli({
         ${SAPISID_HASH_FN}
 
         const limit = ${limit};
+        const partial = ${partial ? 'true' : 'false'};
         const resultType = ${JSON.stringify(resultType)};
-        const maxPages = ${MAX_PAGES};
+        const maxContinuations = ${MAX_CONTINUATIONS};
         const requestTimeoutMs = ${REQUEST_TIMEOUT_SECONDS * 1000};
         const cfg = window.ytcfg?.data_ || {};
         const apiKey = cfg.INNERTUBE_API_KEY;
@@ -332,7 +335,8 @@ cli({
         const seenCursors = new Set();
         let pageData = extractPage(initialData);
 
-        for (let pageNumber = 0; pageNumber < maxPages; pageNumber += 1) {
+        // The initial page is already loaded. Bound requests, then consume every response once.
+        for (let fetchedCount = 0; ; fetchedCount += 1) {
           if (pageData.malformed > 0) {
             return { error: 'malformed', message: 'YouTube search returned malformed result rows' };
           }
@@ -348,7 +352,10 @@ cli({
             if (rows.length > 0) return rows;
             return { error: 'empty', message: pageData.message || 'No YouTube search results found' };
           }
-          if (seenCursors.has(cursor)) {
+          const repeated = seenCursors.has(cursor);
+          if (repeated || fetchedCount >= maxContinuations) {
+            if (partial && rows.length > 0) return rows;
+            if (!repeated) return { error: 'page-cap', message: 'YouTube search pagination reached its limit. Use --partial to keep available results.' };
             return { error: 'repeated-cursor', message: 'YouTube search repeated a continuation cursor' };
           }
           seenCursors.add(cursor);
@@ -356,8 +363,6 @@ cli({
           if (fetched.error) return fetched;
           pageData = extractPage(fetched.payload);
         }
-
-        return { error: 'page-cap', message: 'YouTube search pagination stopped before satisfying the requested limit' };
       })()
     `);
 

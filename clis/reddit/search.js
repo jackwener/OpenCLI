@@ -3,7 +3,7 @@ import { log } from '@jackwener/opencli/logger';
 import { ArgumentError, AuthRequiredError, CommandExecutionError } from '@jackwener/opencli/errors';
 import { throwIfLoginWall } from '@jackwener/opencli/utils';
 import { cli, Strategy } from '@jackwener/opencli/registry';
-import { redditFetchJson, throwRedditFetchFailure } from './api.js';
+import { extractRedditMedia, redditFetchJson, throwRedditFetchFailure, unwrapEvaluateResult } from './api.js';
 
 function buildRedditSearchPath(kwargs) {
     const query = String(kwargs.query ?? '');
@@ -25,39 +25,10 @@ function buildRedditSearchPath(kwargs) {
     return `${basePath}?${params.toString()}`;
 }
 
-function unwrapEvaluateResult(payload) {
-    if (payload && typeof payload === 'object' && !Array.isArray(payload)
-        && 'session' in payload && 'data' in payload) {
-        return payload.data;
-    }
-    return payload;
-}
-
-function decodeHtml(value) {
-    if (typeof value !== 'string' || !value) return '';
-    return value
-        .replace(/&amp;/g, '&')
-        .replace(/&lt;/g, '<')
-        .replace(/&gt;/g, '>')
-        .replace(/&quot;/g, '"')
-        .replace(/&#x27;/gi, "'")
-        .replace(/&#39;/g, "'");
-}
-
 function mapRedditSearchRow(child, index) {
     const item = child?.data;
     if (!item || typeof item !== 'object') {
         throw new CommandExecutionError(`Reddit search row ${index + 1} was missing data.`);
-    }
-    const preview = item.preview?.images?.[0]?.source?.url || '';
-    const gallery = [];
-    const galleryItems = item.gallery_data?.items;
-    const media = item.media_metadata;
-    if (Array.isArray(galleryItems) && media) {
-        for (const entry of galleryItems) {
-            const source = media[entry?.media_id]?.s;
-            if (source?.u) gallery.push(decodeHtml(source.u));
-        }
     }
     return {
         id: item.id || '',
@@ -69,10 +40,7 @@ function mapRedditSearchRow(child, index) {
         url: item.permalink ? `https://www.reddit.com${item.permalink}` : '',
         created_utc: item.created_utc || 0,
         selftext: item.selftext || '',
-        post_hint: item.post_hint || '',
-        url_overridden_by_dest: decodeHtml(item.url_overridden_by_dest || ''),
-        preview_image_url: decodeHtml(preview),
-        gallery_urls: gallery,
+        ...extractRedditMedia(item),
     };
 }
 
@@ -106,7 +74,7 @@ function mapSearchResult(result) {
         throw new CommandExecutionError(`Reddit search failed: ${result.detail}`);
     }
     if (result?.kind !== 'ok' || !Array.isArray(result.rows)) {
-        throw new CommandExecutionError(`Unexpected Reddit search result: ${JSON.stringify(result)}`);
+        throw new CommandExecutionError('Unexpected Reddit search result.');
     }
     return result.rows.map(mapRedditSearchRow);
 }
@@ -149,6 +117,7 @@ cli({
         }
         const rows = mapSearchResult(result).slice(0, limit);
         if (result.fallback) log.warn('Reddit web-search markup was unavailable; using legacy search ranking.');
+        if (result.listingFallback) log.warn('SECURITY_BLOCK on post details. Returning ranked search cards where details are unavailable. Body and media may be missing.');
         if (result.missing) log.warn(`Reddit did not return details for ${result.missing} ranked posts; preserving the remaining web-search order.`);
         if (result.capped) log.warn('Reddit search reached its 10-page pagination limit.');
         return rows;

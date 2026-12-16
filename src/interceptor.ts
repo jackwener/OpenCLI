@@ -151,9 +151,14 @@ export function generateTapInterceptorJs(patternExpr: string): {
 } {
   return {
     setupVar: `
-      let captured = null;
+      let captured;
       let captureResolve;
       const capturePromise = new Promise(r => { captureResolve = r; });
+      function capture(value) {
+        if (captured !== undefined) return;
+        captured = value;
+        captureResolve();
+      }
       const capturePattern = ${patternExpr};
       ${DISGUISE_FN}
     `,
@@ -162,13 +167,13 @@ export function generateTapInterceptorJs(patternExpr: string): {
     resolveVar: 'captureResolve',
     fetchPatch: `
       const origFetch = window.fetch;
-      window.fetch = __disguise(async function(...fetchArgs) {
+      const tapFetch = window.fetch = __disguise(async function(...fetchArgs) {
         const resp = await origFetch.apply(this, fetchArgs);
         try {
           const url = typeof fetchArgs[0] === 'string' ? fetchArgs[0]
             : fetchArgs[0] instanceof Request ? fetchArgs[0].url : String(fetchArgs[0]);
-          if (capturePattern && url.includes(capturePattern) && !captured) {
-            try { captured = await resp.clone().json(); captureResolve(); } catch {}
+          if (capturePattern && url.includes(capturePattern) && captured === undefined) {
+            capture(await resp.clone().json());
           }
         } catch {}
         return resp;
@@ -177,15 +182,15 @@ export function generateTapInterceptorJs(patternExpr: string): {
     xhrPatch: `
       const origXhrOpen = XMLHttpRequest.prototype.open;
       const origXhrSend = XMLHttpRequest.prototype.send;
-      XMLHttpRequest.prototype.open = __disguise(function(method, url) {
+      const tapOpen = XMLHttpRequest.prototype.open = __disguise(function(method, url) {
         Object.defineProperty(this, '__iurl', { value: String(url), writable: true, enumerable: false, configurable: true });
         return origXhrOpen.apply(this, arguments);
       }, 'open');
-      XMLHttpRequest.prototype.send = __disguise(function(body) {
+      const tapSend = XMLHttpRequest.prototype.send = __disguise(function(body) {
         if (capturePattern && this.__iurl?.includes(capturePattern)) {
           this.addEventListener('load', function() {
-            if (!captured) {
-              try { captured = JSON.parse(this.responseText); captureResolve(); } catch {}
+            if (captured === undefined) {
+              try { capture(this.responseType === 'json' ? this.response : JSON.parse(this.responseText)); } catch {}
             }
           });
         }
@@ -193,9 +198,9 @@ export function generateTapInterceptorJs(patternExpr: string): {
       }, 'send');
     `,
     restorePatch: `
-      window.fetch = origFetch;
-      XMLHttpRequest.prototype.open = origXhrOpen;
-      XMLHttpRequest.prototype.send = origXhrSend;
+      if (window.fetch === tapFetch) window.fetch = origFetch;
+      if (XMLHttpRequest.prototype.open === tapOpen) XMLHttpRequest.prototype.open = origXhrOpen;
+      if (XMLHttpRequest.prototype.send === tapSend) XMLHttpRequest.prototype.send = origXhrSend;
     `,
   };
 }
