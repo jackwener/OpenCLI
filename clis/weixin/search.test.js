@@ -1,3 +1,4 @@
+import { getRegistry } from '@jackwener/opencli/registry';
 import { JSDOM } from 'jsdom';
 import { describe, expect, it } from 'vitest';
 
@@ -141,4 +142,23 @@ describe('weixin search command', () => {
         expect(__test__.buildSearchUrl('听写', 1)).toBe('https://www.sogou.com/iweixin?tab=weixin_vertical&s_from=result_up&query=%E5%90%AC%E5%86%99');
         expect(__test__.buildSearchUrl('AI tools', 2)).toBe('https://www.sogou.com/iweixin?tab=weixin_vertical&s_from=result_up&query=AI+tools&page=2');
     });
+});
+
+
+it.each(['https://www.sogou.com/iweixin?query=test', 'https://www.sogou.com/iweixin?query=other&page=3'])(
+    'does not number cards from the wrong result page (%#)', async url => {
+        const page = { goto: async () => {}, wait: async () => {}, evaluate: async script => {
+            const dom = new JSDOM('<article class="result-card"><h3><a href="https://mp.weixin.qq.com/s/fixture">Result</a></h3></article>',
+                { url, runScripts: 'outside-only' });
+            try { return dom.window.eval(script); } finally { dom.window.close(); }
+        } };
+        await expect(getRegistry().get('weixin/search').func(page, { query: 'test', page: 3 })).rejects.toMatchObject({ code: 'COMMAND_EXEC' });
+    },
+);
+
+it('does not leak or downgrade an interrupted search', async () => {
+    const page = { goto: async () => { throw Object.assign(new Error('private'), { code: 'target_navigated' }); } };
+    const error = await getRegistry().get('weixin/search').func(page, { query: 'test' }).catch(e => e);
+    expect(error.code).toBe('target_navigated');
+    expect(error.hint).not.toContain('private');
 });

@@ -166,3 +166,7 @@ describe('httpsUrl', () => {
         expect(httpsUrl(undefined)).toBe('');
     });
 });
+
+it.each(['1:60', '1:60:01', 9007199254740992])('keeps invalid duration %s out of elapsed seconds', value => {
+    expect(parseDurationText(value)).toBe(0);
+});

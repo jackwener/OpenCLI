@@ -14,10 +14,10 @@ function createPageMock(evaluateResult = { items: [] }) {
     };
 }
 
-function createDomPageMock(html, url = 'https://www.google.com/search?q=test') {
-    const dom = new JSDOM(html, { url, runScripts: 'outside-only' });
+function createDomPageMock(html, url) {
+    const dom = new JSDOM(html, { url: url ?? 'https://www.google.com/', runScripts: 'outside-only' });
     return {
-        goto: vi.fn().mockResolvedValue(undefined),
+        goto: vi.fn(async target => { if (url == null) dom.reconfigure({ url: target }); }),
         wait: vi.fn().mockResolvedValue(undefined),
         evaluate: vi.fn(async (source) => {
             try {
@@ -173,4 +173,19 @@ describe('google search', () => {
         await expect(command.func(page, { keyword: 'empty', limit: 5, lang: 'en' }))
             .rejects.toMatchObject({ code: 'NOT_FOUND' });
     });
+});
+
+
+it.each(['https://www.google.com/search?q=other', 'https://www.google.com/search?q=test', 'https://other.test/search?q=test&tbs=qdr:d'])(
+    'rejects a page that lost the query, filter or origin (%#)', async url => {
+        const page = createDomPageMock('<div id="rso"><a href="https://example.org/"><h3>Other</h3></a></div>', url);
+        await expect(command.func(page, { keyword: 'test', tbs: 'd' })).rejects.toMatchObject({ code: 'COMMAND_EXEC' });
+    },
+);
+
+it('does not continue after a browser lifetime error during readiness', async () => {
+    const page = createPageMock({ items: [{ title: 'wrong' }] });
+    page.wait.mockRejectedValueOnce(Object.assign(new Error('private'), { code: 'stale_page' }));
+    await expect(command.func(page, { keyword: 'test' })).rejects.toMatchObject({ code: 'stale_page' });
+    expect(page.evaluate).not.toHaveBeenCalled();
 });

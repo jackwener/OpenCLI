@@ -1,4 +1,5 @@
-import { evaluateOnce, pageLifetimeCode } from '@jackwener/opencli/browser/utils';
+import { pageReadError } from '../../_shared/browser-errors.js';
+import { evaluateOnce } from '@jackwener/opencli/browser/utils';
 import { ArgumentError, AuthRequiredError, CliError, CommandExecutionError, EmptyResultError, TimeoutError } from '@jackwener/opencli/errors';
 import { unwrapBrowserResult } from '../../_shared/search-adapter.js';
 import { gotoInstagramHome } from './navigation.js';
@@ -141,10 +142,7 @@ export async function readInstagramWeb(page, options, read) {
     try {
         result = unwrapBrowserResult(await evaluateOnce(page, `(${observeQuery.toString()})(${JSON.stringify(settings)}, ${read.toString()})`));
     } catch (error) {
-        const code = pageLifetimeCode(error);
-        const hint = 'Check the target page in your browser before retrying.';
-        if (code) throw new CliError(code, 'Instagram page request interrupted.', hint);
-        throw new CommandExecutionError('Instagram page request failed.', hint);
+        throw pageReadError(error, 'Instagram page request failed.', 'Check the target page in your browser before retrying.');
     }
     const hint = 'Check the requested page in Instagram. Wait before retrying.';
     switch (result?.kind) {

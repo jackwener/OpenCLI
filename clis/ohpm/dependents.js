@@ -2,8 +2,8 @@
 import { cli, Strategy } from '@jackwener/opencli/registry';
 import {
     packageDetail,
-    normalizeText,
-    requireRows,
+    requireResultName,
+    packagePage,
     packageUrl,
     requireBoundedInt,
 } from './utils.js';
@@ -25,14 +25,13 @@ cli({
     func: async (args) => {
         const limit = requireBoundedInt(args.limit, 20, 50);
         const item = await packageDetail(args, 'ohpm dependents');
-        const rows = requireRows(item.dependent?.rows, 'ohpm dependents');
-        const total = item.dependent.total ?? null;
-        const shown = rows.slice(0, limit);
+        const { total, rows } = packagePage(item.dependent, 'ohpm dependents');
+        const shown = rows.slice(0, limit).map(requireResultName);
         return shown.map((dependent, i) => ({
             rank: i + 1,
             name: item.name,
             version: item.version,
-            dependent: normalizeText(dependent),
+            dependent,
             total,
             truncated: rows.length > shown.length || (total == null ? null : total > shown.length),
             url: packageUrl(dependent),

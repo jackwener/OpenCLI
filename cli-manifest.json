@@ -3194,7 +3194,11 @@
         "type": "str",
         "default": "video",
         "required": false,
-        "help": "video or user"
+        "help": "video or user",
+        "choices": [
+          "video",
+          "user"
+        ]
       },
       {
         "name": "page",
@@ -3223,6 +3227,7 @@
       "title",
       "author",
       "mid",
+      "bvid",
       "score",
       "plays",
       "likes",
@@ -3261,12 +3266,14 @@
         "name": "lang",
         "type": "str",
         "required": false,
+        "valueRequired": true,
         "help": "字幕语言代码 (如 zh-CN, en-US, ai-zh)，默认取第一个"
       },
       {
         "name": "page",
         "type": "str",
         "required": false,
+        "valueRequired": true,
         "help": "分P 选集序号（从 1 开始）。多 P 视频取该集字幕；缺省取默认 P1"
       }
     ],
