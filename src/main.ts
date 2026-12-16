@@ -112,34 +112,26 @@ try {
   //    intended override order (user adapters override built-in ones).
   //  - discoverPlugins runs last: plugins may override both built-in and user CLIs.
   const skipUserDiscovery = argv[0] === 'convention-audit';
-  const { getRegistry } = await import('./registry.js');
+  const { getRegistry, snapshotCanonicalCommands, stampDiscoveredOrigins } = await import('./registry.js');
   if (skipUserDiscovery) {
     await discoverClis(BUILTIN_CLIS);
-    for (const cmd of getRegistry().values()) cmd.origin ??= 'builtin';
+    stampDiscoveredOrigins(getRegistry(), new Map(), 'builtin');
   } else {
-    const [, ,] = await Promise.all([
+    const [userRuntimeReady] = await Promise.all([
       ensureUserCliCompatShims(),
       ensureUserAdapters(),
       discoverClis(BUILTIN_CLIS),
     ]);
     const registry = getRegistry();
-    const builtinSnapshot = new Map(registry.entries());
-    for (const cmd of builtinSnapshot.values()) cmd.origin ??= 'builtin';
+    stampDiscoveredOrigins(registry, new Map(), 'builtin');
+    const builtinCanonical = snapshotCanonicalCommands(registry);
 
-    await discoverClis(USER_CLIS);
-    for (const [key, cmd] of registry.entries()) {
-      if (builtinSnapshot.get(key) !== cmd) {
-        cmd.origin = builtinSnapshot.has(key) ? 'override' : 'user';
-      }
-    }
+    if (userRuntimeReady) await discoverClis(USER_CLIS);
+    stampDiscoveredOrigins(registry, builtinCanonical, 'user');
 
-    const beforePlugins = new Map(registry.entries());
+    const beforePlugins = snapshotCanonicalCommands(registry);
     await discoverPlugins();
-    for (const [key, cmd] of registry.entries()) {
-      if (beforePlugins.get(key) !== cmd) {
-        cmd.origin = 'plugin';
-      }
-    }
+    stampDiscoveredOrigins(registry, beforePlugins, 'plugin');
   }
 
   // Register exit hook: notice appears after command output (same as npm/gh/yarn)

@@ -15,7 +15,6 @@ const REDNOTE_DOWNLOAD_SITE = {
     cookieRoot: 'rednote.com',
     allowShortLink: false,
     signedUrlHint: REDNOTE_SIGNED_URL_HINT,
-    cookieQuery: { url: 'https://www.rednote.com' },
 };
 
 export const command = cli({

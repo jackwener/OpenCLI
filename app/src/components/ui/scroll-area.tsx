@@ -12,8 +12,10 @@ export function ScrollArea({
   children: React.ReactNode;
 }) {
   return (
-    <BaseScrollArea.Root className={cn('relative overflow-hidden', className)}>
-      <BaseScrollArea.Viewport className={cn('h-full w-full overscroll-contain', viewportClassName)}>
+    <BaseScrollArea.Root className={cn('relative flex flex-col overflow-hidden', className)}>
+      <BaseScrollArea.Viewport
+        className={cn('min-h-0 flex-1 w-full overscroll-contain', viewportClassName)}
+      >
         <BaseScrollArea.Content>{children}</BaseScrollArea.Content>
       </BaseScrollArea.Viewport>
       <BaseScrollArea.Scrollbar

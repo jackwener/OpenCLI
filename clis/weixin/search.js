@@ -28,15 +28,8 @@ function normalizeLimit(limit) {
     return normalizePositiveInteger(limit, 'limit', DEFAULT_LIMIT, MAX_LIMIT);
 }
 
-function unwrapEvaluatePayload(payload) {
-    if (payload && typeof payload === 'object' && typeof payload.session === 'string' && Object.hasOwn(payload, 'data')) {
-        return payload.data;
-    }
-    return payload;
-}
-
 function buildSearchUrl(query, pageNo) {
-    const searchUrl = new URL('https://www.sogou.com/iweixin');
+    const searchUrl = new URL(`https://${SOGOU_WEIXIN_DOMAIN}/iweixin`);
     searchUrl.searchParams.set('tab', 'weixin_vertical');
     searchUrl.searchParams.set('s_from', 'result_up');
     searchUrl.searchParams.set('query', query);
@@ -56,123 +49,59 @@ function buildExtractSearchResultsEvaluate() {
                 .trim();
         };
 
-        const ALLOWED_HOSTS = new Set(['mp.weixin.qq.com', 'www.sogou.com', 'weixin.sogou.com']);
-        const normalizeResultUrl = (href) => {
-            if (!href) return '';
+        const articleUrl = (anchor) => {
             try {
-                const parsed = new URL(href, window.location.origin);
-                if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return '';
-                if (!ALLOWED_HOSTS.has(parsed.hostname.toLowerCase())) return '';
-                return parsed.toString();
-            } catch {
-                return '';
-            }
+                const url = new URL(anchor.getAttribute('href'), window.location.origin);
+                if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password || url.port) return '';
+                if (url.hostname === 'mp.weixin.qq.com' && /^\/s(?:\/|$)/.test(url.pathname)) return url.href;
+                if (['www.sogou.com', 'weixin.sogou.com'].includes(url.hostname)
+                    && url.pathname === '/link' && url.searchParams.get('url')) return url.href;
+            } catch {}
+            return '';
         };
 
-        const TIME_PATTERN = /(?:\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2}日?|\d+\s*(?:分钟|小时|天)前|昨天|前天)/;
+        // Use outer cards once. Inner CSS-module class suffixes rotate.
+        let cards = document.querySelectorAll('ol.results li.result-card-wrap, li.js-result-card-data.result-card-wrap');
+        if (!cards.length) cards = document.querySelectorAll('article.result-card');
+        const modern = cards.length > 0;
+        if (!modern) cards = document.querySelectorAll('.news-list li');
 
-        const locationHref = String((window.location && window.location.href) || '');
-        const locationPath = String((window.location && window.location.pathname) || '');
-        const bodyText = clean(document.body && document.body.innerText);
-        const blocked = /\/(?:captcha|antispider)(?:\/|$|\?)/i.test(locationPath || locationHref)
-            || /验证码|安全验证|异常访问|访问过于频繁|请输入验证码/.test(bodyText);
+        const bodyText = cards.length ? '' : clean(document.body?.innerText || document.body?.textContent);
+        const blocked = /^\/(?:captcha|antispider)(?:\/|$)/i.test(window.location.pathname)
+            || /验证码|安全验证|异常访问|访问过于频繁/.test(bodyText);
         const empty = /没有找到相关的微信文章|未找到相关|暂无相关|没有找到/.test(bodyText)
             || Boolean(document.querySelector('.no-result, .no_result, .s-noresult'));
-
-        // Primary: current www.sogou.com/iweixin result cards (#2957).
-        // Exact CSS-module hashes on inner nodes rotate, so rely on stable card wrappers
-        // and mp.weixin.qq.com / Sogou /link anchors; refine summary/time selectors if live DOM diverges.
-        const modernWrappers = Array.from(
-            document.querySelectorAll('ol.results li.result-card-wrap, li.js-result-card-data.result-card-wrap'),
-        );
-        const modernCards = modernWrappers.length > 0
-            ? modernWrappers
-            : Array.from(document.querySelectorAll('article.result-card'));
-
-        if (modernCards.length > 0) {
-            const seenUrls = new Set();
-            const extracted = modernCards.map((card) => {
-                const headingLink = card.querySelector(
-                    'h1 a[href*="mp.weixin.qq.com"], h2 a[href*="mp.weixin.qq.com"], h3 a[href*="mp.weixin.qq.com"], h4 a[href*="mp.weixin.qq.com"], h3 a[href*="/link?url="]',
-                );
-                const candidateLinks = typeof card.querySelectorAll === 'function'
-                    ? Array.from(card.querySelectorAll('a[href*="mp.weixin.qq.com"], a[href*="/link?url="]'))
-                    : (headingLink ? [headingLink] : []);
-
-                const primaryLink = (headingLink && clean(headingLink.textContent))
-                    ? headingLink
-                    : (candidateLinks.find((anchor) => clean(anchor.textContent).length > 0) || headingLink || candidateLinks[0] || null);
-
-                const url = normalizeResultUrl(primaryLink && primaryLink.getAttribute('href'));
-                let title = clean(primaryLink && primaryLink.textContent);
-                if (!title && url) {
-                    const sameUrlLink = candidateLinks.find((anchor) =>
-                        normalizeResultUrl(anchor.getAttribute('href')) === url && clean(anchor.textContent).length > 0,
-                    );
-                    title = clean(sameUrlLink && sameUrlLink.textContent);
-                }
-
-                const summaryEl = card.querySelector('p.txt-info, [class*="summary"], [class*="abstract"], [class*="snippet"], p');
-                let summary = clean(summaryEl && summaryEl.textContent);
-                if (summary === title) summary = '';
-
-                const timeEl = card.querySelector('time, .s-p .s2, [class*="time"], [class*="date"]');
-                let publishTime = clean(timeEl && timeEl.textContent);
-                if (!publishTime) {
-                    const cardText = clean(card.textContent);
-                    const match = cardText.match(TIME_PATTERN);
-                    publishTime = match ? match[0] : '';
-                }
-
-                return {
-                    title,
-                    url,
-                    summary,
-                    publish_time: publishTime,
-                };
-            });
-
-            const validRows = extracted.filter((row) => row.title && row.url);
-            const rows = [];
-            for (const row of validRows) {
-                if (seenUrls.has(row.url)) continue;
-                seenUrls.add(row.url);
-                rows.push(row);
+        const rows = [];
+        const seen = new Set();
+        let invalidCount = 0;
+        for (const card of cards) {
+            let link;
+            for (const anchor of card.querySelectorAll('a[href]')) {
+                const title = clean(anchor.textContent);
+                const url = title && articleUrl(anchor);
+                if (!url) continue;
+                const heading = anchor.closest('h1,h2,h3,h4');
+                if (!link || heading) link = { title, url };
+                if (heading) break;
             }
-
-            return {
-                layout: 'iweixin',
-                blocked,
-                empty,
-                cardCount: modernCards.length,
-                invalidCount: extracted.length - validRows.length,
-                rows,
-            };
+            if (!link) {
+                invalidCount++;
+                continue;
+            }
+            if (seen.has(link.url)) continue;
+            seen.add(link.url);
+            const summary = clean(card.querySelector('p.txt-info, [class*="summary"], [class*="abstract"], [class*="snippet"], p')?.textContent);
+            const time = clean(card.querySelector('time, .s-p .s2, [class*="time"], [class*="date"]')?.textContent);
+            const meta = clean(card.querySelector('[class*="meta"]')?.textContent);
+            const date = meta.match(/(?:\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2}日?|\d+\s*(?:分钟|小时|天)前|昨天|前天)/);
+            rows.push({
+                title: link.title,
+                url: link.url,
+                summary: summary === link.title ? '' : summary,
+                publish_time: time || date?.[0] || '',
+            });
         }
-
-        // Legacy fallback: historical weixin.sogou.com/weixin .news-list cards.
-        const cards = Array.from(document.querySelectorAll('.news-list li'));
-        const extracted = cards.map((item) => {
-            const linkEl = item.querySelector('h3 a[href]');
-            const summaryEl = item.querySelector('p.txt-info');
-            const timeEl = item.querySelector('.s-p .s2');
-            return {
-                title: clean(linkEl && linkEl.textContent),
-                url: normalizeResultUrl(linkEl && linkEl.getAttribute('href')),
-                summary: clean(summaryEl && summaryEl.textContent),
-                publish_time: clean(timeEl && timeEl.textContent),
-            };
-        });
-        const rows = extracted.filter((row) => row.title && row.url);
-
-        return {
-            layout: 'legacy',
-            blocked,
-            empty,
-            cardCount: cards.length,
-            invalidCount: extracted.length - rows.length,
-            rows,
-        };
+        return { layout: modern ? 'iweixin' : 'legacy', blocked, empty, cardCount: cards.length, invalidCount, rows };
     })()`;
 }
 
@@ -200,18 +129,17 @@ cli({
         const limit = normalizeLimit(kwargs.limit);
         const searchUrl = buildSearchUrl(query, pageNo);
 
-        let rawPayload;
+        let payload;
         try {
             await page.goto(searchUrl);
             await page.wait(2);
-            rawPayload = await page.evaluate(buildExtractSearchResultsEvaluate());
+            payload = await page.evaluate(buildExtractSearchResultsEvaluate());
         }
         catch (error) {
             const detail = error instanceof Error ? error.message : String(error);
             throw new CommandExecutionError('weixin search failed while loading Sogou results', detail);
         }
 
-        const payload = unwrapEvaluatePayload(rawPayload);
         if (!payload || typeof payload !== 'object' || !Array.isArray(payload.rows)) {
             throw new CommandExecutionError('weixin search returned an unreadable browser payload', 'Sogou Weixin may have changed its result page structure.');
         }
@@ -245,7 +173,6 @@ export const __test__ = {
     MAX_LIMIT,
     normalizePage,
     normalizeLimit,
-    unwrapEvaluatePayload,
     buildSearchUrl,
     buildExtractSearchResultsEvaluate,
 };

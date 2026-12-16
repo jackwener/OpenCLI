@@ -28,6 +28,7 @@ import {
   SelectValue,
 } from '@/components/ui/select';
 import { Spinner } from '@/components/ui/spinner';
+import { CliTakeoverDialog } from '@/features/settings/overview/CliTakeoverDialog';
 import { useLanguage, usePalette, useTheme } from '@/hooks/use-appearance';
 import { useStatus } from '@/hooks/use-status';
 import { useVisibilityInterval } from '@/hooks/use-tauri-listen';
@@ -66,6 +67,7 @@ export function WizardApp({ onDismiss }: { onDismiss: () => void }) {
 
   const [step, setStep] = useState<0 | 1 | 2 | 3>(0);
   const [installingCli, setInstallingCli] = useState(false);
+  const [takeoverOpen, setTakeoverOpen] = useState(false);
   const [uninstallingNpmCli, setUninstallingNpmCli] = useState(false);
   const [cliInstallError, setCliInstallError] = useState<string | null>(null);
   const [startingDaemon, setStartingDaemon] = useState(false);
@@ -86,20 +88,25 @@ export function WizardApp({ onDismiss }: { onDismiss: () => void }) {
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        event.preventDefault();
-        onDismiss();
-      }
+      if (event.key !== 'Escape' || event.defaultPrevented || takeoverOpen) return;
+      // Do not dismiss the entire wizard when Escape closes an open Select/Dialog popup.
+      if (document.querySelector('[role="listbox"], [role="dialog"]')) return;
+      event.preventDefault();
+      onDismiss();
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [onDismiss]);
+  }, [onDismiss, takeoverOpen]);
 
   async function handleInstallCli() {
     setInstallingCli(true);
     setCliInstallError(null);
     try {
-      await tauri.installCliShim(true);
+      const res = await tauri.installCliShim(false);
+      if (res.kind === 'takeoverConfirmationRequired') {
+        setTakeoverOpen(true);
+        return;
+      }
       await ctx.refresh({ force: true });
     } catch (error) {
       setCliInstallError(formatError(error));
@@ -145,10 +152,7 @@ export function WizardApp({ onDismiss }: { onDismiss: () => void }) {
 
   async function handleOpenExtensions() {
     try {
-      const res = await tauri.openBridgeTarget('browser-extensions');
-      if (res?.status === 'error') {
-        toast.error(res.message);
-      }
+      await tauri.openBridgeTarget('browser-extensions');
     } catch (error) {
       toast.error(formatError(error));
     }
@@ -347,16 +351,22 @@ export function WizardApp({ onDismiss }: { onDismiss: () => void }) {
             {skillsStatus && skillsStatus.targets.length > 0 && (
               <div className="flex flex-wrap items-center gap-2 px-4 py-2.5 text-xs text-muted-foreground">
                 {skillsStatus.targets.map((target) => {
-                  const totalReady = target.installed.length + target.linked.length + target.unmanaged.length;
+                  const totalManaged = target.installed.length + target.linked.length;
+                  const hasConflict = target.unmanaged.length > 0;
                   return (
-                    <Badge key={target.target} variant={totalReady > 0 ? 'success' : 'outline'}>
+                    <Badge
+                      key={target.target}
+                      variant={hasConflict ? 'warning' : totalManaged > 0 ? 'success' : 'outline'}
+                    >
                       {target.target === 'claude' ? t('skillsTargetClaude') : t('skillsTargetAgents')}
                       {' · '}
-                      {target.linked.length > 0 && target.installed.length === 0
-                        ? t('skillsStatusLinked').replace('{count}', String(target.linked.length))
-                        : totalReady > 0
-                          ? t('skillsStatusInstalled').replace('{count}', String(totalReady))
-                          : t('skillsStatusMissing').replace('{count}', String(target.missing.length))}
+                      {hasConflict
+                        ? t('skillsStatusConflict').replace('{count}', String(target.unmanaged.length))
+                        : target.linked.length > 0 && target.installed.length === 0
+                          ? t('skillsStatusLinked').replace('{count}', String(target.linked.length))
+                          : totalManaged > 0
+                            ? t('skillsStatusInstalled').replace('{count}', String(totalManaged))
+                            : t('skillsStatusMissing').replace('{count}', String(target.missing.length))}
                     </Badge>
                   );
                 })}
@@ -529,56 +539,70 @@ export function WizardApp({ onDismiss }: { onDismiss: () => void }) {
   }
 
   return (
-    <main className="grid h-dvh w-screen grid-rows-[auto_1fr_auto] gap-6 bg-background px-10 pt-11 pb-8 text-foreground">
-      <WindowDragBar className="h-9" />
-      <header className="flex items-center gap-3">
-        <AppMark size="md" />
-        <div className="min-w-0 flex-1">
-          <div className="text-[13.5px] font-semibold leading-tight">{t('wizardTitle')}</div>
-          <div className="text-xs text-muted-foreground tabular">
-            {t('wizardStep')} {step + 1}
-            {t('wizardOf')}
-            {totalSteps}
+    <div className="flex h-dvh w-screen flex-col bg-background text-foreground">
+      <WindowDragBar inFlow />
+      <main className="grid min-h-0 flex-1 grid-rows-[auto_1fr_auto] gap-6 px-10 pt-3 pb-8">
+        <header className="flex items-center gap-3">
+          <AppMark size="md" />
+          <div className="min-w-0 flex-1">
+            <div className="text-[13.5px] font-semibold leading-tight">{t('wizardTitle')}</div>
+            <div className="text-xs text-muted-foreground tabular">
+              {t('wizardStep')} {step + 1}
+              {t('wizardOf')}
+              {totalSteps}
+            </div>
           </div>
-        </div>
 
-        {/* Instant EN / 中文 switcher during first-run setup (#2171) */}
-        <Button
-          size="xs"
-          variant="outline"
-          onClick={() => setLanguage(language === 'en' ? 'zh-CN' : 'en')}
-          aria-label={t('language')}
-        >
-          <Languages className="size-3.5" />
-          {language === 'en' ? '中文' : 'English'}
-        </Button>
+          {/* Instant EN / 中文 switcher during first-run setup (#2171) */}
+          <Button
+            size="xs"
+            variant="outline"
+            onClick={() => setLanguage(language === 'en' ? 'zh-CN' : 'en')}
+            aria-label={t('language')}
+          >
+            <Languages className="size-3.5" />
+            {language === 'en' ? '中文' : 'English'}
+          </Button>
 
-        <div className="flex items-center gap-1.5 ml-2" aria-hidden="true">
-          {Array.from({ length: totalSteps }, (_, i) => (
-            <span
-              key={i}
-              className={`h-1.5 rounded-full transition-all duration-300 ${
-                i === step
-                  ? 'w-6 bg-primary'
-                  : i < step
-                    ? 'w-2 bg-primary/65'
-                    : 'w-2 bg-border'
-              }`}
-            />
-          ))}
-        </div>
-      </header>
+          <div className="flex items-center gap-1.5 ml-2" aria-hidden="true">
+            {Array.from({ length: totalSteps }, (_, i) => (
+              <span
+                key={i}
+                className={`h-1.5 rounded-full transition-all duration-300 ${
+                  i === step
+                    ? 'w-6 bg-primary'
+                    : i < step
+                      ? 'w-2 bg-primary/65'
+                      : 'w-2 bg-border'
+                }`}
+              />
+            ))}
+          </div>
+        </header>
 
-      <section className="mx-auto w-full max-w-xl self-center">
-        {ctx.statusError && (
-          <Alert variant="danger" className="mb-4">
-            {ctx.statusError}
-          </Alert>
-        )}
-        {body}
-      </section>
+        <section className="mx-auto w-full max-w-xl self-center">
+          {ctx.statusError && (
+            <Alert variant="danger" className="mb-4">
+              {ctx.statusError}
+            </Alert>
+          )}
+          {body}
+        </section>
 
-      <footer className="flex items-center justify-end gap-2.5">{actions}</footer>
-    </main>
+        <footer className="flex items-center justify-end gap-2.5">{actions}</footer>
+      </main>
+
+      <CliTakeoverDialog
+        open={takeoverOpen}
+        onOpenChange={setTakeoverOpen}
+        status={current}
+        busy={installingCli}
+        setBusy={setInstallingCli}
+        onCompleted={async () => {
+          await ctx.refresh({ force: true });
+        }}
+        t={t}
+      />
+    </div>
   );
 }

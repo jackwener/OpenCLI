@@ -103,6 +103,7 @@ export function CommandsPage({
   function selectTab(next: string) {
     if (next !== 'app' && next !== 'site') return;
     setTab(next);
+    setFilterMode('all');
     try {
       localStorage.setItem(STORAGE_KEYS.catalogTab, next);
     } catch {
@@ -177,6 +178,12 @@ export function CommandsPage({
       ).length,
     [tabCommands],
   );
+
+  useEffect(() => {
+    if (filterMode === 'custom' && customCount === 0) {
+      setFilterMode('all');
+    }
+  }, [filterMode, customCount]);
 
   const normalizedQuery = search.trim().toLowerCase();
 
@@ -315,7 +322,7 @@ export function CommandsPage({
             <button
               type="button"
               onClick={() => setSearch('')}
-              aria-label="Clear search"
+              aria-label={t('clearSearchLabel')}
               className="absolute right-2.5 top-1/2 -translate-y-1/2 inline-flex size-5 items-center justify-center rounded text-muted-foreground hover:text-foreground cursor-pointer"
             >
               <X className="size-3.5" />
@@ -398,15 +405,28 @@ export function CommandsPage({
                         </Badge>
                       )}
                     </CollapsibleTrigger>
-                    <button
-                      type="button"
-                      onClick={() => hideSite(site)}
-                      title={t('commandSiteHide')}
-                      aria-label={`${t('commandSiteHide')} ${site}`}
-                      className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground opacity-65 transition-colors hover:bg-accent hover:text-foreground hover:opacity-100 cursor-pointer"
-                    >
-                      <EyeOff className="size-3.5" />
-                    </button>
+                    {hiddenSet.has(site) ? (
+                      <button
+                        type="button"
+                        onClick={() => restoreSite(site)}
+                        title={t('commandSiteRestore')}
+                        aria-label={`${t('commandSiteRestore')} ${site}`}
+                        className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-xs font-medium text-primary transition-colors hover:bg-accent cursor-pointer"
+                      >
+                        <Eye className="size-3.5" />
+                        <span>{t('commandSiteRestore')}</span>
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => hideSite(site)}
+                        title={t('commandSiteHide')}
+                        aria-label={`${t('commandSiteHide')} ${site}`}
+                        className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground opacity-65 transition-colors hover:bg-accent hover:text-foreground hover:opacity-100 cursor-pointer"
+                      >
+                        <EyeOff className="size-3.5" />
+                      </button>
+                    )}
                   </div>
 
                   <CollapsibleContent>

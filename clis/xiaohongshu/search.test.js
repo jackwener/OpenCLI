@@ -83,7 +83,7 @@ function noteCard({ id, title = '', likes = '0', signed = false, host = 'www.xia
         <a class="cover mask" href="https://${host}/explore/${id}${token}"><span>${title}</span></a>
         <div class="title">${title}</div>
         <a class="author" href="/user/profile/author123"><span class="name">作者</span></a>
-        <span class="count">${likes}</span>
+        <span class="count like-count">${likes}</span>
       </section>
     `;
 }
@@ -210,7 +210,9 @@ function createFilterBehaviorPage(options = {}) {
                         }
                         if (options.inactive === `${groupLabel}/${choice}`) return;
                         state[groupLabel] = choice;
-                        renderPanel();
+                        if (options.resetSort && groupLabel === '笔记类型') state['排序依据'] = '综合';
+                        if (options.closeOnSelection) panel.remove();
+                        else renderPanel();
                         const loading = document.createElement('div');
                         loading.className = 'filter-loading';
                         loading.setAttribute('aria-busy', 'true');
@@ -234,7 +236,9 @@ function createFilterBehaviorPage(options = {}) {
         panelRenders++;
         markVisible(panel);
     };
-    trigger.addEventListener('click', () => {
+    const label = trigger.querySelector('span');
+    if (!options.hiddenLabel) markVisible(label);
+    label.addEventListener('click', () => {
         const panel = document.querySelector('.filter-panel');
         if (panel) panel.remove();
         else renderPanel();
@@ -737,6 +741,8 @@ describe('xiaohongshu search', () => {
                 title: '某鱼买FSD被坑了4万',
                 author: '随风',
                 likes: '261',
+                collects: '',
+                comments: '',
                 published_at: '2025-10-10',
                 url: detailUrl,
                 author_url: authorUrl,
@@ -851,6 +857,17 @@ describe('xiaohongshu search', () => {
             vi.useRealTimers();
         }
     });
+    it('does not give the bridge permission to replay search submissions or chip clicks', async () => {
+        const page = createPageMock(['content', harvestPayload([{
+            title: 'Note', likes: '0', author: 'Writer', author_url: '',
+            url: 'https://www.xiaohongshu.com/explore/68e90be80000000004022e66',
+        }])]);
+        page.evaluateOnce = vi.fn(async () => ({ status: 'ok' }));
+        await getRegistry().get('xiaohongshu/search').func(page, { query: 'search', limit: 1, sort: 'latest' });
+        expect(page.evaluateOnce).toHaveBeenCalledWith(expect.stringContaining('search-icon'));
+        expect(page.evaluateOnce).toHaveBeenCalledWith(expect.stringContaining('const requestedFilters ='));
+    });
+
     it('filters out results with no title and respects the limit', async () => {
         const cmd = getRegistry().get('xiaohongshu/search');
         expect(cmd?.func).toBeTypeOf('function');
@@ -921,6 +938,30 @@ describe('xiaohongshu search', () => {
             dom.window.close();
         }
     });
+    it('does not append results from a stale same-keyword store in a collapsed layout', async () => {
+        const { dom, page, store, entry } = createCollapsedAiSearchPage();
+        store.feeds.reverse();
+        store.feeds.push(entry(3));
+        store.hasMore = false;
+        try {
+            const result = await page.evaluate(buildScrollHarvestJs('www.xiaohongshu.com', 3, { query: '测试', maxRounds: 1 }));
+            expect(result.rows.map(row => row.title)).toEqual(['Note 1', 'Note 2']);
+            expect(store.loadMore).not.toHaveBeenCalled();
+        } finally { dom.window.close(); }
+    });
+
+    it('joins named search counts to rendered IDs without taking order from the store', async () => {
+        const { dom, page, store } = createCollapsedAiSearchPage();
+        store.feeds[0].noteCard.interactInfo = { likedCount: 243, collectedCount: '296', commentCount: 0 };
+        store.feeds.reverse();
+        try {
+            const rows = await getRegistry().get('xiaohongshu/search').func(page, { query: '测试', limit: 2 });
+            expect(rows[0]).toMatchObject({ title: 'Note 1', likes: '243', collects: '296', comments: '0' });
+            expect(rows[1]).toMatchObject({ title: 'Note 2', comments: '' });
+            expect(store.loadMore).not.toHaveBeenCalled();
+        } finally { dom.window.close(); }
+    });
+
     it('waits for delayed pages and keeps distinct titled results from a collapsed AI search', async () => {
         vi.useFakeTimers();
         const { dom, page, store, entry } = createCollapsedAiSearchPage();
@@ -979,6 +1020,25 @@ describe('xiaohongshu search', () => {
         expect(page.closeTab.mock.invocationCallOrder[0]).toBeLessThan(page.evaluate.mock.invocationCallOrder[4]);
         expect(page.evaluate.mock.calls.filter(([script]) => String(script).includes('const requestedFilters ='))).toHaveLength(2);
         expect(page.getActivePage()).toBe('page-new');
+    });
+    it('keeps a collapsed tab when its harvested notes already satisfy the limit', async () => {
+        const cmd = getRegistry().get('xiaohongshu/search');
+        const row = {
+            title: 'Already available',
+            author: 'UserA',
+            likes: '10',
+            url: 'https://www.xiaohongshu.com/search_result/68e90be80000000004022e66',
+            author_url: '',
+        };
+        const page = createPageMock([
+            'content',
+            harvestPayload([row], { cardCount: 22, feedClientHeight: 0, distinctCardTops: 1 }),
+        ]);
+
+        await expect(cmd.func(page, { query: '塌陷结果', limit: 1 })).resolves.toEqual([
+            expect.objectContaining({ rank: 1, ...row }),
+        ]);
+        expect(page.newTab).not.toHaveBeenCalled();
     });
     it('fails execution after one fresh target also renders with the proven collapsed signature', async () => {
         const cmd = getRegistry().get('xiaohongshu/search');
@@ -1181,13 +1241,36 @@ describe('xiaohongshu search filter behavior', () => {
         }
     });
 
-    it('applies requested filters in the AI-chat result layout', async () => {
+    it('detects a later selection resetting an earlier filter before harvest', async () => {
         vi.useFakeTimers();
         try {
-            const page = createFilterBehaviorPage({ layout: 'ai-chat' });
-            await runFilterCommand(page, { sort: 'latest' });
+            const page = createFilterBehaviorPage({ resetSort: true });
+            await expect(runFilterCommand(page, { sort: 'latest', 'note-type': 'video' })).rejects.toMatchObject({
+                code: 'COMMAND_EXEC', message: expect.stringContaining('排序依据/最新'),
+            });
+            expect(page.filterClicks).toEqual(['排序依据/最新', '笔记类型/视频']);
+        } finally { vi.useRealTimers(); }
+    });
+
+    it('fails without clicking a hidden filter label', async () => {
+        vi.useFakeTimers();
+        try {
+            const page = createFilterBehaviorPage({ hiddenLabel: true });
+            await expect(runFilterCommand(page, { sort: 'latest' })).rejects.toMatchObject({
+                code: 'COMMAND_EXEC', message: expect.stringContaining('filter_trigger_target_not_found'),
+            });
+            expect(page.filterClicks).toEqual([]);
+        } finally { vi.useRealTimers(); }
+    });
+
+    it('applies multiple filters when the AI-chat panel closes after each selection', async () => {
+        vi.useFakeTimers();
+        try {
+            const page = createFilterBehaviorPage({ layout: 'ai-chat', closeOnSelection: true });
+            await runFilterCommand(page, { sort: 'latest', 'note-type': 'video' });
             expect(page.filterState['排序依据']).toBe('最新');
-            expect(page.filterClicks).toEqual(['排序依据/最新']);
+            expect(page.filterState['笔记类型']).toBe('视频');
+            expect(page.filterClicks).toEqual(['排序依据/最新', '笔记类型/视频']);
         }
         finally {
             vi.useRealTimers();
@@ -1207,6 +1290,23 @@ describe('xiaohongshu search filter behavior', () => {
 });
 
 describe('buildSearchExtractJs', () => {
+    it('reads only identified counts and keeps a missing count distinct from zero', () => {
+        const id = '68e90be80000000004022e66';
+        const dom = new JSDOM(`<section class="note-item">
+          <a href="/explore/${id}"></a><div class="title">Counts</div>
+          <span class="count">123</span>
+          <span id="note-page-collect-board-guide"><span class="count">296</span></span>
+          <span class="comment-count">0</span></section>`, { runScripts: 'outside-only' });
+        markVisible(dom.window.document.querySelector('section'));
+        try {
+            expect(dom.window.eval(buildSearchExtractJs('www.xiaohongshu.com'))[0])
+                .toMatchObject({ likes: '', collects: '296', comments: '0' });
+            const rednote = dom.window.eval(buildSearchExtractJs('www.rednote.com'))[0];
+            expect(rednote.likes).toBe('123');
+            expect(rednote).not.toHaveProperty('collects');
+        } finally { dom.window.close(); }
+    });
+
     it('separates fallback author text from appended relative date', () => {
         const dom = new JSDOM(`
           <section class="note-item">
@@ -1225,7 +1325,7 @@ describe('buildSearchExtractJs', () => {
         expect(result[0]).toMatchObject({
             title: '数字作者测试',
             author: '数字3天前端',
-            likes: '8',
+            likes: '',
             author_url: 'https://www.xiaohongshu.com/user/profile/author123',
         });
     });
@@ -1239,6 +1339,9 @@ describe('noteKeyFromUrl', () => {
     it('returns an empty key when no supported note id is present', () => {
         expect(noteKeyFromUrl('https://www.xiaohongshu.com/user/profile/635a9c720000000018028b40')).toBe('');
         expect(noteKeyFromUrl('')).toBe('');
+    });
+    it.each(['user@www.xiaohongshu.com', 'www.xiaohongshu.com:8443'])('rejects untrusted search links on %s', host => {
+        expect(noteKeyFromUrl(`https://${host}/explore/68e90be80000000004022e66`, 'www.xiaohongshu.com')).toBe('');
     });
     it('binds note identity and signed-token provenance to the expected host', () => {
         const id = '68e90be80000000004022e66';
@@ -1273,9 +1376,15 @@ describe('mergeHarvestedRow', () => {
         mergeHarvestedRow(acc, { title: '后续标题', author: '', likes: '2', url: signedUrl, author_url: '' }, webHost);
         expect(acc.get(noteId).title).toBe('原始标题');
     });
-    it("backfills likes when the placeholder value is '0'", () => {
+    it('preserves an observed zero when merging a virtualized frame', () => {
         const acc = new Map();
-        mergeHarvestedRow(acc, { title: '标题', author: '', likes: '0', url: unsignedUrl, author_url: '' }, webHost);
+        mergeHarvestedRow(acc, { likes: '0', collects: '', url: unsignedUrl }, webHost);
+        mergeHarvestedRow(acc, { likes: '42', collects: '0', url: signedUrl }, webHost);
+        expect(acc.get(noteId)).toMatchObject({ likes: '0', collects: '0' });
+    });
+    it('backfills likes when a previous frame had no count', () => {
+        const acc = new Map();
+        mergeHarvestedRow(acc, { title: '标题', author: '', likes: '', url: unsignedUrl, author_url: '' }, webHost);
         mergeHarvestedRow(acc, { title: '标题', author: '', likes: '42', url: signedUrl, author_url: '' }, webHost);
         expect(acc.get(noteId).likes).toBe('42');
     });
@@ -1365,7 +1474,7 @@ describe('buildScrollHarvestJs', () => {
         const b = '697f6c74000000002103de17';
         const c = '69b739f00000000000000000';
         const { result, scrollDeltas, rootScrollCalls } = await runHarvestFrames([
-            { height: 1200, cards: [{ id: a, title: '', likes: '0' }] },
+            { height: 1200, cards: [{ id: a, title: '', likes: '' }] },
             {
                 height: 1800,
                 cards: [

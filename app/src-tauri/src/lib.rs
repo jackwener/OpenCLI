@@ -2,7 +2,7 @@ mod browsers;
 mod path_lookup;
 
 use browsers::{
-    detect_supported_browsers, read_browser_preferences, select_active_browser,
+    detect_supported_browsers_cached, read_browser_preferences, select_active_browser,
     write_browser_preferences, BrowserPreferences, DetectedBrowser,
 };
 use path_lookup::{find_in_path_all, find_in_path_first};
@@ -18,7 +18,7 @@ use std::net::{SocketAddr, TcpStream};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -62,6 +62,9 @@ const SUPPORT_DIR_NAME: &str = "BrowserBridge";
 const CONTROL_SOCKET_FILE: &str = "browserbridge.sock";
 #[cfg(windows)]
 const CONTROL_PORT_FILE: &str = "server-port";
+#[cfg(windows)]
+const CONTROL_TOKEN_FILE: &str = "server-token";
+const MAX_HTTP_RESPONSE_BYTES: usize = 256 * 1024;
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 const SHIM_MARKER: &str = "OPENCLIAPP_MANAGED_SHIM";
 const LEGACY_SHIM_MARKER: &str = "BROWSERBRIDGE_MANAGED_SHIM";
@@ -109,8 +112,23 @@ static OPENCLI_COMMAND_RUN_COUNT: AtomicUsize = AtomicUsize::new(0);
 static BROWSER_BRIDGE_STATE: OnceLock<Mutex<BrowserBridgeStatus>> = OnceLock::new();
 static DAEMON_START_ERROR: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
-static INITIAL_SETTINGS_PENDING: AtomicBool = AtomicBool::new(false);
-static SETTINGS_FRONTEND_READY: AtomicBool = AtomicBool::new(false);
+static UNINSTALL_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+// Atomic state machine for initial settings window reveal:
+// 0 = Idle, 1 = Pending (setup waiting for frontend_ready), 2 = Ready (frontend_ready arrived early), 3 = Shown.
+const SETTINGS_REVEAL_IDLE: u8 = 0;
+const SETTINGS_REVEAL_PENDING: u8 = 1;
+const SETTINGS_REVEAL_READY: u8 = 2;
+const SETTINGS_REVEAL_SHOWN: u8 = 3;
+static INITIAL_SETTINGS_STATE: AtomicU8 = AtomicU8::new(SETTINGS_REVEAL_IDLE);
+static APP_LOG_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static DAEMON_ENSURE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static SKILL_INSTALL_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static AUTH_REFRESH_IO_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static ATOMIC_WRITE_SEQ: AtomicU64 = AtomicU64::new(1);
+static ARCHIVE_SNAPSHOT_SEQ: AtomicU64 = AtomicU64::new(1);
+static SYSTEM_LOCALE_CACHE: OnceLock<String> = OnceLock::new();
+static ACCOUNT_ARCHIVE_MIGRATION_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+const ACCOUNT_ARCHIVE_SCHEMA_VERSION: i64 = 1;
 static LIVE_CATALOG_CACHE: OnceLock<Mutex<Option<(String, Vec<OpenCliCommandManifestEntry>)>>> =
     OnceLock::new();
 static ACTIVE_SERVER_CONNECTIONS: AtomicUsize = AtomicUsize::new(0);
@@ -818,6 +836,9 @@ struct ProtocolRequest {
     method: String,
     #[serde(default)]
     params: serde_json::Value,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    #[serde(default, rename = "authToken")]
+    auth_token: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -917,6 +938,23 @@ fn mark_shutting_down() {
     SHUTTING_DOWN.store(true, Ordering::Release);
 }
 
+fn is_uninstall_in_progress() -> bool {
+    UNINSTALL_IN_PROGRESS.load(Ordering::Acquire)
+}
+
+#[cfg(target_os = "macos")]
+fn set_uninstall_in_progress(active: bool) {
+    UNINSTALL_IN_PROGRESS.store(active, Ordering::Release);
+}
+
+fn cleanup_windows_control_files() {
+    #[cfg(windows)]
+    {
+        let _ = fs::remove_file(control_port_path());
+        let _ = fs::remove_file(control_token_path());
+    }
+}
+
 fn daemon_start_error_state() -> &'static Mutex<Option<String>> {
     DAEMON_START_ERROR.get_or_init(|| Mutex::new(None))
 }
@@ -942,7 +980,85 @@ fn current_browser_preferences() -> BrowserPreferences {
     read_browser_preferences(&browser_preferences_path())
 }
 
+fn atomic_write_bytes(path: &Path, payload: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let seq = ATOMIC_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file");
+    let tmp = path.with_file_name(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
+    fs::write(&tmp, payload).map_err(|e| e.to_string())?;
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err.to_string());
+    }
+    Ok(())
+}
+
+#[cfg(any(windows, test))]
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+#[cfg(any(windows, test))]
+fn verify_protocol_auth_token(provided: Option<&str>, expected: Option<&str>) -> bool {
+    match (provided, expected) {
+        (Some(p), Some(e)) if !e.is_empty() => constant_time_eq(p.as_bytes(), e.as_bytes()),
+        _ => false,
+    }
+}
+
+#[cfg(windows)]
+fn generate_windows_server_token() -> Result<String, String> {
+    const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+    #[link(name = "bcrypt")]
+    extern "system" {
+        fn BCryptGenRandom(
+            h_algorithm: *mut core::ffi::c_void,
+            pb_buffer: *mut u8,
+            cb_buffer: u32,
+            dw_flags: u32,
+        ) -> i32;
+    }
+    let mut bytes = [0u8; 32];
+    let status = unsafe {
+        BCryptGenRandom(
+            core::ptr::null_mut(),
+            bytes.as_mut_ptr(),
+            bytes.len() as u32,
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        )
+    };
+    if status != 0 {
+        return Err(format!("BCryptGenRandom failed with NTSTATUS 0x{status:08x}"));
+    }
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Ok(hex)
+}
+
+fn sanitize_log_text(raw: &str, max_chars: usize) -> String {
+    raw.chars()
+        .map(|ch| if ch == '\r' || ch == '\n' || ch.is_control() { ' ' } else { ch })
+        .take(max_chars)
+        .collect()
+}
+
 fn append_app_log(level: &str, message: &str) {
+    let _guard = APP_LOG_LOCK.get_or_init(|| Mutex::new(())).lock().ok();
     let dir = app_log_dir();
     if fs::create_dir_all(&dir).is_err() {
         return;
@@ -955,17 +1071,28 @@ fn append_app_log(level: &str, message: &str) {
             let _ = fs::rename(&path, rotated);
         }
     }
+    let clean_level = sanitize_log_text(level, 16);
+    let clean_msg = sanitize_log_text(message, 1000);
     if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(&path) {
-        let _ = writeln!(file, "[{}][{}] {}", current_timestamp_iso(), level, message);
+        let _ = writeln!(file, "[{}][{}] {}", current_timestamp_iso(), clean_level, clean_msg);
     }
 }
 
 fn recent_app_log_tail(max_lines: usize) -> String {
-    let path = app_log_dir().join("app.log");
-    let Ok(content) = fs::read_to_string(&path) else {
-        return "(no app log entries)".to_string();
-    };
-    let lines: Vec<&str> = content.lines().collect();
+    let _guard = APP_LOG_LOCK.get_or_init(|| Mutex::new(())).lock().ok();
+    let dir = app_log_dir();
+    let current = fs::read_to_string(dir.join("app.log")).unwrap_or_default();
+    let mut lines: Vec<String> = current.lines().map(ToString::to_string).collect();
+    if lines.len() < max_lines {
+        if let Ok(prev) = fs::read_to_string(dir.join("app.log.prev")) {
+            let need = max_lines - lines.len();
+            let prev_lines: Vec<String> = prev.lines().map(ToString::to_string).collect();
+            let start = prev_lines.len().saturating_sub(need);
+            let mut combined = prev_lines[start..].to_vec();
+            combined.extend(lines);
+            lines = combined;
+        }
+    }
     let start = lines.len().saturating_sub(max_lines);
     let tail = lines[start..].join("\n");
     if tail.trim().is_empty() {
@@ -975,7 +1102,7 @@ fn recent_app_log_tail(max_lines: usize) -> String {
     }
 }
 
-fn detect_system_locale() -> String {
+fn detect_system_locale_uncached() -> String {
     for var in ["LC_ALL", "LC_MESSAGES", "LANG", "LANGUAGE"] {
         if let Ok(value) = std::env::var(var) {
             let cleaned = value
@@ -1008,7 +1135,29 @@ fn detect_system_locale() -> String {
             }
         }
     }
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetUserDefaultLocaleName(lp_locale_name: *mut u16, cch_locale_name: i32) -> i32;
+        }
+        let mut buf = [0u16; 85];
+        let len = unsafe { GetUserDefaultLocaleName(buf.as_mut_ptr(), buf.len() as i32) };
+        if len > 1 && (len as usize) <= buf.len() {
+            let locale = String::from_utf16_lossy(&buf[..(len as usize - 1)]);
+            let trimmed = locale.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+    }
     "en-US".to_string()
+}
+
+fn detect_system_locale() -> String {
+    SYSTEM_LOCALE_CACHE
+        .get_or_init(detect_system_locale_uncached)
+        .clone()
 }
 
 fn initial_browser_bridge_status() -> BrowserBridgeStatus {
@@ -1050,18 +1199,63 @@ fn unregister_child(pid: u32) {
     }
 }
 
+fn configure_child_process_group(command: &mut Command) -> &mut Command {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // Put each spawned child into its own process group using safe stdlib
+        // `process_group(0)` (preserves `posix_spawn` on macOS) so timeout/cancel
+        // can terminate the entire descendant tree (`kill(-pid, ...)`).
+        command.process_group(0);
+    }
+    command
+}
+
 fn kill_pid(pid: u32) {
     #[cfg(windows)]
     {
+        if pid == 0 {
+            return;
+        }
         let mut command = Command::new("taskkill");
         let _ = hide_windows_console(&mut command)
             .args(["/PID", &pid.to_string(), "/T", "/F"])
             .status();
     }
 
-    #[cfg(not(windows))]
+    #[cfg(unix)]
     {
-        let _ = Command::new("/bin/kill").arg(pid.to_string()).status();
+        // Guard against PID 0 (own process group), PID 1, or i32 overflow (-1 = all processes).
+        if pid <= 1 || pid > libc::pid_t::MAX as u32 {
+            return;
+        }
+        let pgid = -(pid as libc::pid_t);
+        unsafe {
+            // Try killing the entire process group first, then fall back to direct PID.
+            if libc::kill(pgid, libc::SIGTERM) != 0 {
+                let _ = libc::kill(pid as libc::pid_t, libc::SIGTERM);
+            }
+        }
+    }
+}
+
+fn force_kill_pid(pid: u32) {
+    #[cfg(windows)]
+    {
+        kill_pid(pid);
+    }
+
+    #[cfg(unix)]
+    {
+        if pid <= 1 || pid > libc::pid_t::MAX as u32 {
+            return;
+        }
+        let pgid = -(pid as libc::pid_t);
+        unsafe {
+            if libc::kill(pgid, libc::SIGKILL) != 0 {
+                let _ = libc::kill(pid as libc::pid_t, libc::SIGKILL);
+            }
+        }
     }
 }
 
@@ -1112,8 +1306,8 @@ fn app_environment_blocking() -> AppEnvironment {
         platform: current_platform().to_string(),
         system_locale: detect_system_locale(),
         capabilities: AppCapabilities {
-            keep_awake: cfg!(not(windows)),
-            privileged_uninstall: cfg!(not(windows)),
+            keep_awake: cfg!(target_os = "macos"),
+            privileged_uninstall: cfg!(target_os = "macos"),
         },
         skill_targets: SkillTargetPaths {
             claude: home.join(".claude").join("skills").display().to_string(),
@@ -1183,6 +1377,19 @@ fn control_port_path() -> PathBuf {
 }
 
 #[cfg(windows)]
+fn control_token_path() -> PathBuf {
+    support_dir().join(CONTROL_TOKEN_FILE)
+}
+
+#[cfg(windows)]
+fn read_control_token() -> Option<String> {
+    fs::read_to_string(control_token_path())
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+#[cfg(windows)]
 fn read_control_port() -> Option<u16> {
     fs::read_to_string(control_port_path())
         .ok()
@@ -1213,7 +1420,9 @@ fn opencli_runtime_dir() -> PathBuf {
 fn bundled_resource_dir_from_exe(exe: &Path) -> Option<PathBuf> {
     #[cfg(windows)]
     {
-        return exe.parent().map(|dir| dir.join("resources"));
+        // Tauri v2 NSIS installs bundle resources directly next to opencli-app.exe
+        // (`$INSTDIR\node_modules\...`).
+        return exe.parent().map(Path::to_path_buf);
     }
 
     #[cfg(not(windows))]
@@ -1252,12 +1461,15 @@ fn uninstall_script_path() -> Result<PathBuf, String> {
         }
     }
 
-    let dev_script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("uninstall.sh");
-    if dev_script.is_file() {
-        Ok(dev_script)
-    } else {
-        Err("bundled uninstall.sh was not found".to_string())
+    #[cfg(debug_assertions)]
+    {
+        let dev_script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("uninstall.sh");
+        if dev_script.is_file() {
+            return Ok(dev_script);
+        }
     }
+
+    Err("bundled uninstall.sh was not found".to_string())
 }
 
 fn opencli_npm_package_entry(root: &Path) -> PathBuf {
@@ -1379,50 +1591,118 @@ fn read_install_receipt() -> Option<InstallReceipt> {
     serde_json::from_str(&content).ok()
 }
 
-fn read_auth_refresh_config() -> AuthRefreshConfig {
+fn read_auth_refresh_config_unlocked() -> AuthRefreshConfig {
     fs::read_to_string(auth_refresh_config_path())
         .ok()
         .and_then(|content| serde_json::from_str::<AuthRefreshConfig>(&content).ok())
         .unwrap_or_default()
 }
 
-fn write_auth_refresh_config(config: &AuthRefreshConfig) -> Result<(), String> {
-    fs::create_dir_all(support_dir()).map_err(|e| e.to_string())?;
-    let payload = serde_json::to_vec_pretty(config).map_err(|e| e.to_string())?;
-    let tmp = auth_refresh_config_path().with_extension("json.tmp");
-    fs::write(&tmp, payload).map_err(|e| e.to_string())?;
-    fs::rename(&tmp, auth_refresh_config_path()).map_err(|e| e.to_string())
+fn read_auth_refresh_config() -> AuthRefreshConfig {
+    let _guard = AUTH_REFRESH_IO_LOCK.get_or_init(|| Mutex::new(())).lock().ok();
+    read_auth_refresh_config_unlocked()
 }
 
-fn read_auth_refresh_run_state() -> AuthRefreshRunState {
+fn write_auth_refresh_config_unlocked(config: &AuthRefreshConfig) -> Result<(), String> {
+    let payload = serde_json::to_vec_pretty(config).map_err(|e| e.to_string())?;
+    atomic_write_bytes(&auth_refresh_config_path(), &payload)
+}
+
+fn update_auth_refresh_config<F>(mutate: F) -> Result<AuthRefreshConfig, String>
+where
+    F: FnOnce(&mut AuthRefreshConfig),
+{
+    let _guard = AUTH_REFRESH_IO_LOCK.get_or_init(|| Mutex::new(())).lock().ok();
+    let mut config = read_auth_refresh_config_unlocked();
+    mutate(&mut config);
+    write_auth_refresh_config_unlocked(&config)?;
+    Ok(config)
+}
+
+fn read_auth_refresh_run_state_unlocked() -> AuthRefreshRunState {
     fs::read_to_string(auth_refresh_run_state_path())
         .ok()
         .and_then(|content| serde_json::from_str::<AuthRefreshRunState>(&content).ok())
         .unwrap_or_default()
 }
 
-fn write_auth_refresh_run_state(state: &AuthRefreshRunState) -> Result<(), String> {
-    fs::create_dir_all(support_dir()).map_err(|e| e.to_string())?;
+fn read_auth_refresh_run_state() -> AuthRefreshRunState {
+    let _guard = AUTH_REFRESH_IO_LOCK.get_or_init(|| Mutex::new(())).lock().ok();
+    read_auth_refresh_run_state_unlocked()
+}
+
+fn write_auth_refresh_run_state_unlocked(state: &AuthRefreshRunState) -> Result<(), String> {
     let payload = serde_json::to_vec_pretty(state).map_err(|e| e.to_string())?;
-    let tmp = auth_refresh_run_state_path().with_extension("json.tmp");
-    fs::write(&tmp, payload).map_err(|e| e.to_string())?;
-    fs::rename(&tmp, auth_refresh_run_state_path()).map_err(|e| e.to_string())
+    atomic_write_bytes(&auth_refresh_run_state_path(), &payload)
+}
+
+fn update_auth_refresh_run_state<F>(mutate: F) -> Result<AuthRefreshRunState, String>
+where
+    F: FnOnce(&mut AuthRefreshRunState),
+{
+    let _guard = AUTH_REFRESH_IO_LOCK.get_or_init(|| Mutex::new(())).lock().ok();
+    let mut state = read_auth_refresh_run_state_unlocked();
+    mutate(&mut state);
+    write_auth_refresh_run_state_unlocked(&state)?;
+    Ok(state)
+}
+
+/// Safely decode a JSON array from OpenCLI `-f json` stdout, accepting either a
+/// raw JSON array `[...]` or the canonical wire envelope `{"ok":true,"data":[...]}`
+/// even when preceded by CLI preamble lines (e.g. `[INFO] ...`) or followed by
+/// trailing text (e.g. `Update available [v2.0.0]`).
+fn extract_json_array_or_envelope<T: serde::de::DeserializeOwned>(stdout: &str) -> Option<Vec<T>> {
+    fn decode_value<T: serde::de::DeserializeOwned>(value: serde_json::Value) -> Option<Vec<T>> {
+        match value {
+            serde_json::Value::Array(_) => serde_json::from_value::<Vec<T>>(value).ok(),
+            serde_json::Value::Object(mut map) => {
+                let data = map.remove("data")?;
+                serde_json::from_value::<Vec<T>>(data).ok()
+            }
+            _ => None,
+        }
+    }
+
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        if let Some(decoded) = decode_value(value) {
+            return Some(decoded);
+        }
+    }
+
+    // Forward scan over line starts first, then inline `{`/`[` positions, using
+    // serde_json's streaming Deserializer so we parse the outermost top-level JSON
+    // value in O(N), ignore trailing non-JSON text, and never match nested sub-arrays
+    // (such as `"warnings":[]`) ahead of the outer envelope.
+    let mut line_starts = Vec::new();
+    let mut inline_starts = Vec::new();
+    for (idx, ch) in trimmed.char_indices() {
+        if ch != '{' && ch != '[' {
+            continue;
+        }
+        if idx == 0 || trimmed.as_bytes()[idx - 1] == b'\n' {
+            line_starts.push(idx);
+        } else {
+            inline_starts.push(idx);
+        }
+    }
+    for start in line_starts.into_iter().chain(inline_starts) {
+        let mut stream =
+            serde_json::Deserializer::from_str(&trimmed[start..]).into_iter::<serde_json::Value>();
+        if let Some(Ok(value)) = stream.next() {
+            if let Some(decoded) = decode_value(value) {
+                return Some(decoded);
+            }
+        }
+    }
+    None
 }
 
 fn parse_auth_status_sites(stdout: &str) -> Vec<AuthLoggedInSite> {
-    let payload = if stdout.trim_start().starts_with('[') {
-        stdout.trim()
-    } else {
-        let Some(start) = stdout.find('[') else {
-            return Vec::new();
-        };
-        let Some(end) = stdout.rfind(']') else {
-            return Vec::new();
-        };
-        &stdout[start..=end]
-    };
-
-    serde_json::from_str::<Vec<AuthLoggedInSite>>(payload)
+    extract_json_array_or_envelope::<AuthLoggedInSite>(stdout)
         .unwrap_or_default()
         .into_iter()
         .filter(|entry| !entry.site.trim().is_empty())
@@ -1430,19 +1710,7 @@ fn parse_auth_status_sites(stdout: &str) -> Vec<AuthLoggedInSite> {
 }
 
 fn parse_auth_refresh_rows(stdout: &str) -> Vec<AuthRefreshCommandRow> {
-    let payload = if stdout.trim_start().starts_with('[') {
-        stdout.trim()
-    } else {
-        let Some(start) = stdout.find('[') else {
-            return Vec::new();
-        };
-        let Some(end) = stdout.rfind(']') else {
-            return Vec::new();
-        };
-        &stdout[start..=end]
-    };
-
-    serde_json::from_str::<Vec<AuthRefreshCommandRow>>(payload)
+    extract_json_array_or_envelope::<AuthRefreshCommandRow>(stdout)
         .unwrap_or_default()
         .into_iter()
         .filter(|entry| !entry.site.trim().is_empty())
@@ -1504,20 +1772,19 @@ fn read_logged_in_sites() -> Vec<AuthLoggedInSite> {
 
 fn auth_refresh_run_once_blocking() -> AuthRefreshRunState {
     let config = read_auth_refresh_config();
-    let mut state = read_auth_refresh_run_state();
     if !config.enabled {
-        return state;
+        return read_auth_refresh_run_state();
     }
 
     let started_secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs())
         .unwrap_or_default();
-    state.last_full_run = Some(timestamp_from_unix_secs(started_secs));
+    let started_ts = timestamp_from_unix_secs(started_secs);
 
     let response = auth_status_response(60_000);
     if response.exit_code != 0 {
-        state.last_full_run_summary = Some(format!(
+        let summary = format!(
             "auth status failed: {}",
             response
                 .stderr
@@ -1525,33 +1792,38 @@ fn auth_refresh_run_once_blocking() -> AuthRefreshRunState {
                 .lines()
                 .next()
                 .unwrap_or("unknown error")
-        ));
-        let _ = write_auth_refresh_run_state(&state);
-        return state;
+        );
+        return update_auth_refresh_run_state(|state| {
+            state.last_full_run = Some(started_ts.clone());
+            state.last_full_run_summary = Some(summary);
+        })
+        .unwrap_or_else(|_| read_auth_refresh_run_state());
     }
 
     let sites = parse_auth_status_sites(&response.stdout);
-    let mut touched = 0_u32;
-    for site in sites {
-        if config.per_site_enabled.get(&site.site) == Some(&false) {
-            continue;
+    update_auth_refresh_run_state(|state| {
+        state.last_full_run = Some(started_ts.clone());
+        let mut touched = 0_u32;
+        for site in sites {
+            if config.per_site_enabled.get(&site.site) == Some(&false) {
+                continue;
+            }
+            let message = site.identity.or(site.checked);
+            state.per_site.insert(
+                site.site,
+                AuthRefreshSiteEntry {
+                    last_attempt: Some(started_ts.clone()),
+                    last_touched: Some(started_ts.clone()),
+                    status: Some("refreshed".to_string()),
+                    message,
+                    consecutive_failures: 0,
+                },
+            );
+            touched += 1;
         }
-        let message = site.identity.or(site.checked);
-        state.per_site.insert(
-            site.site,
-            AuthRefreshSiteEntry {
-                last_attempt: state.last_full_run.clone(),
-                last_touched: state.last_full_run.clone(),
-                status: Some("refreshed".to_string()),
-                message,
-                consecutive_failures: 0,
-            },
-        );
-        touched += 1;
-    }
-    state.last_full_run_summary = Some(format!("{touched} refreshed"));
-    let _ = write_auth_refresh_run_state(&state);
-    state
+        state.last_full_run_summary = Some(format!("{touched} refreshed"));
+    })
+    .unwrap_or_else(|_| read_auth_refresh_run_state())
 }
 
 fn auth_refresh_update_site_state(
@@ -1593,7 +1865,6 @@ fn auth_refresh_run_site_blocking(site: String) -> Result<AuthRefreshRunState, S
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs())
         .unwrap_or_default();
-    let mut state = read_auth_refresh_run_state();
 
     let response = auth_refresh_site_response(&site, 60_000);
     if response.exit_code != 0 {
@@ -1605,28 +1876,30 @@ fn auth_refresh_run_site_blocking(site: String) -> Result<AuthRefreshRunState, S
             .filter(|line| !line.is_empty())
             .unwrap_or("auth refresh failed")
             .to_string();
-        auth_refresh_update_site_state(
-            &mut state,
-            site,
-            "error".to_string(),
-            Some(message.clone()),
-            now_secs,
-        );
-        let _ = write_auth_refresh_run_state(&state);
+        let _ = update_auth_refresh_run_state(|state| {
+            auth_refresh_update_site_state(
+                state,
+                site,
+                "error".to_string(),
+                Some(message.clone()),
+                now_secs,
+            );
+        });
         return Err(message);
     }
 
     let rows = parse_auth_refresh_rows(&response.stdout);
     let Some(row) = rows.into_iter().find(|row| row.site == site) else {
         let message = format!("No auth refresh result returned for site: {site}");
-        auth_refresh_update_site_state(
-            &mut state,
-            site,
-            "error".to_string(),
-            Some(message.clone()),
-            now_secs,
-        );
-        let _ = write_auth_refresh_run_state(&state);
+        let _ = update_auth_refresh_run_state(|state| {
+            auth_refresh_update_site_state(
+                state,
+                site,
+                "error".to_string(),
+                Some(message.clone()),
+                now_secs,
+            );
+        });
         return Err(message);
     };
 
@@ -1638,8 +1911,9 @@ fn auth_refresh_run_site_blocking(site: String) -> Result<AuthRefreshRunState, S
         row.status
     };
     let message = (!row.error.trim().is_empty()).then(|| row.error.trim().to_string());
-    auth_refresh_update_site_state(&mut state, site, status.clone(), message.clone(), now_secs);
-    write_auth_refresh_run_state(&state)?;
+    let state = update_auth_refresh_run_state(|state| {
+        auth_refresh_update_site_state(state, site, status.clone(), message.clone(), now_secs);
+    })?;
 
     if status == "error" {
         return Err(message.unwrap_or_else(|| "auth refresh failed".to_string()));
@@ -1651,14 +1925,18 @@ fn auth_refresh_run_site_blocking(site: String) -> Result<AuthRefreshRunState, S
 fn start_auth_refresh_loop() {
     thread::spawn(|| {
         while !is_shutting_down() {
-            let config = read_auth_refresh_config();
-            if config.enabled {
-                if let Some((today_key, hour, minute)) = current_local_day_hour_minute() {
-                    let (target_h, target_m) = parse_schedule_time_or_noon(&config.schedule_time);
-                    let state = read_auth_refresh_run_state();
-                    let past_target = hour > target_h || (hour == target_h && minute >= target_m);
-                    if past_target && !auth_refresh_already_ran_today(&state, today_key) {
-                        let _ = auth_refresh_run_once_blocking();
+            if !is_uninstall_in_progress() {
+                let config = read_auth_refresh_config();
+                if config.enabled {
+                    if let Some((today_key, hour, minute)) = current_local_day_hour_minute() {
+                        let (target_h, target_m) =
+                            parse_schedule_time_or_noon(&config.schedule_time);
+                        let state = read_auth_refresh_run_state();
+                        let past_target =
+                            hour > target_h || (hour == target_h && minute >= target_m);
+                        if past_target && !auth_refresh_already_ran_today(&state, today_key) {
+                            let _ = auth_refresh_run_once_blocking();
+                        }
                     }
                 }
             }
@@ -1683,11 +1961,8 @@ fn read_keep_awake_config() -> KeepAwakeConfig {
 }
 
 fn write_keep_awake_config(config: &KeepAwakeConfig) -> Result<(), String> {
-    fs::create_dir_all(support_dir()).map_err(|e| e.to_string())?;
     let payload = serde_json::to_vec_pretty(config).map_err(|e| e.to_string())?;
-    let tmp = keep_awake_config_path().with_extension("json.tmp");
-    fs::write(&tmp, payload).map_err(|e| e.to_string())?;
-    fs::rename(&tmp, keep_awake_config_path()).map_err(|e| e.to_string())
+    atomic_write_bytes(&keep_awake_config_path(), &payload)
 }
 
 fn read_keep_awake_state() -> Option<KeepAwakeState> {
@@ -1745,10 +2020,66 @@ fn parse_timestamp_secs(value: &str) -> Option<u64> {
     value.strip_prefix('@')?.parse::<u64>().ok()
 }
 
+#[cfg(windows)]
+fn windows_systemtime_day_key(year: u16, month: u16, day: u16) -> i32 {
+    i32::from(year) * 10000 + i32::from(month) * 100 + i32::from(day)
+}
+
+#[cfg(windows)]
+fn windows_local_time_for_unix_secs(secs: u64) -> Option<(i32, i32, i32)> {
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct FileTime {
+        dw_low_date_time: u32,
+        dw_high_date_time: u32,
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    struct SystemTimeWin {
+        w_year: u16,
+        w_month: u16,
+        w_day_of_week: u16,
+        w_day: u16,
+        w_hour: u16,
+        w_minute: u16,
+        w_second: u16,
+        w_milliseconds: u16,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn FileTimeToLocalFileTime(lp_file_time: *const FileTime, lp_local: *mut FileTime) -> i32;
+        fn FileTimeToSystemTime(lp_file_time: *const FileTime, lp_sys: *mut SystemTimeWin) -> i32;
+    }
+    // Windows FILETIME epoch starts 1601-01-01 (11644473600s before 1970-01-01) in 100ns ticks.
+    let ticks = secs.checked_add(11_644_473_600)?.checked_mul(10_000_000)?;
+    let utc = FileTime {
+        dw_low_date_time: (ticks & 0xffff_ffff) as u32,
+        dw_high_date_time: (ticks >> 32) as u32,
+    };
+    let mut local = FileTime {
+        dw_low_date_time: 0,
+        dw_high_date_time: 0,
+    };
+    let mut st = SystemTimeWin::default();
+    unsafe {
+        if FileTimeToLocalFileTime(&utc, &mut local) == 0 {
+            return None;
+        }
+        if FileTimeToSystemTime(&local, &mut st) == 0 {
+            return None;
+        }
+    }
+    Some((
+        windows_systemtime_day_key(st.w_year, st.w_month, st.w_day),
+        i32::from(st.w_hour),
+        i32::from(st.w_minute),
+    ))
+}
+
 fn local_day_key_from_secs(secs: u64) -> Option<i32> {
     #[cfg(windows)]
     {
-        return Some((secs / 86_400) as i32);
+        return windows_local_time_for_unix_secs(secs).map(|(day, _, _)| day);
     }
 
     #[cfg(not(windows))]
@@ -1768,13 +2099,7 @@ fn current_local_day_hour_minute() -> Option<(i32, i32, i32)> {
     let secs = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
     #[cfg(windows)]
     {
-        let day = (secs / 86_400) as i32;
-        let seconds_today = secs % 86_400;
-        return Some((
-            day,
-            (seconds_today / 3_600) as i32,
-            ((seconds_today % 3_600) / 60) as i32,
-        ));
+        return windows_local_time_for_unix_secs(secs);
     }
 
     #[cfg(not(windows))]
@@ -1876,12 +2201,8 @@ fn build_state_snapshot() -> StateSnapshot {
 }
 
 fn write_state_snapshot(snapshot: &StateSnapshot) -> Result<(), String> {
-    fs::create_dir_all(support_dir()).map_err(|e| e.to_string())?;
     let payload = serde_json::to_vec_pretty(snapshot).map_err(|e| e.to_string())?;
-    let tmp_path = state_snapshot_path().with_extension("json.tmp");
-    fs::write(&tmp_path, payload).map_err(|e| e.to_string())?;
-    fs::rename(&tmp_path, state_snapshot_path()).map_err(|e| e.to_string())?;
-    Ok(())
+    atomic_write_bytes(&state_snapshot_path(), &payload)
 }
 
 #[cfg(not(windows))]
@@ -2207,43 +2528,123 @@ async fn dump_state_snapshot() -> StateSnapshot {
         .unwrap_or_else(|_| build_state_snapshot())
 }
 
-// Open a URL in the user's default external browser. Tauri 2 doesn't open
-// http(s) hrefs externally by default — without this command an <a> click
-// in the WebView either no-ops or steals the webview to the URL. The wizard
-// uses this for "Install Chrome extension" -> opens the Chrome Web Store.
-#[tauri::command]
-fn open_external_url(url: String) -> Result<(), String> {
-    if !url.starts_with("https://") && !url.starts_with("http://") {
-        return Err("only http(s) urls are allowed".into());
+fn validate_http_url(raw: &str) -> Result<String, String> {
+    if raw.chars().any(|ch| ch.is_control() || ch == '\0') {
+        return Err("URL contains invalid control characters.".to_string());
     }
+    let url = raw.trim();
+    if url.is_empty() {
+        return Err("URL is required.".to_string());
+    }
+    if url.len() > 8192 {
+        return Err("URL is too long.".to_string());
+    }
+    if url.chars().any(|ch| {
+        ch.is_whitespace() || matches!(ch, '"' | '\\' | '<' | '>' | '`')
+    }) {
+        return Err("URL contains invalid characters.".to_string());
+    }
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return Err("Only http:// and https:// URLs are supported.".to_string());
+    };
+    let normalized_scheme = if scheme.eq_ignore_ascii_case("https") {
+        "https"
+    } else if scheme.eq_ignore_ascii_case("http") {
+        "http"
+    } else {
+        return Err("Only http:// and https:// URLs are supported.".to_string());
+    };
+    let authority = rest
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("");
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, hp)| hp)
+        .unwrap_or(authority);
+    let host = if let Some(after_open) = host_port.strip_prefix('[') {
+        let Some((ipv6, tail)) = after_open.split_once(']') else {
+            return Err("URL has malformed IPv6 host.".to_string());
+        };
+        if !tail.is_empty() && !tail.starts_with(':') {
+            return Err("URL has malformed IPv6 host.".to_string());
+        }
+        ipv6
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    if host.is_empty() {
+        return Err("URL must include a non-empty host.".to_string());
+    }
+    Ok(format!("{normalized_scheme}://{rest}"))
+}
+
+fn open_external_url_blocking(url: String) -> Result<(), String> {
+    let url = validate_http_url(&url)?;
     #[cfg(target_os = "macos")]
     {
-        std::process::Command::new("open")
+        let mut child = std::process::Command::new("/usr/bin/open")
             .arg(&url)
             .spawn()
-            .map(|_| ())
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        thread::spawn(move || {
+            let _ = child.wait();
+        });
+        Ok(())
     }
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::process::CommandExt as _;
-        // CREATE_NO_WINDOW: keep cmd from flashing a console
-        std::process::Command::new("rundll32.exe")
-            .arg("url.dll,FileProtocolHandler")
-            .arg(&url)
-            .creation_flags(0x08000000)
-            .spawn()
-            .map(|_| ())
-            .map_err(|e| e.to_string())
+        const SW_SHOWNORMAL: i32 = 1;
+        #[link(name = "shell32")]
+        extern "system" {
+            fn ShellExecuteW(
+                hwnd: *mut core::ffi::c_void,
+                lp_operation: *const u16,
+                lp_file: *const u16,
+                lp_parameters: *const u16,
+                lp_directory: *const u16,
+                n_show_cmd: i32,
+            ) -> isize;
+        }
+        let op_wide: Vec<u16> = "open".encode_utf16().chain(std::iter::once(0)).collect();
+        let url_wide: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
+        let result = unsafe {
+            ShellExecuteW(
+                core::ptr::null_mut(),
+                op_wide.as_ptr(),
+                url_wide.as_ptr(),
+                core::ptr::null(),
+                core::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if result > 32 {
+            Ok(())
+        } else {
+            Err(format!("ShellExecuteW failed with code {result}"))
+        }
     }
     #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
     {
-        std::process::Command::new("xdg-open")
+        let mut child = std::process::Command::new("xdg-open")
             .arg(&url)
             .spawn()
-            .map(|_| ())
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        thread::spawn(move || {
+            let _ = child.wait();
+        });
+        Ok(())
     }
+}
+
+// Open a URL in the user's default external browser. Tauri 2 doesn't open
+// http(s) hrefs externally by default — without this command an <a> click
+// in the WebView either no-ops or steals the webview to the URL.
+#[tauri::command]
+async fn open_external_url(url: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || open_external_url_blocking(url))
+        .await
+        .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -2303,10 +2704,9 @@ async fn auth_refresh_set_enabled(
 }
 
 fn auth_refresh_set_enabled_blocking(enabled: bool) -> Result<AuthRefreshConfig, String> {
-    let mut config = read_auth_refresh_config();
-    config.enabled = enabled;
-    write_auth_refresh_config(&config)?;
-    Ok(config)
+    update_auth_refresh_config(|config| {
+        config.enabled = enabled;
+    })
 }
 
 #[tauri::command]
@@ -2320,10 +2720,9 @@ fn auth_refresh_set_schedule_time_blocking(time: String) -> Result<AuthRefreshCo
     // Validate HH:MM 24-hour format so the core scheduler never has to parse
     // garbage and so UI typos are caught at the entry point.
     parse_canonical_schedule_time(&time)?;
-    let mut config = read_auth_refresh_config();
-    config.schedule_time = time;
-    write_auth_refresh_config(&config)?;
-    Ok(config)
+    update_auth_refresh_config(|config| {
+        config.schedule_time = time;
+    })
 }
 
 #[tauri::command]
@@ -2342,10 +2741,9 @@ fn auth_refresh_set_site_enabled_blocking(
     site: String,
     enabled: bool,
 ) -> Result<AuthRefreshConfig, String> {
-    let mut config = read_auth_refresh_config();
-    set_auth_refresh_site_override(&mut config, site, enabled);
-    write_auth_refresh_config(&config)?;
-    Ok(config)
+    update_auth_refresh_config(|config| {
+        set_auth_refresh_site_override(config, site, enabled);
+    })
 }
 
 fn set_auth_refresh_site_override(config: &mut AuthRefreshConfig, site: String, enabled: bool) {
@@ -2466,6 +2864,17 @@ fn all_opencli_paths() -> Vec<String> {
     find_in_path_all("opencli")
 }
 
+fn paths_equal_for_platform(left: &str, right: &str) -> bool {
+    #[cfg(windows)]
+    {
+        left.replace('/', "\\").eq_ignore_ascii_case(&right.replace('/', "\\"))
+    }
+    #[cfg(not(windows))]
+    {
+        left == right
+    }
+}
+
 fn cli_takeover_required(
     expected_installed: bool,
     expected_managed: bool,
@@ -2473,7 +2882,10 @@ fn cli_takeover_required(
 ) -> bool {
     let expected = expected_cli_path_string();
     !expected_managed
-        && (expected_installed || active_path.as_ref().is_some_and(|path| *path != expected))
+        && (expected_installed
+            || active_path
+                .as_ref()
+                .is_some_and(|path| !paths_equal_for_platform(path, &expected)))
 }
 
 fn which_binary(name: &str) -> Option<String> {
@@ -2485,6 +2897,13 @@ fn find_node_binary() -> Option<String> {
         if let Some(path) = bundled_node_binary_from_exe(&exe) {
             if path.exists() {
                 return Some(path.to_string_lossy().to_string());
+            }
+        }
+        #[cfg(windows)]
+        if let Some(parent) = exe.parent() {
+            let legacy = parent.join("resources/node_modules/node/bin/node.exe");
+            if legacy.exists() {
+                return Some(legacy.to_string_lossy().to_string());
             }
         }
     }
@@ -2683,12 +3102,18 @@ fn runtime_status() -> RuntimeStatus {
     }
 }
 
-fn detect_active_browser_bundle() -> (BrowserPreferences, Vec<DetectedBrowser>, Option<DetectedBrowser>) {
+fn detect_active_browser_bundle_with_refresh(
+    force_refresh: bool,
+) -> (BrowserPreferences, Vec<DetectedBrowser>, Option<DetectedBrowser>) {
     let prefs = current_browser_preferences();
     let home = user_home_dir();
-    let detected = detect_supported_browsers(&prefs, Some(&home));
+    let detected = detect_supported_browsers_cached(&prefs, Some(&home), force_refresh);
     let active = select_active_browser(&detected, prefs.selected_browser_id.as_deref()).cloned();
     (prefs, detected, active)
+}
+
+fn detect_active_browser_bundle() -> (BrowserPreferences, Vec<DetectedBrowser>, Option<DetectedBrowser>) {
+    detect_active_browser_bundle_with_refresh(false)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2696,14 +3121,23 @@ struct ParsedSemver {
     major: u64,
     minor: u64,
     patch: u64,
-    prerelease: Option<String>,
+    prerelease: Option<Vec<String>>,
 }
 
 fn parse_semver(raw: &str) -> Option<ParsedSemver> {
     let trimmed = raw.trim().trim_start_matches('v');
     let without_build = trimmed.split('+').next().unwrap_or("");
     let (core, prerelease) = match without_build.split_once('-') {
-        Some((c, p)) => (c, Some(p.to_string())),
+        Some((c, p)) => {
+            if p.is_empty() {
+                return None;
+            }
+            let ids: Vec<String> = p.split('.').map(ToString::to_string).collect();
+            if ids.iter().any(|id| id.is_empty()) {
+                return None;
+            }
+            (c, Some(ids))
+        }
         None => (without_build, None),
     };
     let mut parts = core.split('.');
@@ -2730,7 +3164,26 @@ fn compare_semver(a: &ParsedSemver, b: &ParsedSemver) -> std::cmp::Ordering {
         (None, None) => std::cmp::Ordering::Equal,
         (None, Some(_)) => std::cmp::Ordering::Greater,
         (Some(_), None) => std::cmp::Ordering::Less,
-        (Some(pa), Some(pb)) => pa.cmp(pb),
+        (Some(pa), Some(pb)) => {
+            // SemVer 2.0.0 §11.4: compare dot-separated identifiers numerically when
+            // both are numeric; numeric identifiers always have lower precedence than
+            // non-numeric ones (matches OpenCLI core `src/browser/daemon-version.ts`).
+            for (ia, ib) in pa.iter().zip(pb.iter()) {
+                if ia == ib {
+                    continue;
+                }
+                let ord = match (ia.parse::<u64>(), ib.parse::<u64>()) {
+                    (Ok(na), Ok(nb)) => na.cmp(&nb),
+                    (Ok(_), Err(_)) => std::cmp::Ordering::Less,
+                    (Err(_), Ok(_)) => std::cmp::Ordering::Greater,
+                    (Err(_), Err(_)) => ia.cmp(ib),
+                };
+                if !ord.is_eq() {
+                    return ord;
+                }
+            }
+            pa.len().cmp(&pb.len())
+        }
     }
 }
 
@@ -2757,6 +3210,7 @@ fn probe_daemon() -> DaemonProbe {
         }
     };
     let _ = stream.set_read_timeout(Some(Duration::from_millis(1000)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(1000)));
     // HTTP/1.0 so the daemon writes a plain body (Content-Length + Connection:
     // close) instead of the HTTP/1.1 default `Transfer-Encoding: chunked` that
     // our crude reader treats as raw bytes. The daemon's /status payload is
@@ -2803,19 +3257,31 @@ fn parse_daemon_status_body(body: &str) -> Result<DaemonStatusResponse, String> 
     ))
 }
 
-fn browser_bridge_status() -> BrowserBridgeStatus {
-    let (prefs, detected_browsers, active) = detect_active_browser_bundle();
+fn browser_bridge_status_with_refresh(force_browser_refresh: bool) -> BrowserBridgeStatus {
+    let (prefs, detected_browsers, active) =
+        detect_active_browser_bundle_with_refresh(force_browser_refresh);
     let chrome_path = active.as_ref().map(|b| b.path.clone());
     let chrome_version = active.as_ref().and_then(|b| b.version.clone());
     let active_browser_id = active.as_ref().map(|b| b.id.clone());
     let active_browser_name = active.as_ref().map(|b| b.name.clone());
     let active_extensions_url = active.as_ref().map(|b| b.extensions_url.clone());
+    let runtime_version = runtime_status().opencli_version;
     match probe_daemon() {
         DaemonProbe::Reachable {
             parsed,
             parse_warning,
         } => {
-            write_daemon_start_error(None);
+            let needs_upgrade = daemon_needs_restart_for_versions(
+                true,
+                runtime_version.as_deref(),
+                parsed.daemon_version.as_deref(),
+            );
+            let daemon_start_error = if needs_upgrade {
+                read_daemon_start_error()
+            } else {
+                write_daemon_start_error(None);
+                None
+            };
             let profiles_connected = parsed
                 .profiles
                 .as_ref()
@@ -2839,7 +3305,7 @@ fn browser_bridge_status() -> BrowserBridgeStatus {
                 daemon_running: true,
                 daemon_version: parsed.daemon_version,
                 daemon_port: OPENCLI_DAEMON_PORT,
-                daemon_start_error: None,
+                daemon_start_error,
                 extension_connected: parsed.extension_connected,
                 extension_version: parsed.extension_version,
                 profiles_connected,
@@ -2915,8 +3381,12 @@ fn cached_browser_bridge_status() -> BrowserBridgeStatus {
         .unwrap_or_else(|_| browser_bridge_status())
 }
 
-fn refresh_browser_bridge_blocking() -> BrowserBridgeStatus {
-    let status = browser_bridge_status();
+fn browser_bridge_status() -> BrowserBridgeStatus {
+    browser_bridge_status_with_refresh(false)
+}
+
+fn refresh_browser_bridge_blocking_with_mode(force_browser_refresh: bool) -> BrowserBridgeStatus {
+    let status = browser_bridge_status_with_refresh(force_browser_refresh);
     let changed = if let Ok(mut state) = browser_bridge_state().lock() {
         let transitioned = browser_bridge_transitioned(&state, &status);
         *state = status.clone();
@@ -2924,10 +3394,14 @@ fn refresh_browser_bridge_blocking() -> BrowserBridgeStatus {
     } else {
         false
     };
-    if changed {
+    if changed && !is_shutting_down() {
         let _ = write_state_snapshot(&build_state_snapshot());
     }
     status
+}
+
+fn refresh_browser_bridge_blocking() -> BrowserBridgeStatus {
+    refresh_browser_bridge_blocking_with_mode(true)
 }
 
 /// Only restart the daemon when it is stopped, reports no version, or is
@@ -2961,9 +3435,10 @@ fn daemon_needs_runtime_restart(status: &BrowserBridgeStatus) -> bool {
     )
 }
 
-fn ensure_opencli_daemon_blocking() -> Result<BrowserBridgeStatus, String> {
-    let initial = refresh_browser_bridge_blocking();
-    if !daemon_needs_runtime_restart(&initial) {
+fn ensure_opencli_daemon_inner(force_restart: bool) -> Result<BrowserBridgeStatus, String> {
+    let _guard = DAEMON_ENSURE_LOCK.get_or_init(|| Mutex::new(())).lock().ok();
+    let initial = refresh_browser_bridge_blocking_with_mode(false);
+    if !force_restart && !daemon_needs_runtime_restart(&initial) {
         write_daemon_start_error(None);
         return Ok(initial);
     }
@@ -2975,8 +3450,8 @@ fn ensure_opencli_daemon_blocking() -> Result<BrowserBridgeStatus, String> {
         timeout_ms: Some(20_000),
         env: BTreeMap::new(),
     });
-    let status = refresh_browser_bridge_blocking();
-    if !daemon_needs_runtime_restart(&status) {
+    let status = refresh_browser_bridge_blocking_with_mode(false);
+    if response.exit_code == 0 && !daemon_needs_runtime_restart(&status) {
         write_daemon_start_error(None);
         return Ok(status);
     }
@@ -2989,8 +3464,12 @@ fn ensure_opencli_daemon_blocking() -> Result<BrowserBridgeStatus, String> {
     };
     write_daemon_start_error(Some(err.clone()));
     append_app_log("WARN", &err);
-    let _ = refresh_browser_bridge_blocking();
+    let _ = refresh_browser_bridge_blocking_with_mode(false);
     Err(err)
+}
+
+fn ensure_opencli_daemon_blocking() -> Result<BrowserBridgeStatus, String> {
+    ensure_opencli_daemon_inner(false)
 }
 
 #[tauri::command]
@@ -3001,8 +3480,9 @@ async fn refresh_browser_bridge() -> BrowserBridgeStatus {
 }
 
 #[tauri::command]
-async fn ensure_opencli_daemon() -> Result<BrowserBridgeStatus, String> {
-    tauri::async_runtime::spawn_blocking(ensure_opencli_daemon_blocking)
+async fn ensure_opencli_daemon(force: Option<bool>) -> Result<BrowserBridgeStatus, String> {
+    let force_restart = force.unwrap_or(false);
+    tauri::async_runtime::spawn_blocking(move || ensure_opencli_daemon_inner(force_restart))
         .await
         .map_err(|error| error.to_string())?
 }
@@ -3044,7 +3524,7 @@ fn start_browser_bridge_probe_loop() {
             } else {
                 false
             };
-            if transitioned && !is_shutting_down() {
+            if transitioned && !is_shutting_down() && !is_uninstall_in_progress() {
                 let _ = write_state_snapshot(&build_state_snapshot());
             }
             first_run = false;
@@ -3062,6 +3542,9 @@ fn start_opencli_daemon_ensure() {
             thread::sleep(Duration::from_millis(delay_ms));
             if is_shutting_down() {
                 return;
+            }
+            if is_uninstall_in_progress() {
+                continue;
             }
             match ensure_opencli_daemon_blocking() {
                 Ok(status) => {
@@ -3092,7 +3575,10 @@ fn cli_status() -> CliStatus {
     let active_kind = classify_opencli_path(active_path.as_deref());
     let expected_managed = is_managed_shim(&expected_path);
     let needs_refresh = shim_needs_refresh(&expected_path);
-    let managed = active_path.as_deref() == Some(&expected_path_string) && expected_managed;
+    let managed = active_path
+        .as_deref()
+        .is_some_and(|path| paths_equal_for_platform(path, &expected_path_string))
+        && expected_managed;
     let takeover_required =
         cli_takeover_required(installed, expected_managed, active_path.as_deref());
 
@@ -3296,10 +3782,9 @@ fn shell_quote(value: &str) -> String {
 
 #[cfg(windows)]
 fn cmd_quote(value: &str) -> String {
-    let escaped = value
-        .replace('^', "^^")
-        .replace('%', "%%")
-        .replace('"', "\"\"");
+    // Inside double quotes in cmd.exe, `^` is literal (not an escape), whereas
+    // `%` expands environment variables unless doubled as `%%`.
+    let escaped = value.replace('%', "%%").replace('"', "\"\"");
     format!("\"{}\"", escaped)
 }
 
@@ -3313,7 +3798,7 @@ fn shim_source() -> Result<String, String> {
     #[cfg(windows)]
     {
         return Ok(format!(
-            "@echo off\r\nREM {SHIM_MARKER}\r\n{} __opencli_shim %*\r\n",
+            "@echo off\r\nsetlocal disabledelayedexpansion\r\nREM {SHIM_MARKER}\r\n{} __opencli_shim %*\r\n",
             cmd_quote(&app_binary.to_string_lossy())
         ));
     }
@@ -3357,7 +3842,7 @@ fn install_command_with_existing_cli(
     let backup = backup_path();
     let backup_clause = if existing_cli_exists && existing_kind != "app-managed" {
         format!(
-            "/bin/mkdir -p {} && /bin/cp -pP {} {}; ",
+            "/bin/mkdir -p {} && /bin/cp -pP {} {} && ",
             shell_quote(&backup_dir().to_string_lossy()),
             shell_quote(&expected_cli_path_string()),
             shell_quote(&backup.to_string_lossy())
@@ -3422,7 +3907,10 @@ fn run_privileged_install(source: &Path, existing_kind: &str) -> Result<(), Stri
 
 #[cfg(not(windows))]
 fn uninstall_command(script: &Path, delete_skills: bool) -> String {
-    let mut command = format!("/bin/sh {}", shell_quote(&script.to_string_lossy()));
+    let mut command = format!(
+        "/bin/sh {} --skip-app-kill",
+        shell_quote(&script.to_string_lossy())
+    );
     if delete_skills {
         command.push_str(" --remove-skills");
     }
@@ -3456,22 +3944,38 @@ fn run_privileged_uninstall(script_path: &Path, delete_skills: bool) -> Result<(
 }
 
 #[tauri::command]
-fn uninstall_browserbridge(
+async fn uninstall_browserbridge(
     app: AppHandle,
     delete_skills: bool,
 ) -> Result<UninstallOutcome, String> {
-    #[cfg(windows)]
+    #[cfg(not(target_os = "macos"))]
     {
         let _ = app;
         let _ = delete_skills;
-        return Err("Windows uninstall is handled by the system installer; in-app privileged uninstall is macOS-only for now.".to_string());
+        return Err("In-app privileged uninstall is macOS-only; use your platform installer to uninstall OpenCLIApp.".to_string());
     }
 
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
     {
         let script_path = uninstall_script_path()?;
-        run_privileged_uninstall(&script_path, delete_skills)?;
+        let script_for_thread = script_path.clone();
+        // Pause background support-dir writes without exiting polling threads,
+        // so canceling the macOS admin dialog leaves background loops alive.
+        set_uninstall_in_progress(true);
+        kill_active_children();
 
+        let run_res = tauri::async_runtime::spawn_blocking(move || {
+            run_privileged_uninstall(&script_for_thread, delete_skills)
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+
+        if let Err(err) = run_res {
+            set_uninstall_in_progress(false);
+            return Err(err);
+        }
+
+        mark_shutting_down();
         let app_to_exit = app.clone();
         thread::spawn(move || {
             thread::sleep(Duration::from_millis(250));
@@ -3481,7 +3985,7 @@ fn uninstall_browserbridge(
         Ok(UninstallOutcome {
             kind: "uninstalling".to_string(),
             message: format!(
-                "BrowserBridge uninstall started from {}",
+                "OpenCLIApp uninstall started from {}",
                 script_path.display()
             ),
         })
@@ -3567,6 +4071,7 @@ fn run_npm_uninstall_opencli(npm_path: &str) -> Result<UninstallNpmOpencliOutcom
     let mut last_error: Option<String> = None;
     for candidate in npm_executable_candidates(npm_path) {
         let mut command = Command::new(&candidate);
+        configure_child_process_group(&mut command);
         let child = hide_windows_console(&mut command)
             .args(["uninstall", "-g", "@jackwener/opencli"])
             .stdin(Stdio::null())
@@ -3627,8 +4132,7 @@ async fn uninstall_npm_opencli() -> Result<UninstallNpmOpencliOutcome, String> {
         .map_err(|error| format!("Failed to join npm uninstall task: {error}"))?
 }
 
-#[tauri::command]
-fn open_browser_bridge_target(target: String) -> OpenTargetResult {
+fn open_browser_bridge_target_blocking(target: String) -> OpenTargetResult {
     let (_, _, active_browser) = detect_active_browser_bundle();
     let extensions_url = active_browser
         .as_ref()
@@ -3691,7 +4195,7 @@ fn open_browser_bridge_target(target: String) -> OpenTargetResult {
         };
     }
 
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
     {
         let mut command = Command::new("/usr/bin/open");
         if is_extensions {
@@ -3720,6 +4224,48 @@ fn open_browser_bridge_target(target: String) -> OpenTargetResult {
             },
         }
     }
+
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        if is_extensions {
+            let Some(browser) = active_browser else {
+                return OpenTargetResult {
+                    status: "error".to_string(),
+                    message: "No supported Chromium browser was found. Install one or set a custom browser path in Settings.".to_string(),
+                };
+            };
+            return match Command::new(&browser.path).arg(&url).spawn() {
+                Ok(_) => OpenTargetResult {
+                    status: "opened".to_string(),
+                    message: url,
+                },
+                Err(error) => OpenTargetResult {
+                    status: "error".to_string(),
+                    message: error.to_string(),
+                },
+            };
+        }
+        match Command::new("xdg-open").arg(&url).spawn() {
+            Ok(_) => OpenTargetResult {
+                status: "opened".to_string(),
+                message: url,
+            },
+            Err(error) => OpenTargetResult {
+                status: "error".to_string(),
+                message: error.to_string(),
+            },
+        }
+    }
+}
+
+#[tauri::command]
+async fn open_browser_bridge_target(target: String) -> OpenTargetResult {
+    tauri::async_runtime::spawn_blocking(move || open_browser_bridge_target_blocking(target))
+        .await
+        .unwrap_or_else(|error| OpenTargetResult {
+            status: "error".to_string(),
+            message: error.to_string(),
+        })
 }
 
 fn managed_skill_marker_path(skill_dir: &Path) -> PathBuf {
@@ -3973,13 +4519,18 @@ fn inspect_skill_dir_under(target_dir: &Path, home_root: Option<&Path>) -> Resul
         let allowed_home = home_root
             .and_then(|h| fs::canonicalize(h).ok())
             .or_else(|| fs::canonicalize(user_home_dir()).ok());
-        if let Some(canonical_home) = allowed_home {
-            if !resolved.starts_with(&canonical_home) {
-                return Err(format!(
-                    "Refusing symlinked skill target outside HOME: {}",
-                    target_dir.display()
-                ));
-            }
+        // Fail closed if HOME cannot be canonicalized.
+        let Some(canonical_home) = allowed_home else {
+            return Err(format!(
+                "Refusing symlinked skill target because HOME could not be resolved: {}",
+                target_dir.display()
+            ));
+        };
+        if !resolved.starts_with(&canonical_home) {
+            return Err(format!(
+                "Refusing symlinked skill target outside HOME: {}",
+                target_dir.display()
+            ));
         }
         if !resolved.is_dir() {
             return Err(format!(
@@ -4028,28 +4579,6 @@ fn ensure_existing_skill_target_root_safe(target_root: &Path) -> Result<(), Stri
     Ok(())
 }
 
-fn remove_managed_skill_dir(target_dir: &Path) -> Result<(), String> {
-    match inspect_skill_dir_under(target_dir, None)? {
-        SkillDirKind::Missing => Ok(()),
-        SkillDirKind::Managed => fs::remove_dir_all(target_dir).map_err(|error| {
-            format!(
-                "Failed to remove managed skill target {}: {error}",
-                target_dir.display()
-            )
-        }),
-        SkillDirKind::DanglingSymlink => fs::remove_file(target_dir).map_err(|error| {
-            format!(
-                "Failed to remove broken skill symlink {}: {error}",
-                target_dir.display()
-            )
-        }),
-        SkillDirKind::Unmanaged | SkillDirKind::LinkedInsideHome => Err(format!(
-            "Refusing to remove non-OpenCLI-managed skill target: {}",
-            target_dir.display()
-        )),
-    }
-}
-
 fn remove_stale_temp_skill_dir(temp_dir: &Path) -> Result<(), String> {
     match fs::symlink_metadata(temp_dir) {
         Ok(meta) if meta.file_type().is_symlink() => Err(format!(
@@ -4076,6 +4605,20 @@ fn remove_stale_temp_skill_dir(temp_dir: &Path) -> Result<(), String> {
     }
 }
 
+fn remove_dangling_skill_symlink(path: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+        if let Ok(meta) = fs::symlink_metadata(path) {
+            if (meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+                return fs::remove_dir(path);
+            }
+        }
+    }
+    fs::remove_file(path)
+}
+
 fn install_one_skill_copy(
     source_dir: &Path,
     target_root: &Path,
@@ -4083,17 +4626,15 @@ fn install_one_skill_copy(
 ) -> Result<(), String> {
     ensure_existing_skill_target_root_safe(target_root)?;
     let target_dir = target_root.join(skill_name);
-    let timestamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_nanos())
-        .unwrap_or(0);
-    let temp_dir = target_root.join(format!(
-        ".opencli-install-{skill_name}-{}-{timestamp}.tmp",
-        std::process::id()
-    ));
+    let seq = ATOMIC_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let temp_dir = target_root.join(format!(".opencli-install-{skill_name}-{pid}-{seq}.tmp"));
+    let backup_dir = target_root.join(format!(".opencli-backup-{skill_name}-{pid}-{seq}.tmp"));
 
     remove_stale_temp_skill_dir(&temp_dir)?;
-    if let Err(error) = (|| {
+    remove_stale_temp_skill_dir(&backup_dir)?;
+
+    let stage_res = (|| {
         copy_skill_dir(source_dir, &temp_dir)?;
         fs::write(
             managed_skill_marker_path(&temp_dir),
@@ -4104,18 +4645,61 @@ fn install_one_skill_copy(
                 "Failed to write managed skill marker for {}: {error}",
                 temp_dir.display()
             )
-        })?;
-        remove_managed_skill_dir(&target_dir)?;
-        fs::rename(&temp_dir, &target_dir).map_err(|error| {
-            format!(
-                "Failed to install skill {} into {}: {error}",
-                skill_name,
-                target_dir.display()
-            )
         })
-    })() {
+    })();
+    if let Err(error) = stage_res {
         let _ = remove_stale_temp_skill_dir(&temp_dir);
         return Err(error);
+    }
+
+    // Move existing managed target to a temporary backup before swapping so a
+    // failed rename (e.g., Windows AV/IDE file handle lock) rolls back cleanly
+    // instead of permanently deleting the working skill.
+    let mut moved_to_backup = false;
+    match inspect_skill_dir_under(&target_dir, None)? {
+        SkillDirKind::Missing => {}
+        SkillDirKind::Managed => {
+            fs::rename(&target_dir, &backup_dir).map_err(|error| {
+                let _ = remove_stale_temp_skill_dir(&temp_dir);
+                format!(
+                    "Failed to stage backup for managed skill {}: {error}",
+                    target_dir.display()
+                )
+            })?;
+            moved_to_backup = true;
+        }
+        SkillDirKind::DanglingSymlink => {
+            if let Err(error) = remove_dangling_skill_symlink(&target_dir) {
+                let _ = remove_stale_temp_skill_dir(&temp_dir);
+                return Err(format!(
+                    "Failed to remove broken skill symlink {}: {error}",
+                    target_dir.display()
+                ));
+            }
+        }
+        SkillDirKind::Unmanaged | SkillDirKind::LinkedInsideHome => {
+            let _ = remove_stale_temp_skill_dir(&temp_dir);
+            return Err(format!(
+                "Refusing to remove non-OpenCLI-managed skill target: {}",
+                target_dir.display()
+            ));
+        }
+    }
+
+    if let Err(error) = fs::rename(&temp_dir, &target_dir) {
+        let _ = remove_stale_temp_skill_dir(&temp_dir);
+        if moved_to_backup {
+            let _ = fs::rename(&backup_dir, &target_dir);
+        }
+        return Err(format!(
+            "Failed to install skill {} into {}: {error}",
+            skill_name,
+            target_dir.display()
+        ));
+    }
+
+    if moved_to_backup {
+        let _ = remove_stale_temp_skill_dir(&backup_dir);
     }
     Ok(())
 }
@@ -4125,6 +4709,7 @@ fn install_opencli_skills_into_targets_with_home(
     targets: Vec<(String, PathBuf)>,
     home_root: Option<&Path>,
 ) -> SkillInstallResult {
+    let _guard = SKILL_INSTALL_LOCK.get_or_init(|| Mutex::new(())).lock().ok();
     let mut conflicts = Vec::new();
     let mut linked_entries: Vec<(String, String)> = Vec::new();
     for (target_name, target_root) in &targets {
@@ -4230,6 +4815,7 @@ fn skills_status_blocking() -> SkillsStatus {
         ("agents", Path::new(".agents/skills")),
     ];
 
+    let canonical_home = fs::canonicalize(&home).ok();
     let mut targets = Vec::new();
     for (target_id, rel) in target_specs {
         let dir = home.join(rel);
@@ -4237,14 +4823,29 @@ fn skills_status_blocking() -> SkillsStatus {
         let mut linked = Vec::new();
         let mut unmanaged = Vec::new();
         let mut missing = Vec::new();
-        for skill in &available_skills {
-            let candidate = dir.join(skill);
-            match inspect_skill_dir_under(&candidate, Some(&home)) {
-                Ok(SkillDirKind::Managed) => installed.push(skill.clone()),
-                Ok(SkillDirKind::LinkedInsideHome) => linked.push(skill.clone()),
-                Ok(SkillDirKind::Unmanaged) => unmanaged.push(skill.clone()),
-                Ok(SkillDirKind::Missing | SkillDirKind::DanglingSymlink) | Err(_) => {
-                    missing.push(skill.clone());
+        // Verify the target root (including symlinked parent dirs like ~/.claude or ~/.agents)
+        // resolves strictly inside HOME when present.
+        let root_safe = if dir.exists() || fs::symlink_metadata(&dir).is_ok() {
+            fs::canonicalize(&dir)
+                .ok()
+                .zip(canonical_home.as_ref())
+                .map(|(resolved, ch)| resolved.starts_with(ch))
+                .unwrap_or(false)
+        } else {
+            true
+        };
+        if !root_safe {
+            missing.extend(available_skills.iter().cloned());
+        } else {
+            for skill in &available_skills {
+                let candidate = dir.join(skill);
+                match inspect_skill_dir_under(&candidate, Some(&home)) {
+                    Ok(SkillDirKind::Managed) => installed.push(skill.clone()),
+                    Ok(SkillDirKind::LinkedInsideHome) => linked.push(skill.clone()),
+                    Ok(SkillDirKind::Unmanaged) => unmanaged.push(skill.clone()),
+                    Ok(SkillDirKind::Missing | SkillDirKind::DanglingSymlink) | Err(_) => {
+                        missing.push(skill.clone());
+                    }
                 }
             }
         }
@@ -4260,9 +4861,11 @@ fn skills_status_blocking() -> SkillsStatus {
 
     let any_installed = targets
         .iter()
-        .any(|t| !t.installed.is_empty() || !t.linked.is_empty() || !t.unmanaged.is_empty());
+        .any(|t| !t.installed.is_empty() || !t.linked.is_empty());
     let all_installed = !available_skills.is_empty()
-        && targets.iter().all(|t| t.missing.is_empty());
+        && targets
+            .iter()
+            .all(|t| t.missing.is_empty() && t.unmanaged.is_empty());
 
     SkillsStatus {
         available_skills,
@@ -4326,8 +4929,14 @@ async fn install_opencli_skills(target: String) -> SkillInstallResult {
 fn read_http_response(stream: &mut TcpStream) -> Result<(u16, String), String> {
     let mut buffer = Vec::new();
     stream
+        .take((MAX_HTTP_RESPONSE_BYTES + 1) as u64)
         .read_to_end(&mut buffer)
         .map_err(|error| error.to_string())?;
+    if buffer.len() > MAX_HTTP_RESPONSE_BYTES {
+        return Err(format!(
+            "server response exceeds {MAX_HTTP_RESPONSE_BYTES} bytes"
+        ));
+    }
 
     let header_end = buffer
         .windows(4)
@@ -4405,11 +5014,14 @@ fn wait_child_with_timeout(
             }
             Ok(None) => {
                 if start.elapsed().unwrap_or_default() >= timeout {
+                    force_kill_pid(pid);
                     let _ = child.kill();
                     let _ = child.wait();
                     unregister_child(pid);
-                    let _ = stdout_handle.take().map(|handle| handle.join());
-                    let _ = stderr_handle.take().map(|handle| handle.join());
+                    // Detach stdout/stderr reader threads on forced timeout so a
+                    // stubborn descendant holding a pipe open cannot hang us.
+                    drop(stdout_handle.take());
+                    drop(stderr_handle.take());
                     return CommandRunResponse {
                         exit_code: 70,
                         stdout: String::new(),
@@ -4422,9 +5034,10 @@ fn wait_child_with_timeout(
                 thread::sleep(Duration::from_millis(100));
             }
             Err(error) => {
+                force_kill_pid(pid);
                 unregister_child(pid);
-                let _ = stdout_handle.take().map(|handle| handle.join());
-                let _ = stderr_handle.take().map(|handle| handle.join());
+                drop(stdout_handle.take());
+                drop(stderr_handle.take());
                 return CommandRunResponse {
                     exit_code: 70,
                     stdout: String::new(),
@@ -4605,20 +5218,11 @@ fn dir_fingerprint(dir: &Path, out: &mut Vec<String>) {
 }
 
 fn parse_live_catalog_stdout(stdout: &str) -> Result<Vec<OpenCliCommandManifestEntry>, String> {
-    let trimmed = stdout.trim();
-    if trimmed.is_empty() {
+    if stdout.trim().is_empty() {
         return Err("Empty catalog response from OpenCLI runtime.".to_string());
     }
-    if let Ok(direct) = serde_json::from_str::<Vec<OpenCliCommandManifestEntry>>(trimmed) {
-        return Ok(direct);
-    }
-    let value: serde_json::Value = serde_json::from_str(trimmed)
-        .map_err(|error| format!("Failed to parse live OpenCLI catalog JSON: {error}"))?;
-    if let Some(data) = value.get("data") {
-        return serde_json::from_value::<Vec<OpenCliCommandManifestEntry>>(data.clone())
-            .map_err(|error| format!("Failed to decode live OpenCLI catalog entries: {error}"));
-    }
-    Err("Unexpected live OpenCLI catalog payload shape.".to_string())
+    extract_json_array_or_envelope::<OpenCliCommandManifestEntry>(stdout)
+        .ok_or_else(|| "Failed to decode live OpenCLI catalog JSON.".to_string())
 }
 
 fn live_catalog_cache() -> &'static Mutex<Option<(String, Vec<OpenCliCommandManifestEntry>)>> {
@@ -4642,7 +5246,16 @@ fn read_live_opencli_manifest(
     }
 
     let entry_key = resolve_opencli_entry()
-        .map(|(_, path)| path.display().to_string())
+        .map(|(_, path)| {
+            let meta = fs::metadata(&path).ok();
+            let len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+            let mtime = meta
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            format!("{}:{len}:{mtime}", path.display())
+        })
         .unwrap_or_default();
     let cache_key = format!("{entry_key}|{}", fp_parts.join(";"));
 
@@ -5047,29 +5660,62 @@ where
     })
 }
 
-fn finish_opencli_command_run(
-    app: AppHandle,
+struct OpenCliCommandSlotGuard {
     run_id: String,
-    done_event_name: &'static str,
-    exit_code: i32,
-    duration_ms: u64,
-    timed_out: bool,
-    canceled: bool,
-) {
-    if let Ok(mut runs) = opencli_command_runs().lock() {
-        runs.remove(&run_id);
-    }
-    release_opencli_command_slot();
-    let _ = app.emit(
-        done_event_name,
-        OpenCliCommandDoneEvent {
+    active: bool,
+}
+
+impl OpenCliCommandSlotGuard {
+    fn acquire(run_id: String, canceled: Arc<AtomicBool>) -> Result<Self, String> {
+        reserve_opencli_command_slot()?;
+        let insert_res = match opencli_command_runs().lock() {
+            Ok(mut runs) => {
+                if runs.contains_key(&run_id) {
+                    Err("OpenCLI command run id is already active.".to_string())
+                } else {
+                    // Atomically reserve run_id under the mutex before spawning the child.
+                    runs.insert(
+                        run_id.clone(),
+                        OpenCliCommandProcess { pid: 0, canceled },
+                    );
+                    Ok(())
+                }
+            }
+            Err(_) => Err("OpenCLI command run registry is poisoned.".to_string()),
+        };
+        if let Err(err) = insert_res {
+            release_opencli_command_slot();
+            return Err(err);
+        }
+        Ok(Self {
             run_id,
-            exit_code,
-            duration_ms,
-            timed_out,
-            canceled,
-        },
-    );
+            active: true,
+        })
+    }
+
+    fn set_pid(&self, pid: u32) {
+        if let Ok(mut runs) = opencli_command_runs().lock() {
+            if let Some(entry) = runs.get_mut(&self.run_id) {
+                entry.pid = pid;
+            }
+        }
+    }
+
+    fn detach_process_entry(&self) {
+        if let Ok(mut runs) = opencli_command_runs().lock() {
+            runs.remove(&self.run_id);
+        }
+    }
+}
+
+impl Drop for OpenCliCommandSlotGuard {
+    fn drop(&mut self) {
+        if self.active {
+            self.detach_process_entry();
+            release_opencli_command_slot();
+            self.active = false;
+        }
+    }
 }
 
 fn spawn_opencli_command_runner(
@@ -5078,10 +5724,12 @@ fn spawn_opencli_command_runner(
     mut child: Child,
     timeout: Duration,
     canceled: Arc<AtomicBool>,
+    slot_guard: OpenCliCommandSlotGuard,
     output_event_name: &'static str,
     done_event_name: &'static str,
 ) {
     thread::spawn(move || {
+        let _guard = slot_guard;
         let pid = child.id();
         let stdout_handle = child.stdout.take().map(|stdout| {
             spawn_opencli_output_reader(
@@ -5104,15 +5752,29 @@ fn spawn_opencli_command_runner(
 
         let start = SystemTime::now();
         let mut timed_out = false;
+        let mut canceled_at: Option<SystemTime> = None;
+        let mut escalated_kill = false;
         let exit_code = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break status.code().unwrap_or(1),
                 Ok(None) => {
                     if start.elapsed().unwrap_or_default() >= timeout {
                         timed_out = true;
+                        force_kill_pid(pid);
                         let _ = child.kill();
                         let _ = child.wait();
                         break 70;
+                    }
+                    if canceled.load(Ordering::Acquire) {
+                        let first_seen = canceled_at.get_or_insert_with(SystemTime::now);
+                        if !escalated_kill
+                            && first_seen.elapsed().unwrap_or_default()
+                                >= Duration::from_millis(1500)
+                        {
+                            escalated_kill = true;
+                            force_kill_pid(pid);
+                            let _ = child.kill();
+                        }
                     }
                     thread::sleep(Duration::from_millis(100));
                 }
@@ -5129,12 +5791,24 @@ fn spawn_opencli_command_runner(
             }
         };
 
+        // Immediately remove the reaped PID from cancellation/active maps BEFORE
+        // draining streams so a late cancel cannot signal a recycled OS PID.
+        _guard.detach_process_entry();
         unregister_child(pid);
-        if let Some(handle) = stdout_handle {
-            let _ = handle.join();
-        }
-        if let Some(handle) = stderr_handle {
-            let _ = handle.join();
+
+        let was_canceled = canceled.load(Ordering::Acquire);
+        if timed_out || was_canceled {
+            // Detach readers on forced kill so surviving descendants holding pipes
+            // cannot deadlock the slot guard.
+            drop(stdout_handle);
+            drop(stderr_handle);
+        } else {
+            if let Some(handle) = stdout_handle {
+                let _ = handle.join();
+            }
+            if let Some(handle) = stderr_handle {
+                let _ = handle.join();
+            }
         }
         let duration_ms = start
             .elapsed()
@@ -5142,14 +5816,17 @@ fn spawn_opencli_command_runner(
             .as_millis()
             .try_into()
             .unwrap_or(u64::MAX);
-        finish_opencli_command_run(
-            app,
-            run_id,
+        // Drop slot guard before emitting done so callers immediately see the freed slot.
+        drop(_guard);
+        let _ = app.emit(
             done_event_name,
-            exit_code,
-            duration_ms,
-            timed_out,
-            canceled.load(Ordering::Acquire),
+            OpenCliCommandDoneEvent {
+                run_id,
+                exit_code,
+                duration_ms,
+                timed_out,
+                canceled: was_canceled,
+            },
         );
     });
 }
@@ -5188,40 +5865,27 @@ fn opencli_command_start_with_events(
     done_event_name: &'static str,
 ) -> Result<OpenCliCommandStartResponse, String> {
     validate_opencli_command_run_id(&request.run_id, run_id_prefix)?;
-    reserve_opencli_command_slot()?;
-    match opencli_command_runs().lock() {
-        Ok(runs) if runs.contains_key(&request.run_id) => {
-            release_opencli_command_slot();
-            return Err("OpenCLI command run id is already active.".to_string());
-        }
-        Ok(_) => {}
-        Err(_) => {
-            release_opencli_command_slot();
-            return Err("OpenCLI command run registry is poisoned.".to_string());
-        }
-    }
+    let run_id = request.run_id.clone();
+    let canceled = Arc::new(AtomicBool::new(false));
+    let slot_guard = OpenCliCommandSlotGuard::acquire(run_id.clone(), canceled.clone())?;
 
     let status = runtime_status();
     let Some(node) = status.node_path else {
-        release_opencli_command_slot();
         return Err(status
             .last_error
             .unwrap_or_else(|| "Node binary was not found.".to_string()));
     };
     let Some(entry) = status.opencli_entry else {
-        release_opencli_command_slot();
         return Err(status
             .last_error
             .unwrap_or_else(|| "OpenCLI runtime entry was not found.".to_string()));
     };
 
-    let run_id = request.run_id.clone();
-    let canceled = Arc::new(AtomicBool::new(false));
     let mut argv = vec![request.site.clone(), request.command.clone()];
     argv.extend(request.args.clone());
 
     let mut command = Command::new(node);
-    hide_windows_console(&mut command)
+    configure_child_process_group(hide_windows_console(&mut command))
         .arg(entry)
         .args(argv)
         .current_dir(user_home_dir());
@@ -5234,14 +5898,9 @@ fn opencli_command_start_with_events(
         Ok(child) => {
             let pid = child.id();
             register_child(pid);
-            if let Ok(mut runs) = opencli_command_runs().lock() {
-                runs.insert(
-                    run_id.clone(),
-                    OpenCliCommandProcess {
-                        pid,
-                        canceled: canceled.clone(),
-                    },
-                );
+            slot_guard.set_pid(pid);
+            if canceled.load(Ordering::Acquire) {
+                force_kill_pid(pid);
             }
             spawn_opencli_command_runner(
                 app,
@@ -5249,15 +5908,13 @@ fn opencli_command_start_with_events(
                 child,
                 opencli_command_timeout(request.timeout_ms),
                 canceled,
+                slot_guard,
                 output_event_name,
                 done_event_name,
             );
             Ok(OpenCliCommandStartResponse { run_id })
         }
-        Err(error) => {
-            release_opencli_command_slot();
-            Err(format!("Failed to launch OpenCLI command: {error}"))
-        }
+        Err(error) => Err(format!("Failed to launch OpenCLI command: {error}")),
     }
 }
 
@@ -5311,7 +5968,12 @@ fn configure_opencli_runtime_environment(command: &mut Command) -> &mut Command 
         .env("BROWSERBRIDGE_APP_ENDPOINT", socket_endpoint())
         // OpenCLI core owns a fixed daemon/extension bridge on 19825 now and
         // rejects this legacy override even when it is set to the default.
-        .env_remove("OPENCLI_DAEMON_PORT");
+        .env_remove("OPENCLI_DAEMON_PORT")
+        // Clear inherited launch env vars before applying UI preferences so
+        // disabling Quiet Mode or Auto-close tabs actually takes effect.
+        // Caller-supplied overrides via `apply_forwarded_caller_env` run after this.
+        .env_remove("OPENCLI_WINDOW")
+        .env_remove("OPENCLI_CLOSE_OWNED_TAB");
     if prefs.window_mode == "background" {
         command.env("OPENCLI_WINDOW", "background");
     }
@@ -5321,23 +5983,11 @@ fn configure_opencli_runtime_environment(command: &mut Command) -> &mut Command 
     command
 }
 
-fn validate_web_markdown_request(request: &WebMarkdownConvertRequest) -> Result<(), String> {
+fn validate_web_markdown_request(request: &WebMarkdownConvertRequest) -> Result<String, String> {
     validate_opencli_command_run_id(&request.run_id, "web-md")?;
-    let url = request.url.trim();
-    if url.is_empty() {
-        return Err("URL is required.".to_string());
-    }
-    if url.len() > 4096 {
+    let normalized_url = validate_http_url(&request.url)?;
+    if normalized_url.len() > 4096 {
         return Err("URL is too large.".to_string());
-    }
-    if url.contains('\0')
-        || url.chars().any(char::is_control)
-        || url.chars().any(char::is_whitespace)
-    {
-        return Err("URL cannot contain whitespace or control characters.".to_string());
-    }
-    if !(url.starts_with("https://") || url.starts_with("http://")) {
-        return Err("Only http:// and https:// URLs are supported.".to_string());
     }
     if let Some(wait) = request.wait {
         if wait > 60 {
@@ -5349,17 +5999,17 @@ fn validate_web_markdown_request(request: &WebMarkdownConvertRequest) -> Result<
             return Err("Wait-for selector is invalid or too large.".to_string());
         }
     }
-    Ok(())
+    Ok(normalized_url)
 }
 
 fn web_markdown_command_request(
     request: WebMarkdownConvertRequest,
 ) -> Result<OpenCliCommandStartRequest, String> {
-    validate_web_markdown_request(&request)?;
+    let normalized_url = validate_web_markdown_request(&request)?;
 
     let mut args = vec![
         "--url".to_string(),
-        request.url.trim().to_string(),
+        normalized_url,
         "--stdout".to_string(),
         "true".to_string(),
         "--download-images".to_string(),
@@ -5459,14 +6109,40 @@ fn normalize_twitter_handle(raw: &str) -> Result<String, String> {
     Ok(handle)
 }
 
-fn account_archive_open_db() -> Result<Connection, String> {
-    fs::create_dir_all(support_dir()).map_err(|error| error.to_string())?;
-    let conn = Connection::open(account_archive_db_path())
+fn account_archive_open_db_at(path: &Path) -> Result<Connection, String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    let conn = Connection::open(path)
         .map_err(|error| format!("Failed to open account archive DB: {error}"))?;
-    conn.pragma_update(None, "journal_mode", "WAL")
-        .map_err(|error| format!("Failed to configure account archive DB: {error}"))?;
-    account_archive_migrate_db(&conn)?;
+    conn.busy_timeout(Duration::from_secs(5))
+        .map_err(|error| format!("Failed to configure account archive busy timeout: {error}"))?;
+    let user_version: i64 = conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(|error| format!("Failed to read account archive schema version: {error}"))?;
+    if user_version < ACCOUNT_ARCHIVE_SCHEMA_VERSION {
+        let _guard = ACCOUNT_ARCHIVE_MIGRATION_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .map_err(|_| "Account archive migration lock is poisoned.".to_string())?;
+        let current_version: i64 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .map_err(|error| {
+                format!("Failed to re-read account archive schema version: {error}")
+            })?;
+        if current_version < ACCOUNT_ARCHIVE_SCHEMA_VERSION {
+            conn.pragma_update(None, "journal_mode", "WAL")
+                .map_err(|error| format!("Failed to configure account archive DB: {error}"))?;
+            account_archive_migrate_db(&conn)?;
+            conn.pragma_update(None, "user_version", ACCOUNT_ARCHIVE_SCHEMA_VERSION)
+                .map_err(|error| format!("Failed to set account archive schema version: {error}"))?;
+        }
+    }
     Ok(conn)
+}
+
+fn account_archive_open_db() -> Result<Connection, String> {
+    account_archive_open_db_at(&account_archive_db_path())
 }
 
 fn account_archive_migrate_db(conn: &Connection) -> Result<(), String> {
@@ -5714,11 +6390,8 @@ fn account_archive_upsert_post(
         normalize_twitter_handle(&tweet.author).unwrap_or_else(|_| account_handle.to_string());
     let created_at_sort = twitter_post_sort_key(&post_id);
     let text = tweet.text.clone();
-    let url = if !tweet.url.trim().is_empty() {
-        tweet.url.trim().to_string()
-    } else {
-        format!("https://x.com/{author}/status/{post_id}")
-    };
+    let url = validate_http_url(&tweet.url)
+        .unwrap_or_else(|_| format!("https://x.com/{author}/status/{post_id}"));
     let media_json = serde_json::to_string(&json_string_list(&tweet.media_urls))
         .unwrap_or_else(|_| "[]".to_string());
     let quoted_json = if tweet.quoted_tweet.is_null() {
@@ -5875,6 +6548,20 @@ async fn account_archive_list() -> Result<AccountArchiveListResult, String> {
         .map_err(|error| error.to_string())?
 }
 
+fn remove_readonly_file(path: &Path) {
+    // On Windows, `fs::remove_file` fails with ERROR_ACCESS_DENIED on files
+    // marked read-only unless FILE_ATTRIBUTE_READONLY is cleared first.
+    if let Ok(meta) = fs::metadata(path) {
+        let mut perms = meta.permissions();
+        if perms.readonly() {
+            #[allow(clippy::permissions_set_readonly_false)]
+            perms.set_readonly(false);
+            let _ = fs::set_permissions(path, perms);
+        }
+    }
+    let _ = fs::remove_file(path);
+}
+
 fn account_archive_cleanup_snapshots(snapshot_dir: &Path) -> Result<(), String> {
     let mut snapshots = Vec::new();
     for entry in fs::read_dir(snapshot_dir).map_err(|error| error.to_string())? {
@@ -5901,14 +6588,14 @@ fn account_archive_cleanup_snapshots(snapshot_dir: &Path) -> Result<(), String> 
             .map(|age| age > seven_days)
             .unwrap_or(false);
         if expired {
-            let _ = fs::remove_file(path);
+            remove_readonly_file(path);
         }
         !expired
     });
 
     snapshots.sort_by(|left, right| right.1.cmp(&left.1));
     for (path, _) in snapshots.into_iter().skip(5) {
-        let _ = fs::remove_file(path);
+        remove_readonly_file(&path);
     }
     Ok(())
 }
@@ -5918,8 +6605,9 @@ fn account_archive_db_snapshot_blocking() -> Result<AccountArchiveDbSnapshotResu
     let snapshot_dir = support_dir().join("account-archive-snapshots");
     fs::create_dir_all(&snapshot_dir).map_err(|error| error.to_string())?;
     account_archive_cleanup_snapshots(&snapshot_dir)?;
+    let seq = ARCHIVE_SNAPSHOT_SEQ.fetch_add(1, Ordering::Relaxed);
     let snapshot_path = snapshot_dir.join(format!(
-        "account-archive-snapshot-{}-{}.sqlite3",
+        "account-archive-snapshot-{}-{}-{seq}.sqlite3",
         now_unix_secs(),
         std::process::id()
     ));
@@ -5972,12 +6660,13 @@ fn account_archive_query_posts(
     let mut stmt = conn
         .prepare(
             r#"
-            SELECT platform_post_id, platform, author_handle, created_at_text, text, url,
-                   likes, retweets, replies, views, has_media, media_json
-            FROM archive_posts
-            WHERE (?1 IS NULL OR author_handle = ?1)
-              AND (?2 IS NULL OR id IN (SELECT rowid FROM archive_posts_fts WHERE archive_posts_fts MATCH ?2))
-            ORDER BY created_at_sort DESC, id DESC
+            SELECT p.platform_post_id, p.platform, p.author_handle, p.created_at_text, p.text, p.url,
+                   p.likes, p.retweets, p.replies, p.views, p.has_media, p.media_json
+            FROM archive_posts p
+            LEFT JOIN archive_accounts a ON a.id = p.account_id
+            WHERE (?1 IS NULL OR a.handle = ?1 OR p.author_handle = ?1)
+              AND (?2 IS NULL OR p.id IN (SELECT rowid FROM archive_posts_fts WHERE archive_posts_fts MATCH ?2))
+            ORDER BY p.created_at_sort DESC, p.id DESC
             LIMIT ?3 OFFSET ?4
             "#,
         )
@@ -6120,6 +6809,8 @@ async fn account_archive_sync_twitter(
         .map_err(|error| error.to_string())?
 }
 
+const ACCOUNT_ARCHIVE_EXPORT_MAX_LIMIT: u32 = 50_000;
+
 fn account_archive_export_blocking(
     request: AccountArchiveExportRequest,
 ) -> Result<AccountArchiveExportResult, String> {
@@ -6127,22 +6818,26 @@ fn account_archive_export_blocking(
     if format != "jsonl" && format != "markdown" {
         return Err("Archive export format must be jsonl or markdown.".to_string());
     }
-    let result = account_archive_query_blocking(AccountArchiveQueryRequest {
-        account: request.account,
-        query: request.query,
-        limit: request.limit.or(Some(500)),
-        offset: None,
-    })?;
+    let conn = account_archive_open_db()?;
+    let account = request
+        .account
+        .as_deref()
+        .map(normalize_twitter_handle)
+        .transpose()?;
+    let fts = account_archive_fts_query(request.query.as_deref());
+    let limit = request
+        .limit
+        .unwrap_or(ACCOUNT_ARCHIVE_EXPORT_MAX_LIMIT)
+        .clamp(1, ACCOUNT_ARCHIVE_EXPORT_MAX_LIMIT) as i64;
+    let posts = account_archive_query_posts(&conn, account.as_deref(), fts.as_deref(), limit, 0)?;
     let content = if format == "jsonl" {
-        result
-            .posts
+        posts
             .iter()
             .map(|post| serde_json::to_string(post).unwrap_or_else(|_| "{}".to_string()))
             .collect::<Vec<_>>()
             .join("\n")
     } else {
-        result
-            .posts
+        posts
             .iter()
             .map(|post| {
                 format!(
@@ -6162,7 +6857,7 @@ fn account_archive_export_blocking(
     };
     Ok(AccountArchiveExportResult {
         format,
-        count: result.posts.len(),
+        count: posts.len(),
         content,
     })
 }
@@ -6237,7 +6932,10 @@ async fn opencli_command_cancel(run_id: String) -> Result<bool, String> {
         .cloned();
     if let Some(process) = process {
         process.canceled.store(true, Ordering::Release);
-        kill_pid(process.pid);
+        let pid = process.pid;
+        if pid != 0 {
+            let _ = tauri::async_runtime::spawn_blocking(move || kill_pid(pid)).await;
+        }
         Ok(true)
     } else {
         Ok(false)
@@ -6272,13 +6970,17 @@ fn run_opencli_runtime(request: &CommandRunRequest) -> CommandRunResponse {
     };
 
     let mut command = Command::new(node);
-    hide_windows_console(&mut command)
+    configure_child_process_group(hide_windows_console(&mut command))
         .arg(entry)
         .args(&request.args)
         .current_dir(&request.cwd);
     configure_opencli_runtime_environment(&mut command);
     apply_forwarded_caller_env(&mut command, &request.env)
-        .stdin(Stdio::piped())
+        .stdin(if request.stdin.is_empty() {
+            Stdio::null()
+        } else {
+            Stdio::piped()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
@@ -6286,10 +6988,14 @@ fn run_opencli_runtime(request: &CommandRunRequest) -> CommandRunResponse {
         Ok(mut child) => {
             if !request.stdin.is_empty() {
                 if let Some(mut stdin) = child.stdin.take() {
-                    let _ = stdin.write_all(&request.stdin);
+                    let bytes = request.stdin.clone();
+                    // Write stdin on a dedicated thread concurrently with stdout/stderr
+                    // readers inside `wait_child_with_timeout` so large payloads never deadlock.
+                    thread::spawn(move || {
+                        let _ = stdin.write_all(&bytes);
+                    });
                 }
             }
-            let _ = child.stdin.take();
             wait_child_with_timeout(child, command_timeout(request), "OpenCLI command")
         }
         Err(error) => CommandRunResponse {
@@ -6371,25 +7077,27 @@ fn json_result_command_response<T: Serialize>(value: Result<T, String>) -> Comma
 }
 
 fn read_protocol_frame(stream: &mut ControlStream) -> Result<Vec<u8>, String> {
+    let mut reader = BufReader::new(stream.take((MAX_FRAME_BYTES + 2) as u64));
     let mut buffer = Vec::new();
-    let mut byte = [0_u8; 1];
-    while buffer.len() <= MAX_FRAME_BYTES {
-        let n = stream.read(&mut byte).map_err(|error| error.to_string())?;
-        if n == 0 {
-            break;
-        }
-        if byte[0] == b'\n' {
-            return Ok(buffer);
-        }
-        buffer.push(byte[0]);
+    let n = reader
+        .read_until(b'\n', &mut buffer)
+        .map_err(|error| error.to_string())?;
+    if n == 0 {
+        return Err("Empty protocol frame".to_string());
+    }
+    if buffer.last() == Some(&b'\n') {
+        buffer.pop();
+    }
+    if buffer.last() == Some(&b'\r') {
+        buffer.pop();
     }
     if buffer.len() > MAX_FRAME_BYTES {
-        Err(format!("Frame exceeds {MAX_FRAME_BYTES} bytes"))
-    } else if buffer.is_empty() {
-        Err("Empty protocol frame".to_string())
-    } else {
-        Ok(buffer)
+        return Err(format!("Frame exceeds {MAX_FRAME_BYTES} bytes"));
     }
+    if buffer.is_empty() {
+        return Err("Empty protocol frame".to_string());
+    }
+    Ok(buffer)
 }
 
 fn protocol_error(id: String, code: &str, message: impl Into<String>) -> ProtocolResponse {
@@ -6482,14 +7190,34 @@ fn handle_protocol_request(request: ProtocolRequest) -> ProtocolResponse {
     }
 }
 
-fn handle_connection(mut stream: ControlStream) {
+fn handle_connection(
+    mut stream: ControlStream,
+    #[cfg(windows)] expected_token: &str,
+) {
     let _ = stream.set_read_timeout(Some(REQUEST_READ_TIMEOUT));
     let _ = stream.set_write_timeout(Some(REQUEST_READ_TIMEOUT));
 
     let response = match read_protocol_frame(&mut stream).and_then(|frame| {
         serde_json::from_slice::<ProtocolRequest>(&frame).map_err(|e| e.to_string())
     }) {
-        Ok(request) => handle_protocol_request(request),
+        Ok(request) => {
+            #[cfg(windows)]
+            {
+                if !verify_protocol_auth_token(request.auth_token.as_deref(), Some(expected_token))
+                {
+                    write_protocol_response(
+                        &mut stream,
+                        &protocol_error(
+                            request.id,
+                            "protocol.unauthorized",
+                            "Unauthorized control request",
+                        ),
+                    );
+                    return;
+                }
+            }
+            handle_protocol_request(request)
+        }
         Err(error) => protocol_error("unknown".to_string(), "protocol.invalid_frame", error),
     };
     write_protocol_response(&mut stream, &response);
@@ -6521,6 +7249,28 @@ fn start_server_windows() {
             return;
         };
 
+        // Generate and atomically persist the per-launch CSPRNG auth token BEFORE
+        // binding the TCP port so a newly-launched shim cannot connect into the
+        // listen queue while an older stale `server-token` is still on disk.
+        let token = match generate_windows_server_token() {
+            Ok(token) => token,
+            Err(error) => {
+                if let Ok(mut state) = server_state().lock() {
+                    state.status = "error".to_string();
+                    state.last_error = Some(error);
+                }
+                return;
+            }
+        };
+        if let Err(error) = atomic_write_bytes(&control_token_path(), token.as_bytes()) {
+            if let Ok(mut state) = server_state().lock() {
+                state.status = "error".to_string();
+                state.last_error = Some(format!("Failed to write control token: {error}"));
+            }
+            return;
+        }
+        let shared_token: Arc<str> = Arc::from(token);
+
         let mut bound = None;
         for port in APP_SERVER_PORT_START..=APP_SERVER_PORT_END {
             match TcpListener::bind((SERVER_HOST, port)) {
@@ -6542,7 +7292,13 @@ fn start_server_windows() {
             return;
         };
 
-        let _ = fs::write(control_port_path(), port.to_string());
+        if let Err(error) = atomic_write_bytes(&control_port_path(), port.to_string().as_bytes()) {
+            if let Ok(mut state) = server_state().lock() {
+                state.status = "error".to_string();
+                state.last_error = Some(format!("Failed to write control port: {error}"));
+            }
+            return;
+        }
         if let Ok(mut state) = server_state().lock() {
             state.status = "running".to_string();
             state.endpoint = format!("tcp://{SERVER_HOST}:{port}");
@@ -6572,9 +7328,10 @@ fn start_server_windows() {
                         );
                         continue;
                     };
+                    let conn_token = Arc::clone(&shared_token);
                     thread::spawn(move || {
                         let _slot = slot;
-                        handle_connection(stream);
+                        handle_connection(stream, &conn_token);
                     });
                 }
                 Err(error) => {
@@ -6733,13 +7490,14 @@ fn connect_socket_with_launch_retry() -> Result<ControlStream, String> {
     }
 }
 
-fn send_protocol_request(
+fn send_protocol_request_once(
     target: &str,
     method: &str,
-    params: serde_json::Value,
+    params: &serde_json::Value,
 ) -> Result<ProtocolResponse, String> {
     let mut stream = connect_socket_with_launch_retry()?;
-    let request = serde_json::json!({
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut request = serde_json::json!({
         "v": 1,
         "id": format!("shim-{}", SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -6750,6 +7508,12 @@ fn send_protocol_request(
         "method": method,
         "params": params,
     });
+    #[cfg(windows)]
+    if let Some(token) = read_control_token() {
+        if let Some(obj) = request.as_object_mut() {
+            obj.insert("authToken".to_string(), serde_json::Value::String(token));
+        }
+    }
     let mut payload = serde_json::to_vec(&request).map_err(|error| error.to_string())?;
     payload.push(b'\n');
     stream
@@ -6757,6 +7521,27 @@ fn send_protocol_request(
         .map_err(|error| error.to_string())?;
     let frame = read_protocol_frame(&mut stream)?;
     serde_json::from_slice::<ProtocolResponse>(&frame).map_err(|error| error.to_string())
+}
+
+fn send_protocol_request(
+    target: &str,
+    method: &str,
+    params: serde_json::Value,
+) -> Result<ProtocolResponse, String> {
+    let response = send_protocol_request_once(target, method, &params)?;
+    #[cfg(windows)]
+    if !response.ok
+        && response
+            .error
+            .as_ref()
+            .map(|err| err.code.as_str())
+            == Some("protocol.unauthorized")
+    {
+        // Brief retry if the app rotated `server-token` concurrently during cold-start/restart.
+        thread::sleep(Duration::from_millis(120));
+        return send_protocol_request_once(target, method, &params);
+    }
+    Ok(response)
 }
 
 fn run_cli_command(args: Vec<String>) -> Result<CommandRunResponse, String> {
@@ -6858,28 +7643,65 @@ fn show_initial_settings_window_if_needed(app: &AppHandle) {
         return;
     }
 
-    if SETTINGS_FRONTEND_READY.load(Ordering::Acquire) {
-        focus_settings_window(app);
-        if let Err(error) = mark_initial_settings_window_shown(&marker_path) {
-            append_app_log(
-                "WARN",
-                &format!("Failed to record initial settings window marker: {error}"),
-            );
+    // Atomically transition Idle -> Pending, or if Ready already arrived, Ready -> Shown.
+    loop {
+        let state = INITIAL_SETTINGS_STATE.load(Ordering::Acquire);
+        match state {
+            SETTINGS_REVEAL_READY => {
+                if INITIAL_SETTINGS_STATE
+                    .compare_exchange(
+                        SETTINGS_REVEAL_READY,
+                        SETTINGS_REVEAL_SHOWN,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
+                    .is_ok()
+                {
+                    focus_settings_window(app);
+                    if let Err(error) = mark_initial_settings_window_shown(&marker_path) {
+                        append_app_log(
+                            "WARN",
+                            &format!("Failed to record initial settings window marker: {error}"),
+                        );
+                    }
+                    return;
+                }
+            }
+            SETTINGS_REVEAL_IDLE => {
+                if INITIAL_SETTINGS_STATE
+                    .compare_exchange(
+                        SETTINGS_REVEAL_IDLE,
+                        SETTINGS_REVEAL_PENDING,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
+                    .is_ok()
+                {
+                    break;
+                }
+            }
+            _ => return,
         }
-        return;
     }
 
     // Defer showing the initial settings window until the WebView signals
     // `frontend_ready("settings")`, with a 1200ms fallback so the window never
     // stays hidden if the frontend fails to boot.
-    INITIAL_SETTINGS_PENDING.store(true, Ordering::Release);
     let fallback_app = app.clone();
     thread::spawn(move || {
         thread::sleep(Duration::from_millis(1200));
         if is_shutting_down() {
             return;
         }
-        if INITIAL_SETTINGS_PENDING.swap(false, Ordering::AcqRel) {
+        if INITIAL_SETTINGS_STATE
+            .compare_exchange(
+                SETTINGS_REVEAL_PENDING,
+                SETTINGS_REVEAL_SHOWN,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
             append_app_log(
                 "WARN",
                 "Settings window frontend_ready timed out after 1200ms; showing window via fallback.",
@@ -6892,20 +7714,51 @@ fn show_initial_settings_window_if_needed(app: &AppHandle) {
 
 #[tauri::command]
 fn frontend_ready(app: AppHandle, window_label: String) {
-    append_app_log("INFO", &format!("Frontend ready: {window_label}"));
+    let clean_label = sanitize_log_text(&window_label, 32);
+    append_app_log("INFO", &format!("Frontend ready: {clean_label}"));
     if window_label == "settings" {
-        SETTINGS_FRONTEND_READY.store(true, Ordering::Release);
-        if INITIAL_SETTINGS_PENDING.swap(false, Ordering::AcqRel) {
-            focus_settings_window(&app);
-            let _ = mark_initial_settings_window_shown(&initial_settings_marker_path());
+        loop {
+            let state = INITIAL_SETTINGS_STATE.load(Ordering::Acquire);
+            match state {
+                SETTINGS_REVEAL_PENDING => {
+                    if INITIAL_SETTINGS_STATE
+                        .compare_exchange(
+                            SETTINGS_REVEAL_PENDING,
+                            SETTINGS_REVEAL_SHOWN,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        )
+                        .is_ok()
+                    {
+                        focus_settings_window(&app);
+                        let _ = mark_initial_settings_window_shown(&initial_settings_marker_path());
+                        return;
+                    }
+                }
+                SETTINGS_REVEAL_IDLE => {
+                    if INITIAL_SETTINGS_STATE
+                        .compare_exchange(
+                            SETTINGS_REVEAL_IDLE,
+                            SETTINGS_REVEAL_READY,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        )
+                        .is_ok()
+                    {
+                        return;
+                    }
+                }
+                _ => return,
+            }
         }
     }
 }
 
 #[tauri::command]
 fn report_frontend_error(window_label: String, message: String) {
-    let clipped: String = message.chars().take(1000).collect();
-    append_app_log("ERROR", &format!("Frontend error ({window_label}): {clipped}"));
+    let clean_label = sanitize_log_text(&window_label, 32);
+    let clean_msg = sanitize_log_text(&message, 1000);
+    append_app_log("ERROR", &format!("Frontend error ({clean_label}): {clean_msg}"));
 }
 
 fn configure_popover_window(app: &AppHandle) {
@@ -7382,6 +8235,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
             "quit" => {
                 mark_shutting_down();
                 kill_active_children();
+                cleanup_windows_control_files();
                 app.exit(0);
             }
             _ => {}
@@ -7511,7 +8365,7 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building OpenCLIApp");
 
-    app.run(|handle, event| {
+    app.run(|_handle, event| {
         match event {
             RunEvent::ExitRequested { .. } => {
                 mark_shutting_down();
@@ -7519,6 +8373,7 @@ pub fn run() {
             RunEvent::Exit => {
                 mark_shutting_down();
                 kill_active_children();
+                cleanup_windows_control_files();
             }
             #[cfg(target_os = "macos")]
             RunEvent::Reopen {
@@ -7529,7 +8384,7 @@ pub fn run() {
                 // resident in the menu bar. If macOS still shows a Dock icon,
                 // clicking it should restore Settings instead of no-oping.
                 if should_focus_settings_on_reopen(has_visible_windows) {
-                    focus_settings_window(handle);
+                    focus_settings_window(_handle);
                 }
             }
             _ => {}
@@ -7720,11 +8575,11 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run
         let exe = Path::new(r"C:\Program Files\OpenCLIApp\opencli-app.exe");
         assert_eq!(
             bundled_resource_dir_from_exe(exe).unwrap(),
-            PathBuf::from(r"C:\Program Files\OpenCLIApp\resources")
+            PathBuf::from(r"C:\Program Files\OpenCLIApp")
         );
         assert_eq!(
             bundled_node_binary_from_exe(exe).unwrap(),
-            PathBuf::from(r"C:\Program Files\OpenCLIApp\resources\node_modules\node\bin\node.exe")
+            PathBuf::from(r"C:\Program Files\OpenCLIApp\node_modules\node\bin\node.exe")
         );
     }
 
@@ -7736,11 +8591,11 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run
         let command = uninstall_command(script, false);
         assert_eq!(
             command,
-            "/bin/sh '/Applications/BrowserBridge O'\\''Brien.app/Contents/Resources/uninstall.sh'"
+            "/bin/sh '/Applications/BrowserBridge O'\\''Brien.app/Contents/Resources/uninstall.sh' --skip-app-kill"
         );
         assert_eq!(
             uninstall_command(script, true),
-            "/bin/sh '/Applications/BrowserBridge O'\\''Brien.app/Contents/Resources/uninstall.sh' --remove-skills"
+            "/bin/sh '/Applications/BrowserBridge O'\\''Brien.app/Contents/Resources/uninstall.sh' --skip-app-kill --remove-skills"
         );
     }
 
@@ -8347,6 +9202,7 @@ Extension update available: v1.0.17 → v1.0.20
             target: "app".to_string(),
             method: "app.status".to_string(),
             params: serde_json::json!({}),
+            auth_token: None,
         });
         assert!(response.ok);
         let result = response.result.expect("result");
@@ -8367,6 +9223,7 @@ Extension update available: v1.0.17 → v1.0.20
             target: "app".to_string(),
             method: "missing".to_string(),
             params: serde_json::json!({}),
+            auth_token: None,
         });
         assert!(!response.ok);
         assert_eq!(
@@ -8687,7 +9544,7 @@ Extension update available: v1.0.17 → v1.0.20
     fn cmd_quote_preserves_batch_metacharacters_in_paths() {
         assert_eq!(
             cmd_quote(r"C:\Users\100% Real^User\OpenCLIApp\opencli-app.exe"),
-            r#""C:\Users\100%% Real^^User\OpenCLIApp\opencli-app.exe""#
+            r#""C:\Users\100%% Real^User\OpenCLIApp\opencli-app.exe""#
         );
     }
 
@@ -9448,11 +10305,117 @@ Extension update available
 
     #[test]
     fn parse_live_catalog_stdout_accepts_wire_envelope_and_origins() {
-        let envelope = r#"{"ok":true,"data":[{"site":"privateprobe","name":"ping","description":"Custom","access":"read","browser":false,"args":[],"origin":"user"},{"site":"wttr","name":"current","description":"Override","access":"read","browser":false,"args":[],"origin":"override"}]}"#;
+        let envelope = "[INFO] loading plugins\n{\"ok\":true,\"data\":[{\"site\":\"privateprobe\",\"name\":\"ping\",\"description\":\"Custom\",\"access\":\"read\",\"browser\":false,\"args\":[],\"origin\":\"user\"},{\"site\":\"wttr\",\"name\":\"current\",\"description\":\"Override\",\"access\":\"read\",\"browser\":false,\"args\":[],\"origin\":\"override\"}]}";
         let entries = parse_live_catalog_stdout(envelope).unwrap();
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].site, "privateprobe");
         assert_eq!(entries[0].origin.as_deref(), Some("user"));
         assert_eq!(entries[1].origin.as_deref(), Some("override"));
+    }
+
+    #[test]
+    fn json_array_extractor_never_panics_on_reversed_brackets_or_preambles() {
+        assert!(parse_auth_status_sites("] broken [").is_empty());
+        assert!(parse_auth_refresh_rows("] broken [").is_empty());
+        let with_preamble_and_trailing_array = "[INFO] probing\n{\"ok\":true,\"data\":[{\"site\":\"github\",\"status\":\"logged_in\"}],\"warnings\":[]}";
+        let sites = parse_auth_status_sites(with_preamble_and_trailing_array);
+        assert_eq!(sites.len(), 1);
+        assert_eq!(sites[0].site, "github");
+
+        let with_trailing_bracket_notice =
+            "{\"ok\":true,\"data\":[{\"site\":\"x\",\"status\":\"logged_in\"}]}\nUpdate available [v2.2.0]";
+        let sites2 = parse_auth_status_sites(with_trailing_bracket_notice);
+        assert_eq!(sites2.len(), 1);
+        assert_eq!(sites2[0].site, "x");
+    }
+
+    #[test]
+    fn semver_prerelease_compares_numeric_identifiers_like_core() {
+        assert!(parse_semver("1.8.4-").is_none());
+        assert!(parse_semver("1.8.4-beta..1").is_none());
+        let beta2 = parse_semver("2.1.0-beta.2").unwrap();
+        let beta10 = parse_semver("2.1.0-beta.10").unwrap();
+        let stable = parse_semver("2.1.0").unwrap();
+        assert_eq!(compare_semver(&beta10, &beta2), std::cmp::Ordering::Greater);
+        assert_eq!(compare_semver(&stable, &beta10), std::cmp::Ordering::Greater);
+        assert!(!daemon_needs_restart_for_versions(
+            true,
+            Some("2.1.0-beta.2"),
+            Some("2.1.0-beta.10")
+        ));
+    }
+
+    #[test]
+    fn protocol_auth_token_verification_is_fail_closed() {
+        assert!(verify_protocol_auth_token(Some("secret"), Some("secret")));
+        assert!(!verify_protocol_auth_token(None, Some("secret")));
+        assert!(!verify_protocol_auth_token(Some("wrong"), Some("secret")));
+        assert!(!verify_protocol_auth_token(Some("secret"), Some("")));
+        assert!(!verify_protocol_auth_token(None, None));
+        assert!(!verify_protocol_auth_token(Some("secret"), None));
+    }
+
+    #[test]
+    fn account_archive_open_db_recovers_after_db_file_recreation() {
+        let dir = temp_dir("archive-recreate");
+        let db_path = dir.join("account-archive.sqlite3");
+        {
+            let conn = account_archive_open_db_at(&db_path).unwrap();
+            let count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM archive_accounts", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(count, 0);
+        }
+        // Delete DB file mid-process and reopen: PRAGMA user_version must re-migrate.
+        let _ = fs::remove_file(&db_path);
+        let _ = fs::remove_file(dir.join("account-archive.sqlite3-wal"));
+        let _ = fs::remove_file(dir.join("account-archive.sqlite3-shm"));
+        {
+            let conn = account_archive_open_db_at(&db_path).unwrap();
+            let count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM archive_accounts", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(count, 0);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn readonly_archive_snapshots_are_cleaned_up_beyond_retention_cap() {
+        let dir = temp_dir("readonly-snapshots");
+        for i in 0..7 {
+            let p = dir.join(format!("account-archive-snapshot-170000000{i}-1.sqlite3"));
+            fs::write(&p, b"sqlite").unwrap();
+            let mut perms = fs::metadata(&p).unwrap().permissions();
+            perms.set_readonly(true);
+            fs::set_permissions(&p, perms).unwrap();
+        }
+        account_archive_cleanup_snapshots(&dir).unwrap();
+        let remaining = fs::read_dir(&dir).unwrap().count();
+        assert_eq!(remaining, 5);
+        for entry in fs::read_dir(&dir).unwrap().flatten() {
+            remove_readonly_file(&entry.path());
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_http_url_rejects_whitespace_control_and_malformed_urls() {
+        assert_eq!(
+            validate_http_url("https://example.com/a").unwrap(),
+            "https://example.com/a"
+        );
+        assert_eq!(
+            validate_http_url("HTTPS://EXAMPLE.COM/A").unwrap(),
+            "https://EXAMPLE.COM/A"
+        );
+        assert!(validate_http_url("https://[::1]:8080/path").is_ok());
+        assert!(validate_http_url("javascript:alert(1)").is_err());
+        assert!(validate_http_url("https://").is_err());
+        assert!(validate_http_url("https:///only-path").is_err());
+        assert!(validate_http_url("https://example.com/a b").is_err());
+        assert!(validate_http_url("https://example.com/a\"b").is_err());
+        assert!(validate_http_url("https://example.com/a\\b").is_err());
+        assert!(validate_http_url("https://example.com/a\n").is_err());
     }
 }

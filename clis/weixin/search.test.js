@@ -1,11 +1,15 @@
 import { JSDOM } from 'jsdom';
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it } from 'vitest';
 
 import { __test__ } from './search.js';
 
 function runExtractorInDom(html, url = 'https://www.sogou.com/iweixin?tab=weixin_vertical&s_from=result_up&query=test') {
     const dom = new JSDOM(html, { url, runScripts: 'outside-only' });
-    return dom.window.eval(__test__.buildExtractSearchResultsEvaluate());
+    try {
+        return dom.window.eval(__test__.buildExtractSearchResultsEvaluate());
+    } finally {
+        dom.window.close();
+    }
 }
 
 describe('weixin search command', () => {
@@ -86,42 +90,32 @@ describe('weixin search command', () => {
         expect(payload.rows).toEqual([]);
     });
 
-    it('preserves legacy weixin.sogou.com .news-list fallback and flags malformed cards', async () => {
-        const document = {
-            body: { innerText: 'Article title Summary' },
-            querySelector: vi.fn(() => null),
-            querySelectorAll: vi.fn((selector) => {
-                if (selector !== '.news-list li')
-                    return [];
-                return [
-                    {
-                        querySelector: vi.fn((cardSelector) => {
-                            if (cardSelector === 'h3 a[href]') {
-                                return {
-                                    textContent: 'Article title',
-                                    getAttribute: vi.fn(() => '/link?url=abc'),
-                                };
-                            }
-                            if (cardSelector === 'p.txt-info')
-                                return { textContent: 'Summary' };
-                            if (cardSelector === '.s-p .s2')
-                                return { textContent: '2小时前' };
-                            return null;
-                        }),
-                    },
-                    {
-                        querySelector: vi.fn(() => null),
-                    },
-                ];
-            }),
-        };
-        const window = {
-            location: { origin: 'https://weixin.sogou.com', href: 'https://weixin.sogou.com/weixin?query=test', pathname: '/weixin' },
-            URL,
-        };
-        const script = __test__.buildExtractSearchResultsEvaluate();
-        const payload = Function('document', 'window', 'URL', `return ${script};`)(document, window, URL);
+    it('keeps dates and verification terms in article titles out of page metadata', () => {
+        const payload = runExtractorInDom(`
+            <article class="result-card">
+                <h3><a href="https://mp.weixin.qq.com/s/text">2026-09-01 验证码使用指南</a></h3>
+                <p>昨天的新闻</p>
+            </article>`);
+        expect(payload.blocked).toBe(false);
+        expect(payload.rows[0].publish_time).toBe('');
+    });
 
+    it('uses the article link even when an unrelated anchor comes first and deduplicates cards', () => {
+        const card = `<article class="result-card">
+            <a href="https://www.sogou.com/other?query=mp.weixin.qq.com">Other</a>
+            <a href="https://mp.weixin.qq.com/s/real">Article</a>
+        </article>`;
+        const payload = runExtractorInDom(card + card);
+        expect(payload.invalidCount).toBe(0);
+        expect(payload.rows.map(row => row.title)).toEqual(['Article']);
+    });
+
+    it('preserves legacy Sogou cards and flags malformed results', () => {
+        const payload = runExtractorInDom(`<ul class="news-list">
+            <li><h3><a href="/link?url=abc">Article title</a></h3>
+                <p class="txt-info">Summary</p><div class="s-p"><span class="s2">2小时前</span></div></li>
+            <li><h3>Missing link</h3></li>
+        </ul>`, 'https://weixin.sogou.com/weixin?query=test');
         expect(payload).toMatchObject({
             layout: 'legacy',
             blocked: false,
@@ -139,13 +133,12 @@ describe('weixin search command', () => {
         });
     });
 
-    it('builds www.sogou.com/iweixin URLs and unwraps Browser Bridge envelopes', () => {
+    it('builds www.sogou.com/iweixin URLs', () => {
         expect(__test__.normalizePage(undefined)).toBe(1);
         expect(__test__.normalizeLimit(undefined)).toBe(10);
         expect(__test__.normalizeLimit(10)).toBe(10);
         expect(() => __test__.normalizeLimit(11)).toThrow(/out of range/);
         expect(__test__.buildSearchUrl('听写', 1)).toBe('https://www.sogou.com/iweixin?tab=weixin_vertical&s_from=result_up&query=%E5%90%AC%E5%86%99');
         expect(__test__.buildSearchUrl('AI tools', 2)).toBe('https://www.sogou.com/iweixin?tab=weixin_vertical&s_from=result_up&query=AI+tools&page=2');
-        expect(__test__.unwrapEvaluatePayload({ session: 's1', data: { rows: [] } })).toEqual({ rows: [] });
     });
 });
