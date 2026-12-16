@@ -106,7 +106,7 @@ export function parseTweetUrl(rawUrl, options = {}) {
 export function buildTwitterArticleScopeSource(tweetId) {
     return `
         const tweetId = ${JSON.stringify(tweetId)};
-        const __twTweetPathRe = /^\\/(?:[^/]+|i)\\/status\\/(\\d+)\\/?$/;
+        const __twTweetPathRe = ${TWEET_PATH_PATTERN};
         const __twIsTwitterHost = (hostname) => hostname === 'x.com'
             || hostname === 'twitter.com'
             || hostname.endsWith('.x.com')
@@ -124,8 +124,31 @@ export function buildTwitterArticleScopeSource(tweetId) {
         };
         const __twHasLinkToTarget = (root) => Array.from(root.querySelectorAll('a[href*="/status/"]'))
             .some((link) => __twGetStatusIdFromHref(link.href) === tweetId);
-        const findTargetArticle = () => Array.from(document.querySelectorAll('article'))
-            .find(__twHasLinkToTarget);
+        // A body link, embedded quote or child article does not identify its container.
+        const __twOwned = (article, selector) => Array.from(article.querySelectorAll(selector))
+            .filter(el => {
+                const embedded = el.closest('[data-testid="tweetText"], [data-testid="card.wrapper"], [data-testid="quoteTweet"], div[role="link"]');
+                return el.closest('article') === article && !article.contains(embedded);
+            });
+        const __twMatchesArticle = (article) => {
+            if (article.parentElement?.closest('article')) return false;
+            const times = __twOwned(article, 'time');
+            if (times.length !== 1) return false;
+            const permalink = times[0].closest('a[href]');
+            const analytics = __twOwned(article, 'a[href*="/analytics"]')
+                .filter(a => /\\/analytics\\/?$/.test(a.pathname))
+                .map(a => __twGetStatusIdFromHref(a.origin + a.pathname.replace(/\\/analytics\\/?$/, '')))
+                .filter(Boolean);
+            if (analytics.some(id => id !== tweetId)) return false;
+            if (permalink) return __twGetStatusIdFromHref(permalink.href) === tweetId;
+            // The focused status can render a plain time. Require independent
+            // per-card evidence, never infer its identity from position or ownership.
+            return __twGetStatusIdFromHref(window.location.href) === tweetId && analytics.includes(tweetId);
+        };
+        const findTargetArticle = () => {
+            const matches = Array.from(document.querySelectorAll('article')).filter(__twMatchesArticle);
+            return matches.length === 1 ? matches[0] : undefined;
+        };
     `;
 }
 

@@ -18,7 +18,7 @@
 | `opencli twitter device-follow` | Read the /i/timeline device-follow notification stream (tweets aggregated under a bell-icon "new posts from @userA and N others" notification) |
 | `opencli twitter post` | |
 | `opencli twitter reply` | |
-| `opencli twitter delete` | |
+| `opencli twitter delete` | Delete only the identified post. If X does not confirm the result, check it manually before trying again. |
 | `opencli twitter like` | |
 | `opencli twitter likes` | |
 | `opencli twitter lists` | |
@@ -79,7 +79,7 @@ opencli twitter list-add-batch 123456789 "@alice,@bob" --interval 5
 opencli twitter list-remove 123456789 alice
 opencli twitter list-remove-batch 123456789 "@alice,@bob" --interval 5
 
-# Write actions (require login). Idempotent — calling twice is safe.
+# Write actions require login. Check unconfirmed results before retrying.
 opencli twitter like https://x.com/jack/status/20
 opencli twitter unlike https://x.com/jack/status/20
 opencli twitter retweet https://x.com/jack/status/20
