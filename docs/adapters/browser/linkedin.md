@@ -131,7 +131,7 @@ Returns `rank`, `name`, `headline`, `location`, and `profile_url` from the rende
 
 ### Profile and services commands
 
-`profile-read` opens a profile URL, or `/in/me/` by default, and returns `profile_url`, `name`, `headline`, `location`, `about`, `about_character_count`, `about_skills`, `experience`, `education`, `services`, and `featured`. It reads visible profile sections and fails typed if LinkedIn returns an auth wall. Editor-only fields such as `about_character_count` and `about_skills` are only populated for the default self-profile flow.
+`profile-read` opens a profile URL, or `/in/me/` by default, and returns `profile_url`, `name`, `headline`, `location`, `about`, `about_character_count`, `about_skills`, `experience`, `education`, `services`, and `featured`. It reads visible profile sections and fails typed if LinkedIn returns an auth wall. Visible Top skills can populate `about_skills` on any profile. Only the default or explicit `/in/me/` flow opens the About editor to read the full text and `about_character_count`. An empty editor leaves the visible profile data intact. A single unlabeled line with no structural indication of whether it is a headline or location leaves both fields blank.
 
 `profile-analytics` opens a profile URL, or `/in/me/` by default, and returns visible dashboard counters: `profile_views`, `post_impressions`, `search_appearances`, `followers`, `connections`, plus `raw_analytics`.
 

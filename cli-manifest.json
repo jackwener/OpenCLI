@@ -21354,7 +21354,7 @@
     "type": "js",
     "modulePath": "linkedin/profile-read.js",
     "sourceFile": "linkedin/profile-read.js",
-    "navigateBefore": "https://www.linkedin.com"
+    "navigateBefore": false
   },
   {
     "site": "linkedin",
