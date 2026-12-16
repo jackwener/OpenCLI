@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+
 import { __test__ } from './search.js';
 
 describe('powerchina search helpers', () => {
@@ -64,4 +65,5 @@ describe('powerchina search helpers', () => {
     expect(mapped?.date).toBe('2026-04-07');
     expect(mapped?.url).toBe('https://bid.powerchina.cn/newcbs/recpro-newmember/BidAnnouncementSummary/getInfo/2409419657');
   });
+
 });

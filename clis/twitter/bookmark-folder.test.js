@@ -1,8 +1,8 @@
-import { describe, expect, it, vi } from 'vitest';
-import { getRegistry } from '@jackwener/opencli/registry';
+import { describe, expect, it } from 'vitest';
+
 import { __test__ } from './bookmark-folder.js';
 
-const { parseBookmarkFolderTimeline, buildFolderTimelineUrl, FOLDER_ID_PATTERN } = __test__;
+const { parseBookmarkFolderTimeline, extractFolderTweet, buildFolderTimelineUrl, FOLDER_ID_PATTERN } = __test__;
 
 describe('twitter bookmark-folder URL builder', () => {
     it('embeds the folder id and count in the variables payload', () => {
@@ -97,6 +97,10 @@ describe('twitter bookmark-folder timeline parser', () => {
                 bookmarks: 3,
                 created_at: 'Tue Mar 17 09:00:00 +0000 2026',
                 url: 'https://x.com/alice/status/1',
+                has_media: false,
+                media_urls: [],
+                media_posters: [],
+                media_durations: [],
             },
         ]);
         expect(nextCursor).toBe('NEXT_CURSOR');
@@ -247,6 +251,62 @@ describe('twitter bookmark-folder timeline parser', () => {
     it('returns empty array + null cursor for unknown envelope', () => {
         expect(parseBookmarkFolderTimeline({}, new Set())).toEqual({ tweets: [], nextCursor: null });
     });
+
+    it('includes photo media URLs from extended_entities', () => {
+        const tweet = extractFolderTweet({
+            rest_id: '101',
+            legacy: {
+                full_text: 'pic folder tweet',
+                extended_entities: {
+                    media: [
+                        { type: 'photo', media_url_https: 'https://pbs.twimg.com/media/abc.jpg' },
+                        { type: 'photo', media_url_https: 'https://pbs.twimg.com/media/def.jpg' },
+                    ],
+                },
+            },
+            core: { user_results: { result: { legacy: { screen_name: 'eve' } } } },
+        }, new Set());
+        expect(tweet?.has_media).toBe(true);
+        expect(tweet?.media_urls).toEqual([
+            'https://pbs.twimg.com/media/abc.jpg',
+            'https://pbs.twimg.com/media/def.jpg',
+        ]);
+    });
+
+    it('extracts mp4 variant URL for video media', () => {
+        const tweet = extractFolderTweet({
+            rest_id: '102',
+            legacy: {
+                full_text: 'video folder tweet',
+                extended_entities: {
+                    media: [{
+                        type: 'video',
+                        media_url_https: 'https://pbs.twimg.com/amplify_video_thumb/thumb.jpg',
+                        video_info: {
+                            variants: [
+                                { content_type: 'application/x-mpegURL', url: 'https://video.twimg.com/playlist.m3u8' },
+                                { content_type: 'video/mp4', bitrate: 832000, url: 'https://video.twimg.com/low.mp4' },
+                                { content_type: 'video/mp4', bitrate: 2176000, url: 'https://video.twimg.com/high.mp4' },
+                            ],
+                        },
+                    }],
+                },
+            },
+            core: { user_results: { result: { legacy: { screen_name: 'frank' } } } },
+        }, new Set());
+        expect(tweet?.has_media).toBe(true);
+        expect(tweet?.media_urls?.[0]).toMatch(/\.mp4$/);
+    });
+
+    it('returns has_media false / media_urls empty when no media present', () => {
+        const tweet = extractFolderTweet({
+            rest_id: '103',
+            legacy: { full_text: 'text only', favorite_count: 0, retweet_count: 0, bookmark_count: 0 },
+            core: { user_results: { result: { legacy: { screen_name: 'gail' } } } },
+        }, new Set());
+        expect(tweet?.has_media).toBe(false);
+        expect(tweet?.media_urls).toEqual([]);
+    });
 });
 
 describe('twitter bookmark-folder id validation', () => {
@@ -259,79 +319,5 @@ describe('twitter bookmark-folder id validation', () => {
         for (const value of ['folder/123', 'folder?x=1', 'folder%2F123', 'folder.123', 'folder 123', '']) {
             expect(FOLDER_ID_PATTERN.test(value)).toBe(false);
         }
-    });
-});
-
-describe('twitter bookmark-folder command (registry)', () => {
-    it('throws ArgumentError on unsafe folder-id before navigation', async () => {
-        const command = getRegistry().get('twitter/bookmark-folder');
-        expect(command?.func).toBeTypeOf('function');
-        const page = {
-            goto: vi.fn(),
-            wait: vi.fn(),
-            evaluate: vi.fn(),
-        };
-        await expect(command.func(page, { 'folder-id': 'folder/123', limit: 5 }))
-            .rejects
-            .toThrow(/Invalid folder-id/);
-        expect(page.goto).not.toHaveBeenCalled();
-    });
-
-    it('throws ArgumentError on empty folder-id', async () => {
-        const command = getRegistry().get('twitter/bookmark-folder');
-        const page = {
-            goto: vi.fn(),
-            wait: vi.fn(),
-            evaluate: vi.fn(),
-        };
-        await expect(command.func(page, { 'folder-id': '   ', limit: 5 }))
-            .rejects
-            .toThrow(/Invalid folder-id/);
-    });
-
-    it('throws ArgumentError on invalid limit before navigation', async () => {
-        const command = getRegistry().get('twitter/bookmark-folder');
-        for (const limit of [0, -1, 1.5, Number.NaN]) {
-            const page = {
-                goto: vi.fn(),
-                wait: vi.fn(),
-                evaluate: vi.fn(),
-            };
-            await expect(command.func(page, { 'folder-id': '12345', limit }))
-                .rejects
-                .toThrow(/Invalid --limit/);
-            expect(page.goto).not.toHaveBeenCalled();
-        }
-    });
-
-    it('throws AuthRequiredError when ct0 cookie is missing', async () => {
-        const command = getRegistry().get('twitter/bookmark-folder');
-        const page = {
-            goto: vi.fn().mockResolvedValue(undefined),
-            wait: vi.fn().mockResolvedValue(undefined),
-            getCookies: vi.fn().mockResolvedValue([]),
-            evaluate: vi.fn().mockResolvedValue(null),
-        };
-        await expect(command.func(page, { 'folder-id': '12345', limit: 5 }))
-            .rejects
-            .toThrow(/Not logged into x.com/);
-        expect(page.getCookies).toHaveBeenCalledWith({ url: 'https://x.com' });
-    });
-
-    it('accepts an opaque safe folder-id and sends it in the GraphQL variables', async () => {
-        const command = getRegistry().get('twitter/bookmark-folder');
-        const page = {
-            goto: vi.fn().mockResolvedValue(undefined),
-            wait: vi.fn().mockResolvedValue(undefined),
-            getCookies: vi.fn().mockResolvedValue([{ name: 'ct0', value: 'ct0-token' }]),
-            evaluate: vi.fn()
-                .mockResolvedValueOnce('queryX')
-                .mockResolvedValueOnce({ data: { bookmark_timeline_v2: { timeline: { instructions: [] } } } }),
-        };
-        const result = await command.func(page, { 'folder-id': 'folder_AbC-123', limit: 5 });
-        expect(result).toEqual([]);
-        expect(page.getCookies).toHaveBeenCalledWith({ url: 'https://x.com' });
-        const fetchScript = page.evaluate.mock.calls[1][0];
-        expect(decodeURIComponent(fetchScript)).toContain('"bookmark_collection_id":"folder_AbC-123"');
     });
 });

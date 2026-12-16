@@ -3,6 +3,7 @@ import { CliError } from '@jackwener/opencli/errors';
 import { itunesFetch } from './utils.js';
 cli({
     site: 'apple-podcasts',
+    domain: 'podcasts.apple.com',
     name: 'search',
     access: 'read',
     description: 'Search Apple Podcasts',
@@ -23,8 +24,8 @@ cli({
             id: p.collectionId,
             title: p.collectionName,
             author: p.artistName,
-            episodes: p.trackCount ?? '-',
-            genre: p.primaryGenreName ?? '-',
+            episodes: p.trackCount ?? '',
+            genre: p.primaryGenreName ?? '',
             url: p.collectionViewUrl || '',
         }));
     },

@@ -1,14 +1,4 @@
 /**
- * Browser connection error helpers.
- *
- * Simplified — no more token/extension/CDP classification.
- * The daemon architecture has a single failure mode: daemon not reachable or extension not connected.
- */
-
-import { BrowserConnectError, type BrowserConnectKind } from '../errors.js';
-import { DEFAULT_DAEMON_PORT } from '../constants.js';
-
-/**
  * Unified browser error classification.
  *
  * All transient error detection lives here — daemon-client, pipeline executor,
@@ -63,12 +53,76 @@ function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
+/** Error codes meaning the executor's outcome is genuinely unknown — never auto-retry. */
+const UNKNOWN_OUTCOME_CODES = new Set(['command_result_unknown', 'command_lost', 'result_evicted', 'detached_mid_command', 'cdp_timeout', 'chrome_call_timeout', 'outcome_unknown']);
+
+/**
+ * True when a thrown error carries an unknown-outcome code — the browser-side
+ * command may still be running even though the client gave up. Callers use this
+ * to decide whether it is safe to release a persistent site-session lease: it is
+ * not, because the still-running command keeps mutating the tab. Walks the cause
+ * chain so a wrapped `BrowserCommandError` is still recognized.
+ */
+export function isUnknownOutcomeError(err: unknown): boolean {
+  return findBrowserErrorCode(err, UNKNOWN_OUTCOME_CODES) !== undefined;
+}
+
+const PRESERVE_PAGE_CODES = new Set([...UNKNOWN_OUTCOME_CODES, 'target_navigated', 'javascript_dialog_open', 'tab_discarded', 'attach_restricted']);
+
+/** A pending decision or interrupted action needs the original page for verification. */
+export function shouldPreservePage(err: unknown): boolean {
+  return findBrowserErrorCode(err, PRESERVE_PAGE_CODES) !== undefined;
+}
+
+// Return only a known lifetime signal, never transport diagnostics. An inner
+// unknown outcome still owns the lease even if a wrapper mentions navigation.
+export function pageLifetimeCode(err: unknown): string | undefined {
+  return findBrowserErrorCode(err, UNKNOWN_OUTCOME_CODES) ?? findBrowserErrorCode(err, PRESERVE_PAGE_CODES);
+}
+
+function findBrowserErrorCode(err: unknown, codes: ReadonlySet<string>): string | undefined {
+  const seen = new Set<unknown>();
+  let current: unknown = err;
+  while (current && typeof current === 'object' && !seen.has(current)) {
+    seen.add(current);
+    const code = (current as { code?: unknown }).code;
+    if (typeof code === 'string' && codes.has(code)) return code;
+    current = (current as { cause?: unknown }).cause;
+  }
+  return undefined;
+}
+
+/**
+ * Machine-readable error codes set by the extension at the failure site.
+ * These are authoritative — the message-pattern tables below are only a
+ * fallback for extensions that predate error codes.
+ *
+ * Mid-command detach, CDP and Chrome call timeouts are non-retryable:
+ * the action may still have taken effect. Legacy message matching is only
+ * advice for replay-safe callers, never permission to dispatch a write again.
+ */
+const ERROR_CODE_ADVICE: Record<string, RetryAdvice> = {
+  attach_failed: { kind: 'extension-transient', retryable: true, delayMs: 1500 },
+  tab_gone: { kind: 'extension-transient', retryable: true, delayMs: 1500 },
+  target_navigated: { kind: 'target-navigation', retryable: true, delayMs: 200 },
+};
+
 /**
  * Classify a browser error and return retry advice.
  *
  * Single source of truth for "is this error transient?" across all layers.
+ * Prefers the machine-readable `code` carried by BrowserCommandError; falls
+ * back to message patterns for legacy extensions.
  */
 export function classifyBrowserError(err: unknown): RetryAdvice {
+  const code = err && typeof err === 'object' ? (err as { code?: unknown }).code : undefined;
+  if (typeof code === 'string' && code) {
+    // Unknown machine codes fail closed. A page exception may itself mention
+    // navigation or debugger errors, but its text is never retry authority.
+    return Object.hasOwn(ERROR_CODE_ADVICE, code) ? ERROR_CODE_ADVICE[code]
+      : { kind: 'non-retryable', retryable: false, delayMs: 0 };
+  }
+
   const msg = errorMessage(err);
 
   // Extension/daemon transient errors — longer recovery time
@@ -81,8 +135,10 @@ export function classifyBrowserError(err: unknown): RetryAdvice {
     return { kind: 'target-navigation', retryable: true, delayMs: 200 };
   }
 
-  // CDP protocol error with target context (e.g., -32000 "target closed")
-  if (msg.includes('-32000') && msg.toLowerCase().includes('target')) {
+  // CDP protocol error with target/context invalidation (e.g., -32000 "target closed" or
+  // -32000 "Cannot find default execution context" — both indicate the inspected target
+  // went away and a fresh attach should recover).
+  if (msg.includes('-32000') && /target|context/i.test(msg)) {
     return { kind: 'target-navigation', retryable: true, delayMs: 200 };
   }
 
@@ -95,36 +151,4 @@ export function classifyBrowserError(err: unknown): RetryAdvice {
  */
 export function isTransientBrowserError(err: unknown): boolean {
   return classifyBrowserError(err).retryable;
-}
-
-// Re-export so callers don't need to import from two places
-export type ConnectFailureKind = BrowserConnectKind;
-
-export function formatBrowserConnectError(kind: ConnectFailureKind, detail?: string): BrowserConnectError {
-  switch (kind) {
-    case 'daemon-not-running':
-      return new BrowserConnectError(
-        'Cannot connect to opencli daemon.' + (detail ? `\n\n${detail}` : ''),
-        `Run \`opencli doctor\` to diagnose, or \`opencli daemon restart\` to force a fresh daemon. Default port is ${DEFAULT_DAEMON_PORT}.`,
-        kind,
-      );
-    case 'extension-not-connected':
-      return new BrowserConnectError(
-        'Browser Bridge extension is not connected.' + (detail ? `\n\n${detail}` : ''),
-        'Install the extension from GitHub Releases, then reload.',
-        kind,
-      );
-    case 'command-failed':
-      return new BrowserConnectError(
-        `Browser command failed: ${detail ?? 'unknown error'}`,
-        undefined,
-        kind,
-      );
-    default:
-      return new BrowserConnectError(
-        detail ?? 'Failed to connect to browser',
-        undefined,
-        kind,
-      );
-  }
 }

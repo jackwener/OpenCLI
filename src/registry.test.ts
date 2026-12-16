@@ -3,9 +3,27 @@
  */
 
 import { describe, it, expect, beforeEach } from 'vitest';
+import { ConfigError } from './errors.js';
 import { cli, getRegistry, fullName, strategyLabel, registerCommand, Strategy, type CliCommand } from './registry.js';
 
 describe('cli() registration', () => {
+  it.each([
+    [{ name: 'format-override', short: 'f' }],
+    [{ name: 'query', positional: true, short: 'q' }],
+    [{ name: 'page', short: '10' }],
+    [{ name: 'date', short: '1' }],
+    [{ name: 'a', short: 'x' }, { name: 'b', short: 'x' }],
+  ])('rejects invalid short option declarations before registration', (...args) => {
+    const key = 'test-registry/bad-alias';
+    try {
+      expect(() => cli({ site: 'test-registry', name: 'bad-alias', access: 'read', browser: false, args }))
+        .toThrow(ConfigError);
+      expect(getRegistry().has(key)).toBe(false);
+    } finally {
+      getRegistry().delete(key);
+    }
+  });
+
   it('registers a command and returns it', () => {
     const cmd = cli({
       site: 'test-registry',
@@ -100,6 +118,19 @@ describe('cli() registration', () => {
 
     expect(cmd.defaultFormat).toBe('plain');
     expect(getRegistry().get('test-registry/plain-default')?.defaultFormat).toBe('plain');
+  });
+
+  it('preserves validateArgs on the registered command', () => {
+    const validateArgs = () => undefined;
+    const cmd = cli({
+      site: 'test-registry',
+      name: 'validated', access: 'read',
+      description: 'validates args before execution',
+      validateArgs,
+    });
+
+    expect(cmd.validateArgs).toBe(validateArgs);
+    expect(getRegistry().get('test-registry/validated')?.validateArgs).toBe(validateArgs);
   });
 
   it('rejects commands without explicit access metadata', () => {
