@@ -6,7 +6,7 @@ import { ConfigError, EmptyResultError } from '../../errors.js';
 import { stepSelect } from './transform.js';
 import { evaluateOnce } from '../../browser/utils.js';
 import type { IPage } from '../../types.js';
-import { render, normalizeEvaluateSource } from '../template.js';
+import { prepareTemplate, normalizeEvaluateSource } from '../template.js';
 
 interface InterceptParams {
   trigger?: string;
@@ -26,11 +26,27 @@ export async function stepIntercept(
     throw new ConfigError('intercept requires a page and a non-empty capture pattern.');
   }
   const trigger = cfg.trigger ?? '';
-  if (typeof trigger !== 'string' || (trigger && !/^(?:scroll$|(?:click|evaluate):\s*\S)/.test(trigger))) {
-    throw new ConfigError(
-      'intercept only observes requests in the current document.',
-      'Navigate first, then use click, scroll or evaluate in that document. Read already rendered data directly.',
-    );
+  let action: (() => Promise<unknown>) | undefined;
+  if (trigger === 'scroll') {
+    action = () => page.scroll('down');
+  } else if (trigger !== '') {
+    const match = typeof trigger === 'string' && /^(click|evaluate):([\s\S]+)$/.exec(trigger);
+    if (!match) {
+      throw new ConfigError(
+        'intercept only observes requests in the current document.',
+        'Navigate first, then use click, scroll or evaluate in that document. Read already rendered data directly.',
+      );
+    }
+    const [, kind, template] = match;
+    const value = prepareTemplate(template, 'intercept trigger').render({ args, data });
+    if (kind === 'click') {
+      const ref = typeof value === 'string' || typeof value === 'number' ? String(value).trim().replace(/^@/, '').trim() : '';
+      if (!ref) throw new ConfigError('intercept click requires a reference.');
+      action = () => page.click(ref);
+    } else {
+      if (typeof value !== 'string' || !value.trim()) throw new ConfigError('intercept evaluate requires a script.');
+      action = () => evaluateOnce(page, normalizeEvaluateSource(value));
+    }
   }
   const timeout = cfg.timeout ?? 8;
   if (!Number.isFinite(timeout) || timeout <= 0) {
@@ -38,16 +54,7 @@ export async function stepIntercept(
   }
 
   await page.installInterceptor(cfg.capture);
-  if (trigger.startsWith('evaluate:')) {
-    const js = trigger.slice('evaluate:'.length);
-    await evaluateOnce(page, normalizeEvaluateSource(render(js, { args, data }) as string));
-  } else if (trigger.startsWith('click:')) {
-    const ref = render(trigger.slice('click:'.length), { args, data });
-    await page.click(String(ref).replace(/^@/, ''));
-  } else if (trigger === 'scroll') {
-    await page.scroll('down');
-  }
-
+  await action?.();
   await page.waitForCapture(timeout);
   const responses = await page.getInterceptedRequests();
   if (!responses.length) {
