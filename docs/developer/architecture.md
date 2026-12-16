@@ -46,6 +46,10 @@ opencli CLI
 
 ### Browser and Runtime
 
+`IPage.wait` accepts seconds. Use a selector or text to define the condition
+bounded by `timeout`. For example, `page.wait({ selector, timeout: 15 })`
+waits up to 15 seconds. Navigation `settleMs` uses milliseconds.
+
 - `src/runtime.ts` — shared command runtime and target resolution
 - `src/daemon.ts` — lifecycle and bridge behavior for the local daemon
 - `src/doctor.ts` — browser bridge diagnostics

@@ -26,6 +26,7 @@ export interface SnapshotOptions {
   source?: 'dom' | 'ax';
 }
 
+/** All durations for IPage.wait are in seconds. A timeout needs a selector or text. */
 export interface WaitOptions {
   text?: string;
   selector?: string;   // wait until document.querySelector(selector) matches
