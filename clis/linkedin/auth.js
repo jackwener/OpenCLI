@@ -1,23 +1,19 @@
+import { hasLinkedInSession, linkedInFetch } from './shared.js';
 import { AuthRequiredError, CommandExecutionError } from '@jackwener/opencli/errors';
 import { registerSiteAuthCommands } from '../_shared/site-auth.js';
 
-async function hasLinkedinSessionCookie(page) {
-  const cookies = await page.getCookies({ url: 'https://www.linkedin.com' });
-  return cookies.some(c => c.name === 'li_at' && c.value);
-}
-
 async function verifyLinkedinIdentity(page) {
-  if (!await hasLinkedinSessionCookie(page)) {
+  if (!await hasLinkedInSession(page)) {
     throw new AuthRequiredError('linkedin.com', 'LinkedIn li_at cookie missing');
   }
   await page.goto('https://www.linkedin.com/feed/');
   await page.wait(2);
   const result = await page.evaluate(`(async () => {
     try {
-      const jsessionRaw = (document.cookie.split('; ').find(c => c.startsWith('JSESSIONID=')) || '').split('=')[1] || '';
+      const jsessionRaw = (document.cookie.split(/;\\s*/).find(c => c.startsWith('JSESSIONID=')) || '').slice('JSESSIONID='.length);
       const csrf = jsessionRaw.replace(/^"|"$/g, '');
       if (!csrf) return { kind: 'auth', detail: 'LinkedIn JSESSIONID missing — csrf token unavailable' };
-      const res = await fetch('/voyager/api/me', { credentials: 'include', headers: { 'csrf-token': csrf, 'Accept': 'application/json' } });
+      const res = await (${linkedInFetch.toString()})('/voyager/api/me', { headers: { 'csrf-token': csrf, 'Accept': 'application/json' } });
       if (res.status === 401 || res.status === 403) {
         return { kind: 'auth', detail: 'LinkedIn /voyager/api/me HTTP ' + res.status };
       }
@@ -35,14 +31,14 @@ async function verifyLinkedinIdentity(page) {
         plain_id: String(d.plainId || ''),
         name: String((firstName + ' ' + lastName).trim()),
       };
-    } catch (e) {
-      return { kind: 'exception', detail: String(e && e.message || e) };
+    } catch {
+      return { kind: 'exception' };
     }
   })()`);
   if (result?.kind === 'auth') throw new AuthRequiredError('linkedin.com', result.detail);
   if (result?.kind === 'http') throw new CommandExecutionError(`HTTP ${result.httpStatus} from /voyager/api/me`);
-  if (result?.kind === 'exception') throw new CommandExecutionError(`LinkedIn whoami failed: ${result.detail}`);
-  if (!result?.ok) throw new CommandExecutionError(`Unexpected LinkedIn probe: ${JSON.stringify(result)}`);
+  if (result?.kind === 'exception') throw new CommandExecutionError('LinkedIn identity request failed');
+  if (!result?.ok) throw new CommandExecutionError('Unexpected LinkedIn identity response');
   return { public_id: result.public_id, plain_id: result.plain_id, name: result.name };
 }
 
@@ -51,12 +47,6 @@ registerSiteAuthCommands({
   domain: 'www.linkedin.com',
   loginUrl: 'https://www.linkedin.com/login',
   columns: ['public_id', 'plain_id', 'name'],
-  quickCheck: hasLinkedinSessionCookie,
+  quickCheck: hasLinkedInSession,
   verify: verifyLinkedinIdentity,
-  poll: async (page) => {
-    if (!await hasLinkedinSessionCookie(page)) {
-      throw new AuthRequiredError('linkedin.com', 'Waiting for LinkedIn li_at cookie');
-    }
-    return verifyLinkedinIdentity(page);
-  },
 });

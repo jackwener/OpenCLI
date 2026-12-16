@@ -3,6 +3,7 @@ import { CliError, CommandExecutionError, EXIT_CODES, TimeoutError } from '@jack
 
 const {
   mockEnsureOnDeepSeek,
+  mockEnsureFreshConversation,
   mockSelectModel,
   mockSetFeature,
   mockSendMessage,
@@ -14,6 +15,7 @@ const {
   mockPickResumeUrl,
 } = vi.hoisted(() => ({
   mockEnsureOnDeepSeek: vi.fn(),
+  mockEnsureFreshConversation: vi.fn().mockResolvedValue(undefined),
   mockSelectModel: vi.fn(),
   mockSetFeature: vi.fn(),
   mockSendMessage: vi.fn(),
@@ -27,8 +29,9 @@ const {
 
 vi.mock('./utils.js', () => ({
   DEEPSEEK_DOMAIN: 'chat.deepseek.com',
-  DEEPSEEK_URL: 'https://chat.deepseek.com/',
+  TEXTAREA_SELECTOR: 'textarea[placeholder*="DeepSeek"]',
   ensureOnDeepSeek: mockEnsureOnDeepSeek,
+  ensureFreshConversation: mockEnsureFreshConversation,
   selectModel: mockSelectModel,
   setFeature: mockSetFeature,
   sendMessage: mockSendMessage,
@@ -73,7 +76,7 @@ describe('deepseek ask --file', () => {
 
     expect(rows).toEqual([{ response: 'new reply' }]);
     expect(mockGetBubbleCount).toHaveBeenCalledTimes(1);
-    expect(mockSendWithFile).toHaveBeenCalledWith(page, './report.pdf', 'summarize this');
+    expect(mockSendWithFile).toHaveBeenCalledWith(page, './report.pdf', 'summarize this', false);
     expect(mockWaitForResponse).toHaveBeenCalledWith(page, 7, 'summarize this', 120000, false);
   });
 
@@ -83,11 +86,33 @@ describe('deepseek ask --file', () => {
     await expect(askCommand.func(page, {
       prompt: 'summarize this',
       timeout: 120,
-      new: false,
+      new: true,
       model: 'instant',
       think: false,
       search: false,
+      __opencliOptionSources: { model: 'cli' },
     })).rejects.toThrow(new CommandExecutionError('Could not switch to instant model'));
+  });
+
+  it('sends a prompt with --new when the model selector is unavailable', async () => {
+    mockSelectModel.mockResolvedValue({ ok: false });
+    mockSendMessage.mockResolvedValue({ ok: true });
+
+    mockGetBubbleCount.mockResolvedValue(0);
+    const rows = await askCommand.func(page, {
+      prompt: 'hello',
+      timeout: 120,
+      new: true,
+      model: 'instant',
+      think: true,
+      search: false,
+    });
+
+    expect(rows).toEqual([{ response: 'new reply' }]);
+    expect(mockEnsureFreshConversation).toHaveBeenCalledWith(page);
+    expect(mockSelectModel).not.toHaveBeenCalled();
+    expect(mockSetFeature).toHaveBeenCalledWith(page, 'DeepThink', true);
+    expect(mockSendMessage).toHaveBeenCalledWith(page, 'hello', true);
   });
 });
 
@@ -146,12 +171,6 @@ describe('deepseek ask --think', () => {
 
     expect(rows).toEqual([{ response: 'The answer is 42.' }]);
     expect(mockWaitForResponse).toHaveBeenCalledWith(page, 5, 'what is the answer?', 120000, false);
-  });
-
-  it('does not declare static columns (derived from row keys)', () => {
-    // columns should be undefined so the renderer infers from row keys,
-    // avoiding empty trailing columns on non-think output.
-    expect(askCommand.columns).toBeUndefined();
   });
 
   it('non-think rows only contain response key', async () => {
@@ -365,6 +384,16 @@ describe('deepseek ask conversation resume', () => {
   });
 });
 
+it.each([undefined, 'report.pdf'])('blocks a restored thread before sending with file %s', async file => {
+  vi.clearAllMocks();
+  const page = { evaluate: vi.fn().mockResolvedValue('https://chat.deepseek.com/') };
+  mockSetFeature.mockResolvedValue({ ok: true });
+  mockGetBubbleCount.mockResolvedValue(2);
+  await expect(askCommand.func(page, { new: true, prompt: 'hello', file })).rejects.toMatchObject({ code: 'COMMAND_EXEC' });
+  expect(mockSendWithFile).not.toHaveBeenCalled();
+  expect(mockSendMessage).not.toHaveBeenCalled();
+});
+
 describe('deepseek ask timeout surfaces TimeoutError (not a silent sentinel row)', () => {
   const page = {
     wait: vi.fn().mockResolvedValue(undefined),
@@ -396,4 +425,16 @@ describe('deepseek ask timeout surfaces TimeoutError (not a silent sentinel row)
       prompt: 'summarize', timeout: 30, file: './report.pdf', new: false, model: 'instant', think: false, search: false,
     })).rejects.toThrow(TimeoutError);
   });
+});
+
+it('reports an uncertain send without retrying it', async () => {
+  vi.clearAllMocks();
+  const page = { evaluate: vi.fn().mockResolvedValue('https://chat.deepseek.com/') };
+  mockSetFeature.mockResolvedValue({ ok: true });
+  mockGetBubbleCount.mockResolvedValue(0);
+  mockSendMessage.mockRejectedValueOnce(new Error('Promise was collected'));
+  await expect(askCommand.func(page, { new: true, prompt: 'test' })).rejects.toMatchObject({
+    code: 'COMMAND_EXEC', hint: expect.stringContaining('before retrying'),
+  });
+  expect(mockSendMessage).toHaveBeenCalledTimes(1);
 });

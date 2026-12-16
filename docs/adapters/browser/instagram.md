@@ -6,9 +6,9 @@
 
 | Command | Description |
 |---------|-------------|
-| `opencli instagram profile` | Get user profile info |
-| `opencli instagram search` | Search users |
-| `opencli instagram user` | Get recent posts from a user |
+| `opencli instagram profile` | Read the requested profile. Missing counts stay null. |
+| `opencli instagram search` | Search accounts using the web search box |
+| `opencli instagram user` | Read up to five pages in profile grid order, including pinned posts. Use `url` with `instagram download`. |
 | `opencli instagram explore` | Discover trending posts |
 | `opencli instagram followers` | List user's followers |
 | `opencli instagram following` | List user's following |
@@ -16,13 +16,15 @@
 | `opencli instagram collection-create` | Create a new saved-posts collection |
 | `opencli instagram collection-delete` | Delete a saved-posts collection by name or id |
 
+Profile, user and search use the Instagram web page. If Instagram asks for login or verification, complete it in your browser. A rate limit stops the read. A failed web request does not establish that the username is missing. Grid rows include the media `id` and the post `url` when available. Hidden counts stay null. A stalled grid or page cap raises an error if the requested limit is still unmet.
+
 ## Usage Examples
 
 ```bash
 # View a user's profile
 opencli instagram profile nasa
 
-# Search users
+# Search accounts using the web search box
 opencli instagram search nasa --limit 5
 
 # View a user's recent posts
@@ -50,6 +52,10 @@ opencli instagram collection-delete "design refs"
 # JSON output
 opencli instagram profile nasa -f json
 ```
+
+### Profile photos
+
+`instagram profile` and `instagram search` include an `avatar_url` column with the account's profile photo (`profile` prefers the HD version). It is empty when Instagram sends none. These are signed `cdninstagram.com` / `fbcdn.net` URLs: they expire, and Instagram's CDN often refuses to load them on other sites. Download the image when you need it; don't store the URL for later hotlinking.
 
 ### Notes on collections
 

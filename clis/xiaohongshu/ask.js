@@ -99,7 +99,7 @@ function parseUrlMaybe(value) {
 function parseTrustedSourceLink(value) {
     const raw = String(value || '').trim();
     if (!raw) return null;
-    const xhsDiscoverMatch = raw.match(/^xhsdiscover:\/\/item\/([0-9a-f]{24})(?=[?#/]|$)/i);
+    const xhsDiscoverMatch = raw.match(/^xhsdiscover:\/\/item\/([0-9a-f]{24})\/?(?:[?#].*)?$/i);
     if (xhsDiscoverMatch) {
         const url = parseUrlMaybe(raw);
         return {
@@ -117,6 +117,7 @@ function parseTrustedSourceLink(value) {
     if (
         !url
         || url.protocol !== 'https:'
+        || url.username || url.password || url.port
         || (host !== XHS_WEB_HOST && host !== 'xiaohongshu.com')
     ) {
         return null;
@@ -130,24 +131,11 @@ function parseTrustedSourceLink(value) {
     };
 }
 
-function extractNoteId(source) {
-    const directId = compactSingleLine(source?.id || source?.noteId || source?.note_id);
-    if (/^[0-9a-f]{24}$/i.test(directId)) return directId;
-    const candidates = [source?.textLink, source?.link, source?.url];
-    for (const candidate of candidates) {
-        const parsed = parseTrustedSourceLink(candidate);
-        if (parsed?.noteId) return parsed.noteId;
-    }
-    return '';
-}
-
 export function buildNoteUrl(noteId, xsecToken) {
-    if (!/^[0-9a-f]{24}$/i.test(String(noteId || ''))) return '';
+    if (!xsecToken || !/^[0-9a-f]{24}$/i.test(String(noteId || ''))) return '';
     const url = new URL(`https://${XHS_WEB_HOST}/explore/${noteId}`);
-    if (xsecToken) {
-        url.searchParams.set('xsec_token', xsecToken);
-        url.searchParams.set('xsec_source', '');
-    }
+    url.searchParams.set('xsec_token', xsecToken);
+    url.searchParams.set('xsec_source', '');
     return url.toString();
 }
 
@@ -164,10 +152,11 @@ function extractQuote(source) {
 }
 
 export function normalizeAskSource(source, index) {
-    const trustedLink = [source?.textLink, source?.link, source?.url]
-        .map(parseTrustedSourceLink)
-        .find(Boolean);
-    const noteId = extractNoteId(source);
+    const directId = compactSingleLine(source?.id || source?.noteId || source?.note_id);
+    const links = [source?.textLink, source?.link, source?.url].map(parseTrustedSourceLink).filter(Boolean);
+    const noteId = /^[0-9a-f]{24}$/i.test(directId) ? directId : links[0]?.noteId || '';
+    const matching = links.filter(link => link.noteId.toLowerCase() === noteId.toLowerCase());
+    const trustedLink = matching.find(link => link.xsecToken) || matching.find(link => /^xhsdiscover:/i.test(link.href));
     const xsecToken = trustedLink?.xsecToken || '';
     const normalized = {
         rank: index + 1,
@@ -188,7 +177,7 @@ export function normalizeAskSource(source, index) {
     if (publishedAt) normalized.published_at = publishedAt;
     const quote = extractQuote(source);
     if (quote) normalized.quote = quote;
-    if (trustedLink?.href) normalized.deeplink = trustedLink.href;
+    if (trustedLink) normalized.deeplink = trustedLink.href;
     return normalized;
 }
 
@@ -206,9 +195,11 @@ export function buildAskResult(raw) {
         .filter((source) => source.note_id || source.title || source.url);
     const answer = cleanText(raw?.answer || raw?.base_info?.text || '');
     const sourceIssue = compactSingleLine(raw?.warning);
+    const missingLinks = sources.filter(source => !source.url).length;
     const warning = sources.length === 0 && answer
         ? `Xiaohongshu 点点 returned an answer but no citation sources.${sourceIssue ? ` ${sourceIssue}` : ''}`
-        : sourceIssue;
+        : [sourceIssue, missingLinks && `${missingLinks} of ${sources.length} citations have no web link. Use the note ID and title.`]
+            .filter(Boolean).join(' ');
     return {
         query: compactSingleLine(raw?.query),
         answer,

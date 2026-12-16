@@ -1,66 +1,74 @@
 import { cli, Strategy } from '@jackwener/opencli/registry';
-import { CommandExecutionError } from '@jackwener/opencli/errors';
+import { CliError, CommandExecutionError } from '@jackwener/opencli/errors';
+import { evaluateOnce } from '@jackwener/opencli/browser/utils';
 import { parseTweetUrl, buildTwitterArticleScopeSource, unwrapBrowserResult } from './shared.js';
 
-function buildDeleteScript(tweetId) {
-    return `(async () => {
-      try {
-          const visible = (el) => !!el && (el.offsetParent !== null || el.getClientRects().length > 0);
-          ${buildTwitterArticleScopeSource(tweetId)}
-          // The article's self-referential /status/<id> link can hydrate late on
-          // slow networks, so poll findTargetArticle() for ~5s before giving up.
-          let targetArticle = findTargetArticle();
-          for (let i = 0; i < 20 && !targetArticle; i++) {
-              await new Promise(r => setTimeout(r, 250));
-              targetArticle = findTargetArticle();
-          }
+async function deleteTweet(findTargetArticle, owned, onTargetRoute) {
+    let submitted = false;
+    try {
+        const fail = message => ({ ok: false, message });
+        const poll = async read => {
+            for (let i = 0; i < 20; i++) {
+                const value = read();
+                if (value) return value;
+                await new Promise(resolve => setTimeout(resolve, 250));
+            }
+            return read();
+        };
+        const controls = selector => Array.from(document.querySelectorAll(selector));
+        let article;
+        const unique = nodes => {
+            const active = nodes.filter(el => (!el.closest('article') || el.closest('article') === article)
+                && !el.closest('[hidden],[inert],[aria-hidden="true"],:disabled,[aria-disabled="true"]'));
+            return active.length === 1 ? active[0] : null;
+        };
+        // The caret often hydrates after the card. Reacquire both together.
+        const more = await poll(() => {
+            article = onTargetRoute() && findTargetArticle();
+            if (!article) return null;
+            const carets = owned(article, '[data-testid="caret"]');
+            return unique(carets.length ? carets : owned(article, 'button,[role="button"]')
+                .filter(el => /^(More|更多)$/.test(el.getAttribute('aria-label')?.trim())));
+        });
+        if (!article) return fail('Could not find the tweet card matching the requested URL.');
+        if (!more) return fail('Could not find the "More" context menu on the matched tweet. Are you sure you are logged in and looking at a valid tweet?');
 
-          if (!targetArticle) {
-              return { ok: false, message: 'Could not find the tweet card matching the requested URL.' };
-          }
+        const stillTarget = () => onTargetRoute() && findTargetArticle() === article;
+        const confirmSelector = '[data-testid="confirmationSheetConfirm"]';
+        if (document.querySelector(confirmSelector)) return fail('A confirmation is already open.');
+        const items = () => controls('[role="menuitem"]');
+        const existing = new Set(items());
+        more.click();
+        const isDelete = item => item.querySelector('svg path[d^="M16 6V4.5"]')
+            || /^(?:delete|удалить|видалити|löschen|supprimer|eliminar|elimina|cancella|borrar|excluir|apagar|sil|verwijderen|usuń|ta bort|slett|slet|poista|smazat|törlés|șterge|διαγραφή|xóa|hapus|padam|删除|刪除|削除|삭제|حذف|מחק|हटाएं|ลบ)$/i.test(item.textContent.trim());
+        const remove = await poll(() => unique(items().filter(item => !existing.has(item) && isDelete(item))));
+        if (!remove) return fail('The matched tweet menu did not contain Delete. This tweet may not belong to you.');
+        if (!stillTarget() || document.querySelector(confirmSelector)) return fail('Tweet or confirmation changed while opening Delete.');
+        remove.click();
+        const confirm = await poll(() => unique(controls(confirmSelector)));
+        if (!confirm) return fail('Delete confirmation dialog did not appear.');
+        if (!stillTarget()) return fail('The requested tweet changed before confirmation.');
 
-          const belongsToTargetArticle = (el) => el.closest('article') === targetArticle;
-          const buttons = Array.from(targetArticle.querySelectorAll('button,[role="button"]')).filter(belongsToTargetArticle);
-          // X localizes the "More" caret aria-label (zh-Hans: 更多), so prefer the
-          // language-agnostic data-testid and fall back to a multilingual label match.
-          const moreMenu = Array.from(targetArticle.querySelectorAll('[data-testid="caret"]')).filter(belongsToTargetArticle).find(visible)
-              || buttons.find((el) => visible(el) && /^(More|更多)/.test((el.getAttribute('aria-label') || '').trim()));
-          if (!moreMenu) {
-              return { ok: false, message: 'Could not find the "More" context menu on the matched tweet. Are you sure you are logged in and looking at a valid tweet?' };
-          }
-
-          const beforeMenuItems = new Set(document.querySelectorAll('[role="menuitem"]'));
-          moreMenu.click();
-          await new Promise(r => setTimeout(r, 1000));
-
-          const items = Array.from(document.querySelectorAll('[role="menuitem"]'))
-              .filter((item) => visible(item) && !beforeMenuItems.has(item));
-          const deleteBtn = items.find((item) => {
-              const text = (item.textContent || '').trim();
-              // X localizes the menu item (zh-Hans: 删除); exclude the "Add/remove
-              // from Lists" item in both languages so we never click the wrong row.
-              return (text.includes('Delete') || text.includes('删除')) && !text.includes('List') && !text.includes('列表');
-          });
-
-          if (!deleteBtn) {
-              return { ok: false, message: 'The matched tweet menu did not contain Delete. This tweet may not belong to you.' };
-          }
-
-          deleteBtn.click();
-          await new Promise(r => setTimeout(r, 1000));
-
-          const confirmBtn = document.querySelector('[data-testid="confirmationSheetConfirm"]');
-          if (confirmBtn) {
-              confirmBtn.click();
-              return { ok: true, message: 'Tweet successfully deleted.' };
-          } else {
-              return { ok: false, message: 'Delete confirmation dialog did not appear.' };
-          }
-      } catch (e) {
-          return { ok: false, message: e.toString() };
-      }
-  })()`;
+        const alerts = () => controls('[role="alert"], [data-testid="toast"]');
+        const previous = new Set(alerts());
+        submitted = true;
+        confirm.click();
+        const deleted = await poll(() => !article.isConnected && !findTargetArticle() && alerts().some(el =>
+            !previous.has(el) && /^(?:(?:your )?(?:post|tweet) (?:was |has been )?deleted|(?:你的)?(?:帖子|推文|貼文)已(?:被)?(?:删除|刪除)|(?:пост|твит) удал[её]н)[.!。]?$/iu.test(el.textContent.trim())));
+        if (deleted) return { ok: true, message: 'Tweet successfully deleted.' };
+        return { ok: false, unconfirmed: true };
+    } catch {
+        return { ok: false, unconfirmed: submitted, message: 'Could not verify the tweet or its Delete controls.' };
+    }
 }
+
+function buildDeleteScript(tweetId) {
+    return `(() => {
+        ${buildTwitterArticleScopeSource(tweetId)}
+        return (${deleteTweet.toString()})(findTargetArticle, __twOwned, () => __twGetStatusIdFromHref(window.location.href) === tweetId);
+    })()`;
+}
+
 cli({
     site: 'twitter',
     name: 'delete',
@@ -76,24 +84,16 @@ cli({
     func: async (page, kwargs) => {
         if (!page)
             throw new CommandExecutionError('Browser session required for twitter delete');
-        // parseTweetUrl throws ArgumentError on malformed/off-domain inputs —
-        // this replaces the ad-hoc local extractTweetId which only checked
-        // the path shape and accepted any host (silent: would try to act on
-        // attacker-controlled redirect URLs).
         const target = parseTweetUrl(kwargs.url);
         await page.goto(target.url);
         await page.wait({ selector: '[data-testid="primaryColumn"]' }); // Wait for tweet to load completely
-        const result = unwrapBrowserResult(await page.evaluate(buildDeleteScript(target.id)));
-        if (!result.ok) {
-            throw new CommandExecutionError(result.message, 'Nothing changed. Open the tweet in the browser and retry.');
+        const result = unwrapBrowserResult(await evaluateOnce(page, buildDeleteScript(target.id)));
+        if (result?.unconfirmed || typeof result?.ok !== 'boolean') {
+            throw new CliError('command_result_unknown', 'X did not confirm the deletion.',
+                'Check the requested tweet before retrying. The deletion may already have succeeded.');
         }
-        await page.wait(2);
-        return [{
-                status: 'success',
-                message: result.message
-            }];
+        if (!result.ok) throw new CommandExecutionError(result.message, 'Check the tweet and any open menus or dialogs.');
+        return [{ status: 'success', message: result.message }];
     }
 });
-export const __test__ = {
-    buildDeleteScript,
-};
+export const __test__ = { buildDeleteScript };

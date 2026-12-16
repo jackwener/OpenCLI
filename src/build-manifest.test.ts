@@ -100,7 +100,28 @@ describe('manifest helper rules', () => {
     getRegistry().delete(key);
   });
 
-  it('falls back to registry delta for side-effect-only cli modules', async () => {
+  it.each([false, true])('does not publish import side effects to the live registry (throw=%s)', async fail => {
+    const site = 'manifest-isolation';
+    const key = `${site}/read`;
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-manifest-'));
+    tempDirs.push(dir);
+    const file = path.join(dir, 'read.js');
+    fs.writeFileSync(file, `cli({ site: '${site}', name: 'read', access: 'read' });`);
+    const active = cli({ site, name: 'read', access: 'read', description: 'active' });
+    try {
+      const loading = loadManifestEntries(file, site, async () => {
+        cli({ site, name: 'read', access: 'read', description: 'candidate' });
+        if (fail) throw new Error('import interrupted');
+      });
+      if (fail) await expect(loading).rejects.toThrow(ManifestImportError);
+      else await expect(loading).resolves.toMatchObject([{ description: 'candidate' }]);
+      expect(getRegistry().get(key)).toBe(active);
+    } finally {
+      getRegistry().delete(key);
+    }
+  });
+
+  it('collects commands from side-effect-only cli modules', async () => {
     const site = `manifest-side-effect-${Date.now()}`;
     const key = `${site}/legacy`;
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-manifest-'));

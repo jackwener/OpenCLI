@@ -83,68 +83,45 @@ function unwrapEvaluateResult(payload) {
   return payload;
 }
 
-function localDateOrdinal(date) {
-  return dateOrdinal(date.getFullYear(), date.getMonth() + 1, date.getDate());
-}
+// Huodongxing writes 今天/明天 and bare MM/DD in China time (UTC+8, no DST), whatever the machine's zone.
+const CHINA_OFFSET_MS = 8 * 3_600_000;
 
-function parseMonthDayToken(token, year) {
-  const match = cleanText(token).match(/(\d{1,2})\/(\d{1,2})/);
-  if (!match) return null;
-  return {
-    month: Number(match[1]),
-    day: Number(match[2]),
-    ordinal: dateOrdinal(year, Number(match[1]), Number(match[2])),
+function overlapsEventDates(text, start, end, today) {
+  const tokens = Array.from(cleanText(text).matchAll(/今天|明天|后天|(?:(\d{4})\/)?(\d{1,2})\/(\d{1,2})/g));
+  if (!tokens.length) return true;
+  const ordinal = (token, year) => {
+    if (!token[2]) return today + ['今天', '明天', '后天'].indexOf(token[0]);
+    return parseYmd([token[1] || year, token[2].padStart(2, '0'), token[3].padStart(2, '0')].join('-'));
   };
-}
 
-function parseEventTimeRange(timeText, options = {}) {
-  const text = cleanText(timeText);
-  if (!text) return null;
-  const filterStart = parseYmd(options.date);
-  const filterEnd = parseYmd(options.dateTo) ?? filterStart;
-  const referenceDate = options.referenceDate instanceof Date ? options.referenceDate : new Date();
-  const referenceOrdinal = localDateOrdinal(referenceDate);
-  if (/今天/.test(text)) return { start: referenceOrdinal, end: referenceOrdinal };
-  if (/明天/.test(text)) return { start: referenceOrdinal + 1, end: referenceOrdinal + 1 };
-  if (/后天/.test(text)) return { start: referenceOrdinal + 2, end: referenceOrdinal + 2 };
-
-  const baseYear = options.year ?? (
-    cleanText(options.date).match(/^(\d{4})-/)?.[1]
-      ? Number(cleanText(options.date).slice(0, 4))
-      : referenceDate.getFullYear()
-  );
-  const tokens = Array.from(text.matchAll(/(\d{1,2}\/\d{1,2})/g)).map((match) => match[1]);
-  if (tokens.length === 0) return null;
-  const start = parseMonthDayToken(tokens[0], baseYear);
-  if (!start) return null;
-  if (tokens.length === 1) return { start: start.ordinal, end: start.ordinal };
-  const endYear = parseMonthDayToken(tokens[1], baseYear)?.month < start.month ? baseYear + 1 : baseYear;
-  const end = parseMonthDayToken(tokens[1], endYear);
-  if (!end) return { start: start.ordinal, end: start.ordinal };
-
-  // If the parsed range is clearly before the requested window, try the next
-  // year. Huodongxing listings omit the year, but searches can cross New Year.
-  if (filterStart != null && end.ordinal < filterStart && start.month >= 10) {
-    const nextStart = parseMonthDayToken(tokens[0], baseYear + 1);
-    const nextEndYear = parseMonthDayToken(tokens[1], baseYear + 1)?.month < nextStart.month ? baseYear + 2 : baseYear + 1;
-    const nextEnd = parseMonthDayToken(tokens[1], nextEndYear);
-    if (nextStart && nextEnd) return { start: nextStart.ordinal, end: nextEnd.ordinal };
+  // A yearless interval can start in the preceding December. Try each
+  // overlapping calendar year without letting Date.UTC normalize invalid days.
+  const firstYear = new Date(start * 86_400_000).getUTCFullYear();
+  const lastYear = new Date(end * 86_400_000).getUTCFullYear();
+  const [first, last] = tokens;
+  for (let year = firstYear - 1; year <= lastYear; year++) {
+    const from = ordinal(first, year);
+    if (from == null || from > end) continue;
+    if (!last) {
+      if (from >= start) return true;
+      continue;
+    }
+    const date = new Date(from * 86_400_000);
+    const crossesYear = Number(last[2]) < date.getUTCMonth() + 1;
+    const to = ordinal(last, date.getUTCFullYear() + Number(crossesYear));
+    if (to != null && to >= from && to >= start) return true;
   }
-  return { start: start.ordinal, end: end.ordinal };
+  return false;
 }
 
 export function filterRowsByDateRange(rows, options = {}) {
-  requireDateRangeArgs(options);
-  const filterStart = parseYmd(options.date);
-  const filterEnd = parseYmd(options.dateTo) ?? filterStart;
-  if (filterStart == null && filterEnd == null) return rows;
-  const start = filterStart ?? filterEnd;
-  const end = filterEnd ?? filterStart;
-  const filtered = rows.filter((row) => {
-    const range = parseEventTimeRange(row.time, options);
-    if (!range) return true;
-    return range.start <= end && range.end >= start;
-  });
+  const { date, dateTo } = requireDateRangeArgs(options);
+  if (!date && !dateTo) return rows;
+  const start = parseYmd(date || dateTo);
+  const end = parseYmd(dateTo || date);
+  const reference = options.referenceDate instanceof Date ? options.referenceDate.getTime() : Date.now();
+  const today = Math.floor((reference + CHINA_OFFSET_MS) / 86_400_000);
+  const filtered = rows.filter(row => overlapsEventDates(row.time, start, end, today));
   return filtered.map((row, index) => ({ ...row, rank: index + 1 }));
 }
 
