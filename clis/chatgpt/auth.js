@@ -34,6 +34,11 @@ registerSiteAuthCommands({
   loginUrl: 'https://auth.openai.com/log-in',
   columns: ['user_id', 'name'],
   verify: async (page) => {
+    // Fast path: an already-open chatgpt.com page answers the session probe
+    // without another navigation. Anything else keeps the old navigate+wait.
+    let host = '';
+    try { host = await page.evaluate('location.hostname'); } catch { /* navigate below */ }
+    if (host === 'chatgpt.com' || host === 'www.chatgpt.com') return probeChatgptIdentity(page);
     await page.goto('https://chatgpt.com/');
     await page.wait(2);
     return probeChatgptIdentity(page);
