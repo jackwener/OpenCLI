@@ -145,7 +145,7 @@ export function waitForDomStableJs(maxMs: number, quietMs: number): string {
 /**
  * Generate JS to wait until window.__opencli_xhr has ≥1 captured response.
  * Polls every 100ms. Resolves 'captured' on success; rejects after maxMs.
- * Used after installInterceptor() + goto() instead of a fixed sleep.
+ * Wait after a same-document trigger. Full navigation discards the hook.
  */
 export function waitForCaptureJs(maxMs: number): string {
   return `

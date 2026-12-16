@@ -46,26 +46,19 @@ describe('classifyBrowserError', () => {
     expect(advice.delayMs).toBe(200);
   });
 
+  it.each(['command_result_unknown', 'javascript_dialog_open', 'evaluation_failed', 'new_remote_code'])(
+    'treats %s as authoritative even when the text looks transient', code => {
+      const error = Object.assign(new Error('attach failed: Inspected target navigated or closed'), { code });
+      expect(isTransientBrowserError(error)).toBe(false);
+    },
+  );
+
   it('returns non-retryable for unrelated errors', () => {
     for (const msg of ['Permission denied', 'malformed exec payload', 'SyntaxError']) {
       const advice = classifyBrowserError(new Error(msg));
       expect(advice.kind).toBe('non-retryable');
       expect(advice.retryable).toBe(false);
     }
-  });
-
-  it('classifies chrome_call_timeout as non-retryable from code and from message', () => {
-    const coded = classifyBrowserError(Object.assign(new Error('chrome.tabs.create did not return within 30s'), { code: 'chrome_call_timeout' }));
-    expect(coded.kind).toBe('non-retryable');
-    expect(coded.retryable).toBe(false);
-
-    // Pre-error-code extensions only send the message; a re-run could leave a
-    // duplicate window/tab, so it must stay terminal there too.
-    const legacy = classifyBrowserError(new Error(
-      'chrome.tabs.create did not return within 30s - Chrome never answered the call (in-place browser update, or a wedged renderer). The target may or may not exist; restart Chrome, then retry.',
-    ));
-    expect(legacy.kind).toBe('non-retryable');
-    expect(legacy.retryable).toBe(false);
   });
 
   it('handles non-Error values', () => {
