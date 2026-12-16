@@ -115,6 +115,10 @@ export function escapeLeadingDashPositional(
   const trailingRest: string[] = [];
   j += 1;
   while (j < result.length) {
+    if (result[j] === '--') {
+      trailingRest.push(...result.slice(j + 1));
+      break;
+    }
     const consumed = consumeKnownOption(result, j, options);
     if (consumed) {
       trailingOptions.push(...consumed.values);

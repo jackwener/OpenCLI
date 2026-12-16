@@ -84,6 +84,11 @@ describe('escapeLeadingDashPositional', () => {
       .toEqual(['boss', 'detail', '--format', 'json']);
   });
 
+  it('ends option processing at the explicit separator even after a dash-leading ID', () => {
+    expect(escapeLeadingDashPositional(['boss', 'detail', '-id', '-l10', '--', '-f', 'text', '--'], manifest))
+      .toEqual(['boss', 'detail', '-l10', '--', '-id', '-f', 'text', '--']);
+  });
+
   it('does not touch already-escaped --', () => {
     expect(escapeLeadingDashPositional(['boss', 'detail', '--', '-already-escaped'], manifest))
       .toEqual(['boss', 'detail', '--', '-already-escaped']);
