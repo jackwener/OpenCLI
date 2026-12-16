@@ -1,5 +1,5 @@
-import { ArgumentError } from '@jackwener/opencli/errors';
-import { readInstagramWeb } from './web-client.js';
+import { ArgumentError, CommandExecutionError } from '@jackwener/opencli/errors';
+import { instagramHandle, readInstagramWeb } from './web-client.js';
 
 async function search({ query, next, wait, deadline }) {
     const isVisibleInput = (el) => {
@@ -39,7 +39,11 @@ async function search({ query, next, wait, deadline }) {
 export async function searchInstagramUsers(page, rawQuery, { timeoutMs = 20000 } = {}) {
     const query = String(rawQuery ?? '').trim();
     if (!query) throw new ArgumentError('Instagram search query must not be empty');
-    return readInstagramWeb(page, { operation: 'PolarisSearchBoxRefetchableQuery', query, timeoutMs }, search);
+    const users = await readInstagramWeb(page, { operation: 'PolarisSearchBoxRefetchableQuery', query, timeoutMs }, search);
+    if (users.some(user => typeof user?.username !== 'string' || !instagramHandle.test(user.username))) {
+        throw new CommandExecutionError('Instagram returned an invalid account name.', 'Verify the search results on Instagram.');
+    }
+    return users;
 }
 
 export function mapInstagramSearchRow(user, index) {

@@ -54,7 +54,7 @@
 Add `--coverage -f json` for `{posts, receipt}`. For example, `opencli twitter thread 20 --sort relevance --coverage -f json` reports the requested ID, observation time, pages fetched, unique rows seen, rows returned and whether a cursor remained. The cursor itself stays private.
 
 `completed` requires `cursor_exhausted` with no discarded rows. It only describes the feed X returned for that ranking and viewer. X can omit replies. `--limit` bounds candidates before `--top-by-engagement` selects from them.
-A cropped result, repeated cursor, empty-page guard, unexplored branch or page cap (50 for threads, 100 otherwise) leaves `completed` false. If a later response fails, coverage reports `upstream_error` with unknown cursor state. A usable response with GraphQL errors reports `upstream_partial`. Without coverage these errors surface as command failures. Access failures and unusable first responses still fail.
+A cropped result, repeated cursor, empty-page guard, unexplored branch or page cap (50 for threads, 100 otherwise) leaves `completed` false. If a later response fails, coverage reports `upstream_error` with unknown cursor state. A usable response with GraphQL errors or unreadable entries reports `upstream_partial`. Its `has_remaining_cursor` is `null` unless a continuation is visible. Without coverage these errors surface as command failures. Access failures and unusable first responses still fail.
 
 ## Usage Examples
 

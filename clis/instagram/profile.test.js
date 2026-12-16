@@ -62,3 +62,26 @@ describe('instagram profile via the web client', () => {
         expect(f.page.evaluate).toHaveBeenCalledTimes(2);
     });
 });
+
+it.each([['{"errors":[{"message":"private"}]}', 'COMMAND_EXEC'], ['not json', 'COMMAND_EXEC'],
+    ['{"errors":[{"message":"login_required"}]}', 'AUTH_REQUIRED']])('checks trailing response records (%#)', async (tail, code) => {
+    const f = fixture({ text: JSON.stringify(response.json) + '\n' + tail });
+    await expect(f.run()).rejects.toMatchObject({ code });
+});
+
+it('does not repeat route changes or expose transport details on interruption', async () => {
+    const f = fixture(response);
+    f.page.evaluateOnce = async () => { throw Object.assign(new Error('private'), { code: 'command_result_unknown' }); };
+    const error = await f.run().catch(e => e);
+    expect(error).toMatchObject({ code: 'command_result_unknown' });
+    expect(error.message).not.toContain('private');
+    expect(f.page.evaluate).not.toHaveBeenCalled();
+});
+
+it('allows pretty printing and an extensions trailer but rejects a second data set', async () => {
+    const data = JSON.stringify(response.json);
+    for (const text of [JSON.stringify(response.json, null, 2), data + '\n{"extensions":{"is_final":true}}\n']) {
+        await expect(fixture({ text }).run()).resolves.toMatchObject([{ username: 'Fixture' }]);
+    }
+    await expect(fixture({ text: data + '\n' + data }).run()).rejects.toMatchObject({ code: 'COMMAND_EXEC' });
+});

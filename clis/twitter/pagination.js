@@ -29,7 +29,7 @@ export function timelineEntries(instructions, seen, extract, { skipPinned = fals
         if (kind) {
             if (CONTINUATION.test(kind)) {
                 const value = item?.value ?? content?.value;
-                if (typeof value !== 'string' || !value) partial = true;
+                if (typeof value !== 'string' || !value.trim()) partial = true;
                 else {
                     if (nextCursor && nextCursor !== value) otherCursors = true;
                     if (!nextCursor || /^bottom$/i.test(kind)) nextCursor = value;
@@ -38,15 +38,26 @@ export function timelineEntries(instructions, seen, extract, { skipPinned = fals
             return;
         }
         if (item?.promotedMetadata) return;
-        const result = item?.tweet_results?.result;
-        if (result) {
-            const tweet = extract(result, seen);
-            if (tweet) tweets.push(tweet);
-            else if (!(result.tweet || result).rest_id) partial = true;
-        } else if (/^tweet-/.test(entry?.entryId) || item?.tweet_results || !content) {
-            partial = true;
+        if (Array.isArray(content?.items)) {
+            content.items.forEach(visit);
+            return;
         }
-        if (Array.isArray(content?.items)) content.items.forEach(visit);
+        const result = item?.tweet_results?.result;
+        if (!result) {
+            // Suggestions are legitimate non-post rows. Missing or unreadable
+            // post containers do not establish that a feed has ended.
+            const type = item?.itemType ?? item?.__typename;
+            if (type !== 'TimelineUser' || item?.tweet_results || /^tweet-/.test(entry?.entryId)) partial = true;
+            return;
+        }
+        const post = result.tweet ?? result;
+        if (typeof post.rest_id !== 'string' || !/^\d+$/.test(post.rest_id) ||
+            (post.__typename && post.__typename !== 'Tweet') || !post.legacy) {
+            partial = true;
+            return;
+        }
+        const tweet = extract(result, seen);
+        if (tweet) tweets.push(tweet);
     }
     for (const instruction of instructions) {
         if (skipPinned && instruction?.type === 'TimelinePinEntry') continue;
@@ -76,10 +87,11 @@ export async function paginateTimeline(args, {
         pages++;
         const page = parse(data, seen);
         const failed = data?.error || page.malformed;
-        const partial = data?.errors?.length || page.partial;
+        const partial = page.partial || (data?.errors != null && (!Array.isArray(data.errors) || data.errors.length > 0));
         if (!failed) rows.push(...page.tweets);
         otherCursors ||= page.otherCursors;
         remaining = failed ? null : Boolean(page.nextCursor || otherCursors);
+        if (partial && !remaining) remaining = null;
         if (failed || partial) {
             if (!args.coverage || !rows.length) {
                 const message = /^\d{3}$/.test(data?.error)
