@@ -95,6 +95,20 @@ describe('reddit listing failures', () => {
     expect(page.evaluate).not.toHaveBeenCalled();
   });
 
+  it.each(['hot', 'frontpage', 'popular'])('reddit/%s rejects mismatched post links', async name => {
+    const data = { ...post, permalink: '/r/pics/comments/different/' };
+    const fetch = vi.fn().mockResolvedValue(response({ data: { children: [{ data }] } }));
+    await expect(getRegistry().get(`reddit/${name}`).func(runtimePage(fetch), {}))
+      .rejects.toBeInstanceOf(CommandExecutionError);
+  });
+
+  it('does not publish invalid JSON or transport diagnostics in ranked feed errors', async () => {
+    for (const fetch of [vi.fn().mockResolvedValue(response('diagnostic-only')), vi.fn().mockRejectedValue(new Error('diagnostic-only'))]) {
+      await expect(getRegistry().get('reddit/popular').func(runtimePage(fetch), {}))
+        .rejects.toMatchObject({ code: 'COMMAND_EXEC', message: expect.not.stringContaining('diagnostic-only') });
+    }
+  });
+
   it('rejects a malformed listing child before mapping rows', async () => {
     const fetch = vi.fn().mockResolvedValue(response({ data: { children: [null] } }));
     await expect(getRegistry().get('reddit/hot').func(runtimePage(fetch), {}))

@@ -1,5 +1,5 @@
 import { cli } from '@jackwener/opencli/registry';
-import { extractRedditMedia, fetchRankedFeed } from './api.js';
+import { fetchRankedFeed } from './api.js';
 cli({
     site: 'reddit',
     name: 'hot',
@@ -19,17 +19,9 @@ cli({
     func: async (page, kwargs) => {
         const sub = String(kwargs.subreddit ?? '').trim();
         const path = sub ? '/r/' + encodeURIComponent(sub) + '/hot.json' : '/hot.json';
-        const children = await fetchRankedFeed(page, 'hot', path, kwargs.limit ?? 20);
-        return children.map((c, index) => ({
-            rank: index + 1,
-            title: c.data.title,
-            subreddit: c.data.subreddit_name_prefixed,
-            score: c.data.score,
-            comments: c.data.num_comments,
-            postId: c.data.id,
-            author: c.data.author,
-            url: 'https://www.reddit.com' + c.data.permalink,
-            ...extractRedditMedia(c.data),
+        const posts = await fetchRankedFeed(page, 'hot', path, kwargs.limit ?? 20);
+        return posts.map(({ id, created_utc, selftext, ...post }, i) => ({
+            rank: i + 1, ...post, postId: id,
         }));
     },
 });
