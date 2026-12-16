@@ -1,4 +1,5 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { clearAllHooks, onBeforeExecute, onAfterExecute, type HookContext } from './hooks.js';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -9,13 +10,34 @@ import { BrowserCommandError } from './browser/daemon-client.js';
 import type { IPage } from './types.js';
 import { TargetError } from './browser/target-errors.js';
 import { PKG_VERSION } from './version.js';
-import { classifyAdapter } from './help.js';
+import { getSessionLeaseKey } from './session-lease.js';
+
+// Commands consult both the environment and the current user's profile on disk.
+// Isolate the whole CLI surface, including commands that set a different HOME.
+beforeEach(() => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-cli-'));
+  vi.stubEnv('HOME', home);
+  vi.stubEnv('USERPROFILE', home);
+  vi.stubEnv('OPENCLI_CONFIG_DIR', undefined);
+  const cache = path.join(home, 'cache');
+  fs.mkdirSync(cache);
+  vi.stubEnv('OPENCLI_CACHE_DIR', cache);
+  vi.stubEnv('OPENCLI_PROFILE', undefined);
+  vi.stubEnv('OPENCLI_CDP_ENDPOINT', undefined);
+  vi.stubEnv('OPENCLI_WINDOW', undefined);
+  return () => {
+    vi.unstubAllEnvs();
+    fs.rmSync(home, { recursive: true, force: true });
+  };
+});
 
 const {
   mockBrowserConnect,
   mockBrowserClose,
   mockBindTab,
   mockSendCommand,
+  mockFetchDaemonStatus,
+  actualFetchDaemonStatus,
   mockExecFileSync,
   browserState,
 } = vi.hoisted(() => ({
@@ -23,6 +45,8 @@ const {
   mockBrowserClose: vi.fn(),
   mockBindTab: vi.fn(),
   mockSendCommand: vi.fn(),
+  mockFetchDaemonStatus: vi.fn(),
+  actualFetchDaemonStatus: { fn: null as null | ((...args: any[]) => Promise<any>) },
   mockExecFileSync: vi.fn(),
   browserState: { page: null as IPage | null },
 }));
@@ -46,6 +70,16 @@ vi.mock('./browser/daemon-client.js', async () => {
   };
 });
 
+vi.mock('./browser/daemon-transport.js', async () => {
+  const actual = await vi.importActual<typeof import('./browser/daemon-transport.js')>('./browser/daemon-transport.js');
+  actualFetchDaemonStatus.fn = actual.fetchDaemonStatus;
+  mockFetchDaemonStatus.mockImplementation(actual.fetchDaemonStatus);
+  return {
+    ...actual,
+    fetchDaemonStatus: mockFetchDaemonStatus,
+  };
+});
+
 vi.mock('node:child_process', async () => {
   const actual = await vi.importActual<typeof import('node:child_process')>('node:child_process');
   return {
@@ -54,7 +88,7 @@ vi.mock('node:child_process', async () => {
   };
 });
 
-import { createProgram, findPackageRoot, normalizeVerifyRows, renderVerifyPreview, resolveBrowserVerifyInvocation, resolveSitemapAvailabilityForUrl, selectFreshByTimestamp } from './cli.js';
+import { createProgram, findPackageRoot, normalizeVerifyRows, resolveBrowserVerifyInvocation, selectFreshByTimestamp } from './cli.js';
 
 describe('createProgram root help descriptions', () => {
   function descriptionFor(program: ReturnType<typeof createProgram>, name: string): string | undefined {
@@ -66,14 +100,14 @@ describe('createProgram root help descriptions', () => {
 
     expect(descriptionFor(program, 'browser')).toContain('open');
     expect(descriptionFor(program, 'browser')).toContain('type');
-    expect(descriptionFor(program, 'browser')).toContain('verify');
+    expect(descriptionFor(program, 'browser')).not.toContain('verify');
     expect(descriptionFor(program, 'browser')).not.toContain('Browser control');
     expect(descriptionFor(program, 'auth')).toBe('refresh, status');
     expect(descriptionFor(program, 'plugin')).toBe('create, install, list, uninstall, update');
-    expect(descriptionFor(program, 'adapter')).toBe('eject, reset, status');
+    expect(descriptionFor(program, 'adapter')).toBe('check, eject, init, reset, status, test');
     expect(descriptionFor(program, 'profile')).toBe('list, rename, use');
     expect(descriptionFor(program, 'daemon')).toBe('restart, status, stop');
-    expect(descriptionFor(program, 'external')).toBe('install, list, register');
+    expect(descriptionFor(program, 'external')).toBeUndefined();
   });
 
   it('renders auth namespace structured help', () => {
@@ -112,7 +146,7 @@ describe('createProgram root help descriptions', () => {
   it('keeps leaf command descriptions unchanged', () => {
     const program = createProgram('', '');
 
-    expect(descriptionFor(program, 'list')).toBe('List all available CLI commands');
+    expect(descriptionFor(program, 'list')).toBe('Find available capabilities; inspect a command with --help -f json');
     expect(descriptionFor(program, 'doctor')).toBe('Diagnose opencli browser bridge connectivity');
   });
 
@@ -143,112 +177,10 @@ describe('createProgram root help descriptions', () => {
 
       expect(help).toContain('Site adapters (2):');
       expect(help).toContain('bilibili, youtube');
-      expect(help).toContain("opencli <site> --help -f yaml");
+      expect(help).toContain("opencli <site> --help -f json");
       expect(help).not.toMatch(/\n  bilibili\s+hot/);
       expect(help).not.toMatch(/\n  youtube\s+search/);
     } finally {
-      registry.clear();
-      for (const [key, value] of snapshot) registry.set(key, value);
-    }
-  });
-
-  it('groups adapters into App / Site buckets by domain field', () => {
-    const registry = getRegistry();
-    const snapshot = new Map(registry);
-    registry.clear();
-    try {
-      cli({
-        site: 'bilibili',
-        name: 'hot',
-        access: 'read',
-        description: 'Bilibili hot videos',
-        domain: 'www.bilibili.com',
-        strategy: Strategy.PUBLIC,
-        browser: false,
-      });
-      cli({
-        site: 'chatwise',
-        name: 'ask',
-        access: 'write',
-        description: 'Ask Chatwise desktop app',
-        domain: 'localhost',
-        strategy: Strategy.UI,
-        browser: true,
-      });
-
-      const program = createProgram('', '');
-      const help = program.helpInformation();
-
-      // Two separate sections, each with own count
-      expect(help).toContain('App adapters (1):');
-      expect(help).toMatch(/App adapters \(1\):\n {2}chatwise/);
-      expect(help).toContain('Site adapters (1):');
-      expect(help).toMatch(/Site adapters \(1\):\n {2}bilibili/);
-
-      // App adapters appear before Site adapters (External CLIs are absent here)
-      expect(help.indexOf('App adapters')).toBeLessThan(help.indexOf('Site adapters'));
-    } finally {
-      registry.clear();
-      for (const [key, value] of snapshot) registry.set(key, value);
-    }
-  });
-
-  it('classifies local IP domains as app adapters', () => {
-    expect(classifyAdapter('localhost')).toBe('app');
-    expect(classifyAdapter('127.0.0.1')).toBe('app');
-    expect(classifyAdapter('::1')).toBe('app');
-    expect(classifyAdapter('www.bilibili.com')).toBe('site');
-  });
-
-  it('splits list table output into App and Site sections without changing per-site rows', async () => {
-    const registry = getRegistry();
-    const snapshot = new Map(registry);
-    const stdoutSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
-    const restoreStdoutSpy = () => stdoutSpy.mockImplementation(() => {});
-    registry.clear();
-    try {
-      cli({
-        site: 'antigravity',
-        name: 'history',
-        access: 'read',
-        description: 'Read Antigravity history',
-        domain: '127.0.0.1',
-        strategy: Strategy.UI,
-        browser: true,
-      });
-      cli({
-        site: 'chatwise',
-        name: 'ask',
-        access: 'write',
-        description: 'Ask Chatwise desktop app',
-        domain: 'localhost',
-        strategy: Strategy.UI,
-        browser: true,
-      });
-      cli({
-        site: 'bilibili',
-        name: 'hot',
-        access: 'read',
-        description: 'Bilibili hot videos',
-        domain: 'www.bilibili.com',
-        strategy: Strategy.PUBLIC,
-        browser: false,
-      });
-
-      const program = createProgram('', '');
-      await program.parseAsync(['node', 'opencli', 'list']);
-      const output = stdoutSpy.mock.calls.flat().join('\n');
-
-      expect(output).toContain('App adapters');
-      expect(output).toContain('Site adapters');
-      expect(output.indexOf('App adapters')).toBeLessThan(output.indexOf('Site adapters'));
-      expect(output).toMatch(/App adapters[\s\S]*antigravity[\s\S]*history \[ui\] — Read Antigravity history/);
-      expect(output).toMatch(/App adapters[\s\S]*chatwise[\s\S]*ask \[ui\] — Ask Chatwise desktop app/);
-      expect(output).toMatch(/Site adapters[\s\S]*bilibili[\s\S]*hot \[public\] — Bilibili hot videos/);
-      expect(output).toContain('3 built-in commands across 2 apps + 1 sites,');
-    } finally {
-      restoreStdoutSpy();
-      stdoutSpy.mockClear();
       registry.clear();
       for (const [key, value] of snapshot) registry.set(key, value);
     }
@@ -272,28 +204,30 @@ describe('createProgram root help descriptions', () => {
         columns: ['title', 'url'],
       });
 
-      const tableProgram = createProgram('', '');
-      await tableProgram.parseAsync(['node', 'opencli', 'list']);
-      const tableOutput = stdoutSpy.mock.calls.flat().join('\n');
-      expect(tableOutput).not.toContain('App adapters');
-      expect(tableOutput).toContain('Site adapters');
-      expect(tableOutput).toContain('1 built-in commands across 0 apps + 1 sites,');
-
+      const program = createProgram('', '');
+      await program.parseAsync(['node', 'opencli', 'list', '--limit', '2']);
+      const first = JSON.parse(stdoutSpy.mock.calls.flat().join('\n'));
+      expect(first.ok).toBe(true);
+      expect(first.data.commands).toHaveLength(2);
+      expect(first.data.nextOffset).toBe(2);
+      expect(first.data.total).toBeGreaterThan(2);
       stdoutSpy.mockClear();
-      const jsonProgram = createProgram('', '');
-      await jsonProgram.parseAsync(['node', 'opencli', 'list', '-f', 'json']);
-      const jsonOutput = stdoutSpy.mock.calls.flat().join('\n');
-      const rows = JSON.parse(jsonOutput);
-      expect(rows).toMatchObject([
-        {
-          site: 'bilibili',
-          name: 'hot',
-          domain: 'www.bilibili.com',
-          columns: ['title', 'url'],
-        },
-      ]);
-      expect(rows[0]).not.toHaveProperty('adapterKind');
-      expect(rows[0]).not.toHaveProperty('section');
+      const stderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+      try {
+        await createProgram('', '').parseAsync(['node', 'opencli', 'list', '--limit', '2', '-f', 'yaml']);
+        expect(stderrSpy.mock.calls.flat().join('')).toContain(`Showing 1-2 of ${first.data.total} commands; rerun with --offset 2 for more.`);
+        stderrSpy.mockClear();
+        await createProgram('', '').parseAsync(['node', 'opencli', 'list', 'hot', '--site', 'bilibili', '-f', 'yaml']);
+        expect(stderrSpy).not.toHaveBeenCalled();
+      } finally {
+        stderrSpy.mockRestore();
+      }
+      stdoutSpy.mockClear();
+      await createProgram('', '').parseAsync(['node', 'opencli', 'list', 'hot', '--site', 'bilibili']);
+      const result = JSON.parse(stdoutSpy.mock.calls.flat().join('\n'));
+      expect(result).toEqual({ ok: true, data: { total: 1, commands: [
+        { command: 'bilibili hot', description: 'Bilibili hot videos', access: 'read' },
+      ] } });
     } finally {
       restoreStdoutSpy();
       stdoutSpy.mockClear();
@@ -302,7 +236,7 @@ describe('createProgram root help descriptions', () => {
     }
   });
 
-  it('exposes external_clis / app_adapters / site_adapters in structured help', () => {
+  it('exposes only site_adapters in structured help', () => {
     const registry = getRegistry();
     const snapshot = new Map(registry);
     const argv = process.argv;
@@ -317,31 +251,18 @@ describe('createProgram root help descriptions', () => {
         strategy: Strategy.PUBLIC,
         browser: false,
       });
-      cli({
-        site: 'chatwise',
-        name: 'ask',
-        access: 'write',
-        description: 'Ask Chatwise desktop app',
-        domain: 'localhost',
-        strategy: Strategy.UI,
-        browser: true,
-      });
 
       const program = createProgram('', '');
       process.argv = ['node', 'opencli', '--help', '-f', 'yaml'];
       const data = yaml.load(program.helpInformation()) as any;
 
-      expect(data.app_adapters.count).toBe(1);
-      expect(data.app_adapters.apps).toEqual(['chatwise']);
+      expect(data).not.toHaveProperty('app_adapters');
       expect(data.site_adapters.count).toBe(1);
       expect(data.site_adapters.sites).toEqual(['bilibili']);
-      expect(data.external_clis.count).toBeGreaterThanOrEqual(0);
-      expect(Array.isArray(data.external_clis.clis)).toBe(true);
-      expect(Array.isArray(data.external_clis.display)).toBe(true);
+      expect(data).not.toHaveProperty('external_clis');
       // Adapters must NOT leak into the core commands list
       const commandNames = data.commands.map((cmd: any) => cmd.name);
       expect(commandNames).not.toContain('bilibili');
-      expect(commandNames).not.toContain('chatwise');
     } finally {
       process.argv = argv;
       registry.clear();
@@ -409,7 +330,7 @@ describe('createProgram root help descriptions', () => {
           access: 'read',
           description: 'Bilibili hot videos',
           browser: false,
-          example: 'opencli bilibili hot -f yaml',
+          example: 'opencli bilibili hot',
           command_options: [{ name: 'limit', type: 'int', default: 20 }],
           columns: ['title', 'url'],
         },
@@ -522,12 +443,12 @@ describe('createProgram root help descriptions', () => {
 
       expect(data.namespace).toBe('browser');
       expect(data.command).toBe('opencli browser');
-      expect(data.description).toBe('Browser control — navigate, click, type, extract, wait (no LLM needed)');
+      expect(data.description).toBe('Inspect pages, interact with elements, and manage Chrome resources');
       expect(data.command_count).toBeGreaterThan(20);
       // `--session` is now a hidden internal option; user-facing surface is the
       // <session> positional declared via `.usage()`. Structured help drops
       // hidden options, so namespace_options shouldn't expose it.
-      expect(data.namespace_options).not.toEqual(expect.arrayContaining([
+      expect(data.namespace_options).toEqual(expect.arrayContaining([
         expect.objectContaining({ name: 'session' }),
       ]));
       expect(data.namespace_options).toEqual(expect.arrayContaining([
@@ -537,7 +458,7 @@ describe('createProgram root help descriptions', () => {
           takes_value: 'required',
         }),
       ]));
-      expect(data.usage).toBe('opencli browser <session> <command> [options]');
+      expect(data.usage).toBe('opencli browser <command> [args] [options]');
       expect(data.global_options).toEqual(expect.arrayContaining([
         expect.objectContaining({
           name: 'version',
@@ -555,27 +476,28 @@ describe('createProgram root help descriptions', () => {
       // agents construct the correct full invocation. `name` is the leaf
       // identifier (placeholder positionals are stripped).
       expect(click).toMatchObject({
-        command: 'opencli browser <session> click',
-        usage: 'opencli browser <session> click [target] [options]',
+        command: 'opencli browser click',
+        usage: 'opencli browser click [target] [options]',
         positionals: [{ name: 'target' }],
       });
-      expect(click.command_options.map((option: any) => option.name)).toEqual(['role', 'name', 'label', 'text', 'testid', 'nth', 'tab']);
+      expect(click.command_options.map((option: any) => option.name)).toEqual(['role', 'name', 'label', 'text', 'testid', 'nth', 'tab', 'session', 'window', 'profile']);
 
       const tabList = data.commands.find((cmd: any) => cmd.name === 'tab list');
       expect(tabList).toMatchObject({
-        command: 'opencli browser <session> tab list',
-        usage: 'opencli browser <session> tab list [options]',
-        command_options: [],
+        command: 'opencli browser tab list',
+        usage: 'opencli browser tab list [options]',
+        command_options: expect.any(Array),
       });
 
       const getText = data.commands.find((cmd: any) => cmd.name === 'get text');
       expect(getText).toMatchObject({
-        command: 'opencli browser <session> get text',
+        command: 'opencli browser get text',
         positionals: [{ name: 'target' }],
+        command_options: expect.arrayContaining([expect.objectContaining({ name: 'raw', flags: '--raw' })]),
       });
       expect(data.structured_help).toMatchObject({
         formats: ['yaml', 'json'],
-        usage: 'opencli browser --help -f yaml',
+        usage: 'opencli browser --help -f json',
       });
     } finally {
       process.argv = argv;
@@ -596,8 +518,8 @@ describe('createProgram root help descriptions', () => {
       expect(data).toMatchObject({
         namespace: 'browser',
         group: 'tab',
-        command: 'opencli browser <session> tab',
-        usage: 'opencli browser <session> tab <command> [args] [options]',
+        command: 'opencli browser tab',
+        usage: 'opencli browser tab <command> [args] [options]',
         command_count: 4,
       });
       expect(data.commands.map((cmd: any) => cmd.name)).toEqual([
@@ -607,15 +529,15 @@ describe('createProgram root help descriptions', () => {
         'tab select',
       ]);
       expect(data.commands.find((cmd: any) => cmd.name === 'tab close')).toMatchObject({
-        command: 'opencli browser <session> tab close',
-        usage: 'opencli browser <session> tab close [targetId] [options]',
+        command: 'opencli browser tab close',
+        usage: 'opencli browser tab close [targetId] [options]',
         positionals: [{ name: 'targetId', help: 'Target tab/page identity returned by "browser open", "browser tab new", or "browser tab list"' }],
       });
       // session is now a hidden internal option (consumed from the <session> positional).
       // namespace_options should only list user-facing options.
-      expect(data.namespace_options.map((option: any) => option.name)).toEqual(['window']);
+      expect(data.namespace_options.map((option: any) => option.name)).toEqual(['session', 'window']);
       expect(data.structured_help).toMatchObject({
-        usage: 'opencli browser <session> tab --help -f yaml',
+        usage: 'opencli browser tab --help -f json',
       });
     } finally {
       process.argv = argv;
@@ -636,16 +558,16 @@ describe('createProgram root help descriptions', () => {
       expect(data).toMatchObject({
         namespace: 'browser',
         name: 'click',
-        command: 'opencli browser <session> click',
-        usage: 'opencli browser <session> click [target] [options]',
+        command: 'opencli browser click',
+        usage: 'opencli browser click [target] [options]',
         positionals: [{ name: 'target' }],
         structured_help: {
-          usage: 'opencli browser <session> click --help -f yaml',
+          usage: 'opencli browser click --help -f json',
         },
       });
-      expect(data.command_options.map((option: any) => option.name)).toEqual(['role', 'name', 'label', 'text', 'testid', 'nth', 'tab']);
+      expect(data.command_options.map((option: any) => option.name)).toEqual(['role', 'name', 'label', 'text', 'testid', 'nth', 'tab', 'session', 'window', 'profile']);
       // session is hidden; only `window` surfaces as a namespace option.
-      expect(data.namespace_options.map((option: any) => option.name)).toEqual(['window']);
+      expect(data.namespace_options.map((option: any) => option.name)).toEqual(['session', 'window']);
       expect(data.global_options.map((option: any) => option.name)).toContain('profile');
     } finally {
       process.argv = argv;
@@ -669,7 +591,7 @@ describe('createProgram root help descriptions', () => {
         description: 'Manage the opencli daemon',
         command_count: 3,
         namespace_options: [],
-        structured_help: { usage: 'opencli daemon --help -f yaml' },
+        structured_help: { usage: 'opencli daemon --help -f json' },
       });
       expect(data.commands.map((cmd: any) => cmd.name)).toEqual(['restart', 'status', 'stop']);
       expect(data.global_options.map((option: any) => option.name)).toEqual(expect.arrayContaining(['version', 'profile']));
@@ -691,7 +613,7 @@ describe('createProgram root help descriptions', () => {
       expect(data).toMatchObject({
         namespace: 'plugin',
         command: 'opencli plugin',
-        description: 'Manage opencli plugins',
+        description: 'Manage OpenCLI plugins',
         namespace_options: [],
       });
       expect(data.commands.map((cmd: any) => cmd.name)).toEqual(['create', 'install', 'list', 'uninstall', 'update']);
@@ -719,7 +641,7 @@ describe('createProgram root help descriptions', () => {
       // applyRootSubcommandSummaries() rewrites .description() to a child-name listing;
       // structured help must surface the original product description via the snapshot.
       expect(data.description).toBe('Manage CLI adapters');
-      expect(data.commands.map((cmd: any) => cmd.name)).toEqual(['eject', 'reset', 'status']);
+      expect(data.commands.map((cmd: any) => cmd.name)).toEqual(['check', 'eject', 'init', 'reset', 'status', 'test']);
       const reset = data.commands.find((cmd: any) => cmd.name === 'reset');
       expect(reset).toMatchObject({
         usage: 'opencli adapter reset [site] [options]',
@@ -743,7 +665,7 @@ describe('createProgram root help descriptions', () => {
 
       expect(data).toMatchObject({
         namespace: 'profile',
-        description: 'Manage Browser Bridge Chrome profiles',
+        description: 'Manage Chrome profiles',
         command_count: 3,
       });
       expect(data.commands.map((cmd: any) => cmd.name)).toEqual(['list', 'rename', 'use']);
@@ -851,78 +773,10 @@ describe('selectFreshByTimestamp', () => {
   });
 });
 
-describe('resolveSitemapAvailabilityForUrl', () => {
-  function registryFor(site: string, domain: string): Map<string, any> {
-    return new Map([[`${site}:read`, {
-      site,
-      name: 'read',
-      access: 'read',
-      description: 'read',
-      domain,
-      browser: false,
-      args: [],
-    }]]);
-  }
-
-  it('detects local sitemap overlays using adapter registry domain matches', () => {
-    const homeDir = path.join(os.tmpdir(), 'opencli-sitemap-home');
-    const packageRoot = path.join(os.tmpdir(), 'opencli-sitemap-package');
-    const localSitemap = path.join(homeDir, '.opencli', 'sites', 'hackernews', 'sitemap');
-    const exists = new Set([localSitemap]);
-
-    const report = resolveSitemapAvailabilityForUrl('https://news.ycombinator.com/item?id=1', {
-      homeDir,
-      packageRoot,
-      registry: registryFor('hackernews', 'news.ycombinator.com'),
-      fileExists: (candidate) => exists.has(candidate),
-    });
-
-    expect(report).toMatchObject({
-      site: 'hackernews',
-      available: true,
-      source: 'local',
-      paths: { local: localSitemap },
-    });
-    expect(report?.hint).toContain('opencli-browser-sitemap');
-  });
-
-  it('reports global+local when both sitemap layers exist', () => {
-    const homeDir = path.join(os.tmpdir(), 'opencli-sitemap-home');
-    const packageRoot = path.join(os.tmpdir(), 'opencli-sitemap-package');
-    const localSitemap = path.join(homeDir, '.opencli', 'sites', 'twitter', 'sitemap.md');
-    const globalSitemap = path.join(packageRoot, 'sitemaps', 'twitter');
-    const exists = new Set([localSitemap, globalSitemap]);
-
-    const report = resolveSitemapAvailabilityForUrl('https://x.com/opencli', {
-      homeDir,
-      packageRoot,
-      registry: registryFor('twitter', 'x.com'),
-      fileExists: (candidate) => exists.has(candidate),
-    });
-
-    expect(report).toMatchObject({
-      site: 'twitter',
-      source: 'local+global',
-      paths: { local: localSitemap, global: globalSitemap },
-    });
-  });
-
-  it('returns null when no sitemap layer exists', () => {
-    const report = resolveSitemapAvailabilityForUrl('https://example.com/', {
-      homeDir: path.join(os.tmpdir(), 'opencli-sitemap-home'),
-      packageRoot: path.join(os.tmpdir(), 'opencli-sitemap-package'),
-      registry: new Map(),
-      fileExists: () => false,
-    });
-
-    expect(report).toBeNull();
-  });
-});
-
-describe('browser verify', () => {
+describe('adapter test', () => {
   beforeEach(() => {
     process.exitCode = undefined;
-    mockExecFileSync.mockReset().mockReturnValue('[]');
+    mockExecFileSync.mockReset().mockReturnValue('{"ok":true,"data":[]}');
   });
 
   it('passes --trace through to the adapter subprocess', async () => {
@@ -938,11 +792,11 @@ describe('browser verify', () => {
       fs.writeFileSync(path.join(adapterDir, 'top.js'), 'export default {};\n', 'utf-8');
 
       const program = createProgram('', '');
-      await program.parseAsync(['node', 'opencli', 'browser', '--session', 'test', 'verify', 'hn/top', '--no-fixture', '--trace', 'retain-on-failure']);
+      await program.parseAsync(['node', 'opencli', 'adapter', 'test', 'hn/top', '--no-fixture', '--trace', 'retain-on-failure']);
 
       expect(mockExecFileSync).toHaveBeenCalledTimes(1);
       const [, execArgs] = mockExecFileSync.mock.calls[0] as [string, string[]];
-      expect(execArgs.slice(-6)).toEqual(['hn', 'top', '--trace', 'retain-on-failure', '--format', 'json']);
+      expect(execArgs.slice(-6)).toEqual(['hn', 'top', '--format', 'json', '--trace', 'retain-on-failure']);
     } finally {
       if (originalHome === undefined) delete process.env.HOME;
       else process.env.HOME = originalHome;
@@ -952,7 +806,7 @@ describe('browser verify', () => {
     }
   });
 
-  it('uses --seed-args when no fixture args exist', async () => {
+  it('uses --args when no fixture args exist', async () => {
     const originalHome = process.env.HOME;
     const originalUserProfile = process.env.USERPROFILE;
     const fakeHome = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-browser-verify-seed-'));
@@ -965,7 +819,7 @@ describe('browser verify', () => {
       fs.writeFileSync(path.join(adapterDir, 'top.js'), 'export default {};\n', 'utf-8');
 
       const program = createProgram('', '');
-      await program.parseAsync(['node', 'opencli', 'browser', '--session', 'test', 'verify', 'hn/top', '--no-fixture', '--seed-args', 'opencli-verify']);
+      await program.parseAsync(['node', 'opencli', 'adapter', 'test', 'hn/top', '--no-fixture', '--args', 'opencli-verify']);
 
       expect(mockExecFileSync).toHaveBeenCalledTimes(1);
       const [, execArgs] = mockExecFileSync.mock.calls[0] as [string, string[]];
@@ -979,13 +833,13 @@ describe('browser verify', () => {
     }
   });
 
-  it('writes --seed-args into a starter fixture', async () => {
+  it('writes --args into a starter fixture', async () => {
     const originalHome = process.env.HOME;
     const originalUserProfile = process.env.USERPROFILE;
     const fakeHome = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-browser-verify-write-seed-'));
     process.env.HOME = fakeHome;
     process.env.USERPROFILE = fakeHome;
-    mockExecFileSync.mockReturnValue(JSON.stringify([{ title: 'ok' }]));
+    mockExecFileSync.mockReturnValue(JSON.stringify({ok:true,data:[{title:'ok'}]}));
 
     try {
       const adapterDir = path.join(fakeHome, '.opencli', 'clis', 'hn');
@@ -993,7 +847,7 @@ describe('browser verify', () => {
       fs.writeFileSync(path.join(adapterDir, 'top.js'), 'export default {};\n', 'utf-8');
 
       const program = createProgram('', '');
-      await program.parseAsync(['node', 'opencli', 'browser', '--session', 'test', 'verify', 'hn/top', '--write-fixture', '--seed-args', 'opencli-verify']);
+      await program.parseAsync(['node', 'opencli', 'adapter', 'test', 'hn/top', '--write-fixture', '--args', 'opencli-verify']);
 
       const fixtureFile = path.join(fakeHome, '.opencli', 'sites', 'hn', 'verify', 'top.json');
       const fixture = JSON.parse(fs.readFileSync(fixtureFile, 'utf-8'));
@@ -1008,13 +862,13 @@ describe('browser verify', () => {
     }
   });
 
-  it('fails before fixture handling when output row shape is not agent-native', async () => {
+  it('accepts nested business data without imposing a row-shape workflow', async () => {
     const originalHome = process.env.HOME;
     const originalUserProfile = process.env.USERPROFILE;
     const fakeHome = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-browser-verify-shape-'));
     process.env.HOME = fakeHome;
     process.env.USERPROFILE = fakeHome;
-    mockExecFileSync.mockReturnValue(JSON.stringify([{ title: 'ok', author: { user_id: 'u1' } }]));
+    mockExecFileSync.mockReturnValue(JSON.stringify({ok:true,data:[{title:'ok',author:{user_id:'u1'}}]}));
     const consoleLogSpy = vi.mocked(console.log);
     consoleLogSpy.mockClear();
 
@@ -1024,12 +878,11 @@ describe('browser verify', () => {
       fs.writeFileSync(path.join(adapterDir, 'top.js'), 'export default {};\n', 'utf-8');
 
       const program = createProgram('', '');
-      await program.parseAsync(['node', 'opencli', 'browser', '--session', 'test', 'verify', 'hn/top', '--no-fixture']);
+      await program.parseAsync(['node', 'opencli', 'adapter', 'test', 'hn/top', '--no-fixture']);
 
-      expect(process.exitCode).toBe(1);
+      expect(process.exitCode).toBeUndefined();
       const output = consoleLogSpy.mock.calls.map((args) => args.join(' ')).join('\n');
-      expect(output).toContain('Adapter output violates row shape conventions');
-      expect(output).toContain('author.user_id');
+      expect(JSON.parse(output).data.result[0].author.user_id).toBe('u1');
     } finally {
       consoleLogSpy.mockClear();
       if (originalHome === undefined) delete process.env.HOME;
@@ -1097,6 +950,104 @@ describe('adapter eject', () => {
   });
 });
 
+describe('adapter status and reset with linked site directories', () => {
+  beforeEach(() => {
+    process.exitCode = undefined;
+  });
+
+  it('lists junction/symlink user sites in adapter status and resets them without deleting target files', async () => {
+    const originalHome = process.env.HOME;
+    const originalUserProfile = process.env.USERPROFILE;
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-adapter-link-'));
+    const fakeHome = path.join(tempRoot, 'home');
+    const builtinClis = path.join(tempRoot, 'builtin-clis');
+    const userClis = path.join(fakeHome, '.opencli', 'clis');
+    const externalCustom = path.join(tempRoot, 'external', 'demo');
+    const externalOverride = path.join(tempRoot, 'external', 'twitter');
+    const dirLinkType: fs.symlink.Type = process.platform === 'win32' ? 'junction' : 'dir';
+    const stdoutSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    process.env.HOME = fakeHome;
+    process.env.USERPROFILE = fakeHome;
+
+    try {
+      fs.mkdirSync(path.join(builtinClis, 'twitter'), { recursive: true });
+      fs.writeFileSync(path.join(builtinClis, 'twitter', 'search.js'), 'export const builtin = 1;\n', 'utf-8');
+      fs.mkdirSync(userClis, { recursive: true });
+      fs.writeFileSync(path.join(userClis, 'notes.txt'), 'keep regular file\n', 'utf-8');
+      fs.mkdirSync(externalCustom, { recursive: true });
+      fs.mkdirSync(externalOverride, { recursive: true });
+      fs.writeFileSync(path.join(externalCustom, 'hello.js'), 'export const keep = 1;\n', 'utf-8');
+      fs.writeFileSync(path.join(externalOverride, 'search.js'), 'export const keep = 2;\n', 'utf-8');
+
+      fs.symlinkSync(externalCustom, path.join(userClis, 'demo'), dirLinkType);
+      fs.symlinkSync(externalOverride, path.join(userClis, 'twitter'), dirLinkType);
+      fs.symlinkSync(path.join(tempRoot, 'missing-target'), path.join(userClis, 'broken'), dirLinkType);
+
+      stdoutSpy.mockClear();
+      await createProgram(builtinClis, userClis).parseAsync(['node', 'opencli', 'adapter', 'status']);
+      const statusOut = JSON.parse(stdoutSpy.mock.calls.flat().join('\n'));
+      expect(process.exitCode).toBeUndefined();
+      expect(statusOut).toEqual({
+        ok: true,
+        data: {
+          overrides: [
+            { site: 'demo', kind: 'custom' },
+            { site: 'twitter', kind: 'override' },
+          ],
+          builtinSites: 1,
+        },
+      });
+
+      // Eject refuses to overwrite an existing junction override.
+      stdoutSpy.mockClear();
+      await createProgram(builtinClis, userClis).parseAsync(['node', 'opencli', 'adapter', 'eject', 'twitter']);
+      const ejectOut = JSON.parse(stdoutSpy.mock.calls.flat().join('\n'));
+      expect(ejectOut.ok).toBe(false);
+      expect(process.exitCode).toBe(2);
+      process.exitCode = undefined;
+
+      // reset --all unlinks valid and dangling site links without touching target files or regular files.
+      stdoutSpy.mockClear();
+      await createProgram(builtinClis, userClis).parseAsync(['node', 'opencli', 'adapter', 'reset', '--all']);
+      const resetOut = JSON.parse(stdoutSpy.mock.calls.flat().join('\n'));
+      expect(process.exitCode).toBeUndefined();
+      expect(resetOut).toEqual({
+        ok: true,
+        data: {
+          reset: ['broken', 'demo', 'twitter'],
+        },
+      });
+      expect(fs.lstatSync(path.join(userClis, 'demo'), { throwIfNoEntry: false })).toBeUndefined();
+      expect(fs.lstatSync(path.join(userClis, 'twitter'), { throwIfNoEntry: false })).toBeUndefined();
+      expect(fs.lstatSync(path.join(userClis, 'broken'), { throwIfNoEntry: false })).toBeUndefined();
+      expect(fs.readFileSync(path.join(userClis, 'notes.txt'), 'utf-8')).toBe('keep regular file\n');
+      // Unlinking junctions/symlinks must never delete files in the target directories.
+      expect(fs.readFileSync(path.join(externalCustom, 'hello.js'), 'utf-8')).toBe('export const keep = 1;\n');
+      expect(fs.readFileSync(path.join(externalOverride, 'search.js'), 'utf-8')).toBe('export const keep = 2;\n');
+
+      // Single-site reset also handles dangling/broken junctions without error.
+      fs.symlinkSync(path.join(tempRoot, 'missing-target'), path.join(userClis, 'dangling'), dirLinkType);
+      stdoutSpy.mockClear();
+      await createProgram(builtinClis, userClis).parseAsync(['node', 'opencli', 'adapter', 'reset', 'dangling']);
+      const singleResetOut = JSON.parse(stdoutSpy.mock.calls.flat().join('\n'));
+      expect(process.exitCode).toBeUndefined();
+      expect(singleResetOut).toEqual({
+        ok: true,
+        data: { site: 'dangling', reset: true, official: false },
+      });
+      expect(fs.lstatSync(path.join(userClis, 'dangling'), { throwIfNoEntry: false })).toBeUndefined();
+    } finally {
+      process.exitCode = undefined;
+      stdoutSpy.mockClear();
+      if (originalHome === undefined) delete process.env.HOME;
+      else process.env.HOME = originalHome;
+      if (originalUserProfile === undefined) delete process.env.USERPROFILE;
+      else process.env.USERPROFILE = originalUserProfile;
+      fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+});
+
 describe('profile list', () => {
   const stdoutSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
 
@@ -1126,8 +1077,8 @@ describe('profile list', () => {
     await program.parseAsync(['node', 'opencli', 'profile', 'list']);
 
     const output = stdoutSpy.mock.calls.flat().join('\n');
-    expect(output).toContain('stale');
-    expect(output).toContain('opencli daemon restart');
+    expect(JSON.parse(output).data.daemonStale).toBe(true);
+    expect(JSON.parse(output).data.daemonRunning).toBe(true);
     expect(output).not.toContain('No Browser Bridge profiles connected');
   });
 
@@ -1151,7 +1102,7 @@ describe('profile list', () => {
     await program.parseAsync(['node', 'opencli', 'profile', 'list']);
 
     const output = stdoutSpy.mock.calls.flat().join('\n');
-    expect(output).toContain('No Browser Bridge profiles connected');
+    expect(JSON.parse(output).data.profiles).toEqual([]);
     expect(output).not.toContain('opencli daemon restart');
   });
 });
@@ -1166,12 +1117,10 @@ describe('browser tab targeting commands', () => {
 
   beforeEach(() => {
     process.exitCode = undefined;
-    process.env.OPENCLI_CACHE_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-browser-tab-state-'));
     consoleLogSpy.mockClear();
     stderrSpy.mockClear();
     mockBrowserConnect.mockClear();
     mockBrowserClose.mockReset().mockResolvedValue(undefined);
-    delete process.env.OPENCLI_WINDOW;
     mockBindTab.mockReset().mockResolvedValue({
       session: 'test',
       page: 'tab-2',
@@ -1179,6 +1128,10 @@ describe('browser tab targeting commands', () => {
       title: 'Inbox',
     });
     mockSendCommand.mockReset().mockResolvedValue({ closed: true });
+    mockFetchDaemonStatus.mockReset();
+    if (actualFetchDaemonStatus.fn) {
+      mockFetchDaemonStatus.mockImplementation(actualFetchDaemonStatus.fn);
+    }
 
     browserState.page = {
       goto: vi.fn().mockResolvedValue(undefined),
@@ -1222,7 +1175,9 @@ describe('browser tab targeting commands', () => {
     if (calls.length === 0) throw new Error('Expected at least one console.log call');
     const last = calls[calls.length - 1][0];
     if (typeof last !== 'string') throw new Error(`Expected string arg to console.log, got ${typeof last}`);
-    return JSON.parse(last);
+    const envelope = JSON.parse(last);
+    expect(typeof envelope.ok).toBe('boolean');
+    return envelope.ok ? envelope.data : envelope;
   }
 
   it('binds the current Chrome tab into a browser session', async () => {
@@ -1246,7 +1201,7 @@ describe('browser tab targeting commands', () => {
     await program.parseAsync(['node', 'opencli', 'browser', 'state']);
 
     expect(mockBrowserConnect).not.toHaveBeenCalled();
-    expect(stderrSpy.mock.calls.flat().join('')).toContain('<session> is a required positional argument');
+    expect(lastJsonLog().error).toMatchObject({ code: 'usage_error' });
   });
 
   it('runs browser commands against an explicit session', async () => {
@@ -1341,7 +1296,7 @@ describe('browser tab targeting commands', () => {
       format: 'png',
     });
     expect(browserState.page?.screenshot).not.toHaveBeenCalled();
-    expect(consoleLogSpy).toHaveBeenLastCalledWith('annotated-base64-shot');
+    expect(lastJsonLog()).toBe('annotated-base64-shot');
   });
 
   it('allows history navigation in a bound session', async () => {
@@ -1382,6 +1337,208 @@ describe('browser tab targeting commands', () => {
     const out = lastJsonLog();
     expect(out.error.code).toBe('bound_session_missing');
     expect(process.exitCode).toBeDefined();
+  });
+
+  it('lists zero sessions cleanly when daemon is stopped without spawning it', async () => {
+    mockFetchDaemonStatus.mockResolvedValueOnce(null);
+    const program = createProgram('', '');
+
+    await program.parseAsync(['node', 'opencli', 'browser', 'session', 'list']);
+
+    expect(mockFetchDaemonStatus).toHaveBeenCalledTimes(1);
+    expect(mockSendCommand).not.toHaveBeenCalled();
+    expect(mockBrowserConnect).not.toHaveBeenCalled();
+    expect(lastJsonLog()).toEqual({
+      daemonRunning: false,
+      extensionConnected: false,
+      sessions: [],
+    });
+  });
+
+  it('merges extension sessions with daemon leases and respects --surface filtering', async () => {
+    mockFetchDaemonStatus.mockResolvedValueOnce({
+      ok: true,
+      pid: 4242,
+      uptime: 120,
+      extensionConnected: true,
+      contextId: 'ctx-1',
+      pending: 0,
+      sessionLeases: [
+        {
+          key: 'ctx-1␟adapter␟site%3Achatgpt',
+          runId: 'run_777_10_a',
+          command: 'chatgpt ask',
+          pid: 777,
+          startedAt: 1_700_000_000_000,
+          lastSeenAt: 1_700_000_005_000,
+        },
+      ],
+      sessionActivity: [
+        {
+          key: 'ctx-1␟adapter␟site%3Achatgpt',
+          pid: 777,
+          command: 'chatgpt ask',
+          lastActivityAt: 1_700_000_010_000,
+          inFlight: true,
+        },
+        {
+          key: 'ctx-1␟browser␟work',
+          pid: 888,
+          command: 'browser open',
+          lastActivityAt: 1_700_000_002_000,
+          inFlight: false,
+        },
+      ],
+    });
+    mockSendCommand.mockResolvedValueOnce({
+      sessions: [
+        {
+          session: 'site:chatgpt',
+          surface: 'adapter',
+          kind: 'owned',
+          ownership: 'owned',
+          lifecycle: 'persistent',
+          windowRole: 'automation',
+          contextId: 'ctx-1',
+          windowId: 10,
+          tabs: [{ page: 'tab-a', url: 'https://chatgpt.com', title: 'ChatGPT', active: true }],
+          lastActivityAt: 1_700_000_003_000,
+          idleDeadlineAt: 1_700_000_600_000,
+        },
+        {
+          session: 'work',
+          surface: 'browser',
+          kind: 'bound',
+          ownership: 'borrowed',
+          lifecycle: 'pinned',
+          windowRole: 'borrowed-user',
+          contextId: 'ctx-1',
+          windowId: 20,
+          tabs: [{ page: 'tab-b', url: 'https://example.com', title: 'Example', active: false }],
+          lastActivityAt: 1_700_000_009_000,
+          idleDeadlineAt: null,
+        },
+      ],
+    });
+
+    const program = createProgram('', '');
+    await program.parseAsync(['node', 'opencli', 'browser', 'session', 'list']);
+
+    expect(mockSendCommand).toHaveBeenCalledWith('sessions', {});
+    const allOut = lastJsonLog();
+    expect(allOut.daemonRunning).toBe(true);
+    expect(allOut.extensionConnected).toBe(true);
+    expect(allOut.sessions).toHaveLength(2);
+    expect(allOut.sessions[0]).toMatchObject({
+      session: 'site:chatgpt',
+      surface: 'adapter',
+      pid: 777,
+      inFlight: true,
+      lastCommand: 'chatgpt ask',
+      lastActivityAt: '2023-11-14T22:13:30.000Z',
+      activeLease: expect.objectContaining({ pid: 777, command: 'chatgpt ask' }),
+    });
+    expect(allOut.sessions[1]).toMatchObject({
+      session: 'work',
+      surface: 'browser',
+      ownership: 'borrowed',
+      pid: 888,
+      inFlight: false,
+      lastCommand: 'browser open',
+      activeLease: null,
+    });
+
+    consoleLogSpy.mockClear();
+    mockFetchDaemonStatus.mockResolvedValueOnce({
+      ok: true,
+      pid: 4242,
+      uptime: 125,
+      extensionConnected: true,
+      contextId: 'ctx-1',
+      pending: 0,
+      sessionLeases: [],
+      sessionActivity: [],
+    });
+    mockSendCommand.mockResolvedValueOnce({ sessions: allOut.sessions.map((s: any) => ({ ...s, lastActivityAt: 1_700_000_003_000, idleDeadlineAt: null })) });
+    await program.parseAsync(['node', 'opencli', 'browser', 'session', 'list', '--surface', 'browser']);
+    const filteredOut = lastJsonLog();
+    expect(filteredOut.surface).toBe('browser');
+    expect(filteredOut.sessions.map((s: any) => s.session)).toEqual(['work']);
+  });
+
+  it('degrades gracefully when an older extension rejects the sessions action and isolates leases by profile', async () => {
+    mockFetchDaemonStatus.mockResolvedValueOnce({
+      ok: true,
+      pid: 4242,
+      uptime: 125,
+      extensionConnected: true,
+      contextId: 'ctx-1',
+      pending: 1,
+      sessionLeases: [
+        {
+          key: getSessionLeaseKey('ctx-1', 'adapter', 'site:chatgpt'),
+          runId: 'cmd-1700000000000-777-1',
+          command: 'chatgpt ask',
+          pid: 777,
+          startedAt: 1_700_000_000_000,
+          lastSeenAt: 1_700_000_010_000,
+        },
+        {
+          key: getSessionLeaseKey('ctx-other', 'adapter', 'site:twitter'),
+          runId: 'cmd-1700000000000-999-2',
+          command: 'twitter post',
+          pid: 999,
+          startedAt: 1_700_000_000_000,
+          lastSeenAt: 1_700_000_010_000,
+        },
+      ],
+      sessionActivity: [],
+    });
+    mockSendCommand.mockRejectedValueOnce(new Error('Browser session is required.'));
+
+    const program = createProgram('', '');
+    await program.parseAsync(['node', 'opencli', 'browser', 'session', 'list']);
+
+    const out = lastJsonLog();
+    expect(out.daemonRunning).toBe(true);
+    expect(out.extensionConnected).toBe(true);
+    expect(out.extensionSessionsSupported).toBe(false);
+    expect(out.hint).toMatch(/Update the extension/i);
+    expect(out.sessions.map((s: any) => s.session)).toEqual(['site:chatgpt']);
+  });
+
+  it('rejects invalid --surface values on browser session list', async () => {
+    const program = createProgram('', '');
+
+    await program.parseAsync(['node', 'opencli', 'browser', 'session', 'list', '--surface', 'invalid']);
+
+    expect(mockFetchDaemonStatus).not.toHaveBeenCalled();
+    expect(lastJsonLog().error.code).toBe('invalid_surface');
+    expect(process.exitCode).toBe(2);
+  });
+
+  describe('with OPENCLI_CDP_ENDPOINT set', () => {
+    beforeEach(() => {
+      vi.stubEnv('OPENCLI_CDP_ENDPOINT', 'http://127.0.0.1:9333');
+      mockFetchDaemonStatus.mockResolvedValue(null);
+    });
+
+    it.each([
+      ['page commands', ['--session', 'test', 'state']],
+      ['session commands', ['--session', 'test', 'unbind']],
+      ['session listing', ['session', 'list']],
+      ['native chrome commands', ['chrome', 'describe']],
+    ])('refuses %s instead of driving the extension-connected Chrome', async (_label, argv) => {
+      const program = createProgram('', '');
+
+      await program.parseAsync(['node', 'opencli', 'browser', ...argv]);
+
+      expect(mockBrowserConnect).not.toHaveBeenCalled();
+      expect(mockSendCommand).not.toHaveBeenCalled();
+      expect(mockFetchDaemonStatus).not.toHaveBeenCalled();
+      expect(lastJsonLog().error).toMatchObject({ code: 'cdp_endpoint_unsupported', exitCode: 78 });
+      expect(process.exitCode).toBe(78);
+    });
   });
 
   it('accepts JavaScript dialogs through the browser dialog command', async () => {
@@ -1432,7 +1589,7 @@ describe('browser tab targeting commands', () => {
     expect(process.exitCode).toBeDefined();
     expect(browserState.page?.setActivePage).not.toHaveBeenCalled();
     expect(browserState.page?.evaluate).not.toHaveBeenCalled();
-    expect(stderrSpy.mock.calls.flat().join('\n')).toContain('Target tab tab-stale is not part of the current browser session');
+    expect(consoleLogSpy.mock.calls.flat().join('\n')).toContain('Target tab tab-stale is not part of the current browser session');
   });
 
   it('lists tabs with target IDs via browser tab list', async () => {
@@ -1441,8 +1598,8 @@ describe('browser tab targeting commands', () => {
     await program.parseAsync(['node', 'opencli', 'browser', '--session', 'test', 'tab', 'list']);
 
     expect(browserState.page?.tabs).toHaveBeenCalledTimes(1);
-    expect(consoleLogSpy.mock.calls.flat().join('\n')).toContain('"page": "tab-1"');
-    expect(consoleLogSpy.mock.calls.flat().join('\n')).toContain('"page": "tab-2"');
+    expect(consoleLogSpy.mock.calls.flat().join('\n')).toContain('"page":"tab-1"');
+    expect(consoleLogSpy.mock.calls.flat().join('\n')).toContain('"page":"tab-2"');
   });
 
   it('creates a new tab and prints its target ID', async () => {
@@ -1451,7 +1608,72 @@ describe('browser tab targeting commands', () => {
     await program.parseAsync(['node', 'opencli', 'browser', '--session', 'test', 'tab', 'new', 'https://three.example']);
 
     expect(browserState.page?.newTab).toHaveBeenCalledWith('https://three.example');
-    expect(consoleLogSpy.mock.calls.flat().join('\n')).toContain('"page": "tab-3"');
+    expect(consoleLogSpy.mock.calls.flat().join('\n')).toContain('"page":"tab-3"');
+  });
+
+  afterEach(() => clearAllHooks());
+
+  it('awaits browser hooks before connecting and exposes positional URL and final output', async () => {
+    let release!: () => void;
+    let entered!: () => void;
+    const ready = new Promise<void>(resolve => { entered = resolve; });
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    let beforeContext: HookContext | undefined;
+    onBeforeExecute(async context => { beforeContext = context; context.marker = 'shared'; entered(); await gate; });
+    const after = vi.fn(); onAfterExecute(after);
+    const running = createProgram('', '').parseAsync(['node', 'opencli', 'browser', '--session', 'test', 'open', 'https://example.com/path']);
+    await ready;
+    expect(mockBrowserConnect).not.toHaveBeenCalled();
+    expect(beforeContext).toMatchObject({ command: 'browser/open', args: { url: 'https://example.com/path', session: 'test' } });
+    release(); await running;
+    expect(after).toHaveBeenCalledTimes(1);
+    expect(after.mock.calls[0][0]).toBe(beforeContext);
+    expect(after.mock.calls[0][0]).toMatchObject({ marker: 'shared', startedAt: expect.any(Number), finishedAt: expect.any(Number) });
+    expect(after.mock.calls[0][1]).toEqual(lastJsonLog());
+  });
+
+  it.each(['bind', 'unbind'])('emits both lifecycle hooks for session command %s', async name => {
+    const before = vi.fn((_context: HookContext) => { expect(mockBrowserConnect).not.toHaveBeenCalled(); });
+    const after = vi.fn(); onBeforeExecute(before); onAfterExecute(after);
+    await createProgram('', '').parseAsync(['node', 'opencli', 'browser', '--session', 'test', name]);
+    expect(before).toHaveBeenCalledTimes(1);
+    expect(before.mock.calls[0]?.[0]).toMatchObject({ command: `browser/${name}`, args: { session: 'test' } });
+    expect(after).toHaveBeenCalledTimes(1);
+    expect(after.mock.calls[0][1]).toEqual(lastJsonLog());
+  });
+
+  it('emits nested native Chrome command names and positional arguments', async () => {
+    const before = vi.fn(); const after = vi.fn(); onBeforeExecute(before); onAfterExecute(after);
+    await createProgram('', '').parseAsync(['node', 'opencli', 'browser', 'chrome', 'call', 'tabs.query', '[{}]']);
+    expect(before.mock.calls[0][0]).toMatchObject({ command: 'browser/chrome/call', args: { method: 'tabs.query', args: '[{}]' } });
+    expect(after).toHaveBeenCalledTimes(1);
+    expect(after.mock.calls[0][1]).toEqual({ closed: true });
+  });
+
+  it('reports handled native validation failures to the after hook', async () => {
+    const after = vi.fn(); onAfterExecute(after);
+    await createProgram('', '').parseAsync(['node', 'opencli', 'browser', 'chrome', 'call', 'tabs.query', 'invalid-json']);
+    expect(mockSendCommand).not.toHaveBeenCalled();
+    expect(after).toHaveBeenCalledTimes(1);
+    expect(after.mock.calls[0][0]).toMatchObject({ error: { code: 'invalid_args' }, finishedAt: expect.any(Number) });
+  });
+
+  it('reports browser connection failure to the after hook', async () => {
+    mockBrowserConnect.mockRejectedValueOnce(new Error('offline browser'));
+    const after = vi.fn(); onAfterExecute(after);
+    await createProgram('', '').parseAsync(['node', 'opencli', 'browser', '--session', 'test', 'open', 'https://example.com']);
+    expect(after).toHaveBeenCalledTimes(1);
+    expect(after.mock.calls[0][0]).toMatchObject({ error: { message: 'offline browser' } });
+    expect(browserState.page?.goto).not.toHaveBeenCalled();
+  });
+
+  it('preserves the non-blocking contract when a browser hook throws', async () => {
+    onBeforeExecute(() => { throw new Error('plugin failed'); });
+    const after = vi.fn(); onAfterExecute(after);
+    await createProgram('', '').parseAsync(['node', 'opencli', 'browser', '--session', 'test', 'open', 'https://example.com']);
+    expect(browserState.page?.goto).toHaveBeenCalledWith('https://example.com');
+    expect(after).toHaveBeenCalledTimes(1);
+    expect(after.mock.calls[0][0].error).toBeUndefined();
   });
 
   it('prints the resolved target ID when browser open creates or navigates a tab', async () => {
@@ -1460,8 +1682,8 @@ describe('browser tab targeting commands', () => {
     await program.parseAsync(['node', 'opencli', 'browser', '--session', 'test', 'open', 'https://example.com']);
 
     expect(browserState.page?.goto).toHaveBeenCalledWith('https://example.com');
-    expect(consoleLogSpy.mock.calls.flat().join('\n')).toContain('"url": "https://one.example"');
-    expect(consoleLogSpy.mock.calls.flat().join('\n')).toContain('"page": "tab-1"');
+    expect(consoleLogSpy.mock.calls.flat().join('\n')).toContain('"url":"https://one.example"');
+    expect(consoleLogSpy.mock.calls.flat().join('\n')).toContain('"page":"tab-1"');
   });
 
   it('lists cross-origin frames via browser frames', async () => {
@@ -1470,8 +1692,8 @@ describe('browser tab targeting commands', () => {
     await program.parseAsync(['node', 'opencli', 'browser', '--session', 'test', 'frames']);
 
     expect(browserState.page?.frames).toHaveBeenCalledTimes(1);
-    expect(consoleLogSpy.mock.calls.flat().join('\n')).toContain('"frameId": "frame-1"');
-    expect(consoleLogSpy.mock.calls.flat().join('\n')).toContain('"url": "https://x.example/embed"');
+    expect(consoleLogSpy.mock.calls.flat().join('\n')).toContain('"frameId":"frame-1"');
+    expect(consoleLogSpy.mock.calls.flat().join('\n')).toContain('"url":"https://x.example/embed"');
   });
 
   it('routes browser eval --frame through frame-targeted evaluation', async () => {
@@ -1504,7 +1726,7 @@ describe('browser tab targeting commands', () => {
     expect(browserState.page?.selectTab).toHaveBeenCalledWith('tab-2');
     expect(browserState.page?.setActivePage).toHaveBeenCalledWith('tab-2');
     expect(browserState.page?.evaluate).toHaveBeenCalledWith('document.title');
-    expect(consoleLogSpy.mock.calls.flat().join('\n')).toContain('"selected": "tab-2"');
+    expect(consoleLogSpy.mock.calls.flat().join('\n')).toContain('"selected":"tab-2"');
   });
 
   it('clears a saved default target when it is no longer present in the current session', async () => {
@@ -1550,7 +1772,7 @@ describe('browser tab targeting commands', () => {
     await program.parseAsync(['node', 'opencli', 'browser', '--session', 'test', 'tab', 'close', 'tab-2']);
 
     expect(browserState.page?.closeTab).toHaveBeenCalledWith('tab-2');
-    expect(consoleLogSpy.mock.calls.flat().join('\n')).toContain('"closed": "tab-2"');
+    expect(consoleLogSpy.mock.calls.flat().join('\n')).toContain('"closed":"tab-2"');
   });
 
   it('rejects closing a stale tab target ID that is no longer in the current session', async () => {
@@ -1565,126 +1787,13 @@ describe('browser tab targeting commands', () => {
 
     expect(process.exitCode).toBeDefined();
     expect(browserState.page?.closeTab).not.toHaveBeenCalled();
-    expect(stderrSpy.mock.calls.flat().join('\n')).toContain('Target tab tab-stale is not part of the current browser session');
+    expect(consoleLogSpy.mock.calls.flat().join('\n')).toContain('Target tab tab-stale is not part of the current browser session');
   });
 
-  it('browser analyze merges HttpOnly cookie names from page.getCookies and drains stale capture before verdict', async () => {
-    browserState.page = {
-      goto: vi.fn().mockResolvedValue(undefined),
-      wait: vi.fn().mockResolvedValue(undefined),
-      setActivePage: vi.fn(),
-      getActivePage: vi.fn().mockReturnValue('tab-1'),
-      getCurrentUrl: vi.fn().mockResolvedValue('https://target.example'),
-      startNetworkCapture: vi.fn().mockResolvedValue(true),
-      getCookies: vi.fn().mockResolvedValue([{ name: 'cf_clearance', value: 'x', domain: '.target.example' }]),
-      evaluate: vi.fn().mockResolvedValue({
-        cookieNames: [],
-        initialState: {
-          __INITIAL_STATE__: false,
-          __NUXT__: false,
-          __NEXT_DATA__: false,
-          __APOLLO_STATE__: false,
-        },
-        title: 'Target',
-        finalUrl: 'https://target.example/',
-      }),
-      tabs: vi.fn().mockResolvedValue([{ index: 0, page: 'tab-1', url: 'https://target.example', title: 'Target', active: true }]),
-      readNetworkCapture: vi.fn()
-        .mockResolvedValueOnce([
-          {
-            url: 'https://stale.example/api/old',
-            method: 'GET',
-            responseStatus: 200,
-            responseContentType: 'application/json',
-            responsePreview: '{"stale":true}',
-          },
-        ])
-        .mockResolvedValueOnce([
-          {
-            url: 'https://target.example/api/items',
-            method: 'GET',
-            responseStatus: 200,
-            responseContentType: 'application/json',
-            responsePreview: '{"items":[{"title":"A","id":"1"}]}',
-          },
-        ]),
-    } as unknown as IPage;
-
-    const program = createProgram('', '');
-    await program.parseAsync(['node', 'opencli', 'browser', '--session', 'test', 'analyze', 'https://target.example/']);
-
-    const out = lastJsonLog();
-    expect(browserState.page?.readNetworkCapture).toHaveBeenCalledTimes(2);
-    expect(out.pattern.pattern).toBe('A');
-    expect(out.api_candidates[0].url).toBe('https://target.example/api/items');
-    expect(out.api_candidates[0].verdict).toBe('likely_data');
-    expect(out.anti_bot.evidence).toContain('cookie:cf_clearance');
-  });
-
-  it('browser analyze falls back to interceptor buffer when network capture is unsupported', async () => {
-    let bufferReads = 0;
-    browserState.page = {
-      goto: vi.fn().mockResolvedValue(undefined),
-      wait: vi.fn().mockResolvedValue(undefined),
-      setActivePage: vi.fn(),
-      getActivePage: vi.fn().mockReturnValue('tab-1'),
-      getCurrentUrl: vi.fn().mockResolvedValue('https://target.example'),
-      startNetworkCapture: vi.fn().mockResolvedValue(false),
-      getCookies: vi.fn().mockResolvedValue([{ name: 'cf_clearance', value: 'x', domain: '.target.example' }]),
-      evaluate: vi.fn().mockImplementation(async (arg: string) => {
-        if (typeof arg === 'string' && arg.includes('document.cookie')) {
-          return {
-            cookieNames: [],
-            initialState: {
-              __INITIAL_STATE__: false,
-              __NUXT__: false,
-              __NEXT_DATA__: false,
-              __APOLLO_STATE__: false,
-            },
-            title: 'Target',
-            finalUrl: 'https://target.example/',
-          };
-        }
-        if (typeof arg === 'string' && arg.includes('window.__opencli_net = []')) {
-          bufferReads += 1;
-          if (bufferReads === 1) {
-            return JSON.stringify([
-              {
-                url: 'https://stale.example/api/old',
-                method: 'GET',
-                status: 200,
-                size: 12,
-                ct: 'application/json',
-                body: { stale: true },
-              },
-            ]);
-          }
-          return JSON.stringify([
-            {
-              url: 'https://target.example/waf',
-              method: 'GET',
-              status: 403,
-              size: 17,
-              ct: 'text/html',
-              body: 'Cloudflare Ray ID',
-            },
-          ]);
-        }
-        return undefined;
-      }),
-      tabs: vi.fn().mockResolvedValue([{ index: 0, page: 'tab-1', url: 'https://target.example', title: 'Target', active: true }]),
-      readNetworkCapture: vi.fn().mockResolvedValue([]),
-    } as unknown as IPage;
-
-    const program = createProgram('', '');
-    await program.parseAsync(['node', 'opencli', 'browser', '--session', 'test', 'analyze', 'https://target.example/']);
-
-    const out = lastJsonLog();
-    expect(browserState.page?.readNetworkCapture).toHaveBeenCalledTimes(2);
-    expect(bufferReads).toBe(2);
-    expect(out.anti_bot.vendor).toBe('cloudflare');
-    expect(out.anti_bot.evidence).toContain('cookie:cf_clearance');
-    expect(out.anti_bot.evidence).toContain('body:https://target.example/waf');
+  it('state diagnostics reports page facts without navigating or probing endpoints', async () => {
+    browserState.page!.evaluate = vi.fn().mockResolvedValue({title:'Fixture',url:'https://fixture.test',initialState:['__NEXT_DATA__']});
+    await createProgram('', '').parseAsync(['node','opencli','browser','state','--session','test','--diagnostics']);
+    expect(lastJsonLog()).toMatchObject({diagnostics:{title:'Fixture',initialState:['__NEXT_DATA__']}});
   });
 
   it('browser wait xhr starts capture, injects interceptor on fallback, and ignores stale ring entries', async () => {
@@ -1830,7 +1939,7 @@ describe('browser tab targeting commands', () => {
 
     const out = lastJsonLog();
     expect(out.error.code).toBe('download_not_seen');
-    expect(out.download.elapsedMs).toBe(900);
+    expect(out.error.download.elapsedMs).toBe(900);
     expect(process.exitCode).toBeDefined();
   });
 });
@@ -1851,12 +1960,13 @@ describe('browser network command', () => {
     if (calls.length === 0) throw new Error('Expected at least one console.log call');
     const last = calls[calls.length - 1][0];
     if (typeof last !== 'string') throw new Error(`Expected string arg to console.log, got ${typeof last}`);
-    return JSON.parse(last);
+    const envelope = JSON.parse(last);
+    expect(typeof envelope.ok).toBe('boolean');
+    return envelope.ok ? envelope.data : envelope;
   }
 
   beforeEach(() => {
     process.exitCode = undefined;
-    process.env.OPENCLI_CACHE_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-browser-net-'));
     consoleLogSpy.mockClear();
     mockBrowserConnect.mockClear();
     mockBrowserClose.mockReset().mockResolvedValue(undefined);
@@ -1994,6 +2104,112 @@ describe('browser network command', () => {
     expect(out.entries[0].key).toBe('POST hw.mail.163.com/js6/s');
     expect(out.entries[0].ct).toBe('text/javascript');
     expect(out.entries[0].shape['$.messages']).toBe('array(1)');
+  });
+
+  it('treats React Server Component responses as API-like traffic', async () => {
+    browserState.page!.readNetworkCapture = vi.fn().mockResolvedValue([
+      {
+        url: 'https://www.linkedin.com/flagship-web/rsc-action/actions/pagination',
+        method: 'POST',
+        responseStatus: 200,
+        responseContentType: 'text/x-component',
+        responsePreview: '1:{"posts":[{"id":"p1"}]}',
+      },
+      {
+        url: 'https://www.linkedin.com/flagship-web/rsc-action/actions/detail',
+        method: 'POST',
+        responseStatus: 200,
+        responseContentType: 'text/html',
+        responsePreview: '<rsc-stream>',
+      },
+    ]);
+    const program = createProgram('', '');
+
+    await program.parseAsync(['node', 'opencli', 'browser', '--session', 'test', 'network']);
+
+    const out = lastJsonLog();
+    expect(out.count).toBe(2);
+    expect(out.filtered_out).toBe(0);
+    expect(out.entries.map((entry: any) => entry.key)).toEqual([
+      'POST www.linkedin.com/flagship-web/rsc-action/actions/pagination',
+      'POST www.linkedin.com/flagship-web/rsc-action/actions/detail',
+    ]);
+  });
+
+  it('caches the raw drained batch before display filtering so a later --all can recover it', async () => {
+    browserState.page!.readNetworkCapture = vi.fn()
+      .mockResolvedValueOnce([
+        {
+          url: 'https://example.com/page-fragment',
+          method: 'GET',
+          responseStatus: 200,
+          responseContentType: 'text/html',
+          responsePreview: '<main>hidden from default output</main>',
+        },
+      ])
+      .mockResolvedValueOnce([]);
+    const program = createProgram('', '');
+
+    await program.parseAsync(['node', 'opencli', 'browser', '--session', 'test', 'network']);
+    expect(lastJsonLog()).toMatchObject({ count: 0, filtered_out: 1 });
+
+    consoleLogSpy.mockClear();
+    await program.parseAsync(['node', 'opencli', 'browser', '--session', 'test', 'network', '--all']);
+
+    const out = lastJsonLog();
+    expect(out.count).toBe(1);
+    expect(out.cache_reused).toBe(true);
+    expect(out.entries[0].key).toBe('GET example.com/page-fragment');
+  });
+
+  it('--detail exposes sanitized request context without credential values', async () => {
+    browserState.page!.readNetworkCapture = vi.fn().mockResolvedValue([
+      {
+        url: 'https://www.linkedin.com/flagship-web/rsc-action/actions/pagination?csrf_token=url-secret',
+        method: 'POST',
+        requestHeaders: {
+          'Content-Type': 'application/json',
+          Cookie: 'li_at=cookie-secret',
+          'X-CSRF-Token': 'header-secret',
+          'X-Trace-Id': 'trace-1',
+        },
+        requestBodyKind: 'string',
+        requestBodyPreview: JSON.stringify({ variables: { cursor: 'next', accessToken: 'body-secret' } }),
+        requestBodyFullSize: 123,
+        requestBodyTruncated: false,
+        responseStatus: 200,
+        responseContentType: 'text/x-component',
+        responsePreview: '1:{"posts":[]}',
+      },
+    ]);
+    const program = createProgram('', '');
+
+    await program.parseAsync(['node', 'opencli', 'browser', '--session', 'test', 'network']);
+    consoleLogSpy.mockClear();
+    await program.parseAsync([
+      'node', 'opencli', 'browser', '--session', 'test', 'network',
+      '--detail', 'POST www.linkedin.com/flagship-web/rsc-action/actions/pagination',
+    ]);
+
+    const out = lastJsonLog();
+    expect(out.url).toContain('csrf_token=%3Credacted%3E');
+    expect(out.request).toMatchObject({
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: '<redacted>',
+        'X-CSRF-Token': '<redacted>',
+        'X-Trace-Id': 'trace-1',
+      },
+      body_kind: 'json',
+      body: { variables: { cursor: 'next', accessToken: '<redacted>' } },
+      body_full_size: 123,
+      redacted: true,
+    });
+    expect(out.request.body_shape['$.variables.accessToken']).toBe('string');
+    expect(JSON.stringify(out)).not.toContain('url-secret');
+    expect(JSON.stringify(out)).not.toContain('cookie-secret');
+    expect(JSON.stringify(out)).not.toContain('header-secret');
+    expect(JSON.stringify(out)).not.toContain('body-secret');
   });
 
   it('--raw emits full bodies inline for every entry', async () => {
@@ -2381,7 +2597,9 @@ describe('browser console command', () => {
     if (calls.length === 0) throw new Error('Expected at least one console.log call');
     const last = calls[calls.length - 1][0];
     if (typeof last !== 'string') throw new Error(`Expected string arg to console.log, got ${typeof last}`);
-    return JSON.parse(last);
+    const envelope = JSON.parse(last);
+    expect(typeof envelope.ok).toBe('boolean');
+    return envelope.ok ? envelope.data : envelope;
   }
 
   it('filters console messages by level and time window', async () => {
@@ -2406,12 +2624,13 @@ describe('browser get html command', () => {
   function lastJsonLog(): any {
     const arg = lastLogArg();
     if (typeof arg !== 'string') throw new Error(`expected string arg, got ${typeof arg}`);
-    return JSON.parse(arg);
+    const envelope = JSON.parse(arg);
+    expect(typeof envelope.ok).toBe('boolean');
+    return envelope.ok ? envelope.data : envelope;
   }
 
   beforeEach(() => {
     process.exitCode = undefined;
-    process.env.OPENCLI_CACHE_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-html-'));
     consoleLogSpy.mockClear();
     mockBrowserConnect.mockClear();
     mockBrowserClose.mockReset().mockResolvedValue(undefined);
@@ -2431,7 +2650,7 @@ describe('browser get html command', () => {
 
     await program.parseAsync(['node', 'opencli', 'browser', '--session', 'test', 'get', 'html']);
 
-    expect(lastLogArg()).toBe(big);
+    expect(lastJsonLog()).toBe(big);
   });
 
   it('caps output with --max and prepends a visible truncation marker', async () => {
@@ -2441,7 +2660,7 @@ describe('browser get html command', () => {
 
     await program.parseAsync(['node', 'opencli', 'browser', '--session', 'test', 'get', 'html', '--max', '100']);
 
-    const out = String(lastLogArg());
+    const out = String(lastJsonLog());
     expect(out.startsWith('<!-- opencli: truncated 100 of')).toBe(true);
     expect(out.length).toBeGreaterThan(100);
     expect(out.length).toBeLessThan(big.length);
@@ -2559,7 +2778,7 @@ describe('browser get html command', () => {
 // Each block spies console.log, mocks the IPage surface it touches, and
 // parses the last stringified call to inspect the JSON envelope — the
 // canonical agent-facing contract for the selector-first commands.
-function installSelectorFirstTestHarness(label: string, pageOverrides: () => Partial<IPage>) {
+function installSelectorFirstTestHarness(pageOverrides: () => Partial<IPage>) {
   const consoleLogSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
 
   function lastLogArg(): unknown {
@@ -2570,12 +2789,13 @@ function installSelectorFirstTestHarness(label: string, pageOverrides: () => Par
   function lastJsonLog(): any {
     const arg = lastLogArg();
     if (typeof arg !== 'string') throw new Error(`expected string arg, got ${typeof arg}`);
-    return JSON.parse(arg);
+    const envelope = JSON.parse(arg);
+    expect(typeof envelope.ok).toBe('boolean');
+    return envelope.ok ? envelope.data : envelope;
   }
 
   beforeEach(() => {
     process.exitCode = undefined;
-    process.env.OPENCLI_CACHE_DIR = fs.mkdtempSync(path.join(os.tmpdir(), `opencli-${label}-`));
     consoleLogSpy.mockClear();
     mockBrowserConnect.mockClear();
     mockBrowserClose.mockReset().mockResolvedValue(undefined);
@@ -2593,7 +2813,7 @@ function installSelectorFirstTestHarness(label: string, pageOverrides: () => Par
 }
 
 describe('browser find command', () => {
-  const { lastJsonLog } = installSelectorFirstTestHarness('find', () => ({
+  const { lastJsonLog } = installSelectorFirstTestHarness(() => ({
     evaluate: vi.fn(),
   }));
 
@@ -2699,7 +2919,7 @@ describe('browser find command', () => {
 });
 
 describe('browser get text/value/attributes commands', () => {
-  const { lastJsonLog } = installSelectorFirstTestHarness('get-sel', () => ({
+  const { lastJsonLog } = installSelectorFirstTestHarness(() => ({
     evaluate: vi.fn(),
   }));
 
@@ -2714,6 +2934,21 @@ describe('browser get text/value/attributes commands', () => {
     await program.parseAsync(['node', 'opencli', 'browser', '--session', 'test', 'get', 'text', '7']);
 
     expect(lastJsonLog()).toEqual({ value: 'Hello world', matches_n: 1, match_level: 'exact' });
+  });
+
+  it.each([
+    { flags: [], value: '' },
+    { flags: ['--raw'], value: 'explicit raw data' },
+  ])('returns "$value" through get text with $flags', async ({ flags, value }) => {
+    const evaluate = vi.mocked(browserState.page!.evaluate);
+    evaluate.mockResolvedValueOnce({ ok: true, matches_n: 1, match_level: 'exact' });
+    evaluate.mockImplementationOnce(async (js) => {
+      const element = { innerText: '', textContent: 'explicit raw data' };
+      return new Function('window', 'return (' + js + ')')({ __resolved: element });
+    });
+    const program = createProgram('', '');
+    await program.parseAsync(['node', 'opencli', 'browser', 'get', 'text', '7', ...flags, '--session', 'test']);
+    expect(lastJsonLog()).toEqual({ value, matches_n: 1, match_level: 'exact' });
   });
 
   it('resolves a semantic locator to a ref before get text', async () => {
@@ -2823,7 +3058,7 @@ describe('browser get text/value/attributes commands', () => {
 });
 
 describe('browser click/type commands', () => {
-  const { lastJsonLog } = installSelectorFirstTestHarness('click-type', () => ({
+  const { lastJsonLog } = installSelectorFirstTestHarness(() => ({
     evaluate: vi.fn().mockResolvedValue(false),
     click: vi.fn().mockResolvedValue({ matches_n: 1, match_level: 'exact' }),
     dblClick: vi.fn().mockResolvedValue({ matches_n: 1, match_level: 'exact' }),
@@ -2939,7 +3174,7 @@ describe('browser click/type commands', () => {
   });
 
   it('upload: treats the first positional as a file when using semantic locator flags', async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-upload-semantic-'));
+    const dir = os.homedir();
     const file = path.join(dir, 'receipt.pdf');
     fs.writeFileSync(file, 'pdf');
     (browserState.page!.evaluate as any).mockResolvedValueOnce({
@@ -3179,7 +3414,7 @@ describe('browser click/type commands', () => {
   });
 
   it('upload: validates local files and delegates to page.uploadFiles', async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-upload-'));
+    const dir = os.homedir();
     const file = path.join(dir, 'receipt.pdf');
     fs.writeFileSync(file, 'pdf');
     (browserState.page!.uploadFiles as any).mockResolvedValueOnce({
@@ -3351,16 +3586,7 @@ describe('browser click/type commands', () => {
 
     await program.parseAsync(['node', 'opencli', 'browser', '--session', 'test', 'fill', '#msg', 'expected']);
 
-    expect(lastJsonLog()).toEqual({
-      filled: true,
-      verified: false,
-      target: '#msg',
-      text: 'expected',
-      actual: 'actual',
-      length: 6,
-      matches_n: 1,
-      match_level: 'exact',
-    });
+    expect(lastJsonLog()).toMatchObject({ ok: false, error: { code: 'value_mismatch', expected: 'expected', actual: 'actual' } });
     expect(process.exitCode).toBeDefined();
   });
 
@@ -3374,7 +3600,7 @@ describe('browser click/type commands', () => {
 });
 
 describe('browser select command', () => {
-  const { lastJsonLog } = installSelectorFirstTestHarness('select', () => ({
+  const { lastJsonLog } = installSelectorFirstTestHarness(() => ({
     evaluate: vi.fn(),
   }));
 
@@ -3503,32 +3729,5 @@ describe('normalizeVerifyRows', () => {
 
   it('wraps a single object as a one-row array', () => {
     expect(normalizeVerifyRows({ ok: true })).toEqual([{ ok: true }]);
-  });
-});
-
-describe('renderVerifyPreview', () => {
-  it('emits a placeholder for empty rows', () => {
-    expect(renderVerifyPreview([])).toContain('no rows');
-  });
-
-  it('prints column headers followed by row cells', () => {
-    const out = renderVerifyPreview([{ a: 'x', b: 1 }, { a: 'y', b: 2 }]);
-    const lines = out.split('\n');
-    expect(lines[0]).toContain('a');
-    expect(lines[0]).toContain('b');
-    expect(lines.some((l) => l.includes('x') && l.includes('1'))).toBe(true);
-    expect(lines.some((l) => l.includes('y') && l.includes('2'))).toBe(true);
-  });
-
-  it('truncates long cells and reports hidden rows / columns', () => {
-    const rows = Array.from({ length: 15 }, (_, i) => ({
-      a: i, b: 'x'.repeat(100), c: i, d: i, e: i, f: i, g: i, h: i,
-    }));
-    const out = renderVerifyPreview(rows, { maxRows: 5, maxCols: 3, cellMax: 10 });
-    expect(out).toContain('and 10 more row');
-    expect(out).toContain('more column');
-    // cell gets truncated
-    expect(out).toContain('xxxxxxxxxx');
-    expect(out).not.toContain('xxxxxxxxxxx'); // never 11 consecutive
   });
 });

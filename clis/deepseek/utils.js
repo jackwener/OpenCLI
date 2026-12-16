@@ -1,4 +1,4 @@
-import { ArgumentError } from '@jackwener/opencli/errors';
+import { ArgumentError, CommandExecutionError } from '@jackwener/opencli/errors';
 
 export const DEEPSEEK_DOMAIN = 'chat.deepseek.com';
 export const DEEPSEEK_URL = 'https://chat.deepseek.com/';
@@ -54,93 +54,44 @@ export async function ensureOnDeepSeek(page) {
     return true;
 }
 
-// An unreadable URL is UNCONFIRMED, so it counts as not-fresh: callers must
-// keep escaping and ultimately fail closed rather than green-light a send.
-async function isOnConversationThread(page) {
-    const url = await page.evaluate('window.location.href').catch(() => null);
-    if (typeof url !== 'string') return true;
-    return url.includes('/a/chat/s/');
+// A mounted composer also exists in restored chats. Check the route and the
+// transcript in the same DOM snapshot, including immediately before submission.
+const FRESH_COMPOSER = `(location.origin === 'https://${DEEPSEEK_DOMAIN}'
+    && location.pathname === '/' && !!document.querySelector('${TEXTAREA_SELECTOR}')
+    && !document.querySelector('${MESSAGE_SELECTOR}'))`;
+
+function freshChatError() {
+    return new CommandExecutionError(
+        'Could not confirm an empty DeepSeek conversation.',
+        'Open a new chat at chat.deepseek.com and check that the composer is empty.',
+    );
 }
 
-// A single off-thread snapshot can race the restore redirect, so a fresh
-// verdict requires the URL to stay off any conversation thread across a
-// settle. Short-circuits without the settle when already on a thread.
-// Deliberately verifies off-thread rather than on-home: off-thread is the
-// only invariant --new needs, pinning a home path would break on any
-// DeepSeek routing change, and a click that lands somewhere unexpected
-// still fails closed downstream (composer / model-switch checks).
-async function confirmedOffThread(page) {
-    if (await isOnConversationThread(page)) return false;
-    await page.wait(1);
-    return !(await isOnConversationThread(page));
-}
-
-function clickNewChatControl(page) {
-    return page.evaluate(`(() => {
-        const label = (el) => {
-            const aria = (el.getAttribute('aria-label') || el.getAttribute('title') || '').trim();
-            return aria || (el.innerText || '').trim();
-        };
-        // startsWith: the button text may carry a shortcut hint ("开启新对话 ⌘J").
-        const matches = (text) => text.startsWith('开启新对话') || text.startsWith('New chat');
-        const matched = Array.from(document.querySelectorAll('a, button, [role="button"], div'))
-            // Skip sidebar history entries: a saved conversation titled
-            // "New chat" would otherwise win the deepest-match pick below and
-            // navigate straight back into the old thread.
-            .filter((el) => !el.closest('a[href*="/a/chat/s/"]'))
-            .filter((el) => matches(label(el)));
-        if (matched.length === 0) return { ok: false, reason: 'new-chat-control-not-found' };
-        // Deepest match: an outer page container's innerText also starts with
-        // the sidebar's first label, and clicking that container does nothing.
-        // find() cannot miss: a non-empty finite set always has a
-        // containment-minimal element.
-        const target = matched.find((el) => !matched.some((other) => other !== el && el.contains(other)));
-        const clickable = target.closest('a, button, [role="button"], [tabindex]') || target;
-        clickable.click();
-        return { ok: true };
-    })()`);
-}
-
-/**
- * Navigate to the DeepSeek home page and confirm the composer is on a fresh
- * conversation before the caller sends anything.
- *
- * A bare goto does NOT guarantee a new thread: DeepSeek's SPA auto-restores
- * the most recent conversation shortly after the home page loads (the URL
- * silently becomes /a/chat/s/<id>), so a send would append to the old
- * thread. Detect the restore and escape through the sidebar's
- * "开启新对话" / "New chat" control, re-checking the URL after each click.
- *
- * Returns { ok: true, escaped } once the URL is confirmed stable off any
- * conversation thread across a settle, or { ok: false, reason: 'composer-missing' |
- * 'new-chat-control-not-found' | 'conversation-restored' } so callers can
- * fail with a typed error instead of silently posting into the wrong thread.
- */
 export async function ensureFreshConversation(page) {
     await page.goto(DEEPSEEK_URL);
     try {
         await page.wait({ selector: TEXTAREA_SELECTOR, timeout: 8 });
     } catch {
-        return { ok: false, reason: 'composer-missing' };
+        throw new CommandExecutionError('DeepSeek composer did not mount within 8 s', 'Check your login at chat.deepseek.com.');
     }
-    // The restore redirect fires after the composer mounts; give the router a
-    // beat before trusting the URL.
+    // The SPA can restore a conversation just after mounting the composer.
     await page.wait(1);
-    if (await confirmedOffThread(page)) return { ok: true, escaped: false };
-    let lastReason = 'conversation-restored';
-    for (let attempt = 0; attempt < 3; attempt++) {
-        const clicked = await clickNewChatControl(page).catch(() => null);
-        // Keep polling on a miss: the sidebar may still be mounting. Only an
-        // explicit ok:false means the control is missing — a rejected evaluate
-        // (the route transition collects the promise) leaves the click outcome
-        // unknown and must not masquerade as a missing control.
-        lastReason = clicked && !clicked.ok
-            ? (clicked.reason || 'new-chat-control-not-found')
-            : 'conversation-restored';
-        await page.wait(1);
-        if (await confirmedOffThread(page)) return { ok: true, escaped: true };
+    if (await page.evaluate(FRESH_COMPOSER) !== true) {
+        const clicked = await page.evaluate(`(() => {
+            if (location.origin !== 'https://${DEEPSEEK_DOMAIN}' || !location.pathname.startsWith('/a/chat/s/')) return false;
+            for (const el of document.querySelectorAll('button, [role="button"], a[href="/"], [tabindex="0"], aside div, nav div')) {
+                if (el.closest('.ds-message, a[href*="/a/chat/s/"], [hidden], [aria-hidden="true"], [inert], [aria-disabled="true"], :disabled')) continue;
+                const label = el.getAttribute('aria-label') || el.getAttribute('title') || el.innerText || el.textContent;
+                if (!/^(?:开启新对话|開啟新對話|New chat)(?:\\s*(?:⌘|Ctrl\\s*\\+?)\\s*J)?$/i.test(label.trim())) continue;
+                el.click();
+                return true;
+            }
+            return false;
+        })()`);
+        if (clicked !== true) throw freshChatError();
     }
-    return { ok: false, reason: lastReason };
+    await page.wait(1);
+    if (await page.evaluate(FRESH_COMPOSER) !== true) throw freshChatError();
 }
 
 export async function getPageState(page) {
@@ -185,27 +136,36 @@ export async function setFeature(page, featureName, enabled) {
     })()`);
 }
 
-export async function sendMessage(page, prompt) {
+export const SEND_BUTTON_SELECTOR = 'button.ds-button--primary, div[role="button"]:not(.ds-toggle-button)';
+
+export async function sendMessage(page, prompt, requireFresh = false) {
     const promptJson = JSON.stringify(prompt);
     return page.evaluate(`(async () => {
         const box = document.querySelector('${TEXTAREA_SELECTOR}');
         if (!box) return { ok: false, reason: 'textarea not found' };
 
+        const valid = () => box.isConnected && ${requireFresh ? FRESH_COMPOSER : 'true'};
+        if (!valid()) return { ok: false, reason: 'DeepSeek conversation changed before typing' };
         box.focus();
         box.value = '';
         document.execCommand('selectAll');
         document.execCommand('insertText', false, ${promptJson});
         await new Promise(r => setTimeout(r, 800));
 
-        // Find the send button: last non-toggle button in the textarea's container
+        if (!valid()) return { ok: false, reason: 'DeepSeek conversation changed before submission' };
+
+        // Find the send button: last non-toggle button in the textarea's container.
+        // The composer buttons are <button class="ds-button ds-button--primary"> on
+        // the current UI and were div[role="button"] before.
+        var SEND = ${JSON.stringify(SEND_BUTTON_SELECTOR)};
         var container = box.parentElement;
-        while (container && !container.querySelector('div[role="button"]')) {
+        while (container && !container.querySelector(SEND)) {
             container = container.parentElement;
         }
         if (container) {
-            var btns = container.querySelectorAll('div[role="button"]:not(.ds-toggle-button)');
+            var btns = container.querySelectorAll(SEND);
             var sendBtn = btns[btns.length - 1];
-            if (sendBtn && sendBtn.getAttribute('aria-disabled') === 'false'
+            if (sendBtn && sendBtn.getAttribute('aria-disabled') !== 'true' && !sendBtn.disabled
                 && sendBtn.querySelectorAll('svg').length > 0) {
                 sendBtn.click();
                 return { ok: true };
@@ -449,7 +409,8 @@ async function waitForFilePreview(page, fileName) {
             var box = document.querySelector('${TEXTAREA_SELECTOR}');
             if (!box) return false;
             var c = box.parentElement;
-            while (c && !c.querySelector('div[role="button"]')) c = c.parentElement;
+            var SEND = ${JSON.stringify(SEND_BUTTON_SELECTOR)};
+            while (c && !c.querySelector(SEND)) c = c.parentElement;
             if (!c) return false;
             return !!c.querySelector('img[src], canvas, video, [style*="background-image"], [class*="preview"], [class*="upload"]');
         })()`);
@@ -458,7 +419,7 @@ async function waitForFilePreview(page, fileName) {
     return false;
 }
 
-export async function sendWithFile(page, filePath, prompt) {
+export async function sendWithFile(page, filePath, prompt, requireFresh = false) {
     const fs = await import('node:fs');
     const path = await import('node:path');
     const absPath = path.default.resolve(filePath);
@@ -483,6 +444,7 @@ export async function sendWithFile(page, filePath, prompt) {
     })()`);
     await page.wait(0.5);
 
+    if (requireFresh && await page.evaluate(FRESH_COMPOSER) !== true) throw freshChatError();
     let uploaded = false;
     if (page.setFileInput) {
         try {
@@ -490,13 +452,14 @@ export async function sendWithFile(page, filePath, prompt) {
             uploaded = true;
         } catch (err) {
             const msg = String(err?.message || err);
-            if (!msg.includes('Unknown action') && !msg.includes('not supported') && !msg.includes('Not allowed')) {
+            if (!msg.includes('Unknown action') && !msg.includes('not supported') && !msg.includes('Not allowed') && !msg.includes('fileChooserOpened not received')) {
                 throw err;
             }
         }
     }
 
     if (!uploaded) {
+        if (requireFresh && await page.evaluate(FRESH_COMPOSER) !== true) throw freshChatError();
         const content = fs.default.readFileSync(absPath);
         const base64 = content.toString('base64');
         const fallbackResult = await page.evaluate(`(async () => {
@@ -535,11 +498,12 @@ export async function sendWithFile(page, filePath, prompt) {
             var box = document.querySelector('${TEXTAREA_SELECTOR}');
             if (!box) return false;
             var c = box.parentElement;
-            while (c && !c.querySelector('div[role="button"]')) c = c.parentElement;
+            var SEND = ${JSON.stringify(SEND_BUTTON_SELECTOR)};
+            while (c && !c.querySelector(SEND)) c = c.parentElement;
             if (!c) return false;
-            var btns = c.querySelectorAll('div[role="button"]:not(.ds-toggle-button)');
+            var btns = c.querySelectorAll(SEND);
             var last = btns[btns.length - 1];
-            return !!(last && last.getAttribute('aria-disabled') === 'false');
+            return !!(last && last.getAttribute('aria-disabled') !== 'true' && !last.disabled && last.querySelector('svg'));
         })()`);
         if (enabled) {
             sendEnabled = true;
@@ -551,7 +515,7 @@ export async function sendWithFile(page, filePath, prompt) {
         return { ok: false, reason: 'send button did not enable after upload' };
     }
 
-    return sendMessage(page, prompt);
+    return sendMessage(page, prompt, requireFresh);
 }
 
 // Retries on CDP "Promise was collected" errors caused by DeepSeek's SPA router transitions.

@@ -5,11 +5,13 @@ const {
   mockSendCommand,
   mockSetDaemonCommandTimeoutSeconds,
   mockFindShadowedUserAdapters,
+  mockGetCachedLatestExtensionVersion,
 } = vi.hoisted(() => ({
   mockGetDaemonHealth: vi.fn(),
   mockSendCommand: vi.fn(),
   mockSetDaemonCommandTimeoutSeconds: vi.fn(),
   mockFindShadowedUserAdapters: vi.fn(),
+  mockGetCachedLatestExtensionVersion: vi.fn(),
 }));
 
 vi.mock('./browser/daemon-transport.js', async (importOriginal) => {
@@ -37,6 +39,17 @@ vi.mock('./adapter-shadow.js', async () => {
   };
 });
 
+const {
+  mockIsAppManagedRuntime,
+} = vi.hoisted(() => ({
+  mockIsAppManagedRuntime: vi.fn(() => false),
+}));
+
+vi.mock('./update-check.js', () => ({
+  getCachedLatestExtensionVersion: mockGetCachedLatestExtensionVersion,
+  isAppManagedRuntime: mockIsAppManagedRuntime,
+}));
+
 import { renderBrowserDoctorReport, runBrowserDoctor } from './doctor.js';
 
 describe('doctor report rendering', () => {
@@ -45,6 +58,8 @@ describe('doctor report rendering', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     mockFindShadowedUserAdapters.mockReturnValue([]);
+    mockGetCachedLatestExtensionVersion.mockReturnValue(undefined);
+    mockIsAppManagedRuntime.mockReturnValue(false);
     // Doctor always runs a live daemon-to-extension command. Tests that want
     // connectivity to fail override this result.
     mockSendCommand.mockResolvedValue([]);
@@ -52,6 +67,7 @@ describe('doctor report rendering', () => {
 
   it('renders OK-style report when daemon and extension connected', () => {
     const text = strip(renderBrowserDoctorReport({
+      ok: true,
       cliVersion: '1.7.9',
       daemonRunning: true,
       daemonVersion: '1.7.9',
@@ -69,6 +85,7 @@ describe('doctor report rendering', () => {
 
   it('renders a warning when daemon version is stale', () => {
     const text = strip(renderBrowserDoctorReport({
+      ok: false,
       cliVersion: '1.7.9',
       daemonRunning: true,
       daemonVersion: '1.7.6',
@@ -85,6 +102,7 @@ describe('doctor report rendering', () => {
 
   it('renders MISSING when daemon not running', () => {
     const text = strip(renderBrowserDoctorReport({
+      ok: false,
       daemonRunning: false,
       extensionConnected: false,
       issues: ['Daemon is not running.'],
@@ -97,6 +115,7 @@ describe('doctor report rendering', () => {
 
   it('renders extension not connected when daemon is running', () => {
     const text = strip(renderBrowserDoctorReport({
+      ok: false,
       daemonRunning: true,
       extensionConnected: false,
       issues: ['Daemon is running but the Chrome extension is not connected.'],
@@ -108,6 +127,7 @@ describe('doctor report rendering', () => {
 
   it('renders a warning when the extension version is unknown', () => {
     const text = strip(renderBrowserDoctorReport({
+      ok: false,
       daemonRunning: true,
       extensionConnected: true,
       issues: ['Extension is connected but did not report a version.'],
@@ -120,6 +140,7 @@ describe('doctor report rendering', () => {
 
   it('renders connectivity OK when live test succeeds', () => {
     const text = strip(renderBrowserDoctorReport({
+      ok: true,
       daemonRunning: true,
       extensionConnected: true,
       connectivity: { ok: true, durationMs: 1234 },
@@ -131,6 +152,7 @@ describe('doctor report rendering', () => {
 
   it('renders connected profiles when multiple are present', () => {
     const text = strip(renderBrowserDoctorReport({
+      ok: true,
       daemonRunning: true,
       extensionConnected: false,
       profiles: [
@@ -147,6 +169,7 @@ describe('doctor report rendering', () => {
 
   it('renders unstable extension state when live connectivity and status disagree', () => {
     const text = strip(renderBrowserDoctorReport({
+      ok: false,
       daemonRunning: true,
       extensionConnected: true,
       extensionFlaky: true,
@@ -160,6 +183,7 @@ describe('doctor report rendering', () => {
 
   it('renders unstable daemon state when live connectivity and status disagree', () => {
     const text = strip(renderBrowserDoctorReport({
+      ok: false,
       daemonRunning: false,
       daemonFlaky: true,
       extensionConnected: false,
@@ -183,6 +207,30 @@ describe('doctor report rendering', () => {
     expect(report.issues).toEqual(expect.arrayContaining([
       expect.stringContaining('Daemon is not running'),
     ]));
+  });
+
+  // `ok` is what `doctor --strict` turns into an exit code, so it must track the
+  // same condition the text renderer uses for "Everything looks good!".
+  it('reports ok: false when the report carries issues', async () => {
+    mockSendCommand.mockRejectedValueOnce(new Error('Could not start daemon'));
+    mockGetDaemonHealth.mockResolvedValueOnce({ state: 'stopped', status: null });
+
+    const report = await runBrowserDoctor();
+
+    expect(report.issues.length).toBeGreaterThan(0);
+    expect(report.ok).toBe(false);
+  });
+
+  it('reports ok: true when the bridge is healthy', async () => {
+    mockGetDaemonHealth.mockResolvedValueOnce({
+      state: 'ready',
+      status: { extensionConnected: true, extensionVersion: '1.0.23', extensionCompatRange: '>=1.8.0', daemonVersion: '1.8.7' },
+    });
+
+    const report = await runBrowserDoctor({ cliVersion: '1.8.7' });
+
+    expect(report.issues).toEqual([]);
+    expect(report.ok).toBe(true);
   });
 
   it('reports a stale default profile when it is not among the connected profiles', async () => {
@@ -318,6 +366,58 @@ describe('doctor report rendering', () => {
     ]));
   });
 
+  it('warns when the connected extension predates command journal support', async () => {
+    mockGetDaemonHealth.mockResolvedValueOnce({
+      state: 'ready',
+      status: {
+        daemonVersion: '1.8.8',
+        extensionConnected: true,
+        extensionVersion: '1.0.21',
+        extensionCompatRange: '>=1.7.0',
+      },
+    });
+
+    const report = await runBrowserDoctor({ cliVersion: '1.8.8' });
+    const text = strip(renderBrowserDoctorReport(report));
+
+    expect(report.issues).toEqual(expect.arrayContaining([
+      expect.stringContaining('Extension v1.0.21 does not report command journal support'),
+    ]));
+    expect(text).toContain('[WARN] Extension: connected (v1.0.21)');
+    expect(text).not.toContain('Everything looks good!');
+  });
+
+  it('does not warn at the command journal compatibility floor', async () => {
+    mockGetDaemonHealth.mockResolvedValueOnce({
+      state: 'ready',
+      status: {
+        daemonVersion: '1.8.8',
+        extensionConnected: true,
+        extensionVersion: '1.0.22',
+        extensionCompatRange: '>=1.7.0',
+      },
+    });
+
+    const report = await runBrowserDoctor({ cliVersion: '1.8.8' });
+
+    expect(report.issues).not.toEqual(expect.arrayContaining([
+      expect.stringContaining('does not report command journal support'),
+    ]));
+  });
+
+  it('warns for legacy extension versions without the independent-version handshake', async () => {
+    mockGetDaemonHealth.mockResolvedValueOnce({
+      state: 'ready',
+      status: { daemonVersion: '1.8.8', extensionConnected: true, extensionVersion: '1.7.2' },
+    });
+
+    const report = await runBrowserDoctor({ cliVersion: '1.8.8' });
+
+    expect(report.issues).toEqual(expect.arrayContaining([
+      expect.stringContaining('Extension v1.7.2 does not report command journal support'),
+    ]));
+  });
+
   it('reports local adapter shadows as a warning issue', async () => {
     const status = {
       state: 'ready' as const,
@@ -366,6 +466,33 @@ describe('doctor report rendering', () => {
     expect(report.profiles).toHaveLength(2);
     expect(report.issues).toEqual(expect.arrayContaining([
       expect.stringContaining('Multiple Chrome profiles are connected'),
+    ]));
+  });
+
+  it('uses OpenCLIApp update hint for incompatible extension when app-managed', async () => {
+    const status = {
+      state: 'ready' as const,
+      status: {
+        daemonVersion: '1.8.6',
+        extensionConnected: true,
+        extensionVersion: '2.0.0',
+        extensionCompatRange: '>=2.0.0',
+        pending: 0,
+      },
+    };
+    mockGetDaemonHealth.mockResolvedValue(status);
+    mockIsAppManagedRuntime.mockReturnValue(true);
+
+    const appReport = await runBrowserDoctor({ cliVersion: '1.8.6' });
+    expect(appReport.issues).toEqual(expect.arrayContaining([
+      expect.stringContaining('Update OpenCLIApp'),
+    ]));
+    expect(appReport.issues.join('\n')).not.toContain('Update the CLI: npm install -g @jackwener/opencli');
+
+    mockIsAppManagedRuntime.mockReturnValue(false);
+    const cliReport = await runBrowserDoctor({ cliVersion: '1.8.6' });
+    expect(cliReport.issues).toEqual(expect.arrayContaining([
+      expect.stringContaining('Update the CLI: npm install -g @jackwener/opencli'),
     ]));
   });
 });

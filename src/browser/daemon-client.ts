@@ -5,11 +5,12 @@
  */
 
 import { sleep } from '../utils.js';
+import type { SlotGrantData, SlotPolicy } from '../site-slots.js';
 import { BrowserConnectError, SessionBusyError } from '../errors.js';
 import { COMMAND_RESULT_UNKNOWN_CODE, COMMAND_RESULT_UNKNOWN_HINT } from '../daemon-utils.js';
-import { classifyBrowserError } from './errors.js';
+import { classifyBrowserError, isUnknownOutcomeError } from './errors.js';
 import { profileRouteParams, resolveProfileSelection } from './profile.js';
-import { DEFAULT_BROWSER_CONNECT_TIMEOUT } from './config.js';
+import { DEFAULT_BROWSER_CONNECT_TIMEOUT, getConfiguredBrowserCommandTimeout } from './config.js';
 import { ensureBrowserBridgeReady } from './daemon-lifecycle.js';
 import { isPreDispatchError } from './bridge-readiness.js';
 import {
@@ -93,6 +94,21 @@ export async function releaseSiteSessionLease(params: {
 }
 
 /**
+ * Borrow one slot of a pooled site for this run. Resolves to the slot's
+ * persistent session name once the daemon's admission queue grants it. The
+ * caller must have set the run context so later execs heartbeat the slot.
+ */
+export async function acquireSiteSlot(params: SlotPolicy & {
+  site: string;
+  waitMs: number;
+  contextId?: string;
+  preferredContextId?: string;
+}): Promise<SlotGrantData> {
+  // timeoutMs lifts the client HTTP deadline past the daemon's own wait timer.
+  return await sendCommand('slot-acquire', { ...params, timeoutMs: params.waitMs }) as SlotGrantData;
+}
+
+/**
  * Transport-level deadlines share one source of truth: `body.timeout` (seconds).
  * The daemon arms its per-command timer from it, the extension derives its CDP
  * deadline from the same value, and the client HTTP abort fires only after the
@@ -118,7 +134,8 @@ export function setDaemonCommandTimeoutSeconds(seconds: number | null): void {
 }
 
 function effectiveCommandTimeoutSeconds(params: Omit<DaemonCommand, 'id' | 'action'>): number {
-  const base = _userCommandTimeoutSeconds ?? DEFAULT_COMMAND_TIMEOUT_SECONDS;
+  const envTimeout = getConfiguredBrowserCommandTimeout();
+  const base = _userCommandTimeoutSeconds ?? envTimeout ?? DEFAULT_COMMAND_TIMEOUT_SECONDS;
   if (typeof params.timeoutMs === 'number' && params.timeoutMs > 0) {
     return Math.max(base, Math.ceil((params.timeoutMs + EXTENSION_OP_TIMEOUT_MARGIN_MS) / 1000));
   }
@@ -130,7 +147,7 @@ function effectiveCommandTimeoutSeconds(params: Omit<DaemonCommand, 'id' | 'acti
  * journal.ts). From this version on, re-sending the SAME command id is safe:
  * the executor replays the recorded result instead of re-executing.
  */
-const MIN_JOURNAL_EXTENSION_VERSION = '1.0.22';
+export const MIN_JOURNAL_EXTENSION_VERSION = '1.0.22';
 
 function versionAtLeast(version: string | null | undefined, min: string): boolean {
   if (!version) return false;
@@ -144,27 +161,12 @@ function versionAtLeast(version: string | null | undefined, min: string): boolea
   return true;
 }
 
-/** Error codes meaning the executor's outcome is genuinely unknown — never auto-retry. */
-const UNKNOWN_OUTCOME_CODES = new Set(['command_result_unknown', 'command_lost', 'result_evicted']);
-
-/**
- * True when a thrown error carries an unknown-outcome code — the browser-side
- * command may still be running even though the client gave up. Callers use this
- * to decide whether it is safe to release a persistent site-session lease: it is
- * not, because the still-running command keeps mutating the tab. Walks the cause
- * chain so a wrapped `BrowserCommandError` is still recognized.
- */
-export function isUnknownOutcomeError(err: unknown): boolean {
-  const seen = new Set<unknown>();
-  let current: unknown = err;
-  while (current && typeof current === 'object' && !seen.has(current)) {
-    seen.add(current);
-    const code = (current as { code?: unknown }).code;
-    if (typeof code === 'string' && UNKNOWN_OUTCOME_CODES.has(code)) return true;
-    current = (current as { cause?: unknown }).cause;
-  }
-  return false;
+export function supportsCommandJournal(version: string | null | undefined, compatRange: string | null | undefined): boolean {
+  // compatRange marks the independently versioned extension line.
+  return !!compatRange && versionAtLeast(version, MIN_JOURNAL_EXTENSION_VERSION);
 }
+
+export { isUnknownOutcomeError } from './errors.js';
 
 /** Max transport attempts for one logical command (same id throughout). */
 const TRANSPORT_MAX_ATTEMPTS = 4;
@@ -199,12 +201,20 @@ function isPreConnectFetchError(err: unknown): boolean {
   return false;
 }
 
-export interface DaemonCommand {
+export interface DaemonCommand extends Partial<SlotPolicy> {
   id: string;
-  action: 'exec' | 'navigate' | 'tabs' | 'cookies' | 'screenshot' | 'close-window' | 'set-file-input' | 'insert-text' | 'bind' | 'network-capture-start' | 'network-capture-read' | 'wait-download' | 'cdp' | 'frames' | 'lease-release';
+  action: 'chrome-call' | 'chrome-describe' | 'exec' | 'navigate' | 'tabs' | 'cookies' | 'screenshot' | 'close-window' | 'close-owned-tab' | 'sessions' | 'set-file-input' | 'insert-text' | 'bind' | 'network-capture-start' | 'network-capture-read' | 'wait-download' | 'cdp' | 'frames' | 'lease-release' | 'slot-acquire' | 'interact';
+  retainIncomplete?: boolean;
+  /** slot-acquire: pooled site and queue wait budget (policy fields via SlotPolicy). */
+  site?: string;
+  waitMs?: number;
   /** Target page identity (targetId). Cross-layer contract with the extension. */
   page?: string;
   code?: string;
+  /** Internal idempotent setup after a confirmed navigate. Never set for user scripts. */
+  navigationSettle?: boolean;
+  chromeMethod?: string;
+  chromeArgs?: unknown[];
   session?: string;
   surface?: 'browser' | 'adapter';
   /** Adapter site session lifecycle. Persistent site sessions do not idle-expire. */
@@ -231,6 +241,14 @@ export interface DaemonCommand {
   pattern?: string;
   /** Download wait timeout in milliseconds */
   timeoutMs?: number;
+  locator?: {
+    css?: string;
+    role?: string;
+    name?: string;
+    label?: string;
+    text?: string;
+    testid?: string;
+  };
   cdpMethod?: string;
   cdpParams?: Record<string, unknown>;
   /** Window foreground/background policy for owned Browser Bridge containers. */
@@ -340,6 +358,15 @@ async function sendCommandRaw(
   const contextId = routing.contextId;
   const preferredContextId = routing.preferredContextId;
   const windowMode = params.windowMode ?? envWindowMode;
+  // Override the owned session idle timeout, not the container window lifetime.
+  // Explicit close still releases ephemeral sessions; persistent adapter sessions
+  // and borrowed bound tabs ignore idle timeouts. Per-command values take priority.
+  // The extension ignores 0, so only positive integers are forwarded.
+  const rawIdleTimeout = process.env.OPENCLI_BROWSER_IDLE_TIMEOUT;
+  const envIdleTimeout = rawIdleTimeout && /^\d+$/.test(rawIdleTimeout) && Number(rawIdleTimeout) > 0
+    ? Number(rawIdleTimeout)
+    : undefined;
+  const idleTimeout = params.idleTimeout ?? envIdleTimeout;
 
   let id = generateId();
   let ensureUsed = false;
@@ -360,7 +387,7 @@ async function sendCommandRaw(
       preferredContextId,
       verbose: false,
     });
-    executorJournaled = versionAtLeast(health.status?.extensionVersion, MIN_JOURNAL_EXTENSION_VERSION);
+    executorJournaled = supportsCommandJournal(health.status?.extensionVersion, health.status?.extensionCompatRange);
   };
 
   for (let attempt = 1; attempt <= TRANSPORT_MAX_ATTEMPTS; attempt++) {
@@ -381,6 +408,7 @@ async function sendCommandRaw(
       ...(contextId && { contextId }),
       ...(preferredContextId && { preferredContextId }),
       ...(windowMode && { windowMode }),
+      ...(idleTimeout !== undefined && { idleTimeout }),
       // Carry the run identity so the daemon can acquire/refresh the write
       // lease on the persistent site session. The same runId across every exec
       // of one command is the heartbeat that keeps a long-running holder alive.
@@ -405,11 +433,11 @@ async function sendCommandRaw(
       // A second concurrent write on the same persistent site session is
       // rejected before the daemon dispatches anything — terminal, never
       // retried, and surfaced as a CliError so the busy message is the output.
-      if (result.errorCode === 'session_busy') {
+      if (result.errorCode === 'session_busy' || result.errorCode === 'slot_wait_timeout' || result.errorCode === 'slot_conflict') {
         throw new SessionBusyError(result.error ?? 'The site session is busy.', result.errorHint);
       }
 
-      if (result.errorCode && UNKNOWN_OUTCOME_CODES.has(result.errorCode)) {
+      if (isUnknownOutcomeError({ code: result.errorCode })) {
         throw new BrowserCommandError(result.error ?? 'Browser command result is unknown', result.errorCode, result.errorHint);
       }
 
@@ -435,7 +463,7 @@ async function sendCommandRaw(
       }
 
       const advice = classifyBrowserError(new BrowserCommandError(result.error ?? '', result.errorCode));
-      if (advice.kind === 'extension-transient' && !semanticRetryUsed) {
+      if (result.errorCode && advice.kind === 'extension-transient' && !semanticRetryUsed) {
         semanticRetryUsed = true;
         id = generateId();
         await sleep(advice.delayMs);

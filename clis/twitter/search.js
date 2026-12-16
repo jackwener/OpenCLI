@@ -1,6 +1,6 @@
 import { ArgumentError, AuthRequiredError, CommandExecutionError } from '@jackwener/opencli/errors';
 import { cli, Strategy } from '@jackwener/opencli/registry';
-import { extractMedia, extractCard, extractQuotedTweet, normalizeTwitterGraphqlPayload, resolveTwitterOperationMetadata, describeTwitterApiError } from './shared.js';
+import { extractAuthorAvatar, extractMedia, extractCard, extractQuotedTweet, normalizeTwitterGraphqlPayload, resolveTwitterOperationMetadata, describeTwitterApiError } from './shared.js';
 import { TWITTER_BEARER_TOKEN, applyTopByEngagement } from './utils.js';
 
 // ── Public-search operator surface ─────────────────────────────────────
@@ -216,10 +216,14 @@ function tweetToRow(result, seen) {
     return {
         id: tweet.rest_id,
         author: tweetUser?.core?.screen_name || tweetUser?.legacy?.screen_name || '',
+        author_avatar: extractAuthorAvatar(tweetUser),
+        author_verified: Boolean(tweetUser?.is_blue_verified || tweetUser?.legacy?.verified),
         bio,
         text: tweet.note_tweet?.note_tweet_results?.result?.text || tweet.legacy?.full_text || '',
         created_at: tweet.legacy?.created_at || '',
         likes: tweet.legacy?.favorite_count || 0,
+        retweets: tweet.legacy?.retweet_count || 0,
+        replies: tweet.legacy?.reply_count || 0,
         views: tweet.views?.count || '0',
         url: `https://x.com/i/status/${tweet.rest_id}`,
         ...extractMedia(tweet.legacy),
@@ -275,7 +279,7 @@ cli({
         { name: 'limit', type: 'int', default: 15, help: 'Maximum number of tweets to return (default 15). Result count after server-side filtering.' },
         { name: 'top-by-engagement', type: 'int', default: 0, help: 'When set to N>0, re-rank the results by weighted engagement (likes×1 + retweets×3 + replies×2 + bookmarks×5 + log10(views+1)×0.5) and return the top N. Default 0 keeps X\'s native ordering.' },
     ],
-    columns: ['id', 'author', 'bio', 'text', 'created_at', 'likes', 'views', 'url', 'has_media', 'media_urls', 'media_posters', 'card', 'quoted_tweet'],
+    columns: ['id', 'author', 'author_avatar', 'bio', 'text', 'created_at', 'likes', 'retweets', 'replies', 'views', 'url', 'has_media', 'media_urls', 'media_posters', 'media_durations', 'card', 'quoted_tweet', 'author_verified'],
     func: async (page, kwargs) => {
         const finalQuery = buildSearchQuery(kwargs.query, kwargs);
         if (!finalQuery) {
@@ -299,8 +303,9 @@ cli({
         const product = resolveSearchProduct(kwargs);
         const results = [];
         const seen = new Set();
+        const seenCursors = new Set();
         let cursor = null;
-        // Runaway guard only; --limit and cursor exhaustion control normal pagination.
+        // Runaway guard only; --limit, empty pages, and cursor exhaustion control normal pagination.
         for (let i = 0; i < MAX_PAGINATION_PAGES && results.length < kwargs.limit; i++) {
             const fetchCount = Number(kwargs.limit) - results.length + 10;
             const [requestUrl, requestPayload] = buildSearchTimelineRequest(operation, finalQuery, product, fetchCount, cursor);
@@ -323,7 +328,8 @@ cli({
             }
             const { rows, nextCursor } = parseSearchTimeline(data, seen);
             results.push(...rows);
-            if (!nextCursor || nextCursor === cursor) break;
+            if (rows.length === 0 || !nextCursor || nextCursor === cursor || seenCursors.has(nextCursor)) break;
+            seenCursors.add(nextCursor);
             cursor = nextCursor;
         }
         const trimmed = results.slice(0, kwargs.limit);

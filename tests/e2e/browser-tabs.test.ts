@@ -1,10 +1,11 @@
-import { afterEach, describe, expect, it } from 'vitest';
-import { createServer, request, type IncomingMessage, type ServerResponse } from 'node:http';
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { parseJsonOutput, runCli } from './helpers.js';
+import { parseJsonOutput, runCli as runBuiltCli } from './helpers.js';
+import { installTestBridge, type TestBridge } from './bridge-install.js';
 
 // Match the running CLI's package version so BrowserBridge does not classify
 // this fake daemon as stale (PR #1399 auto-restarts daemons whose
@@ -33,42 +34,12 @@ type FakeDaemon = {
   maxInFlightExec: () => number;
 };
 
-const DAEMON_PORT = 19825;
+let install: TestBridge;
+beforeAll(async () => { install = await installTestBridge(); });
+afterAll(() => install?.cleanup());
 
-function sleep(ms: number): Promise<void> {
-  return new Promise(resolve => setTimeout(resolve, ms));
-}
-
-async function shutdownExistingDaemon(): Promise<void> {
-  await new Promise<void>((resolve) => {
-    let settled = false;
-    const finish = () => {
-      if (!settled) {
-        settled = true;
-        resolve();
-      }
-    };
-
-    const req = request({
-      host: '127.0.0.1',
-      port: DAEMON_PORT,
-      path: '/shutdown',
-      method: 'POST',
-      headers: { 'X-OpenCLI': '1' },
-      timeout: 500,
-    }, (res) => {
-      res.resume();
-      res.on('end', finish);
-      res.on('close', finish);
-    });
-
-    req.on('timeout', () => req.destroy());
-    req.on('error', finish);
-    req.on('close', finish);
-    req.end();
-  });
-
-  await sleep(100);
+function runCli(args: string[], options: Parameters<typeof runBuiltCli>[1] = {}) {
+  return runBuiltCli(args, { ...options, root: install.app, env: { ...install.env, ...options.env } });
 }
 
 async function readBody(req: IncomingMessage): Promise<string> {
@@ -86,8 +57,6 @@ function json(res: ServerResponse, status: number, payload: unknown): void {
 }
 
 async function startFakeDaemon(): Promise<FakeDaemon> {
-  await shutdownExistingDaemon();
-
   const tabs = new Map<string, FakeTab>([
     ['tab-1', { page: 'tab-1', url: 'https://one.example/', title: 'tab-one', active: true }],
     ['tab-2', { page: 'tab-2', url: 'https://two.example/', title: 'tab-two', active: false }],
@@ -109,7 +78,7 @@ async function startFakeDaemon(): Promise<FakeDaemon> {
         extensionVersion: 'test',
         pending: 0,
         memoryMB: 1,
-        port: DAEMON_PORT,
+        port: install.port,
       });
       return;
     }
@@ -222,36 +191,13 @@ async function startFakeDaemon(): Promise<FakeDaemon> {
     }
   });
 
-  let lastBindError: unknown;
-  for (let attempt = 0; attempt < 10; attempt++) {
-    try {
-      await new Promise<void>((resolve, reject) => {
-        server.once('error', reject);
-        server.listen(DAEMON_PORT, '127.0.0.1', () => {
-          server.off('error', reject);
-          resolve();
-        });
-      });
-      lastBindError = undefined;
-      break;
-    } catch (err: any) {
-      lastBindError = err;
-      if (err?.code !== 'EADDRINUSE') {
-        break;
-      }
-      await shutdownExistingDaemon();
-      await sleep(100);
-    }
-  }
-
-  if (lastBindError) {
-    throw lastBindError;
-  }
-
-  const address = server.address();
-  if (!address || typeof address !== 'object') {
-    throw new Error(`Failed to bind fake daemon port ${DAEMON_PORT}`);
-  }
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(install.port, '127.0.0.1', () => {
+      server.off('error', reject);
+      resolve();
+    });
+  });
 
   return {
     close: async () => {
@@ -266,7 +212,7 @@ async function startFakeDaemon(): Promise<FakeDaemon> {
 describe('browser tab CLI e2e', () => {
   const daemons: FakeDaemon[] = [];
   const cacheDirs: string[] = [];
-  const browserArgs = (session: string, ...args: string[]) => ['browser', session, ...args];
+  const browserArgs = (session: string, ...args: string[]) => ['browser', '--session', session, ...args];
 
   afterEach(async () => {
     while (daemons.length > 0) {

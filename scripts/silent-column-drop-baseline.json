@@ -287,34 +287,6 @@
     ]
   },
   {
-    "command": "binance/gainers",
-    "file": "clis/binance/gainers.js",
-    "missing": [
-      "sort_change"
-    ]
-  },
-  {
-    "command": "binance/losers",
-    "file": "clis/binance/losers.js",
-    "missing": [
-      "sort_change"
-    ]
-  },
-  {
-    "command": "binance/ticker",
-    "file": "clis/binance/ticker.js",
-    "missing": [
-      "sort_volume"
-    ]
-  },
-  {
-    "command": "binance/top",
-    "file": "clis/binance/top.js",
-    "missing": [
-      "sort_volume"
-    ]
-  },
-  {
     "command": "bloomberg/news",
     "file": "clis/bloomberg/news.js",
     "missing": [
@@ -465,19 +437,6 @@
     ]
   },
   {
-    "command": "jd/item",
-    "file": "clis/jd/item.js",
-    "missing": [
-      "hasProductMarker",
-      "hasSecurityChallenge",
-      "href",
-      "isLoginPage",
-      "isProductPage",
-      "looksBlocked",
-      "onExpectedItemUrl"
-    ]
-  },
-  {
     "command": "jianyu/search",
     "file": "clis/jianyu/search.js",
     "missing": [
@@ -499,14 +458,6 @@
       "detail_reason",
       "notice_id",
       "source_id"
-    ]
-  },
-  {
-    "command": "jike/notifications",
-    "file": "clis/jike/notifications.js",
-    "missing": [
-      "actionType",
-      "fromUser"
     ]
   },
   {
@@ -553,13 +504,6 @@
     ]
   },
   {
-    "command": "linux-do/tags",
-    "file": "clis/linux-do/tags.js",
-    "missing": [
-      "id"
-    ]
-  },
-  {
     "command": "paperreview/review",
     "file": "clis/paperreview/review.js",
     "missing": [
@@ -603,15 +547,6 @@
     "file": "clis/twitter/bookmarks.js",
     "missing": [
       "name"
-    ]
-  },
-  {
-    "command": "twitter/list-remove",
-    "file": "clis/twitter/list-remove.js",
-    "missing": [
-      "method",
-      "ts",
-      "url"
     ]
   },
   {
@@ -759,58 +694,6 @@
       "seller_score",
       "seller_url",
       "status"
-    ]
-  },
-  {
-    "command": "xianyu/search",
-    "file": "clis/xianyu/search.js",
-    "missing": [
-      "extra",
-      "original_price"
-    ]
-  },
-  {
-    "command": "xiaohongshu/creator-note-detail",
-    "file": "clis/xiaohongshu/creator-note-detail.js",
-    "missing": [
-      "label"
-    ]
-  },
-  {
-    "command": "xiaohongshu/creator-notes-summary",
-    "file": "clis/xiaohongshu/creator-notes-summary.js",
-    "missing": [
-      "published_at",
-      "top_interest_pct",
-      "top_source_pct"
-    ]
-  },
-  {
-    "command": "xiaohongshu/creator-notes",
-    "file": "clis/xiaohongshu/creator-notes-summary.js",
-    "missing": [
-      "avg_view_time",
-      "published_at",
-      "rise_fans",
-      "shares",
-      "top_interest",
-      "top_interest_pct",
-      "top_source",
-      "top_source_pct"
-    ]
-  },
-  {
-    "command": "xiaohongshu/download",
-    "file": "clis/xiaohongshu/download.js",
-    "missing": [
-      "url"
-    ]
-  },
-  {
-    "command": "xiaohongshu/search",
-    "file": "clis/xiaohongshu/search.js",
-    "missing": [
-      "author_url"
     ]
   },
   {
