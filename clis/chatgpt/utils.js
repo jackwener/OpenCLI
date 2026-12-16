@@ -313,10 +313,23 @@ export async function isOnChatGPT(page) {
 const COMPOSER_WAIT_SELECTOR = '#prompt-textarea, [data-testid="prompt-textarea"]';
 const CONVERSATION_LINK_SELECTOR = 'a[href*="/c/"]';
 const PROJECT_LINK_SELECTOR = 'a[href*="/g/g-p-"]';
-// Selector used by detail.js to wait for at least one rendered message bubble
-// after navigating to /c/<id>; mirrors the markup queried by getVisibleMessages.
-// 2026-10 redesign: turns are [data-chatgpt-search-unit-key="…:user|:assistant"].
-export const CONVERSATION_MESSAGE_SELECTOR = '[data-message-author-role], article[data-testid*="conversation-turn"], [data-chatgpt-search-unit-key]';
+const TURN_SELECTOR = 'article[data-testid*="conversation-turn"], section[data-testid*="conversation-turn"], [data-chatgpt-search-unit-key]';
+export const CONVERSATION_MESSAGE_SELECTOR = '[data-message-author-role], ' + TURN_SELECTOR;
+
+// Read-only content can live inside a display:contents wrapper. Keep the
+// stricter hit-target checks for composer controls and clicks.
+function renderedContent(node) {
+    if (!(node instanceof HTMLElement) || node.closest('[hidden], [inert], [aria-hidden="true"]')) return false;
+    const hasBox = element => {
+        const rect = element.getBoundingClientRect();
+        return rect.height > 0 && (rect.width > 0 || document.documentElement.clientWidth === 0);
+    };
+    const style = getComputedStyle(node);
+    if (style.display === 'none' || style.visibility === 'hidden') return false;
+    if (hasBox(node)) return true;
+    return Array.from(node.querySelectorAll('span, p, div, [data-message-author-role]')).some(child =>
+        !child.closest('[hidden], [inert], [aria-hidden="true"]') && hasBox(child) && getComputedStyle(child).visibility !== 'hidden');
+}
 
 async function activateChatGPTSessionTab(page) {
     if (typeof page.tabs !== 'function' || typeof page.selectTab !== 'function') return;
@@ -1300,13 +1313,7 @@ export async function getVisibleMessages(page, { textOnly = false } = {}) {
     const includeHtml = textOnly ? 'false' : 'true';
     const result = requireArrayEvaluateResult(unwrapEvaluateResult(await page.evaluate(`(() => {
         const includeHtml = ${includeHtml};
-        const isVisible = (el) => {
-            if (!(el instanceof HTMLElement)) return false;
-            const style = window.getComputedStyle(el);
-            if (style.display === 'none' || style.visibility === 'hidden') return false;
-            const rect = el.getBoundingClientRect();
-            return rect.width > 0 && rect.height > 0;
-        };
+        const isVisible = ${renderedContent.toString()};
         const normalize = (value) => String(value || '').replace(/\\u00a0/g, ' ').replace(/[ \\t]+\\n/g, '\\n').replace(/\\n{3,}/g, '\\n\\n').trim();
         const roleOf = (node) => {
             const attr = node.getAttribute('data-message-author-role') || node.getAttribute('data-author') || '';
@@ -1324,18 +1331,25 @@ export async function getVisibleMessages(page, { textOnly = false } = {}) {
             return '';
         };
 
-        let nodes = Array.from(document.querySelectorAll('[data-message-author-role], article[data-testid*="conversation-turn"], [data-chatgpt-search-unit-key]'));
-        nodes = nodes.filter((node) => node instanceof HTMLElement && isVisible(node));
-
+        const nodes = document.querySelectorAll(${JSON.stringify(CONVERSATION_MESSAGE_SELECTOR)});
         const rows = [];
         const seen = new Set();
         for (const node of nodes) {
+            if (!isVisible(node)) continue;
             let role = roleOf(node);
             const roleNode = node.querySelector('[data-message-author-role], [data-author]');
             if (!role && roleNode) role = roleOf(roleNode);
+            // Only the turn's own heading labels a role. A quoted heading
+            // inside Markdown is message content.
+            const heading = !role && node.matches('article, section') && node.querySelector(':scope > :is(h1,h2,h3,h4,h5,h6):first-child');
+            if (heading) {
+                const label = heading.textContent.trim();
+                if (/^(?:chatgpt|assistant|助理|助手)\\s*(?:said|說|说)?[：:]?$/i.test(label)) role = 'Assistant';
+                if (/^(?:you|user|你|您)\\s*(?:said|說|说)?[：:]?$/i.test(label)) role = 'User';
+            }
             if (!role) continue;
 
-            let contentNode = node.querySelector('[data-markdown-copy="contents"], [data-markdown-text-style="assistant-message"], [data-user-message-bubble] [data-search-result-target]')
+            let contentNode = node.querySelector('[data-markdown-copy="contents"], [data-markdown-text-style="assistant-message"], [data-user-message-bubble] [data-search-result-target], [data-testid="collapsible-user-message-content"]')
                 || node.querySelector('[data-message-author-role] .markdown')
                 || node.querySelector('.markdown')
                 || node.querySelector('[data-message-author-role]')
@@ -1343,6 +1357,11 @@ export async function getVisibleMessages(page, { textOnly = false } = {}) {
             // Deduplicate overlapping markup by node identity, preserving repeated turns.
             if (seen.has(contentNode)) continue;
             seen.add(contentNode);
+            if (contentNode === node && heading) {
+                contentNode = node.cloneNode(true);
+                contentNode.firstElementChild.remove();
+                contentNode.querySelectorAll('button, [role="button"], [hidden], [aria-hidden="true"]').forEach(control => control.remove());
+            }
             // Tool chips ("Web search", "Deep research") render inside the user prompt; drop them so it matches the sent text.
             if (role === 'User' && contentNode.querySelector('[data-prompt-link-href]')) {
                 contentNode = contentNode.cloneNode(true);
@@ -2295,75 +2314,45 @@ export async function waitForChatGPTResponse(page, baselineCount, prompt, timeou
     );
 }
 
-export async function getConversationList(page) {
-    // ensureOnChatGPT already waits for the composer selector after navigation,
-    // so the previous standalone 2 s settle is redundant.
-    await ensureOnChatGPT(page);
-
-    const openSidebar = requireBooleanEvaluateResult(unwrapEvaluateResult(await page.evaluate(`(() => {
+async function openSidebarIfClosed(page) {
+    return requireBooleanEvaluateResult(unwrapEvaluateResult(await evaluateOnce(page, `(() => {
         const button = Array.from(document.querySelectorAll('button'))
-            .find((node) => /^(?:open|show) sidebar$|^(?:打开|展开)(?:侧边栏|边栏)$/i.test(node.getAttribute('aria-label') || ''));
+            .find((node) => /^(?:open|show) sidebar$|^(?:打开|展开|開啟|展開)(?:侧边栏|边栏|側邊欄|邊欄)$/i.test(node.getAttribute('aria-label') || ''));
         if (button instanceof HTMLElement) {
             button.click();
             return true;
         }
         return false;
     })()`)), 'chatgpt sidebar open state');
-    if (openSidebar) {
+}
+
+export async function getConversationList(page) {
+    if (await openSidebarIfClosed(page)) {
         try {
             await page.wait({ selector: CONVERSATION_LINK_SELECTOR, timeout: 3 });
         } catch {
-            // Sidebar slide-in didn't surface conversation links; extractConversationLinks below tolerates empty and falls back to home goto.
+            // A title-only sidebar may have no link. Do not abandon the active chat.
         }
     }
-
-    let items = await extractConversationLinks(page);
-    if (!items.length) {
-        await page.goto(CHATGPT_URL, { settleMs: 2000 });
-        try {
-            await page.wait({ selector: CONVERSATION_LINK_SELECTOR, timeout: 8 });
-        } catch {
-            // No conversation links visible after fallback goto; extractConversationLinks returns empty.
-        }
-        items = await extractConversationLinks(page);
-    }
-
-    return items;
-}
-
-async function extractConversationLinks(page) {
     const items = requireArrayEvaluateResult(unwrapEvaluateResult(await page.evaluate(`(() => {
-        const isVisible = (el) => {
-            if (!(el instanceof HTMLElement)) return false;
-            const style = window.getComputedStyle(el);
-            if (style.display === 'none' || style.visibility === 'hidden') return false;
-            const rect = el.getBoundingClientRect();
-            return rect.width > 0 && rect.height > 0;
-        };
-        const links = Array.from(document.querySelectorAll('a[href*="/c/"]'))
-            .filter((link) => link instanceof HTMLAnchorElement && isVisible(link));
-        const seen = new Set();
+        const isVisible = ${renderedContent.toString()};
         const rows = [];
-        for (const link of links) {
-            const href = link.getAttribute('href') || '';
-            const match = href.match(/\\/c\\/([^/?#]+)/);
+        const seen = new Set();
+        for (const link of document.querySelectorAll(${JSON.stringify(CONVERSATION_LINK_SELECTOR)})) {
+            if (!(link instanceof HTMLAnchorElement) || !isVisible(link)) continue;
+            if (!link.closest('nav, aside, [role="navigation"], [data-sidebar-item], #history, #stage-slideover-sidebar')) continue;
+            let url;
+            try { url = new URL(link.href); } catch { continue; }
+            if (url.origin !== '${CHATGPT_URL}' || url.username || url.password) continue;
+            const match = url.pathname.match(/^\\/(?:g\\/g-p-[^/]+\\/)?c\\/([A-Za-z0-9_-]{8,})$/);
             if (!match || seen.has(match[1])) continue;
             seen.add(match[1]);
-            const title = (link.innerText || link.textContent || '').replace(/\\s+/g, ' ').trim() || '(untitled)';
-            rows.push({
-                Id: match[1],
-                Title: title,
-                Url: href.startsWith('http') ? href : ('${CHATGPT_URL}' + href),
-            });
+            const title = (link.getAttribute('aria-label') || link.innerText || link.textContent || '').replace(/\\s+/g, ' ').trim();
+            rows.push({ Id: match[1], Title: title, Url: url.origin + url.pathname });
         }
         return rows;
     })()`)), 'chatgpt conversation link extraction');
-    return items.map((item, index) => ({
-        Index: index + 1,
-        Id: String(item?.Id || ''),
-        Title: String(item?.Title || '(untitled)').trim() || '(untitled)',
-        Url: String(item?.Url || ''),
-    })).filter((item) => item.Id);
+    return items.map((item, index) => ({ Index: index + 1, ...item }));
 }
 
 function imageMimeFromPath(filePath) {
@@ -2714,7 +2703,7 @@ export async function isGenerating(page) {
             // [data-message-author-role] nodes when articles are absent.
             // Bare 'Thinking' only counts inside the last turn — the composer
             // area shows 'Thinking' as an idle model label.
-            const turns = document.querySelectorAll('article[data-testid*="conversation-turn"], [data-chatgpt-search-unit-key]');
+            const turns = document.querySelectorAll(${JSON.stringify(TURN_SELECTOR)});
             const messages = turns.length ? turns : document.querySelectorAll('[data-message-author-role]');
             if (messages.length) scopes.push([messages[messages.length - 1], /正在思考|停止生成|Thinking/]);
             const composer = document.querySelector('#prompt-textarea, [aria-label="Chat with ChatGPT"]');
@@ -2964,19 +2953,7 @@ export async function waitForChatGPTImages(page, beforeUrls, timeoutSeconds, con
 export async function getProjectList(page) {
     await ensureOnChatGPT(page);
 
-    // Ensure sidebar is open
-    const openSidebar = requireBooleanEvaluateResult(unwrapEvaluateResult(await page.evaluate(`(() => {
-        const button = Array.from(document.querySelectorAll('button'))
-            .find((node) => /^(?:open|show) sidebar$|^(?:打开|展开)(?:侧边栏|边栏)$/i.test(node.getAttribute('aria-label') || ''));
-        if (button instanceof HTMLElement) {
-            button.click();
-            return true;
-        }
-        return false;
-    })()`)), 'chatgpt sidebar open state');
-    if (openSidebar) {
-        await page.wait(0.5);
-    }
+    if (await openSidebarIfClosed(page)) await page.wait(0.5);
 
     // Click "Show more" to reveal all projects
     await page.evaluate(`(() => {
