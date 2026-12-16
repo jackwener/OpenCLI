@@ -74,6 +74,10 @@ Interactive browser sessions use the `OpenCLI Browser` group by default. Turn of
 
 To close the current owned tab on explicit session close or one-shot adapter cleanup, set `OPENCLI_CLOSE_OWNED_TAB=1`. Bound user tabs are never closed by that option.
 
+## WSL connectivity
+
+If Chrome runs on Windows and `opencli doctor` in WSL reports a disconnected extension, check `wslinfo --networking-mode`. Compare the result with `opencli doctor` in a native Windows shell, running one daemon at a time. A working native connection narrows the investigation to differences between the two environments. For profile selection errors, check `opencli profile list` first.
+
 ## Native Chrome management
 
 Use Chrome APIs to manage ordinary browser tabs, groups and windows:
