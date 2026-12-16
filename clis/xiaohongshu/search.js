@@ -14,7 +14,6 @@ const XHS_SEARCH_SITE = {
     site: 'xiaohongshu',
     displayName: 'Xiaohongshu',
     webHost: 'www.xiaohongshu.com',
-    applyFilters: true,
     includeLoginModal: false,
 };
 const EXPLORE_URL = `https://${XHS_SEARCH_SITE.webHost}/explore`;
@@ -403,18 +402,22 @@ export function parseLimit(raw) {
     return parsed;
 }
 
-function resolveSearchFilters(kwargs) {
-    return SEARCH_FILTERS.map((definition) => {
+function filterLabels(values) {
+    return [values].flat().map(label => label.replace(/\s+/g, '').toLowerCase());
+}
+
+function resolveSearchFilters(kwargs, filters = SEARCH_FILTERS) {
+    return filters.filter(({ arg, defaultValue }) => (kwargs[arg] ?? defaultValue) !== undefined).map((definition) => {
         const value = kwargs[definition.arg] ?? definition.defaultValue;
-        const option = typeof value === 'string' ? definition.options[value] : undefined;
+        const option = typeof value === 'string' && Object.hasOwn(definition.options, value) ? definition.options[value] : undefined;
         if (!option) {
             throw new ArgumentError(
                 `--${definition.arg} must be one of: ${Object.keys(definition.options).join(', ')}, got ${JSON.stringify(value)}`,
             );
         }
         return {
-            group: definition.group,
-            option,
+            group: filterLabels(definition.group),
+            option: filterLabels(option),
             capability: value === definition.defaultValue
                 ? ''
                 : definition.arg === 'location'
@@ -584,7 +587,7 @@ function buildApplySearchFiltersJs(requestedFilters) {
             if (currentTriggers.length > 1) return { status: 'layout', detail: 'ambiguous_filter_trigger' };
             if (!clicked && currentTriggers.length === 1) {
               const trigger = currentTriggers[0];
-              const labels = visibleMatches(trigger, ':scope > span').filter(el => text(el) === '筛选');
+              const labels = visibleMatches(trigger, ':scope > span').filter(el => /^(?:筛选|篩選|filters?)$/i.test(text(el)));
               const targets = labels.length ? labels : visibleMatches(trigger, ':scope > .filter-icon');
               if (targets.length !== 1) return { status: 'layout', detail: 'filter_trigger_target_not_found' };
               targets[0].click();
@@ -598,13 +601,13 @@ function buildApplySearchFiltersJs(requestedFilters) {
         const findOption = (panel, request) => {
           const groups = visibleMatches(panel, '.filters').filter((group) => {
             const label = Array.from(group.children).find((child) => child.tagName === 'SPAN');
-            return text(label) === request.group;
+            return request.group.includes(text(label).toLowerCase());
           });
           if (groups.length !== 1) {
             return { status: 'layout', detail: groups.length ? 'ambiguous_group' : 'group_not_found' };
           }
           const options = visibleMatches(groups[0], '.tag-container > .tags')
-            .filter((option) => text(option) === request.option);
+            .filter((option) => request.option.includes(text(option).toLowerCase()));
           if (options.length !== 1) {
             return { status: 'layout', detail: options.length ? 'ambiguous_option' : 'option_not_found' };
           }
@@ -674,7 +677,7 @@ function buildApplySearchFiltersJs(requestedFilters) {
           if (!becameActive) {
             if (request.capability === 'location') return { status: 'location', detail: 'chip_not_active' };
             if (request.capability === 'account') return { status: 'capability', detail: 'chip_not_active' };
-            return { status: 'inactive', detail: request.group + '/' + request.option };
+            return { status: 'inactive', detail: request.group[0] + '/' + request.option[0] };
           }
 
           let stableSamples = 0;
@@ -693,7 +696,7 @@ function buildApplySearchFiltersJs(requestedFilters) {
             await sleep(200);
           }
           if (stableSamples < 3) {
-            return { status: 'timeout', detail: request.group + '/' + request.option };
+            return { status: 'timeout', detail: request.group[0] + '/' + request.option[0] };
           }
         }
         // A later selection can reset an earlier one. Read back the entire
@@ -703,7 +706,7 @@ function buildApplySearchFiltersJs(requestedFilters) {
         for (const request of requestedFilters) {
           const found = findOption(finalPanel.panel, request);
           if (found.status !== 'ok' || !isActive(found.option)) {
-            return { status: 'inactive', detail: request.group + '/' + request.option };
+            return { status: 'inactive', detail: request.group[0] + '/' + request.option[0] };
           }
         }
         return { status: 'ok' };
@@ -711,31 +714,31 @@ function buildApplySearchFiltersJs(requestedFilters) {
     `;
 }
 
-function requireFilterApplication(payload) {
+function requireFilterApplication(payload, { site, displayName, webHost }) {
     const result = unwrapEvaluateResult(payload);
     if (!result || typeof result !== 'object' || Array.isArray(result) || typeof result.status !== 'string') {
-        throw new CommandExecutionError('Unexpected Xiaohongshu search filter result shape.');
+        throw new CommandExecutionError(`Unexpected ${displayName} search filter result shape.`);
     }
     if (result.status === 'ok') {
         return;
     }
-    const detail = typeof result.detail === 'string' ? result.detail : 'unknown';
+    const detail = typeof result.detail === 'string' ? result.detail : result.status;
     if (result.status === 'auth') {
-        throw new AuthRequiredError('www.xiaohongshu.com', 'Xiaohongshu search filters require a logged-in browser session');
+        throw new AuthRequiredError(webHost, `${displayName} search filters require a logged-in browser session`);
     }
     if (result.status === 'timeout') {
-        throw new TimeoutError(`xiaohongshu search filter ${detail}`, FILTER_SETTLE_SECONDS);
+        throw new TimeoutError(`${site} search filter ${detail}`, FILTER_SETTLE_SECONDS);
     }
     if (result.status === 'location') {
-        throw new CommandExecutionError(`Xiaohongshu location filter was not applied (${detail}); enable browser geolocation permission.`);
+        throw new CommandExecutionError(`${displayName} location filter was not applied (${detail}). Enable browser geolocation permission.`);
     }
     if (result.status === 'capability') {
-        throw new CommandExecutionError(`Xiaohongshu account-scoped filter was unavailable (${detail}); verify login and account access.`);
+        throw new CommandExecutionError(`${displayName} account-scoped filter was unavailable (${detail}). Verify login and account access.`);
     }
     if (result.status === 'inactive') {
-        throw new CommandExecutionError(`Xiaohongshu search filter chip did not become active (${detail}).`);
+        throw new CommandExecutionError(`${displayName} search filter chip did not become active (${detail}).`);
     }
-    throw new CommandExecutionError(`Xiaohongshu search filter layout did not match the expected visible panel (${detail}).`);
+    throw new CommandExecutionError(`${displayName} search filter layout did not match the expected visible panel (${detail}).`);
 }
 /**
  * Build a "scroll until enough or plateaued" IIFE used in place of a fixed
@@ -1147,7 +1150,7 @@ async function collectSearchHarvest(page, query, limit, requestedFilters, siteCo
         throw new CommandExecutionError(`Unexpected ${displayName} search wait payload shape.`);
     }
     if (requestedFilters.length > 0) {
-        requireFilterApplication(await (page.evaluateOnce ?? page.evaluate).call(page, buildApplySearchFiltersJs(requestedFilters)));
+        requireFilterApplication(await (page.evaluateOnce ?? page.evaluate).call(page, buildApplySearchFiltersJs(requestedFilters)), siteConfig);
     }
     const harvestOptions = { ...harvestOptionsForLimit(limit), query };
     const harvest = requireHarvestPayload(await page.evaluate(buildScrollHarvestJs(webHost, limit, harvestOptions)), webHost);
@@ -1267,14 +1270,14 @@ export async function runSearch(page, kwargs, siteConfig = XHS_SEARCH_SITE) {
         site = 'xiaohongshu',
         displayName = 'Xiaohongshu',
         webHost = 'www.xiaohongshu.com',
-        applyFilters = true,
+        filters,
         includeLoginModal = false,
     } = siteConfig;
-    const resolvedSite = { site, displayName, webHost, applyFilters, includeLoginModal };
+    const resolvedSite = { site, displayName, webHost, includeLoginModal };
     const exploreUrl = webHost === XHS_SEARCH_SITE.webHost ? EXPLORE_URL : `https://${webHost}/explore`;
     try {
         const limit = parseLimit(kwargs.limit);
-        const requestedFilters = applyFilters ? resolveSearchFilters(kwargs) : [];
+        const requestedFilters = resolveSearchFilters(kwargs, filters);
         await openSearchResults(page, kwargs.query, resolvedSite);
         let harvest = await collectSearchHarvest(page, kwargs.query, limit, requestedFilters, resolvedSite);
         if (needsFreshTab(harvest, limit)) {

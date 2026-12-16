@@ -31014,6 +31014,16 @@
         "help": "Search keyword"
       },
       {
+        "name": "sort",
+        "type": "str",
+        "required": false,
+        "help": "Select latest or popular (comprehensive). Omit to keep the page order.",
+        "choices": [
+          "latest",
+          "popular"
+        ]
+      },
+      {
         "name": "limit",
         "type": "int",
         "default": 20,
