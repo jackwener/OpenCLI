@@ -425,22 +425,6 @@
   },
   {
     "rule": "silent-clamp",
-    "command": "producthunt/browse",
-    "file": "clis/producthunt/browse.js",
-    "line": 29,
-    "text": "const count = Math.min(Number(args.limit) || 20, 50);",
-    "occurrence": 0
-  },
-  {
-    "rule": "silent-clamp",
-    "command": "producthunt/hot",
-    "file": "clis/producthunt/hot.js",
-    "line": 21,
-    "text": "const count = Math.min(Number(args.limit) || 20, 50);",
-    "occurrence": 0
-  },
-  {
-    "rule": "silent-clamp",
     "command": "producthunt/posts",
     "file": "clis/producthunt/posts.js",
     "line": 24,

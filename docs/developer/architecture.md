@@ -159,8 +159,10 @@ OpenCLI currently uses these access strategies:
 |---|---|
 | `public` | direct fetch with no login |
 | `cookie` | reuse browser session cookies |
-| `intercept` | capture the app's own network responses |
+| `intercept` | observe app responses after a same-document action |
 | `ui` | DOM / accessibility driven interaction |
+
+`installInterceptor` belongs to one document. The pipeline `intercept` step waits for a new match there, optionally after `click:`, `scroll` or `evaluate:`. A full navigation replaces the document, so `navigate:` is rejected before the action. For initial content, navigate first and read the rendered result. Missing responses raise `EMPTY_RESULT` and never return the previous step's data.
 
 The key distinction is operational:
 

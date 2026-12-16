@@ -160,7 +160,7 @@ for context, the full pattern table, and how to add an id to a listing.
 |----------|----------|----------|
 | Public | `Strategy.PUBLIC` | No auth needed |
 | Cookie | `Strategy.COOKIE` | Browser session cookies |
-| Intercept | `Strategy.INTERCEPT` | Capture browser requests/responses |
+| Intercept | `Strategy.INTERCEPT` | Observe new responses in the current document |
 | UI | `Strategy.UI` | Drive authenticated browser UI |
 
 ## Browser Session Reuse

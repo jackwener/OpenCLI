@@ -954,7 +954,7 @@
     "description": "获取36氪文章正文内容",
     "access": "read",
     "domain": "www.36kr.com",
-    "strategy": "intercept",
+    "strategy": "ui",
     "browser": true,
     "args": [
       {
@@ -28412,7 +28412,7 @@
     "description": "Best products in a Product Hunt category",
     "access": "read",
     "domain": "www.producthunt.com",
-    "strategy": "intercept",
+    "strategy": "ui",
     "browser": true,
     "args": [
       {
@@ -28448,7 +28448,7 @@
     "description": "Today's top Product Hunt launches with vote counts",
     "access": "read",
     "domain": "www.producthunt.com",
-    "strategy": "intercept",
+    "strategy": "ui",
     "browser": true,
     "args": [
       {
