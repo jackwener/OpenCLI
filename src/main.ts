@@ -80,21 +80,15 @@ try {
   const skipUserDiscovery = argv[0] === 'convention-audit';
   const config = skipUserDiscovery ? undefined : loadUserConfig();
   const completion = argv[0] === '--get-completions' ? parseCompletionArgs(argv.slice(1)) : undefined;
-  if (completion && config) {
-    const builtin = getCliManifestPath(BUILTIN_CLIS);
-    const user = getCliManifestPath(USER_CLIS);
-    const paths = config.disableBuiltins ? [] : [builtin];
-    const userManifest = fs.existsSync(user);
-    if (userManifest) paths.push(user);
-    // A manifest cannot represent local plugins or uncompiled user adapters.
-    if ((userManifest || !hasLocalEntries(USER_CLIS)) && !hasLocalEntries(getPluginsDir())) {
-      const candidates = getCompletionsFromManifest(completion.words, completion.cursor, paths, {
-        excludeSitesByManifest: new Map([[builtin, config.disabledSites]]),
-      });
-      if (candidates !== null) {
-        process.stdout.write(candidates.join('\n') + '\n');
-        process.exit(EXIT_CODES.SUCCESS);
-      }
+  // Only the built-in catalog is known to be compiled without local overrides.
+  // Local manifests still need registration, validation and alias replacement.
+  if (completion && config && !fs.existsSync(getCliManifestPath(USER_CLIS))
+      && !hasLocalEntries(USER_CLIS) && !hasLocalEntries(getPluginsDir())) {
+    const builtin = config.disableBuiltins ? null : getCliManifestPath(BUILTIN_CLIS);
+    const candidates = getCompletionsFromManifest(completion.words, completion.cursor, builtin, config.disabledSites);
+    if (candidates !== null) {
+      process.stdout.write(candidates.join('\n') + '\n');
+      process.exit(EXIT_CODES.SUCCESS);
     }
   }
 

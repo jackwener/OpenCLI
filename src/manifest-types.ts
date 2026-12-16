@@ -1,11 +1,5 @@
-/**
- * Shared manifest types — kept in their own module so both runtime code
- * (discovery.ts) and the build-time compiler (build-manifest.ts) can
- * import them without pulling each other in. This is what lets us
- * exclude `src/build-manifest.ts` from `tsc`'s emit set: the only thing
- * runtime code needs from build-manifest is the `ManifestEntry` type,
- * and that lives here.
- */
+/** Shared metadata for the build compiler and both runtime readers.
+ * Keep this independent of the registry and discovery for shell completion. */
 import type { OutputFormat } from './output-format.js';
 
 export interface ManifestEntry {
@@ -44,4 +38,22 @@ export interface ManifestEntry {
   siteSession?: 'ephemeral' | 'persistent';
   /** Default browser window visibility — see CliCommand.defaultWindowMode */
   defaultWindowMode?: 'foreground' | 'background';
+}
+
+/** Check the catalog shape before discovery or completion sees the first row.
+ * Full argument and session contracts are normalized by the registry. */
+export function parseManifestEntries(raw: string, excluded?: ReadonlySet<string>) {
+  const entries = JSON.parse(raw) as ManifestEntry[];
+  if (!Array.isArray(entries)) throw new Error('Expected a command array');
+  return entries.filter((entry): entry is ManifestEntry & { modulePath: string } => {
+    if (typeof entry?.site !== 'string' || !entry.site.trim()) throw new Error('Missing command site');
+    if (excluded?.has(entry.site.toLowerCase())) return false;
+    if (typeof entry.name !== 'string' || !entry.name.trim()
+        || typeof entry.modulePath !== 'string' || !entry.modulePath.trim()
+        || (entry.args != null && !Array.isArray(entry.args))
+        || (entry.aliases != null && (!Array.isArray(entry.aliases) || entry.aliases.some(a => typeof a !== 'string')))) {
+      throw new Error(`Invalid command entry for ${entry.site}`);
+    }
+    return true;
+  });
 }

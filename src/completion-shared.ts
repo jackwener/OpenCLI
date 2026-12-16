@@ -5,6 +5,8 @@
  * Both completion.ts (full path) and completion-fast.ts (manifest path) import from here.
  */
 
+import type { ManifestEntry } from './manifest-types.js';
+
 /**
  * Built-in (non-dynamic) top-level commands.
  */
@@ -74,4 +76,31 @@ complete -c opencli -f -a '(
   opencli --get-completions --cursor $cursor $tokens[2..] 2>/dev/null
 )'
 `;
+}
+
+export function completionCandidates(
+  entries: Iterable<Pick<ManifestEntry, 'site' | 'name' | 'aliases'>>,
+  words: string[],
+  cursor: number,
+): string[] {
+  const site = words[0];
+  if (cursor > 2 || (cursor === 2 && BUILTIN_COMMANDS.includes(site))) return [];
+  const candidates = new Set(cursor <= 1 ? BUILTIN_COMMANDS : []);
+  for (const entry of entries) {
+    if (cursor <= 1) candidates.add(entry.site);
+    else if (cursor === 2 && entry.site === site) {
+      candidates.add(entry.name);
+      for (const alias of entry.aliases ?? []) if (alias.trim()) candidates.add(alias.trim());
+    }
+  }
+  return [...candidates].sort();
+}
+
+export function printCompletionScriptFast(shell: string): boolean {
+  switch (shell) {
+    case 'bash': process.stdout.write(bashCompletionScript()); return true;
+    case 'zsh': process.stdout.write(zshCompletionScript()); return true;
+    case 'fish': process.stdout.write(fishCompletionScript()); return true;
+    default: return false;
+  }
 }

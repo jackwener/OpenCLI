@@ -12,12 +12,12 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import yaml from 'js-yaml';
-import { type InternalCliCommand, Strategy, registerCommand } from './registry.js';
+import { type InternalCliCommand, Strategy, registerCommands } from './registry.js';
 import { getErrorMessage } from './errors.js';
 import { filterDirectoryEntries, isDirectoryEntry, isFileEntry } from './fs-dirent.js';
 import { isSymbolicLinkPath, registerLinkedAdapterRoot } from './linked-adapter-hooks.js';
 import { log } from './logger.js';
-import type { ManifestEntry } from './manifest-types.js';
+import { parseManifestEntries } from './manifest-types.js';
 import { getOpenCliConfigDir, getPluginsDir, getUserClisDir } from './config-paths.js';
 import { getCliManifestPath } from './package-paths.js';
 import { isPluginSwap } from './plugin-path.js';
@@ -91,15 +91,13 @@ async function loadFromManifest(
 ): Promise<{ manifestFiles: Set<string> } | null> {
   try {
     const raw = await fs.promises.readFile(manifestPath, 'utf-8');
-    const manifest = JSON.parse(raw) as ManifestEntry[];
+    const commands: InternalCliCommand[] = [];
     const manifestFiles = new Set<string>();
-    for (const entry of manifest) {
-      if (!entry.modulePath) continue;
-      if (disabledSites?.has(entry.site.toLowerCase())) continue;
+    for (const entry of parseManifestEntries(raw, disabledSites)) {
       const modulePath = path.resolve(clisDir, entry.modulePath);
       manifestFiles.add(modulePath);
       if (entry.sourceFile) manifestFiles.add(path.resolve(clisDir, entry.sourceFile));
-      const cmd: InternalCliCommand = {
+      commands.push({
         site: entry.site,
         name: entry.name,
         aliases: entry.aliases,
@@ -119,10 +117,9 @@ async function loadFromManifest(
         defaultWindowMode: entry.defaultWindowMode,
         _lazy: true,
         _modulePath: modulePath,
-      };
-      // normalizeCommand inside registerCommand handles strategy → browser/navigateBefore
-      registerCommand(cmd);
+      });
     }
+    registerCommands(commands);
     return { manifestFiles };
   } catch (err) {
     log.warn(`Failed to load manifest ${manifestPath}: ${getErrorMessage(err)}`);
