@@ -10,7 +10,7 @@ describe('twitter bookmark command', () => {
         vi.useFakeTimers();
         try {
             for (const confirmed of [true, false]) {
-                const dom = new JSDOM(`<main><article><a href="/alice/status/123">Target</a><button data-testid="bookmark">Save</button></article><article><a href="/bob/status/456">Other</a><button data-testid="removeBookmark">Saved</button></article></main>`, { url: 'https://x.com/alice/status/123', runScripts: 'outside-only' });
+                const dom = new JSDOM(`<main><article><a href="/alice/status/123"><time>Target</time></a><button data-testid="bookmark">Save</button></article><article><a href="/bob/status/456"><time>Other</time></a><button data-testid="removeBookmark">Saved</button></article></main>`, { url: 'https://x.com/alice/status/123', runScripts: 'outside-only' });
                 dom.window.setTimeout = setTimeout;
                 dom.window.Date = Date;
                 const button = dom.window.document.querySelector('[data-testid="bookmark"]');

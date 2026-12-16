@@ -78,7 +78,7 @@ describe('twitter hide-reply command', () => {
                 <main data-testid="primaryColumn">
                     <article id="parent"><a href="${parentUrl}"><time datetime="2026-08-23">parent</time></a></article>
                     <article id="reply">
-                        <a href="${replyUrl}">reply</a>
+                        <a href="${replyUrl}"><time>reply</time></a>
                         <button aria-label="更多">menu</button>
                     </article>
                 </main>
@@ -87,7 +87,7 @@ describe('twitter hide-reply command', () => {
                 <main data-testid="primaryColumn">
                     <article id="parent"><a href="${parentUrl}"><time datetime="2026-08-23">parent</time></a></article>
                     <article id="reply">
-                        <a href="${replyUrl}">reply</a>
+                        <a href="${replyUrl}"><time>reply</time></a>
                         <button aria-label="更多">menu</button>
                     </article>
                 </main>
@@ -120,7 +120,7 @@ describe('twitter hide-reply command', () => {
                         <a href="${parentUrl}"><time datetime="2026-08-23">parent</time></a>
                     </article>
                     <article id="reply">
-                        <a href="${replyUrl}">reply</a>
+                        <a href="${replyUrl}"><time>reply</time></a>
                         <button aria-label="More">menu</button>
                     </article>
                 </main>
@@ -129,7 +129,7 @@ describe('twitter hide-reply command', () => {
                 <main data-testid="primaryColumn">
                     <article id="parent"><a href="${parentUrl}"><time datetime="2026-08-23">parent</time></a></article>
                     <article id="reply">
-                        <a href="${replyUrl}">reply</a>
+                        <a href="${replyUrl}"><time>reply</time></a>
                         <button aria-label="More">menu</button>
                     </article>
                 </main>
@@ -157,7 +157,7 @@ describe('twitter hide-reply command', () => {
                 <main data-testid="primaryColumn">
                     <article id="parent"><a href="${crossOriginParentUrl}"><time datetime="2026-08-23">parent</time></a></article>
                     <article id="reply">
-                        <a href="${replyUrl}">reply</a>
+                        <a href="${replyUrl}"><time>reply</time></a>
                         <button aria-label="More">menu</button>
                     </article>
                 </main>
