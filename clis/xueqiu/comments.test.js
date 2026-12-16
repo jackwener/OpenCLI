@@ -144,6 +144,11 @@ describe('xueqiu comments', () => {
             url: null,
         });
     });
+    it.each([-1, 1.2, Number.MAX_SAFE_INTEGER + 1, '1/other', '0'])('never constructs links from invalid IDs (%s)', id => {
+        expect(normalizeCommentItem({ id, user: { id: 1 } })).toMatchObject({ id: '', url: null });
+        expect(normalizeCommentItem({ id: 1, user: { id } })).toMatchObject({ id: '1', url: null });
+    });
+
     it('leaves invalid count fields unset', () => {
         expect(normalizeCommentItem({
             id: 789,

@@ -1,3 +1,4 @@
+import { decimalId } from '../_shared/decimal-id.js';
 import { cli, Strategy } from '@jackwener/opencli/registry';
 import { ArgumentError, AuthRequiredError, CommandExecutionError, EmptyResultError } from '@jackwener/opencli/errors';
 import { log } from '@jackwener/opencli/logger';
@@ -20,13 +21,6 @@ function getCommentList(json) {
 function toFiniteCount(value) {
     if (typeof value === 'string' && /^\d+$/.test(value.trim())) value = Number(value);
     return Number.isSafeInteger(value) && value >= 0 ? value : null;
-}
-function normalizeIdentifier(value) {
-    if (typeof value === 'string')
-        return value.trim();
-    if (typeof value === 'number' && Number.isFinite(value))
-        return String(value);
-    return '';
 }
 function buildPaginationStopMessage(requestNumber, collected, target, reason) {
     return `xueqiu comments pagination stopped after request ${requestNumber}, `
@@ -68,6 +62,10 @@ export function classifyXueqiuCommentsResponse(response) {
     if (/no data|no result|not found|no matching/.test(envelopeText)) {
         return { kind: 'empty' };
     }
+    if (jsonRecord?.success === false || jsonRecord?.error || jsonRecord?.errors?.length
+        || (jsonRecord?.error_code != null && ![0, '0', ''].includes(jsonRecord.error_code))) {
+        return { kind: 'incompatible' };
+    }
     if (commentList && commentList.length === 0) {
         return { kind: 'empty' };
     }
@@ -83,8 +81,8 @@ export function normalizeCommentItem(item) {
         .replace(/&gt;/g, '>')
         .replace(/\s+/g, ' ')
         .trim();
-    const id = normalizeIdentifier(item.id);
-    const userId = normalizeIdentifier(item.user?.id);
+    const id = decimalId(item.id);
+    const userId = decimalId(item.user?.id);
     const createdAtDate = item.created_at ? new Date(item.created_at) : null;
     const createdAt = createdAtDate && !Number.isNaN(createdAtDate.getTime())
         ? createdAtDate.toISOString()

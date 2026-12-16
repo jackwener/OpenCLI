@@ -105,6 +105,27 @@ describe('Xueqiu discussion responses', () => {
         }, { symbol: 'SH600519', limit: 1 });
     };
 
+    it('keeps both decimal IDs from a large JSON number without rounding', async () => {
+        const [row] = await run('{"list":[{"id":1900000000000000001,"user":{"id":1900000000000000003}}]}');
+        expect(row).toMatchObject({
+            id: '1900000000000000001', url: 'https://xueqiu.com/1900000000000000003/1900000000000000001',
+        });
+    });
+
+    it.each([{ success: false }, { error_code: 'failed' }, { error: 'temporary failure' }])(
+        'rejects stale rows in an unsuccessful reply (%#)', async error => {
+            await expect(run({ ...error, list: [{ id: '1' }] })).rejects.toMatchObject({ code: 'COMMAND_EXEC' });
+        },
+    );
+
+    it('does not downgrade an interrupted page to a network warning', async () => {
+        const cause = Object.assign(new Error('diagnostic-only'), { code: 'target_navigated' });
+        const page = { goto: async () => {}, evaluate: async () => { throw new Error('diagnostic-only', { cause }); } };
+        await expect(comments.func(page, { symbol: 'SH600519', limit: 1 })).rejects.toMatchObject({
+            code: 'target_navigated', message: expect.not.stringContaining('diagnostic-only'),
+        });
+    });
+
     it('unwraps the bridge response and preserves post identity and real zeros', async () => {
         const [row] = await run({ data: { list: [{ id: '42', user: { id: 5 }, fav_count: 0 }] } }, { wrapped: true });
         expect(row).toMatchObject({ id: '42', url: 'https://xueqiu.com/5/42', likes: 0, replies: null });

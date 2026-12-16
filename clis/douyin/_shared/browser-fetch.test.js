@@ -157,6 +157,22 @@ describe('browserFetch', () => {
         });
     });
 
+    it('runs a write once and preserves large JSON identifiers without rounding', async () => {
+        const original = makeScriptPage('{"aweme_id":1900000000000000001,"status_code":0}');
+        const page = { evaluateOnce: original.evaluate, evaluate: vi.fn() };
+        await expect(browserFetch(page, 'POST', endpoint)).resolves.toMatchObject({ aweme_id: '1900000000000000001' });
+        expect(page.evaluateOnce).toHaveBeenCalledTimes(1);
+        expect(page.evaluate).not.toHaveBeenCalled();
+    });
+
+    it('preserves a nested page interruption without returning the browser diagnostic', async () => {
+        const cause = Object.assign(new Error('diagnostic-only'), { code: 'detached_mid_command' });
+        const page = { evaluate: vi.fn().mockRejectedValue(new Error('diagnostic-only', { cause })) };
+        await expect(browserFetch(page, 'GET', endpoint)).rejects.toMatchObject({
+            code: 'detached_mid_command', message: expect.not.stringContaining('diagnostic-only'),
+        });
+    });
+
     it('wraps a rejected browser evaluation', async () => {
         const page = { evaluate: vi.fn().mockRejectedValue(new SyntaxError('Unexpected token < in JSON')) };
         expect(await readFailure(page)).toMatchObject({
