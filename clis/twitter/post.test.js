@@ -1,533 +1,306 @@
-import { describe, expect, it, vi } from 'vitest';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { JSDOM } from 'jsdom';
-import { CommandExecutionError } from '@jackwener/opencli/errors';
 import { getRegistry } from '@jackwener/opencli/registry';
 import './post.js';
+import './reply.js';
+import './quote.js';
 
-vi.mock('node:fs', async (importOriginal) => {
-    const actual = await importOriginal();
-    return {
-        ...actual,
-        statSync: vi.fn((p, _opts) => {
-            if (String(p).includes('missing'))
-                return undefined;
-            return { isFile: () => true };
-        }),
-        readFileSync: vi.fn(() => Buffer.from([0x89, 0x50, 0x4e, 0x47])),
-    };
+const source = 'https://x.com/alice/status/123';
+const card = '<div data-testid="quoteTweet"><a href="/alice/status/123"><time>today</time></a></div>';
+const success = '<div role="alert">Your post was sent. <a href="/me/status/456">View</a></div>';
+const legacy = '<div tabindex="0" contenteditable="true" data-testid="tweetTextarea_0"></div><button data-testid="tweetButton">Post</button>';
+const modern = '<textarea aria-label="What’s happening?"></textarea><input type="file" multiple><button>Post</button>';
+const command = mode => getRegistry().get('twitter/' + mode);
+const windows = [];
+afterEach(() => {
+    for (const window of windows.splice(0)) window.close();
+    vi.unstubAllGlobals();
 });
 
-vi.mock('node:path', async (importOriginal) => {
-    const actual = await importOriginal();
-    return {
-        ...actual,
-        resolve: vi.fn((p) => `/abs/${p}`),
-        extname: vi.fn((p) => {
-            const m = p.match(/\.[^.]+$/);
-            return m ? m[0] : '';
-        }),
+function fixture({ editor = modern, mode = 'post', before = '', after = success, redirect, capture, onType, onClick } = {}) {
+    const dom = new JSDOM(`<!doctype html><body>${before}<div role="dialog">${editor}</div>`,
+        { url: 'https://x.com', runScripts: 'outside-only' });
+    const { window } = dom;
+    windows.push(window);
+    const doc = window.document;
+    window.HTMLElement.prototype.getClientRects = () => [{ width: 10, height: 10 }];
+    window.setTimeout = callback => callback();
+    const clicks = [];
+    const type = vi.fn(text => {
+        const box = doc.activeElement;
+        if (box instanceof window.HTMLTextAreaElement) box.value += text;
+        else box.textContent += text;
+        onType?.(doc);
+    });
+    doc.execCommand = (_, __, text) => { type(text); return true; };
+    doc.addEventListener('click', event => {
+        clicks.push(event.target);
+        if (after) doc.body.insertAdjacentHTML('beforeend', after);
+        onClick?.(doc);
+    });
+    const run = async script => ({ session: 'twitter', data: await window.eval(script) });
+    const page = {
+        goto: vi.fn(async url => dom.reconfigure({ url: redirect || url })),
+        wait: vi.fn(), sleep: vi.fn(), nativeType: type, insertText: vi.fn(),
+        evaluate: vi.fn(run), evaluateOnce: vi.fn(run),
+        startNetworkCapture: vi.fn(async () => !!capture),
+        readNetworkCapture: vi.fn(async () => clicks.length ? capture() : []),
+        getCookies: vi.fn(), setFileInput: vi.fn(),
     };
-});
+    const send = (text = 'message', args = {}) => command(mode).func(page, { text, ...(mode === 'post' ? {} : { url: source }), ...args });
+    return { doc, send, page, clicks, type, window };
+}
 
-function makePage(evaluateResults = [], overrides = {}) {
-    const evaluate = vi.fn();
-    for (const result of evaluateResults) {
-        evaluate.mockResolvedValueOnce(result);
-    }
-    evaluate.mockResolvedValue({ ok: true });
-
+function receipt({ text = 'message', responseText = text, id = '456', variables, result, ...entry } = {}) {
     return {
-        goto: vi.fn().mockResolvedValue(undefined),
-        wait: vi.fn().mockResolvedValue(undefined),
-        evaluate,
-        setFileInput: vi.fn().mockResolvedValue(undefined),
-        insertText: vi.fn().mockResolvedValue(undefined),
-        ...overrides,
+        url: 'https://x.com/i/api/graphql/rotating-id/CreateTweet', method: 'POST', responseStatus: 200, timestamp: Date.now(),
+        requestBodyPreview: JSON.stringify({ variables: { tweet_text: text, ...variables } }),
+        responsePreview: JSON.stringify({ data: { create_tweet: { tweet_results: { result: {
+            rest_id: id, legacy: { full_text: responseText }, core: { user_results: { result: { legacy: { screen_name: 'me' } } } }, ...result,
+        } } } } }),
+        ...entry,
     };
 }
 
-describe('twitter post command', () => {
-    const getCommand = () => getRegistry().get('twitter/post');
-
-    it('posts text-only tweet successfully through the current compose route', async () => {
-        const command = getCommand();
-        const page = makePage([
-            { ok: true }, // focus composer
-            { ok: true }, // verify native insertText
-            { ok: true }, // click post
-            { ok: true, message: 'Tweet posted successfully.' }, // verify submit completed
-        ]);
-
-        const result = await command.func(page, { text: 'hello world' });
-
-        expect(result).toEqual([{ status: 'success', message: 'Tweet posted successfully.', text: 'hello world' }]);
-        expect(page.goto).toHaveBeenCalledWith('https://x.com/compose/post', { waitUntil: 'load', settleMs: 2500 });
-        expect(page.wait).toHaveBeenNthCalledWith(1, { selector: '[data-testid="tweetTextarea_0"]', timeout: 15 });
-        expect(page.insertText).toHaveBeenCalledWith('hello world');
+describe('X composer identity and receipts', () => {
+    it.each(['post', 'reply', 'quote'])('uses the active redesigned dialog for %s, ignoring a background composer', async mode => {
+        const f = fixture({ mode, before: legacy, editor: (mode === 'quote' ? card : '') + modern.replace('Post', mode === 'reply' ? '回复' : '发布') });
+        await expect(f.send()).resolves.toMatchObject([{ status: 'success', text: 'message' }]);
+        expect(f.clicks).toEqual([f.doc.querySelector('[role="dialog"] button')]);
+        expect(f.doc.querySelector('textarea').value).toBe('message');
+        expect(f.doc.querySelector('[contenteditable]').textContent).toBe('');
     });
 
-    it('returns the created tweet URL from the success toast when available', async () => {
-        const command = getCommand();
-        const page = makePage([
-            { ok: true },
-            { ok: true },
-            { ok: true },
-            {
-                ok: true,
-                message: 'Tweet posted successfully.',
-                id: '2054239044884693381',
-                url: 'https://x.com/darthjajaj6z/status/2054239044884693381',
-            },
-        ]);
-
-        const result = await command.func(page, { text: 'with url' });
-
-        expect(result).toEqual([{
-            status: 'success',
-            message: 'Tweet posted successfully.',
-            text: 'with url',
-            id: '2054239044884693381',
-            url: 'https://x.com/darthjajaj6z/status/2054239044884693381',
-        }]);
+    it.each(['post', 'reply', 'quote'])('classifies login on %s without reading cookies, reflecting page details or opening another route', async mode => {
+        const f = fixture({ mode, redirect: 'https://x.com/i/flow/login?next=private', editor: '<input autocomplete="username">' });
+        const error = await f.send().catch(e => e);
+        expect(error).toMatchObject({ code: 'AUTH_REQUIRED' });
+        expect(error.message + error.hint).not.toContain('private');
+        expect(f.page.goto).toHaveBeenCalledTimes(1);
+        expect(f.page.getCookies).not.toHaveBeenCalled();
+        expect(f.clicks).toHaveLength(0);
     });
 
-    it('typed-fails when text area not found', async () => {
-        const command = getCommand();
-        const page = makePage([
-            { ok: false, message: 'Could not find the tweet composer text area. Are you logged in?' },
-        ]);
-
-        await expect(command.func(page, { text: 'hello' })).rejects.toBeInstanceOf(CommandExecutionError);
-        expect(page.insertText).not.toHaveBeenCalled();
+    it.each([
+        ['draft', { editor: modern.replace('</textarea>', 'unfinished</textarea>') }],
+        ['pending media', { editor: modern + '<img src="blob:other">' }],
+        ['two editors', { editor: legacy + modern }],
+        ['two actions', { editor: modern + '<button>Post</button>' }],
+        ['redirect to home', { redirect: 'https://x.com/home' }],
+        ['different reply', { mode: 'reply', redirect: 'https://x.com/compose/post?in_reply_to=999' }],
+        ['quote only outside the dialog', { mode: 'quote', before: card }],
+        ['wrong quote', { mode: 'quote', editor: card.replace('123', '999') + modern }],
+        ['changed dialog', { onType: doc => doc.querySelector('[role="dialog"]').replaceWith(doc.querySelector('[role="dialog"]').cloneNode(true)) }],
+        ['extra text', { onType: doc => { doc.querySelector('textarea').value += '!'; } }],
+        ['truncated draft', { onType: doc => { doc.querySelector('textarea').value = 'last'; } }],
+        ['disabled action', { editor: modern.replace('<button>', '<button disabled>') }],
+    ])('stops before submission on %s', async (_, options) => {
+        const f = fixture({ capture: () => [], ...options });
+        await expect(f.send('first\n\nlast')).rejects.toMatchObject({ code: 'COMMAND_EXEC' });
+        expect(f.clicks).toHaveLength(0);
+        expect(f.type.mock.calls.length).toBeLessThanOrEqual(1);
+        expect(f.page.insertText).not.toHaveBeenCalled();
     });
 
-    it('throws when more than 4 images', async () => {
-        const command = getCommand();
-        const page = makePage();
-        await expect(command.func(page, { text: 'hi', images: 'a.png,b.png,c.png,d.png,e.png' })).rejects.toThrow('Too many images: 5 (max 4)');
+    it('uses one matching CreateTweet result for a multiline post without installing page hooks', async () => {
+        const text = 'first\n\nlast';
+        const f = fixture({ after: '', capture: () => [receipt({ text })] });
+        const open = f.window.XMLHttpRequest.prototype.open;
+        await expect(f.send(text)).resolves.toMatchObject([{ id: '456', url: 'https://x.com/me/status/456', text }]);
+        expect(f.window.XMLHttpRequest.prototype.open).toBe(open);
+        expect(f.clicks).toHaveLength(1);
     });
 
-    it('throws when image file does not exist', async () => {
-        const command = getCommand();
-        const page = makePage();
-        await expect(command.func(page, { text: 'hi', images: 'missing.png' })).rejects.toThrow('Not a valid file');
+    it.each([
+        ['earlier request', { timestamp: 1 }],
+        ['unrelated domain', { url: 'https://example.com/i/api/graphql/a/CreateTweet' }],
+        ['similar operation', { url: 'https://x.com/i/api/graphql/a/CreateTweetDraft' }],
+        ['partial post', { responseText: 'last' }],
+        ['wrong parent', { variables: { reply: { in_reply_to_tweet_id: '999' } } }],
+        ['rejected result', { responseStatus: 403 }],
+        ['missing id', { id: null }],
+    ])('does not accept this receipt (%s)', async (_, overrides) => {
+        const f = fixture({ after: '', capture: () => [receipt(overrides)] });
+        await expect(f.send()).rejects.toMatchObject({ code: 'command_result_unknown' });
+        expect(f.clicks).toHaveLength(1);
     });
 
-    it('throws on unsupported image format', async () => {
-        const command = getCommand();
-        const page = makePage();
-        await expect(command.func(page, { text: 'hi', images: 'photo.bmp' })).rejects.toThrow('Unsupported image format');
+    it('does not confirm a quote just because the dialog disappeared', async () => {
+        const f = fixture({ mode: 'quote', editor: card + legacy, after: '', onClick: doc => doc.querySelector('[role="dialog"]').remove() });
+        await expect(f.send()).rejects.toMatchObject({ code: 'command_result_unknown' });
+        expect(f.clicks).toHaveLength(1);
+    });
+});
+
+describe('single submit on the legacy and current X composer', () => {
+    it.each(['post','quote','reply'])('accepts a fresh localized acknowledgement for %s', async mode => {
+        const f = fixture({ mode, editor: (mode === 'quote' ? card : '') + legacy, after: success.replace('Your post was sent.', '你的帖子已发送。') });
+        await expect(f.send()).resolves.toMatchObject([{ status: 'success', id: '456', url: 'https://x.com/me/status/456' }]);
+        expect(f.clicks).toHaveLength(1);
     });
 
-    it('falls back to DataTransfer upload when page.setFileInput is not available', async () => {
-        const command = getCommand();
-        const page = makePage([
-            { ok: true }, // DataTransfer fallback
-            { ok: true, previewCount: 1 }, // upload polling
-            { ok: true }, // focus composer
-            { ok: true }, // verify native insertText
-            { ok: true }, // click post
-            { ok: true, message: 'Tweet posted successfully.' },
-        ], { setFileInput: undefined });
-
-        const result = await command.func(page, { text: 'hi', images: 'a.png' });
-
-        expect(result).toEqual([{ status: 'success', message: 'Tweet posted successfully.', text: 'hi' }]);
-        expect(page.evaluate.mock.calls[0][0]).toContain('new DataTransfer()');
-        expect(page.evaluate.mock.calls[0][0]).toContain('Could not assign files to input');
+    it.each(['post', 'reply', 'quote'])('does not trust stale toasts, background links or a cleared draft for %s', async mode => {
+        const f = fixture({ mode, editor: (mode === 'quote' ? card : '') + modern, before: success,
+            after: '<article><a href="/other/status/999">timeline</a></article>',
+            onClick: doc => { doc.querySelector('textarea').value = ''; } });
+        await expect(f.send()).rejects.toMatchObject({ code: 'command_result_unknown', hint: expect.stringContaining('may already be live') });
+        expect(f.clicks).toHaveLength(1);
     });
 
-    it('falls back to DataTransfer upload when CDP rejects file input as not allowed', async () => {
-        const command = getCommand();
-        const setFileInput = vi.fn().mockRejectedValue(new Error('NotAllowedError: Not allowed'));
-        const page = makePage([
-            { ok: true }, // DataTransfer fallback
-            { ok: true, previewCount: 1 }, // upload polling
-            { ok: true }, // focus composer
-            { ok: true }, // verify native insertText
-            { ok: true }, // click post
-            { ok: true, message: 'Tweet posted successfully.' },
-        ], { setFileInput });
-
-        const result = await command.func(page, { text: 'with fallback', images: 'a.png' });
-
-        expect(result).toEqual([{ status: 'success', message: 'Tweet posted successfully.', text: 'with fallback' }]);
-        expect(setFileInput).toHaveBeenCalledWith(['/abs/a.png'], 'input[type="file"][data-testid="fileInput"]');
-        expect(page.evaluate.mock.calls[0][0]).toContain('new DataTransfer()');
+    it.each(['Your post was not sent.', '发送失败，请重试'])('gives a fresh error priority over success (%s)', async message => {
+        const f = fixture({ after: success + `<div role="alert">${message}</div>` });
+        await expect(f.send()).rejects.toMatchObject({ code: 'COMMAND_EXEC' });
+        expect(f.clicks).toHaveLength(1);
     });
 
-    it('falls back to DataTransfer when the file-chooser event times out', async () => {
-        const command = getCommand();
-        const setFileInput = vi.fn().mockRejectedValue(new Error(
-            'Page.fileChooserOpened not received within 5s — the input may not have opened a file chooser',
-        ));
-        const page = makePage([
-            { ok: true }, // DataTransfer fallback
-            { ok: true, previewCount: 1 }, // image preview ready
-            { ok: true }, // focus composer
-            { ok: true }, // verify native insertion
-            { ok: true }, // click post
-            { ok: true, message: 'Tweet posted successfully.' },
-        ], { setFileInput });
-
-        const result = await command.func(page, { text: 'image + text', images: 'a.png' });
-        expect(result).toEqual([{ status: 'success', message: 'Tweet posted successfully.', text: 'image + text' }]);
-        expect(setFileInput).toHaveBeenCalledWith(['/abs/a.png'], 'input[type="file"][data-testid="fileInput"]');
-        expect(page.evaluate.mock.calls[0][0]).toContain('new DataTransfer()');
-        expect(page.insertText).toHaveBeenCalledWith('image + text');
+    it.each(['https://example.com/a/status/999', 'http://x.com/me/status/4'])('omits an untrusted permalink (%s)', async href => {
+        const f = fixture({ after: success.replace('/me/status/456', href) });
+        await expect(f.send()).resolves.toEqual([{ status: 'success', message: 'Tweet posted successfully.', text: 'message' }]);
     });
 
-    it('uploads images before inserting text so media re-renders cannot erase the tweet text', async () => {
-        const command = getCommand();
-        const page = makePage([
-            { ok: true, previewCount: 2 }, // upload polling returns true
-            { ok: true }, // focus composer
-            { ok: true }, // verify native insertText
-            { ok: true }, // click post
-            { ok: true, message: 'Tweet posted successfully.' }, // verify submit completed
-        ]);
-
-        const result = await command.func(page, { text: 'with images', images: 'a.png,b.png' });
-
-        expect(result).toEqual([{ status: 'success', message: 'Tweet posted successfully.', text: 'with images' }]);
-        expect(page.wait).toHaveBeenNthCalledWith(2, { selector: 'input[type="file"][data-testid="fileInput"]', timeout: 20 });
-        expect(page.setFileInput).toHaveBeenCalledWith(['/abs/a.png', '/abs/b.png'], 'input[type="file"][data-testid="fileInput"]');
-        expect(page.insertText).toHaveBeenCalledWith('with images');
-        expect(page.setFileInput.mock.invocationCallOrder[0]).toBeLessThan(page.insertText.mock.invocationCallOrder[0]);
-
-        const uploadScript = page.evaluate.mock.calls[0][0];
-        expect(uploadScript).toContain('[data-testid="attachments"]');
-        expect(uploadScript).toContain('buttonReady');
+    it('recovers from collection of the read-only observation without another submit', async () => {
+        const f = fixture({ mode: 'reply' });
+        f.page.evaluate.mockRejectedValueOnce(new Error('Promise was collected'));
+        await expect(f.send()).resolves.toMatchObject([{ id: '456' }]);
+        expect(f.clicks).toHaveLength(1);
     });
 
-    it('prefers nativeType when available because bridge insert-text can miss Draft.js after media upload', async () => {
-        const command = getCommand();
-        const nativeType = vi.fn().mockResolvedValue(undefined);
-        const page = makePage([
-            { ok: true }, // focus composer
-            { ok: true }, // verify nativeType
-            { ok: true }, // click post
-            { ok: true, message: 'Tweet posted successfully.' },
-        ], { nativeType });
-
-        const result = await command.func(page, { text: 'native type' });
-
-        expect(result).toEqual([{ status: 'success', message: 'Tweet posted successfully.', text: 'native type' }]);
-        expect(nativeType).toHaveBeenCalledWith('native type');
-        expect(page.insertText).not.toHaveBeenCalled();
-    });
-
-    it('treats X success toast as completed even if stale composer nodes remain', async () => {
-        const command = getCommand();
-        const page = makePage([
-            { ok: true }, // focus composer
-            { ok: true }, // verify native insertText
-            { ok: true }, // click post
-            { ok: true, message: 'Tweet posted successfully.' }, // verify submit completed
-        ]);
-
-        await command.func(page, { text: 'toast success' });
-
-        const submitScript = page.evaluate.mock.calls[3][0];
-        expect(submitScript).toContain('successToast');
-        expect(submitScript).toContain('your post was sent');
-    });
-
-    // The compose route is a modal over the home timeline. The helper stubs the
-    // pre-submit steps but runs click + submit polling against a real DOM.
-    const runPostAgainstDom = async (html, text, { afterClickHtml = '' } = {}) => {
-        const dom = new JSDOM(`<!doctype html><body><button data-testid="tweetButton">Post</button>${html}</body>`, {
-            url: 'https://x.com/compose/post',
-            runScripts: 'outside-only',
+    it('does not replay an interrupted submit even if a fresh notice exists', async () => {
+        const f = fixture();
+        const execute = f.page.evaluateOnce.getMockImplementation();
+        f.page.evaluateOnce.mockImplementation(async source => {
+            const value = await execute(source);
+            if (f.clicks.length) throw new Error('interrupted');
+            return value;
         });
-        dom.window.setTimeout = (callback) => {
-            callback();
-            return 0;
-        };
-        dom.window.HTMLElement.prototype.getClientRects = () => [{ width: 10, height: 10 }];
-        const page = makePage([]);
-        let evaluateCount = 0;
-        page.evaluate.mockImplementation((script) => {
-            evaluateCount += 1;
-            if (evaluateCount <= 2) return Promise.resolve({ ok: true });
-            if (evaluateCount === 3) {
-                const result = dom.window.eval(script);
-                if (afterClickHtml) {
-                    dom.window.document.body.insertAdjacentHTML('beforeend', afterClickHtml);
-                }
-                return Promise.resolve(result);
-            }
-            return Promise.resolve(dom.window.eval(script));
+        await expect(f.send()).rejects.toMatchObject({ code: 'command_result_unknown' });
+        expect(f.clicks).toHaveLength(1);
+    });
+
+    it.each([{ id: '999' }, { id: 999, url: 'https://x.com/u/status/999' },
+        { id: '999', url: 'https://x.com/u/status/4' }, { id: '999', url: 'https://example.com/u/status/999' }])(
+        'rejects an invalid id/URL receipt %#', async pair => {
+            const f = fixture();
+            f.page.evaluate.mockResolvedValue({ kind: 'success', ...pair });
+            await expect(f.send()).rejects.toMatchObject({ code: 'command_result_unknown' });
+            expect(f.clicks).toHaveLength(1);
         });
-        return getCommand().func(page, { text });
-    };
 
-    it('does not report success from a cleared composer and a timeline permalink', async () => {
-        const timelineOnly = '<article><a href="/nasa/status/1111111111111111111">someone else</a></article>';
-
-        await expect(runPostAgainstDom(timelineOnly, 'cleared composer')).rejects.toMatchObject({
-            name: 'TimeoutError',
-            code: 'TIMEOUT',
-            exitCode: 75,
-            hint: expect.stringContaining('Tweet submission did not complete before timeout.'),
-        });
+    it('falls back to DOM insertion only on an explicit unsupported action', async () => {
+        const f = fixture({ editor: legacy });
+        f.page.nativeType = vi.fn().mockRejectedValue(new Error('Unknown action: cdp'));
+        f.page.insertText.mockRejectedValue(new Error('Unknown action: insert-text'));
+        await expect(f.send()).resolves.toMatchObject([{ text: 'message' }]);
+        expect(f.type).toHaveBeenCalledTimes(1);
+        expect(f.clicks).toHaveLength(1);
     });
 
-    it('keeps the permalink that the success toast carries', async () => {
-        const timeline = '<article><a href="/nasa/status/1111111111111111111">someone else</a></article>';
-        const toast = `
-            <article><a href="/nasa/status/1111111111111111111">someone else</a></article>
-            <div role="alert">Your post was sent. <a href="/me/status/2222222222222222222">View</a></div>
-        `;
-
-        await expect(runPostAgainstDom(timeline, 'toast permalink', { afterClickHtml: toast })).resolves.toEqual([
-            {
-                status: 'success',
-                message: 'Tweet posted successfully.',
-                text: 'toast permalink',
-                id: '2222222222222222222',
-                url: 'https://x.com/me/status/2222222222222222222',
-            },
-        ]);
+    it('does not insert twice on an unacknowledged native write', async () => {
+        const f = fixture();
+        const error = Object.assign(new Error('Unknown action: cdp'), { code: 'command_result_unknown' });
+        f.page.nativeType.mockRejectedValue(error);
+        await expect(f.send()).rejects.toBe(error);
+        expect(f.page.insertText).not.toHaveBeenCalled();
+        expect(f.clicks).toHaveLength(0);
     });
 
-    it('recognizes a Chinese success toast and keeps its status permalink', async () => {
-        const toast = '<div role="alert">你的帖子已发送。 <a href="/me/status/2222222222222222222">查看</a></div>';
-        await expect(runPostAgainstDom('', '中文发布', { afterClickHtml: toast })).resolves.toEqual([{
-            status: 'success',
-            message: 'Tweet posted successfully.',
-            text: '中文发布',
-            id: '2222222222222222222',
-            url: 'https://x.com/me/status/2222222222222222222',
-        }]);
+    it('keeps an application load failure distinct from an auth wall', async () => {
+        const f = fixture({ mode: 'reply', editor: '<div id="ScriptLoadFailure"></div>' });
+        await expect(f.send()).rejects.toMatchObject({ code: 'COMMAND_EXEC', message: expect.stringContaining('load') });
+        expect(f.page.goto).toHaveBeenCalledTimes(1);
+        expect(f.type).not.toHaveBeenCalled();
+    });
+});
+
+function previewFiles(f) {
+    f.page.setFileInput.mockImplementation((paths, selector) => {
+        const inputs = f.doc.querySelectorAll(selector);
+        expect(inputs).toHaveLength(1);
+        expect(inputs[0]).toBe(f.doc.querySelector('[role="dialog"] input'));
+        expect(f.type).not.toHaveBeenCalled();
+        for (const index of paths.keys()) {
+            inputs[0].insertAdjacentHTML('afterend', `<img src="blob:${index}">`);
+        }
+    });
+}
+
+describe('X media and input boundaries', () => {
+    it.each(['post', 'reply', 'quote'])('attaches only to the %s dialog, then fills the final editor', async mode => {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-twitter-'));
+        try {
+            const paths = (mode === 'quote' ? ['a.jpg'] : ['a.jpg', 'b.png', 'c.webp', 'd.jpg']).map(n => path.join(dir, n));
+            for (const file of paths) fs.writeFileSync(file, 'fixture');
+            const f = fixture({ mode, before: '<input type="file" data-testid="fileInput">', editor: (mode === 'quote' ? card : '') + modern });
+            previewFiles(f);
+            const rows = await f.send('with images', mode === 'quote' ? { image: paths[0] } : { images: paths.join(',') });
+            expect(f.page.setFileInput).toHaveBeenCalledWith(paths, expect.any(String));
+            expect(rows[0]).toMatchObject({ status: 'success', text: 'with images' });
+            if (mode === 'reply') expect(rows[0].images).toBe(paths.join(','));
+            if (mode === 'quote') expect(rows[0].image).toBe(paths[0]);
+            expect(f.clicks).toHaveLength(1);
+        } finally { fs.rmSync(dir, { recursive: true, force: true }); }
     });
 
-    it('rejects an English failure toast instead of matching the substring "sent"', async () => {
-        const toast = '<div role="alert">Your post was not sent. Try again.</div>';
-        await expect(runPostAgainstDom('', 'not sent', { afterClickHtml: toast }))
-            .rejects.toThrow('Your post was not sent');
+    it.each(['reply', 'quote'])('cleans up a remote %s image on success and when preview times out', async mode => {
+        vi.stubGlobal('fetch', vi.fn(async () => new Response('test', { headers: { 'content-type': 'image/png' } })));
+        const url = 'https://example.com/image.png';
+        for (const render of [true, false]) {
+            const f = fixture({ mode, editor: (mode === 'quote' ? card : '') + modern });
+            if (render) previewFiles(f);
+            const pending = f.send('image', { 'image-url': url });
+            if (render) await expect(pending).resolves.toMatchObject([{ image_url: url }]);
+            else await expect(pending).rejects.toMatchObject({ code: 'TIMEOUT', exitCode: 75 });
+            const file = f.page.setFileInput.mock.calls[0][0][0];
+            expect(path.basename(file)).toBe('image.png');
+            expect(fs.existsSync(file)).toBe(false);
+            expect(f.clicks).toHaveLength(Number(render));
+        }
     });
 
-    it('rejects a Chinese failure toast', async () => {
-        const toast = '<div role="alert">发送失败，请重试</div>';
-        await expect(runPostAgainstDom('', '发送失败', { afterClickHtml: toast }))
-            .rejects.toThrow('发送失败');
+    it.each(['a.png,b.png,c.png,d.png,e.png', 'missing.png', 'a.bmp', 'a.png,'])('validates images before navigation (%s)', async images => {
+        const f = fixture();
+        await expect(f.send('content', { images })).rejects.toMatchObject({ code: 'ARGUMENT' });
+        expect(f.page.goto).not.toHaveBeenCalled();
     });
+});
 
-    it('does not accept unrelated toast text containing "sent"', async () => {
-        const toast = '<div role="alert">Message sent.</div>';
-        await expect(runPostAgainstDom('', 'unrelated notification', { afterClickHtml: toast }))
-            .rejects.toMatchObject({ name: 'TimeoutError', code: 'TIMEOUT' });
-    });
+it('does not treat an unrelated alert with a status link as a success receipt', async () => {
+    const f = fixture({ after: '<div role="alert">New mention <a href="/other/status/987">Open</a></div>' });
+    await expect(f.send()).rejects.toMatchObject({ code: 'command_result_unknown' });
+    expect(f.clicks).toHaveLength(1);
+});
 
-    it('does not export a permalink from an untrusted toast link host', async () => {
-        const toast = `
-            <div role="alert">Your post was sent. <a href="https://example.com/me/status/2222222222222222222">View</a></div>
-        `;
+it('requires a way to verify paragraphs before submitting multiline text', async () => {
+    const f = fixture();
+    await expect(f.send('first\n\nlast')).rejects.toMatchObject({ code: 'COMMAND_EXEC' });
+    expect(f.clicks).toHaveLength(0);
+});
 
-        await expect(runPostAgainstDom('', 'bad host', { afterClickHtml: toast })).resolves.toEqual([
-            { status: 'success', message: 'Tweet posted successfully.', text: 'bad host' },
-        ]);
-    });
+it('rejects a partial multiline result even when a success banner appears', async () => {
+    const text = 'first\n\nlast';
+    const f = fixture({ capture: () => [receipt({ text, responseText: 'last' })] });
+    await expect(f.send(text)).rejects.toMatchObject({ code: 'command_result_unknown' });
+    expect(f.clicks).toHaveLength(1);
+});
 
-    it('ignores a success toast that existed before clicking post', async () => {
-        const oldToast = `
-            <div role="alert">Your post was sent. <a href="/me/status/3333333333333333333">View</a></div>
-        `;
+it('does not start typing when the parent query is ambiguous', async () => {
+    const f = fixture({ mode: 'reply', redirect: 'https://x.com/compose/post?in_reply_to=123&in_reply_to=456' });
+    await expect(f.send()).rejects.toMatchObject({ code: 'COMMAND_EXEC' });
+    expect(f.type).not.toHaveBeenCalled();
+});
 
-        await expect(runPostAgainstDom(oldToast, 'old toast')).rejects.toMatchObject({
-            name: 'TimeoutError',
-            code: 'TIMEOUT',
-            exitCode: 75,
-            hint: expect.stringContaining('Tweet submission did not complete before timeout.'),
-        });
-    });
-
-    it('unwraps Browser Bridge envelopes for action results', async () => {
-        const command = getCommand();
-        const page = makePage([
-            { session: 'site:twitter', data: { ok: true } },
-            { session: 'site:twitter', data: { ok: true } },
-            { session: 'site:twitter', data: { ok: true } },
-            {
-                session: 'site:twitter',
-                data: {
-                    ok: true,
-                    message: 'Tweet posted successfully.',
-                    id: '4444444444444444444',
-                    url: 'https://x.com/me/status/4444444444444444444',
-                },
-            },
-        ]);
-
-        await expect(command.func(page, { text: 'wrapped' })).resolves.toEqual([
-            {
-                status: 'success',
-                message: 'Tweet posted successfully.',
-                text: 'wrapped',
-                id: '4444444444444444444',
-                url: 'https://x.com/me/status/4444444444444444444',
-            },
-        ]);
-    });
-
-    it('fails closed when submit completion returns only an id', async () => {
-        const command = getCommand();
-        const page = makePage([
-            { ok: true },
-            { ok: true },
-            { ok: true },
-            { ok: true, message: 'Tweet posted successfully.', id: '5555555555555555555' },
-        ]);
-
-        await expect(command.func(page, { text: 'bad pair' })).rejects.toThrow('only one of id/url');
-    });
-
-    it('fails closed when submit completion returns a non-string id', async () => {
-        const command = getCommand();
-        const page = makePage([
-            { ok: true },
-            { ok: true },
-            { ok: true },
-            { ok: true, message: 'Tweet posted successfully.', id: 5555555555555555, url: 'https://x.com/me/status/5555555555555555' },
-        ]);
-
-        await expect(command.func(page, { text: 'bad id type' })).rejects.toThrow('malformed status id');
-    });
-
-    it('fails closed when submit completion returns an untrusted status URL', async () => {
-        const command = getCommand();
-        const page = makePage([
-            { ok: true },
-            { ok: true },
-            { ok: true },
-            {
-                ok: true,
-                message: 'Tweet posted successfully.',
-                id: '6666666666666666666',
-                url: 'https://example.com/me/status/6666666666666666666',
-            },
-        ]);
-
-        await expect(command.func(page, { text: 'bad url host' })).rejects.toThrow('malformed status url');
-    });
-
-    it('fails closed when submit completion returns a mismatched status id/url', async () => {
-        const command = getCommand();
-        const page = makePage([
-            { ok: true },
-            { ok: true },
-            { ok: true },
-            {
-                ok: true,
-                message: 'Tweet posted successfully.',
-                id: '7777777777777777777',
-                url: 'https://x.com/me/status/8888888888888888888',
-            },
-        ]);
-
-        await expect(command.func(page, { text: 'mismatched pair' })).rejects.toThrow('malformed status url');
-    });
-
-    it('requires an explicit root for the permalink lookup', async () => {
-        const command = getCommand();
-        const page = makePage([{ ok: true }, { ok: true }, { ok: true }, { ok: true, message: 'Tweet posted successfully.' }]);
-
-        await command.func(page, { text: 'explicit root' });
-
-        expect(page.evaluate.mock.calls[3][0]).toContain('const statusUrl = (root) =>');
-    });
-
-    it('does not let global timeline tweetPhoto nodes keep the submit poll pending', async () => {
-        const command = getCommand();
-        const page = makePage([
-            { ok: true }, // focus composer
-            { ok: true }, // verify native insertText
-            { ok: true }, // click post
-            { ok: true, message: 'Tweet posted successfully.' },
-        ]);
-
-        await command.func(page, { text: 'global media should not block' });
-
-        const submitScript = page.evaluate.mock.calls[3][0];
-        expect(submitScript).not.toContain("[data-testid=\"attachments\"], [data-testid=\"tweetPhoto\"]");
-        expect(submitScript).not.toContain("document.querySelectorAll('[data-testid=\"tweetPhoto\"]");
-        expect(submitScript).toContain('data-opencli-before-submit-toast');
-    });
-
-    it('typed-fails when image upload times out', async () => {
-        const command = getCommand();
-        const page = makePage([
-            { ok: false, message: 'Image upload timed out (30s).' },
-        ]);
-
-        await expect(command.func(page, { text: 'timeout', images: 'a.png' })).rejects.toMatchObject({
-            name: 'TimeoutError',
-            code: 'TIMEOUT',
-            exitCode: 75,
-        });
-        expect(page.insertText).not.toHaveBeenCalled();
-    });
-
-    it('typed-fails with a non-zero exit code when the post never goes out', async () => {
-        const command = getCommand();
-        const page = makePage([
-            { ok: true }, // focus composer
-            { ok: true }, // verify native insertText
-            { ok: true }, // click post
-            { ok: false, message: 'Tweet button is disabled or not found.' },
-        ]);
-
-        await expect(command.func(page, { text: 'never sent' })).rejects.toMatchObject({
-            name: 'CommandExecutionError',
-            code: 'COMMAND_EXEC',
-            exitCode: 1,
-            message: 'Tweet button is disabled or not found.',
-            hint: expect.stringContaining('Nothing was posted'),
-        });
-    });
-
-    it('reports an unconfirmed submit as temporary, without claiming nothing was posted', async () => {
-        const command = getCommand();
-        const page = makePage([
-            { ok: true }, // focus composer
-            { ok: true }, // verify native insertText
-            { ok: true }, // click post
-            { ok: false, unconfirmed: true, message: 'Tweet submission did not complete before timeout.' },
-        ]);
-
-        await expect(command.func(page, { text: 'unconfirmed' })).rejects.toMatchObject({
-            name: 'TimeoutError',
-            code: 'TIMEOUT',
-            exitCode: 75,
-            hint: expect.stringContaining('may already be live'),
-        });
-    });
-
-    it('falls back to DOM insertion when native insertText is unavailable', async () => {
-        const command = getCommand();
-        const page = makePage([
-            { ok: true }, // focus composer
-            { ok: true }, // fallback DOM insertion
-            { ok: true }, // click post
-            { ok: true, message: 'Tweet posted successfully.' },
-        ], { insertText: undefined });
-
-        const result = await command.func(page, { text: 'fallback text' });
-
-        expect(result).toEqual([{ status: 'success', message: 'Tweet posted successfully.', text: 'fallback text' }]);
-        expect(page.evaluate.mock.calls[1][0]).toContain("execCommand('insertText'");
-    });
-
-    it('validates images before navigating to compose page', async () => {
-        const command = getCommand();
-        const page = makePage();
-        await expect(command.func(page, { text: 'hi', images: 'missing.png' })).rejects.toThrow('Not a valid file');
-        expect(page.goto).not.toHaveBeenCalled();
-    });
-
-    it('throws when no browser session', async () => {
-        const command = getCommand();
-        await expect(command.func(null, { text: 'hi' })).rejects.toThrow('Browser session required for twitter post');
-    });
+it('waits for both capture bodies, including a late request, before trusting a success notification', async () => {
+    let reads = 0;
+    const f = fixture({ capture: () => {
+        reads++;
+        if (reads === 1) return [receipt({ responseStatus: undefined, responsePreview: undefined })];
+        if (reads === 2) return [receipt({ requestBodyPending: true, requestBodyPreview: undefined, captureComplete: false })];
+        return [receipt({ captureComplete: true })];
+    } });
+    await expect(f.send()).resolves.toMatchObject([{ id: '456' }]);
+    expect(reads).toBe(3);
+    expect(f.clicks).toHaveLength(1);
 });

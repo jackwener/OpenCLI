@@ -14,7 +14,7 @@ vi.mock('./utils.js', async () => {
     };
 });
 
-import { modelsCommand, __test__ } from './models.js';
+import { modelsCommand } from './models.js';
 
 function createPageMock() {
     return {
@@ -117,6 +117,21 @@ describe('gemini models', () => {
         await expect(modelsCommand.func(page)).rejects.toThrow(/model picker/i);
     });
 
+    it('uses single-dispatch clicks and keeps the read error if cleanup also fails', async () => {
+        const page = createPageMock();
+        const error = new Error('reading interrupted');
+        page.evaluateOnce = vi.fn().mockResolvedValueOnce({ ok: true }).mockRejectedValueOnce(new Error('already gone'));
+        page.evaluate.mockRejectedValueOnce(error);
+        await expect(modelsCommand.func(page)).rejects.toBe(error);
+        expect(page.evaluateOnce).toHaveBeenCalledTimes(2);
+    });
+    it.each([{ model: 'bad id', thinkingValues: [] }, { model: '2.5-pro', thinkingValues: [null] }])('rejects malformed discovery row %j', async row => {
+        const page = createPageMock();
+        page.evaluate.mockResolvedValueOnce({ ok: true }).mockResolvedValueOnce([row]);
+        await expect(modelsCommand.func(page)).rejects.toBeInstanceOf(CommandExecutionError);
+        expect(page.evaluate).toHaveBeenLastCalledWith(expect.stringContaining('document.body.click'));
+    });
+
     it('throws CommandExecutionError when evaluate returns a non-array result', async () => {
         const page = createPageMock();
         mocks.ensureGeminiPage.mockResolvedValue(undefined);
@@ -186,7 +201,7 @@ describe('gemini models', () => {
 });
 
 // ── DOM fixture tests (jsdom) ──────────────────────────────────────────────
-// These tests run the actual discoverModelsScript() against pre-built DOM
+// These tests run the production models command against pre-built DOM
 // fixtures that simulate the Gemini web UI model picker and menu.
 
 /**
@@ -231,8 +246,8 @@ function normalizeLabel(el) {
  * Run the discovery script in a jsdom window and return the result.
  */
 function evalDiscoverScript(window) {
-    const scriptText = __test__.discoverModelsScript();
-    return window.eval(scriptText);
+    const evaluate = async script => window.eval(script);
+    return modelsCommand.func({ evaluate, evaluateOnce: evaluate, wait: async () => {} });
 }
 
 /**
@@ -275,8 +290,34 @@ function instrumentClickSpy(window) {
     return spy;
 }
 
-describe('discoverModelsScript — DOM fixture extraction', () => {
-    it('extracts model rows without inferring global thinking controls as per-model support', () => {
+describe('model discovery against the rendered picker', () => {
+    it.each(['<button aria-label="Delete model">Remove</button>', '<button>Download version 2.5</button>'])('never clicks an unrelated action %s', async markup => {
+        const { window, document } = createGeminiDom(markup);
+        const clicked = vi.fn();
+        document.querySelector('button').onclick = clicked;
+        const result = await evalDiscoverScript(window).catch(error => error);
+        expect(clicked).not.toHaveBeenCalled();
+        expect(result).toBeInstanceOf(CommandExecutionError);
+    });
+
+    it('uses only the menu associated with the picker', async () => {
+        const { window } = createGeminiDom(`
+            <button aria-label="Open mode picker" aria-controls="models">Auto</button>
+            <div role="menu"><div role="menuitem">3.1 Pro</div><div role="menuitem">3.1 Flash</div></div>
+            <div role="menu" id="models"><div role="menuitem">2.5 Pro</div></div>`);
+        expect(await evalDiscoverScript(window)).toEqual([{ model: '2.5-pro', thinkingValues: [] }]);
+    });
+
+    it('reads a single model row even when the menu mixes radio rows and action buttons', async () => {
+        const { window } = createGeminiDom(`
+            <button aria-label="Open mode picker">Auto</button>
+            <div role="menu"><div role="menuitem">Settings</div><div role="menuitem">Learn more</div>
+              <div role="menuitemradio">2.5 Pro</div></div>`);
+        expect(await evalDiscoverScript(window)).toEqual([{ model: '2.5-pro', thinkingValues: [] }]);
+    });
+
+
+    it('extracts model rows without inferring global thinking controls as per-model support', async () => {
         const { window, document } = createGeminiDom(`
             <header>
               <button id="model-picker">2.5 Flash</button>
@@ -298,7 +339,7 @@ describe('discoverModelsScript — DOM fixture extraction', () => {
             document.getElementById('model-menu').style.display = 'block';
         });
 
-        const result = evalDiscoverScript(window);
+        const result = await evalDiscoverScript(window);
 
         expect(Array.isArray(result)).toBe(true);
         expect(result).toHaveLength(4);
@@ -314,7 +355,7 @@ describe('discoverModelsScript — DOM fixture extraction', () => {
         expect(models.get('2.5-flash-thinking')).toEqual([]);
     });
 
-    it('extracts models from menu items with role=option inside role=listbox', () => {
+    it('extracts models from menu items with role=option inside role=listbox', async () => {
         const { window, document } = createGeminiDom(`
             <header>
               <button id="model-picker">2.5 Pro</button>
@@ -330,7 +371,7 @@ describe('discoverModelsScript — DOM fixture extraction', () => {
             document.getElementById('menu').style.display = 'block';
         });
 
-        const result = evalDiscoverScript(window);
+        const result = await evalDiscoverScript(window);
 
         expect(Array.isArray(result)).toBe(true);
         expect(result).toHaveLength(3);
@@ -338,7 +379,7 @@ describe('discoverModelsScript — DOM fixture extraction', () => {
         expect(modelIds).toEqual(['2.5-flash', '2.5-flash-lite', '2.5-pro']);
     });
 
-    it('returns canonical model ids matching acceptance criteria examples (3.1-flash-lite, 3.5-flash, 3.1-pro)', () => {
+    it('returns canonical model ids matching acceptance criteria examples (3.1-flash-lite, 3.5-flash, 3.1-pro)', async () => {
         const { window, document } = createGeminiDom(`
             <button id="picker">3.1 Flash</button>
             <div id="menu" role="menu" style="display: none;">
@@ -352,12 +393,12 @@ describe('discoverModelsScript — DOM fixture extraction', () => {
             document.getElementById('menu').style.display = 'block';
         });
 
-        const result = evalDiscoverScript(window);
+        const result = await evalDiscoverScript(window);
         const modelIds = result.map((r) => r.model).sort();
         expect(modelIds).toEqual(['3.1-flash-lite', '3.1-pro', '3.5-flash']);
     });
 
-    it('does not infer separate thinking-level menu items as per-model support', () => {
+    it('does not infer separate thinking-level menu items as per-model support', async () => {
         const { window, document } = createGeminiDom(`
             <button id="picker">2.5 Flash</button>
             <div id="menu" role="menu" style="display: none;">
@@ -373,7 +414,7 @@ describe('discoverModelsScript — DOM fixture extraction', () => {
             document.getElementById('menu').style.display = 'block';
         });
 
-        const result = evalDiscoverScript(window);
+        const result = await evalDiscoverScript(window);
 
         expect(result).toHaveLength(2);
         const models = new Map(result.map((r) => [r.model, r.thinkingValues]));
@@ -381,7 +422,7 @@ describe('discoverModelsScript — DOM fixture extraction', () => {
         expect(models.get('2.5-pro')).toEqual([]);
     });
 
-    it('returns empty array when model picker is absent', () => {
+    it('reports a missing model picker', async () => {
         const { window, document } = createGeminiDom(`
             <header>
               <button>Settings</button>
@@ -392,12 +433,10 @@ describe('discoverModelsScript — DOM fixture extraction', () => {
             </div>
           `);
 
-        const result = evalDiscoverScript(window);
-
-        expect(result).toEqual([]);
+        await expect(evalDiscoverScript(window)).rejects.toThrow(/model picker/i);
     });
 
-    it('returns empty array when menu items contain only thinking options (no model entries)', () => {
+    it('returns empty array when menu items contain only thinking options (no model entries)', async () => {
         const { window, document } = createGeminiDom(`
             <button id="picker">2.5 Flash</button>
             <div id="menu" role="menu" style="display: none;">
@@ -410,12 +449,12 @@ describe('discoverModelsScript — DOM fixture extraction', () => {
             document.getElementById('menu').style.display = 'block';
         });
 
-        const result = evalDiscoverScript(window);
+        const result = await evalDiscoverScript(window);
 
         expect(result).toEqual([]);
     });
 
-    it('deduplicates model entries with the same canonical id', () => {
+    it('deduplicates model entries with the same canonical id', async () => {
         const { window, document } = createGeminiDom(`
             <button id="picker">2.5 Flash</button>
             <div id="menu" role="menu" style="display: none;">
@@ -429,15 +468,15 @@ describe('discoverModelsScript — DOM fixture extraction', () => {
             document.getElementById('menu').style.display = 'block';
         });
 
-        const result = evalDiscoverScript(window);
+        const result = await evalDiscoverScript(window);
         expect(result).toHaveLength(2);
         const modelIds = result.map((r) => r.model).sort();
         expect(modelIds).toEqual(['2.5-flash', '2.5-pro']);
     });
 });
 
-describe('discoverModelsScript — read-only verification (DOM fixture)', () => {
-    it('only clicks the model picker and document.body, never model items', () => {
+describe('model discovery only opens and dismisses the picker', () => {
+    it('only clicks the model picker and document.body, never model items', async () => {
         const { window, document } = createGeminiDom(`
             <button id="model-picker">2.5 Flash</button>
             <button id="new-chat-btn">New chat</button>
@@ -461,7 +500,7 @@ describe('discoverModelsScript — read-only verification (DOM fixture)', () => 
 
         const spy = instrumentClickSpy(window);
 
-        const result = evalDiscoverScript(window);
+        const result = await evalDiscoverScript(window);
 
         // The script must have found models (not an empty result).
         expect(Array.isArray(result)).toBe(true);
@@ -483,7 +522,7 @@ describe('discoverModelsScript — read-only verification (DOM fixture)', () => 
         expect(spy['Extended'] || 0).toBe(0);
     });
 
-    it('does not click thinking controls (separate menu items without toggle)', () => {
+    it('does not click thinking controls (separate menu items without toggle)', async () => {
         const { window, document } = createGeminiDom(`
             <button id="picker">2.5 Flash</button>
             <div id="menu" role="menu" style="display: none;">
@@ -501,7 +540,7 @@ describe('discoverModelsScript — read-only verification (DOM fixture)', () => 
 
         const spy = instrumentClickSpy(window);
 
-        const result = evalDiscoverScript(window);
+        const result = await evalDiscoverScript(window);
         expect(Array.isArray(result)).toBe(true);
         expect(result.length).toBeGreaterThan(0);
 
@@ -515,7 +554,7 @@ describe('discoverModelsScript — read-only verification (DOM fixture)', () => 
         expect(spy['Extended'] || 0).toBe(0);
     });
 
-    it('does not click a new-chat button', () => {
+    it('does not click a new-chat button', async () => {
         const { window, document } = createGeminiDom(`
             <button id="picker">2.5 Flash</button>
             <button id="new-chat" aria-label="New chat">New chat</button>
@@ -530,14 +569,14 @@ describe('discoverModelsScript — read-only verification (DOM fixture)', () => 
 
         const spy = instrumentClickSpy(window);
 
-        const result = evalDiscoverScript(window);
+        const result = await evalDiscoverScript(window);
         expect(Array.isArray(result)).toBe(true);
 
         expect(spy['New chat'] || 0).toBe(0);
         expect(spy['2.5 Flash']).toBeGreaterThanOrEqual(1);
     });
 
-    it('does not click a send/submit button', () => {
+    it('does not click a send/submit button', async () => {
         const { window, document } = createGeminiDom(`
             <button id="picker">2.5 Flash</button>
             <div id="menu" role="menu" style="display: none;">
@@ -556,14 +595,14 @@ describe('discoverModelsScript — read-only verification (DOM fixture)', () => 
 
         const spy = instrumentClickSpy(window);
 
-        const result = evalDiscoverScript(window);
+        const result = await evalDiscoverScript(window);
         expect(Array.isArray(result)).toBe(true);
 
         expect(spy['Send'] || 0).toBe(0);
         expect(spy['Submit'] || 0).toBe(0);
     });
 
-    it('only clicks the picker and body — no other elements receive clicks', () => {
+    it('only clicks the picker and body — no other elements receive clicks', async () => {
         const { window, document } = createGeminiDom(`
             <button id="picker">3.1 Flash</button>
             <button>New chat</button>
@@ -587,7 +626,7 @@ describe('discoverModelsScript — read-only verification (DOM fixture)', () => 
 
         const spy = instrumentClickSpy(window);
 
-        const result = evalDiscoverScript(window);
+        const result = await evalDiscoverScript(window);
         expect(Array.isArray(result)).toBe(true);
         expect(result.length).toBeGreaterThan(0);
 
@@ -614,5 +653,19 @@ describe('discoverModelsScript — read-only verification (DOM fixture)', () => 
         expect(spy['Extended'] || 0).toBe(0);
         // Send button should not receive clicks.
         expect(spy['Send message'] || 0).toBe(0);
+    });
+});
+
+describe('current Gemini mode menu', () => {
+    it('discovers versioned codenames through the command', async () => {
+        const { window } = createGeminiDom(`
+            <bard-mode-switcher><button aria-label="Open mode picker, currently Auto">Auto</button></bard-mode-switcher>
+            <gem-menu role="menu">
+              <gem-menu-item role="menuitemradio"><span>Auto</span><div>Adapts to your needs</div></gem-menu-item>
+              <gem-menu-item role="menuitemradio"><span>Everyday help</span><div>4 Hydrogen</div></gem-menu-item>
+              <gem-menu-item role="menuitemradio"><span>Deeper analysis</span><div>4 Neon</div></gem-menu-item>
+              <gem-menu-item role="menuitemradio"><span>Code &amp; complex work</span><div>4 Carbon</div></gem-menu-item>
+            </gem-menu>`);
+        expect((await evalDiscoverScript(window)).map(row => row.model)).toEqual(['auto', '4-hydrogen', '4-neon', '4-carbon']);
     });
 });

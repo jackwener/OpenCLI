@@ -1,9 +1,10 @@
 /**
- * Product Hunt top posts with vote counts — INTERCEPT strategy.
+ * Product Hunt top posts with vote counts.
  *
  * Navigates to the Product Hunt homepage and scrapes rendered product cards.
  */
 import { cli, Strategy } from '@jackwener/opencli/registry';
+import { requireBoundedInteger } from '../_shared/search-adapter.js';
 import { CliError } from '@jackwener/opencli/errors';
 import { pickVoteCount } from './utils.js';
 cli({
@@ -12,16 +13,15 @@ cli({
     access: 'read',
     description: "Today's top Product Hunt launches with vote counts",
     domain: 'www.producthunt.com',
-    strategy: Strategy.INTERCEPT,
+    strategy: Strategy.UI,
     args: [
         { name: 'limit', type: 'int', default: 20, help: 'Number of results (max 50)' },
     ],
     columns: ['rank', 'name', 'votes', 'url'],
     func: async (page, args) => {
-        const count = Math.min(Number(args.limit) || 20, 50);
-        await page.installInterceptor('producthunt.com');
+        const count = requireBoundedInteger(args.limit, 20, 1, 50, '--limit');
         await page.goto('https://www.producthunt.com');
-        await page.waitForCapture(5);
+        await page.wait({ selector: 'a[href^="/products/"]:not([href*="/reviews"])', timeout: 5 });
         const domItems = await page.evaluate(`
       (() => {
         const seen = new Set();

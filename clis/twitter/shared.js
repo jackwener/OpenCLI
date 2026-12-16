@@ -1,8 +1,10 @@
-import { ArgumentError } from '@jackwener/opencli/errors';
+import { ArgumentError, AuthRequiredError, CommandExecutionError } from '@jackwener/opencli/errors';
+import { TWITTER_BEARER_TOKEN } from './utils.js';
 
 const QUERY_ID_PATTERN = /^[A-Za-z0-9_-]+$/;
 const SCREEN_NAME_PATTERN = /^[A-Za-z0-9_]{1,15}$/;
 const TWEET_PATH_PATTERN = /^\/(?:[^/]+|i)\/status\/(\d+)\/?$/;
+const TWEET_MEDIA_PATH_PATTERN = /^(\/(?:[^/]+|i)\/status\/(\d+))(?:\/(?:photo|video)\/\d+)?\/?$/;
 const TWEET_HOSTS = new Set(['x.com', 'twitter.com']);
 const SCREEN_NAME_HOSTS = new Set(['x.com', 'twitter.com', 'mobile.twitter.com']);
 const USER_BY_SCREEN_NAME_FEATURES = {
@@ -44,7 +46,7 @@ function isTwitterHost(hostname) {
         || hostname.endsWith('.twitter.com');
 }
 
-export function parseTweetUrl(rawUrl) {
+export function parseTweetUrl(rawUrl, options = {}) {
     const value = String(rawUrl ?? '').trim();
     if (!value) {
         throw new ArgumentError('twitter tweet URL cannot be empty', 'Example: opencli twitter retweet https://x.com/jack/status/20');
@@ -59,6 +61,21 @@ export function parseTweetUrl(rawUrl) {
     const hostname = parsed.hostname.toLowerCase();
     if (parsed.protocol !== 'https:' || !isTwitterHost(hostname)) {
         throw new ArgumentError(`Invalid tweet URL host: ${value}`, 'Use a full https://x.com/<user>/status/<id> URL');
+    }
+    if (options.allowMediaSuffix) {
+        const match = parsed.pathname.match(TWEET_MEDIA_PATH_PATTERN);
+        if (!match?.[2]) {
+            throw new ArgumentError(`Could not extract tweet ID from URL: ${value}`, 'Use a full https://x.com/<user>/status/<id> URL');
+        }
+        // Strip optional /photo/<n> or /video/<n> media lightbox suffix so
+        // media downloaders always navigate to the canonical status URL.
+        if (parsed.pathname !== match[1]) {
+            parsed.pathname = match[1];
+        }
+        return {
+            id: match[2],
+            url: parsed.toString(),
+        };
     }
     const match = parsed.pathname.match(TWEET_PATH_PATTERN);
     if (!match?.[1]) {
@@ -89,7 +106,7 @@ export function parseTweetUrl(rawUrl) {
 export function buildTwitterArticleScopeSource(tweetId) {
     return `
         const tweetId = ${JSON.stringify(tweetId)};
-        const __twTweetPathRe = /^\\/(?:[^/]+|i)\\/status\\/(\\d+)\\/?$/;
+        const __twTweetPathRe = ${TWEET_PATH_PATTERN};
         const __twIsTwitterHost = (hostname) => hostname === 'x.com'
             || hostname === 'twitter.com'
             || hostname.endsWith('.x.com')
@@ -107,8 +124,31 @@ export function buildTwitterArticleScopeSource(tweetId) {
         };
         const __twHasLinkToTarget = (root) => Array.from(root.querySelectorAll('a[href*="/status/"]'))
             .some((link) => __twGetStatusIdFromHref(link.href) === tweetId);
-        const findTargetArticle = () => Array.from(document.querySelectorAll('article'))
-            .find(__twHasLinkToTarget);
+        // A body link, embedded quote or child article does not identify its container.
+        const __twOwned = (article, selector) => Array.from(article.querySelectorAll(selector))
+            .filter(el => {
+                const embedded = el.closest('[data-testid="tweetText"], [data-testid="card.wrapper"], [data-testid="quoteTweet"], div[role="link"]');
+                return el.closest('article') === article && !article.contains(embedded);
+            });
+        const __twMatchesArticle = (article) => {
+            if (article.parentElement?.closest('article')) return false;
+            const times = __twOwned(article, 'time');
+            if (times.length !== 1) return false;
+            const permalink = times[0].closest('a[href]');
+            const analytics = __twOwned(article, 'a[href*="/analytics"]')
+                .filter(a => /\\/analytics\\/?$/.test(a.pathname))
+                .map(a => __twGetStatusIdFromHref(a.origin + a.pathname.replace(/\\/analytics\\/?$/, '')))
+                .filter(Boolean);
+            if (analytics.some(id => id !== tweetId)) return false;
+            if (permalink) return __twGetStatusIdFromHref(permalink.href) === tweetId;
+            // The focused status can render a plain time. Require independent
+            // per-card evidence, never infer its identity from position or ownership.
+            return __twGetStatusIdFromHref(window.location.href) === tweetId && analytics.includes(tweetId);
+        };
+        const findTargetArticle = () => {
+            const matches = Array.from(document.querySelectorAll('article')).filter(__twMatchesArticle);
+            return matches.length === 1 ? matches[0] : undefined;
+        };
     `;
 }
 
@@ -345,6 +385,91 @@ export async function resolveTwitterOperationMetadata(page, operationName, fallb
 export async function resolveTwitterQueryId(page, operationName, fallbackId) {
     const operation = await resolveTwitterOperationMetadata(page, operationName, fallbackId);
     return operation.queryId;
+}
+// Baked fallback for the viewer lookup; resolveTwitterOperationMetadata()
+// refreshes it from the rotating placeholder / client bundle first.
+const USER_BY_REST_ID_OPERATION = {
+    queryId: 'mxaYWwt52eAb6OAzYHMVzg',
+    features: {
+        hidden_profile_subscriptions_enabled: true,
+        profile_label_improvements_pcf_label_in_post_enabled: true,
+        responsive_web_profile_redirect_enabled: true,
+        rweb_tipjar_consumption_enabled: false,
+        verified_phone_label_enabled: false,
+        highlights_tweets_tab_ui_enabled: true,
+        responsive_web_twitter_article_notes_tab_enabled: true,
+        subscriptions_feature_can_gift_premium: false,
+        creator_subscriptions_tweet_preview_api_enabled: true,
+        responsive_web_graphql_timeline_navigation_enabled: true,
+    },
+};
+const TWID_PATTERN = /^u=(\d{1,20})$/;
+
+/**
+ * X keeps the signed-in account id in the `twid` cookie (`u%3D<rest_id>`).
+ * It is rewritten by the account-switch response itself, so unlike the
+ * sidebar profile link it never lags behind a switch (#2252) and does not
+ * depend on how the web client renders its navigation (#2770).
+ */
+export function parseTwidUserId(value) {
+    let decoded = '';
+    try {
+        decoded = decodeURIComponent(String(value ?? '').trim()).replace(/^"|"$/g, '');
+    } catch {
+        return '';
+    }
+    return decoded.match(TWID_PATTERN)?.[1] || '';
+}
+
+export function buildUserByRestIdQueryUrl(operation, userId) {
+    const variables = JSON.stringify({ userId: String(userId), withSafetyModeUserFields: true });
+    return `/i/api/graphql/${operation.queryId}/UserByRestId`
+        + `?variables=${encodeURIComponent(variables)}`
+        + `&features=${encodeURIComponent(JSON.stringify(operation.features))}`;
+}
+
+export function extractScreenNameFromUserResult(payload) {
+    const result = payload?.data?.user?.result;
+    if (!result || result.__typename !== 'User') return '';
+    return normalizeTwitterScreenName(result.core?.screen_name || result.legacy?.screen_name || '');
+}
+
+/**
+ * Resolve the logged-in account from session state instead of the DOM:
+ * `twid` cookie -> rest_id -> UserByRestId GraphQL -> screen_name.
+ * The page must already be on an x.com origin (the fetch is same-origin).
+ */
+export async function resolveLoggedInTwitterUser(page) {
+    const cookies = await page.getCookies({ url: 'https://x.com' });
+    const ct0 = cookies.find((cookie) => cookie.name === 'ct0')?.value || '';
+    const userId = parseTwidUserId(cookies.find((cookie) => cookie.name === 'twid')?.value);
+    if (!ct0 || !userId) {
+        throw new AuthRequiredError('x.com', 'Could not detect the logged-in Twitter/X account (missing ct0/twid session cookies)');
+    }
+    const operation = await resolveTwitterOperationMetadata(page, 'UserByRestId', USER_BY_REST_ID_OPERATION);
+    const url = buildUserByRestIdQueryUrl(operation, userId);
+    const headers = {
+        Authorization: `Bearer ${decodeURIComponent(TWITTER_BEARER_TOKEN)}`,
+        'X-Csrf-Token': ct0,
+        'X-Twitter-Auth-Type': 'OAuth2Session',
+        'X-Twitter-Active-User': 'yes',
+    };
+    const response = unwrapBrowserResult(await page.evaluate(`async () => {
+        const resp = await fetch(${JSON.stringify(url)}, { headers: ${JSON.stringify(headers)}, credentials: 'include' });
+        if (!resp.ok) return { error: resp.status };
+        return await resp.json();
+    }`));
+    if (response?.error === 401 || response?.error === 403) {
+        throw new AuthRequiredError('x.com', `Twitter/X viewer lookup failed (HTTP ${response.error})`);
+    }
+    if (response?.error) {
+        throw new CommandExecutionError(describeTwitterApiError('UserByRestId', response.error));
+    }
+    const screenName = extractScreenNameFromUserResult(response);
+    if (!screenName) {
+        throw new CommandExecutionError(`Twitter/X viewer lookup returned no screen_name for account ${userId}`);
+    }
+    return { userId, screenName };
 }
 /**
  * Extract media flags and URLs from a tweet's `legacy` object.

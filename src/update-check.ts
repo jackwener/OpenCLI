@@ -17,10 +17,16 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
+import { getOpenCliConfigDir } from './config-paths.js';
 import { PKG_VERSION } from './version.js';
 
-const CACHE_DIR = path.join(os.homedir(), '.opencli');
-const CACHE_FILE = path.join(CACHE_DIR, 'update-check.json');
+function getCacheDir(): string {
+  return getOpenCliConfigDir(os.homedir());
+}
+
+function getCacheFile(): string {
+  return path.join(getCacheDir(), 'update-check.json');
+}
 const CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000; // 24h
 const RETRY_INTERVAL_MS = 5 * 60 * 1000; // Back off failed requests without consuming the success window.
 const EXTENSION_STALE_MS = 7 * 24 * 60 * 60 * 1000; // 7d
@@ -52,7 +58,7 @@ interface GitHubRelease {
 
 function readCacheSync(): UpdateCache | null {
   try {
-    return JSON.parse(fs.readFileSync(CACHE_FILE, 'utf-8')) as UpdateCache;
+    return JSON.parse(fs.readFileSync(getCacheFile(), 'utf-8')) as UpdateCache;
   } catch {
     return null;
   }
@@ -63,10 +69,11 @@ const _cache: UpdateCache | null = readCacheSync();
 
 function writeCacheMerge(updates: Partial<UpdateCache>): void {
   try {
-    fs.mkdirSync(CACHE_DIR, { recursive: true });
+    const cacheDir = getCacheDir();
+    fs.mkdirSync(cacheDir, { recursive: true });
     const existing = readCacheSync() ?? {};
     const merged = { ...existing, ...updates } as UpdateCache;
-    fs.writeFileSync(CACHE_FILE, JSON.stringify(merged), 'utf-8');
+    fs.writeFileSync(path.join(cacheDir, 'update-check.json'), JSON.stringify(merged), 'utf-8');
   } catch {
     // Best-effort; never fail
   }
@@ -89,10 +96,28 @@ function isCI(): boolean {
   return !!(process.env.CI || process.env.CONTINUOUS_INTEGRATION);
 }
 
+/**
+ * Detect whether the CLI is executing inside OpenCLIApp's bundled runtime.
+ * Running `npm install -g @jackwener/opencli` updates an external global install,
+ * not the runtime bundled inside OpenCLIApp, so notices must direct app users to
+ * OpenCLIApp's built-in updater instead.
+ */
+export function isAppManagedRuntime(env: NodeJS.ProcessEnv = process.env): boolean {
+  const explicit = env.OPENCLI_MANAGED_BY_APP?.trim().toLowerCase();
+  if (explicit) {
+    if (explicit === '0' || explicit === 'false' || explicit === 'no' || explicit === 'off') {
+      return false;
+    }
+    return true;
+  }
+  return Boolean(env.BROWSERBRIDGE_APP_ENDPOINT?.trim());
+}
+
 interface NoticeInputs {
   cliVersion: string;
   cache: UpdateCache | null;
   now: number;
+  appManaged?: boolean;
 }
 
 interface NoticeLines {
@@ -101,13 +126,15 @@ interface NoticeLines {
 }
 
 /** Pure function: derive notice text from cache state. Exported for tests. */
-function buildUpdateNotices({ cliVersion, cache, now }: NoticeInputs): NoticeLines {
+function buildUpdateNotices({ cliVersion, cache, now, appManaged = false }: NoticeInputs): NoticeLines {
   if (!cache) return {};
   const lines: NoticeLines = {};
   if (cache.latestVersion && isNewer(cache.latestVersion, cliVersion)) {
-    lines.cli =
-      `\n  Update available: v${cliVersion} → v${cache.latestVersion}\n` +
-      `  Run: npm install -g @jackwener/opencli\n`;
+    lines.cli = appManaged
+      ? `\n  Update available: v${cliVersion} → v${cache.latestVersion}\n` +
+        `  Update OpenCLIApp via Settings → System → Check Updates (npm install -g only updates an external CLI).\n`
+      : `\n  Update available: v${cliVersion} → v${cache.latestVersion}\n` +
+        `  Run: npm install -g @jackwener/opencli\n`;
   }
   const { currentExtensionVersion, latestExtensionVersion, extensionLastSeenAt } = cache;
   if (
@@ -140,6 +167,7 @@ export function registerUpdateNoticeOnExit(): void {
       cliVersion: PKG_VERSION,
       cache: _cache,
       now: Date.now(),
+      appManaged: isAppManagedRuntime(),
     });
     if (!cli && !extension) return;
     try {

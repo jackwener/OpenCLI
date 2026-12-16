@@ -1,4 +1,4 @@
-import { ArgumentError } from '@jackwener/opencli/errors';
+import { ArgumentError, CommandExecutionError } from '@jackwener/opencli/errors';
 
 export const DEEPSEEK_DOMAIN = 'chat.deepseek.com';
 export const DEEPSEEK_URL = 'https://chat.deepseek.com/';
@@ -54,6 +54,46 @@ export async function ensureOnDeepSeek(page) {
     return true;
 }
 
+// A mounted composer also exists in restored chats. Check the route and the
+// transcript in the same DOM snapshot, including immediately before submission.
+const FRESH_COMPOSER = `(location.origin === 'https://${DEEPSEEK_DOMAIN}'
+    && location.pathname === '/' && !!document.querySelector('${TEXTAREA_SELECTOR}')
+    && !document.querySelector('${MESSAGE_SELECTOR}'))`;
+
+function freshChatError() {
+    return new CommandExecutionError(
+        'Could not confirm an empty DeepSeek conversation.',
+        'Open a new chat at chat.deepseek.com and check that the composer is empty.',
+    );
+}
+
+export async function ensureFreshConversation(page) {
+    await page.goto(DEEPSEEK_URL);
+    try {
+        await page.wait({ selector: TEXTAREA_SELECTOR, timeout: 8 });
+    } catch {
+        throw new CommandExecutionError('DeepSeek composer did not mount within 8 s', 'Check your login at chat.deepseek.com.');
+    }
+    // The SPA can restore a conversation just after mounting the composer.
+    await page.wait(1);
+    if (await page.evaluate(FRESH_COMPOSER) !== true) {
+        const clicked = await page.evaluate(`(() => {
+            if (location.origin !== 'https://${DEEPSEEK_DOMAIN}' || !location.pathname.startsWith('/a/chat/s/')) return false;
+            for (const el of document.querySelectorAll('button, [role="button"], a[href="/"], [tabindex="0"], aside div, nav div')) {
+                if (el.closest('.ds-message, a[href*="/a/chat/s/"], [hidden], [aria-hidden="true"], [inert], [aria-disabled="true"], :disabled')) continue;
+                const label = el.getAttribute('aria-label') || el.getAttribute('title') || el.innerText || el.textContent;
+                if (!/^(?:开启新对话|開啟新對話|New chat)(?:\\s*(?:⌘|Ctrl\\s*\\+?)\\s*J)?$/i.test(label.trim())) continue;
+                el.click();
+                return true;
+            }
+            return false;
+        })()`);
+        if (clicked !== true) throw freshChatError();
+    }
+    await page.wait(1);
+    if (await page.evaluate(FRESH_COMPOSER) !== true) throw freshChatError();
+}
+
 export async function getPageState(page) {
     return page.evaluate(`(() => {
         const url = window.location.href;
@@ -98,17 +138,21 @@ export async function setFeature(page, featureName, enabled) {
 
 export const SEND_BUTTON_SELECTOR = 'button.ds-button--primary, div[role="button"]:not(.ds-toggle-button)';
 
-export async function sendMessage(page, prompt) {
+export async function sendMessage(page, prompt, requireFresh = false) {
     const promptJson = JSON.stringify(prompt);
     return page.evaluate(`(async () => {
         const box = document.querySelector('${TEXTAREA_SELECTOR}');
         if (!box) return { ok: false, reason: 'textarea not found' };
 
+        const valid = () => box.isConnected && ${requireFresh ? FRESH_COMPOSER : 'true'};
+        if (!valid()) return { ok: false, reason: 'DeepSeek conversation changed before typing' };
         box.focus();
         box.value = '';
         document.execCommand('selectAll');
         document.execCommand('insertText', false, ${promptJson});
         await new Promise(r => setTimeout(r, 800));
+
+        if (!valid()) return { ok: false, reason: 'DeepSeek conversation changed before submission' };
 
         // Find the send button: last non-toggle button in the textarea's container.
         // The composer buttons are <button class="ds-button ds-button--primary"> on
@@ -375,7 +419,7 @@ async function waitForFilePreview(page, fileName) {
     return false;
 }
 
-export async function sendWithFile(page, filePath, prompt) {
+export async function sendWithFile(page, filePath, prompt, requireFresh = false) {
     const fs = await import('node:fs');
     const path = await import('node:path');
     const absPath = path.default.resolve(filePath);
@@ -400,6 +444,7 @@ export async function sendWithFile(page, filePath, prompt) {
     })()`);
     await page.wait(0.5);
 
+    if (requireFresh && await page.evaluate(FRESH_COMPOSER) !== true) throw freshChatError();
     let uploaded = false;
     if (page.setFileInput) {
         try {
@@ -414,6 +459,7 @@ export async function sendWithFile(page, filePath, prompt) {
     }
 
     if (!uploaded) {
+        if (requireFresh && await page.evaluate(FRESH_COMPOSER) !== true) throw freshChatError();
         const content = fs.default.readFileSync(absPath);
         const base64 = content.toString('base64');
         const fallbackResult = await page.evaluate(`(async () => {
@@ -469,7 +515,7 @@ export async function sendWithFile(page, filePath, prompt) {
         return { ok: false, reason: 'send button did not enable after upload' };
     }
 
-    return sendMessage(page, prompt);
+    return sendMessage(page, prompt, requireFresh);
 }
 
 // Retries on CDP "Promise was collected" errors caused by DeepSeek's SPA router transitions.

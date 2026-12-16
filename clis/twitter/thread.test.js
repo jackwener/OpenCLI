@@ -5,7 +5,7 @@ import { __test__ } from './thread.js';
 describe('twitter thread parser', () => {
     it('extracts author bio from tweet user entity', () => {
         const command = getRegistry().get('twitter/thread');
-        expect(command?.columns).toEqual(['id', 'author', 'author_avatar', 'bio', 'text', 'likes', 'retweets', 'views', 'url', 'has_media', 'media_urls', 'media_posters', 'media_durations', 'card', 'quoted_tweet', 'author_verified']);
+        expect(command?.columns).toEqual(['id', 'author', 'author_avatar', 'bio', 'text', 'likes', 'retweets', 'views', 'url', 'has_media', 'media_urls', 'media_posters', 'media_durations', 'card', 'quoted_tweet', 'author_verified', 'created_at', 'in_reply_to', 'replies', 'bookmarks']);
         const result = __test__.parseTweetDetail({
             data: {
                 threaded_conversation_with_injections_v2: {
@@ -129,4 +129,90 @@ describe('twitter thread pagination', () => {
         await runThread(page, { sort: 'recency' });
         expect(page.urls[0]).toContain('"rankingMode":"Recency"');
     });
+});
+
+describe('bounded timeline coverage', () => {
+    const page = pageOf;
+    const run = (pages, args = {}) => runThread(fakePage(pages), { coverage: true, ...args });
+
+    it('keeps recency and arrays by default, accepts a full URL and unwraps the Bridge', async () => {
+        const p = fakePage([{ session: 'slot', data: page(tweetEntry('1')) }]);
+        const rows = await getRegistry().get('twitter/thread').func(p, { 'tweet-id': 'https://x.com/u/status/1', limit: 2 });
+        expect(rows.map(row => row.id)).toEqual(['1']);
+        expect(p.urls[0]).toContain('"rankingMode":"Recency"');
+    });
+
+    it('distinguishes the exact end of a feed from a cropped last page or a remaining cursor', async () => {
+        const last = await run([page(tweetEntry('1'), cursorEntry('bottom', 'opaque')), page(tweetEntry('1'), tweetEntry('2'))], { limit: 2 });
+        expect(last.receipt).toMatchObject({
+            requested_post_id: '1', pages_fetched: 2, completed: true, stop_reason: 'cursor_exhausted',
+            has_remaining_cursor: false, rows_seen: 2, rows_returned: 2, observed_at: expect.any(String),
+        });
+        const cropped = await run([page(tweetEntry('1'), tweetEntry('2'))], { limit: 1 });
+        expect(cropped.receipt).toMatchObject({ completed: false, stop_reason: 'limit_reached', has_remaining_cursor: false, rows_seen: 2, rows_returned: 1 });
+        const more = await run([page(tweetEntry('1'), cursorEntry('bottom', 'opaque'))], { limit: 1 });
+        expect(more.receipt).toMatchObject({ completed: false, stop_reason: 'limit_reached', has_remaining_cursor: true });
+        expect(JSON.stringify(more)).not.toContain('opaque');
+    });
+
+    it('does not certify a ranked subset as the full feed', async () => {
+        const { posts, receipt } = await run([page(tweetEntry('1'), tweetEntry('2'))], { 'top-by-engagement': 1 });
+        expect(posts).toHaveLength(1);
+        expect(receipt).toMatchObject({ completed: false, rows_seen: 2, rows_returned: 1, stop_reason: 'cursor_exhausted' });
+    });
+
+    it('bounds non-adjacent cycles, sparse responses and the page cap', async () => {
+        const rows = ['a', 'b', 'a'].map((c, i) => page(tweetEntry(String(i)), cursorEntry('bottom', c)));
+        expect((await run(rows)).receipt).toMatchObject({ stop_reason: 'repeated_cursor', completed: false, pages_fetched: 3 });
+        const sparse = await run([page(cursorEntry('bottom', 'a')), page(cursorEntry('bottom', 'b'))]);
+        expect(sparse.receipt).toMatchObject({ stop_reason: 'empty_page', completed: false, pages_fetched: 2 });
+        const many = Array.from({ length: 51 }, (_, i) => page(tweetEntry(String(i)), cursorEntry('bottom', `p${i}`)));
+        expect((await run(many, { limit: 60 })).receipt).toMatchObject({ pages_fetched: 50, stop_reason: 'page_cap', completed: false, has_remaining_cursor: true });
+    });
+
+    it('uses the actual cursor type and rejects unrelated prefixes', async () => {
+        const cursor = (cursorType) => ({ content: { entryType: 'TimelineTimelineCursor', cursorType, value: 'more' } });
+        const next = await run([page(tweetEntry('1'), cursor('ShowMoreThreadsPrompt')), page(tweetEntry('2'))]);
+        expect(next.posts.map(row => row.id)).toEqual(['1', '2']);
+        for (const entry of [cursor('ShowMoreAds'), cursorEntry('showMoreJunk', 'junk')]) {
+            expect(__test__.parseTweetDetail(page(entry), new Set()).nextCursor).toBeNull();
+        }
+    });
+
+    it('does not silently turn an API failure or schema drift into an empty or complete feed', async () => {
+        const first = page(tweetEntry('1'), cursorEntry('bottom', 'more'));
+        for (const bad of [{ error: 429 }, { data: {} }, { errors: [{ message: 'private details' }] }]) {
+            await expect(run([bad])).rejects.toThrow();
+            await expect(runThread(fakePage([first, bad]))).rejects.toThrow();
+            const partial = await run([first, bad]);
+            expect(partial.receipt).toMatchObject({ stop_reason: 'upstream_error', completed: false, has_remaining_cursor: null });
+            expect(JSON.stringify(partial)).not.toContain('private details');
+        }
+        const withErrors = { ...page(tweetEntry('1')), errors: [{ message: 'private details' }] };
+        expect((await run([withErrors])).receipt).toMatchObject({ stop_reason: 'upstream_partial', completed: false });
+        await expect(runThread(fakePage([withErrors]))).rejects.toThrow();
+    });
+
+    it('rejects non-status inputs and missing post identities before I/O', async () => {
+        for (const args of [{ 'tweet-id': 'https://elsewhere.test/u/status/1' }, { limit: 0 }]) {
+            const p = fakePage([]);
+            await expect(runThread(p, args)).rejects.toThrow();
+            expect(p.urls).toHaveLength(0);
+        }
+    });
+});
+
+it('follows the main feed without claiming that other branches were consumed', async () => {
+    const p = fakePage([
+        pageOf(tweetEntry('1'), cursorEntry('showmore', 'branch'), cursorEntry('bottom', 'main')),
+        pageOf(tweetEntry('2')),
+    ]);
+    const { posts, receipt } = await runThread(p, { coverage: true });
+    expect(posts.map(row => row.id)).toEqual(['1', '2']);
+    expect(p.urls[1]).toContain('"cursor":"main"');
+    expect(receipt).toMatchObject({ completed: false, stop_reason: 'other_cursors', has_remaining_cursor: true });
+});
+
+it('does not certify an unrecognized tweet page as empty', async () => {
+    await expect(runThread(fakePage([pageOf({ entryId: 'tweet-1', content: {} })]), { coverage: true })).rejects.toThrow();
 });
