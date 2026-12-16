@@ -21040,7 +21040,7 @@
     "type": "js",
     "modulePath": "linkedin/job-detail.js",
     "sourceFile": "linkedin/job-detail.js",
-    "navigateBefore": "https://www.linkedin.com"
+    "navigateBefore": false
   },
   {
     "site": "linkedin",
@@ -21708,7 +21708,10 @@
       "location",
       "listed",
       "salary",
-      "url"
+      "url",
+      "description",
+      "apply_url",
+      "detail_error"
     ],
     "type": "js",
     "modulePath": "linkedin/search.js",
