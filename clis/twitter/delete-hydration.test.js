@@ -52,6 +52,7 @@ it.each(['block', 'hide-reply'])('waits for a delayed %s row after unrelated men
       const item = doc.createElement('div'); item.id = 'action'; item.setAttribute('role', 'menuitem'); item.textContent = command === 'block' ? 'Block @alice' : 'Hide reply';
       item.onclick = () => {
         clicked = true;
+        if (command === 'hide-reply') doc.body.insertAdjacentHTML('beforeend', '<div role="alert">Reply hidden.</div>');
         if (command === 'block') {
           const confirm = doc.createElement('button'); confirm.setAttribute('data-testid', 'confirmationSheetConfirm');
           confirm.onclick = () => doc.querySelector('main').insertAdjacentHTML('beforeend', '<button data-testid="alice-unblock">Blocked</button>');

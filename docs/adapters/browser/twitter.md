@@ -21,7 +21,7 @@
 | `opencli twitter post-thread` | Chain posts using each verified parent. Review splits with `--dry-run`. |
 | `opencli twitter reply` | Reply to one status. Supply `--image`, `--images` (one to four comma-separated local paths), or `--image-url`. Remote image output uses `image_url` for replies and quotes. |
 | `opencli twitter delete` | Delete only the identified post. If X does not confirm the result, check it manually before trying again. |
-| `opencli twitter like` | |
+| `opencli twitter like` | Like one post. |
 | `opencli twitter likes` | |
 | `opencli twitter lists` | |
 | `opencli twitter list-tweets` | |
@@ -35,18 +35,26 @@
 | `opencli twitter article` | Export by tweet ID, status URL or `https://x.com/i/article/<id>`. For ambiguous article links, use the parent status URL. |
 | `opencli twitter follow` | |
 | `opencli twitter unfollow` | |
-| `opencli twitter bookmark` | |
-| `opencli twitter unbookmark` | |
+| `opencli twitter bookmark` | Save one post. |
+| `opencli twitter unbookmark` | Remove the saved post from bookmarks. |
 | `opencli twitter block` | |
 | `opencli twitter unblock` | |
-| `opencli twitter hide-reply` | |
+| `opencli twitter hide-reply` | Hide a reply to your post and check for a new confirmation. |
 | `opencli twitter download` | Download media from a profile via GraphQL UserMedia pagination, or from one tweet URL |
 | `opencli twitter accept` | |
 | `opencli twitter reply-dm` | |
-| `opencli twitter unlike` | |
-| `opencli twitter retweet` | |
-| `opencli twitter unretweet` | |
+| `opencli twitter unlike` | Remove your like. |
+| `opencli twitter retweet` | Repost without adding a quote. |
+| `opencli twitter unretweet` | Undo a repost. |
 | `opencli twitter quote` | Quote a specific post after its card appears in the composer. |
+
+## Confirming a change
+
+Give the full status URL to `like`, `bookmark`, `retweet` and their undo commands.
+If the post already shows the requested state the command succeeds without
+clicking. A change requires the inverse control on that same post. This
+checks the state displayed by X. After a timeout or a missing confirmation
+check the post manually before trying again, including for `hide-reply` and `delete`.
 
 ## Pagination coverage
 
