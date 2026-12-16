@@ -2,7 +2,6 @@
  * Browser session manager — auto-spawns daemon and provides IPage.
  */
 
-import type { ChildProcess } from 'node:child_process';
 import type { IPage } from '../types.js';
 import type { IBrowserFactory } from '../runtime.js';
 import { Page } from './page.js';
@@ -19,7 +18,6 @@ export type BrowserBridgeState = 'idle' | 'connecting' | 'connected' | 'closing'
 export class BrowserBridge implements IBrowserFactory {
   private _state: BrowserBridgeState = 'idle';
   private _page: Page | null = null;
-  private _daemonProc: ChildProcess | null = null;
 
   get state(): BrowserBridgeState {
     return this._state;
@@ -52,28 +50,20 @@ export class BrowserBridge implements IBrowserFactory {
     }
   }
 
-  async close(opts: { releasePage?: boolean } = {}): Promise<void> {
+  async close(): Promise<void> {
     if (this._state === 'closed') return;
     this._state = 'closing';
     // We don't kill the daemon — it's persistent.
-    // Optionally release the session lease before dropping the Page reference.
-    const page = opts.releasePage ? this._page : null;
-    try {
-      await page?.closeWindow?.();
-    } catch {
-      // Best-effort cleanup: callers historically could close even if the daemon was gone.
-    } finally {
-      this._page = null;
-      this._state = 'closed';
-    }
+    // Just clean up our reference.
+    this._page = null;
+    this._state = 'closed';
   }
 
   private async _ensureDaemon(timeoutSeconds?: number, contextId?: string, preferredContextId?: string): Promise<void> {
-    const result = await ensureBrowserBridgeReady({
+    await ensureBrowserBridgeReady({
       timeoutSeconds: timeoutSeconds ?? Math.ceil(DAEMON_SPAWN_TIMEOUT / 1000),
       contextId,
       preferredContextId,
     });
-    this._daemonProc = result.spawnedProcess;
   }
 }

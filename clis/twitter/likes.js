@@ -2,13 +2,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { cli, Strategy } from '@jackwener/opencli/registry';
 import { ArgumentError, AuthRequiredError, CommandExecutionError, EmptyResultError } from '@jackwener/opencli/errors';
-import { looksLikePrivateTwitterTimeline, normalizeTwitterScreenName, resolveTwitterQueryId, sanitizeQueryId, extractMedia, unwrapBrowserResult, describeTwitterApiError } from './shared.js';
+import { buildUserByScreenNameQueryUrl, looksLikePrivateTwitterTimeline, normalizeTwitterScreenName, resolveLoggedInTwitterUser, resolveTwitterQueryId, sanitizeQueryId, extractMedia, unwrapBrowserResult, describeTwitterApiError } from './shared.js';
+import { DEFAULT_MAX_PAGINATION_PAGES, appendJsonlRows, ensureParentDir, loadJsonlArchiveState, removeResumeFile, resolveMaxPages, resolveOptionalFilePath } from './archive.js';
 import { TWITTER_BEARER_TOKEN, applyTopByEngagement } from './utils.js';
 const LIKES_QUERY_ID = 'CDWHmpZeSdIJ3HGeRbNm0w';
 const USER_BY_SCREEN_NAME_QUERY_ID = 'IGgvgiOx4QZndDHuD3x9TQ';
-// Safety cap only. Full-archive runs can set a higher page budget via --max-pages.
-const DEFAULT_MAX_PAGINATION_PAGES = 100;
-const HARD_MAX_PAGINATION_PAGES = 100000;
 const FEATURES = {
     rweb_video_screen_enabled: false,
     profile_label_improvements_pcf_label_in_post_enabled: true,
@@ -63,26 +61,6 @@ function buildLikesUrl(queryId, userId, count, cursor) {
         + `?variables=${encodeURIComponent(JSON.stringify(vars))}`
         + `&features=${encodeURIComponent(JSON.stringify(FEATURES))}`;
 }
-function buildUserByScreenNameUrl(queryId, screenName) {
-    const vars = JSON.stringify({ screen_name: screenName, withSafetyModeUserFields: true });
-    const feats = JSON.stringify({
-        hidden_profile_subscriptions_enabled: true,
-        rweb_tipjar_consumption_enabled: true,
-        responsive_web_graphql_exclude_directive_enabled: true,
-        verified_phone_label_enabled: false,
-        subscriptions_verification_info_is_identity_verified_enabled: true,
-        subscriptions_verification_info_verified_since_enabled: true,
-        highlights_tweets_tab_ui_enabled: true,
-        responsive_web_twitter_article_notes_tab_enabled: true,
-        subscriptions_feature_can_gift_premium: true,
-        creator_subscriptions_tweet_preview_api_enabled: true,
-        responsive_web_graphql_skip_user_profile_image_extensions_enabled: false,
-        responsive_web_graphql_timeline_navigation_enabled: true,
-    });
-    return `/i/api/graphql/${queryId}/UserByScreenName`
-        + `?variables=${encodeURIComponent(vars)}`
-        + `&features=${encodeURIComponent(feats)}`;
-}
 function extractLikedTweet(result, seen) {
     if (!result)
         return null;
@@ -110,6 +88,7 @@ function extractLikedTweet(result, seen) {
 function parseLikes(data, seen) {
     const tweets = [];
     let nextCursor = null;
+    let hasTimelineItems = false;
     const instructions = data?.data?.user?.result?.timeline_v2?.timeline?.instructions
         || data?.data?.user?.result?.timeline?.timeline?.instructions
         || [];
@@ -125,6 +104,9 @@ function parseLikes(data, seen) {
                 nextCursor = content?.value || content?.itemContent?.value || nextCursor;
                 continue;
             }
+            // Deduplication or unsupported item shapes must not turn a repeated
+            // non-empty page into proof that the archive is complete.
+            hasTimelineItems = true;
             const direct = extractLikedTweet(content?.itemContent?.tweet_results?.result, seen);
             if (direct) {
                 tweets.push(direct);
@@ -137,15 +119,7 @@ function parseLikes(data, seen) {
             }
         }
     }
-    return { tweets, nextCursor };
-}
-function resolveOptionalFilePath(raw, label) {
-    if (raw === undefined || raw === null || raw === '')
-        return '';
-    const value = String(raw).trim();
-    if (!value)
-        throw new ArgumentError(`${label} cannot be empty`);
-    return path.resolve(value);
+    return { tweets, nextCursor, hasTimelineItems };
 }
 function readResumeFile(filePath, expected = null) {
     if (!filePath || !fs.existsSync(filePath))
@@ -191,56 +165,9 @@ function readResumeFile(filePath, expected = null) {
         updatedAt: parsed.updatedAt || null,
     };
 }
-function ensureParentDir(filePath) {
-    if (!filePath)
-        return;
-    fs.mkdirSync(path.dirname(filePath), { recursive: true });
-}
-function removeFile(filePath) {
-    if (!filePath)
-        return;
-    try {
-        fs.rmSync(filePath, { force: true });
-    }
-    catch {
-    }
-}
-function loadJsonlArchiveState(filePath) {
-    const seen = new Set();
-    let count = 0;
-    if (!filePath || !fs.existsSync(filePath))
-        return { seen, count };
-    const text = fs.readFileSync(filePath, 'utf8');
-    for (const [index, line] of text.split('\n').entries()) {
-        const trimmed = line.trim();
-        if (!trimmed)
-            continue;
-        try {
-            const row = JSON.parse(trimmed);
-            if (!row?.id)
-                throw new Error('missing id');
-            const id = String(row.id);
-            if (seen.has(id))
-                throw new Error(`duplicate id ${id}`);
-            seen.add(id);
-            count += 1;
-        }
-        catch (error) {
-            throw new CommandExecutionError(`Invalid JSONL record in ${filePath} at line ${index + 1}: ${error instanceof Error ? error.message : String(error)}`);
-        }
-    }
-    return { seen, count };
-}
-function appendJsonlRows(filePath, rows) {
-    if (!filePath || !Array.isArray(rows) || rows.length === 0)
-        return;
-    ensureParentDir(filePath);
-    // Escape LS/PS so JSONL stays one physical line even when tweet text contains them.
-    const text = rows
-        .map((row) => JSON.stringify(row).replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029'))
-        .join('\n') + '\n';
-    fs.appendFileSync(filePath, text, 'utf8');
-}
+
+// Keep this in sync with twitter/bookmarks; wording is command-specific, so the
+// atomic tmp-write/rename cleanup sequence intentionally remains local.
 function writeResumeFile(filePath, payload) {
     if (!filePath)
         return;
@@ -259,20 +186,6 @@ function writeResumeFile(filePath, payload) {
         throw new CommandExecutionError(`Could not persist Twitter likes resume state: ${error instanceof Error ? error.message : String(error)}`);
     }
 }
-function removeResumeFile(filePath) {
-    removeFile(filePath);
-}
-function resolveMaxPages(kwargs, fetchAll) {
-    const raw = kwargs['max-pages'];
-    if (raw === undefined || raw === null || raw === '') {
-        return fetchAll ? HARD_MAX_PAGINATION_PAGES : DEFAULT_MAX_PAGINATION_PAGES;
-    }
-    const value = Number(raw);
-    if (!Number.isInteger(value) || value < 1 || value > HARD_MAX_PAGINATION_PAGES) {
-        throw new ArgumentError(`--max-pages must be an integer between 1 and ${HARD_MAX_PAGINATION_PAGES}`);
-    }
-    return value;
-}
 cli({
     site: 'twitter',
     name: 'likes',
@@ -290,7 +203,7 @@ cli({
         { name: 'max-pages', type: 'int', help: `Optional pagination safety cap (default ${DEFAULT_MAX_PAGINATION_PAGES}; raised automatically with --all).` },
         { name: 'top-by-engagement', type: 'int', default: 0, help: 'When set to N>0, re-rank the liked tweets by weighted engagement (likes×1 + retweets×3 + replies×2 + bookmarks×5 + log10(views+1)×0.5) and return the top N. Default 0 keeps the API\'s native (recency) ordering. Incompatible with --output-file.' },
     ],
-    columns: ['id', 'author', 'name', 'text', 'likes', 'retweets', 'created_at', 'url', 'has_media', 'media_urls', 'media_posters'],
+    columns: ['id', 'author', 'name', 'text', 'likes', 'retweets', 'created_at', 'url', 'has_media', 'media_urls', 'media_posters', 'media_durations'],
     func: async (page, kwargs) => {
         const fetchAll = Boolean(kwargs.all);
         const limit = fetchAll ? Number.POSITIVE_INFINITY : (kwargs.limit || 20);
@@ -321,23 +234,8 @@ cli({
         if (!ct0)
             throw new AuthRequiredError('x.com', 'Not logged into x.com (no ct0 cookie)');
         // If no username provided, detect the logged-in user.
-        // Bridge wraps primitive page.evaluate returns as { session, data:<value> };
-        // unwrap so the href string is usable downstream.
         if (!username) {
-            // Force a navigation to the home surface so the AppTabBar sidebar
-            // is rendered; the framework pre-nav lands on bare x.com which
-            // does not always expose AppTabBar_Profile_Link.
-            await page.goto('https://x.com/home');
-            await page.wait({ selector: '[data-testid="primaryColumn"]' });
-            const href = unwrapBrowserResult(await page.evaluate(`() => {
-        const link = document.querySelector('a[data-testid="AppTabBar_Profile_Link"]');
-        return link ? link.getAttribute('href') : null;
-      }`));
-            if (!href || typeof href !== 'string')
-                throw new AuthRequiredError('x.com', 'Could not detect logged-in user. Are you logged in?');
-            username = normalizeTwitterScreenName(href);
-            if (!username)
-                throw new AuthRequiredError('x.com', 'Could not detect logged-in user. Are you logged in?');
+            username = (await resolveLoggedInTwitterUser(page)).screenName;
         }
         const likesQueryId = await resolveTwitterQueryId(page, 'Likes', LIKES_QUERY_ID);
         const userByScreenNameQueryId = await resolveTwitterQueryId(page, 'UserByScreenName', USER_BY_SCREEN_NAME_QUERY_ID);
@@ -350,7 +248,7 @@ cli({
         // Get userId from screen_name
         const userId = unwrapBrowserResult(await page.evaluate(`async () => {
       const screenName = ${JSON.stringify(username)};
-      const url = ${JSON.stringify(buildUserByScreenNameUrl(userByScreenNameQueryId, username))};
+      const url = ${JSON.stringify(buildUserByScreenNameQueryUrl(userByScreenNameQueryId, username))};
       const resp = await fetch(url, { headers: ${headers}, credentials: 'include' });
       if (!resp.ok) return null;
       const d = await resp.json();
@@ -391,8 +289,15 @@ cli({
             const fetchCount = Math.min(100, remaining);
             const apiUrl = buildLikesUrl(likesQueryId, userId, fetchCount, cursor);
             const data = unwrapBrowserResult(await page.evaluate(`async () => {
-        const r = await fetch(${JSON.stringify(apiUrl)}, { headers: ${headers}, credentials: 'include' });
-        return r.ok ? await r.json() : { error: r.status };
+        for (let attempt = 0; attempt < 3; attempt++) {
+          try {
+            const r = await fetch(${JSON.stringify(apiUrl)}, { headers: ${headers}, credentials: 'include' });
+            return r.ok ? await r.json() : { error: r.status };
+          } catch (e) {
+            if (attempt === 2) throw e;
+            await new Promise(res => setTimeout(res, 1000 * (attempt + 1)));
+          }
+        }
       }`));
             if (data?.error) {
                 if ((useOutputFile ? outputCount : allTweets.length) === 0)
@@ -408,7 +313,7 @@ cli({
                 }
                 throw new CommandExecutionError('twitter_likes_protocol_error: missing Likes timeline instructions');
             }
-            const { tweets, nextCursor } = parseLikes(data, seen);
+            const { tweets, nextCursor, hasTimelineItems } = parseLikes(data, seen);
             if (useOutputFile) {
                 appendJsonlRows(outputFile, tweets);
                 outputCount += tweets.length;
@@ -416,7 +321,7 @@ cli({
             else {
                 allTweets.push(...tweets);
             }
-            const pageComplete = !nextCursor;
+            const pageComplete = !nextCursor || (nextCursor === cursor && !hasTimelineItems);
             writeResumeFile(resumeFile, {
                 cursor: pageComplete ? null : nextCursor,
                 count: useOutputFile ? outputCount : allTweets.length,
@@ -472,8 +377,6 @@ cli({
 export const __test__ = {
     sanitizeQueryId,
     buildLikesUrl,
-    buildUserByScreenNameUrl,
     parseLikes,
-    appendJsonlRows,
     readResumeFile,
 };

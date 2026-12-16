@@ -18,7 +18,12 @@ vi.mock('../logger.js', () => ({
   },
 }));
 
+import { isUnknownOutcomeError, shouldPreservePage } from './errors.js';
+import { toEnvelope } from '../errors.js';
 import { Page } from './page.js';
+import { stepFetch } from '../pipeline/steps/fetch.js';
+import { stepTap } from '../pipeline/steps/tap.js';
+import { stepEvaluate } from '../pipeline/steps/browser.js';
 
 describe('Page.getCurrentUrl', () => {
   beforeEach(() => {
@@ -71,6 +76,50 @@ describe('Page.getCurrentUrl', () => {
       siteSession: 'persistent',
       page: 'page-1',
     }));
+  });
+});
+
+describe('Page.goto after navigation', () => {
+  const detached = Object.assign(new Error('Detached while handling command'), { code: 'detached_mid_command' });
+  beforeEach(() => {
+    sendCommandMock.mockReset();
+    sendCommandFullMock.mockReset();
+  });
+
+  it('marks only the idempotent setup for a confirmed target, never navigation or user code', async () => {
+    const page = new Page('test', undefined, 'profile-1');
+    sendCommandFullMock.mockResolvedValueOnce({ page: 'page-1', data: { url: 'https://example.com/', timedOut: false } });
+    await page.goto('https://example.com/');
+    expect(sendCommandFullMock).toHaveBeenCalledExactlyOnceWith('navigate', expect.not.objectContaining({ navigationSettle: true }));
+    expect(sendCommandMock).toHaveBeenCalledExactlyOnceWith('exec', expect.objectContaining({
+      navigationSettle: true, page: 'page-1', session: 'test', contextId: 'profile-1',
+    }));
+    for (const invoke of [() => page.evaluate('read()'), () => page.evaluateOnce('write()')]) {
+      sendCommandMock.mockClear().mockRejectedValueOnce(detached);
+      await expect(invoke()).rejects.toBe(detached);
+      expect(sendCommandMock).toHaveBeenCalledExactlyOnceWith('exec', expect.not.objectContaining({ navigationSettle: true }));
+    }
+  });
+
+  it.each([
+    { data: { timedOut: false } },
+    { page: 'page-1', data: { timedOut: true } },
+    { page: 'page-1', data: {} },
+  ])('does not allow recovery from cached page IDs or incomplete navigations', async result => {
+    const page = new Page('test');
+    page.setActivePage('cached');
+    sendCommandFullMock.mockResolvedValueOnce(result);
+    sendCommandMock.mockRejectedValueOnce(detached);
+    await expect(page.goto('https://example.com/')).rejects.toBe(detached);
+    expect(sendCommandMock).toHaveBeenCalledExactlyOnceWith('exec', expect.not.objectContaining({ navigationSettle: true }));
+  });
+
+  it('does not replay an interrupted navigate', async () => {
+    const page = new Page('test');
+    sendCommandFullMock.mockRejectedValueOnce(detached);
+    await expect(page.goto('https://example.com/')).rejects.toBe(detached);
+    expect(sendCommandFullMock).toHaveBeenCalledTimes(1);
+    expect(sendCommandMock).not.toHaveBeenCalled();
   });
 });
 
@@ -170,6 +219,16 @@ describe('Page network capture compatibility', () => {
     expect(sendCommandMock).toHaveBeenCalledWith('network-capture-read', expect.objectContaining({
       session: 'notebooklm',
       surface: 'adapter',
+    }));
+  });
+
+  it('forwards the opt-in incomplete-capture retention flag', async () => {
+    sendCommandMock.mockResolvedValueOnce([]);
+    const page = new Page('suno', undefined, undefined, undefined, 'adapter');
+    await page.readNetworkCapture({ retainIncomplete: true });
+    expect(sendCommandMock).toHaveBeenCalledWith('network-capture-read', expect.objectContaining({
+      session: 'suno',
+      retainIncomplete: true,
     }));
   });
 
@@ -445,6 +504,22 @@ describe('Page active target tracking', () => {
     }));
   });
 
+  it('keeps the fresh active binding when closing an exact old page', async () => {
+    sendCommandMock.mockResolvedValueOnce({ closed: 'page-old' });
+
+    const page = new Page('site:xiaohongshu');
+    page.setActivePage?.('page-fresh');
+    await page.closeTab?.('page-old');
+
+    expect(sendCommandMock).toHaveBeenCalledWith('tabs', expect.objectContaining({
+      op: 'close',
+      session: 'site:xiaohongshu',
+      surface: 'browser',
+      page: 'page-old',
+    }));
+    expect(page.getActivePage()).toBe('page-fresh');
+  });
+
   it('clears the active page binding when closing the selected tab by numeric index', async () => {
     sendCommandFullMock.mockResolvedValueOnce({ data: { selected: true }, page: 'page-2' });
     sendCommandMock
@@ -506,4 +581,131 @@ describe('Page.screenshot', () => {
     expect(args.height).toBeUndefined();
     expect(args.fullPage).toBeUndefined();
   });
+});
+
+describe('Page.getCookies error classification', () => {
+  it('requires a scope before talking to the browser', async () => {
+    sendCommandMock.mockReset().mockResolvedValue([]);
+    await expect(new Page('auth').getCookies()).rejects.toMatchObject({ code: 'ARGUMENT' });
+    expect(sendCommandMock).not.toHaveBeenCalled();
+  });
+
+  it.each(['command_result_unknown', 'javascript_dialog_open'])('keeps %s without exposing transport details', async code => {
+    const cause = Object.assign(new Error('private-fixture-detail'), { code });
+    sendCommandMock.mockReset().mockRejectedValue(new Error('cookie-fixture-detail', { cause }));
+    const error = await new Page('auth').getCookies({ url: 'https://example.com/' }).catch(e => e);
+    expect(JSON.stringify(toEnvelope(error))).not.toContain('fixture-detail');
+    expect(shouldPreservePage(error)).toBe(true);
+    expect(isUnknownOutcomeError(error)).toBe(code === 'command_result_unknown');
+  });
+
+  it.each([null, undefined, {}, { error: 'disconnected' }, [null], [{ name: 'sid' }], [{ name: 'sid', value: '1' }]])('rejects malformed transport data %j instead of returning anonymous cookies', async result => {
+    sendCommandMock.mockReset().mockResolvedValue(result);
+    await expect(new Page('auth').getCookies({ url: 'https://example.com' })).rejects.toMatchObject({ code: 'COMMAND_EXEC' });
+  });
+  it('preserves a valid empty cookie jar', async () => {
+    sendCommandMock.mockReset().mockResolvedValue([]);
+    await expect(new Page('auth').getCookies({ url: 'https://example.com' })).resolves.toEqual([]);
+  });
+});
+
+describe('Page.evaluateOnce', () => {
+  beforeEach(() => { sendCommandMock.mockReset(); });
+
+  it('never replays a write when the target navigates after dispatch', async () => {
+    let writes = 0;
+    const error = Object.assign(new Error('Inspected target navigated or closed'), { code: 'target_navigated' });
+    sendCommandMock.mockImplementation(async () => { writes++; throw error; });
+    const page = new Page('site:youtube', undefined, undefined, undefined, 'adapter');
+    await expect(page.evaluateOnce('publishComment()')).rejects.toBe(error);
+    expect(writes).toBe(1);
+  });
+
+  it('preserves routing and returns the write result', async () => {
+    sendCommandMock.mockResolvedValue({ commentId: 'created' });
+    const page = new Page('site:youtube', 60, 'profile', 'background', 'adapter', 'persistent');
+    await expect(page.evaluateOnce('publishComment()')).resolves.toEqual({ commentId: 'created' });
+    expect(sendCommandMock).toHaveBeenCalledWith('exec', expect.objectContaining({
+      session: 'site:youtube', contextId: 'profile', windowMode: 'background',
+      surface: 'adapter', siteSession: 'persistent', idleTimeout: 60,
+    }));
+  });
+});
+
+
+describe('daemon-backed native input visibility', () => {
+  beforeEach(() => { sendCommandMock.mockReset(); sendCommandFullMock.mockReset(); });
+  it('blocks hidden native clicks, key presses and quad clicks before CDP dispatch', async () => {
+    sendCommandMock.mockResolvedValue('hidden');
+    const page = new Page('hidden-session');
+    await expect(page.nativeClick(1, 2)).rejects.toMatchObject({ code: 'COMMAND_EXEC' });
+    await expect(page.pressKey('Enter')).rejects.toMatchObject({ code: 'COMMAND_EXEC' });
+    await expect(page.clickWithQuads('1')).rejects.toMatchObject({ code: 'COMMAND_EXEC' });
+    expect(sendCommandMock.mock.calls.every(([action]) => action === 'exec')).toBe(true);
+    expect(sendCommandMock.mock.calls.every(([, args]) => args.code.includes('document.visibilityState'))).toBe(true);
+  });
+  it('does not dispatch input when the visibility probe fails', async () => {
+    sendCommandMock.mockRejectedValue(new Error('Execution context unavailable'));
+    const page = new Page('unavailable-session');
+    await expect(page.nativeKeyPress('Enter')).rejects.toMatchObject({ code: 'COMMAND_EXEC' });
+    expect(sendCommandMock.mock.calls.some(([action]) => action === 'cdp')).toBe(false);
+  });
+});
+
+describe('browser dispatch count', () => {
+  it.each(['post', 'batch', 'tap', 'script'])('does not repeat %s after document invalidation', async kind => {
+    const page = new Page('test');
+    const error = Object.assign(new Error('Inspected target navigated or closed'), { code: 'target_navigated' });
+    sendCommandMock.mockReset().mockRejectedValue(error);
+    const invoke = () => {
+      if (kind === 'tap') return stepTap(page, { store: 'feed', action: 'load', capture: '/list' }, null, {});
+      if (kind === 'script') return stepEvaluate(page, 'doWork()', null, {});
+      return stepFetch(page, { method: 'POST', url: '/api', forEach: kind === 'batch', body: { a: 1 } }, [1, 2], {});
+    };
+    await expect(invoke()).rejects.toThrow();
+    expect(sendCommandMock).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('bridge action fallback', () => {
+  it('blocks quad clicks before geometry lookup when the ref is stale', async () => {
+    const page = new Page('stale-ref');
+    sendCommandMock.mockReset().mockResolvedValueOnce('visible')
+      .mockResolvedValue({ ok: false, code: 'stale_ref', message: 'Copied reference', hint: 'Refresh' });
+    const cdp = vi.spyOn(page, 'cdp').mockResolvedValue({});
+    await expect(page.clickWithQuads('1')).rejects.toMatchObject({ code: 'stale_ref' });
+    expect(cdp).not.toHaveBeenCalled();
+  });
+
+  it('does not try a second geometry method after dispatching a quad click', async () => {
+    const page = new Page('test-once');
+    sendCommandMock.mockReset().mockResolvedValue('visible')
+      .mockResolvedValueOnce('visible')
+      .mockResolvedValueOnce({ ok: true, matches_n: 1, match_level: 'exact' });
+    vi.spyOn(page, 'evaluateWithArgs').mockResolvedValue({ ok: true });
+    const error = Object.assign(new Error('detached'), { code: 'detached_mid_command' });
+    vi.spyOn(page, 'cdp').mockResolvedValueOnce({}).mockResolvedValueOnce({ root: { nodeId: 1 } })
+      .mockResolvedValueOnce({ nodeIds: [1] }).mockResolvedValueOnce({ quads: [[1, 1, 2, 1, 2, 2, 1, 2]] })
+      .mockResolvedValueOnce({ model: { content: [1, 1, 2, 1, 2, 2, 1, 2] } });
+    const click = vi.spyOn(page, 'nativeClick').mockRejectedValueOnce(error).mockResolvedValue(undefined);
+    await expect(page.clickWithQuads('1')).rejects.toBe(error);
+    expect(click).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not replay a DOM key event after target navigation', async () => {
+    const page = new Page('test-once');
+    const error = Object.assign(new Error('navigation'), { code: 'target_navigated' });
+    sendCommandMock.mockReset().mockRejectedValueOnce(error).mockResolvedValue('done');
+    vi.spyOn(page, 'nativeKeyPress').mockRejectedValueOnce(new Error('Unknown action: cdp'));
+    await expect(page.pressKey('Enter')).rejects.toBe(error);
+    expect(sendCommandMock).toHaveBeenCalledTimes(1);
+  });
+});
+
+it('does not mistake a page exception for an unsupported bridge action', async () => {
+  const page = new Page('test-once');
+  const error = Object.assign(new Error('Unknown action: interact'), { code: 'evaluation_failed' });
+  sendCommandMock.mockReset().mockRejectedValueOnce(error).mockResolvedValue(false);
+  await expect(page.locatorClick({ css: '#submit' })).rejects.toBe(error);
+  expect(sendCommandMock).toHaveBeenCalledTimes(1);
 });

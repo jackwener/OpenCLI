@@ -3,6 +3,7 @@
  * Browser interaction primitives.
  */
 
+import { evaluateOnce } from '../../browser/utils.js';
 import type { IPage } from '../../types.js';
 import { render } from '../template.js';
 
@@ -74,7 +75,7 @@ export async function stepSnapshot(page: IPage | null, params: unknown, _data: u
 
 export async function stepEvaluate(page: IPage | null, params: unknown, data: unknown, args: Record<string, unknown>): Promise<unknown> {
   const js = String(render(params, { args, data }));
-  let result: unknown = await page!.evaluate(js);
+  let result: unknown = await evaluateOnce(page!, js);
   // Browser may return JSON as a string — auto-parse it
   if (typeof result === 'string') {
     const trimmed = result.trim();

@@ -6,8 +6,10 @@
  * the --with-replies flag.
  */
 import { cli, Strategy } from '@jackwener/opencli/registry';
-import { AuthRequiredError, CliError, CommandExecutionError, EmptyResultError } from '@jackwener/opencli/errors';
+import { ArgumentError, AuthRequiredError, CliError, CommandExecutionError, EmptyResultError } from '@jackwener/opencli/errors';
+import { log } from '@jackwener/opencli/logger';
 import { parseNoteId, buildNoteUrl } from './note-helpers.js';
+import { readXhsDetailPage } from './risk-control.js';
 
 const XHS_PROFILE_HREF_SELECTOR = '.author-wrapper a[href*="/user/profile/"], a.name[href*="/user/profile/"], a.user-name[href*="/user/profile/"], a[href*="/user/profile/"]';
 
@@ -62,6 +64,93 @@ export function parseXhsLikeCountText(value) {
     const unit = short[2].toLowerCase();
     const multiplier = unit === 'w' || unit === '万' ? 10000 : 1000;
     return Math.round(numeric * multiplier);
+}
+
+/**
+ * The note's total comment count as the page states it: the comments header
+ * ("共 3528 条评论") when rendered, else the interaction-bar count ("1.2万").
+ * The bar's zero-count placeholder ("评论") and "暂无评论" are 0. Anything
+ * unrecognised is null (unknown), never 0 — a misread 0 would skip the
+ * comment scroll and pass an empty load off as "no comments". Self-contained
+ * apart from parseXhsLikeCountText, since both are injected into the
+ * page-side extractor.
+ */
+export function parseXhsCommentTotal(headerText, barText) {
+    // parseXhsLikeCountText reads any shape it does not know as 0; only a
+    // literal zero may become 0 here.
+    const count = (raw) => {
+        const n = parseXhsLikeCountText(raw);
+        return n === 0 && !/^0+$/.test(raw) ? null : n;
+    };
+    const header = String(headerText ?? '').replace(/\s+/g, '');
+    const fromHeader = header.match(/共([\d,，.]+[wWkK万千]?)条评论/u);
+    if (fromHeader)
+        return count(fromHeader[1]);
+    const fromEnglishHeader = header.match(/^(?:total)?~?([\d,，.]+[wWkK万千]?)comments?$/iu);
+    if (fromEnglishHeader)
+        return count(fromEnglishHeader[1]);
+    if (/暂无评论/u.test(header) || /^nocomments?$/i.test(header))
+        return 0;
+    const bar = String(barText ?? '').replace(/\s+/g, '');
+    if (bar === '评论')
+        return 0;
+    if (!/^[\d,，.]+[wWkK万千]?\+?$/u.test(bar))
+        return null;
+    return count(bar);
+}
+
+/**
+ * An empty comments payload is only a real "no comments" when the page agrees.
+ * With zero rows: an unavailable-note page is EMPTY_RESULT, and a page that
+ * states the note HAS comments means the list never loaded (background or
+ * occluded window, a transient restriction, a layout change) — fail typed
+ * instead of returning a success-shaped []. Comments the extractor skipped for
+ * having no text (image or sticker only) account for a non-zero total.
+ * Shared with the rednote adapter.
+ */
+export function assertCommentsLoaded(data, rowCount, commandName) {
+    if (rowCount > 0)
+        return;
+    if (data.notFound) {
+        throw new EmptyResultError(commandName, 'The note is unavailable — it may have been deleted or restricted.');
+    }
+    const pageReportsComments = (typeof data.commentTotal === 'number' && data.commentTotal > 0)
+        || data.commentHasMore === true;
+    if (pageReportsComments && !(data.skippedEmpty > 0)) {
+        const totalLabel = typeof data.commentTotal === 'number' && data.commentTotal > 0
+            ? `${data.commentTotal} comments`
+            : 'more comments';
+        throw new CliError(
+            'COMMENTS_NOT_LOADED',
+            `${commandName}: the page reports ${totalLabel} but none loaded`,
+            'The comment list did not render. Keep the browser automation window visible (not minimized or covered) and retry later.',
+        );
+    }
+}
+
+/**
+ * Emit a clear warning when comment pagination stalls short of `--limit` in a
+ * hidden/occluded browser window or while the store still reports `hasMore`
+ * (#2900). Avoids false warnings on visible threads whose top-level comments
+ * genuinely end below `--limit`.
+ */
+export function warnIfPartialCommentsLoaded(data, topLevelCount, limit, commandName) {
+    if (topLevelCount <= 0 || topLevelCount >= limit)
+        return;
+    const isHidden = data?.visibilityState === 'hidden';
+    const hasMore = data?.commentHasMore === true;
+    const stalled = data?.scrollStalled === true;
+    if (isHidden && (stalled || hasMore)) {
+        log.warn(
+            `${commandName}: loaded ${topLevelCount} of ${limit} requested top-level comments because loading stalled while the browser window was hidden. Keep the browser automation window visible (not minimized or covered) or pass --window foreground.`,
+        );
+        return;
+    }
+    if (hasMore) {
+        log.warn(
+            `${commandName}: loaded ${topLevelCount} of ${limit} requested top-level comments while more comments remain (hasMore=true).`,
+        );
+    }
 }
 
 function normalizeOptionalString(value, field, commandName) {
@@ -142,18 +231,34 @@ export function normalizeCommentRows(value, commandName = 'xiaohongshu/comments'
  * the rednote adapter can reuse the exact same selector chain.
  */
 export function buildCommentsExtractJs(withReplies, limit = 20) {
-    const parseLikeCountText = parseXhsLikeCountText.toString();
     return `
       (async () => {
         const wait = (ms) => new Promise(r => setTimeout(r, ms))
         const withReplies = ${withReplies}
-        const targetCount = ${Number(limit) || 20}
+        const limitCount = ${Number(limit) || 20}
+        ${parseXhsLikeCountText.toString()}
+        ${parseXhsCommentTotal.toString()}
+        const readCommentTotal = () => parseXhsCommentTotal(
+          document.querySelector('.comments-container .total')?.textContent,
+          document.querySelector('.interact-container .chat-wrapper .count')?.textContent,
+        )
 
         // Check login state
         const bodyText = document.body?.innerText || ''
         const loginWall = /登录后查看|请登录/.test(bodyText)
+        // Only a page without the note panel or any comment counts as unavailable:
+        // the same words can appear inside a real note's text or its comments.
+        const notFound = /页面不见了|笔记不存在|无法浏览/.test(bodyText)
+          && !document.querySelector('#noteContainer, .parent-comment')
         const securityBlock = /安全限制|访问链接异常/.test(bodyText)
           || /website-login\\/error|error_code=300017|error_code=300031/.test(location.href)
+        // No scrolling on a page that cannot have a comment list (unavailable,
+        // blocked, login wall) or that says the note has no comments. Loading
+        // is done once --limit is reached or every comment the page states is
+        // loaded, whichever comes first.
+        const initialTotal = readCommentTotal()
+        const skipScroll = notFound || securityBlock || loginWall || initialTotal === 0
+        const loadedEnough = (count) => count >= limitCount || (initialTotal !== null && count >= initialTotal)
 
         // Scroll to trigger comment loading. Xiaohongshu loads comments in
         // small async batches via IntersectionObserver, and depending on the
@@ -175,25 +280,44 @@ export function buildCommentsExtractJs(withReplies, limit = 20) {
             window.scrollTo(0, document.body.scrollHeight)
           }
         }
-        {
-          let stall = 0
-          for (let i = 0; i < 60; i++) {
-            const beforeCount = document.querySelectorAll('.parent-comment').length
-            if (beforeCount >= targetCount) break
-            driveScroll()
-            await wait(1000 + Math.random() * 1200)
-            const afterCount = document.querySelectorAll('.parent-comment').length
-            if (afterCount <= beforeCount) {
-              stall++
-              if (stall >= 6) break
-            } else {
-              stall = 0
-            }
+        let stall = 0
+        for (let i = 0; i < 60 && !skipScroll; i++) {
+          const beforeCount = document.querySelectorAll('.parent-comment').length
+          if (loadedEnough(beforeCount)) break
+          driveScroll()
+          await wait(1000 + Math.random() * 1200)
+          const afterCount = document.querySelectorAll('.parent-comment').length
+          if (afterCount <= beforeCount) {
+            stall++
+            if (stall >= 6) break
+          } else {
+            stall = 0
           }
+        }
+        const scrollStalled = stall >= 6
+        const readCommentHasMore = () => {
+          try {
+            const app = document.querySelector('#app')?.__vue_app__
+            const pinia = app?.config?.globalProperties?.$pinia
+            const noteStore = pinia?._s?.get?.('note') || window.__INITIAL_STATE__?.note
+            const map = noteStore?.commentMap?._value || noteStore?.commentMap
+              || noteStore?.comments?._value || noteStore?.comments
+            if (map && typeof map === 'object') {
+              if (typeof map.hasMore === 'boolean') return map.hasMore
+              for (const val of Object.values(map)) {
+                if (val && typeof val === 'object' && typeof val.hasMore === 'boolean') {
+                  return val.hasMore
+                }
+              }
+            }
+            if (typeof noteStore?.commentHasMore === 'boolean') return noteStore.commentHasMore
+            if (typeof noteStore?.hasMore === 'boolean') return noteStore.hasMore
+          } catch {}
+          return null
         }
 
         const clean = (el) => (el?.textContent || '').replace(/\\s+/g, ' ').trim()
-        const parseLikeCountText = ${parseLikeCountText}
+        const parseLikeCountText = parseXhsLikeCountText
         const parseLikes = (el) => {
           return parseLikeCountText(clean(el))
         }
@@ -225,8 +349,8 @@ export function buildCommentsExtractJs(withReplies, limit = 20) {
             const expanders = Array.from(root.querySelectorAll('button, [role="button"], span, div')).filter(el => {
               if (!(el instanceof HTMLElement)) return false
               const text = clean(el)
-              if (!text || text.length > 24) return false
-              if (!/(展开|更多回复|全部回复|查看.*回复|共\\d+条回复)/.test(text)) return false
+              if (!text || text.length > 32) return false
+              if (!/(展开|更多回复|全部回复|查看.*回复|共\\d+条回复|view\\s+(?:more|\\d+)\\s+repl|more\\s+repl|expand\\s+.*repl)/i.test(text)) return false
               if (clickedTexts.has(text)) return false
               return true
             })
@@ -241,6 +365,7 @@ export function buildCommentsExtractJs(withReplies, limit = 20) {
         }
 
         const results = []
+        let skippedEmpty = 0
         const parents = document.querySelectorAll('.parent-comment')
         for (const p of parents) {
           const item = p.querySelector('.comment-item')
@@ -253,7 +378,12 @@ export function buildCommentsExtractJs(withReplies, limit = 20) {
           const time = clean(item.querySelector('.date, .time'))
           const images = extractImages(item)
 
-          if (!text) continue
+          if (!text) {
+            // Empty skeletons are not evidence that comments have loaded.
+            // Only rendered media/stickers explain a textless comment.
+            if (images.length > 0 || item.querySelector('.content img[src], .note-text img[src]')) skippedEmpty++
+            continue
+          }
           results.push({ author, authorHrefRaw, text, likes, time, is_reply: false, reply_to: '', images })
 
           // Extract nested replies (楼中楼)
@@ -277,10 +407,105 @@ export function buildCommentsExtractJs(withReplies, limit = 20) {
           }
         }
 
-        return { pageUrl: location.href, securityBlock, loginWall, results }
+        const commentTotal = readCommentTotal() ?? initialTotal
+        const visibilityState = typeof document.visibilityState === 'string' ? document.visibilityState : ''
+        const commentHasMore = readCommentHasMore()
+        return { pageUrl: location.href, securityBlock, loginWall, notFound, commentTotal, skippedEmpty, scrollStalled, visibilityState, commentHasMore, results }
       })()
     `;
 }
+
+function parseStrictCommentLimit(raw) {
+    const parsed = Number(raw ?? 20);
+    if (!Number.isFinite(parsed) || !Number.isInteger(parsed)) {
+        throw new ArgumentError(`--limit must be an integer between 1 and 50, got ${JSON.stringify(raw)}`);
+    }
+    if (parsed < 1 || parsed > 50) {
+        throw new ArgumentError(`--limit must be between 1 and 50, got ${parsed}`);
+    }
+    return parsed;
+}
+
+const XHS_COMMENTS_SITE = {
+    site: 'xiaohongshu',
+    displayName: 'Xiaohongshu',
+    webHost: 'www.xiaohongshu.com',
+    cookieRoot: 'xiaohongshu.com',
+    strictLimit: false,
+};
+
+export async function runComments(page, kwargs, siteConfig = XHS_COMMENTS_SITE) {
+    const {
+        site = 'xiaohongshu',
+        displayName = 'Xiaohongshu',
+        webHost = 'www.xiaohongshu.com',
+        cookieRoot = 'xiaohongshu.com',
+        signedUrlHint,
+        strictLimit = false,
+    } = siteConfig;
+    const commandId = `${site}/comments`;
+    const commandLabel = `${site} comments`;
+    const limit = strictLimit ? parseStrictCommentLimit(kwargs.limit) : parseCommentLimit(kwargs.limit);
+    const withReplies = Boolean(kwargs['with-replies']);
+    const raw = String(kwargs['note-id']);
+    const noteId = parseNoteId(raw);
+    // readXhsDetailPage paces the navigation and retries once through a
+    // cooldown if risk control soft-blocks the page (throws SECURITY_BLOCK
+    // when still blocked after the retry).
+    const data = await readXhsDetailPage(page, {
+        url: buildNoteUrl(raw, {
+            commandName: commandLabel,
+            cookieRoot,
+            ...(signedUrlHint ? { signedUrlHint } : {}),
+        }),
+        extractJs: buildCommentsExtractJs(withReplies, limit),
+        siteName: displayName,
+        securityHelp: /^https?:\/\//.test(raw)
+            ? 'The page may be temporarily restricted. Try again later or from a different session.'
+            : 'Try using a full URL from search results (with xsec_token) instead of a bare note ID.',
+    });
+    if (!data || typeof data !== 'object') {
+        throw new EmptyResultError(commandId, 'Unexpected evaluate response');
+    }
+    if (data.loginWall) {
+        throw new AuthRequiredError(webHost, 'Note comments require login');
+    }
+    // noteId currently unused after parsing — kept for symmetry with the note command
+    void noteId;
+    const all = normalizeCommentRows(data.results, commandId);
+    assertCommentsLoaded(data, all.length, commandId);
+    const topLevelCount = all.filter((c) => !c.is_reply).length;
+    warnIfPartialCommentsLoaded(data, topLevelCount, limit, commandId);
+    // authorHrefRaw is a raw transport field from the extractor; it is consumed
+    // here into userId / profileUrl and intentionally not part of the row shape.
+    const enrich = (c, i) => ({
+        rank: i + 1,
+        author: c.author,
+        userId: c.authorHrefRaw ? parseXhsProfileHref(c.authorHrefRaw, webHost) : '',
+        profileUrl: c.authorHrefRaw ? buildXhsProfileUrl(c.authorHrefRaw, webHost) : '',
+        text: c.text,
+        likes: c.likes,
+        time: c.time,
+        is_reply: c.is_reply,
+        reply_to: c.reply_to,
+        images: c.images ?? [],
+    });
+    // When limiting, count only top-level comments; their replies are included for free
+    if (withReplies) {
+        const limited = [];
+        let topCount = 0;
+        for (const c of all) {
+            if (!c.is_reply)
+                topCount++;
+            if (topCount > limit)
+                break;
+            limited.push(c);
+        }
+        return limited.map(enrich);
+    }
+    return all.slice(0, limit).map(enrich);
+}
+
 export const command = cli({
     site: 'xiaohongshu',
     name: 'comments',
@@ -295,55 +520,5 @@ export const command = cli({
         { name: 'with-replies', type: 'boolean', default: false, help: 'Include nested replies; reply_to is the direct target shown by the page' },
     ],
     columns: ['rank', 'author', 'userId', 'profileUrl', 'text', 'likes', 'time', 'is_reply', 'reply_to', 'images'],
-    func: async (page, kwargs) => {
-        const limit = parseCommentLimit(kwargs.limit);
-        const withReplies = Boolean(kwargs['with-replies']);
-        const raw = String(kwargs['note-id']);
-        const noteId = parseNoteId(raw);
-        await page.goto(buildNoteUrl(raw, { commandName: 'xiaohongshu comments' }));
-        await page.wait({ time: 2 + Math.random() * 3 });
-        const data = await page.evaluate(buildCommentsExtractJs(withReplies, limit));
-        if (!data || typeof data !== 'object') {
-            throw new EmptyResultError('xiaohongshu/comments', 'Unexpected evaluate response');
-        }
-        if (data.securityBlock) {
-            throw new CliError('SECURITY_BLOCK', 'Xiaohongshu security block: the note detail page was blocked by risk control.', /^https?:\/\//.test(raw)
-                ? 'The page may be temporarily restricted. Try again later or from a different session.'
-                : 'Try using a full URL from search results (with xsec_token) instead of a bare note ID.');
-        }
-        if (data.loginWall) {
-            throw new AuthRequiredError('www.xiaohongshu.com', 'Note comments require login');
-        }
-        // noteId currently unused after parsing — kept for symmetry with the note command
-        void noteId;
-        const all = normalizeCommentRows(data.results, 'xiaohongshu/comments');
-        // authorHrefRaw is a raw transport field from the extractor; it is consumed
-        // here into userId / profileUrl and intentionally not part of the row shape.
-        const enrich = (c, i) => ({
-            rank: i + 1,
-            author: c.author,
-            userId: c.authorHrefRaw ? parseXhsProfileHref(c.authorHrefRaw) : '',
-            profileUrl: c.authorHrefRaw ? buildXhsProfileUrl(c.authorHrefRaw) : '',
-            text: c.text,
-            likes: c.likes,
-            time: c.time,
-            is_reply: c.is_reply,
-            reply_to: c.reply_to,
-            images: c.images ?? [],
-        });
-        // When limiting, count only top-level comments; their replies are included for free
-        if (withReplies) {
-            const limited = [];
-            let topCount = 0;
-            for (const c of all) {
-                if (!c.is_reply)
-                    topCount++;
-                if (topCount > limit)
-                    break;
-                limited.push(c);
-            }
-            return limited.map(enrich);
-        }
-        return all.slice(0, limit).map(enrich);
-    },
+    func: async (page, kwargs) => runComments(page, kwargs, XHS_COMMENTS_SITE),
 });

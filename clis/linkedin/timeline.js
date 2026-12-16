@@ -1,9 +1,7 @@
 import { cli, Strategy } from '@jackwener/opencli/registry';
 import { AuthRequiredError, EmptyResultError } from '@jackwener/opencli/errors';
-import { compactRepeatedText } from './shared.js';
-function normalizeWhitespace(value) {
-    return String(value ?? '').replace(/\s+/g, ' ').trim();
-}
+import { compactRepeatedText, normalizeWhitespace } from './shared.js';
+
 function parseMetric(value) {
     const raw = normalizeWhitespace(value).toLowerCase();
     if (!raw)

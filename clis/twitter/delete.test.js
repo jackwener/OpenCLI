@@ -49,7 +49,7 @@ describe('twitter delete command', () => {
             },
         ]);
     });
-    it('passes through matched-tweet lookup failures', async () => {
+    it('typed-fails on matched-tweet lookup failures', async () => {
         const cmd = getRegistry().get('twitter/delete');
         expect(cmd?.func).toBeTypeOf('function');
         const page = {
@@ -60,15 +60,14 @@ describe('twitter delete command', () => {
                 message: 'Could not find the tweet card matching the requested URL.',
             }),
         };
-        const result = await cmd.func(page, {
+        await expect(cmd.func(page, {
             url: 'https://x.com/alice/status/2040254679301718161',
+        })).rejects.toMatchObject({
+            name: 'CommandExecutionError',
+            code: 'COMMAND_EXEC',
+            exitCode: 1,
+            message: 'Could not find the tweet card matching the requested URL.',
         });
-        expect(result).toEqual([
-            {
-                status: 'failed',
-                message: 'Could not find the tweet card matching the requested URL.',
-            },
-        ]);
         expect(page.wait).toHaveBeenCalledTimes(1);
     });
     it('unwraps Browser Bridge evaluate envelopes before checking delete success', async () => {
@@ -137,6 +136,206 @@ describe('twitter delete command', () => {
             message: 'The matched tweet menu did not contain Delete. This tweet may not belong to you.',
         });
     });
+    // Regression: `twitter delete` failed on the first invocation and then
+    // succeeded on a byte-identical immediate retry. Window mode is a confound,
+    // not the cause — the first call in either mode loses the same race, and
+    // `--window foreground` does not avoid it. What decides it is whether the
+    // page and renderer are cold: X hydrates the tweet card in stages and
+    // appends the "More" caret after the action bar. Measured on a real
+    // x.com/<user>/status page — a warm visible window matched the article at
+    // 0ms and grew the caret at ~250ms; a cold minimized one matched at ~0.9s
+    // and grew the caret at ~1.9s; menu items landed ~1s after the caret click.
+    // In both cases the caret was absent from the entire document at check
+    // time, and once present it reported offsetParent and one client rect even
+    // while hidden — so the failure is "not hydrated yet", not "invisible", and
+    // every stage of this flow must poll rather than sample once.
+    function createDeleteDom(html, url = 'https://x.com/alice/status/2040254679301718161') {
+        const dom = new JSDOM(html, { runScripts: 'outside-only', url });
+        const state = { ticks: 0, onTick: () => { } };
+        dom.window.setTimeout = (handler) => {
+            state.ticks += 1;
+            state.onTick(state.ticks);
+            if (typeof handler === 'function') handler();
+            return 0;
+        };
+        return { dom, state };
+    }
+    function stubLayoutMetrics(dom) {
+        Object.defineProperty(dom.window.HTMLElement.prototype, 'getClientRects', {
+            configurable: true,
+            value() {
+                return [{ bottom: 1, height: 1, left: 0, right: 1, top: 0, width: 1 }];
+            },
+        });
+    }
+    function appendMenuItem(dom, text) {
+        const item = dom.window.document.createElement('div');
+        item.setAttribute('role', 'menuitem');
+        item.textContent = text;
+        dom.window.document.body.appendChild(item);
+        return item;
+    }
+    function wireDeleteFlow(dom, clicks, { menuDelay = 0, confirmDelay = 0, state } = {}) {
+        const schedule = (delay, run) => {
+            if (!delay) return run();
+            const due = state.ticks + delay;
+            const previous = state.onTick;
+            state.onTick = (tick) => {
+                previous(tick);
+                if (tick === due) run();
+            };
+        };
+        const onDeleteClick = () => {
+            clicks.push('delete');
+            schedule(confirmDelay, () => {
+                const confirm = dom.window.document.createElement('button');
+                confirm.setAttribute('data-testid', 'confirmationSheetConfirm');
+                confirm.addEventListener('click', () => clicks.push('confirm'));
+                dom.window.document.body.appendChild(confirm);
+            });
+        };
+        return () => {
+            clicks.push('caret');
+            schedule(menuDelay, () => {
+                // X paints the popup in more than one chunk; the first chunk can
+                // arrive without the row we need.
+                appendMenuItem(dom, 'Pin to your profile');
+                schedule(1, () => {
+                    appendMenuItem(dom, 'Delete').addEventListener('click', onDeleteClick);
+                });
+            });
+        };
+    }
+    it('polls for the "More" caret X appends after the article hydrates', async () => {
+        const { dom, state } = createDeleteDom(`
+            <body>
+              <article data-target>
+                <a href="https://x.com/alice/status/2040254679301718161">target tweet</a>
+                <button aria-label="12 Replies. Reply"></button>
+              </article>
+            </body>
+        `);
+        stubLayoutMetrics(dom);
+        const clicks = [];
+        const caretHandler = wireDeleteFlow(dom, clicks, { state, menuDelay: 3, confirmDelay: 2 });
+        // The article is matchable from the first tick, so the pre-existing
+        // findTargetArticle() poll never runs and never gives the caret a chance
+        // to land: before the fix this returned the "More" lookup failure.
+        state.onTick = (tick) => {
+            if (tick !== 3) return;
+            const caret = dom.window.document.createElement('button');
+            caret.setAttribute('data-testid', 'caret');
+            caret.setAttribute('aria-label', 'More');
+            caret.addEventListener('click', caretHandler);
+            dom.window.document.querySelector('[data-target]').appendChild(caret);
+        };
+        const result = await dom.window.eval(__test__.buildDeleteScript('2040254679301718161'));
+        expect(clicks).toEqual(['caret', 'delete', 'confirm']);
+        expect(result).toEqual({ ok: true, message: 'Tweet successfully deleted.' });
+    });
+    it('waits for the whole context menu instead of reading it after one fixed sleep', async () => {
+        const { dom, state } = createDeleteDom(`
+            <body>
+              <article data-target>
+                <a href="https://x.com/alice/status/2040254679301718161">target tweet</a>
+                <button data-testid="caret" aria-label="更多" data-target-caret></button>
+              </article>
+            </body>
+        `);
+        stubLayoutMetrics(dom);
+        const clicks = [];
+        dom.window.document.querySelector('[data-target-caret]')
+            .addEventListener('click', wireDeleteFlow(dom, clicks, { state, menuDelay: 4, confirmDelay: 3 }));
+        const result = await dom.window.eval(__test__.buildDeleteScript('2040254679301718161'));
+        expect(clicks).toEqual(['caret', 'delete', 'confirm']);
+        expect(result).toEqual({ ok: true, message: 'Tweet successfully deleted.' });
+    });
+    it('uses controls that report no layout metrics once they are scoped to the matched article', async () => {
+        // No getClientRects stub here: in jsdom offsetParent is null and
+        // getClientRects() is empty for every node, which is the degenerate case
+        // the old `visible()` gate treated as "the button does not exist".
+        const { dom, state } = createDeleteDom(`
+            <body>
+              <article>
+                <a href="https://x.com/bob/status/999">wrong tweet</a>
+                <button data-testid="caret" aria-label="More" data-wrong-caret></button>
+              </article>
+              <article data-target>
+                <a href="https://x.com/alice/status/2040254679301718161">target tweet</a>
+                <button data-testid="caret" aria-label="More" data-target-caret></button>
+              </article>
+            </body>
+        `);
+        const clicks = [];
+        dom.window.document.querySelector('[data-wrong-caret]')
+            .addEventListener('click', () => clicks.push('wrong-caret'));
+        dom.window.document.querySelector('[data-target-caret]')
+            .addEventListener('click', wireDeleteFlow(dom, clicks, { state, menuDelay: 2, confirmDelay: 1 }));
+        const result = await dom.window.eval(__test__.buildDeleteScript('2040254679301718161'));
+        // Scoping still decides which caret is clicked — the fallback only
+        // relaxes the visibility tie-breaker, never the article scope.
+        expect(clicks).toEqual(['caret', 'delete', 'confirm']);
+        expect(result).toEqual({ ok: true, message: 'Tweet successfully deleted.' });
+    });
+    it('completes on the first call when the caret hydrates late AND reports no layout metrics', async () => {
+        // The cold-start worst case, and the one the user actually hit: neither
+        // the element nor its measurements are there when the script first
+        // looks. Before the fix this is the run that failed and sent the user
+        // back for a byte-identical retry — fatal for callers like ml-scout's
+        // retract flow, which is deliberately zero-retry.
+        const { dom, state } = createDeleteDom(`
+            <body>
+              <article data-target>
+                <a href="https://x.com/alice/status/2040254679301718161">target tweet</a>
+                <button aria-label="12 Replies. Reply"></button>
+              </article>
+            </body>
+        `);
+        const clicks = [];
+        const caretHandler = wireDeleteFlow(dom, clicks, { state, menuDelay: 2, confirmDelay: 2 });
+        state.onTick = (tick) => {
+            if (tick !== 4) return;
+            const caret = dom.window.document.createElement('button');
+            caret.setAttribute('data-testid', 'caret');
+            caret.setAttribute('aria-label', 'More');
+            caret.addEventListener('click', caretHandler);
+            dom.window.document.querySelector('[data-target]').appendChild(caret);
+        };
+        const result = await dom.window.eval(__test__.buildDeleteScript('2040254679301718161'));
+        expect(clicks).toEqual(['caret', 'delete', 'confirm']);
+        expect(result).toEqual({ ok: true, message: 'Tweet successfully deleted.' });
+    });
+    it('still reports the "More" failure when the caret never hydrates', async () => {
+        const { dom } = createDeleteDom(`
+            <body>
+              <article>
+                <a href="https://x.com/alice/status/2040254679301718161">target tweet</a>
+              </article>
+            </body>
+        `);
+        stubLayoutMetrics(dom);
+        const result = await dom.window.eval(__test__.buildDeleteScript('2040254679301718161'));
+        expect(result).toEqual({
+            ok: false,
+            message: 'Could not find the "More" context menu on the matched tweet. Are you sure you are logged in and looking at a valid tweet?',
+        });
+    });
+    it('reports a missing confirmation sheet instead of claiming success', async () => {
+        const { dom } = createDeleteDom(`
+            <body>
+              <article>
+                <a href="https://x.com/alice/status/2040254679301718161">target tweet</a>
+                <button data-testid="caret" aria-label="More" data-target-caret></button>
+              </article>
+            </body>
+        `);
+        stubLayoutMetrics(dom);
+        dom.window.document.querySelector('[data-target-caret]').addEventListener('click', () => {
+            appendMenuItem(dom, '删除');
+        });
+        const result = await dom.window.eval(__test__.buildDeleteScript('2040254679301718161'));
+        expect(result).toEqual({ ok: false, message: 'Delete confirmation dialog did not appear.' });
+    });
     it('rejects malformed or off-domain URLs with ArgumentError before navigation', async () => {
         const cmd = getRegistry().get('twitter/delete');
         expect(cmd?.func).toBeTypeOf('function');
@@ -160,5 +359,59 @@ describe('twitter delete command', () => {
         await expect(cmd.func(undefined, {
             url: 'https://x.com/alice/status/2040254679301718161',
         })).rejects.toThrow(CommandExecutionError);
+    });
+    it('deletes a tweet on a Russian X UI ("Удалить") while ignoring Russian List menu items (#2819)', async () => {
+        const { dom } = createDeleteDom(`
+            <body>
+              <article>
+                <a href="https://x.com/alice/status/2040254679301718161">target tweet</a>
+                <button data-testid="caret" aria-label="Ещё" data-target-caret></button>
+              </article>
+            </body>
+        `);
+        stubLayoutMetrics(dom);
+        let confirmed = false;
+        dom.window.document.querySelector('[data-target-caret]').addEventListener('click', () => {
+            appendMenuItem(dom, 'Удалить из списков');
+            const deleteItem = appendMenuItem(dom, 'Удалить');
+            deleteItem.addEventListener('click', () => {
+                const confirm = dom.window.document.createElement('button');
+                confirm.setAttribute('data-testid', 'confirmationSheetConfirm');
+                confirm.addEventListener('click', () => { confirmed = true; });
+                dom.window.document.body.appendChild(confirm);
+            });
+        });
+        const result = await dom.window.eval(__test__.buildDeleteScript('2040254679301718161'));
+        expect(result).toEqual({ ok: true, message: 'Tweet successfully deleted.' });
+        expect(confirmed).toBe(true);
+    });
+    it('matches the Delete menu item via X trash-can SVG icon regardless of UI language (#2819)', async () => {
+        const { dom } = createDeleteDom(`
+            <body>
+              <article>
+                <a href="https://x.com/alice/status/2040254679301718161">target tweet</a>
+                <button data-testid="caret" aria-label="OtherLocaleMore" data-target-caret></button>
+              </article>
+            </body>
+        `);
+        stubLayoutMetrics(dom);
+        let confirmed = false;
+        dom.window.document.querySelector('[data-target-caret]').addEventListener('click', () => {
+            appendMenuItem(dom, 'SomeOtherRedAction');
+            const item = dom.window.document.createElement('div');
+            item.setAttribute('role', 'menuitem');
+            item.innerHTML = '<svg viewBox="0 0 24 24"><path d="M16 6V4.5C16 3.12 14.88 2 13.5 2h-3C9.11 2 8 3.12 8 4.5V6H3v2h1.06l.81 11.21"></path></svg><span>UnknownLocaleLabel</span>';
+            Object.defineProperty(item, 'offsetParent', { configurable: true, value: dom.window.document.body });
+            item.addEventListener('click', () => {
+                const confirm = dom.window.document.createElement('button');
+                confirm.setAttribute('data-testid', 'confirmationSheetConfirm');
+                confirm.addEventListener('click', () => { confirmed = true; });
+                dom.window.document.body.appendChild(confirm);
+            });
+            dom.window.document.body.appendChild(item);
+        });
+        const result = await dom.window.eval(__test__.buildDeleteScript('2040254679301718161'));
+        expect(result).toEqual({ ok: true, message: 'Tweet successfully deleted.' });
+        expect(confirmed).toBe(true);
     });
 });

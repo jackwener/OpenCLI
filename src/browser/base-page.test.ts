@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { CliError } from '../errors.js';
-import { BasePage } from './base-page.js';
+import { BasePage, NATIVE_INPUT_VISIBILITY_JS, NativeInputVisibilityError } from './base-page.js';
 import { TargetError } from './target-errors.js';
 import type { BrowserEvaluateFunction, ScreenshotOptions } from '../types.js';
 
@@ -23,6 +23,7 @@ class TestPage extends BasePage {
 }
 
 class ActionPage extends BasePage {
+  visibility: unknown = 'visible';
   results: unknown[] = [];
   withArgsResults: unknown[] = [];
   scripts: string[] = [];
@@ -39,6 +40,7 @@ class ActionPage extends BasePage {
   async evaluate<T = unknown>(js: string): Promise<T>;
   async evaluate<Args extends unknown[], T>(fn: BrowserEvaluateFunction<Args, T>, ...args: Args): Promise<Awaited<T>>;
   async evaluate(input: string | BrowserEvaluateFunction<unknown[], unknown>): Promise<unknown> {
+    if (input === NATIVE_INPUT_VISIBILITY_JS) return this.visibility;
     this.scripts.push(typeof input === 'string' ? input : input.toString());
     return this.results.shift() ?? null;
   }
@@ -57,6 +59,18 @@ class ActionPage extends BasePage {
 }
 
 const resolveOk = { ok: true, matches_n: 1, match_level: 'exact' };
+
+describe('BasePage capability boundary', () => {
+  it('does not expose CDP-only capabilities on transport-neutral pages', () => {
+    const page = new TestPage() as unknown as Record<string, unknown>;
+
+    expect('cdp' in page).toBe(false);
+    expect('handleJavaScriptDialog' in page).toBe(false);
+    expect('nativeClick' in page).toBe(false);
+    expect('nativeType' in page).toBe(false);
+    expect('nativeKeyPress' in page).toBe(false);
+  });
+});
 
 describe('BasePage.fetchJson', () => {
   it('passes a narrow browser-context JSON request and parses the response in Node', async () => {
@@ -162,11 +176,11 @@ describe('BasePage native input routing', () => {
     page.cdp = vi.fn()
       .mockResolvedValueOnce({})
       .mockResolvedValueOnce({ root: { nodeId: 1 } })
-      .mockResolvedValueOnce({ nodeId: 7 })
+      .mockResolvedValueOnce({ nodeIds: [7] })
       .mockResolvedValueOnce({})
       .mockResolvedValueOnce({})
       .mockResolvedValueOnce({ root: { nodeId: 1 } })
-      .mockResolvedValueOnce({ nodeId: 7 })
+      .mockResolvedValueOnce({ nodeIds: [7] })
       .mockResolvedValueOnce({});
     page.results = [resolveOk, { ok: true, mode: 'input' }];
     page.withArgsResults = [{ ok: true }, undefined, { ok: true }, undefined];
@@ -191,9 +205,9 @@ describe('BasePage native input routing', () => {
     expect(page.scripts[1]).toContain("return 'typed'");
   });
 
-  it('falls back to DOM typing if native text insertion fails', async () => {
+  it('falls back to DOM typing on legacy extensions without CDP', async () => {
     const page = new ActionPage();
-    page.nativeType = vi.fn().mockRejectedValue(new Error('native failed'));
+    page.nativeType = vi.fn().mockRejectedValue(new Error('Unknown action: cdp'));
     page.results = [resolveOk, { ok: true, mode: 'input' }, 'typed'];
 
     await page.typeText('#q', 'hello');
@@ -286,7 +300,7 @@ describe('BasePage native input routing', () => {
     page.cdp = vi.fn()
       .mockResolvedValueOnce({})
       .mockResolvedValueOnce({ root: { nodeId: 1 } })
-      .mockResolvedValueOnce({ nodeId: 9 })
+      .mockResolvedValueOnce({ nodeIds: [9] })
       .mockResolvedValueOnce({});
     page.results = [resolveOk, { x: 50, y: 100, w: 200, h: 32, visible: true, hit: 'target' }];
     page.withArgsResults = [{ ok: true, multiple: false, accept: 'application/pdf' }, undefined];
@@ -629,7 +643,7 @@ describe('BasePage native input routing', () => {
     expect(page.scripts[2]).toContain('el.click()');
   });
 
-  it('retries CDP click when JS path throws but yields coordinates', async () => {
+  it('does not replay a CDP click on an unclassified failure', async () => {
     const page = new ActionPage();
     const nativeClick = vi.fn()
       .mockRejectedValueOnce(new Error('cdp transient'))
@@ -638,14 +652,11 @@ describe('BasePage native input routing', () => {
     page.results = [
       resolveOk,
       { x: 10, y: 20, w: 100, h: 30, visible: true, hit: 'target' },
-      { status: 'js_failed', x: 10, y: 20, error: 'click intercepted' },
     ];
 
-    await page.click('#flaky');
-
-    expect(nativeClick).toHaveBeenCalledTimes(2);
-    expect(nativeClick).toHaveBeenNthCalledWith(1, 10, 20);
-    expect(nativeClick).toHaveBeenNthCalledWith(2, 10, 20);
+    await expect(page.click('#flaky')).rejects.toThrow('cdp transient');
+    expect(nativeClick).toHaveBeenCalledTimes(1);
+    expect(page.scripts).toHaveLength(2);
   });
 
   it('hovers via native CDP mouseMoved when coordinates are available', async () => {
@@ -663,7 +674,7 @@ describe('BasePage native input routing', () => {
     const page = new ActionPage();
     page.cdp = vi.fn(async (method: string) => {
       if (method === 'DOM.getDocument') return { root: { nodeId: 1 } };
-      if (method === 'DOM.querySelector') return { nodeId: 9 };
+      if (method === 'DOM.querySelectorAll') return { nodeIds: [9] };
       return {};
     });
     page.results = [resolveOk, true];
@@ -678,7 +689,7 @@ describe('BasePage native input routing', () => {
     const page = new ActionPage();
     page.cdp = vi.fn(async (method: string) => {
       if (method === 'DOM.getDocument') return { root: { nodeId: 1 } };
-      if (method === 'DOM.querySelector') return { nodeId: 9 };
+      if (method === 'DOM.querySelectorAll') return { nodeIds: [9] };
       return {};
     });
     page.results = [resolveOk, false, true];
@@ -938,4 +949,88 @@ describe('BasePage.sleep', () => {
     expect(evalSpy).not.toHaveBeenCalled();
     expect(page.scripts).toHaveLength(0);
   });
+});
+
+
+describe('hidden native input failures', () => {
+  it.each(['hover', 'dblClick'] as const)('rejects hidden %s without native events or DOM fallback', async method => {
+    const page = new ActionPage();
+    page.visibility = 'hidden';
+    page.cdp = vi.fn().mockResolvedValue({});
+    page.results = [resolveOk, { x: 20, y: 30, w: 100, h: 20, visible: true }];
+    await expect(page[method]('#target')).rejects.toMatchObject({ code: 'COMMAND_EXEC', message: expect.stringContaining('visible browser page') });
+    expect(vi.mocked(page.cdp).mock.calls.some(([name]) => name.startsWith('Input.'))).toBe(false);
+    expect(page.scripts.some(script => script.includes('new MouseEvent'))).toBe(false);
+  });
+
+  it('rejects hidden drag without dispatching input', async () => {
+    const page = new ActionPage();
+    page.visibility = 'hidden';
+    page.cdp = vi.fn().mockResolvedValue({});
+    const rect = { x: 10, y: 20, w: 30, h: 20, visible: true };
+    page.results = [resolveOk, rect, resolveOk, { source: rect, target: rect }];
+    await expect(page.drag('#source', '#target')).rejects.toBeInstanceOf(NativeInputVisibilityError);
+    expect(vi.mocked(page.cdp).mock.calls.some(([name]) => name.startsWith('Input.'))).toBe(false);
+  });
+
+  it('does not swallow blocked native clicks or replay them as DOM clicks', async () => {
+    const page = new ActionPage();
+    page.nativeClick = vi.fn().mockRejectedValue(new NativeInputVisibilityError());
+    page.results = [resolveOk, { x: 10, y: 20, w: 30, h: 20, visible: true, hit: 'target' }];
+    await expect(page.click('#target')).rejects.toBeInstanceOf(NativeInputVisibilityError);
+    expect(page.nativeClick).toHaveBeenCalledTimes(1);
+    expect(page.scripts.some(script => script.includes('el.click()'))).toBe(false);
+  });
+
+  it('does not swallow blocked native keys or synthesize a duplicate event', async () => {
+    const page = new ActionPage();
+    page.nativeKeyPress = vi.fn().mockRejectedValue(new NativeInputVisibilityError());
+    await expect(page.pressKey('Enter')).rejects.toBeInstanceOf(NativeInputVisibilityError);
+    expect(page.scripts).toEqual([]);
+  });
+});
+
+describe('native input dispatch', () => {
+  const interrupted = Object.assign(new Error('interrupted'), { code: 'command_result_unknown' });
+
+  it.each(['pressKey', 'click', 'typeText', 'fillText', 'dblClick'] as const)(
+    'does not use a second input path after interrupted %s', async method => {
+      const page = new ActionPage();
+      const interruptedInput = vi.fn().mockRejectedValue(interrupted);
+      const insert = vi.fn();
+      page.nativeType = page.nativeClick = page.nativeKeyPress = interruptedInput;
+      page.insertText = insert;
+      if (method === 'dblClick') {
+        page.cdp = vi.fn(async (_method, params) => {
+          if (params?.type === 'mouseReleased') throw interrupted;
+          return {};
+        });
+      }
+      page.results = [resolveOk, { visible: true, hit: 'target', ok: true, x: 10, y: 10 }, { status: 'clicked' }];
+      const result = method === 'typeText' || method === 'fillText' ? page[method]('#entry', 'first')
+        : page[method](method === 'pressKey' ? 'Enter' : '#entry');
+      await expect(result).rejects.toBe(interrupted);
+      expect(insert).not.toHaveBeenCalled();
+      expect(page.scripts.some(js => /el\.click\(\)|new KeyboardEvent|new MouseEvent\('dblclick'/.test(js))).toBe(false);
+    },
+  );
+
+  it('does not retry a DOM click that ran a page handler and then threw', async () => {
+    const page = new ActionPage();
+    page.nativeClick = vi.fn();
+    page.results = [resolveOk, { visible: true, hit: 'other' }];
+    const once = vi.fn().mockRejectedValueOnce(new Error('handler threw'));
+    Object.assign(page, { evaluateOnce: once });
+    await expect(page.click('#entry')).rejects.toThrow('handler threw');
+    expect(once).toHaveBeenCalledTimes(1);
+    expect(page.nativeClick).not.toHaveBeenCalled();
+  });
+});
+
+it.each([null, { ok: false, actual: 'edited', mode: 'input' }])('does not overwrite uncertain or changed input after a native fill (%j)', async verification => {
+  const page = new ActionPage();
+  page.nativeType = vi.fn();
+  page.results = [resolveOk, { ok: true, mode: 'input' }, verification];
+  await expect(page.fillText('#entry', 'first')).resolves.toMatchObject({ verified: false });
+  expect(page.scripts).toHaveLength(3);
 });
