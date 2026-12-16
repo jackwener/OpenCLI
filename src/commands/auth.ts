@@ -1,16 +1,15 @@
-import { normalizeOutputFormat } from '../output-format.js';
+import { normalizeOutputFormat, OUTPUT_FORMAT_HELP } from '../output-format.js';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
-import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { loadLazyCommand } from '../adapter-loader.js';
 import { Command, InvalidArgumentError, Option } from 'commander';
+import { getOpenCliConfigDir } from '../config-paths.js';
 import { AuthRequiredError, CommandExecutionError, CliError, getErrorMessage } from '../errors.js';
 import { executeCommand } from '../execution.js';
 import {
   type BrowserCliCommand,
   type CliCommand,
   type CommandArgs,
-  type InternalCliCommand,
   fullName,
   getRegistry,
 } from '../registry.js';
@@ -30,6 +29,8 @@ export interface AuthStatusRow {
   identity: string;
   checked: AuthStatusMode | 'skipped';
   error: string;
+  /** Command that recovers a not_logged_in row, when the site registers a login command. */
+  recovery?: string;
 }
 
 interface AuthStatusOptions {
@@ -47,6 +48,8 @@ export interface AuthRefreshRow {
   last_touched_at: string;
   next_refresh_at: string;
   error: string;
+  /** Command that recovers a not_logged_in row, when the site registers a login command. */
+  recovery?: string;
 }
 
 interface AuthRefreshOptions {
@@ -86,7 +89,7 @@ function parseSiteFilter(raw: string | undefined): Set<string> | null {
 }
 
 function defaultAuthRefreshStatePath(): string {
-  return join(homedir(), '.opencli', 'auth-refresh.json');
+  return join(getOpenCliConfigDir(), 'auth-refresh.json');
 }
 
 function emptyAuthRefreshState(): AuthRefreshState {
@@ -135,13 +138,6 @@ function authWhoamiCommands(): CliCommand[] {
       return cmd.name === 'whoami' && cmd.browser === true && cmd.access === 'read';
     })
     .sort((a, b) => a.site.localeCompare(b.site));
-}
-
-async function loadLazyCommand(cmd: CliCommand): Promise<CliCommand> {
-  const internal = cmd as InternalCliCommand;
-  if (!internal._lazy || !internal._modulePath) return cmd;
-  await import(pathToFileURL(internal._modulePath).href);
-  return getRegistry().get(fullName(cmd)) ?? cmd;
 }
 
 function withTimeoutArg(cmd: CliCommand, timeoutSeconds: number): CliCommand {
@@ -197,9 +193,25 @@ function identitySummary(result: unknown): string {
   return '';
 }
 
-function rowForError(site: string, checked: AuthStatusMode, error: unknown): AuthStatusRow {
+function shellArg(value: string): string {
+  return /^[A-Za-z0-9._@%+=:,/-]+$/.test(value) ? value : `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
+/**
+ * Suggest the site's own login command for a not_logged_in row. Only emitted
+ * when `<site> login` is registered, and scoped to the same --profile the
+ * check ran against so the hint targets the same browser session.
+ */
+function loginRecovery(site: string, profile?: string): { recovery?: string } {
+  const login = getRegistry().get(fullName({ site, name: 'login' }));
+  if (!login || login.browser !== true) return {};
+  const profileArg = profile ? `--profile ${shellArg(profile)} ` : '';
+  return { recovery: `opencli ${profileArg}${site} login` };
+}
+
+function rowForError(site: string, checked: AuthStatusMode, error: unknown, profile?: string): AuthStatusRow {
   if (error instanceof AuthRequiredError) {
-    return { site, status: 'not_logged_in', logged_in: false, identity: '', checked, error: '' };
+    return { site, status: 'not_logged_in', logged_in: false, identity: '', checked, error: '', ...loginRecovery(site, profile) };
   }
   const code = error instanceof CliError ? error.code : '';
   const message = getErrorMessage(error);
@@ -250,7 +262,12 @@ function normalizeRefreshStatus(result: unknown): 'refreshed' | 'touched' {
   return 'touched';
 }
 
-function refreshRowForError(site: string, entry: AuthRefreshSiteState | undefined, error: unknown): AuthRefreshRow {
+function refreshRowForError(
+  site: string,
+  entry: AuthRefreshSiteState | undefined,
+  error: unknown,
+  profile?: string,
+): AuthRefreshRow {
   if (error instanceof AuthRequiredError) {
     return {
       site,
@@ -258,6 +275,7 @@ function refreshRowForError(site: string, entry: AuthRefreshSiteState | undefine
       last_touched_at: entry?.last_touched_at ?? '',
       next_refresh_at: nextRefreshAt(entry),
       error: '',
+      ...loginRecovery(site, profile),
     };
   }
   const code = error instanceof CliError ? error.code : '';
@@ -297,7 +315,15 @@ async function runQuick(cmd: CliCommand, opts: { timeoutSeconds: number; profile
       return { site: cmd.site, status: 'logged_in', logged_in: true, identity: '', checked: 'quick', error: '' };
     }
     if (loggedIn === false) {
-      return { site: cmd.site, status: 'not_logged_in', logged_in: false, identity: '', checked: 'quick', error: '' };
+      return {
+        site: cmd.site,
+        status: 'not_logged_in',
+        logged_in: false,
+        identity: '',
+        checked: 'quick',
+        error: '',
+        ...loginRecovery(cmd.site, opts.profile),
+      };
     }
     return {
       site: cmd.site,
@@ -308,7 +334,7 @@ async function runQuick(cmd: CliCommand, opts: { timeoutSeconds: number; profile
       error: 'quickCheck returned no boolean logged_in signal',
     };
   } catch (error) {
-    return rowForError(cmd.site, 'quick', error);
+    return rowForError(cmd.site, 'quick', error, opts.profile);
   }
 }
 
@@ -339,7 +365,7 @@ async function runFull(cmd: CliCommand, opts: { timeoutSeconds: number; profile?
       error: '',
     };
   } catch (error) {
-    return rowForError(cmd.site, 'full', error);
+    return rowForError(cmd.site, 'full', error, opts.profile);
   }
 }
 
@@ -401,7 +427,7 @@ async function runRefresh(cmd: CliCommand, opts: {
   } catch (error) {
     const status: AuthRefreshStatus = error instanceof AuthRequiredError ? 'not_logged_in' : 'error';
     opts.state.sites[stateKey] = { ...existing, last_attempt_at: attemptAt, last_status: status };
-    return refreshRowForError(cmd.site, existing, error);
+    return refreshRowForError(cmd.site, existing, error, opts.profile);
   }
 }
 
@@ -478,7 +504,7 @@ export function registerAuthCommands(program: Command): Command {
     .option('--concurrency <n>', 'Maximum sites to check at once')
     .option('--timeout <seconds>', 'Per-site timeout in seconds')
     .addOption(new Option('--only <status>', 'Filter rows by status').choices(['all', 'logged-in', 'not-logged-in', 'unknown', 'error']).default('all'))
-    .option('-f, --format <fmt>', 'Output format: table, plain, json, yaml, md, csv', normalizeOutputFormat, 'json')
+    .option('-f, --format <fmt>', OUTPUT_FORMAT_HELP, normalizeOutputFormat, 'json')
     .action(async (opts) => {
       const globals = typeof status.optsWithGlobals === 'function' ? status.optsWithGlobals() as Record<string, unknown> : {};
       const rows = await collectAuthStatus({
@@ -506,7 +532,7 @@ export function registerAuthCommands(program: Command): Command {
     .option('--all', 'Ignore the 24h refresh throttle and force every selected site', false)
     .option('--concurrency <n>', 'Maximum sites to refresh at once')
     .option('--timeout <seconds>', 'Per-site timeout in seconds')
-    .option('-f, --format <fmt>', 'Output format: table, plain, json, yaml, md, csv', normalizeOutputFormat, 'json')
+    .option('-f, --format <fmt>', OUTPUT_FORMAT_HELP, normalizeOutputFormat, 'json')
     .action(async (opts) => {
       const globals = typeof refresh.optsWithGlobals === 'function' ? refresh.optsWithGlobals() as Record<string, unknown> : {};
       const rows = await collectAuthRefresh({

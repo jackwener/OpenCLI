@@ -18,18 +18,19 @@
 | `opencli twitter device-follow` | Read the /i/timeline device-follow notification stream (tweets aggregated under a bell-icon "new posts from @userA and N others" notification) |
 | `opencli twitter post` | |
 | `opencli twitter reply` | |
-| `opencli twitter delete` | |
+| `opencli twitter delete` | Delete only the identified post. If X does not confirm the result, check it manually before trying again. |
 | `opencli twitter like` | |
 | `opencli twitter likes` | |
 | `opencli twitter lists` | |
 | `opencli twitter list-tweets` | |
+| `opencli twitter list-members` | List the member accounts of a Twitter/X list (cursor-paginated, `--limit` default 100) |
 | `opencli twitter list-create` | Create a Twitter/X list via GraphQL and return the created list id |
 | `opencli twitter list-delete` | Delete a Twitter/X list you own after explicit confirmation |
 | `opencli twitter list-add` | |
 | `opencli twitter list-add-batch` | Add multiple users to a Twitter/X list you own from a comma-separated username list |
 | `opencli twitter list-remove` | |
 | `opencli twitter list-remove-batch` | Remove multiple users from a Twitter/X list you own from a comma-separated username list |
-| `opencli twitter article` | |
+| `opencli twitter article` | Export by tweet ID, status URL or `https://x.com/i/article/<id>`. For ambiguous article links, use the parent status URL. |
 | `opencli twitter follow` | |
 | `opencli twitter unfollow` | |
 | `opencli twitter bookmark` | |
@@ -72,12 +73,13 @@ opencli twitter download --tweet-url https://x.com/jack/status/20 --output ./twi
 # Create a list and then manage members (requires login)
 opencli twitter list-create "AI research" --description "Papers and labs" --mode private
 opencli twitter list-delete 123456789 --confirm true
+opencli twitter list-members 123456789 --limit 500
 opencli twitter list-add 123456789 alice
 opencli twitter list-add-batch 123456789 "@alice,@bob" --interval 5
 opencli twitter list-remove 123456789 alice
 opencli twitter list-remove-batch 123456789 "@alice,@bob" --interval 5
 
-# Write actions (require login). Idempotent — calling twice is safe.
+# Write actions require login. Check unconfirmed results before retrying.
 opencli twitter like https://x.com/jack/status/20
 opencli twitter unlike https://x.com/jack/status/20
 opencli twitter retweet https://x.com/jack/status/20

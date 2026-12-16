@@ -148,6 +148,15 @@ describe('twitter reply command', () => {
         ]);
         vi.unstubAllGlobals();
     });
+    it('does not try another route after a transport interruption', async () => {
+        const error = Object.assign(new Error('disconnected'), { code: 'command_result_unknown' });
+        const page = createPageMock([], { wait: vi.fn().mockRejectedValue(error) });
+        await expect(getRegistry().get('twitter/reply').func(page, {
+            url: 'https://x.com/alice/status/123', text: 'never typed',
+        })).rejects.toBe(error);
+        expect(page.goto).toHaveBeenCalledTimes(1);
+        expect(page.evaluate).not.toHaveBeenCalled();
+    });
     it('falls back to the target tweet page when the dedicated composer route does not expose a textarea', async () => {
         const cmd = getRegistry().get('twitter/reply');
         expect(cmd?.func).toBeTypeOf('function');

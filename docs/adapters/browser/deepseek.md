@@ -106,6 +106,7 @@ opencli deepseek send 749e6bbd-6a45-4440-beaa-ae5238bf06d8 "continue from the la
 - This adapter drives the DeepSeek web UI in the browser, not an API
 - DeepSeek commands default to persistent site sessions, so consecutive `deepseek ask` / `deepseek read` / `deepseek detail` invocations continue in the same DeepSeek page. Pass `--site-session ephemeral` for a one-shot tab.
 - `usage` navigates to the DeepSeek platform usage page and reads the account summary API plus visible usage period cards; missing auth, blocked API responses, or malformed page/API shapes are typed failures.
+- `new` and `ask --new` check the composer, route and visible messages. If the page restores a previous conversation and cannot return to a clean start, the command fails. Check the conversation before retrying an interrupted send.
 - Without `--model`, `ask` uses DeepSeek's current default and does not require a model selector, including with `--new`. Explicit `--model` requires DeepSeek to offer model selection.
 - DeepThink and Search are synced on every invocation, so omitting either flag disables that feature
 - Expert and Vision modes do not support `--search`; omit `--model` to use DeepSeek's default for web search

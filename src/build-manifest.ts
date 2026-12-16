@@ -26,7 +26,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { getErrorMessage } from './errors.js';
-import { fullName, getRegistry, type CliCommand } from './registry.js';
+import { collectRegistrations, fullName, type CliCommand } from './registry.js';
 import { findPackageRoot, getCliManifestPath } from './package-paths.js';
 import type { ManifestEntry } from './manifest-types.js';
 import { isRecord } from './utils.js';
@@ -75,6 +75,7 @@ export interface BuildManifestArgs {
 function toManifestArgs(args: CliCommand['args']): ManifestEntry['args'] {
   return args.map(arg => ({
     name: arg.name,
+    short: arg.short,
     type: arg.type ?? 'str',
     default: arg.default,
     required: !!arg.required,
@@ -160,22 +161,10 @@ export async function loadManifestEntries(
 
   try {
     const modulePath = toModulePath(filePath, site);
-    const registry = getRegistry();
-    const before = new Map(registry.entries());
-    const mod = await importer(pathToFileURL(filePath).href);
-
-    const exportedCommands = Object.values(isRecord(mod) ? mod : {})
+    const { result: mod, commands } = await collectRegistrations(() => importer(pathToFileURL(filePath).href));
+    const exported = Object.values(isRecord(mod) ? mod : {})
       .filter(value => isCliCommandValue(value, site));
-
-    const runtimeCommands = exportedCommands.length > 0
-      ? exportedCommands
-      : [...registry.entries()]
-        .filter(([key, cmd]) => {
-          if (cmd.site !== site) return false;
-          const previous = before.get(key);
-          return !previous || previous !== cmd;
-        })
-        .map(([, cmd]) => cmd);
+    const runtimeCommands = exported.length ? exported : [...commands.values()].filter(cmd => cmd.site === site);
 
     // Manifest paths are cross-platform artifacts; keep them POSIX-style even
     // when build-manifest runs on Windows.

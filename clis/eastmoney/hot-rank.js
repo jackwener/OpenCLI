@@ -14,7 +14,7 @@ cli({
   columns: ['rank', 'symbol', 'name', 'price', 'changePercent', 'heat', 'url'],
   func: async (page, kwargs) => {
     await page.goto('https://guba.eastmoney.com/rank/');
-    await page.wait({ selector: '#rankCont', timeout: 15000 });
+    await page.wait({ selector: '#rankCont', timeout: 15 });
     const data = await page.evaluate(`
       (() => {
         const cleanText = (el) => (el?.textContent || '').replace(/\\s+/g, ' ').trim();
