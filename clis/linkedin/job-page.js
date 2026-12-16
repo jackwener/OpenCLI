@@ -34,7 +34,8 @@ export function decodeLinkedinRedirect(url) {
 
 export function findJobDescriptionRoot(doc) {
   const norm = (v) => (v || '').replace(/\s+/g, ' ').trim();
-  const heading = [...doc.querySelectorAll('h1,h2,h3,h4')]
+  const local = el => !el.closest('aside,nav,[role="complementary"],[role="navigation"]');
+  const heading = [...doc.querySelectorAll('h1,h2,h3,h4')].filter(local)
     .find(el => norm(el.textContent).toLowerCase() === 'about the job');
   // Nearest (most specific) container led by that heading, avoiding outer
   // wrappers that include unrelated text.
@@ -44,7 +45,7 @@ export function findJobDescriptionRoot(doc) {
       return el;
   }
   return [...doc.querySelectorAll('#job-details, .jobs-description-content__text, .jobs-box__html-content, .jobs-description__content')]
-    .find(el => norm(el.innerText || el.textContent)) || null;
+    .find(el => local(el) && norm(el.innerText || el.textContent)) || null;
 }
 
 // Read a single posting without expanding arbitrary "More" buttons or
@@ -57,6 +58,10 @@ function readPosting(id, jobId, findDescription) {
   const main = document.querySelector('main, [role="main"]') || document.body;
   if (!main) return {};
   const root = main.querySelector('.jobs-search__job-details--container, .jobs-details, .job-view-layout') || main;
+  const local = selector => [...root.querySelectorAll(selector)]
+    .filter(el => !el.closest('aside,nav,[role="complementary"],[role="navigation"]'));
+  const title = local('.job-details-jobs-unified-top-card__job-title, .top-card-layout__title')[0]
+    || (location.pathname.startsWith('/jobs/view/') && local('h1')[0]);
   const postings = [];
   for (const script of document.querySelectorAll('script[type="application/ld+json"]')) {
     let data;
@@ -65,11 +70,15 @@ function readPosting(id, jobId, findDescription) {
       if (item?.['@type'] !== 'JobPosting') continue;
       if (item.url) {
         try { if (jobId(new URL(item.url, location.href)) !== id) continue; } catch { continue; }
+      } else if (script.closest('aside,nav,[role="complementary"]') || (text(title) && clean(item.title) !== text(title))) {
+        continue;
       }
       postings.push(item);
     }
   }
-  const posting = postings.length === 1 ? postings[0] : null;
+  const linked = postings.filter(item => item.url);
+  const candidates = linked.length ? linked : postings;
+  const posting = candidates.length === 1 ? candidates[0] : null;
   const description = document.createElement('template');
   if (posting?.description) description.innerHTML = clean(posting.description);
   for (const el of description.content.querySelectorAll('script,style')) el.remove();
@@ -84,20 +93,18 @@ function readPosting(id, jobId, findDescription) {
       (x.jobPostingUrn || x.entityUrn || '').toString().split(':').pop() === id);
     if (card) break;
   }
-  const company = root.querySelector('a[href*="/company/"]');
-  const apply = root.querySelector('a.jobs-apply-button[href], a[data-tracking-control-name*="apply"][href]')
-    || [...root.querySelectorAll('a[href]')].find(el => /^(?:apply(?: now)?|easy apply|申请|申请职位)$/i.test(text(el)));
-  const header = root.querySelector('.job-details-jobs-unified-top-card, .top-card-layout, .jobs-unified-top-card');
-  const summary = clean(card?.tertiaryDescription?.text) || text(header || root);
-  const title = root.querySelector('.job-details-jobs-unified-top-card__job-title, .top-card-layout__title')
-    || (location.pathname.startsWith('/jobs/view/') && root.querySelector('h1'));
+  const company = local('a[href*="/company/"]')[0];
+  const apply = local('a.jobs-apply-button[href], a[data-tracking-control-name*="apply"][href]')[0]
+    || local('a[href]').find(el => /^(?:apply(?: now)?|easy apply|申请|申请职位)$/i.test(text(el)));
+  const header = local('.job-details-jobs-unified-top-card, .top-card-layout, .jobs-unified-top-card')[0];
+  const summary = clean(card?.tertiaryDescription?.text) || text(header);
   return {
     url: location.href,
     title: clean(posting?.title) || clean(card?.jobPostingTitle) || text(title),
     company: clean(posting?.hiringOrganization?.name) || clean(card?.primaryDescription?.text) || text(company),
     company_url: company?.href || card?.primaryDescription?.attributesV2?.[0]?.detailData?.hyperlink || '',
     location: clean(card?.navigationBarSubtitle || card?.secondaryDescription?.text) ||
-      text(root.querySelector('.topcard__flavor--bullet, .job-details-jobs-unified-top-card__primary-description-container .tvm__text')),
+      text(local('.topcard__flavor--bullet, .job-details-jobs-unified-top-card__primary-description-container .tvm__text')[0]),
     workplace_type: summary.match(/\b(?:Remote|Hybrid|On-site|Onsite)\b/i)?.[0] || '',
     job_type: clean(posting?.employmentType) || summary.match(/\b(?:Full-time|Part-time|Contract|Temporary|Internship|Volunteer)\b/i)?.[0] || '',
     applicants: summary.match(/(?:Over\s+)?\d[\d,]*\s+(?:applicants?|people clicked apply)/i)?.[0] || '',

@@ -247,6 +247,26 @@ describe('xiaohongshu ask', () => {
         expect(result).not.toHaveProperty('source_error');
     });
 
+    it('issues a single question on the non-replaying path and rejects a mismatched response', async () => {
+        const payload = { ok: true, query: 'other', message_id: 'm', conversation_id: 'c', answer: 'old', sources: [] };
+        const page = { ...createPageMock(payload), evaluateOnce: vi.fn().mockResolvedValue(payload) };
+        await expect(getRegistry().get('xiaohongshu/ask').func(page, { query: 'test' })).rejects.toMatchObject({ code: 'COMMAND_EXEC' });
+        expect(page.evaluateOnce).toHaveBeenCalledTimes(1);
+        expect(page.evaluate).not.toHaveBeenCalled();
+    });
+
+    it('does not classify a lost send acknowledgement as proof of a login failure', async () => {
+        const page = createPageMock({ ok: false, error: 'send_message_failed' });
+        await expect(getRegistry().get('xiaohongshu/ask').func(page, { query: 'test' }))
+            .rejects.toMatchObject({ code: 'command_result_unknown' });
+    });
+
+    it.each([{ message_id: {} }, { conversation_id: ['c'] }, { answer: {} }])('rejects malformed answer evidence (%j)', async change => {
+        const page = createPageMock({ ok: true, query: 'test', answer: 'answer', message_id: 'm', conversation_id: 'c', ...change });
+        await expect(getRegistry().get('xiaohongshu/ask').func(page, { query: 'test' }))
+            .rejects.toMatchObject({ code: 'COMMAND_EXEC' });
+    });
+
     it('fails closed when the page returns ok without answer identity', async () => {
         const cmd = getRegistry().get('xiaohongshu/ask');
         const page = createPageMock({
@@ -297,13 +317,13 @@ describe('xiaohongshu ask', () => {
 // lookup is exercised for real rather than asserted as a substring. The point is the
 // module id: Xiaohongshu renumbers chunks on redeploys (6404 -> 32914 broke every ask),
 // so the lookup has to survive an id nobody has seen before.
-async function runAskScriptAgainstFakeRuntime({ moduleId, answer = '答案正文' }) {
+async function runAskScriptAgainstFakeRuntime({ moduleId, answer = '答案正文', onClear, onSend }) {
     const msgId = 'msg-1';
     const store = {
         switchScene: () => {},
-        clearConversation: () => {},
+        clearConversation: () => onClear?.(),
         createConversation: () => {},
-        sendMessage: async () => msgId,
+        sendMessage: async () => { onSend?.(); return msgId; },
         getSceneRounds: () => [{ aiMessage: { msgId, isFinished: true, text: answer } }],
         agent: {
             getResponseReferences: async () => ({
@@ -342,6 +362,15 @@ async function runAskScriptAgainstFakeRuntime({ moduleId, answer = '答案正文
 }
 
 describe('xiaohongshu ask conversation-store lookup', () => {
+    it('stops before sending if navigation interrupts preparation', async () => {
+        const onSend = vi.fn();
+        const result = await runAskScriptAgainstFakeRuntime({
+            moduleId: 32914, onClear: () => { globalThis.location.href = 'https://www.xiaohongshu.com/explore'; }, onSend,
+        });
+        expect(onSend).not.toHaveBeenCalled();
+        expect(result).toMatchObject({ ok: false, error: 'target_navigated' });
+    });
+
     it('uses the known module id when the build still has it', async () => {
         const result = await runAskScriptAgainstFakeRuntime({ moduleId: 32914 });
         expect(result).toMatchObject({ ok: true, answer: '答案正文' });

@@ -3,6 +3,8 @@
  * Read rendered notes first and fall back to the active AI search store if the feed collapses.
  * Ref: https://github.com/jackwener/opencli/issues/10
  */
+import { evaluateOnce, pageLifetimeCode } from '@jackwener/opencli/browser/utils';
+import { pageReadError } from '../_shared/browser-errors.js';
 import { cli, Strategy } from '@jackwener/opencli/registry';
 import { ArgumentError, AuthRequiredError, CliError, CommandExecutionError, EmptyResultError, TimeoutError } from '@jackwener/opencli/errors';
 import { log } from '@jackwener/opencli/logger';
@@ -375,8 +377,29 @@ function requireTrustedHarvestRow(row, index, webHost) {
     }
     return row;
 }
-function requireHarvestPayload(payload, webHost) {
+// Runs on both domains. Revalidate after waits and between virtualized
+// frames, before changing filters or returning a batch.
+function matchesSearch(location, webHost, query) {
+    if (location.origin !== 'https://' + webHost) return false;
+    const ai = location.pathname === '/search_result_ai';
+    if (!ai && location.pathname !== '/search_result') return false;
+    const values = new URLSearchParams(location.search).getAll('keyword');
+    if (values.length !== 1) return false;
+    if (values[0] === query) return true;
+    // The AI search route can encode the keyword twice.
+    try { return ai && decodeURIComponent(values[0]) === query; } catch { return false; }
+}
+
+function searchResult(payload) {
     const result = unwrapEvaluateResult(payload);
+    if (result?.status === 'changed') {
+        throw new CliError('target_navigated', 'The active search page or query changed.', 'Check the current tab before retrying.');
+    }
+    return result;
+}
+
+function requireHarvestPayload(payload, webHost) {
+    const result = searchResult(payload);
     const diag = result?.diag;
     if (!result || typeof result !== 'object' || Array.isArray(result) || !Array.isArray(result.rows) ||
         !diag || typeof diag !== 'object' || Array.isArray(diag) ||
@@ -431,8 +454,9 @@ function resolveSearchFilters(kwargs, filters = SEARCH_FILTERS) {
 
 // In-page helpers shared by the in-site search script and the direct-URL
 // landing check: visibility filter, and login / risk-control wall detection.
-function buildSearchEntryHelpersJs({ includeLoginModal = false } = {}) {
+function buildSearchEntryHelpersJs({ includeLoginModal = false, webHost = XHS_SEARCH_SITE.webHost } = {}) {
     return `
+        const currentResults = () => (${matchesSearch.toString()})(location, ${JSON.stringify(webHost)}, query);
         const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
         const visible = (element) => {
           if (!element || element.closest('[aria-hidden="true"], [hidden], [inert]')) return false;
@@ -468,12 +492,7 @@ const AWAIT_SEARCH_RESULTS_JS = `
           const wall = blocked();
           if (wall) return wall;
           const searchRendered = document.querySelector('.search-layout__top > .filter, .filter.ai-chat-filter, section.note-item, section:has(a[href*="/search_result/"])');
-          const keyword = new URLSearchParams(location.search).get('keyword');
-          // The AI route percent-encodes the keyword twice, so one decode is still encoded.
-          let decodedKeyword = keyword;
-          try { decodedKeyword = keyword === null ? null : decodeURIComponent(keyword); } catch { decodedKeyword = keyword; }
-          const resultPath = location.pathname === '/search_result' || location.pathname === '/search_result_ai';
-          if (resultPath && (keyword === query || decodedKeyword === query) &&
+          if (currentResults() &&
               (searchRendered || document.querySelector('.search-empty-wrapper'))) {
             return { status: 'ok', detail: location.pathname };
           }
@@ -549,10 +568,11 @@ function buildDirectSearchUrl(query, webHost = XHS_SEARCH_SITE.webHost) {
     return `${base}?keyword=${encodeURIComponent(query)}&source=web_search_result_notes`;
 }
 
-function buildApplySearchFiltersJs(requestedFilters) {
+function buildApplySearchFiltersJs(requestedFilters, webHost, query) {
     return `
       (async () => {
         const requestedFilters = ${JSON.stringify(requestedFilters)};
+        const current = () => (${matchesSearch.toString()})(window.location, ${JSON.stringify(webHost)}, ${JSON.stringify(query)});
         const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
         const text = (element) => (element?.textContent || '').replace(/\\s+/g, '').trim();
         const visible = (element) => {
@@ -580,6 +600,7 @@ function buildApplySearchFiltersJs(requestedFilters) {
           let clicked = false;
           for (let attempt = 0; attempt < 16; attempt++) {
             if (authBlocked()) return { status: 'auth', detail: 'login_wall' };
+            if (!current()) return { status: 'changed' };
             const currentPanels = panels();
             if (currentPanels.length === 1) return { status: 'ok', panel: currentPanels[0] };
             if (currentPanels.length > 1) return { status: 'layout', detail: 'ambiguous_filter_panel' };
@@ -648,6 +669,7 @@ function buildApplySearchFiltersJs(requestedFilters) {
           }
 
           const clickedAt = Date.now();
+          if (!current()) return { status: 'changed' };
           found.option.click();
           // The AI layout can dismiss the panel on selection. Reopen it
           // once to read back state, without ever replaying the chip click.
@@ -655,6 +677,7 @@ function buildApplySearchFiltersJs(requestedFilters) {
           let becameActive = false;
           while (Date.now() - clickedAt < 2500) {
             if (authBlocked()) return { status: 'auth', detail: 'login_wall' };
+            if (!current()) return { status: 'changed' };
             if (locationBlocked()) return { status: 'location', detail: 'geolocation_denied' };
             const currentPanels = panels();
             if (currentPanels.length > 1) return { status: 'layout', detail: 'ambiguous_filter_panel' };
@@ -715,7 +738,7 @@ function buildApplySearchFiltersJs(requestedFilters) {
 }
 
 function requireFilterApplication(payload, { site, displayName, webHost }) {
-    const result = unwrapEvaluateResult(payload);
+    const result = searchResult(payload);
     if (!result || typeof result !== 'object' || Array.isArray(result) || typeof result.status !== 'string') {
         throw new CommandExecutionError(`Unexpected ${displayName} search filter result shape.`);
     }
@@ -943,6 +966,7 @@ export function buildScrollHarvestJs(webHost, targetCount, options = {}) {
         const configuredStep = ${step};
         const webHost = ${JSON.stringify(webHost)};
         const query = ${JSON.stringify(options.query ?? null)};
+        const current = () => query === null || (${matchesSearch.toString()})(window.location, webHost, query);
         const noteUrlInfo = ${noteUrlInfo.toString()};
         const mergeHarvestedRow = ${mergeHarvestedRow.toString()};
         ${SEARCH_CARD_HELPERS_JS}
@@ -1030,6 +1054,7 @@ export function buildScrollHarvestJs(webHost, targetCount, options = {}) {
             metrics = readScrollMetrics();
             break;
           }
+          if (!current()) return { status: 'changed' };
           const currentRows = extractSearchRows(webHost);
           cardCount = currentRows.length;
           let dataChanged = false;
@@ -1098,6 +1123,7 @@ export function buildScrollHarvestJs(webHost, targetCount, options = {}) {
           if (recovered) stopReason = recovered;
           securityBlock = recovered === 'security_block';
         }
+        if (!securityBlock && stopReason !== 'auth' && !current()) return { status: 'changed' };
         // The page already has named counts. Enrich only rendered/recovered
         // IDs for the current query, never reorder rows or install an interceptor.
         if (webHost === 'www.xiaohongshu.com' && query !== null && !securityBlock) {
@@ -1150,10 +1176,10 @@ async function collectSearchHarvest(page, query, limit, requestedFilters, siteCo
         throw new CommandExecutionError(`Unexpected ${displayName} search wait payload shape.`);
     }
     if (requestedFilters.length > 0) {
-        requireFilterApplication(await (page.evaluateOnce ?? page.evaluate).call(page, buildApplySearchFiltersJs(requestedFilters)), siteConfig);
+        requireFilterApplication(await evaluateOnce(page, buildApplySearchFiltersJs(requestedFilters, webHost, query)), siteConfig);
     }
     const harvestOptions = { ...harvestOptionsForLimit(limit), query };
-    const harvest = requireHarvestPayload(await page.evaluate(buildScrollHarvestJs(webHost, limit, harvestOptions)), webHost);
+    const harvest = requireHarvestPayload(await evaluateOnce(page, buildScrollHarvestJs(webHost, limit, harvestOptions)), webHost);
     if (harvest.diag.stopReason === 'auth') {
         throw new AuthRequiredError(webHost, `${displayName} search results are blocked behind a login wall`);
     }
@@ -1192,9 +1218,9 @@ function requireSearchEntry(payload, stage, siteConfig = XHS_SEARCH_SITE) {
 async function openSearchResults(page, query, siteConfig = XHS_SEARCH_SITE) {
     const { displayName, webHost, includeLoginModal } = siteConfig;
     const exploreUrl = webHost === XHS_SEARCH_SITE.webHost ? EXPLORE_URL : `https://${webHost}/explore`;
-    const entryOpts = { includeLoginModal };
+    const entryOpts = { includeLoginModal, webHost };
     await page.goto(exploreUrl);
-    const result = requireSearchEntry(await (page.evaluateOnce ?? page.evaluate).call(page, buildInSiteSearchJs(query, entryOpts)), 'in-site search', siteConfig);
+    const result = requireSearchEntry(await evaluateOnce(page, buildInSiteSearchJs(query, entryOpts)), 'in-site search', siteConfig);
     if (result.status === 'ok') return;
     if (result.status !== 'layout') {
         throw new CommandExecutionError(`${displayName} in-site search failed: ${result.detail || 'unknown'}`);
@@ -1208,7 +1234,7 @@ async function openSearchResults(page, query, siteConfig = XHS_SEARCH_SITE) {
     );
 }
 
-async function replaceCollapsedTab(page, url, siteConfig = XHS_SEARCH_SITE) {
+async function replaceCollapsedTab(page, siteConfig = XHS_SEARCH_SITE) {
     const { displayName } = siteConfig;
     if (typeof page.getActivePage !== 'function' || typeof page.newTab !== 'function' ||
         typeof page.setActivePage !== 'function' || typeof page.selectTab !== 'function' ||
@@ -1222,46 +1248,28 @@ async function replaceCollapsedTab(page, url, siteConfig = XHS_SEARCH_SITE) {
     if (!previousPage) {
         throw new CommandExecutionError(`${displayName} search cannot identify the collapsed browser target for safe replacement.`);
     }
-    let freshPage;
-    try {
-        freshPage = await page.newTab(url);
-        if (!freshPage) {
-            throw new Error('newTab returned no page identity');
-        }
-        page.setActivePage(freshPage);
-        await page.closeTab(previousPage);
+    // openSearchResults owns the only navigation. A repeated identity must
+    // never authorize closing the existing tab.
+    const freshPage = await page.newTab();
+    if (!freshPage || freshPage === previousPage) {
+        throw new CommandExecutionError(`${displayName} search could not identify a new tab.`, 'Check the browser tab list.');
     }
-    catch (error) {
-        const cleanupErrors = [];
-        if (freshPage) {
-            let restoredPrevious = false;
-            try {
-                await page.selectTab(previousPage);
-                restoredPrevious = true;
-            }
-            catch (cleanupError) {
-                cleanupErrors.push(cleanupError?.message ?? String(cleanupError));
-            }
-            if (restoredPrevious) {
-                try {
-                    await page.closeTab(freshPage);
-                }
-                catch (cleanupError) {
-                    cleanupErrors.push(cleanupError?.message ?? String(cleanupError));
-                }
-            }
-            else {
-                // If the old target disappeared despite the original error,
-                // keep the fresh preferred target bound for --keep-tab.
-                page.setActivePage(freshPage);
-            }
+    let stage = 'select the new tab';
+    try {
+        page.setActivePage(freshPage);
+        stage = 'close the previous tab';
+        await page.closeTab(previousPage);
+    } catch (error) {
+        if (pageLifetimeCode(error)) throw error;
+        // Only retire the new page if the previous page was restored.
+        try {
+            await page.selectTab(previousPage);
+            await page.closeTab(freshPage);
+        } catch (cleanupError) {
+            if (pageLifetimeCode(cleanupError)) throw cleanupError;
+            throw new CommandExecutionError(`${displayName} search could not ${stage} or restore its tabs.`, 'Check the browser tab list.');
         }
-        const cleanupContext = cleanupErrors.length > 0
-            ? ` Cleanup also failed: ${cleanupErrors.join('; ')}.`
-            : '';
-        throw new CommandExecutionError(
-            `Failed to replace collapsed ${displayName} search tab: ${error?.message ?? String(error)}.${cleanupContext}`,
-        );
+        throw new CommandExecutionError(`${displayName} search could not ${stage}.`, 'The previous tab was restored.');
     }
 }
 
@@ -1274,16 +1282,17 @@ export async function runSearch(page, kwargs, siteConfig = XHS_SEARCH_SITE) {
         includeLoginModal = false,
     } = siteConfig;
     const resolvedSite = { site, displayName, webHost, includeLoginModal };
-    const exploreUrl = webHost === XHS_SEARCH_SITE.webHost ? EXPLORE_URL : `https://${webHost}/explore`;
+    const query = String(kwargs.query ?? '').trim();
+    if (!query) throw new ArgumentError(`${displayName} search requires a non-empty query.`);
     try {
         const limit = parseLimit(kwargs.limit);
         const requestedFilters = resolveSearchFilters(kwargs, filters);
-        await openSearchResults(page, kwargs.query, resolvedSite);
-        let harvest = await collectSearchHarvest(page, kwargs.query, limit, requestedFilters, resolvedSite);
+        await openSearchResults(page, query, resolvedSite);
+        let harvest = await collectSearchHarvest(page, query, limit, requestedFilters, resolvedSite);
         if (needsFreshTab(harvest, limit)) {
-            await replaceCollapsedTab(page, exploreUrl, resolvedSite);
-            await openSearchResults(page, kwargs.query, resolvedSite);
-            harvest = await collectSearchHarvest(page, kwargs.query, limit, requestedFilters, resolvedSite);
+            await replaceCollapsedTab(page, resolvedSite);
+            await openSearchResults(page, query, resolvedSite);
+            harvest = await collectSearchHarvest(page, query, limit, requestedFilters, resolvedSite);
             if (needsFreshTab(harvest, limit)) {
                 throw new CommandExecutionError(
                     `${displayName} search masonry remained collapsed after one fresh-tab recovery.`,
@@ -1310,7 +1319,7 @@ export async function runSearch(page, kwargs, siteConfig = XHS_SEARCH_SITE) {
     catch (err) {
         if (err instanceof CliError)
             throw err;
-        throw new CommandExecutionError(`${displayName} search failed: ${err?.message ?? String(err)}`);
+        throw pageReadError(err, `${displayName} search failed.`, 'Check the active search page and browser connection.');
     }
 }
 

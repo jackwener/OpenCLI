@@ -105,10 +105,10 @@ When `--details` is set, each row additionally has:
 | Column | Type | Notes |
 |--------|------|-------|
 | `description` | string \| null | Full "About the job" body. `null` if upstream had nothing or fetch failed (see `detail_error`). |
-| `apply_url` | string \| null | First `apply`-labelled link on the page. `null` if upstream had nothing or fetch failed. |
-| `detail_error` | string \| null | `null` on success. Otherwise short reason: `'no url'` (row had no jobId), `'fetch failed: <message>'` (navigation/parse threw), or `'missing description'` (page loaded but body was empty). |
+| `apply_url` | string \| null | Apply link for the selected job, excluding sidebars and navigation. `null` if upstream had nothing or fetch failed. |
+| `detail_error` | string \| null | `null` on success. Otherwise short reason: `'no url'` (row had no jobId), `'fetch failed: job unavailable'` (navigation/parse threw), or `'missing description'` (page loaded but body was empty). |
 
-Previously the adapter returned `description: '', apply_url: ''` for both the missing-url path and the silent-catch path — callers couldn't tell upstream gaps apart from fetch failures. The current shape preserves backward compatibility on success and surfaces failures with `null` + a typed reason on `detail_error`. Per-row failures still don't abort the batch.
+An unavailable posting leaves a per-row reason. A browser interruption or sign-in requirement stops the batch. Applicant counts and dates come from the selected job's summary.
 
 `--limit` must be between 1 and 100, and `--start` must be a non-negative integer. LinkedIn login/auth walls abort with `AuthRequiredError` instead of being folded into `detail_error`.
 
