@@ -8,7 +8,7 @@
 |---------|-------------|
 | `opencli instagram profile` | Read the requested profile. Missing counts stay null. |
 | `opencli instagram search` | Search accounts using the web search box |
-| `opencli instagram user` | Get recent posts from a user |
+| `opencli instagram user` | Read up to five pages in profile grid order, including pinned posts. Use `url` with `instagram download`. |
 | `opencli instagram explore` | Discover trending posts |
 | `opencli instagram followers` | List user's followers |
 | `opencli instagram following` | List user's following |
@@ -16,7 +16,7 @@
 | `opencli instagram collection-create` | Create a new saved-posts collection |
 | `opencli instagram collection-delete` | Delete a saved-posts collection by name or id |
 
-Profile and search use the Instagram web page. If Instagram asks for login or verification, complete it in your browser. A rate limit stops the read. A failed web request does not establish that the username is missing.
+Profile, user and search use the Instagram web page. If Instagram asks for login or verification, complete it in your browser. A rate limit stops the read. A failed web request does not establish that the username is missing. Grid rows include the media `id` and the post `url` when available. Hidden counts stay null. A stalled grid or page cap raises an error if the requested limit is still unmet.
 
 ## Usage Examples
 

@@ -25,14 +25,16 @@ async function observeQuery({ operation, username, query, limit, timeoutMs }, re
             return url.origin === origin && /^\/(?:api\/graphql|graphql\/query)\/?$/.test(url.pathname);
         } catch { return false; }
     };
+    const names = new Set(Array.isArray(operation) ? operation : [operation]);
     const request = (body) => {
         try {
             const form = typeof body === 'string' ? new URLSearchParams(body) : body;
-            if (form?.get('fb_api_req_friendly_name') !== operation) return null;
+            const name = form?.get('fb_api_req_friendly_name');
+            if (!names.has(name)) return null;
             const vars = JSON.parse(form.get('variables') || '{}');
             if (!username) return vars.data?.query === query ? {} : null;
             const handle = vars.username ?? vars.data?.username;
-            if (handle == null && operation === 'PolarisProfilePageContentQuery') return {};
+            if (handle == null && name === 'PolarisProfilePageContentQuery') return {};
             if (typeof handle === 'string' && handle.toLowerCase() === username.toLowerCase()) {
                 return { username, after: vars.after ?? null };
             }
@@ -135,6 +137,7 @@ export async function readInstagramWeb(page, options, read) {
         case 'timeout': throw new TimeoutError('Instagram page response', settings.timeoutMs / 1000, hint);
         case 'route': throw new CommandExecutionError('Instagram did not open the requested page.', hint);
         case 'graphql': throw new CommandExecutionError('Instagram GraphQL query failed.', hint);
+        case 'incomplete': throw new CommandExecutionError('The Instagram grid stopped advancing or reached five pages.', 'Retry with a smaller --limit.');
         case 'malformed': throw new CommandExecutionError('Instagram returned a malformed response.', hint);
     }
     throw new CommandExecutionError('Could not verify the requested Instagram data.', hint);

@@ -17837,10 +17837,10 @@
   {
     "site": "instagram",
     "name": "user",
-    "description": "Get recent posts from an Instagram user",
+    "description": "Get visible posts in Instagram profile grid order",
     "access": "read",
     "domain": "www.instagram.com",
-    "strategy": "cookie",
+    "strategy": "intercept",
     "browser": true,
     "args": [
       {
@@ -17855,7 +17855,7 @@
         "type": "int",
         "default": 12,
         "required": false,
-        "help": "Number of posts"
+        "help": "Maximum number of posts, across up to five grid pages"
       }
     ],
     "columns": [
@@ -17864,7 +17864,9 @@
       "likes",
       "comments",
       "type",
-      "date"
+      "date",
+      "id",
+      "url"
     ],
     "type": "js",
     "modulePath": "instagram/user.js",
