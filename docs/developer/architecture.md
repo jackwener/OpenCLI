@@ -81,7 +81,7 @@ target. A new find allocates distinct references and a stale action asks for a r
 ### Adapter and Extension Surfaces
 
 - `clis/` — built-in site adapters
-- `src/plugin.ts` / `src/plugin-manifest.ts` / `src/plugin-scaffold.ts` — plugin install, metadata, scaffold
+- `src/plugin.ts` / `src/plugin-manifest.ts` / `src/plugin-scaffold.ts` — plugin install, metadata and ESM scaffolding. The host links its own registry. Only TypeScript commands missing a JavaScript sibling need the optional compiler.
 
 ## Command Sources
 
