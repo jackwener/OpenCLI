@@ -40,11 +40,15 @@ opencli CLI
 - `src/registry-api.ts` — adapter-facing registration helpers
 - `src/adapter-loader.ts` — resolves manifest entries for CLI, direct execution and auth before validation or browser dispatch. A local user module registers into a private map per file revision. Failed imports leave the catalog untouched. The canonical name, access and browser mode must agree with the manifest.
 - `src/execution.ts` — argument validation and command execution
-- `src/commanderAdapter.ts` — bridges registry metadata into Commander subcommands
-- `src/output.ts` — `table`, `json`, `yaml`, `md`, `csv` formatting
+- `src/commanderAdapter.ts` — bridges registry metadata into Commander subcommands. The registry validates named argument aliases once. Help, Commander and leading-dash positional handling share the registered definitions for built-ins, overrides and plugins.
+- `src/output.ts` — `table`, `plain`, `json`, `jsonl`, `yaml`, `md` and `csv` formatting. Explicit `jsonl` emits one value per result line with no success envelope. An empty list or absent result emits zero lines. Errors retain the standard JSON envelope and nonzero exit status.
 - `src/serialization.ts` — registry and manifest serialization helpers
 
 ### Browser and Runtime
+
+`IPage.wait` accepts seconds. Use a selector or text to define the condition
+bounded by `timeout`. For example, `page.wait({ selector, timeout: 15 })`
+waits up to 15 seconds. Navigation `settleMs` uses milliseconds.
 
 - `src/runtime.ts` — shared command runtime and target resolution
 - `src/daemon.ts` — lifecycle and bridge behavior for the local daemon
@@ -58,11 +62,14 @@ Browser Bridge and direct CDP evaluate the same rendered-text helper for
 `browser get text --raw` explicitly requests DOM `textContent`, which may include
 sensitive data in scripts and hidden nodes. Rendered text can still contain
 personal information visible on the page. Default previews omit hidden field values
-and mask or omit passwords. A fresh annotated DOM snapshot replaces its previous
-references, and interactive tables follow the same walk as other controls.
-Snapshots, CSS find, semantic find and action resolution share a DOM fingerprint
-that stays independent of the preview. Copied annotations cannot identify a unique
-target. A new find allocates distinct references and a stale action asks for a refresh.
+and mask or omit passwords. Each fresh DOM snapshot replaces the page's reference
+table. Snapshot and find bind numbers to weak element references and fingerprints
+without adding attributes to page controls. Forms, scroll, semantic waits and
+screenshot labels use the same bindings. Only the temporary screenshot overlay
+writes labels. Older DOM annotations must be unique and cannot reclaim a detached
+binding. Actions can recover a unique matching replacement by ID, test ID or
+accessible label. Otherwise they report a stale reference. Interactive tables
+follow the same walk as other controls.
 
 ### Pipeline Engine
 
@@ -81,7 +88,7 @@ target. A new find allocates distinct references and a stale action asks for a r
 ### Adapter and Extension Surfaces
 
 - `clis/` — built-in site adapters
-- `src/plugin.ts` / `src/plugin-manifest.ts` / `src/plugin-scaffold.ts` — plugin install, metadata, scaffold
+- `src/plugin.ts` / `src/plugin-manifest.ts` / `src/plugin-scaffold.ts` — plugin install, metadata and ESM scaffolding. The host links its own registry. Only TypeScript commands missing a JavaScript sibling need the optional compiler.
 
 ## Command Sources
 
@@ -94,6 +101,13 @@ OpenCLI merges commands from multiple places into one registry:
 | Plugins | `~/.opencli/plugins/` | community-contributed commands |
 
 The user sees one unified command tree through `opencli list`.
+`OPENCLI_CONFIG_DIR` selects the config root (default `~/.opencli`).
+`config.json` can omit all built-in adapters (`disableBuiltins`) or named
+sites (`disabledSites`). Filtering happens on the built-in source before
+registration or filesystem import. User and plugin sources remain eligible.
+Completion uses the same exclusions and falls back to discovery when local
+sources lack a manifest. The maintainer convention audit always sees the
+entire built-in catalog.
 
 ## Connectivity Modes
 
@@ -114,6 +128,8 @@ This path is used for:
 - browser automation primitives
 - interactive browser verification
 
+The command executor owns one-shot page cleanup across both pre-navigation and adapter execution. It releases the page once after a settled outcome. Persistent sessions, `--keep-tab`, busy sessions, pending dialogs, interrupted navigation and in-flight work retain their page. Closing the transport only drops its local reference.
+
 After a confirmed navigation, `Page.goto` marks only its internal idempotent
 setup with `navigationSettle`. The bridge can repeat that setup once on
 `detached_mid_command`. It checks the live debugger target, lease, URL,
@@ -122,13 +138,29 @@ the optional flag unchanged. Older bridges ignore it and return the original
 failure. Navigation, user scripts and write operations keep their existing
 retry policies.
 
+A discarded or unloaded target returns `tab_discarded` before attachment.
+The bridge leaves Chrome's discard policy alone and never reloads a sleeping
+page on attach. Restricted targets return `attach_restricted`. Both conditions
+preserve the page for inspection and require an explicit next action.
+
 The extension observes native JavaScript dialogs per debugger attachment. A known dialog blocks new page input and evaluation with `javascript_dialog_open`. A dialog that interrupts a dispatched command returns `command_result_unknown`, so the caller must check the page before retrying. Explicit dialog commands stay available. The bridge never accepts a dialog on its own.
 
 Interactive grouping is optional. The profile preference `opencli_browser_tab_groups_enabled` defaults to true. An active owned lease or a verified idle marker anchors an ungrouped window. The browser-session group ledger or a verified idle marker establishes group ownership. An owned tab dragged into another group cannot authorize renaming or adopting it. Recovery restores leases without regrouping individual pages. First and additional tabs share a serialized lease acquisition path. A window or group can place a new tab. Only a newly created window's initial tab or a verified, unreserved idle marker may be reused by a new lease. Marker consumption rechecks the live URL, window membership and group placement after focus. Cleanup leaves shared, moved and navigating pages untouched. Failure to park a tab never authorizes deletion.
 
+`browser open --fresh` requests `tabs/new-fresh` and pins capture and navigation
+to the returned page. A stale fresh target never falls back to another tab.
+Older bridges reject the distinct operation before creation. A new window's
+first blank tab qualifies. A recovered idle marker can place a fresh tab,
+but can only be retired after checking both tabs again.
+
 Browser Bridge creates new owned background windows minimized on macOS. Chromium ignores minimization when `focused: false` is present, so that creation path omits focus and bounds. Reused containers and user-bound windows keep their state on background requests.
 
 Browser commands use one absolute deadline across queueing and attachment.
+The bridge bounds Chrome window creation, tab creation and navigation calls
+to 30 seconds or the remaining command budget, whichever is shorter. A late
+Chrome reply cannot resume a lease acquisition. `chrome_call_timeout` means
+the operation might have taken effect. Keep the page for inspection and
+report `outcome: unknown` without replaying the command.
 Only typed pre-dispatch failures authorize a new transport attempt. Page exceptions
 carry `evaluation_failed` even if the message resembles a debugger error. Pipeline
 step retries apply only to `wait` and `snapshot`. Scripts, store actions and
@@ -159,8 +191,10 @@ OpenCLI currently uses these access strategies:
 |---|---|
 | `public` | direct fetch with no login |
 | `cookie` | reuse browser session cookies |
-| `intercept` | capture the app's own network responses |
+| `intercept` | observe app responses after a same-document action |
 | `ui` | DOM / accessibility driven interaction |
+
+`installInterceptor` belongs to one document. The pipeline `intercept` step waits for a new match there, optionally after `click:`, `scroll` or `evaluate:`. A full navigation replaces the document, so `navigate:` is rejected before the action. For initial content, navigate first and read the rendered result. Missing responses raise `EMPTY_RESULT` and never return the previous step's data.
 
 The key distinction is operational:
 

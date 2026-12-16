@@ -21,6 +21,7 @@ Rednote is the international mirror of Xiaohongshu. Logged-in users outside main
 ```bash
 # Search for notes
 opencli rednote search travel --limit 10
+opencli rednote search travel --sort latest
 
 # Read a note's full content (pass URL from search results to preserve xsec_token)
 opencli rednote note "https://www.rednote.com/search_result/<id>?xsec_token=..."
@@ -63,3 +64,7 @@ The rednote command files are thin shims that import the DOM-extraction IIFEs an
 | Search login gate | Inline `登录后查看搜索结果` text | Full-screen login modal (plus the inline text as a fallback) |
 
 `rednote feed` reuses xiaohongshu's `runFeed` directly (it just pins the host to `www.rednote.com`): both sites hydrate a Pinia `feed` store whose entries are camelCase (`noteCard.displayTitle`, `interactInfo.likedCount`) and carry a top-level `xsecToken`, so a single `func`-mode store read serves both. `rednote notifications` stays rednote-specific because `notification.notificationMap[<type>].messageList` is filled by the in-page `getNotification()` action without firing a network request a tap could match. Creator-center commands (`publish`, `creator-*`) have no rednote counterpart and stay xiaohongshu-only.
+
+## Search order
+
+`--sort latest` requests the newest notes. `--sort popular` selects the site's comprehensive order, which can include other ranking signals besides likes. Omit `--sort` to keep the order shown on the page. An explicit sort fails if the page does not expose the control or confirm the chosen option.

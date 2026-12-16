@@ -26,6 +26,7 @@ export interface SnapshotOptions {
   source?: 'dom' | 'ax';
 }
 
+/** All durations for IPage.wait are in seconds. A timeout needs a selector or text. */
 export interface WaitOptions {
   text?: string;
   selector?: string;   // wait until document.querySelector(selector) matches
@@ -70,7 +71,7 @@ export interface FetchJsonOptions {
 export type BrowserEvaluateFunction<Args extends unknown[] = unknown[], Result = unknown> = (...args: Args) => Result | Promise<Result>;
 
 export interface IPage {
-  goto(url: string, options?: { waitUntil?: 'load' | 'none'; settleMs?: number }): Promise<void>;
+  goto(url: string, options?: { waitUntil?: 'load' | 'none'; settleMs?: number; allowStaleRetry?: boolean }): Promise<void>;
   evaluate<T = any>(js: string): Promise<T>;
   evaluate<Args extends unknown[], T>(fn: BrowserEvaluateFunction<Args, T>, ...args: Args): Promise<Awaited<T>>;
   /** Execute a write without replaying page code after navigation; throws on an unknown outcome. */
@@ -125,12 +126,13 @@ export interface IPage {
   waitForDownload?(pattern?: string, timeoutMs?: number): Promise<BrowserDownloadWaitResult>;
   tabs(): Promise<any>;
   closeTab?(target?: number | string): Promise<void>;
-  newTab?(url?: string): Promise<string | undefined>;
+  newTab?(url?: string, options?: { fresh?: boolean }): Promise<string | undefined>;
   selectTab(target: number | string): Promise<void>;
   networkRequests(includeStatic?: boolean): Promise<any>;
   consoleMessages(level?: string): Promise<any>;
   scroll(direction?: string, amount?: number): Promise<void>;
   autoScroll(options?: { times?: number; delayMs?: number }): Promise<void>;
+  /** Observe future requests in the current document only. Navigation replaces the hook. */
   installInterceptor(pattern: string): Promise<void>;
   getInterceptedRequests(): Promise<any[]>;
   waitForCapture(timeout?: number): Promise<void>;

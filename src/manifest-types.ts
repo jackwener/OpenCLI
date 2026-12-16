@@ -6,6 +6,7 @@
  * runtime code needs from build-manifest is the `ManifestEntry` type,
  * and that lives here.
  */
+import type { OutputFormat } from './output-format.js';
 
 export interface ManifestEntry {
   site: string;
@@ -19,6 +20,8 @@ export interface ManifestEntry {
   browser: boolean;
   args: Array<{
     name: string;
+    /** Single-letter short alias for a named option (e.g. 'l' → -l); see registry Arg.short. */
+    short?: string;
     type?: string;
     default?: unknown;
     required?: boolean;
@@ -29,7 +32,7 @@ export interface ManifestEntry {
   }>;
   columns?: string[];
   pipeline?: Record<string, unknown>[];
-  defaultFormat?: 'table' | 'plain' | 'json' | 'yaml' | 'yml' | 'md' | 'markdown' | 'csv';
+  defaultFormat?: OutputFormat;
   type: 'js';
   /** Relative path from clis/ dir, e.g. 'bilibili/search.js' */
   modulePath?: string;

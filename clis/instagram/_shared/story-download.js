@@ -4,13 +4,22 @@ export async function readInstagramStoriesInPage({ username, storyId, canonicalU
     const failure = (error, errorCode = 'COMMAND_EXEC') => ({ ok: false, errorCode, error });
     const auth = () => failure('Log in to Instagram and complete any verification prompts', 'AUTH_REQUIRED');
 
+    const origin = 'https://www.instagram.com';
+    if (window.location.origin !== origin) return failure('Instagram did not open the requested site');
+    const login = url => /^\/(?:accounts\/login|challenge|checkpoint)(?:\/|$)/.test(url.pathname);
+    if (login(window.location)) return auth();
     let html;
     try {
         const response = await fetch(canonicalUrl, { credentials: 'same-origin' });
-        if (response.status === 401 || response.status === 403 ||
-            /^https:\/\/www\.instagram\.com\/(?:accounts\/login|challenge|checkpoint)\//.test(response.url)) return auth();
+        const landed = new URL(response.url);
+        if (landed.origin !== origin) return failure('Instagram redirected to another site');
+        if (response.status === 401 || response.status === 403 || login(landed)) return auth();
         if (response.status === 429) return failure('Instagram rate limit triggered', 'RATE_LIMITED');
         if (!response.ok) return failure('Instagram story request failed: HTTP ' + response.status);
+        const path = landed.pathname.toLowerCase();
+        if (path !== new URL(canonicalUrl).pathname && path !== '/stories/' + username + '/') {
+            return failure('Instagram did not return the requested story page');
+        }
         html = await response.text();
     } catch {
         return failure('Instagram story request failed');
@@ -20,7 +29,6 @@ export async function readInstagramStoriesInPage({ username, storyId, canonicalU
     // its direct and connection results, never arbitrary nested "items".
     const field = 'xdt_api__v1__feed__reels_media';
     const connection = field + '__connection';
-    const ownerIds = new Set();
     let reels;
     let queryFailed = false;
     function collect(data) {
@@ -34,15 +42,12 @@ export async function readInstagramStoriesInPage({ username, storyId, canonicalU
         }
     }
     for (const [, body] of html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi)) {
-        if (!body.includes(field) && !body.includes('"user_id"')) continue;
+        if (!body.includes(field)) continue;
         try {
             JSON.parse(body, (key, value, context) => {
                 // Instagram can encode 64-bit media IDs as JSON numbers.
-                if ((key === 'pk' || key === 'id' || key === 'user_id') && typeof value === 'number') {
+                if ((key === 'pk' || key === 'id') && typeof value === 'number') {
                     return context?.source ?? (Number.isSafeInteger(value) ? String(value) : null);
-                }
-                if (key === 'props' && value?.user_id && 'preload' in value) {
-                    ownerIds.add(value.user_id);
                 }
                 if (value?.data?.[field] !== undefined || value?.data?.[connection] !== undefined) {
                     if (value.errors?.length) queryFailed = true;
@@ -56,42 +61,24 @@ export async function readInstagramStoriesInPage({ username, storyId, canonicalU
     }
     if (queryFailed && !reels?.length) return failure('Instagram returned an error while loading stories');
 
-    // Some routes only preload the owner ID. Use the web client's current
-    // Relay operation and session, since persisted query IDs rotate.
-    if (!reels && ownerIds.size === 1) {
-        const [ownerId] = ownerIds;
-        if (typeof ownerId !== 'string' || !/^\d+$/.test(ownerId)) return failure('Invalid Instagram story owner ID');
-        try {
-            const query = window.require('PolarisStoriesV3ReelPageStandaloneQuery.graphql');
-            const environment = window.require('PolarisRelayEnvironment');
-            const { createOperationDescriptor } = window.require('relay-runtime');
-            const operation = createOperationDescriptor(query, {
-                reel_ids_arr: [ownerId], media_id: storyId ?? null, is_highlight: false,
-            });
-            const result = await environment.execute({ operation }).toPromise();
-            if (result?.errors?.length) return failure('Instagram returned an error while loading stories');
-            collect(result?.data);
-        } catch (error) {
-            const message = String(error?.message || '');
-            if (/login_required|challenge_required|checkpoint_required|\b(401|403)\b/i.test(message)) return auth();
-            if (/rate.limit|wait a few minutes|\b429\b/i.test(message)) return failure('Instagram rate limit triggered', 'RATE_LIMITED');
-            return failure('Instagram could not load the story query');
-        }
-    }
-    if (!reels) return failure('Instagram did not return recognizable story metadata');
+    if (!reels) return failure('The story page did not include visible media metadata');
     const empty = () => failure(storyId ? 'The requested story is unavailable' : 'No visible stories for ' + username, 'EMPTY_RESULT');
     if (!reels.length) return empty();
-    const reel = reels.find(entry => String(entry?.user?.username ?? '').toLowerCase() === username);
-    if (!reel) return failure('Instagram did not return stories for the requested account');
+    const matching = reels.filter(entry => String(entry?.user?.username ?? '').toLowerCase() === username);
+    if (matching.length !== 1) return failure('Could not identify a unique story collection for this account');
+    const [reel] = matching;
     if (!Array.isArray(reel.items)) return failure('Instagram returned malformed story items');
 
     const items = [];
+    const ids = new Set();
     for (const node of reel.items) {
-        // Relay may already have rounded a numeric pk. The composite id keeps the exact digits.
-        let id = node?.pk;
-        if (typeof id !== 'string' && typeof node?.id === 'string') id = node.id.split('_')[0];
-        if (Number.isSafeInteger(id)) id = String(id);
+        const composite = typeof node?.id === 'string' ? /^([1-9]\d*)(?:_(\d+))?$/.exec(node.id) : null;
+        const id = node?.pk ?? composite?.[1];
+        if (node?.pk && composite && node.pk !== composite[1]) return failure('Instagram returned conflicting story IDs');
         if (storyId && id !== storyId) continue;
+        if (typeof id !== 'string' || !/^[1-9]\d{0,18}$/.test(id) || ids.has(id)) return failure('Invalid or duplicate story ID');
+        ids.add(id);
+        if (composite?.[2] && reel.user.pk && composite[2] !== String(reel.user.pk)) return failure('Story owner mismatch');
         if ((node?.user?.username && String(node.user.username).toLowerCase() !== username) ||
             (node?.user?.pk && reel.user.pk && String(node.user.pk) !== String(reel.user.pk))) {
             return failure('Instagram returned a story from a different account');
@@ -99,7 +86,6 @@ export async function readInstagramStoriesInPage({ username, storyId, canonicalU
         const picked = pickMedia(node, items.length);
         if (!picked.ok) return failure(picked.error);
         items.push({ ...picked.item, storyId: id });
-        if (storyId) break;
     }
     return items.length ? { ok: true, items } : empty();
 }

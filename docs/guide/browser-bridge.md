@@ -43,6 +43,8 @@ opencli browser --session baidu get title
 opencli browser --session baidu tab close <targetId>
 ```
 
+Use `open <url> --fresh` for a new tab and a new document. It skips the saved selection for this command. It cannot be combined with `--tab` or used in a session bound to a user tab. The tab still shares the Chrome profile. Use the returned `page` to target it.
+
 Key rules:
 
 - `opencli browser --session <session> open <url>` and `opencli browser --session <session> tab new [url]` return a `targetId`.
@@ -73,6 +75,10 @@ Use `opencli browser --session <session> bind` when you want to attach OpenCLI t
 Interactive browser sessions use the `OpenCLI Browser` group by default. Turn off **Group browser tabs** in the extension popup to skip future grouping in this profile. Existing groups stay intact. Adapter sessions use a separate, ungrouped background window. On release, the last owned tab in a single-tab window becomes a marked OpenCLI idle page. After a restart or extension update each role can reuse its own window. An old blank page, a duplicated marker, a pending navigation or additional tabs prevent recovery. This mechanism does not restore active sessions or close old windows. New sessions leave other pages in the group alone, including blank tabs. Releasing a session leaves a page used by another session in place.
 
 To close the current owned tab on explicit session close or one-shot adapter cleanup, set `OPENCLI_CLOSE_OWNED_TAB=1`. Bound user tabs are never closed by that option.
+
+## WSL connectivity
+
+If Chrome runs on Windows and `opencli doctor` in WSL reports a disconnected extension, check `wslinfo --networking-mode`. Compare the result with `opencli doctor` in a native Windows shell, running one daemon at a time. A working native connection narrows the investigation to differences between the two environments. For profile selection errors, check `opencli profile list` first.
 
 ## Native Chrome management
 

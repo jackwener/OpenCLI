@@ -1,8 +1,9 @@
 /**
  * Core registry: Strategy enum, Arg/CliCommand interfaces, cli() registration.
  */
-
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { ConfigError } from './errors.js';
+import type { OutputFormat } from './output-format.js';
 import type { IPage } from './types.js';
 
 export enum Strategy {
@@ -15,6 +16,8 @@ export enum Strategy {
 
 export interface Arg {
   name: string;
+  /** Unique ASCII letter for a named option. Both forms set kwargs[name]. */
+  short?: string;
   type?: string;
   default?: unknown;
   required?: boolean;
@@ -76,7 +79,7 @@ interface BaseCliCommand {
   /** Default browser window mode for commands whose UX requires visibility. */
   defaultWindowMode?: 'foreground' | 'background';
   /** Override the default CLI output format when the user does not pass -f/--format. */
-  defaultFormat?: 'table' | 'plain' | 'json' | 'yaml' | 'yml' | 'md' | 'markdown' | 'csv';
+  defaultFormat?: OutputFormat;
   /** Optional auth-status metadata attached by shared auth adapters. */
   authStatus?: AuthStatusMetadata;
 }
@@ -224,6 +227,21 @@ export function strategyLabel(cmd: CliCommand): string {
   return cmd.strategy ?? Strategy.PUBLIC;
 }
 
+function assertShortOptions(cmd: RawCliCommand): void {
+  let used: Set<string> | undefined;
+  for (const arg of cmd.args) {
+    if (arg.short === undefined) continue;
+    used ??= new Set(['f', 'v', 'h']);
+    if (arg.positional || typeof arg.short !== 'string' || !/^[A-Za-z]$/.test(arg.short) || used.has(arg.short)) {
+      throw new ConfigError(
+        `Invalid or duplicate short option for ${fullName(cmd)} argument "${arg.name}".`,
+        'Use a unique ASCII letter for a named option. The flags -f, -v and -h are reserved.',
+      );
+    }
+    used.add(arg.short);
+  }
+}
+
 /**
  * Normalize a command's runtime fields. This is the single place where
  * `strategy` is decoded into the concrete fields that the execution path
@@ -240,6 +258,7 @@ export function strategyLabel(cmd: CliCommand): string {
 function normalizeCommand(cmd: RawCliCommand): CliCommand {
   assertCommandAccess(cmd);
   assertSiteSession(cmd);
+  assertShortOptions(cmd);
 
   const strategy = cmd.strategy ?? (cmd.browser === false ? Strategy.PUBLIC : Strategy.COOKIE);
   const browser = cmd.browser ?? (strategy !== Strategy.PUBLIC && strategy !== Strategy.LOCAL);

@@ -61,7 +61,7 @@ describe('twitter retweet command', () => {
         const cmd = getRegistry().get('twitter/retweet');
         const page = createTwitterDomPage(`
             <article>
-              <a href="https://x.com/alice/status/2040254679301718161">tweet</a>
+              <a href="https://x.com/alice/status/2040254679301718161"><time>tweet</time></a>
               <button data-testid="retweet">Retweet</button>
             </article>
             <button data-testid="retweetConfirm">Confirm retweet</button>

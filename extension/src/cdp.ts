@@ -134,21 +134,29 @@ function isDebuggableUrl(url?: string): boolean {
   return url.startsWith('http://') || url.startsWith('https://') || url === 'about:blank' || url.startsWith('data:');
 }
 
-export async function ensureAttached(tabId: number, aggressiveRetry: boolean = false): Promise<void> {
-  // Verify the tab URL is debuggable before attempting attach
+// Checking a target must not reload a bound page or override Chrome's Memory Saver policy.
+async function checkAttachTarget(tabId: number): Promise<void> {
+  let tab: chrome.tabs.Tab;
   try {
-    const tab = await chrome.tabs.get(tabId);
-    if (!isDebuggableUrl(tab.url)) {
-      // Invalidate cache if previously attached
-      attached.delete(tabId);
-      throw new Error(`Cannot debug tab ${tabId}: URL is ${tab.url ?? 'unknown'}`);
-    }
-  } catch (e) {
-    // Re-throw our own error, catch only chrome.tabs.get failures
-    if (e instanceof Error && e.message.startsWith('Cannot debug tab')) throw e;
+    tab = await chrome.tabs.get(tabId);
+  } catch {
     attached.delete(tabId);
     throw new Error(`Tab ${tabId} no longer exists`);
   }
+  if (tab.discarded || tab.status === 'unloaded') {
+    attached.delete(tabId);
+    throw new CommandFailure('tab_discarded', 'Chrome unloaded the selected tab.',
+      'Activate the tab in Chrome, wait for it to load and verify its contents before retrying.');
+  }
+  if (!isDebuggableUrl(tab.url)) {
+    attached.delete(tabId);
+    throw new CommandFailure('attach_restricted', 'Chrome does not allow debugging this tab.',
+      'Select a regular web page and check the tab identity.');
+  }
+}
+
+export async function ensureAttached(tabId: number, aggressiveRetry: boolean = false): Promise<void> {
+  await checkAttachTarget(tabId);
 
   if (attached.has(tabId)) {
     // Probing a blocked page would detach the very session needed to answer it.
@@ -166,10 +174,7 @@ export async function ensureAttached(tabId: number, aggressiveRetry: boolean = f
     }
   }
 
-  // Retry attach up to 3 times — other extensions (1Password, Playwright MCP Bridge)
-  // can temporarily interfere with chrome.debugger. A short delay usually resolves it.
-  // Normal commands: 2 retries, 500ms delay (fast fail for non-browser use)
-  // Browser commands: 5 retries, 1500ms delay (aggressive, tolerates extension interference)
+  // Recheck the target between transient failures. A restricted target needs user action.
   const MAX_ATTACH_RETRIES = aggressiveRetry ? 5 : 2;
   const RETRY_DELAY_MS = aggressiveRetry ? 1500 : 500;
   let lastError = '';
@@ -191,43 +196,19 @@ export async function ensureAttached(tabId: number, aggressiveRetry: boolean = f
       lastError = '';
       break; // Success
     } catch (e: unknown) {
-      lastError = e instanceof Error ? e.message : String(e);
+      lastError = (e instanceof Error ? e.message : String(e)) || 'Chrome rejected the attachment';
+      if (lastError.includes('Cannot access a chrome-extension:// URL')) {
+        throw new CommandFailure('attach_restricted', 'Chrome refused debugger access to an extension resource on this tab.',
+          'Verify the intended web tab in Chrome. If this persists on a normal page, report the Chrome and Bridge versions.');
+      }
       if (attempt < MAX_ATTACH_RETRIES) {
-        console.warn(`[opencli] attach attempt ${attempt}/${MAX_ATTACH_RETRIES} failed: ${lastError}, retrying in ${RETRY_DELAY_MS}ms...`);
         await new Promise(resolve => setTimeout(resolve, RETRY_DELAY_MS));
-        // Re-verify tab URL before retrying (it may have changed)
-        try {
-          const tab = await chrome.tabs.get(tabId);
-          if (!isDebuggableUrl(tab.url)) {
-            lastError = `Tab URL changed to ${tab.url} during retry`;
-            break; // Don't retry if URL became un-debuggable
-          }
-        } catch {
-          // Tab is gone — don't fail early here.
-          // Later retry layers can re-resolve a fresh automation tab/window.
-          lastError = `Tab ${tabId} no longer exists`;
-          // Don't break; fall through to retry
-        }
+        await checkAttachTarget(tabId);
       }
     }
   }
 
-  if (lastError) {
-    // Log detailed diagnostics for debugging extension conflicts
-    let finalUrl = 'unknown';
-    let finalWindowId = 'unknown';
-    try {
-      const tab = await chrome.tabs.get(tabId);
-      finalUrl = tab.url ?? 'undefined';
-      finalWindowId = String(tab.windowId);
-    } catch { /* tab gone */ }
-    console.warn(`[opencli] attach failed for tab ${tabId}: url=${finalUrl}, windowId=${finalWindowId}, error=${lastError}`);
-
-    const hint = lastError.includes('chrome-extension://')
-      ? '. Tip: another Chrome extension may be interfering — try disabling other extensions'
-      : '';
-    throw new Error(`attach failed: ${lastError}${hint}`);
-  }
+  if (lastError) throw new Error(`attach failed: ${lastError}`);
   attached.set(tabId, new AbortController());
   await sendDebuggerCommand({ tabId }, 'Page.enable', undefined, CDP_PROBE_TIMEOUT_MS).catch(() => {});
 
