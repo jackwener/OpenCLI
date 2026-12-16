@@ -37697,6 +37697,13 @@
         "help": ""
       },
       {
+        "name": "coverage",
+        "type": "bool",
+        "default": false,
+        "required": false,
+        "help": "Return posts and a bounded pagination receipt. Exhaustion is specific to the feed X served."
+      },
+      {
         "name": "top-by-engagement",
         "type": "int",
         "default": 0,
@@ -37707,6 +37714,7 @@
     "columns": [
       "id",
       "author",
+      "name",
       "author_avatar",
       "bio",
       "text",
@@ -38230,6 +38238,13 @@
         "help": "Maximum number of tweets to return (default 15). Result count after server-side filtering."
       },
       {
+        "name": "coverage",
+        "type": "bool",
+        "default": false,
+        "required": false,
+        "help": "Return posts and a bounded pagination receipt. Exhaustion is specific to the feed X served."
+      },
+      {
         "name": "top-by-engagement",
         "type": "int",
         "default": 0,
@@ -38265,7 +38280,7 @@
   {
     "site": "twitter",
     "name": "thread",
-    "description": "Get a tweet thread (original + all replies)",
+    "description": "Read a conversation as served by X, up to a bounded page limit",
     "access": "read",
     "domain": "x.com",
     "strategy": "cookie",
@@ -38284,6 +38299,24 @@
         "default": 50,
         "required": false,
         "help": ""
+      },
+      {
+        "name": "sort",
+        "type": "string",
+        "default": "recency",
+        "required": false,
+        "help": "Reply ranking served by X. Relevance may expose additional reply pages.",
+        "choices": [
+          "relevance",
+          "recency"
+        ]
+      },
+      {
+        "name": "coverage",
+        "type": "bool",
+        "default": false,
+        "required": false,
+        "help": "Return posts and a bounded pagination receipt. Exhaustion is specific to the feed X served."
       },
       {
         "name": "top-by-engagement",
@@ -38309,7 +38342,11 @@
       "media_durations",
       "card",
       "quoted_tweet",
-      "author_verified"
+      "author_verified",
+      "created_at",
+      "in_reply_to",
+      "replies",
+      "bookmarks"
     ],
     "type": "js",
     "modulePath": "twitter/thread.js",
@@ -38342,6 +38379,13 @@
         "default": 20,
         "required": false,
         "help": "Maximum number of tweets to return (default 20)."
+      },
+      {
+        "name": "coverage",
+        "type": "bool",
+        "default": false,
+        "required": false,
+        "help": "Return posts and a bounded pagination receipt. Exhaustion is specific to the feed X served."
       },
       {
         "name": "top-by-engagement",
@@ -38433,6 +38477,13 @@
         "help": "Seconds to wait between paginated timeline requests to reduce rate-limit risk. Use 0 to disable."
       },
       {
+        "name": "coverage",
+        "type": "bool",
+        "default": false,
+        "required": false,
+        "help": "Return posts and a bounded pagination receipt. Exhaustion is specific to the feed X served."
+      },
+      {
         "name": "top-by-engagement",
         "type": "int",
         "default": 0,
@@ -38443,6 +38494,7 @@
     "columns": [
       "id",
       "author",
+      "name",
       "created_at",
       "is_retweet",
       "text",
