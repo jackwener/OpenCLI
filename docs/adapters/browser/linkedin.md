@@ -7,6 +7,7 @@
 | Command | Description |
 |---------|-------------|
 | `opencli linkedin connect` | Send a fail-closed connection request after verifying the exact profile |
+| `opencli linkedin connections` | Request first-degree connections in most recently added order (`--limit` defaults to 20, maximum 500) |
 | `opencli linkedin inbox` | List LinkedIn messaging inbox conversations and unread status |
 | `opencli linkedin job-detail` | Read one LinkedIn job page with description, apply URL, workplace type, applicants, and company metadata |
 | `opencli linkedin jobs-preferences` | Read visible LinkedIn Jobs preferences and alert settings without changing them |
@@ -135,6 +136,8 @@ Returns `rank`, `name`, `headline`, `location`, and `profile_url` from the rende
 
 ### `posts`
 
+Activity cards can be located through their post permalinks when legacy card classes are absent. Each inferred container must identify a single post. A page with post permalinks but no supported cards reports a layout error rather than an empty profile.
+
 Exports visible rows from a LinkedIn profile activity page. It opens `/in/me/recent-activity/all/` by default, or accepts `--profile-url https://www.linkedin.com/in/<handle>/`.
 
 Returns `rank`, `author`, `posted_at`, `body`, `reactions`, `comments`, `reposts`, `impressions`, `media`, `media_urls`, `url`, and `raw_text`. `media_urls` only includes non-decorative media or external link URLs that LinkedIn exposes in the rendered card; profile photos and reaction sprites are filtered out.
@@ -167,7 +170,7 @@ Returns `rank`, `title`, `date_range`, `associated_with`, `description`, `skills
 
 `salesnav-search` uses the Sales Navigator lead search API and returns `rank`, `name`, `title`, `company`, `location`, `degree`, `profile_url`, `lead_url`, and `recipient_urn`. Missing lead identity or malformed API payloads fail typed instead of emitting unaddressable rows.
 
-`salesnav-inbox` and `salesnav-thread` use Sales Navigator messaging APIs rather than virtualized DOM rows. They require a signed-in LinkedIn session with Sales Navigator access; auth/API failures and malformed thread payloads fail typed, while a valid empty inbox/thread is reported as an empty result.
+`salesnav-inbox` and `salesnav-thread` use Sales Navigator messaging APIs rather than virtualized DOM rows. They require a signed-in LinkedIn session with Sales Navigator access; auth/API failures and malformed thread payloads fail typed, while a valid empty inbox/thread is reported as an empty result. `--unread-only` filters across pages before applying `--limit`. A recipient must resolve to exactly one conversation within the complete inbox scan. If several match or the scan reaches `--max-pages`, pass the explicit `thread_id` or `thread_url` from `salesnav-inbox`.
 
 `salesnav-message` is a write command but dry-run by default. It resolves the recipient to a Sales Navigator lead identity, checks profile/credit state, and only sends when `--send` is explicitly passed. Post-send verification checks the Sales Navigator lead page for sent activity.
 

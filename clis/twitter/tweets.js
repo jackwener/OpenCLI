@@ -117,16 +117,17 @@ cli({
         { name: 'page-delay', type: 'int', default: DEFAULT_PAGE_DELAY_SECONDS, help: 'Seconds to wait between paginated timeline requests to reduce rate-limit risk. Use 0 to disable.' },
         { name: 'top-by-engagement', type: 'int', default: 0, help: 'When set to N>0, re-rank the tweets by weighted engagement (likes×1 + retweets×3 + replies×2 + bookmarks×5 + log10(views+1)×0.5) and return the top N. Default 0 keeps the chronological ordering.' },
     ],
-    columns: ['id', 'author', 'created_at', 'is_retweet', 'text', 'likes', 'retweets', 'replies', 'views', 'url', 'has_media', 'media_urls', 'media_posters', 'quoted_tweet'],
+    columns: ['id', 'author', 'created_at', 'is_retweet', 'text', 'likes', 'retweets', 'replies', 'views', 'url', 'has_media', 'media_urls', 'media_posters', 'media_durations', 'quoted_tweet'],
     func: async (page, kwargs) => {
         const limit = normalizeLimit(kwargs.limit);
         const pageDelaySeconds = normalizePageDelaySeconds(kwargs['page-delay']);
         const context = await resolveUserTimelineContext(page, kwargs.username, { allowLoggedInDefault: true });
         const { username } = context;
         const seen = new Set();
+        const seenCursors = new Set();
         const all = [];
         let cursor = null;
-        // Runaway guard only; --limit and cursor exhaustion control normal pagination.
+        // Runaway guard only; --limit, empty pages, and cursor exhaustion control normal pagination.
         for (let i = 0; i < MAX_USER_TWEETS_PAGES && all.length < limit; i++) {
             if (i > 0 && pageDelaySeconds > 0) {
                 await page.wait(pageDelaySeconds);
@@ -139,7 +140,8 @@ cli({
             }
             const { tweets, nextCursor } = parseUserTweets(data, seen);
             all.push(...tweets);
-            if (!nextCursor || nextCursor === cursor) break;
+            if (tweets.length === 0 || !nextCursor || nextCursor === cursor || seenCursors.has(nextCursor)) break;
+            seenCursors.add(nextCursor);
             cursor = nextCursor;
         }
         if (all.length === 0) throw new EmptyResultError(`@${username} has no recent tweets`, 'Account may be private or suspended');

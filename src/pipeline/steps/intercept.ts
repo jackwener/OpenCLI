@@ -2,6 +2,7 @@
  * Pipeline step: intercept — declarative XHR interception.
  */
 
+import { evaluateOnce } from '../../browser/utils.js';
 import type { IPage } from '../../types.js';
 import { render, normalizeEvaluateSource } from '../template.js';
 
@@ -35,7 +36,7 @@ export async function stepIntercept(
     await page!.goto(String(url));
   } else if (trigger.startsWith('evaluate:')) {
     const js = trigger.slice('evaluate:'.length);
-    await page!.evaluate(normalizeEvaluateSource(render(js, { args, data }) as string));
+    await evaluateOnce(page!, normalizeEvaluateSource(render(js, { args, data }) as string));
   } else if (trigger.startsWith('click:')) {
     const ref = render(trigger.slice('click:'.length), { args, data });
     await page!.click(String(ref).replace(/^@/, ''));

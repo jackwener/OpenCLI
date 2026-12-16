@@ -1,26 +1,25 @@
 /**
- * Rednote comments — international mirror of xiaohongshu/comments.
- * Reuses the DOM-extraction IIFE from `../xiaohongshu/comments.js`.
+ * Rednote comments — delegates to the shared comments runner in
+ * `../xiaohongshu/comments.js`, pinned to www.rednote.com.
+ *
+ * Inherits risk-control cooldown retry + typed SECURITY_BLOCK, English &
+ * Chinese comment-total / reply-expander parsing, hidden-window partial-load
+ * warnings (#2900), and author userId/profileUrl enrichment (#2903).
  */
 import { cli, Strategy } from '@jackwener/opencli/registry';
-import { ArgumentError, AuthRequiredError, CommandExecutionError, EmptyResultError } from '@jackwener/opencli/errors';
-import { buildCommentsExtractJs, normalizeCommentRows } from '../xiaohongshu/comments.js';
-import { buildNoteUrl, parseNoteId } from '../xiaohongshu/note-helpers.js';
+import { runComments } from '../xiaohongshu/comments.js';
 
 const REDNOTE_SIGNED_URL_HINT = 'Pass a full rednote.com note URL with xsec_token from search results or user/profile context.';
+const REDNOTE_COMMENTS_SITE = {
+    site: 'rednote',
+    displayName: 'Rednote',
+    webHost: 'www.rednote.com',
+    cookieRoot: 'rednote.com',
+    signedUrlHint: REDNOTE_SIGNED_URL_HINT,
+    strictLimit: true,
+};
 
-function parseCommentLimit(raw) {
-    const parsed = Number(raw ?? 20);
-    if (!Number.isFinite(parsed) || !Number.isInteger(parsed)) {
-        throw new ArgumentError(`--limit must be an integer between 1 and 50, got ${JSON.stringify(raw)}`);
-    }
-    if (parsed < 1 || parsed > 50) {
-        throw new ArgumentError(`--limit must be between 1 and 50, got ${parsed}`);
-    }
-    return parsed;
-}
-
-cli({
+export const command = cli({
     site: 'rednote',
     name: 'comments',
     access: 'read',
@@ -33,54 +32,6 @@ cli({
         { name: 'limit', type: 'int', default: 20, help: 'Number of top-level comments (max 50)' },
         { name: 'with-replies', type: 'boolean', default: false, help: 'Include nested replies; reply_to is the direct target shown by the page' },
     ],
-    columns: ['rank', 'author', 'text', 'likes', 'time', 'is_reply', 'reply_to', 'images'],
-    func: async (page, kwargs) => {
-        const limit = parseCommentLimit(kwargs.limit);
-        const withReplies = Boolean(kwargs['with-replies']);
-        const raw = String(kwargs['note-id']);
-        const noteId = parseNoteId(raw);
-        await page.goto(buildNoteUrl(raw, {
-            commandName: 'rednote comments',
-            cookieRoot: 'rednote.com',
-            signedUrlHint: REDNOTE_SIGNED_URL_HINT,
-        }));
-        await page.wait({ time: 2 + Math.random() * 3 });
-        const data = await page.evaluate(buildCommentsExtractJs(withReplies, limit));
-        if (!data || typeof data !== 'object') {
-            throw new EmptyResultError('rednote/comments', 'Unexpected evaluate response');
-        }
-        if (data.securityBlock) {
-            throw new CommandExecutionError('Rednote security block: the note detail page was blocked by risk control.', /^https?:\/\//.test(raw)
-                ? 'The page may be temporarily restricted. Try again later or from a different session.'
-                : 'Try using a full URL from search results (with xsec_token) instead of a bare note ID.');
-        }
-        if (data.loginWall) {
-            throw new AuthRequiredError('www.rednote.com', 'Note comments require login');
-        }
-        void noteId;
-        const all = normalizeCommentRows(data.results, 'rednote/comments');
-        const toRow = (c, i) => ({
-            rank: i + 1,
-            author: c.author,
-            text: c.text,
-            likes: c.likes,
-            time: c.time,
-            is_reply: c.is_reply,
-            reply_to: c.reply_to,
-            images: c.images ?? [],
-        });
-        if (withReplies) {
-            const limited = [];
-            let topCount = 0;
-            for (const c of all) {
-                if (!c.is_reply)
-                    topCount++;
-                if (topCount > limit)
-                    break;
-                limited.push(c);
-            }
-            return limited.map(toRow);
-        }
-        return all.slice(0, limit).map(toRow);
-    },
+    columns: ['rank', 'author', 'userId', 'profileUrl', 'text', 'likes', 'time', 'is_reply', 'reply_to', 'images'],
+    func: async (page, kwargs) => runComments(page, kwargs, REDNOTE_COMMENTS_SITE),
 });

@@ -5,13 +5,13 @@ const {
   mockSendCommand,
   mockSetDaemonCommandTimeoutSeconds,
   mockFindShadowedUserAdapters,
-  mockIsWslEnvironment,
+  mockGetCachedLatestExtensionVersion,
 } = vi.hoisted(() => ({
   mockGetDaemonHealth: vi.fn(),
   mockSendCommand: vi.fn(),
   mockSetDaemonCommandTimeoutSeconds: vi.fn(),
   mockFindShadowedUserAdapters: vi.fn(),
-  mockIsWslEnvironment: vi.fn(),
+  mockGetCachedLatestExtensionVersion: vi.fn(),
 }));
 
 vi.mock('./browser/daemon-transport.js', async (importOriginal) => {
@@ -39,13 +39,16 @@ vi.mock('./adapter-shadow.js', async () => {
   };
 });
 
-vi.mock('./wsl.js', async () => {
-  const actual = await vi.importActual<typeof import('./wsl.js')>('./wsl.js');
-  return {
-    ...actual,
-    isWslEnvironment: mockIsWslEnvironment,
-  };
-});
+const {
+  mockIsAppManagedRuntime,
+} = vi.hoisted(() => ({
+  mockIsAppManagedRuntime: vi.fn(() => false),
+}));
+
+vi.mock('./update-check.js', () => ({
+  getCachedLatestExtensionVersion: mockGetCachedLatestExtensionVersion,
+  isAppManagedRuntime: mockIsAppManagedRuntime,
+}));
 
 import { renderBrowserDoctorReport, runBrowserDoctor } from './doctor.js';
 
@@ -55,7 +58,8 @@ describe('doctor report rendering', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     mockFindShadowedUserAdapters.mockReturnValue([]);
-    mockIsWslEnvironment.mockReturnValue(false);
+    mockGetCachedLatestExtensionVersion.mockReturnValue(undefined);
+    mockIsAppManagedRuntime.mockReturnValue(false);
     // Doctor always runs a live daemon-to-extension command. Tests that want
     // connectivity to fail override this result.
     mockSendCommand.mockResolvedValue([]);
@@ -63,6 +67,7 @@ describe('doctor report rendering', () => {
 
   it('renders OK-style report when daemon and extension connected', () => {
     const text = strip(renderBrowserDoctorReport({
+      ok: true,
       cliVersion: '1.7.9',
       daemonRunning: true,
       daemonVersion: '1.7.9',
@@ -80,6 +85,7 @@ describe('doctor report rendering', () => {
 
   it('renders a warning when daemon version is stale', () => {
     const text = strip(renderBrowserDoctorReport({
+      ok: false,
       cliVersion: '1.7.9',
       daemonRunning: true,
       daemonVersion: '1.7.6',
@@ -96,6 +102,7 @@ describe('doctor report rendering', () => {
 
   it('renders MISSING when daemon not running', () => {
     const text = strip(renderBrowserDoctorReport({
+      ok: false,
       daemonRunning: false,
       extensionConnected: false,
       issues: ['Daemon is not running.'],
@@ -108,6 +115,7 @@ describe('doctor report rendering', () => {
 
   it('renders extension not connected when daemon is running', () => {
     const text = strip(renderBrowserDoctorReport({
+      ok: false,
       daemonRunning: true,
       extensionConnected: false,
       issues: ['Daemon is running but the Chrome extension is not connected.'],
@@ -119,6 +127,7 @@ describe('doctor report rendering', () => {
 
   it('renders a warning when the extension version is unknown', () => {
     const text = strip(renderBrowserDoctorReport({
+      ok: false,
       daemonRunning: true,
       extensionConnected: true,
       issues: ['Extension is connected but did not report a version.'],
@@ -131,6 +140,7 @@ describe('doctor report rendering', () => {
 
   it('renders connectivity OK when live test succeeds', () => {
     const text = strip(renderBrowserDoctorReport({
+      ok: true,
       daemonRunning: true,
       extensionConnected: true,
       connectivity: { ok: true, durationMs: 1234 },
@@ -142,6 +152,7 @@ describe('doctor report rendering', () => {
 
   it('renders connected profiles when multiple are present', () => {
     const text = strip(renderBrowserDoctorReport({
+      ok: true,
       daemonRunning: true,
       extensionConnected: false,
       profiles: [
@@ -158,6 +169,7 @@ describe('doctor report rendering', () => {
 
   it('renders unstable extension state when live connectivity and status disagree', () => {
     const text = strip(renderBrowserDoctorReport({
+      ok: false,
       daemonRunning: true,
       extensionConnected: true,
       extensionFlaky: true,
@@ -171,6 +183,7 @@ describe('doctor report rendering', () => {
 
   it('renders unstable daemon state when live connectivity and status disagree', () => {
     const text = strip(renderBrowserDoctorReport({
+      ok: false,
       daemonRunning: false,
       daemonFlaky: true,
       extensionConnected: false,
@@ -194,6 +207,30 @@ describe('doctor report rendering', () => {
     expect(report.issues).toEqual(expect.arrayContaining([
       expect.stringContaining('Daemon is not running'),
     ]));
+  });
+
+  // `ok` is what `doctor --strict` turns into an exit code, so it must track the
+  // same condition the text renderer uses for "Everything looks good!".
+  it('reports ok: false when the report carries issues', async () => {
+    mockSendCommand.mockRejectedValueOnce(new Error('Could not start daemon'));
+    mockGetDaemonHealth.mockResolvedValueOnce({ state: 'stopped', status: null });
+
+    const report = await runBrowserDoctor();
+
+    expect(report.issues.length).toBeGreaterThan(0);
+    expect(report.ok).toBe(false);
+  });
+
+  it('reports ok: true when the bridge is healthy', async () => {
+    mockGetDaemonHealth.mockResolvedValueOnce({
+      state: 'ready',
+      status: { extensionConnected: true, extensionVersion: '1.0.23', extensionCompatRange: '>=1.8.0', daemonVersion: '1.8.7' },
+    });
+
+    const report = await runBrowserDoctor({ cliVersion: '1.8.7' });
+
+    expect(report.issues).toEqual([]);
+    expect(report.ok).toBe(true);
   });
 
   it('reports a stale default profile when it is not among the connected profiles', async () => {
@@ -251,6 +288,30 @@ describe('doctor report rendering', () => {
     } finally {
       vi.unstubAllEnvs();
       fs.rmSync(configDir, { recursive: true, force: true });
+    }
+  });
+
+  it.each(['profile-required', 'profile-disconnected'])('prioritizes %s over a successful earlier probe', async state => {
+    mockGetDaemonHealth.mockResolvedValueOnce({ state, status: { extensionConnected: false, contextId: 'work' } });
+    const report = await runBrowserDoctor();
+    expect(report.extensionFlaky).toBe(false);
+    expect(report.issues.join(' ')).toMatch(/profile/i);
+    expect(report.issues.join(' ')).not.toContain('WSL');
+  });
+
+  it.each([false, true])('shows WSL guidance only for a disconnected extension (probe success %s)', async ok => {
+    const saved = Object.getOwnPropertyDescriptor(process, 'platform')!;
+    try {
+      Object.defineProperty(process, 'platform', { value: 'linux' });
+      vi.stubEnv('WSL_DISTRO_NAME', 'Ubuntu');
+      if (!ok) mockSendCommand.mockRejectedValueOnce(new Error('Bridge disconnected'));
+      mockGetDaemonHealth.mockResolvedValueOnce({ state: 'no-extension', status: { extensionConnected: false } });
+      const report = await runBrowserDoctor();
+      expect(report.issues.join(' ')).toContain('wslinfo --networking-mode');
+      expect(report.extensionFlaky).toBe(ok);
+    } finally {
+      Object.defineProperty(process, 'platform', saved);
+      vi.unstubAllEnvs();
     }
   });
 
@@ -329,6 +390,58 @@ describe('doctor report rendering', () => {
     ]));
   });
 
+  it('warns when the connected extension predates command journal support', async () => {
+    mockGetDaemonHealth.mockResolvedValueOnce({
+      state: 'ready',
+      status: {
+        daemonVersion: '1.8.8',
+        extensionConnected: true,
+        extensionVersion: '1.0.21',
+        extensionCompatRange: '>=1.7.0',
+      },
+    });
+
+    const report = await runBrowserDoctor({ cliVersion: '1.8.8' });
+    const text = strip(renderBrowserDoctorReport(report));
+
+    expect(report.issues).toEqual(expect.arrayContaining([
+      expect.stringContaining('Extension v1.0.21 does not report command journal support'),
+    ]));
+    expect(text).toContain('[WARN] Extension: connected (v1.0.21)');
+    expect(text).not.toContain('Everything looks good!');
+  });
+
+  it('does not warn at the command journal compatibility floor', async () => {
+    mockGetDaemonHealth.mockResolvedValueOnce({
+      state: 'ready',
+      status: {
+        daemonVersion: '1.8.8',
+        extensionConnected: true,
+        extensionVersion: '1.0.22',
+        extensionCompatRange: '>=1.7.0',
+      },
+    });
+
+    const report = await runBrowserDoctor({ cliVersion: '1.8.8' });
+
+    expect(report.issues).not.toEqual(expect.arrayContaining([
+      expect.stringContaining('does not report command journal support'),
+    ]));
+  });
+
+  it('warns for legacy extension versions without the independent-version handshake', async () => {
+    mockGetDaemonHealth.mockResolvedValueOnce({
+      state: 'ready',
+      status: { daemonVersion: '1.8.8', extensionConnected: true, extensionVersion: '1.7.2' },
+    });
+
+    const report = await runBrowserDoctor({ cliVersion: '1.8.8' });
+
+    expect(report.issues).toEqual(expect.arrayContaining([
+      expect.stringContaining('Extension v1.7.2 does not report command journal support'),
+    ]));
+  });
+
   it('reports local adapter shadows as a warning issue', async () => {
     const status = {
       state: 'ready' as const,
@@ -355,103 +468,6 @@ describe('doctor report rendering', () => {
     ]));
   });
 
-  it('adds an actionable WSL hint when the extension is disconnected under WSL', async () => {
-    // GH #1565: daemon running + extension missing is the exact WSL symptom.
-    mockIsWslEnvironment.mockReturnValue(true);
-    mockSendCommand.mockRejectedValueOnce(new Error('Browser Bridge extension not connected'));
-    mockGetDaemonHealth.mockResolvedValueOnce({ state: 'no-extension', status: { extensionConnected: false } });
-
-    const report = await runBrowserDoctor();
-
-    expect(report.wslDetected).toBe(true);
-    expect(report.issues).toEqual(expect.arrayContaining([
-      expect.stringContaining('Daemon is running but the Chrome/Chromium extension is not connected'),
-    ]));
-    const wslIssue = report.issues.find((issue) => issue.includes('WSL detected'));
-    expect(wslIssue).toContain('wslinfo --networking-mode');
-    expect(wslIssue).toContain('opencli daemon restart');
-    expect(wslIssue).toContain('X-OpenCLI');
-  });
-
-  it('omits the WSL hint for the same symptom on native platforms', async () => {
-    mockIsWslEnvironment.mockReturnValue(false);
-    mockSendCommand.mockRejectedValueOnce(new Error('Browser Bridge extension not connected'));
-    mockGetDaemonHealth.mockResolvedValueOnce({ state: 'no-extension', status: { extensionConnected: false } });
-
-    const report = await runBrowserDoctor();
-
-    expect(report.wslDetected).toBe(false);
-    expect(report.issues.some((issue) => issue.includes('WSL detected'))).toBe(false);
-  });
-
-  it('keeps the native disconnected output exactly unchanged', async () => {
-    mockIsWslEnvironment.mockReturnValue(false);
-    mockSendCommand.mockRejectedValueOnce(new Error('Browser Bridge extension not connected'));
-    mockGetDaemonHealth.mockResolvedValueOnce({ state: 'no-extension', status: { extensionConnected: false } });
-
-    const report = await runBrowserDoctor();
-
-    expect(report.issues).toEqual([
-      'Daemon is running but the Chrome/Chromium extension is not connected.\n' +
-        'If the extension is already installed, try: opencli daemon restart\n' +
-        'If the extension is not installed:\n' +
-        '  1. Download from https://github.com/jackwener/opencli/releases\n' +
-        '  2. Open chrome://extensions/ → Enable Developer Mode\n' +
-        '  3. Click "Load unpacked" → select the extension folder',
-      'Browser connectivity test failed: Browser Bridge extension not connected',
-    ]);
-  });
-
-  it('adds the WSL hint to the flapping-extension path under WSL', async () => {
-    // GH #1565: probe-ok/status-disagree is exactly what WSL2 NAT flakiness
-    // looks like, so the flapping path needs the cross-VM context too.
-    mockIsWslEnvironment.mockReturnValue(true);
-    mockGetDaemonHealth.mockResolvedValueOnce({ state: 'no-extension', status: { extensionConnected: false } });
-
-    const report = await runBrowserDoctor();
-
-    expect(report.extensionFlaky).toBe(true);
-    expect(report.issues).toEqual(expect.arrayContaining([
-      expect.stringContaining('Extension connection is unstable'),
-      expect.stringContaining('WSL detected'),
-    ]));
-  });
-
-  it('withholds the WSL hint on sibling branches even under WSL', async () => {
-    // The hint is confined to the two "extension should be connected but is
-    // not stably" states. Profile selection and daemon-down paths already
-    // name the user's next step; a cross-VM paragraph there would mislead.
-    mockIsWslEnvironment.mockReturnValue(true);
-
-    mockSendCommand.mockRejectedValueOnce(new Error('profile required'));
-    mockGetDaemonHealth.mockResolvedValueOnce({
-      state: 'profile-required',
-      status: {
-        extensionConnected: false,
-        profileRequired: true,
-        profiles: [
-          { contextId: 'work', extensionConnected: true, pending: 0 },
-          { contextId: 'personal', extensionConnected: true, pending: 0 },
-        ],
-      },
-    });
-    const profileRequired = await runBrowserDoctor();
-    expect(profileRequired.issues.some((issue) => issue.includes('WSL detected'))).toBe(false);
-
-    mockSendCommand.mockRejectedValueOnce(new Error('profile gone'));
-    mockGetDaemonHealth.mockResolvedValueOnce({
-      state: 'profile-disconnected',
-      status: { extensionConnected: false, profileDisconnected: true, contextId: 'work' },
-    });
-    const profileDisconnected = await runBrowserDoctor();
-    expect(profileDisconnected.issues.some((issue) => issue.includes('WSL detected'))).toBe(false);
-
-    mockSendCommand.mockRejectedValueOnce(new Error('Could not start daemon'));
-    mockGetDaemonHealth.mockResolvedValueOnce({ state: 'stopped', status: null });
-    const daemonDown = await runBrowserDoctor();
-    expect(daemonDown.issues.some((issue) => issue.includes('WSL detected'))).toBe(false);
-  });
-
   it('reports profile-required when multiple profiles are connected without a selection', async () => {
     const status = {
       state: 'profile-required' as const,
@@ -474,6 +490,33 @@ describe('doctor report rendering', () => {
     expect(report.profiles).toHaveLength(2);
     expect(report.issues).toEqual(expect.arrayContaining([
       expect.stringContaining('Multiple Chrome profiles are connected'),
+    ]));
+  });
+
+  it('uses OpenCLIApp update hint for incompatible extension when app-managed', async () => {
+    const status = {
+      state: 'ready' as const,
+      status: {
+        daemonVersion: '1.8.6',
+        extensionConnected: true,
+        extensionVersion: '2.0.0',
+        extensionCompatRange: '>=2.0.0',
+        pending: 0,
+      },
+    };
+    mockGetDaemonHealth.mockResolvedValue(status);
+    mockIsAppManagedRuntime.mockReturnValue(true);
+
+    const appReport = await runBrowserDoctor({ cliVersion: '1.8.6' });
+    expect(appReport.issues).toEqual(expect.arrayContaining([
+      expect.stringContaining('Update OpenCLIApp'),
+    ]));
+    expect(appReport.issues.join('\n')).not.toContain('Update the CLI: npm install -g @jackwener/opencli');
+
+    mockIsAppManagedRuntime.mockReturnValue(false);
+    const cliReport = await runBrowserDoctor({ cliVersion: '1.8.6' });
+    expect(cliReport.issues).toEqual(expect.arrayContaining([
+      expect.stringContaining('Update the CLI: npm install -g @jackwener/opencli'),
     ]));
   });
 });
