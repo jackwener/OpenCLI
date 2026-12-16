@@ -17,7 +17,7 @@
 | `opencli twitter notifications` | |
 | `opencli twitter device-follow` | Read the /i/timeline device-follow notification stream (tweets aggregated under a bell-icon "new posts from @userA and N others" notification) |
 | `opencli twitter post` | |
-| `opencli twitter reply` | |
+| `opencli twitter reply` | Reply to one status. Supply `--image`, `--images` (one to four comma-separated local paths), or `--image-url`. Remote image output uses `image_url` for replies and quotes. |
 | `opencli twitter delete` | Delete only the identified post. If X does not confirm the result, check it manually before trying again. |
 | `opencli twitter like` | |
 | `opencli twitter likes` | |

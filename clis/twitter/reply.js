@@ -1,12 +1,12 @@
 import * as fs from 'node:fs';
-import * as path from 'node:path';
 import { CommandExecutionError, TimeoutError } from '@jackwener/opencli/errors';
 import { cli, Strategy } from '@jackwener/opencli/registry';
 import { evaluateOnce } from '@jackwener/opencli/browser/utils';
 import { buildTwitterArticleScopeSource, parseTweetUrl, unwrapBrowserResult } from './shared.js';
 import {
     COMPOSER_FILE_INPUT_SELECTOR,
-    attachComposerImage,
+    attachComposerImages,
+    resolveImagePaths,
     buildTwitterToastClassifierSource,
     downloadRemoteImage,
     resolveImagePath,
@@ -247,7 +247,7 @@ cli({
     site: 'twitter',
     name: 'reply',
     access: 'write',
-    description: 'Reply to a specific tweet, optionally with a local or remote image',
+    description: 'Reply to a specific tweet, optionally with up to four local images or one remote image',
     domain: 'x.com',
     strategy: Strategy.UI, // Uses the UI directly to input and click post
     browser: true,
@@ -255,24 +255,27 @@ cli({
         { name: 'url', type: 'string', required: true, positional: true, help: 'The URL of the tweet to reply to' },
         { name: 'text', type: 'string', required: true, positional: true, help: 'The text content of your reply' },
         { name: 'image', help: 'Optional local image path to attach to the reply' },
+        { name: 'images', type: 'string', help: 'One to four comma-separated local image paths (jpg/png/gif/webp)' },
         { name: 'image-url', help: 'Optional remote image URL to download and attach to the reply' },
     ],
-    columns: ['status', 'message', 'text', 'url'],
+    columns: ['status', 'message', 'text', 'url', 'image', 'images', 'image_url'],
     func: async (page, kwargs) => {
         if (!page)
             throw new CommandExecutionError('Browser session required for twitter reply');
-        if (kwargs.image && kwargs['image-url']) {
-            throw new CommandExecutionError('Use either --image or --image-url, not both.');
+        if ([kwargs.image, kwargs.images, kwargs['image-url']].filter(value => value != null).length > 1) {
+            throw new CommandExecutionError('Use only one of --image, --images, or --image-url.');
         }
         const target = parseTweetUrl(kwargs.url);
-        let localImagePath;
+        let localImagePaths = [];
         let cleanupDir;
         try {
-            if (kwargs.image) {
-                localImagePath = resolveImagePath(kwargs.image);
+            if (kwargs.image != null) {
+                localImagePaths = [resolveImagePath(kwargs.image)];
+            } else if (kwargs.images != null) {
+                localImagePaths = resolveImagePaths(kwargs.images);
             } else if (kwargs['image-url']) {
                 const downloaded = await downloadRemoteImage(kwargs['image-url']);
-                localImagePath = downloaded.absPath;
+                localImagePaths = [downloaded.absPath];
                 cleanupDir = downloaded.cleanupDir;
             }
             // Dedicated composer is normally more reliable than the inline
@@ -283,9 +286,9 @@ cli({
             if (!composer?.ok) {
                 throw new CommandExecutionError(composer?.message ?? 'Could not open the reply composer.', 'Open the tweet in the browser and check whether the reply box is available.');
             }
-            if (localImagePath) {
+            if (localImagePaths.length) {
                 await page.wait({ selector: COMPOSER_FILE_INPUT_SELECTOR, timeout: 20 });
-                await attachComposerImage(page, localImagePath);
+                await attachComposerImages(page, localImagePaths);
             }
             const result = await submitReply(page, kwargs.text, target.id);
             if (result.unconfirmed) {
@@ -300,7 +303,8 @@ cli({
                     text: kwargs.text,
                     ...(result.url ? { url: result.url } : {}),
                     ...(kwargs.image ? { image: kwargs.image } : {}),
-                    ...(kwargs['image-url'] ? { 'image-url': kwargs['image-url'] } : {}),
+                    ...(kwargs.images ? { images: kwargs.images } : {}),
+                    ...(kwargs['image-url'] ? { image_url: kwargs['image-url'] } : {}),
                 }];
         } finally {
             if (cleanupDir) {

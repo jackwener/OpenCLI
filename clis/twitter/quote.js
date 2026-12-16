@@ -4,7 +4,7 @@ import { cli, Strategy } from '@jackwener/opencli/registry';
 import { parseTweetUrl, buildTwitterArticleScopeSource } from './shared.js';
 import {
     COMPOSER_FILE_INPUT_SELECTOR,
-    attachComposerImage,
+    attachComposerImages,
     buildTwitterToastClassifierSource,
     downloadRemoteImage,
     resolveImagePath,
@@ -123,7 +123,7 @@ cli({
         { name: 'image', help: 'Optional local image path to attach to the quote tweet' },
         { name: 'image-url', help: 'Optional remote image URL to download and attach to the quote tweet' },
     ],
-    columns: ['status', 'message', 'text'],
+    columns: ['status', 'message', 'text', 'image', 'image_url'],
     func: async (page, kwargs) => {
         if (!page)
             throw new CommandExecutionError('Browser session required for twitter quote');
@@ -152,7 +152,7 @@ cli({
 
             if (localImagePath) {
                 await page.wait({ selector: COMPOSER_FILE_INPUT_SELECTOR, timeout: 20 });
-                await attachComposerImage(page, localImagePath);
+                await attachComposerImages(page, [localImagePath]);
             }
 
             const result = await submitQuote(page, kwargs.text, target.id);
@@ -171,7 +171,7 @@ cli({
                     message: result.message,
                     text: kwargs.text,
                     ...(kwargs.image ? { image: kwargs.image } : {}),
-                    ...(kwargs['image-url'] ? { 'image-url': kwargs['image-url'] } : {}),
+                    ...(kwargs['image-url'] ? { image_url: kwargs['image-url'] } : {}),
                 }];
         } finally {
             if (cleanupDir) {

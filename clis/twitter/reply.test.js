@@ -134,7 +134,7 @@ describe('twitter reply command', () => {
         const uploadedPath = setFileInput.mock.calls[0][0][0];
         // Tmp dir is created by utils.downloadRemoteImage with the
         // 'opencli-twitter-' prefix; final extension comes from Content-Type.
-        expect(uploadedPath).toMatch(/opencli-twitter-.*\/image\.png$/);
+        expect(path.basename(uploadedPath)).toBe('image.png');
         // Per-call tmp dir is removed in the adapter's finally block, so the
         // downloaded file no longer exists once the command returns.
         expect(fs.existsSync(uploadedPath)).toBe(false);
@@ -143,7 +143,7 @@ describe('twitter reply command', () => {
                 status: 'success',
                 message: 'Reply posted successfully.',
                 text: 'reply with remote image',
-                'image-url': 'https://example.com/qr',
+                image_url: 'https://example.com/qr',
             },
         ]);
         vi.unstubAllGlobals();
@@ -561,13 +561,133 @@ describe('twitter image helpers (utils.js)', () => {
             setFileInput: vi.fn().mockResolvedValue(undefined),
         });
 
-        await expect(utilsTest.attachComposerImage(page, imagePath)).rejects.toThrow('Image upload timed out');
+        await expect(utilsTest.attachComposerImages(page, [imagePath])).rejects.toMatchObject({ code: 'TIMEOUT' });
+        fs.rmSync(tempDir, { recursive: true, force: true });
+    });
+
+    it('never repeats an upload after a missing acknowledgement or typed interruption', async () => {
+        const missing = new Error('setFileInput returned no count — command may not be supported by the extension');
+        const interrupted = Object.assign(new Error('Unknown action: setFileInput'), { code: 'cdp_timeout' });
+        for (const error of [missing, interrupted]) {
+            const page = createPageMock([], { setFileInput: vi.fn().mockRejectedValue(error) });
+            await expect(utilsTest.attachComposerImages(page, ['/fixture.png'])).rejects.toBe(error);
+            expect(page.evaluate).not.toHaveBeenCalled();
+        }
+    });
+
+    it('counts a rendered attachment once and ignores unrelated timeline media and in-progress uploads', async () => {
+        const probe = async (count, extra = '') => {
+            const dom = new JSDOM(`<article><img src="blob:other"><div data-testid="tweetPhoto"></div></article>
+                <div role="dialog"><input type="file" data-testid="fileInput"><div data-testid="tweetTextarea_0"></div>
+                  <div data-testid="attachments"><div role="group"><div data-testid="tweetPhoto"><img src="blob:one"></div></div>${extra}</div>
+                  <button data-testid="tweetButton">Reply</button>
+                </div>`, { url: 'https://x.com/compose/post', runScripts: 'outside-only' });
+            dom.window.setTimeout = fn => fn();
+            try {
+                return await utilsTest.waitForComposerMediaReady({ evaluate: source => dom.window.eval(source) }, count);
+            } finally { dom.window.close(); }
+        };
+        await expect(probe(2)).resolves.toMatchObject({ ok: false });
+        await expect(probe(1, '<div role="progressbar"></div>')).resolves.toMatchObject({ ok: false });
+        await expect(probe(1, '<img src="blob:two">')).resolves.toMatchObject({ ok: false });
+        await expect(probe(2, '<img src="blob:two">')).resolves.toMatchObject({ ok: true, previewCount: 2 });
+    });
+
+    it('blocks empty entries and non-files before navigation', async () => {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-images-'));
+        const image = path.join(dir, 'one.png');
+        const folder = path.join(dir, 'folder.png');
+        fs.writeFileSync(image, 'stub');
+        fs.mkdirSync(folder);
+        try {
+            const page = createPageMock([]);
+            for (const images of [folder, `${image},,${image}`, '   ']) {
+                await expect(getRegistry().get('twitter/reply').func(page, {
+                    url: 'https://x.com/alice/status/123', text: 'no', images,
+                })).rejects.toBeInstanceOf(ArgumentError);
+                expect(page.goto).not.toHaveBeenCalled();
+            }
+        } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+    });
+
+    it('uploads multiple local images through the dedicated reply composer when --images is provided', async () => {
+        const cmd = getRegistry().get('twitter/reply');
+        expect(cmd?.func).toBeTypeOf('function');
+        const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-twitter-reply-multi-'));
+        const imagePaths = ['1.png', '2.jpg', '3.webp', '4.gif'].map((name) => {
+            const p = path.join(tempDir, name);
+            fs.writeFileSync(p, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+            return p;
+        });
+        const setFileInput = vi.fn().mockResolvedValue(undefined);
+        const page = createPageMock([
+            { ok: true, previewCount: 4 },
+            { ok: true },
+            { ok: true },
+            { ok: true, message: 'Reply posted successfully.' },
+        ], {
+            setFileInput,
+        });
+        const imagesArg = imagePaths.join(',');
+        const result = await cmd.func(page, {
+            url: 'https://x.com/_kop6/status/2040254679301718161?s=20',
+            text: 'reply with 4 images',
+            images: imagesArg,
+        });
+        expect(page.wait).toHaveBeenNthCalledWith(2, { selector: 'input[type="file"][data-testid="fileInput"]', timeout: 20 });
+        expect(setFileInput).toHaveBeenCalledWith(imagePaths, 'input[type="file"][data-testid="fileInput"]');
+        expect(result).toEqual([
+            {
+                status: 'success',
+                message: 'Reply posted successfully.',
+                text: 'reply with 4 images',
+                images: imagesArg,
+            },
+        ]);
+        fs.rmSync(tempDir, { recursive: true, force: true });
+    });
+
+    it('rejects --images with more than 4 images or mixed with --image', async () => {
+        const cmd = getRegistry().get('twitter/reply');
+        const page = createPageMock([]);
+        await expect(cmd.func(page, {
+            url: 'https://x.com/_kop6/status/2040254679301718161',
+            text: 'too many',
+            images: '/tmp/1.png,/tmp/2.png,/tmp/3.png,/tmp/4.png,/tmp/5.png',
+        })).rejects.toThrow(ArgumentError);
+
+        await expect(cmd.func(page, {
+            url: 'https://x.com/_kop6/status/2040254679301718161',
+            text: 'mixed',
+            image: '/tmp/1.png',
+            images: '/tmp/2.png,/tmp/3.png',
+        })).rejects.toThrow(CommandExecutionError);
+    });
+
+    it('falls back to base64 DataTransfer for multiple images when setFileInput is unsupported', async () => {
+        const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-twitter-helper-multi-'));
+        const img1 = path.join(tempDir, 'a.png');
+        const img2 = path.join(tempDir, 'b.jpg');
+        fs.writeFileSync(img1, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+        fs.writeFileSync(img2, Buffer.from([0xff, 0xd8, 0xff, 0xe0]));
+        const page = createPageMock([
+            { ok: true },
+            { ok: true, previewCount: 2 },
+        ], {
+            setFileInput: vi.fn().mockRejectedValue(new Error('Unknown action: setFileInput')),
+        });
+
+        await utilsTest.attachComposerImages(page, [img1, img2]);
+        expect(page.evaluate).toHaveBeenCalledTimes(2);
+        expect(page.evaluate.mock.calls[0][0]).toContain('"a.png"');
+        expect(page.evaluate.mock.calls[0][0]).toContain('"b.jpg"');
+        expect(page.evaluate.mock.calls[1][0]).toContain('const expected = 2');
         fs.rmSync(tempDir, { recursive: true, force: true });
     });
 
     it('does not treat an empty attachments container as uploaded media', async () => {
         const runMediaReadyProbe = async (html) => {
-            const dom = new JSDOM(`<!doctype html><body>${html}</body>`, {
+            const dom = new JSDOM(`<!doctype html><body><div role="dialog"><input type="file" data-testid="fileInput">${html}</div></body>`, {
                 url: 'https://x.com/compose/post',
                 runScripts: 'outside-only',
             });

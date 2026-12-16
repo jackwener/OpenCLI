@@ -37953,7 +37953,9 @@
     "columns": [
       "status",
       "message",
-      "text"
+      "text",
+      "image",
+      "image_url"
     ],
     "type": "js",
     "modulePath": "twitter/quote.js",
@@ -37963,7 +37965,7 @@
   {
     "site": "twitter",
     "name": "reply",
-    "description": "Reply to a specific tweet, optionally with a local or remote image",
+    "description": "Reply to a specific tweet, optionally with up to four local images or one remote image",
     "access": "write",
     "domain": "x.com",
     "strategy": "ui",
@@ -37990,6 +37992,12 @@
         "help": "Optional local image path to attach to the reply"
       },
       {
+        "name": "images",
+        "type": "string",
+        "required": false,
+        "help": "One to four comma-separated local image paths (jpg/png/gif/webp)"
+      },
+      {
         "name": "image-url",
         "type": "str",
         "required": false,
@@ -38000,7 +38008,10 @@
       "status",
       "message",
       "text",
-      "url"
+      "url",
+      "image",
+      "images",
+      "image_url"
     ],
     "type": "js",
     "modulePath": "twitter/reply.js",

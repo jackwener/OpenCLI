@@ -1,39 +1,13 @@
-import * as fs from 'node:fs';
-import * as path from 'node:path';
 import { cli, Strategy } from '@jackwener/opencli/registry';
 import { CommandExecutionError, TimeoutError } from '@jackwener/opencli/errors';
 import { unwrapBrowserResult } from './shared.js';
-import { buildTwitterToastClassifierSource, isRecoverableFileInputError } from './utils.js';
+import { attachComposerImages, buildTwitterToastClassifierSource, COMPOSER_FILE_INPUT_SELECTOR, resolveImagePaths } from './utils.js';
 
-const MAX_IMAGES = 4;
-const UPLOAD_POLL_MS = 500;
-const UPLOAD_TIMEOUT_MS = 30_000;
 const COMPOSER_POLL_MS = 250;
 const COMPOSER_TIMEOUT_MS = 10_000;
 const SUBMIT_POLL_MS = 500;
 const SUBMIT_TIMEOUT_MS = 15_000;
 const COMPOSE_URL = 'https://x.com/compose/post';
-const FILE_INPUT_SELECTOR = 'input[type="file"][data-testid="fileInput"]';
-const SUPPORTED_EXTENSIONS = new Set(['.jpg', '.jpeg', '.png', '.gif', '.webp']);
-
-function validateImagePaths(raw) {
-    const paths = raw.split(',').map(s => s.trim()).filter(Boolean);
-    if (paths.length > MAX_IMAGES) {
-        throw new CommandExecutionError(`Too many images: ${paths.length} (max ${MAX_IMAGES})`);
-    }
-    return paths.map(p => {
-        const absPath = path.resolve(p);
-        const ext = path.extname(absPath).toLowerCase();
-        if (!SUPPORTED_EXTENSIONS.has(ext)) {
-            throw new CommandExecutionError(`Unsupported image format "${ext}". Supported: jpg, png, gif, webp`);
-        }
-        const stat = fs.statSync(absPath, { throwIfNoEntry: false });
-        if (!stat || !stat.isFile()) {
-            throw new CommandExecutionError(`Not a valid file: ${absPath}`);
-        }
-        return absPath;
-    });
-}
 
 function isUnsupportedInsertTextError(err) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -158,79 +132,6 @@ async function insertComposerText(page, text) {
     })()`), 'Twitter composer DOM insertion');
 }
 
-async function waitForImageUpload(page, expectedCount) {
-    const iterations = Math.ceil(UPLOAD_TIMEOUT_MS / UPLOAD_POLL_MS);
-    return requirePostActionResult(await page.evaluate(`(async () => {
-        const expected = ${JSON.stringify(expectedCount)};
-        const visible = (el) => !!el && (el.offsetParent !== null || el.getClientRects().length > 0);
-        for (let i = 0; i < ${JSON.stringify(iterations)}; i++) {
-            await new Promise(r => setTimeout(r, ${JSON.stringify(UPLOAD_POLL_MS)}));
-            const attachments = document.querySelector('[data-testid="attachments"]');
-            const previewCount = Math.max(
-                attachments ? attachments.querySelectorAll('[role="group"], img, video').length : 0,
-                document.querySelectorAll('[data-testid="tweetPhoto"], img[src^="blob:"], video[src^="blob:"]').length,
-                Array.from(document.querySelectorAll('button,[role="button"]')).filter((el) =>
-                    /remove media|remove image|remove/i.test((el.getAttribute('aria-label') || '') + ' ' + (el.textContent || ''))
-                ).length
-            );
-            const button = Array.from(document.querySelectorAll('[data-testid="tweetButtonInline"], [data-testid="tweetButton"]'))
-                .find((el) => visible(el));
-            const buttonReady = !!button && !button.disabled && button.getAttribute('aria-disabled') !== 'true';
-            if (previewCount >= expected && buttonReady) return { ok: true, previewCount };
-        }
-        return { ok: false, message: 'Image upload timed out (${UPLOAD_TIMEOUT_MS / 1000}s).' };
-    })()`), 'Twitter image upload verification');
-}
-
-async function attachImagesViaDataTransfer(page, absPaths) {
-    const files = absPaths.map((absPath) => {
-        const ext = path.extname(absPath).toLowerCase();
-        const mime = ext === '.png'
-            ? 'image/png'
-            : ext === '.gif'
-                ? 'image/gif'
-                : ext === '.webp'
-                    ? 'image/webp'
-                    : 'image/jpeg';
-        return {
-            name: path.basename(absPath),
-            mime,
-            base64: fs.readFileSync(absPath).toString('base64'),
-        };
-    });
-    const upload = requirePostActionResult(await page.evaluate(`(() => {
-        const input = document.querySelector(${JSON.stringify(FILE_INPUT_SELECTOR)});
-        if (!input) return { ok: false, error: 'No file input found' };
-        const dt = new DataTransfer();
-        for (const file of ${JSON.stringify(files)}) {
-            const bin = atob(file.base64);
-            const bytes = new Uint8Array(bin.length);
-            for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-            dt.items.add(new File([bytes], file.name, { type: file.mime }));
-        }
-        let assigned = false;
-        try {
-            Object.defineProperty(input, 'files', { value: dt.files, writable: false, configurable: true });
-            assigned = input.files && input.files.length >= ${JSON.stringify(absPaths.length)};
-        } catch(e) {
-            try {
-                const nativeInputFileSetter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'files');
-                if (nativeInputFileSetter && nativeInputFileSetter.set) {
-                    nativeInputFileSetter.set.call(input, dt.files);
-                    assigned = input.files && input.files.length >= ${JSON.stringify(absPaths.length)};
-                }
-            } catch(e2) { /* ignore */ }
-        }
-        if (!assigned) return { ok: false, error: 'Could not assign files to input' };
-        input.dispatchEvent(new Event('change', { bubbles: true }));
-        input.dispatchEvent(new Event('input', { bubbles: true }));
-        return { ok: true };
-    })()`), 'Twitter image upload fallback');
-    if (!upload?.ok) {
-        throw new CommandExecutionError(`Image upload failed (base64 fallback): ${upload?.error ?? 'unknown error'}`);
-    }
-}
-
 async function submitTweet(page, text) {
     const clickResult = requirePostActionResult(await page.evaluate(`(async () => {
         try {
@@ -294,7 +195,7 @@ cli({
             throw new CommandExecutionError('Browser session required for twitter post');
 
         // Validate images upfront before any browser interaction.
-        const absPaths = kwargs.images ? validateImagePaths(String(kwargs.images)) : [];
+        const absPaths = kwargs.images == null ? [] : resolveImagePaths(kwargs.images);
         const text = String(kwargs.text ?? '');
 
         // The current X standalone composer is /compose/post. It keeps a single,
@@ -305,23 +206,8 @@ cli({
         // Attach media before inserting text. Uploading media after Draft.js has
         // text can re-render/reset the editor, causing image-only posts.
         if (absPaths.length > 0) {
-            await page.wait({ selector: FILE_INPUT_SELECTOR, timeout: 20 });
-            if (page.setFileInput) {
-                try {
-                    await page.setFileInput(absPaths, FILE_INPUT_SELECTOR);
-                } catch (err) {
-                    if (!isRecoverableFileInputError(err)) {
-                        throw err;
-                    }
-                    await attachImagesViaDataTransfer(page, absPaths);
-                }
-            } else {
-                await attachImagesViaDataTransfer(page, absPaths);
-            }
-            const uploadState = await waitForImageUpload(page, absPaths.length);
-            if (!uploadState?.ok) {
-                throw new TimeoutError('twitter image upload', UPLOAD_TIMEOUT_MS / 1000, 'Nothing was posted. Retry, or attach a smaller image.');
-            }
+            await page.wait({ selector: COMPOSER_FILE_INPUT_SELECTOR, timeout: 20 });
+            await attachComposerImages(page, absPaths);
         }
 
         // Insert and verify the text after media upload so text + images are in
