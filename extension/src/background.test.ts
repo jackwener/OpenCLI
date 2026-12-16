@@ -3743,6 +3743,8 @@ describe('background tab isolation', () => {
     vi.stubGlobal('chrome', chrome);
 
     const mod = await import('./background');
+    await mod.__test__.handleCommand({ id: 'ready', action: 'sessions' });
+    chrome.windows.get.mockRejectedValueOnce(new Error('No window with id: 999'));
     const key = browserKey('stale-owned');
     mod.__test__.setSession(key, { windowId: 999, owned: true, preferredTabId: 999 });
 
@@ -3752,6 +3754,7 @@ describe('background tab isolation', () => {
     );
 
     expect(result).toMatchObject({ ok: true, page: 'target-1', data: { url: 'about:blank' } });
+    expect(chrome.windows.get).toHaveBeenCalledWith(999);
     expect(chrome.windows.create).toHaveBeenCalledTimes(1);
     expect(create).not.toHaveBeenCalled();
   });
@@ -3765,6 +3768,7 @@ describe('background tab isolation', () => {
     vi.stubGlobal('chrome', chrome);
 
     const mod = await import('./background');
+    await mod.__test__.handleCommand({ id: 'ready', action: 'sessions' });
     const keyA = browserKey('concurrent-a');
     const keyB = browserKey('concurrent-b');
     // Caller A enters resolveTab -> createOwnedTabLease -> ensureOwnedContainerWindow (starts windows.create)
@@ -3792,6 +3796,7 @@ describe('background tab isolation', () => {
     vi.stubGlobal('chrome', chrome);
 
     const mod = await import('./background');
+    await mod.__test__.handleCommand({ id: 'ready', action: 'sessions' });
     const key = browserKey('bound-user');
     mod.__test__.setSession(key, { windowId: 9, owned: false, preferredTabId: 55 });
 
