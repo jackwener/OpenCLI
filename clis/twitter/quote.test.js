@@ -127,7 +127,7 @@ describe('twitter quote command', () => {
         expect(fetchMock).toHaveBeenCalledWith('https://example.com/banner');
         expect(setFileInput).toHaveBeenCalledTimes(1);
         const uploadedPath = setFileInput.mock.calls[0][0][0];
-        expect(uploadedPath).toMatch(/opencli-twitter-.*\/image\.png$/);
+        expect(path.basename(uploadedPath)).toBe('image.png');
         // Per-call tmp dir is removed in the adapter's finally block.
         expect(fs.existsSync(uploadedPath)).toBe(false);
         expect(result).toEqual([
@@ -135,7 +135,7 @@ describe('twitter quote command', () => {
                 status: 'success',
                 message: 'Quote tweet posted successfully.',
                 text: 'remote attach',
-                'image-url': 'https://example.com/banner',
+                image_url: 'https://example.com/banner',
             },
         ]);
         vi.unstubAllGlobals();

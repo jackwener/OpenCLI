@@ -117,10 +117,34 @@ describe('xiaohongshu ask', () => {
         expect(normalizeAskSource({ id: '69d6fc08000000001f007646', like: 1.5 }, 0)).not.toHaveProperty('like_count');
     });
 
-    it('builds a bare note URL when 点点 source data has no xsec token', () => {
-        expect(buildNoteUrl('69d6fc08000000001f007646', '')).toBe(
-            'https://www.xiaohongshu.com/explore/69d6fc08000000001f007646',
-        );
+    it('keeps an existing matching link even if an earlier field only has a bare path', () => {
+        const id = '69d6fc08000000001f007646';
+        const link = 'xhsdiscover://item/' + id;
+        const row = normalizeAskSource({ id, textLink: '/explore/' + id, link }, 0);
+        expect(row.deeplink).toBe(link);
+        expect(row.url).toBe('');
+    });
+
+    it('retains citation order and evidence without inventing a web URL from an ID', () => {
+        const id = '69d6fc08000000001f007646';
+        expect(buildNoteUrl(id, '')).toBe('');
+        const result = buildAskResult({
+            answer: 'Two sources', warning: 'Upstream note',
+            sources: [{ id, title: 'First' }, { title: 'Second' }],
+        });
+        expect(result.sources.map(row => [row.rank, row.title, row.url])).toEqual([[1, 'First', ''], [2, 'Second', '']]);
+        expect(result.warning).toContain('Upstream note');
+        expect(result.warning).toContain('2 of 2');
+    });
+
+    it.each([
+        'https://www.xiaohongshu.com/explore/69d6fc08000000001f007647',
+        'https://www.xiaohongshu.com:8443/explore/69d6fc08000000001f007646',
+        'xhsdiscover://item/69d6fc08000000001f007646/extra',
+    ])('rejects a mismatched or noncanonical source link %s', link => {
+        const row = normalizeAskSource({ id: '69d6fc08000000001f007646', link }, 0);
+        expect(row).not.toHaveProperty('deeplink');
+        expect(row.url).toBe('');
     });
 
     it('does not project untrusted citation links into source URLs or deeplinks', () => {
@@ -149,7 +173,7 @@ describe('xiaohongshu ask', () => {
 
         expect(source).toMatchObject({
             note_id: '69d6fc08000000001f007646',
-            url: 'https://www.xiaohongshu.com/explore/69d6fc08000000001f007646',
+            url: '',
             xsec_token: '',
         });
         expect(source).not.toHaveProperty('deeplink');

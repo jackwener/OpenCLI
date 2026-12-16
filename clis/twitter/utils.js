@@ -1,7 +1,9 @@
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { ArgumentError } from '@jackwener/opencli/errors';
+import { evaluateOnce } from '@jackwener/opencli/browser/utils';
+import { unwrapBrowserResult } from '../_shared/search-adapter.js';
+import { ArgumentError, CommandExecutionError, TimeoutError } from '@jackwener/opencli/errors';
 
 /**
  * Public read-only Twitter web bearer token used by the GraphQL endpoints we
@@ -41,35 +43,23 @@ const CONTENT_TYPE_TO_EXTENSION = {
  */
 export function resolveImagePath(imagePath) {
     const absPath = path.resolve(imagePath);
-    if (!fs.existsSync(absPath)) {
-        throw new ArgumentError(`Image file not found: ${absPath}`);
-    }
     const ext = path.extname(absPath).toLowerCase();
     if (!SUPPORTED_IMAGE_EXTENSIONS.has(ext)) {
         throw new ArgumentError(`Unsupported image format "${ext}". Supported: jpg, jpeg, png, gif, webp`);
     }
-    const stat = fs.statSync(absPath);
+    const stat = fs.statSync(absPath, { throwIfNoEntry: false });
+    if (!stat?.isFile() || stat.size === 0) throw new ArgumentError(`Not a valid file: ${absPath}`);
     if (stat.size > MAX_IMAGE_SIZE_BYTES) {
         throw new ArgumentError(`Image too large: ${(stat.size / 1024 / 1024).toFixed(1)} MB (max ${MAX_IMAGE_SIZE_BYTES / 1024 / 1024} MB)`);
     }
     return absPath;
 }
 
-/**
- * Validate 1..maxImages local image paths from a comma-separated string or array.
- *
- * @param {string | string[]} rawImages - Comma-separated paths or path array.
- * @param {number} [maxImages] - Maximum allowed image count (default 4).
- * @returns {string[]} Validated absolute paths.
- */
-export function resolveImagePaths(rawImages, maxImages = MAX_COMPOSER_IMAGES) {
-    const parts = Array.isArray(rawImages) ? rawImages : String(rawImages).split(',');
-    const paths = parts.map(s => String(s).trim()).filter(Boolean);
-    if (paths.length === 0) {
-        throw new ArgumentError('At least one image path is required.');
-    }
-    if (paths.length > maxImages) {
-        throw new ArgumentError(`Too many images: ${paths.length} (max ${maxImages})`);
+export function resolveImagePaths(rawImages) {
+    const paths = String(rawImages).split(',').map(part => part.trim());
+    if (paths.some(part => !part)) throw new ArgumentError('Each entry in --images must be a non-empty image path.');
+    if (paths.length > MAX_COMPOSER_IMAGES) {
+        throw new ArgumentError(`Too many images: ${paths.length} (max ${MAX_COMPOSER_IMAGES})`);
     }
     return paths.map(resolveImagePath);
 }
@@ -122,15 +112,19 @@ export async function downloadRemoteImage(imageUrl) {
         throw new ArgumentError(`Image too large: ${(contentLength / 1024 / 1024).toFixed(1)} MB (max ${MAX_IMAGE_SIZE_BYTES / 1024 / 1024} MB)`);
     }
     const ext = resolveImageExtension(imageUrl, response.headers.get('content-type'));
+    const buffer = Buffer.from(await response.arrayBuffer());
+    if (!buffer.byteLength || buffer.byteLength > MAX_IMAGE_SIZE_BYTES) {
+        throw new ArgumentError(`Invalid image size: ${buffer.byteLength} bytes (max ${MAX_IMAGE_SIZE_BYTES})`);
+    }
     const cleanupDir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-twitter-'));
     const absPath = path.join(cleanupDir, `image${ext}`);
-    const buffer = Buffer.from(await response.arrayBuffer());
-    if (buffer.byteLength > MAX_IMAGE_SIZE_BYTES) {
+    try {
+        fs.writeFileSync(absPath, buffer);
+        return { absPath, cleanupDir };
+    } catch {
         fs.rmSync(cleanupDir, { recursive: true, force: true });
-        throw new ArgumentError(`Image too large: ${(buffer.byteLength / 1024 / 1024).toFixed(1)} MB (max ${MAX_IMAGE_SIZE_BYTES / 1024 / 1024} MB)`);
+        throw new CommandExecutionError('Could not save the remote image.', 'Check temporary directory permissions and free space.');
     }
-    fs.writeFileSync(absPath, buffer);
-    return { absPath, cleanupDir };
 }
 
 function getImageMimeType(absImagePath) {
@@ -141,24 +135,9 @@ function getImageMimeType(absImagePath) {
     return 'image/jpeg';
 }
 
-/**
- * Attach one or more images to the current /compose/post composer. Tries the
- * native CDP file-input bridge first; falls back to a base64 DataTransfer
- * shim if the bridge is missing or rejects with "Unknown action" /
- * "not supported". Throws on hard failures.
- *
- * After upload it polls the DOM briefly to confirm all preview thumbnails
- * actually rendered — without this, a 200 from setFileInput could mask a
- * silent-no-attachment post.
- *
- * @param {object} page - OpenCLI page handle.
- * @param {string[]} absImagePaths - Already-validated absolute paths.
- * @param {string} [fileInputSelector] - Override (post.js historically used
- *   the same selector; default matches the X composer route).
- */
 export async function attachComposerImages(page, absImagePaths, fileInputSelector = COMPOSER_FILE_INPUT_SELECTOR) {
-    if (!Array.isArray(absImagePaths) || absImagePaths.length === 0) {
-        throw new ArgumentError('At least one image path is required.');
+    if (!Array.isArray(absImagePaths) || !absImagePaths.length || absImagePaths.length > MAX_COMPOSER_IMAGES) {
+        throw new ArgumentError('Provide one to four image paths.');
     }
     let uploaded = false;
     if (page.setFileInput) {
@@ -166,34 +145,19 @@ export async function attachComposerImages(page, absImagePaths, fileInputSelecto
             await page.setFileInput(absImagePaths, fileInputSelector);
             uploaded = true;
         } catch (err) {
-            const msg = err instanceof Error ? err.message : String(err);
-            if (!isRecoverableFileInputError(msg)) {
-                throw new Error(`Image upload failed: ${msg}`);
-            }
-            // setFileInput not supported by extension — fall through to base64 fallback.
+            if (!isRecoverableFileInputError(err)) throw err;
         }
     }
     if (!uploaded) {
-        let totalBase64Length = 0;
-        const files = absImagePaths.map((absImagePath) => {
-            const base64 = fs.readFileSync(absImagePath).toString('base64');
-            totalBase64Length += base64.length;
-            return {
-                name: path.basename(absImagePath),
-                mimeType: getImageMimeType(absImagePath),
-                base64,
-            };
-        });
-        if (totalBase64Length > 500_000) {
-            console.warn(`[warn] Image base64 payload is ${(totalBase64Length / 1024 / 1024).toFixed(1)}MB. ` +
-                'This may fail with the browser bridge. Update the extension to v1.6+ for CDP-based upload, ' +
-                'or compress the image before attaching.');
-        }
-        const upload = await page.evaluate(`
-      (() => {
-        const input = document.querySelector(${JSON.stringify(fileInputSelector)});
-        if (!input) return { ok: false, error: 'No file input found on page' };
-
+        const files = absImagePaths.map(file => ({
+            name: path.basename(file),
+            mimeType: getImageMimeType(file),
+            base64: fs.readFileSync(file).toString('base64'),
+        }));
+        const upload = unwrapBrowserResult(await evaluateOnce(page, `(() => {
+        const inputs = document.querySelectorAll(${JSON.stringify(fileInputSelector)});
+        if (inputs.length !== 1) return { ok: false, error: 'Could not identify the file input.' };
+        const input = inputs[0];
         const dt = new DataTransfer();
         for (const file of ${JSON.stringify(files)}) {
           const binary = atob(file.base64);
@@ -203,77 +167,52 @@ export async function attachComposerImages(page, absImagePaths, fileInputSelecto
           dt.items.add(new File([blob], file.name, { type: file.mimeType }));
         }
 
-        let assigned = false;
-        try {
-          Object.defineProperty(input, 'files', { value: dt.files, writable: false, configurable: true });
-          assigned = input.files && input.files.length >= ${JSON.stringify(absImagePaths.length)};
-        } catch(e) {
-          // files property not redefinable — use nativeInputValueSetter trick
-          try {
-            const nativeInputFileSetter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'files');
-            if (nativeInputFileSetter && nativeInputFileSetter.set) {
-              nativeInputFileSetter.set.call(input, dt.files);
-              assigned = input.files && input.files.length >= ${JSON.stringify(absImagePaths.length)};
-            }
-          } catch(e2) { /* ignore */ }
-        }
-        if (!assigned) return { ok: false, error: 'Could not assign files to input' };
-        input.dispatchEvent(new Event('change', { bubbles: true }));
+        input.files = dt.files;
+        if (input.files?.length !== ${absImagePaths.length}) return { ok: false, error: 'Could not assign files to input' };
         input.dispatchEvent(new Event('input', { bubbles: true }));
+        input.dispatchEvent(new Event('change', { bubbles: true }));
         return { ok: true };
-      })()
-    `);
-        if (!upload?.ok) {
-            throw new Error(`Image upload failed: ${upload?.error ?? 'unknown error'}`);
-        }
+      })()`));
+        if (upload?.ok !== true) throw new CommandExecutionError(upload?.error || 'Could not attach the requested images.', 'Check the active X composer.');
     }
-    const uploadState = await waitForComposerMediaReady(page, absImagePaths.length);
-    if (!uploadState?.ok) {
-        throw new Error(uploadState?.message ?? 'Image upload failed: preview did not appear.');
+    const state = await waitForComposerMediaReady(page, absImagePaths.length, fileInputSelector);
+    if (state?.ok !== true || state.previewCount !== absImagePaths.length) {
+        throw new TimeoutError('twitter image upload', MEDIA_UPLOAD_TIMEOUT_MS / 1000, 'Image upload timed out. Check the composer previews before trying again.');
     }
-}
-
-/**
- * Attach a single image to the current /compose/post composer.
- *
- * @param {object} page - OpenCLI page handle.
- * @param {string} absImagePath - Already-validated absolute path.
- * @param {string} [fileInputSelector] - Override selector.
- */
-export async function attachComposerImage(page, absImagePath, fileInputSelector = COMPOSER_FILE_INPUT_SELECTOR) {
-    return attachComposerImages(page, [absImagePath], fileInputSelector);
 }
 
 export function isRecoverableFileInputError(error) {
+    if (error?.code != null) return false;
     const msg = error instanceof Error ? error.message : String(error);
-    return /unknown action|not supported|not[-\s]?allowed|notallowederror|fileChooserOpened not received within \d+s/i.test(msg);
+    return /^(?:unknown action(?:: set-?file-?input)?|(?:set-?file-?input )?not supported)$|^(?:NotAllowedError|ProtocolError): not[-\s]?allowed|fileChooserOpened not received within \d+s/i.test(msg);
 }
 
-export async function waitForComposerMediaReady(page, expectedCount = 1) {
-    const iterations = Math.ceil(MEDIA_UPLOAD_TIMEOUT_MS / MEDIA_UPLOAD_POLL_MS);
-    return page.evaluate(`
-    (async () => {
-      const expected = ${JSON.stringify(expectedCount)};
-      for (let i = 0; i < ${JSON.stringify(iterations)}; i++) {
-        await new Promise(r => setTimeout(r, ${JSON.stringify(MEDIA_UPLOAD_POLL_MS)}));
-        const previewCount = document.querySelectorAll(
-          '[data-testid="attachments"] img, [data-testid="attachments"] video, [data-testid="attachments"] [role="group"], [data-testid="tweetPhoto"]'
-        ).length;
-        const blobCount = document.querySelectorAll('img[src^="blob:"], video[src^="blob:"]').length;
-        const removeButtonCount = Array.from(document.querySelectorAll('button,[role="button"]')).filter((el) =>
-          /remove media|remove image|remove|编辑/i.test((el.getAttribute('aria-label') || '') + ' ' + (el.textContent || ''))
-        ).length;
-        const explicitPreviewCount = Math.max(
-          previewCount,
-          blobCount,
-          removeButtonCount,
-          document.querySelectorAll('[data-testid="media-upload-preview"], [data-testid="card.layoutLarge.media"]').length
-        );
-        if (explicitPreviewCount >= expected) return { ok: true, previewCount: explicitPreviewCount };
-      }
-      return { ok: false, message: 'Image upload timed out (${MEDIA_UPLOAD_TIMEOUT_MS / 1000}s).' };
-    })()
-  `);
+/** Run inside the composer. An image and its group/preview wrapper are one attachment. */
+export function composerMediaState(root) {
+    const attachments = '[data-testid="attachments"], [data-testid="media-upload-preview"]';
+    const previews = Array.from(root.querySelectorAll('img, video')).filter(el =>
+        !el.closest('article,[data-testid="quoteTweet"],[data-testid="card.wrapper"],[hidden],[aria-hidden="true"]')
+        && (el.closest(attachments) || el.getAttribute('src')?.startsWith('blob:')));
+    const count = new Set(previews.map(el => el.closest('[data-testid="media-upload-preview"],[data-testid="tweetPhoto"]') || el)).size;
+    const busy = !!root.querySelector('[data-testid="attachments"] [role="progressbar"], [data-testid="attachments"][aria-busy="true"], [data-testid="media-upload-preview"] [role="progressbar"]');
+    return { count, busy };
+}
+
+export async function waitForComposerMediaReady(page, expectedCount, inputSelector = COMPOSER_FILE_INPUT_SELECTOR) {
+    return unwrapBrowserResult(await page.evaluate(`(async () => {
+        const expected = ${JSON.stringify(expectedCount)};
+        const mediaState = (${composerMediaState.toString()});
+        for (let i = 0; i < ${MEDIA_UPLOAD_TIMEOUT_MS / MEDIA_UPLOAD_POLL_MS}; i++) {
+            await new Promise(resolve => setTimeout(resolve, ${MEDIA_UPLOAD_POLL_MS}));
+            const inputs = document.querySelectorAll(${JSON.stringify(inputSelector)});
+            if (inputs.length !== 1) continue;
+            const root = inputs[0].closest('[role="dialog"], form, [data-testid="primaryColumn"]');
+            if (!root) continue;
+            const { count, busy } = mediaState(root);
+            if (!busy && count === expected) return { ok: true, previewCount: count };
+        }
+        return { ok: false };
+    })()`));
 }
 
 // ── Engagement scoring (P3) ────────────────────────────────────────────
@@ -355,16 +294,55 @@ export function applyTopByEngagement(rows, topN) {
         .map(entry => entry.row);
 }
 
+export function buildTwitterToastClassifierSource(excludeTweetId = null) {
+    return `
+        const __twToastExcludeId = ${JSON.stringify(excludeTweetId ? String(excludeTweetId) : null)};
+        const statusUrl = (root) => {
+            if (!root || typeof root.querySelectorAll !== 'function') return {};
+            const links = Array.from(root.querySelectorAll('a[href*="/status/"]'));
+            for (const link of links) {
+                const href = link.href || link.getAttribute('href') || '';
+                if (!href) continue;
+                try {
+                    const url = new URL(href, window.location.origin);
+                    const hostname = url.hostname.toLowerCase().replace(/^www\\./, '');
+                    if (!['x.com', 'twitter.com', 'mobile.twitter.com'].includes(hostname)) continue;
+                    const match = url.pathname.match(/^\\/([^/]+)\\/status\\/(\\d+)\\/?$/);
+                    if (!match) continue;
+                    if (__twToastExcludeId && match[2] === __twToastExcludeId) continue;
+                    return { url: url.href, id: match[2] };
+                } catch {}
+            }
+            return {};
+        };
+        // Check error toasts BEFORE success signals so "Your post was not sent" can never match success.
+        const __twToastErrorRe = /failed|error|try again|not sent|not posted|could not|something went wrong|发送失败|发布失败|无法发送|无法发布|请重试|出错|發送失敗|發布失敗|送信できません|投稿できません|전송할 수 없|не удалось|ошибка|повторите|nicht gesendet|fehlgeschlagen|impossible d['’]envoyer|échec|no se pudo|errore|não foi possível|gönderilemedi/i;
+        const __twToastSuccessRe = /your post was sent|your tweet was sent|your reply was sent|post sent|tweet sent|posted successfully|已发送|已发布|已发出|发布成功|发送成功|已傳送|已發佈|ポストを送信|ツイートを送信|返信を送信|게시물이 전송|답글이 전송|пост отправлен|твит отправлен|ответ отправлен|опубликован|post wurde gesendet|tweet wurde gesendet|antwort wurde gesendet|votre post a été envoyé|votre réponse a été envoyée|se envió tu post|se envió tu respuesta|seu post foi enviado|sua resposta foi enviada|il tuo post è stato inviato|gönderin paylaşıldı/i;
+        const __twClassifySubmitToasts = (toasts) => {
+            const errorToast = toasts.find((el) => __twToastErrorRe.test(el.textContent || ''));
+            if (errorToast) return { kind: 'error', message: (errorToast.textContent || '').trim() };
+            // Language-agnostic structural confirmation: X's fresh success toast links to the new /status/<id>.
+            for (const toast of toasts) {
+                const status = statusUrl(toast);
+                if (status.url) return { kind: 'success', ...status };
+            }
+            const successToast = toasts.find((el) => __twToastSuccessRe.test(el.textContent || ''));
+            if (successToast) return { kind: 'success', ...statusUrl(successToast) };
+            return null;
+        };
+    `;
+}
+
 export const __test__ = {
     resolveImagePath,
-    resolveImagePaths,
     resolveImageExtension,
     downloadRemoteImage,
-    attachComposerImage,
     attachComposerImages,
+    resolveImagePaths,
     isRecoverableFileInputError,
     waitForComposerMediaReady,
     computeEngagementScore,
     applyTopByEngagement,
+    buildTwitterToastClassifierSource,
     ENGAGEMENT_WEIGHTS,
 };

@@ -283,6 +283,22 @@ describe('twitter parseTweetUrl', () => {
         });
     });
 
+    it('accepts and normalizes /photo/<n> and /video/<n> suffixes only when allowMediaSuffix is true', () => {
+        expect(parseTweetUrl('https://x.com/alice/status/2040254679301718161/video/1', { allowMediaSuffix: true })).toEqual({
+            id: '2040254679301718161',
+            url: 'https://x.com/alice/status/2040254679301718161',
+        });
+        expect(parseTweetUrl('https://x.com/alice/status/2040254679301718161/photo/2?s=20', { allowMediaSuffix: true })).toEqual({
+            id: '2040254679301718161',
+            url: 'https://x.com/alice/status/2040254679301718161?s=20',
+        });
+        expect(() => parseTweetUrl('https://x.com/alice/status/2040254679301718161/photo/1')).toThrow(ArgumentError);
+        expect(() => parseTweetUrl('https://x.com/alice/status/2040254679301718161/video/1')).toThrow(ArgumentError);
+        expect(() => parseTweetUrl('https://x.com/alice/status/2040254679301718161/analytics', { allowMediaSuffix: true })).toThrow(ArgumentError);
+        expect(() => parseTweetUrl('https://x.com/alice/status/2040254679301718161/photo/abc', { allowMediaSuffix: true })).toThrow(ArgumentError);
+        expect(() => parseTweetUrl('https://x.com/alice/status/2040254679301718161/video/1/extra', { allowMediaSuffix: true })).toThrow(ArgumentError);
+    });
+
     it('rejects non-https, off-domain, host-suffix, embedded, and path-suffix URLs', () => {
         const invalid = [
             'http://x.com/alice/status/2040254679301718161',
@@ -290,6 +306,7 @@ describe('twitter parseTweetUrl', () => {
             'https://x.com.evil.com/alice/status/2040254679301718161',
             'https://evil.com/?next=https://x.com/alice/status/2040254679301718161',
             'https://x.com/alice/status/2040254679301718161/photo/1',
+            'https://x.com/alice/status/2040254679301718161/analytics',
         ];
         for (const url of invalid) {
             expect(() => parseTweetUrl(url)).toThrow(ArgumentError);
@@ -318,8 +335,8 @@ describe('twitter buildTwitterArticleScopeSource', () => {
 
     it('finds the article whose link exactly matches the requested status id', () => {
         const dom = makeDom(`
-            <article id="a"><a href="https://x.com/alice/status/2040254679301718161">link</a></article>
-            <article id="b"><a href="https://x.com/bob/status/9999999999999999999">link</a></article>
+            <article id="a"><a href="https://x.com/alice/status/2040254679301718161"><time>link</time></a></article>
+            <article id="b"><a href="https://x.com/bob/status/9999999999999999999"><time>link</time></a></article>
         `);
         const helpers = loadHelpers('2040254679301718161', dom);
         const article = helpers.findTargetArticle();
@@ -329,7 +346,7 @@ describe('twitter buildTwitterArticleScopeSource', () => {
     it('rejects substring matches — tweet id 123 must not match /status/1234567', () => {
         // This is the codex-mini0 #1400 catch (substring vulnerability):
         // `/status/123` was accepted as a substring of `/status/1234567`.
-        const dom = makeDom('<article><a href="https://x.com/alice/status/1234567">link</a></article>');
+        const dom = makeDom('<article><a href="https://x.com/alice/status/1234567"><time>link</time></a></article>');
         const helpers = loadHelpers('123', dom);
         expect(helpers.findTargetArticle()).toBeUndefined();
     });
@@ -337,34 +354,34 @@ describe('twitter buildTwitterArticleScopeSource', () => {
     it('rejects path-suffix attack — /status/<id>/photo/1 must not match status <id>', () => {
         // Same regex anchor that parseTweetUrl uses — guards against attached
         // paths like `/photo/1` that would otherwise pass with a loose suffix.
-        const dom = makeDom('<article><a href="https://x.com/alice/status/2040254679301718161/photo/1">link</a></article>');
+        const dom = makeDom('<article><a href="https://x.com/alice/status/2040254679301718161/photo/1"><time>link</time></a></article>');
         const helpers = loadHelpers('2040254679301718161', dom);
         expect(helpers.findTargetArticle()).toBeUndefined();
     });
 
     it('rejects off-domain links even when the path has the requested status id', () => {
-        const dom = makeDom('<article><a href="https://evil.com/alice/status/2040254679301718161">link</a></article>');
+        const dom = makeDom('<article><a href="https://evil.com/alice/status/2040254679301718161"><time>link</time></a></article>');
         const helpers = loadHelpers('2040254679301718161', dom);
         expect(helpers.findTargetArticle()).toBeUndefined();
     });
 
     it('rejects host-suffix and non-https status links', () => {
         const dom = makeDom(`
-            <article id="suffix"><a href="https://x.com.evil.com/alice/status/2040254679301718161">link</a></article>
-            <article id="http"><a href="http://x.com/alice/status/2040254679301718161">link</a></article>
+            <article id="suffix"><a href="https://x.com.evil.com/alice/status/2040254679301718161"><time>link</time></a></article>
+            <article id="http"><a href="http://x.com/alice/status/2040254679301718161"><time>link</time></a></article>
         `);
         const helpers = loadHelpers('2040254679301718161', dom);
         expect(helpers.findTargetArticle()).toBeUndefined();
     });
 
     it('accepts exact Twitter/X status links with query and hash suffixes', () => {
-        const dom = makeDom('<article id="ok"><a href="https://mobile.twitter.com/alice/status/2040254679301718161?s=20#fragment">link</a></article>');
+        const dom = makeDom('<article id="ok"><a href="https://mobile.twitter.com/alice/status/2040254679301718161?s=20#fragment"><time>link</time></a></article>');
         const helpers = loadHelpers('2040254679301718161', dom);
         expect(helpers.findTargetArticle()?.id).toBe('ok');
     });
 
     it('matches /i/status/<id> URL form', () => {
-        const dom = makeDom('<article><a href="https://x.com/i/status/2040318731105313143">link</a></article>');
+        const dom = makeDom('<article><a href="https://x.com/i/status/2040318731105313143"><time>link</time></a></article>');
         const helpers = loadHelpers('2040318731105313143', dom);
         expect(helpers.findTargetArticle()).toBeTruthy();
     });

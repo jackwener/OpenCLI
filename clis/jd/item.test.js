@@ -1,7 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { JSDOM } from 'jsdom';
 import { getRegistry } from '@jackwener/opencli/registry';
-import { AuthRequiredError } from '@jackwener/opencli/errors';
 import { __test__ } from './item.js';
 import './item.js';
 const originalPerformance = globalThis.performance;
@@ -15,44 +14,105 @@ function restoreGlobals() {
 describe('jd item adapter', () => {
     const command = getRegistry().get('jd/item');
 
-    it('detects the login redirect through the real injected page scripts', async () => {
-        const dom = new JSDOM('<html><head><title>京东-欢迎登录</title></head><body></body></html>', {
-            url: 'https://passport.jd.com/new/login.aspx?ReturnUrl=https%3A%2F%2Fitem.jd.com%2F100328272886.html',
-        });
-        const previousLocation = globalThis.location;
-        globalThis.window = dom.window;
-        globalThis.document = dom.window.document;
-        globalThis.location = dom.window.location;
+    it.each([
+        ['https://passport.jd.com/new/login.aspx?ReturnUrl=https://item.jd.com/100328272886.html', '请登录', 'AUTH_REQUIRED'],
+        ['https://safe.jd.com/captcha', '安全验证', 'SECURITY_BLOCK'],
+        ['https://item.jd.com/100328272886.html', '访问过于频繁', 'RATE_LIMITED'],
+    ])('stops before price and image requests on %s', async (url, text, code) => {
+        const dom = new JSDOM(`<body>${text}</body>`, { url, runScripts: 'outside-only' });
+        const request = vi.fn(async () => { throw new Error('unexpected request'); });
+        dom.window.fetch = request;
         try {
-            const page = { evaluate: vi.fn(async (script) => (0, eval)(script)), goto: vi.fn(), wait: vi.fn() };
-            await expect(command.func(page, { sku: '100328272886', images: 0 })).rejects.toBeInstanceOf(AuthRequiredError);
-        }
-        finally {
-            restoreGlobals();
-            globalThis.location = previousLocation;
+            const page = { evaluate: async script => dom.window.eval(script), goto: vi.fn(), wait: vi.fn() };
+            const error = await command.func(page, { sku: '100328272886', images: 5 }).catch(e => e);
+            expect(request).not.toHaveBeenCalled();
+            expect(error).toMatchObject({ code });
+            if (url.includes('ReturnUrl')) expect(page.goto).toHaveBeenCalledTimes(1);
+        } finally {
+            dom.window.close();
         }
     });
 
-    it('fails fast when JD blocks the item page', async () => {
-        const page = {
-            evaluate: vi.fn()
-                .mockResolvedValueOnce('https://item.jd.com/100328272886.html')
-                .mockResolvedValueOnce({ looksBlocked: true })
-                .mockResolvedValueOnce({
-                error: 'JD page is blocked by login/security verification',
-                pageState: { looksBlocked: true },
-            }),
-            goto: vi.fn(),
-            wait: vi.fn(),
-        };
-        await expect(command.func(page, { sku: '100328272886', images: 5 })).rejects.toBeInstanceOf(AuthRequiredError);
-        expect(page.goto).not.toHaveBeenCalled();
+    it.each([{ sku: '../other' }, { sku: 'https://other.test/item.jd.com/123.html' },
+        { sku: '123', images: -1 }, { sku: '123', images: 1.5 }])('rejects invalid input %j before opening a page', async args => {
+        const page = { evaluate: vi.fn(), goto: vi.fn() };
+        await expect(command.func(page, args)).rejects.toMatchObject({ code: 'ARGUMENT' });
+        expect(page.evaluate).not.toHaveBeenCalled();
     });
+
+    it('stops before clicking or scrolling a different listing', async () => {
+        const dom = new JSDOM('<button id="SPXQ-tab-column">Details</button><div class="sku-title">Other item</div>',
+            { url: 'https://item.jd.com/999.html', runScripts: 'outside-only' });
+        const click = vi.fn();
+        dom.window.document.querySelector('button').onclick = click;
+        dom.window.scrollBy = vi.fn();
+        dom.window.setTimeout = fn => fn();
+        dom.window.fetch = vi.fn(() => { throw new Error('Unexpected request'); });
+        try {
+            const page = { evaluate: async script => dom.window.eval(script), goto: vi.fn(), wait: vi.fn() };
+            await expect(command.func(page, { sku: '123', images: 2 })).rejects.toMatchObject({ code: 'COMMAND_EXEC' });
+            expect(click).not.toHaveBeenCalled();
+            expect(dom.window.scrollBy).not.toHaveBeenCalled();
+        } finally { dom.window.close(); }
+    });
+
+    it('reads a slider listing without inventing a shop, price or security gate', async () => {
+        const dom = new JSDOM('<title>直线滑块</title><div class="sku-title">直线滑块</div>',
+            { url: 'https://item.jd.com/123.html', runScripts: 'outside-only' });
+        dom.window.fetch = vi.fn(async () => ({ ok: false }));
+        try {
+            const page = { evaluate: async script => dom.window.eval(script), wait: vi.fn() };
+            await expect(command.func(page, { sku: '123', images: 0 })).resolves.toMatchObject([
+                { title: '直线滑块', shop: '', price: '', detailImages: [] },
+            ]);
+        } finally { dom.window.close(); }
+    });
+
+    it('only uses the requested SKU and anonymous JD data files for image fallbacks', async () => {
+        const urls = ['https://other.test/item/jd.com/detail.json', 'https://other.test/?functionId=pc_item_getWareGraphic',
+            'https://api.m.jd.com/client.action?functionId=pc_item_getWareGraphic&skuId=999',
+            'https://item.jd.com/item.action', 'https://cdn.jd.com/detail/data.json'];
+        const requests = vi.fn(async () => ({ ok: false }));
+        const resources = vi.spyOn(performance, 'getEntriesByType').mockReturnValue(urls.map(name => ({ name })));
+        vi.stubGlobal('fetch', requests);
+        try {
+            await __test__.collectImageUrlsFromNetworkResources();
+            await __test__.collectImageUrlsFromWareGraphicResources('123');
+            expect(requests.mock.calls).toEqual([
+                [urls[4], expect.objectContaining({ credentials: 'omit', redirect: 'error' })],
+                [expect.stringContaining('https://api.m.jd.com/client.action?'), expect.objectContaining({ redirect: 'error' })],
+            ]);
+            expect(JSON.parse(new URL(requests.mock.calls[1][0]).searchParams.get('body'))).toEqual({ skuId: '123' });
+        } finally { resources.mockRestore(); vi.unstubAllGlobals(); }
+    });
+
+    it('keeps non-CDN origins out of main and detail image results', () => {
+        expect(__test__.isJdMainImage('https://other.test/360buyimg.com/n1/jfs/a.jpg')).toBe(false);
+        expect(__test__.isJdDetailImage('https://other.test/360buyimg.com/imgzone/jfs/a.jpg')).toBe(false);
+    });
+
+    it('checks for a late gate before the final extraction', async () => {
+        const dom = new JSDOM('<body>操作频繁</body>', { url: 'https://item.jd.com/100328272886.html', runScripts: 'outside-only' });
+        dom.window.fetch = vi.fn(async () => { throw new Error('unexpected request'); });
+        try {
+            const page = {
+                evaluate: vi.fn(async script => dom.window.eval(script))
+                    .mockResolvedValueOnce(dom.window.location.href)
+                    .mockResolvedValueOnce({ looksBlocked: false, onExpectedItemUrl: true }),
+                goto: vi.fn(), wait: vi.fn(),
+            };
+            await expect(command.func(page, { sku: '100328272886', images: 0 })).rejects.toMatchObject({ code: 'RATE_LIMITED' });
+            expect(dom.window.fetch).not.toHaveBeenCalled();
+        } finally {
+            dom.window.close();
+        }
+    });
+
     it('fails fast when a loaded product page has no detail images', async () => {
         const page = {
             evaluate: vi.fn()
                 .mockResolvedValueOnce('https://item.jd.com/100328272886.html')
-                .mockResolvedValueOnce({ looksBlocked: false })
+                .mockResolvedValueOnce({ looksBlocked: false, onExpectedItemUrl: true })
                 .mockResolvedValueOnce(undefined)
                 .mockResolvedValueOnce(null)
                 .mockResolvedValueOnce({
@@ -82,14 +142,13 @@ describe('jd item adapter', () => {
         const page = {
             evaluate: vi.fn()
                 .mockResolvedValueOnce('https://item.jd.com/100328272886.html')
-                .mockResolvedValueOnce({ looksBlocked: false })
-                .mockResolvedValueOnce(undefined)
-                .mockResolvedValueOnce(null)
+                .mockResolvedValueOnce({ looksBlocked: false, onExpectedItemUrl: true })
                 .mockResolvedValueOnce(data),
             goto: vi.fn(),
             wait: vi.fn(),
         };
         await expect(command.func(page, { sku: '100328272886', images: 0 })).resolves.toEqual([data]);
+        expect(page.wait).not.toHaveBeenCalled();
     });
 
     it('extracts only detail avif images and respects the limit', () => {

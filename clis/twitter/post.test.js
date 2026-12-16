@@ -197,7 +197,7 @@ describe('twitter post command', () => {
 
         const uploadScript = page.evaluate.mock.calls[0][0];
         expect(uploadScript).toContain('[data-testid="attachments"]');
-        expect(uploadScript).toContain('buttonReady');
+        expect(uploadScript).toContain('previewCount');
     });
 
     it('prefers nativeType when available because bridge insert-text can miss Draft.js after media upload', async () => {
