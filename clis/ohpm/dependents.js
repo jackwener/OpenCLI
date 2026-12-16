@@ -1,13 +1,11 @@
 // ohpm dependents — list packages that depend on an OHPM package.
 import { cli, Strategy } from '@jackwener/opencli/registry';
-import { EmptyResultError } from '@jackwener/opencli/errors';
 import {
-    OHPM_API,
+    packageDetail,
     normalizeText,
-    ohpmFetch,
+    requireRows,
     packageUrl,
     requireBoundedInt,
-    requirePackageName,
 } from './utils.js';
 
 cli({
@@ -23,29 +21,21 @@ cli({
         { name: 'version', type: 'string', required: false, help: 'Package version; omit for latest' },
         { name: 'limit', type: 'int', default: 20, help: 'Max dependents (1-50)' },
     ],
-    columns: ['rank', 'name', 'version', 'dependent', 'url'],
+    columns: ['rank', 'name', 'version', 'dependent', 'total', 'truncated', 'url'],
     func: async (args) => {
-        const name = requirePackageName(args.name);
-        const version = normalizeText(args.version);
         const limit = requireBoundedInt(args.limit, 20, 50);
-        const path = version
-            ? `${encodeURIComponent(name)}/${encodeURIComponent(version)}`
-            : encodeURIComponent(name);
-        const body = await ohpmFetch(`${OHPM_API}/v1/detail/${path}`, `ohpm dependents ${name}`);
-        const item = body?.body;
-        if (!item?.name) {
-            throw new EmptyResultError('ohpm dependents', `OHPM returned no metadata for "${name}".`);
-        }
-        const rows = Array.isArray(item.dependent?.rows) ? item.dependent.rows : [];
-        if (!rows.length) {
-            throw new EmptyResultError('ohpm dependents', `OHPM returned no dependents for "${name}".`);
-        }
-        return rows.slice(0, limit).map((dependent, i) => ({
+        const item = await packageDetail(args, 'ohpm dependents');
+        const rows = requireRows(item.dependent?.rows, 'ohpm dependents');
+        const total = item.dependent.total ?? null;
+        const shown = rows.slice(0, limit);
+        return shown.map((dependent, i) => ({
             rank: i + 1,
-            name: normalizeText(item.name),
-            version: normalizeText(item.version),
+            name: item.name,
+            version: item.version,
             dependent: normalizeText(dependent),
-            url: packageUrl(item.name),
+            total,
+            truncated: rows.length > shown.length || (total == null ? null : total > shown.length),
+            url: packageUrl(dependent),
         }));
     },
 });

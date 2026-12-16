@@ -12,9 +12,10 @@
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { ArgumentError, AuthRequiredError, CommandExecutionError } from '@jackwener/opencli/errors';
+import { ArgumentError } from '@jackwener/opencli/errors';
 import { cli, Strategy } from '@jackwener/opencli/registry';
-const LINUX_DO_HOME = 'https://linux.do';
+import { ensureLinuxDoHome, fetchLinuxDoJson } from './client.js';
+import { toLocalTime } from './format.js';
 const LINUX_DO_METADATA_TTL_MS = 24 * 60 * 60 * 1000;
 let liveTagsPromise = null;
 let liveCategoriesPromise = null;
@@ -63,51 +64,6 @@ async function writeMetadataCache(name, data) {
     catch {
         // Cache write failures should never block command execution.
     }
-}
-async function ensureLinuxDoHome(page) {
-    if (!page)
-        throw new CommandExecutionError('Browser page required');
-    await page.goto(LINUX_DO_HOME);
-    await page.wait(2);
-}
-export async function fetchLinuxDoJson(page, apiPath, options = {}) {
-    if (!options.skipNavigate) {
-        await ensureLinuxDoHome(page);
-    }
-    if (!page)
-        throw new CommandExecutionError('Browser page required');
-    const escapedPath = JSON.stringify(apiPath);
-    const result = await page.evaluate(`(async () => {
-    try {
-      const res = await fetch(${escapedPath}, { credentials: 'include' });
-      let data = null;
-      try { data = await res.json(); } catch {}
-      return {
-        ok: res.ok,
-        status: res.status,
-        data,
-        error: data === null ? 'Response is not valid JSON' : '',
-      };
-    } catch (error) {
-      return {
-        ok: false,
-        error: error instanceof Error ? error.message : String(error),
-      };
-    }
-  })()`);
-    if (!result) {
-        throw new CommandExecutionError('linux.do returned an empty browser response');
-    }
-    if (result.status === 401 || result.status === 403) {
-        throw new AuthRequiredError('linux.do', 'linux.do requires an active signed-in browser session');
-    }
-    if (!result.ok) {
-        throw new CommandExecutionError(result.error || `linux.do request failed: HTTP ${result.status ?? 'unknown'}`);
-    }
-    if (result.error) {
-        throw new CommandExecutionError(result.error, 'Please verify your linux.do session is still valid');
-    }
-    return result.data;
 }
 function findMatchingTag(records, value) {
     const raw = value.trim();
@@ -219,14 +175,6 @@ async function fetchLiveCategories(page) {
         });
     }
     return liveCategoriesPromise;
-}
-function toLocalTime(utcStr) {
-    if (!utcStr)
-        return '';
-    const d = new Date(utcStr);
-    if (isNaN(d.getTime()))
-        return utcStr;
-    return d.toLocaleString();
 }
 function normalizeReplyCount(postsCount) {
     const count = typeof postsCount === 'number' ? postsCount : 1;

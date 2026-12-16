@@ -1,7 +1,7 @@
-import { ArgumentError, CommandExecutionError, EmptyResultError } from '@jackwener/opencli/errors';
+import { ArgumentError, CommandExecutionError, EmptyResultError, TimeoutError } from '@jackwener/opencli/errors';
 
-export const OHPM_BASE = 'https://ohpm.openharmony.cn';
-export const OHPM_API = `${OHPM_BASE}/ohpmweb/registry/oh-package/openapi`;
+const OHPM_BASE = 'https://ohpm.openharmony.cn';
+const OHPM_API = `${OHPM_BASE}/ohpmweb/registry/oh-package/openapi`;
 const UA = 'opencli-ohpm-adapter (+https://github.com/jackwener/opencli)';
 const PACKAGE_NAME = /^(?:@[A-Za-z0-9][A-Za-z0-9._-]*\/)?[A-Za-z0-9][A-Za-z0-9._-]*$/;
 
@@ -60,7 +60,7 @@ export function requireSort(value) {
         newest: 'latest',
         recent: 'latest',
     };
-    const normalized = aliases[sort] || sort;
+    const normalized = Object.hasOwn(aliases, sort) ? aliases[sort] : sort;
     if (!['relevancy', 'likes', 'latest'].includes(normalized)) {
         throw new ArgumentError(
             `ohpm sort must be one of relevancy, likes, latest; got "${value}"`,
@@ -74,35 +74,60 @@ export function packageUrl(name) {
     return `${OHPM_BASE}/#/cn/detail/${encodeURIComponent(name)}`;
 }
 
-export async function ohpmFetch(url, label) {
-    let resp;
+async function fetchRegistry(path, label) {
+    const signal = AbortSignal.timeout(15_000);
     try {
-        resp = await fetch(url, { headers: { 'user-agent': UA, accept: 'application/json' } });
+        const response = await fetch(`${OHPM_API}/v1/${path}`, {
+            headers: { 'user-agent': UA, accept: 'application/json' }, signal, redirect: 'error',
+        });
+        if (response.status === 404) throw new EmptyResultError(label, 'Package or version not found.');
+        if (!response.ok) {
+            throw new CommandExecutionError(`${label} returned HTTP ${response.status}`,
+                response.status === 429 ? 'Wait before retrying.' : 'Check the registry status and request parameters.');
+        }
+        const payload = await response.json();
+        if (payload?.code !== 200 || payload.body == null) {
+            throw new CommandExecutionError(`Invalid response from ${label}`, 'Check package and version, then retry.');
+        }
+        return payload.body;
+    } catch (err) {
+        if (err instanceof EmptyResultError || err instanceof CommandExecutionError) throw err;
+        if (signal.aborted) throw new TimeoutError(label, 15, 'Check that ohpm.openharmony.cn is reachable.');
+        throw new CommandExecutionError(`${label} request failed or returned invalid JSON`, 'Check registry availability and retry.');
     }
-    catch (err) {
-        throw new CommandExecutionError(
-            `${label} request failed: ${err?.message ?? err}`,
-            'Check that ohpm.openharmony.cn is reachable from this network.',
-        );
+}
+
+export function requireRows(rows, label) {
+    if (!Array.isArray(rows)) throw new CommandExecutionError(`Missing ${label} rows`, 'Check the OHPM response format.');
+    if (!rows.length) throw new EmptyResultError(label, 'No matching entries in the registry.');
+    return rows;
+}
+
+export async function searchPackages(query, limit, sort) {
+    const params = new URLSearchParams({
+        condition: query, pageNum: '1', pageSize: String(limit), sortedType: sort, isHomePage: 'false',
+    });
+    const result = await fetchRegistry(`search?${params}`, 'ohpm search');
+    if (!Array.isArray(result.rows) || result.rows.some(row => !row?.name)) {
+        throw new CommandExecutionError('Invalid OHPM search rows', 'Check the OHPM search response format.');
     }
-    if (resp.status === 404) {
-        throw new EmptyResultError(label, `OHPM returned 404 for ${url}.`);
+    return result.rows;
+}
+
+export async function packageDetail(args, label) {
+    const name = requirePackageName(args.name);
+    const version = normalizeText(args.version);
+    if (args.version != null && !/^[a-zA-Z0-9][a-zA-Z0-9.+_-]*$/.test(version)) {
+        throw new ArgumentError('Invalid OHPM package version', 'Use a published version, for example 2.2.10.');
     }
-    if (resp.status === 429) {
-        throw new CommandExecutionError(
-            `${label} returned HTTP 429 (rate limited)`,
-            'OHPM throttles bursts; wait a few seconds and retry.',
-        );
+    const path = [name, version].filter(Boolean).map(encodeURIComponent).join('/');
+    const item = await fetchRegistry(`detail/${path}`, label);
+    if (item.name !== name || !item.version || (version && item.version !== version)) {
+        throw new CommandExecutionError('OHPM returned a different package or version', 'Check the package name and version.');
     }
-    let body;
-    try {
-        body = await resp.json();
-    }
-    catch (err) {
-        throw new CommandExecutionError(`${label} returned malformed JSON: ${err?.message ?? err}`);
-    }
-    if (!resp.ok || body?.code && body.code !== 200) {
-        throw new CommandExecutionError(`${label} returned HTTP ${resp.status}: ${body?.message ?? body?.code ?? 'unknown error'}`);
-    }
-    return body;
+    return item;
+}
+
+export async function hotKeywords() {
+    return requireRows(await fetchRegistry('frequency', 'ohpm keywords'), 'ohpm keywords');
 }

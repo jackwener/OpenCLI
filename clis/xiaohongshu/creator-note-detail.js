@@ -9,21 +9,14 @@
  * Requires: logged into creator.xiaohongshu.com in Chrome.
  */
 import { cli, Strategy } from '@jackwener/opencli/registry';
-import { EmptyResultError } from '@jackwener/opencli/errors';
+import { AuthRequiredError, CommandExecutionError, EmptyResultError } from '@jackwener/opencli/errors';
+import { withCreatorCapture } from './creator-capture.js';
+import { creatorNoteId } from './note-helpers.js';
 const NOTE_DETAIL_DATETIME_RE = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/;
-const NOTE_DETAIL_METRICS = [
-    { label: '曝光数', section: '基础数据' },
-    { label: '观看数', section: '基础数据' },
-    { label: '封面点击率', section: '基础数据' },
-    { label: '平均观看时长', section: '基础数据' },
-    { label: '涨粉数', section: '基础数据' },
-    { label: '点赞数', section: '互动数据' },
-    { label: '评论数', section: '互动数据' },
-    { label: '收藏数', section: '互动数据' },
-    { label: '分享数', section: '互动数据' },
-];
-const NOTE_DETAIL_METRIC_LABELS = new Set(NOTE_DETAIL_METRICS.map((metric) => metric.label));
-const NOTE_DETAIL_SECTIONS = new Set(NOTE_DETAIL_METRICS.map((metric) => metric.section));
+const NOTE_DETAIL_METRICS = new Map([
+    ...['曝光数', '观看数', '封面点击率', '平均观看时长', '涨粉数'].map(metric => [metric, '基础数据']),
+    ...['点赞数', '评论数', '收藏数', '分享数'].map(metric => [metric, '互动数据']),
+]);
 const NOTE_DETAIL_NOISE_LINES = new Set([
     '切换笔记',
     '笔记诊断',
@@ -59,7 +52,7 @@ function findMetricValue(lines, startIndex) {
         const line = lines[i];
         if (!line)
             continue;
-        if (NOTE_DETAIL_METRIC_LABELS.has(line))
+        if (NOTE_DETAIL_METRICS.has(line))
             break;
         if (NOTE_DETAIL_NOISE_LINES.has(line) || line.startsWith('数据更新至') || line.startsWith('部分数据统计中'))
             continue;
@@ -93,17 +86,9 @@ export function parseCreatorNoteDetailText(bodyText, noteId) {
         { section: '笔记信息', metric: 'title', value: title, extra: '' },
         { section: '笔记信息', metric: 'published_at', value: publishedAt, extra: '' },
     ];
-    for (const metric of NOTE_DETAIL_METRICS) {
-        const index = lines.indexOf(metric.label);
-        if (index < 0)
-            continue;
-        const { value, extra } = findMetricValue(lines, index);
-        rows.push({
-            section: metric.section,
-            metric: metric.label,
-            value,
-            extra,
-        });
+    for (const [metric, section] of NOTE_DETAIL_METRICS) {
+        const index = lines.indexOf(metric);
+        if (index >= 0) rows.push({ section, metric, ...findMetricValue(lines, index) });
     }
     return rows;
 }
@@ -119,17 +104,10 @@ export function parseCreatorNoteDetailDomData(dom, noteId) {
         { section: '笔记信息', metric: 'published_at', value: findPublishedAt(infoText), extra: '' },
     ];
     for (const section of sections) {
-        if (!NOTE_DETAIL_SECTIONS.has(section.title))
-            continue;
-        for (const metric of section.metrics) {
-            if (!NOTE_DETAIL_METRIC_LABELS.has(metric.label))
-                continue;
-            rows.push({
-                section: section.title,
-                metric: metric.label,
-                value: metric.value,
-                extra: metric.extra,
-            });
+        for (const { metric, value, extra } of section.metrics ?? []) {
+            if (section.title && NOTE_DETAIL_METRICS.get(metric) === section.title) {
+                rows.push({ section: section.title, metric, value, extra });
+            }
         }
     }
     const hasMetric = rows.some((row) => row.section !== '笔记信息' && row.value);
@@ -247,40 +225,85 @@ const DETAIL_API_ENDPOINTS = [
     { suffix: '/api/galaxy/creator/datacenter/note/base', key: 'noteBase' },
     { suffix: '/api/galaxy/creator/datacenter/note/analyze/audience/trend', key: 'audienceTrend' },
     { suffix: '/api/galaxy/creator/datacenter/note/audience/source/detail', key: 'audienceSourceDetail' },
-    { suffix: '/api/galaxy/creator/datacenter/note/audience', key: 'audienceSource' },
+    { suffix: '/api/galaxy/creator/datacenter/note/audience/source', key: 'audienceSource' },
 ];
-async function captureNoteDetailPayload(page, noteId) {
-    const payload = {};
-    let captured = 0;
-    // Try to fetch each API endpoint through the page context (uses the browser's cookies)
-    for (const { suffix, key } of DETAIL_API_ENDPOINTS) {
-        await page.wait({ time: 0.5 + Math.random() });
-        const apiUrl = `${suffix}?note_id=${noteId}`;
-        try {
-            const data = await page.evaluate(`
-        async () => {
-          try {
-            const resp = await fetch(${JSON.stringify(apiUrl)}, { credentials: 'include' });
-            if (!resp.ok) return null;
-            const json = await resp.json();
-            return JSON.stringify(json.data ?? {});
-          } catch { return null; }
+const CAPTURE_POLL_ATTEMPTS = 20;
+const CAPTURE_POLL_INTERVAL_S = 0.5;
+function isPlainObject(value) {
+    return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+function assertOptionalArray(payload, key, suffix) {
+    if (key in payload && !Array.isArray(payload[key])) {
+        throw new CommandExecutionError(`xiaohongshu creator-note-detail: signed API ${suffix} returned malformed ${key}`);
+    }
+}
+function assertOptionalPlainObject(payload, key, suffix) {
+    if (key in payload && !isPlainObject(payload[key])) {
+        throw new CommandExecutionError(`xiaohongshu creator-note-detail: signed API ${suffix} returned malformed ${key}`);
+    }
+}
+function validateCapturedPayload(payload, endpoint) {
+    const suffix = endpoint.suffix;
+    if (!isPlainObject(payload)) {
+        throw new CommandExecutionError(`xiaohongshu creator-note-detail: signed API ${suffix} returned a malformed payload`);
+    }
+    if (endpoint.key === 'noteBase') {
+        assertOptionalPlainObject(payload, 'hour', suffix);
+        assertOptionalPlainObject(payload, 'day', suffix);
+    }
+    if (endpoint.key === 'audienceSource') {
+        assertOptionalArray(payload, 'source', suffix);
+    }
+    if (endpoint.key === 'audienceSourceDetail') {
+        for (const key of ['gender', 'age', 'city', 'interest']) {
+            assertOptionalArray(payload, key, suffix);
         }
-      `);
-            if (data && typeof data === 'string') {
-                try {
-                    payload[key] = JSON.parse(data);
-                    captured++;
-                }
-                catch { }
+    }
+    return payload;
+}
+function parseCapturedJson(capture, endpoint) {
+    const suffix = endpoint.suffix;
+    if (!capture || typeof capture !== 'object') {
+        throw new CommandExecutionError(`xiaohongshu creator-note-detail: malformed capture for ${suffix}`);
+    }
+    if (capture.status === 401) throw new AuthRequiredError('creator.xiaohongshu.com');
+    if (capture.ok !== true) {
+        throw new CommandExecutionError(`xiaohongshu creator-note-detail: signed API ${suffix} returned HTTP ${capture.status ?? 'non-2xx'}`);
+    }
+    if (typeof capture.body !== 'string') {
+        throw new CommandExecutionError(`xiaohongshu creator-note-detail: signed API ${suffix} returned a non-text body`);
+    }
+    try {
+        const envelope = JSON.parse(capture.body);
+        const payload = isPlainObject(envelope) && Object.hasOwn(envelope, 'data') ? envelope.data : envelope;
+        return validateCapturedPayload(payload, endpoint);
+    }
+    catch {
+        throw new CommandExecutionError(`xiaohongshu creator-note-detail: signed API ${suffix} returned invalid JSON or payload shape`);
+    }
+}
+async function captureNoteDetailPayload(page, noteId) {
+    const paths = DETAIL_API_ENDPOINTS.map(endpoint => endpoint.suffix);
+    return withCreatorCapture(page, paths, noteId, async read => {
+        let map;
+        for (let i = 0; i < CAPTURE_POLL_ATTEMPTS; i++) {
+            await page.wait(CAPTURE_POLL_INTERVAL_S);
+            map = await read();
+            if (paths.every(path => Object.hasOwn(map, path))) break;
+        }
+        const payload = {};
+        for (const endpoint of DETAIL_API_ENDPOINTS) {
+            if (Object.hasOwn(map, endpoint.suffix)) {
+                payload[endpoint.key] = parseCapturedJson(map[endpoint.suffix], endpoint);
             }
         }
-        catch { }
-    }
-    return captured > 0 ? payload : null;
+        return payload;
+    });
 }
-async function captureNoteDetailDomData(page) {
+async function captureNoteDetailDomData(page, noteId) {
     const result = await page.evaluate(`() => {
+    if (location.origin !== 'https://creator.xiaohongshu.com' || location.pathname !== '/statistics/note-detail'
+        || new URLSearchParams(location.search).getAll('noteId').join() !== ${JSON.stringify(noteId)}) return null;
     const norm = (value) => (value || '').trim();
     const sections = Array.from(document.querySelectorAll('.shell-container')).map((container) => {
       const containerText = norm(container.innerText);
@@ -290,10 +313,10 @@ async function captureNoteDetailDomData(page) {
           ? '基础数据'
           : '';
       const metrics = Array.from(container.querySelectorAll('.block-container.block')).map((block) => ({
-        label: norm(block.querySelector('.des')?.innerText),
+        metric: norm(block.querySelector('.des')?.innerText),
         value: norm(block.querySelector('.content')?.innerText),
         extra: norm(block.querySelector('.text-with-fans')?.innerText),
-      })).filter((metric) => metric.label && metric.value);
+      })).filter(row => row.metric && row.value);
       return { title, metrics };
     }).filter((section) => section.title && section.metrics.length > 0);
 
@@ -301,26 +324,26 @@ async function captureNoteDetailDomData(page) {
       title: norm(document.querySelector('.note-title')?.innerText),
       infoText: norm(document.querySelector('.note-info-content')?.innerText),
       sections,
+      text: sections.length ? '' : document.body.innerText,
     };
   }`);
     if (!result || typeof result !== 'object')
-        return null;
+        throw new CommandExecutionError('Creator Center changed pages while reading the note.');
     return result;
 }
-export async function fetchCreatorNoteDetailRows(page, noteId) {
-    await page.goto(`https://creator.xiaohongshu.com/statistics/note-detail?noteId=${encodeURIComponent(noteId)}`);
-    const domData = await captureNoteDetailDomData(page).catch(() => null);
+export async function fetchCreatorNoteDetailRows(page, input) {
+    const noteId = creatorNoteId(input);
+    const apiPayload = await captureNoteDetailPayload(page, noteId);
+    const domData = await captureNoteDetailDomData(page, noteId);
     let rows = parseCreatorNoteDetailDomData(domData, noteId);
     if (rows.length === 0) {
-        const bodyText = await page.evaluate('() => document.body.innerText');
-        rows = parseCreatorNoteDetailText(typeof bodyText === 'string' ? bodyText : '', noteId);
+        rows = parseCreatorNoteDetailText(domData.text || '', noteId);
     }
-    const apiPayload = await captureNoteDetailPayload(page, noteId).catch(() => null);
     appendTrendRows(rows, apiPayload ?? undefined);
     appendAudienceRows(rows, apiPayload ?? undefined);
     return rows;
 }
-cli({
+export const creatorNoteDetailCommand = cli({
     site: 'xiaohongshu',
     name: 'creator-note-detail',
     access: 'read',
@@ -334,8 +357,7 @@ cli({
     ],
     columns: ['section', 'metric', 'value', 'extra'],
     func: async (page, kwargs) => {
-        const noteId = kwargs['note-id'];
-        const rows = await fetchCreatorNoteDetailRows(page, noteId);
+        const rows = await fetchCreatorNoteDetailRows(page, kwargs['note-id']);
         const hasCoreMetric = rows.some((row) => row.section !== '笔记信息' && row.value);
         if (!hasCoreMetric) {
             throw new EmptyResultError('xiaohongshu creator-note-detail', 'No note detail data found. Check note_id and login status for creator.xiaohongshu.com.');

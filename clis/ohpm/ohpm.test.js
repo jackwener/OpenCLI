@@ -65,7 +65,7 @@ describe('ohpm search adapter', () => {
         expect(rows).toEqual([{
             rank: 1,
             name: '@ohos/axios',
-            latestVersion: '2.2.10',
+            latest_version: '2.2.10',
             description: 'HTTP client',
             license: 'MIT',
             keywords: 'request, http',
@@ -110,7 +110,7 @@ describe('ohpm package adapter', () => {
             .mockResolvedValueOnce(jsonResponse({
                 code: 200,
                 body: {
-                    rows: [{ name: '@ohos/axios', description: 'Axios for OpenHarmony' }],
+                    rows: [{ name: '@ohos/axios', latestVersion: '2.2.10', description: 'Axios for OpenHarmony' }],
                 },
             }));
         vi.stubGlobal('fetch', fetchMock);
@@ -147,5 +147,30 @@ describe('ohpm dependents and keywords adapters', () => {
             { rank: 1, keyword: 'axios' },
             { rank: 2, keyword: 'json' },
         ]);
+    });
+});
+
+describe('OHPM result contracts', () => {
+    it('exposes the upstream dependent count and links each dependent to its own detail page', async () => {
+        vi.stubGlobal('fetch', vi.fn().mockResolvedValue(jsonResponse({
+            code: 200, body: { name: '@ohos/axios', version: '2.2.15', dependent: { rows: ['@org/client'], total: 60 } },
+        })));
+        const rows = await getRegistry().get('ohpm/dependents').func({ name: '@ohos/axios' });
+        expect(rows[0]).toMatchObject({ dependent: '@org/client', total: 60, truncated: true,
+            url: 'https://ohpm.openharmony.cn/#/cn/detail/%40org%2Fclient' });
+    });
+
+    it('rejects unrelated package identities and invalid versions', async () => {
+        const request = vi.fn().mockResolvedValue(jsonResponse({ code: 200, body: { name: 'other', version: '1.2.3' } }));
+        vi.stubGlobal('fetch', request);
+        const cmd = getRegistry().get('ohpm/package');
+        await expect(cmd.func({ name: 'demo', version: '..' })).rejects.toThrow(ArgumentError);
+        expect(request).not.toHaveBeenCalled();
+        await expect(cmd.func({ name: 'demo', version: '1.2.3' })).rejects.toThrow(CommandExecutionError);
+    });
+
+    it('distinguishes missing result arrays from a confirmed empty result', async () => {
+        vi.stubGlobal('fetch', vi.fn().mockResolvedValue(jsonResponse({ code: 200, body: { total: 9 } })));
+        await expect(getRegistry().get('ohpm/search').func({ query: 'demo' })).rejects.toThrow(CommandExecutionError);
     });
 });

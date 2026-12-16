@@ -3,32 +3,23 @@
 // Hits `oh-package/openapi/v1/detail/<name>/<version?>`. The latest version is
 // returned when --version is omitted.
 import { cli, Strategy } from '@jackwener/opencli/registry';
-import { EmptyResultError } from '@jackwener/opencli/errors';
+import { log } from '@jackwener/opencli/logger';
 import {
-    OHPM_API,
+    packageDetail,
     dateFromMs,
     normalizeText,
-    ohpmFetch,
+    searchPackages,
     packageUrl,
-    requirePackageName,
 } from './utils.js';
 
-function versionCount(versions) {
-    return versions && typeof versions === 'object' ? Object.keys(versions).length : 0;
-}
-
-async function findLatestDescription(name) {
-    const params = new URLSearchParams({
-        condition: name,
-        pageNum: '1',
-        pageSize: '10',
-        sortedType: 'relevancy',
-        isHomePage: 'false',
-    });
-    const body = await ohpmFetch(`${OHPM_API}/v1/search?${params}`, `ohpm package ${name} search metadata`);
-    const rows = Array.isArray(body?.body?.rows) ? body.body.rows : [];
-    const exact = rows.find((row) => normalizeText(row.name) === name);
-    return normalizeText(exact?.description);
+async function latestDescription(item) {
+    try {
+        const rows = await searchPackages(item.name, 10, 'relevancy');
+        return normalizeText(rows.find(row => row.name === item.name && row.latestVersion === item.version)?.description);
+    } catch {
+        log.warn('OHPM search metadata unavailable. The package detail has no description.');
+        return null;
+    }
 }
 
 cli({
@@ -45,21 +36,12 @@ cli({
     ],
     columns: [
         'name', 'version', 'description', 'license', 'downloads', 'likes', 'points',
-        'popularity', 'fileSize', 'fileCount', 'repository', 'keywords', 'publisher',
-        'org', 'dependencies', 'devDependencies', 'dependents', 'versions', 'published', 'url',
+        'popularity', 'file_size', 'file_count', 'repository', 'keywords', 'publisher',
+        'org', 'dependencies', 'dev_dependencies', 'dependents', 'versions', 'published', 'url',
     ],
     func: async (args) => {
-        const name = requirePackageName(args.name);
-        const version = normalizeText(args.version);
-        const path = version
-            ? `${encodeURIComponent(name)}/${encodeURIComponent(version)}`
-            : encodeURIComponent(name);
-        const body = await ohpmFetch(`${OHPM_API}/v1/detail/${path}`, `ohpm package ${name}`);
-        const item = body?.body;
-        if (!item?.name) {
-            throw new EmptyResultError('ohpm package', `OHPM returned no metadata for "${name}".`);
-        }
-        const description = normalizeText(item.description) || (!version ? await findLatestDescription(name) : '');
+        const item = await packageDetail(args, 'ohpm package');
+        const description = normalizeText(item.description) || (!args.version ? await latestDescription(item) : null);
         return [{
             name: normalizeText(item.name),
             version: normalizeText(item.version),
@@ -69,16 +51,16 @@ cli({
             likes: item.likes != null ? Number(item.likes) : null,
             points: item.points != null ? Number(item.points) : null,
             popularity: item.popularity != null ? Number(item.popularity) : null,
-            fileSize: item.fileSize != null ? Number(item.fileSize) : null,
-            fileCount: item.fileNums != null ? Number(item.fileNums) : null,
+            file_size: item.fileSize != null ? Number(item.fileSize) : null,
+            file_count: item.fileNums != null ? Number(item.fileNums) : null,
             repository: normalizeText(item.repository),
             keywords: Array.isArray(item.keywords) ? item.keywords.join(', ') : '',
             publisher: normalizeText(item.publisherName || item.authorName),
             org: normalizeText(item.org),
             dependencies: item.dependencies?.total != null ? Number(item.dependencies.total) : null,
-            devDependencies: item.devDependencies?.total != null ? Number(item.devDependencies.total) : null,
+            dev_dependencies: item.devDependencies?.total != null ? Number(item.devDependencies.total) : null,
             dependents: item.dependent?.total != null ? Number(item.dependent.total) : null,
-            versions: versionCount(item.versions),
+            versions: item.versions && typeof item.versions === 'object' ? Object.keys(item.versions).length : null,
             published: dateFromMs(item.publishTime),
             url: packageUrl(item.name),
         }];

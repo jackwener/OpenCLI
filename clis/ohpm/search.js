@@ -6,10 +6,9 @@
 import { cli, Strategy } from '@jackwener/opencli/registry';
 import { EmptyResultError } from '@jackwener/opencli/errors';
 import {
-    OHPM_API,
+    searchPackages,
     dateFromMs,
     normalizeText,
-    ohpmFetch,
     packageUrl,
     requireBoundedInt,
     requireSort,
@@ -30,22 +29,14 @@ cli({
         { name: 'sort', type: 'string', default: 'relevancy', help: 'Sort: relevancy, likes, latest' },
     ],
     columns: [
-        'rank', 'name', 'latestVersion', 'description', 'license', 'keywords',
+        'rank', 'name', 'latest_version', 'description', 'license', 'keywords',
         'likes', 'points', 'popularity', 'publisher', 'org', 'published', 'url',
     ],
     func: async (args) => {
         const query = requireString(args.query, 'query');
         const limit = requireBoundedInt(args.limit, 20, 50);
         const sort = requireSort(args.sort);
-        const params = new URLSearchParams({
-            condition: query,
-            pageNum: '1',
-            pageSize: String(limit),
-            sortedType: sort,
-            isHomePage: 'false',
-        });
-        const body = await ohpmFetch(`${OHPM_API}/v1/search?${params}`, 'ohpm search');
-        const rows = Array.isArray(body?.body?.rows) ? body.body.rows : [];
+        const rows = await searchPackages(query, limit, sort);
         if (!rows.length) {
             throw new EmptyResultError('ohpm search', `No OHPM packages matched "${query}".`);
         }
@@ -54,7 +45,7 @@ cli({
             return {
                 rank: i + 1,
                 name,
-                latestVersion: normalizeText(item.latestVersion),
+                latest_version: normalizeText(item.latestVersion),
                 description: normalizeText(item.description),
                 license: normalizeText(item.license),
                 keywords: Array.isArray(item.keywords) ? item.keywords.join(', ') : '',
@@ -64,7 +55,7 @@ cli({
                 publisher: normalizeText(item.publisherName || item.authorName),
                 org: normalizeText(item.org),
                 published: dateFromMs(item.latestPublishTime),
-                url: name ? packageUrl(name) : '',
+                url: packageUrl(name),
             };
         });
     },

@@ -38,9 +38,9 @@ opencli ohpm package @ohos/axios -f json
 
 | Command | Columns |
 |---------|---------|
-| `search` | `rank, name, latestVersion, description, license, keywords, likes, points, popularity, publisher, org, published, url` |
-| `package` | `name, version, description, license, downloads, likes, points, popularity, fileSize, fileCount, repository, keywords, publisher, org, dependencies, devDependencies, dependents, versions, published, url` |
-| `dependents` | `rank, name, version, dependent, url` |
+| `search` | `rank, name, latest_version, description, license, keywords, likes, points, popularity, publisher, org, published, url` |
+| `package` | `name, version, description, license, downloads, likes, points, popularity, file_size, file_count, repository, keywords, publisher, org, dependencies, dev_dependencies, dependents, versions, published, url` |
+| `dependents` | `rank, name, version, dependent, total, truncated, url` |
 | `keywords` | `rank, keyword` |
 
 The `name` column from `search` round-trips into `package` and `dependents`.
@@ -73,8 +73,8 @@ The `name` column from `search` round-trips into `package` and `dependents`.
 ## Caveats
 
 - The OHPM public API currently accepts `sortedType` values `relevancy`, `likes`, and `latest`. Unsupported values such as `download` are rejected by the server and surfaced as typed command errors.
-- Some package detail responses omit `description`; latest-package lookups fill it from the exact package row in search metadata when available.
-- `dependents` returns the first page exposed by the package detail endpoint.
+- Some package detail responses omit `description`; latest-package lookups fill it from the matching package and version in search metadata when available.
+- `dependents` returns up to 50 rows from the first page. Each link opens the dependent package. Compare `total` with the returned count or check `truncated` for a partial list.
 
 ## Prerequisites
 
