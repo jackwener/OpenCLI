@@ -35,7 +35,7 @@ export function emitFailure(error: unknown, exitCode?: number): void {
       if (details[key] !== undefined) (envelope.error as unknown as Record<string, unknown>)[key] = details[key];
     }
   }
-  if (isUnknownOutcomeError(envelope.error)) {
+  if (isUnknownOutcomeError(error)) {
     (envelope.error as unknown as Record<string, unknown>).outcome = 'unknown';
   }
   const details = envelope.error as unknown as Record<string, unknown>;

@@ -162,6 +162,19 @@ export function locatorWaitExpression(locator: LocatorSpec, timeoutMs: number, f
   `;
 }
 
+/** Verify the resolved node at the actual point. Only a hidden adapter uses DOM dispatch. */
+export function locatorConfirmExpression(x: number, y: number, click: boolean): string {
+  return `(() => {
+    const el = window.__resolved;
+    if (!el?.isConnected || el.closest(':disabled, [aria-disabled="true"], [inert]')) return false;
+    if (!el.contains(document.elementFromPoint(${x}, ${y}))) return false;
+    if (!${click}) return document.visibilityState === 'visible';
+    if (typeof el.click !== 'function') return false;
+    el.click();
+    return true;
+  })()`;
+}
+
 export function cursorOverlayExpression(x: number, y: number): string {
   return `
     (() => {

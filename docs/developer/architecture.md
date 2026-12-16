@@ -155,6 +155,13 @@ but can only be retired after checking both tabs again.
 
 Browser Bridge creates new owned background windows minimized on macOS. Chromium ignores minimization when `focused: false` is present, so that creation path omits focus and bounds. Reused containers and user-bound windows keep their state on background requests.
 
+Each adapter invocation has its own asynchronous scope for lease identity and
+transport timeout. Expiry prevents later dispatch and transport retries on that
+run. It cannot cancel a request already sent. A runtime timeout during an active
+browser action retains `TIMEOUT` and adds `outcome: unknown`. Cleanup waits for
+settlement and leaves uncertain leases to the daemon TTL. Optional visibility,
+geometry and URL probes must propagate page-lifetime errors before any fallback.
+
 Browser commands use one absolute deadline across queueing and attachment.
 The bridge bounds Chrome window creation, tab creation and navigation calls
 to 30 seconds or the remaining command budget, whichever is shorter. A late
@@ -170,14 +177,18 @@ events only before dispatch, when the capability is absent or an older bridge
 explicitly rejects the action. Geometry lookup and input dispatch are separate.
 A verified empty field can be filled again, but a changed value is preserved.
 A locator click requires a positive `clicked` acknowledgement for one match,
-with a recognized match level and dispatch method. An incomplete response
+with a recognized match level and dispatch method. The extension rechecks the
+borrowed page after waiting and hit-tests after hover. It checks the remaining
+time before each mouse event, text insertion and file selection. A partial
+gesture or a missing page identity after dispatch is uncertain. An incomplete response
 means `command_result_unknown`. Never repeat the click through another path.
+Text insertion requires `inserted: true` and file selection must acknowledge the exact requested count.
 Successful key and click dispatch cannot establish an application outcome
 such as a submitted form. Verify that separately on the page.
 
 ### Direct CDP mode
 
-Site adapters use `OPENCLI_CDP_ENDPOINT` to talk directly to a Chrome debugging endpoint.
+Site adapters use `OPENCLI_CDP_ENDPOINT` to talk directly to a Chrome debugging endpoint. Direct CDP timeouts and connection closure during a pending command also report an unknown outcome.
 
 The `browser` group requires Browser Bridge session and tab identities. With a CDP endpoint set, it exits with `cdp_endpoint_unsupported` before connecting to the extension browser.
 

@@ -15,7 +15,7 @@ import * as executor from './cdp';
 import { sendDebuggerCommand } from './cdp';
 import * as identity from './identity';
 import { executeWithJournal } from './journal';
-import { cursorOverlayExpression, locatorWaitExpression } from './locator';
+import { cursorOverlayExpression, locatorWaitExpression, locatorConfirmExpression } from './locator';
 
 let ws: WebSocket | null = null;
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1556,8 +1556,13 @@ async function resolveTab(tabId: number | undefined, leaseKey: string, initialUr
 
 /** Build a page-scoped success result with targetId resolved from tabId */
 async function pageScopedResult(id: string, tabId: number, data?: unknown): Promise<Result> {
-  const page = await identity.resolveTargetId(tabId);
-  return { id, ok: true, data, page };
+  try {
+    return { id, ok: true, data, page: await identity.resolveTargetId(tabId) };
+  } catch {
+    // The handler already ran. A missing target here cannot authorize replay.
+    throw new CommandFailure('command_result_unknown', 'The page identity was lost after dispatch.',
+      'Verify the action in Chrome before retrying.');
+  }
 }
 
 /** Convenience wrapper returning just the tabId (used by most handlers) */
@@ -2172,7 +2177,7 @@ async function handleSetFileInput(cmd: Command, leaseKey: string): Promise<Resul
   }
   const tabId = await resolvePageTabId(cmd, leaseKey);
   try {
-    await executor.setFileInputFiles(tabId, cmd.files, cmd.selector);
+    await executor.setFileInputFiles(tabId, cmd.files, cmd.selector, commandBudgetMs(cmd));
     return pageScopedResult(cmd.id, tabId, { count: cmd.files.length });
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
@@ -2198,7 +2203,7 @@ async function handleInsertText(cmd: Command, leaseKey: string): Promise<Result>
   }
   const tabId = await resolvePageTabId(cmd, leaseKey);
   try {
-    await executor.insertText(tabId, cmd.text);
+    await executor.insertText(tabId, cmd.text, commandBudgetMs(cmd));
     return pageScopedResult(cmd.id, tabId, { inserted: true });
   } catch (err) {
     return errorResult(cmd.id, err);
@@ -2443,13 +2448,19 @@ async function handleInteract(cmd: Command, leaseKey: string): Promise<Result> {
   if (!locator || (!locator.css && !locator.role && !locator.name && !locator.label && !locator.text && !locator.testid)) {
     return { id: cmd.id, ok: false, error: 'interact requires locator.css or a semantic locator field' };
   }
+  const op = cmd.op ?? 'click';
+  if (op !== 'click' && op !== 'dblclick' && op !== 'hover' && op !== 'resolve') {
+    throw new CommandFailure('invalid_interaction', 'Expected click, dblclick, hover or resolve.');
+  }
   const tabId = await resolvePageTabId(cmd, leaseKey);
+  const lease = automationSessions.get(leaseKey);
   const cdpBudgetMs = commandBudgetMs(cmd);
   const requestedTimeoutMs = typeof cmd.timeoutMs === 'number' && cmd.timeoutMs > 0 ? cmd.timeoutMs : 8_000;
   const timeoutMs = cdpBudgetMs !== undefined ? Math.min(requestedTimeoutMs, cdpBudgetMs) : requestedTimeoutMs;
-  const waitExpr = locatorWaitExpression(locator, timeoutMs, cmd.op !== 'resolve' && cmd.op !== 'hover');
+  const waitExpr = locatorWaitExpression(locator, timeoutMs, op === 'click' || op === 'dblclick');
   const aggressive = getSurfaceFromKey(leaseKey) === 'browser';
-  const waited = await executor.evaluateAsync(tabId, waitExpr, aggressive, timeoutMs + 2_000) as {
+  const waitBudget = Math.min(cdpBudgetMs ?? Infinity, timeoutMs + 2_000);
+  const waited = await executor.evaluateAsync(tabId, waitExpr, aggressive, waitBudget) as {
     error?: { code?: string; message?: string; hint?: string };
     matches_n?: number;
     match_level?: string;
@@ -2471,7 +2482,6 @@ async function handleInteract(cmd: Command, leaseKey: string): Promise<Result> {
     || !Number.isFinite(rect.x) || !Number.isFinite(rect.y) || !(rect.w > 0) || !(rect.h > 0)) {
     return { id: cmd.id, ok: false, error: 'Locator resolved without a clickable rect', errorCode: 'locator_timeout' };
   }
-  const op = cmd.op === 'hover' || cmd.op === 'dblclick' || cmd.op === 'resolve' ? cmd.op : 'click';
   if (op === 'resolve') {
     return pageScopedResult(cmd.id, tabId, {
       matches_n: 1,
@@ -2480,24 +2490,31 @@ async function handleInteract(cmd: Command, leaseKey: string): Promise<Result> {
       tag: waited.tag,
     });
   }
-  const isVisibleDocument = waited.visibilityState === 'visible';
-  if (!isVisibleDocument) {
-    if (!aggressive && op === 'click') {
-      const clicked = await executor.evaluateAsync(
-        tabId,
-        '(() => { const el = window.__resolved; if (!el?.isConnected || typeof el.click !== "function" || el.closest(\':disabled, [aria-disabled="true"], [inert]\')) return false; el.click(); return true; })()',
-        false,
-        2_000,
-      );
-      if (clicked === true) {
-        return pageScopedResult(cmd.id, tabId, {
-          clicked: true,
-          matches_n: 1,
-          match_level: waited.match_level,
-          click_method: 'js',
-          rect,
-        });
-      }
+  // Waiting and hover can both change the page. Never reattach or select a
+  // replacement tab between locator resolution and the actual gesture.
+  const tab = await chrome.tabs.get(tabId);
+  if (!lease || automationSessions.get(leaseKey) !== lease || tab.pendingUrl) {
+    throw new CommandFailure('target_navigated', 'The locator page changed while waiting.');
+  }
+  assertBoundTabIdentity(leaseKey, lease, tab);
+  const target = { tabId };
+  const interrupted = () => new CommandFailure('command_result_unknown',
+    'The browser did not confirm the complete gesture.', 'Inspect the page before retrying.');
+  const checkPoint = async (click: boolean) => {
+    const result = await sendDebuggerCommand<{ result?: { value?: unknown }; exceptionDetails?: unknown }>(
+      target, 'Runtime.evaluate', {
+        expression: locatorConfirmExpression(rect.x, rect.y, click),
+        returnByValue: true,
+      }, commandBudgetMs(cmd));
+    if (click && (result.exceptionDetails || typeof result.result?.value !== 'boolean')) throw interrupted();
+    return result.result?.value === true;
+  };
+  commandBudgetMs(cmd);
+  if (waited.visibilityState !== 'visible') {
+    if (!aggressive && op === 'click' && await checkPoint(true)) {
+      return pageScopedResult(cmd.id, tabId, {
+        clicked: true, matches_n: 1, match_level: waited.match_level, click_method: 'js', rect,
+      });
     }
     return {
       id: cmd.id,
@@ -2508,31 +2525,31 @@ async function handleInteract(cmd: Command, leaseKey: string): Promise<Result> {
     };
   }
   if (cmd.windowMode === 'foreground') {
-    await executor.evaluateAsync(tabId, cursorOverlayExpression(rect.x, rect.y), aggressive, 2_000).catch(() => undefined);
+    await sendDebuggerCommand(target, 'Runtime.evaluate', { expression: cursorOverlayExpression(rect.x, rect.y) },
+      Math.min(commandBudgetMs(cmd) ?? Infinity, 2_000));
   }
-  await executor.ensureAttached(tabId, aggressive);
-  const target = { tabId };
-  await sendDebuggerCommand(target, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: rect.x, y: rect.y });
-  if (op === 'hover') {
-    return pageScopedResult(cmd.id, tabId, {
-      hovered: true,
-      matches_n: 1,
-      match_level: waited.match_level,
-      click_method: 'cdp',
-      rect,
-    });
-  }
-  const clicks = op === 'dblclick' ? 2 : 1;
-  for (let n = 1; n <= clicks; n++) {
-    await sendDebuggerCommand(target, 'Input.dispatchMouseEvent', { type: 'mousePressed', x: rect.x, y: rect.y, button: 'left', clickCount: n });
-    await sendDebuggerCommand(target, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x: rect.x, y: rect.y, button: 'left', clickCount: n });
+  const mouse = (type: string, clickCount?: number) => sendDebuggerCommand(target, 'Input.dispatchMouseEvent', {
+    type, x: rect.x, y: rect.y, ...(clickCount && { button: 'left', clickCount }),
+  }, commandBudgetMs(cmd));
+  await mouse('mouseMoved');
+  const clicks = op === 'hover' ? 0 : op === 'dblclick' ? 2 : 1;
+  let pressed = false;
+  try {
+    for (let n = 1; n <= clicks; n++) {
+      if (!await checkPoint(false)) throw new CommandFailure('target_navigated', 'The click target changed after hover.');
+      const press = mouse('mousePressed', n);
+      pressed = true;
+      await press;
+      await mouse('mouseReleased', n);
+    }
+  } catch (err) {
+    // After the first press even an attachment error may follow a real click.
+    if (pressed) throw interrupted();
+    throw err;
   }
   return pageScopedResult(cmd.id, tabId, {
-    clicked: true,
-    matches_n: 1,
-    match_level: waited.match_level,
-    click_method: 'cdp',
-    rect,
+    ...(op === 'hover' ? { hovered: true } : { clicked: true }),
+    matches_n: 1, match_level: waited.match_level, click_method: 'cdp', rect,
   });
 }
 
