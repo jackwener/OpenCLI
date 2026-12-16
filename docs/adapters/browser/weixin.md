@@ -1,6 +1,6 @@
 # WeChat (微信公众号)
 
-**Mode**: 🌐 / 🔐 Browser · **Domains**: `weixin.sogou.com`, `mp.weixin.qq.com`
+**Mode**: 🌐 / 🔐 Browser · **Domains**: `www.sogou.com`, `weixin.sogou.com`, `mp.weixin.qq.com`
 
 ## Commands
 
@@ -45,11 +45,11 @@ opencli weixin create-sticker --images ./1.png,./2.png,./3.png --title "贴图�
 
 ## Output
 
-`search` returns one row per Sogou Weixin result:
+`search` opens `www.sogou.com/iweixin` and accepts both current and legacy Sogou Weixin result cards. Verification pages and unreadable results raise an error. Each article has the following fields.
 - `rank` — overall result rank based on the requested page
 - `page` — Sogou result page number
 - `title` — article title
-- `url` — Sogou result link for the article
+- `url` — Weixin article URL or a Sogou result link
 - `summary` — result-page snippet, when available
 - `publish_time` — time text rendered by Sogou, such as `27分钟前` or `2小时前`
 

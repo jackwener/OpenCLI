@@ -41,7 +41,7 @@ opencli CLI
 - `src/adapter-loader.ts` — resolves manifest entries for CLI, direct execution and auth before validation or browser dispatch. A local user module registers into a private map per file revision. Failed imports leave the catalog untouched. The canonical name, access and browser mode must agree with the manifest.
 - `src/execution.ts` — argument validation and command execution
 - `src/commanderAdapter.ts` — bridges registry metadata into Commander subcommands. The registry validates named argument aliases once. Help, Commander and leading-dash positional handling share the registered definitions for built-ins, overrides and plugins.
-- `src/output.ts` — `table`, `json`, `yaml`, `md`, `csv` formatting
+- `src/output.ts` — `table`, `plain`, `json`, `jsonl`, `yaml`, `md` and `csv` formatting. Explicit `jsonl` emits one value per result line with no success envelope. An empty list or absent result emits zero lines. Errors retain the standard JSON envelope and nonzero exit status.
 - `src/serialization.ts` — registry and manifest serialization helpers
 
 ### Browser and Runtime
@@ -159,8 +159,10 @@ OpenCLI currently uses these access strategies:
 |---|---|
 | `public` | direct fetch with no login |
 | `cookie` | reuse browser session cookies |
-| `intercept` | capture the app's own network responses |
+| `intercept` | observe app responses after a same-document action |
 | `ui` | DOM / accessibility driven interaction |
+
+`installInterceptor` belongs to one document. The pipeline `intercept` step waits for a new match there, optionally after `click:`, `scroll` or `evaluate:`. A full navigation replaces the document, so `navigate:` is rejected before the action. For initial content, navigate first and read the rendered result. Missing responses raise `EMPTY_RESULT` and never return the previous step's data.
 
 The key distinction is operational:
 

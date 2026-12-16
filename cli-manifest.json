@@ -954,7 +954,7 @@
     "description": "获取36氪文章正文内容",
     "access": "read",
     "domain": "www.36kr.com",
-    "strategy": "intercept",
+    "strategy": "ui",
     "browser": true,
     "args": [
       {
@@ -13771,12 +13771,26 @@
         "default": "en",
         "required": false,
         "help": "Language short code (e.g. en, zh)"
+      },
+      {
+        "name": "tbs",
+        "type": "str",
+        "required": false,
+        "valueRequired": true,
+        "help": "Time range filter: d (past day), w (past week), m (past month), y (past year)",
+        "choices": [
+          "d",
+          "w",
+          "m",
+          "y"
+        ]
       }
     ],
     "columns": [
       "type",
       "title",
       "url",
+      "date",
       "snippet"
     ],
     "type": "js",
@@ -28398,7 +28412,7 @@
     "description": "Best products in a Product Hunt category",
     "access": "read",
     "domain": "www.producthunt.com",
-    "strategy": "intercept",
+    "strategy": "ui",
     "browser": true,
     "args": [
       {
@@ -28434,7 +28448,7 @@
     "description": "Today's top Product Hunt launches with vote counts",
     "access": "read",
     "domain": "www.producthunt.com",
-    "strategy": "intercept",
+    "strategy": "ui",
     "browser": true,
     "args": [
       {
@@ -39873,7 +39887,7 @@
     "name": "search",
     "description": "使用搜狗微信搜索公众号文章；如需导出正文 Markdown，请使用 weixin download 处理公众号文章链接",
     "access": "read",
-    "domain": "weixin.sogou.com",
+    "domain": "www.sogou.com",
     "strategy": "public",
     "browser": true,
     "args": [
