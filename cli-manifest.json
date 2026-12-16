@@ -954,7 +954,7 @@
     "description": "获取36氪文章正文内容",
     "access": "read",
     "domain": "www.36kr.com",
-    "strategy": "intercept",
+    "strategy": "ui",
     "browser": true,
     "args": [
       {
@@ -3209,6 +3209,13 @@
         "default": 20,
         "required": false,
         "help": "Number of results"
+      },
+      {
+        "name": "within-days",
+        "type": "int",
+        "default": 0,
+        "required": false,
+        "help": "Video search only: keep videos published in the last N days (0 = no limit); results stay in relevance order"
       }
     ],
     "columns": [
@@ -3396,7 +3403,7 @@
     "name": "video",
     "description": "Get Bilibili video metadata (title, author, duration, stats, etc.)",
     "access": "read",
-    "domain": "bilibili.com",
+    "domain": "www.bilibili.com",
     "strategy": "cookie",
     "browser": true,
     "args": [
@@ -3421,7 +3428,7 @@
     "type": "js",
     "modulePath": "bilibili/video.js",
     "sourceFile": "bilibili/video.js",
-    "navigateBefore": "https://bilibili.com"
+    "navigateBefore": true
   },
   {
     "site": "bilibili",
@@ -8186,7 +8193,7 @@
     "site": "deepseek",
     "name": "new",
     "description": "Start a new conversation in DeepSeek",
-    "access": "read",
+    "access": "write",
     "domain": "chat.deepseek.com",
     "strategy": "cookie",
     "browser": true,
@@ -9516,7 +9523,7 @@
   {
     "site": "doubao",
     "name": "ask",
-    "description": "Send a prompt and wait for the Doubao response",
+    "description": "Send a prompt in the selected Doubao mode and wait for a completed response",
     "access": "write",
     "domain": "www.doubao.com",
     "strategy": "cookie",
@@ -9534,7 +9541,19 @@
         "type": "int",
         "default": 60,
         "required": false,
-        "help": "Max seconds to wait (default: 60)"
+        "help": "Max seconds to wait for the response (default: 60)"
+      },
+      {
+        "name": "mode",
+        "type": "str",
+        "default": "current",
+        "required": false,
+        "help": "Keep the current mode, or select fast/expert through the page menu",
+        "choices": [
+          "current",
+          "fast",
+          "expert"
+        ]
       }
     ],
     "columns": [
@@ -9545,7 +9564,8 @@
     "modulePath": "doubao/ask.js",
     "sourceFile": "doubao/ask.js",
     "navigateBefore": false,
-    "siteSession": "persistent"
+    "siteSession": "persistent",
+    "defaultWindowMode": "foreground"
   },
   {
     "site": "doubao",
@@ -9766,7 +9786,8 @@
     "modulePath": "doubao/send.js",
     "sourceFile": "doubao/send.js",
     "navigateBefore": false,
-    "siteSession": "persistent"
+    "siteSession": "persistent",
+    "defaultWindowMode": "foreground"
   },
   {
     "site": "doubao",
@@ -12195,7 +12216,7 @@
         "type": "str",
         "default": null,
         "required": false,
-        "help": "Thinking level: standard or extended (omitted = leave unchanged)"
+        "help": "Thinking level: low, medium, high, standard or extended (omitted = leave unchanged)"
       }
     ],
     "columns": [
@@ -13783,12 +13804,26 @@
         "default": "en",
         "required": false,
         "help": "Language short code (e.g. en, zh)"
+      },
+      {
+        "name": "tbs",
+        "type": "str",
+        "required": false,
+        "valueRequired": true,
+        "help": "Time range filter: d (past day), w (past week), m (past month), y (past year)",
+        "choices": [
+          "d",
+          "w",
+          "m",
+          "y"
+        ]
       }
     ],
     "columns": [
       "type",
       "title",
       "url",
+      "date",
       "snippet"
     ],
     "type": "js",
@@ -17652,7 +17687,7 @@
         "type": "int",
         "default": 10,
         "required": false,
-        "help": "Number of results"
+        "help": "Number of results (the search box returns about 5)"
       }
     ],
     "columns": [
@@ -17975,7 +18010,9 @@
       "shop",
       "specs",
       "mainImages",
-      "detailImages"
+      "detailImages",
+      "totalImages",
+      "pageState"
     ],
     "type": "js",
     "modulePath": "jd/item.js",
@@ -22120,8 +22157,8 @@
       "url"
     ],
     "type": "js",
-    "modulePath": "linux-do/categories.js",
-    "sourceFile": "linux-do/categories.js",
+    "modulePath": "linux-do/feed.js",
+    "sourceFile": "linux-do/feed.js",
     "navigateBefore": "https://linux.do"
   },
   {
@@ -22214,6 +22251,7 @@
       "rank",
       "name",
       "slug",
+      "id",
       "count",
       "url"
     ],
@@ -23378,7 +23416,7 @@
     "description": "Validate Mercury reimbursement inputs and print the draft plan without opening a browser",
     "access": "read",
     "example": "opencli mercury reimbursement-plan --receipt /tmp/receipt.png --amount 140.00 --currency CNY --date 2026-06-26 --merchant \"Example Merchant\" --category \"Marketing & Advertising\" --notes \"Example business purpose.\" -f json",
-    "domain": "mercury.com",
+    "domain": "app.mercury.com",
     "strategy": "local",
     "browser": false,
     "args": [
@@ -26893,6 +26931,46 @@
     "sourceFile": "paperreview/submit.js"
   },
   {
+    "site": "pinduoduo",
+    "name": "search",
+    "description": "拼多多商品搜索（H5 首屏，需要登录态）",
+    "access": "read",
+    "domain": "mobile.yangkeduo.com",
+    "strategy": "cookie",
+    "browser": true,
+    "args": [
+      {
+        "name": "query",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "搜索关键词"
+      },
+      {
+        "name": "limit",
+        "type": "int",
+        "default": 10,
+        "required": false,
+        "help": "返回条数 (1-20，首屏上限)"
+      }
+    ],
+    "columns": [
+      "rank",
+      "title",
+      "price",
+      "price_label",
+      "group_price",
+      "sales",
+      "tags",
+      "goods_id",
+      "url"
+    ],
+    "type": "js",
+    "modulePath": "pinduoduo/search.js",
+    "sourceFile": "pinduoduo/search.js",
+    "navigateBefore": false
+  },
+  {
     "site": "pinterest",
     "name": "board-create",
     "description": "Create a new board on your account",
@@ -28372,7 +28450,7 @@
     "description": "Best products in a Product Hunt category",
     "access": "read",
     "domain": "www.producthunt.com",
-    "strategy": "intercept",
+    "strategy": "ui",
     "browser": true,
     "args": [
       {
@@ -28408,7 +28486,7 @@
     "description": "Today's top Product Hunt launches with vote counts",
     "access": "read",
     "domain": "www.producthunt.com",
-    "strategy": "intercept",
+    "strategy": "ui",
     "browser": true,
     "args": [
       {
@@ -30228,6 +30306,13 @@
         "default": 2,
         "required": false,
         "help": "Max expansion passes when --expand-more is on (1–5; each round can fan out new \"more\" stubs)"
+      },
+      {
+        "name": "allow-partial",
+        "type": "bool",
+        "default": false,
+        "required": false,
+        "help": "With --expand-more: if Reddit denies /api/morechildren (HTTP 401/403, network-security block, or rate limit), keep the comments already loaded and append a NOTICE row instead of failing"
       }
     ],
     "columns": [
@@ -30763,6 +30848,8 @@
     "columns": [
       "rank",
       "author",
+      "userId",
+      "profileUrl",
       "text",
       "likes",
       "time",
@@ -30951,6 +31038,16 @@
         "help": "Search keyword"
       },
       {
+        "name": "sort",
+        "type": "str",
+        "required": false,
+        "help": "Select latest or popular (comprehensive). Omit to keep the page order.",
+        "choices": [
+          "latest",
+          "popular"
+        ]
+      },
+      {
         "name": "limit",
         "type": "int",
         "default": 20,
@@ -30993,7 +31090,14 @@
         "type": "int",
         "default": 15,
         "required": false,
-        "help": "Number of notes to return"
+        "help": "Number of notes to return (1-1000)"
+      },
+      {
+        "name": "timeout",
+        "type": "int",
+        "default": 300,
+        "required": false,
+        "help": "Maximum loading time in seconds (1-1800)"
       }
     ],
     "columns": [
@@ -34785,6 +34889,37 @@
   },
   {
     "site": "taobao",
+    "name": "sku",
+    "description": "淘宝商品规格、价格与库存",
+    "access": "read",
+    "domain": "item.taobao.com",
+    "strategy": "cookie",
+    "browser": true,
+    "args": [
+      {
+        "name": "id",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "商品 ID"
+      }
+    ],
+    "columns": [
+      "item_id",
+      "sku_id",
+      "spec",
+      "price",
+      "sub_price",
+      "stock",
+      "saleable"
+    ],
+    "type": "js",
+    "modulePath": "taobao/sku.js",
+    "sourceFile": "taobao/sku.js",
+    "navigateBefore": false
+  },
+  {
+    "site": "taobao",
     "name": "whoami",
     "description": "Show the current logged-in taobao account",
     "access": "read",
@@ -37254,6 +37389,43 @@
   },
   {
     "site": "twitter",
+    "name": "list-members",
+    "description": "List the member accounts of a Twitter/X list",
+    "access": "read",
+    "domain": "x.com",
+    "strategy": "cookie",
+    "browser": true,
+    "args": [
+      {
+        "name": "listId",
+        "type": "string",
+        "required": true,
+        "positional": true,
+        "help": "Numeric ID of a Twitter/X list (e.g. from `opencli twitter lists`)"
+      },
+      {
+        "name": "limit",
+        "type": "int",
+        "default": 100,
+        "required": false,
+        "help": "Maximum number of members to return (default 100). Must be a positive integer."
+      }
+    ],
+    "columns": [
+      "screen_name",
+      "name",
+      "bio",
+      "followers",
+      "verified",
+      "user_id"
+    ],
+    "type": "js",
+    "modulePath": "twitter/list-members.js",
+    "sourceFile": "twitter/list-members.js",
+    "navigateBefore": "https://x.com"
+  },
+  {
+    "site": "twitter",
     "name": "list-remove",
     "description": "Remove a user from a Twitter/X list you own (toggles via UI; no-op if not currently a member)",
     "access": "write",
@@ -37840,6 +38012,8 @@
       "text",
       "created_at",
       "likes",
+      "retweets",
+      "replies",
       "views",
       "url",
       "has_media",
@@ -39639,6 +39813,52 @@
   },
   {
     "site": "weixin",
+    "name": "create-sticker",
+    "description": "创建微信公众号贴图草稿（支持多图，描述按换行分段）",
+    "access": "write",
+    "example": "opencli weixin create-sticker \"描述\" --images a.png,b.png --title 标题",
+    "domain": "mp.weixin.qq.com",
+    "strategy": "cookie",
+    "browser": true,
+    "args": [
+      {
+        "name": "content",
+        "type": "str",
+        "required": false,
+        "positional": true,
+        "help": "贴图描述 (最多1000字)"
+      },
+      {
+        "name": "images",
+        "type": "str",
+        "required": true,
+        "help": "贴图图片路径，逗号分隔，按顺序上传 (bmp/gif/jpg/png/webp)"
+      },
+      {
+        "name": "title",
+        "type": "str",
+        "required": false,
+        "help": "贴图标题 (最多20字，选填)"
+      },
+      {
+        "name": "timeout",
+        "type": "int",
+        "default": 180,
+        "required": false,
+        "help": "Max seconds for the overall command (default: 180)"
+      }
+    ],
+    "columns": [
+      "status",
+      "detail"
+    ],
+    "type": "js",
+    "modulePath": "weixin/create-sticker.js",
+    "sourceFile": "weixin/create-sticker.js",
+    "navigateBefore": false
+  },
+  {
+    "site": "weixin",
     "name": "download",
     "description": "下载微信公众号文章为 Markdown 格式",
     "access": "read",
@@ -39726,7 +39946,7 @@
     "name": "search",
     "description": "使用搜狗微信搜索公众号文章；如需导出正文 Markdown，请使用 weixin download 处理公众号文章链接",
     "access": "read",
-    "domain": "weixin.sogou.com",
+    "domain": "www.sogou.com",
     "strategy": "public",
     "browser": true,
     "args": [
@@ -41701,8 +41921,8 @@
       "url"
     ],
     "type": "js",
-    "modulePath": "xiaohongshu/creator-notes-summary.js",
-    "sourceFile": "xiaohongshu/creator-notes-summary.js",
+    "modulePath": "xiaohongshu/creator-notes.js",
+    "sourceFile": "xiaohongshu/creator-notes.js",
     "navigateBefore": false
   },
   {
@@ -41733,6 +41953,7 @@
       "rank",
       "id",
       "title",
+      "published_at",
       "views",
       "likes",
       "collects",
@@ -41741,7 +41962,9 @@
       "avg_view_time",
       "rise_fans",
       "top_source",
+      "top_source_pct",
       "top_interest",
+      "top_interest_pct",
       "url"
     ],
     "type": "js",
@@ -42393,8 +42616,11 @@
       "title",
       "author",
       "likes",
+      "collects",
+      "comments",
       "published_at",
-      "url"
+      "url",
+      "author_url"
     ],
     "type": "js",
     "modulePath": "xiaohongshu/search.js",
@@ -44183,6 +44409,13 @@
         "default": "",
         "required": false,
         "help": "Sort by: relevance, date, views, rating"
+      },
+      {
+        "name": "partial",
+        "type": "boolean",
+        "default": false,
+        "required": false,
+        "help": "Keep available rows at the continuation cap or on a repeated cursor"
       }
     ],
     "columns": [

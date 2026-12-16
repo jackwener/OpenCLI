@@ -3,7 +3,7 @@ import { normalizeReimbursementInput, receiptBasename } from './utils.js';
 
 cli({
     site: 'mercury',
-    domain: 'mercury.com',
+    domain: 'app.mercury.com',
     name: 'reimbursement-plan',
     description: 'Validate Mercury reimbursement inputs and print the draft plan without opening a browser',
     access: 'read',

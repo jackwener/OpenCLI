@@ -31,9 +31,10 @@ function readOptionalString(value, label) {
 
 cli({
   site: 'bilibili',
-  domain: 'bilibili.com',
+  domain: 'www.bilibili.com',
+  navigateBefore: true, // Require a browser without opening the homepage before the video.
   name: 'video',
-    access: 'read',
+  access: 'read',
   description: 'Get Bilibili video metadata (title, author, duration, stats, etc.)',
   strategy: Strategy.COOKIE,
   args: [
