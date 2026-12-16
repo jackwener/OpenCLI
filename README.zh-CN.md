@@ -20,9 +20,9 @@
   </tr>
   <tr>
     <td width="252" valign="middle">
-      <a href="https://www.thordata.com/products/serp-api?op=rhea&amp;from=dpt"><img src="assets/thordata.svg" width="240" height="80" alt="Thordata"></a>
+      <a href="https://www.thordata.com/products/serp-api?op=rhea&amp;from=CLI"><img src="assets/thordata.svg" width="240" height="80" alt="Thordata"></a>
     </td>
-    <td valign="middle"><b>赞助商 <a href="https://www.thordata.com/products/serp-api?op=rhea&amp;from=dpt">Thordata</a>（Sponsor）</b> — Give your AI agents live Google and Bing results with Thordata’s SERP API.</td>
+    <td valign="middle"><b>赞助商 <a href="https://www.thordata.com/products/serp-api?op=rhea&amp;from=CLI">Thordata</a>（Sponsor）</b> — Give your AI agents live Google and Bing results with Thordata’s SERP API.</td>
   </tr>
 </table>
 
