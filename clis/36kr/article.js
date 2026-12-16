@@ -1,5 +1,5 @@
 /**
- * 36kr article detail — INTERCEPT strategy.
+ * 36kr article detail.
  *
  * Fetches the full content of a 36kr article given its ID or URL.
  */
@@ -16,7 +16,7 @@ cli({
     access: 'read',
     description: '获取36氪文章正文内容',
     domain: 'www.36kr.com',
-    strategy: Strategy.INTERCEPT,
+    strategy: Strategy.UI,
     args: [
         { name: 'id', positional: true, required: true, help: 'Article ID or full 36kr article URL' },
     ],
@@ -26,7 +26,6 @@ cli({
         if (!articleId) {
             throw new CliError('INVALID_ARGUMENT', 'Invalid article ID or URL');
         }
-        await page.installInterceptor('36kr.com/api');
         await page.goto(`https://www.36kr.com/p/${articleId}`);
         await page.wait(5);
         const data = await page.evaluate(`

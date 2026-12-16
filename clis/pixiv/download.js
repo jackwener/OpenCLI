@@ -7,9 +7,10 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { cli, Strategy } from '@jackwener/opencli/registry';
-import { formatCookieHeader, httpDownload } from '@jackwener/opencli/download';
+import { httpDownload } from '@jackwener/opencli/download';
 import { formatBytes } from '@jackwener/opencli/download/progress';
 import { ArgumentError, CommandExecutionError, EmptyResultError, getErrorMessage } from '@jackwener/opencli/errors';
+import { parsePixivImageUrl } from './image-url.js';
 import { pixivFetch } from './utils.js';
 
 function normalizeArtworkId(value) {
@@ -49,25 +50,23 @@ cli({
         if (pages.length === 0) {
             throw new EmptyResultError('pixiv download', `No images found for illustration ${illustId}.`);
         }
-        // Extract cookies for authenticated downloads
-        const cookies = formatCookieHeader(await page.getCookies({ domain: 'pixiv.net' }));
         // Create output directory
         const outputDir = path.join(output, illustId);
         fs.mkdirSync(outputDir, { recursive: true });
         const results = [];
         for (let i = 0; i < pages.length; i++) {
             const p = pages[i];
-            const url = p.urls?.original || p.urls?.regular || '';
-            if (!url) {
+            const source = p?.urls?.original || p?.urls?.regular;
+            if (!source) {
                 results.push({ index: i + 1, type: 'image', status: 'failed', size: 'No URL' });
                 continue;
             }
             try {
-                const ext = path.extname(new URL(url).pathname) || '.jpg';
+                const { url, extension: ext } = parsePixivImageUrl(source, `Pixiv illustration ${illustId} page ${i + 1}`);
                 const filename = `${illustId}_p${i}${ext}`;
                 const destPath = path.join(outputDir, filename);
                 const result = await httpDownload(url, destPath, {
-                    cookies,
+                    allowHttpUrl: url => Boolean(parsePixivImageUrl(url, 'Pixiv image download')),
                     headers: { Referer: 'https://www.pixiv.net/' },
                     timeout: 60000,
                 });

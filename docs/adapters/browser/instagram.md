@@ -6,8 +6,8 @@
 
 | Command | Description |
 |---------|-------------|
-| `opencli instagram profile` | Get user profile info |
-| `opencli instagram search` | Search users |
+| `opencli instagram profile` | Read the requested profile. Missing counts stay null. |
+| `opencli instagram search` | Search accounts using the web search box |
 | `opencli instagram user` | Get recent posts from a user |
 | `opencli instagram explore` | Discover trending posts |
 | `opencli instagram followers` | List user's followers |
@@ -16,13 +16,15 @@
 | `opencli instagram collection-create` | Create a new saved-posts collection |
 | `opencli instagram collection-delete` | Delete a saved-posts collection by name or id |
 
+Profile and search use the Instagram web page. If Instagram asks for login or verification, complete it in your browser. A rate limit stops the read. A failed web request does not establish that the username is missing.
+
 ## Usage Examples
 
 ```bash
 # View a user's profile
 opencli instagram profile nasa
 
-# Search users
+# Search accounts using the web search box
 opencli instagram search nasa --limit 5
 
 # View a user's recent posts

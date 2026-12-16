@@ -1,5 +1,5 @@
-import { cli } from '@jackwener/opencli/registry';
-import { mapInstagramProfileRow, readInstagramProfileUser } from './_shared/profile-web-client.js';
+import { cli, Strategy } from '@jackwener/opencli/registry';
+import { readInstagramProfile } from './_shared/profile-web-client.js';
 cli({
     site: 'instagram',
     name: 'profile',
@@ -10,7 +10,8 @@ cli({
         { name: 'username', required: true, positional: true, help: 'Instagram username' },
     ],
     columns: ['username', 'name', 'followers', 'following', 'posts', 'verified', 'bio', 'avatar_url'],
+    strategy: Strategy.INTERCEPT,
     browser: true,
     navigateBefore: false,
-    func: async (page, kwargs) => [mapInstagramProfileRow(await readInstagramProfileUser(page, kwargs.username))],
+    func: (page, kwargs) => readInstagramProfile(page, kwargs.username),
 });

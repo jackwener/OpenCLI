@@ -1,7 +1,7 @@
 import { Command } from 'commander';
 import { emitFailure, emitResult } from '../command-output.js';
 import { installCommanderNamespaceStructuredHelp } from '../help.js';
-import { normalizeOutputFormat } from '../output-format.js';
+import { normalizeOutputFormat, OUTPUT_FORMAT_HELP } from '../output-format.js';
 import { render } from '../output.js';
 
 export function registerPluginCommands(program: Command): Command {
@@ -29,7 +29,7 @@ export function registerPluginCommands(program: Command): Command {
       else emitResult(results);
     });
   plugin.command('list').description('List installed plugins')
-    .option('-f, --format <fmt>', 'json, table, yaml, md, csv', normalizeOutputFormat, 'json')
+    .option('-f, --format <fmt>', OUTPUT_FORMAT_HELP, normalizeOutputFormat, 'json')
     .action(async opts => {
       const { listPlugins } = await import('../plugin.js');
       render(listPlugins(), { fmt: opts.format, fmtExplicit: true });
