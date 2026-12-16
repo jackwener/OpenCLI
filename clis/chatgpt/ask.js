@@ -2,36 +2,16 @@ import { cli, Strategy } from '@jackwener/opencli/registry';
 import { ArgumentError, CommandExecutionError } from '@jackwener/opencli/errors';
 import {
     CHATGPT_DOMAIN,
-    CHATGPT_URL,
-    currentChatGPTUrl,
-    ensureChatGPTComposer,
-    ensureOnChatGPT,
-    getBubbleCount,
+    prepareChatGPTPromptTarget,
+    getChatGPTResponsePairCounts,
+    getVisibleMessages,
     normalizeBooleanFlag,
-    openChatGPTConversation,
     requireNonEmptyPrompt,
     requirePositiveInt,
-    parseChatGPTConversationId,
     sendChatGPTMessage,
     selectChatGPTTool,
-    isGenerating,
-    startNewChat,
     waitForChatGPTResponse,
 } from './utils.js';
-
-async function waitForConversationUrl(page, timeoutSeconds = 30) {
-    const startTime = Date.now();
-    while (Date.now() - startTime < timeoutSeconds * 1000) {
-        const conversationUrl = await currentChatGPTUrl(page);
-        try {
-            const conversationId = parseChatGPTConversationId(conversationUrl);
-            return { conversationId, conversationUrl };
-        } catch {
-            await page.wait(1);
-        }
-    }
-    throw new CommandExecutionError('ChatGPT did not create a conversation URL after sending the message.');
-}
 
 export const askCommand = cli({
     site: 'chatgpt',
@@ -48,6 +28,7 @@ export const askCommand = cli({
         { name: 'timeout', type: 'int', default: 120, help: 'Max seconds to wait for response' },
         { name: 'new', type: 'boolean', default: false, help: 'Start a new chat before sending' },
         { name: 'conversation', valueRequired: true, help: 'Continue an existing ChatGPT conversation ID or /c/<id> URL' },
+        { name: 'project', valueRequired: true, help: 'Start a new chat inside a ChatGPT project ID or /g/g-p-<id> URL' },
         { name: 'wait', type: 'boolean', default: true, help: 'Wait for the assistant response after sending' },
         { name: 'deep-research', type: 'boolean', default: false, help: 'Enable ChatGPT 深度研究 (Deep Research)' },
         { name: 'web-search', type: 'boolean', default: false, help: 'Enable ChatGPT 网页搜索 (Web Search)' },
@@ -69,45 +50,23 @@ export const askCommand = cli({
                 'Choose one ChatGPT composer tool for this message.',
             );
         }
-        if (normalizeBooleanFlag(kwargs.new) && kwargs.conversation) {
-            throw new ArgumentError(
-                'chatgpt ask cannot use --new and --conversation together',
-                'Choose either a new chat or an existing conversation.',
-            );
-        }
+        const route = await prepareChatGPTPromptTarget(page, kwargs, 'ask');
         const tool = useDeepResearch ? 'deep-research' : (useWebSearch ? 'web-search' : null);
-
-        if (kwargs.conversation) {
-            await openChatGPTConversation(page, kwargs.conversation);
-        } else if (normalizeBooleanFlag(kwargs.new)) {
-            await startNewChat(page);
-        } else {
-            await ensureOnChatGPT(page);
-        }
-        // startNewChat / ensureOnChatGPT now wait for the composer selector
-        // after navigating, so the previous standalone 2 s settle is redundant.
-        await ensureChatGPTComposer(page, 'ChatGPT ask requires a logged-in ChatGPT session with a visible composer.');
         const selectedTool = tool ? await selectChatGPTTool(page, tool) : null;
 
-        const settleStart = Date.now();
-        while (await isGenerating(page)) {
-            if (Date.now() - settleStart > timeout * 1000) {
-                throw new CommandExecutionError('ChatGPT conversation is still generating; wait for it to finish before sending another message.');
-            }
-            await page.wait(3);
-        }
-
-        const baseline = await getBubbleCount(page);
-        const sent = await sendChatGPTMessage(page, prompt);
-        if (!sent) {
-            throw new CommandExecutionError('Failed to send message to ChatGPT', `Open ${CHATGPT_URL} and verify the composer is ready.`);
-        }
-
-        const { conversationId, conversationUrl } = await waitForConversationUrl(page);
+        const baselineMessages = await getVisibleMessages(page, { textOnly: true });
+        const baseline = baselineMessages.length;
+        const baselinePairCounts = getChatGPTResponsePairCounts(baselineMessages, prompt);
+        const sent = await sendChatGPTMessage(page, prompt, route);
+        if (!sent) throw new CommandExecutionError('ChatGPT did not submit the prompt. Check the composer and conversation.');
+        const { conversationId, conversationUrl } = sent;
         if (!shouldWait) {
             return [{ conversationId, conversationUrl, tool: selectedTool?.Tool ?? '', response: '' }];
         }
-        const response = await waitForChatGPTResponse(page, baseline, prompt, timeout);
+        const response = await waitForChatGPTResponse(page, baseline, prompt, timeout, {
+            baselinePairCounts,
+            conversationUrl,
+        });
         return [{ conversationId, conversationUrl, tool: selectedTool?.Tool ?? '', response }];
     },
 });

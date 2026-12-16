@@ -1,10 +1,15 @@
+import { readPublicFeed, searchLimit } from '../_shared/public-feed.js';
 import { CommandExecutionError } from '@jackwener/opencli/errors';
 import { cli, Strategy } from '@jackwener/opencli/registry';
-function headers() {
-    return {
-        'User-Agent': 'Mozilla/5.0',
-        Accept: 'application/json',
-    };
+async function readResults(url, label) {
+    const data = await readPublicFeed(url, {
+        label, seconds: 8, json: true,
+        headers: { 'User-Agent': 'Mozilla/5.0', Accept: 'application/json' },
+    });
+    if (!Array.isArray(data?.results) || data.results.some(item => !item || typeof item !== 'object' || Array.isArray(item))) {
+        throw new CommandExecutionError(`${label} returned malformed results`);
+    }
+    return data.results;
 }
 function trim(value) {
     return typeof value === 'string' ? value.replace(/\s+/g, ' ').trim() : '';
@@ -21,11 +26,7 @@ async function searchPosts(keyword, limit) {
     url.searchParams.set('query', keyword);
     url.searchParams.set('page', '0');
     url.searchParams.set('includePlatformResults', 'true');
-    const resp = await fetch(url, { headers: headers() });
-    if (!resp.ok)
-        throw new CommandExecutionError(`Substack post search failed: HTTP ${resp.status}`);
-    const data = await resp.json();
-    const results = Array.isArray(data?.results) ? data.results : [];
+    const results = await readResults(url, 'Substack post search');
     return results.slice(0, limit).map((item, index) => ({
         rank: index + 1,
         title: trim(item?.title),
@@ -39,11 +40,7 @@ async function searchPublications(keyword, limit) {
     const url = new URL('https://substack.com/api/v1/profile/search');
     url.searchParams.set('query', keyword);
     url.searchParams.set('page', '0');
-    const resp = await fetch(url, { headers: headers() });
-    if (!resp.ok)
-        throw new CommandExecutionError(`Substack publication search failed: HTTP ${resp.status}`);
-    const data = await resp.json();
-    const results = Array.isArray(data?.results) ? data.results : [];
+    const results = await readResults(url, 'Substack publication search');
     return results.slice(0, limit).map((item, index) => {
         const publication = item?.primaryPublication || item?.publicationUsers?.[0]?.publication || {};
         return {
@@ -71,7 +68,7 @@ cli({
     ],
     columns: ['rank', 'title', 'author', 'date', 'description', 'url'],
     func: async (args) => {
-        const limit = Math.max(1, Math.min(Number(args.limit) || 20, 50));
+        const limit = searchLimit(args.limit);
         return args.type === 'publications'
             ? searchPublications(args.keyword, limit)
             : searchPosts(args.keyword, limit);
