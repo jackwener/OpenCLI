@@ -44,12 +44,18 @@ cli({
         const grow = d.grow_info || {};
         return [
             { field: 'Name', value: d.name ?? '' },
-            { field: 'Followers', value: d.fans_count ?? 0 },
-            { field: 'Following', value: d.follow_count ?? 0 },
-            { field: 'Likes & Collects', value: d.faved_count ?? 0 },
-            { field: 'Creator Level', value: grow.level ?? 0 },
-            { field: 'Level Progress', value: `${grow.fans_count ?? 0}/${grow.max_fans_count ?? 0} fans` },
-            { field: 'Bio', value: (d.personal_desc ?? '').replace(/\\n/g, ' | ') },
+            { field: 'Account ID', value: d.red_num ?? null },
+            { field: 'Followers', value: d.fans_count ?? null },
+            { field: 'Following', value: d.follow_count ?? null },
+            { field: 'Likes & Collects', value: d.faved_count ?? null },
+            { field: 'Creator Level', value: grow.level ?? null },
+            {
+                field: 'Level Progress',
+                value: grow.fans_count == null || grow.max_fans_count == null
+                    ? null
+                    : `${grow.fans_count}/${grow.max_fans_count} fans`,
+            },
+            { field: 'Bio', value: d.personal_desc == null ? null : String(d.personal_desc).replace(/\\n/g, ' | ') },
         ];
     },
 });

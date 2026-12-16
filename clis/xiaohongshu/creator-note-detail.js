@@ -14,7 +14,7 @@ import { withCreatorCapture } from './creator-capture.js';
 import { creatorNoteId } from './note-helpers.js';
 const NOTE_DETAIL_DATETIME_RE = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/;
 const NOTE_DETAIL_METRICS = new Map([
-    ...['曝光数', '观看数', '封面点击率', '平均观看时长', '涨粉数'].map(metric => [metric, '基础数据']),
+    ...['曝光数', '观看数', '封面点击率', '平均观看时长', '完播率', '2秒退出率', '涨粉数'].map(metric => [metric, '基础数据']),
     ...['点赞数', '评论数', '收藏数', '分享数'].map(metric => [metric, '互动数据']),
 ]);
 const NOTE_DETAIL_NOISE_LINES = new Set([
@@ -156,6 +156,65 @@ export function appendAudienceRows(rows, payload) {
     appendAudiencePortraitGroup(rows, '年龄', payload?.audienceSourceDetail?.age);
     appendAudiencePortraitGroup(rows, '城市', payload?.audienceSourceDetail?.city);
     appendAudiencePortraitGroup(rows, '兴趣', payload?.audienceSourceDetail?.interest);
+    return rows;
+}
+export function readNoteInfoId(payload) {
+    const id = payload?.noteBase?.note_info?.id;
+    if (typeof id === 'number' && Number.isFinite(id))
+        return String(id);
+    if (typeof id === 'string' && id.trim())
+        return id.trim();
+    return null;
+}
+export function appendBaseRows(rows, payload) {
+    const base = payload?.noteBase;
+    if (!base || typeof base !== 'object')
+        return rows;
+    const hasBaseMetric = (metric) => rows.some((row) => row.section === '基础数据' && row.metric === metric);
+    const addPercent = (metric, value, withFans) => {
+        if (value == null || hasBaseMetric(metric))
+            return;
+        const extra = withFans == null ? '' : `粉丝 ${withFans}%`;
+        rows.push({ section: '基础数据', metric, value: `${value}%`, extra });
+    };
+    addPercent('完播率', base.full_view_rate, base.full_view_rate_with_fans);
+    addPercent('2秒退出率', base.exit_view2s_rate, base.exit_view2s_rate_with_fans);
+    addPercent('5秒留存率', base.finish5s_rate, base.finish5s_rate_with_fans);
+    if (base.play60s_count != null && !hasBaseMetric('播放60秒人数')) {
+        rows.push({
+            section: '基础数据',
+            metric: '播放60秒人数',
+            value: String(base.play60s_count),
+            extra: '',
+        });
+    }
+    if (base.interaction_rate != null && !hasBaseMetric('互动率')) {
+        const extra = base.interaction_rate_with_fans == null ? '' : `粉丝 ${base.interaction_rate_with_fans}%`;
+        rows.push({
+            section: '基础数据',
+            metric: '互动率',
+            value: `${base.interaction_rate}%`,
+            extra,
+        });
+    }
+    const info = base.note_info;
+    if (info && typeof info === 'object') {
+        const hasInfo = (metric) => rows.some((row) => row.section === '笔记信息' && row.metric === metric);
+        const responseId = readNoteInfoId(payload);
+        if (responseId) {
+            const noteIdRow = rows.find((row) => row.section === '笔记信息' && row.metric === 'note_id');
+            if (noteIdRow)
+                noteIdRow.value = responseId;
+            else
+                rows.unshift({ section: '笔记信息', metric: 'note_id', value: responseId, extra: '' });
+        }
+        if (typeof info.cover_url === 'string' && info.cover_url && !hasInfo('cover_url')) {
+            rows.push({ section: '笔记信息', metric: 'cover_url', value: info.cover_url, extra: '' });
+        }
+        if (info.type != null && String(info.type) && !hasInfo('note_type')) {
+            rows.push({ section: '笔记信息', metric: 'note_type', value: String(info.type), extra: '' });
+        }
+    }
     return rows;
 }
 function formatTrendTimestamp(ts, granularity) {
@@ -334,11 +393,19 @@ async function captureNoteDetailDomData(page, noteId) {
 export async function fetchCreatorNoteDetailRows(page, input) {
     const noteId = creatorNoteId(input);
     const apiPayload = await captureNoteDetailPayload(page, noteId);
+    const responseId = readNoteInfoId(apiPayload);
+    if (apiPayload?.noteBase && !responseId) {
+        throw new CommandExecutionError('xiaohongshu creator-note-detail: signed API noteBase.note_info.id is missing');
+    }
+    if (responseId && responseId !== noteId) {
+        throw new CommandExecutionError(`xiaohongshu creator-note-detail: response note id ${responseId} does not match requested ${noteId}`);
+    }
     const domData = await captureNoteDetailDomData(page, noteId);
     let rows = parseCreatorNoteDetailDomData(domData, noteId);
     if (rows.length === 0) {
         rows = parseCreatorNoteDetailText(domData.text || '', noteId);
     }
+    appendBaseRows(rows, apiPayload ?? undefined);
     appendTrendRows(rows, apiPayload ?? undefined);
     appendAudienceRows(rows, apiPayload ?? undefined);
     return rows;

@@ -20,7 +20,7 @@ export function captureKey(raw, paths, noteId) {
 
 // The dashboard signs its own requests following a client-side route change.
 // Observe only the chosen endpoints and leave the original response untouched.
-function observeCreator(id, paths, noteId, keyFor) {
+function observeCreator(id, paths, noteId, keyFor, route) {
     if (location.origin !== 'https://creator.xiaohongshu.com' || /^\/(?:login|passport)(?:\/|$)/.test(location.pathname)) return 'auth';
     if (!/^\/statistics(?:\/|$)/.test(location.pathname) || window.__opencliCreatorCapture) return 'unavailable';
     const records = Object.create(null);
@@ -64,14 +64,13 @@ function observeCreator(id, paths, noteId, keyFor) {
             const current = new URL(location.href);
             if (noteId) {
                 if (current.pathname !== '/statistics/note-detail' || current.searchParams.getAll('noteId').join() !== noteId) return null;
-            } else if (current.pathname !== '/statistics/data-analysis') return null;
+            } else if (current.pathname !== new URL(route, location.origin).pathname) return null;
             return records;
         },
     };
     window.addEventListener('pagehide', restore, { once: true });
     window.fetch = wrappedFetch;
     XMLHttpRequest.prototype.open = wrappedOpen;
-    const route = noteId ? '/statistics/note-detail?noteId=' + noteId : '/statistics/data-analysis?source=official';
     history.pushState({}, '', route);
     window.dispatchEvent(new PopStateEvent('popstate'));
     return 'ready';
@@ -86,16 +85,17 @@ export function parseCaptureMapPayload(raw) {
     throw new CommandExecutionError('Creator Center capture is no longer available.', 'Check the current dashboard and retry.');
 }
 
-export async function withCreatorCapture(page, paths, noteId, collect) {
+export async function withCreatorCapture(page, paths, noteId, collect, options = {}) {
     await page.goto('https://creator.xiaohongshu.com/statistics');
     const id = JSON.stringify(randomUUID());
     const current = `window.__opencliCreatorCapture?.id === ${id}`;
+    const route = options.route ?? (noteId ? '/statistics/note-detail?noteId=' + noteId : '/statistics/data-analysis?source=official');
     const read = async () => parseCaptureMapPayload(await page.evaluate(
         `${current} ? window.__opencliCreatorCapture.records : null`,
     ));
     try {
         const status = unwrapEvaluateResult(await (page.evaluateOnce ?? page.evaluate).call(page,
-            `(${observeCreator})(${id}, ${JSON.stringify(paths)}, ${JSON.stringify(noteId)}, ${captureKey})`));
+            `(${observeCreator})(${id}, ${JSON.stringify(paths)}, ${JSON.stringify(noteId)}, ${captureKey}, ${JSON.stringify(route)})`));
         if (status === 'auth') throw new AuthRequiredError('creator.xiaohongshu.com');
         if (status !== 'ready') throw new CommandExecutionError('Creator Center did not open the analytics dashboard.');
         return await collect(read);

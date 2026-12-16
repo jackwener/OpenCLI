@@ -275,12 +275,72 @@ describe('xiaohongshu creator-notes', () => {
                 likes: 692,
                 collects: 511,
                 comments: 2430,
+                shares: null,
+                impressions: null,
+                followersGained: null,
+                avgWatchSec: null,
+                coverCtr: null,
+                coverUrl: null,
                 url: 'https://creator.xiaohongshu.com/statistics/note-detail?noteId=6954f5e3000000001f0079f9',
             }]);
         }
         finally {
             dom.window.close();
         }
+    });
+
+    it('maps extra analyze-list fields for captured rows', async () => {
+        const cmd = getRegistry().get('xiaohongshu/creator-notes');
+        const captureMap = {
+            '/api/galaxy/creator/datacenter/note/analyze/list': {
+                ok: true,
+                body: JSON.stringify({
+                    data: {
+                        total: 1,
+                        note_infos: [{
+                            id: '6954f5e3000000001f0079f9',
+                            title: '测试笔记',
+                            post_time: 1767225600000,
+                            read_count: 1200,
+                            like_count: 30,
+                            fav_count: 20,
+                            comment_count: 5,
+                            share_count: 4,
+                            imp_count: 9000,
+                            increase_fans_count: 7,
+                            view_time_avg: 12.5,
+                            coverClickRate: 18.2,
+                            cover_url: 'https://sns-img.example/cover.jpg',
+                        }],
+                    },
+                }),
+            },
+        };
+        const page = createPageMock(undefined);
+        page.evaluate = vi.fn(async script => {
+            const source = String(script);
+            if (source.includes('function observeCreator')) return 'ready';
+            if (source.includes('__opencliCreatorCapture.records')) return captureMap;
+            return undefined;
+        });
+        const rows = await cmd.func(page, { limit: 1 });
+        expect(rows).toEqual([{
+            rank: 1,
+            id: '6954f5e3000000001f0079f9',
+            title: '测试笔记',
+            date: '2026年01月01日 08:00',
+            views: 1200,
+            likes: 30,
+            collects: 20,
+            comments: 5,
+            shares: 4,
+            impressions: 9000,
+            followersGained: 7,
+            avgWatchSec: 12.5,
+            coverCtr: 18.2,
+            coverUrl: 'https://sns-img.example/cover.jpg',
+            url: 'https://creator.xiaohongshu.com/statistics/note-detail?noteId=6954f5e3000000001f0079f9',
+        }]);
     });
 
 });
