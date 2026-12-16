@@ -2,7 +2,8 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { CommandExecutionError, TimeoutError } from '@jackwener/opencli/errors';
 import { cli, Strategy } from '@jackwener/opencli/registry';
-import { parseTweetUrl, unwrapBrowserResult } from './shared.js';
+import { evaluateOnce } from '@jackwener/opencli/browser/utils';
+import { buildTwitterArticleScopeSource, parseTweetUrl, unwrapBrowserResult } from './shared.js';
 import {
     COMPOSER_FILE_INPUT_SELECTOR,
     attachComposerImage,
@@ -14,6 +15,31 @@ import {
 const COMPOSER_SELECTOR = '[data-testid="tweetTextarea_0"]';
 const SUBMIT_POLL_MS = 500;
 const SUBMIT_TIMEOUT_MS = 15_000;
+const OPEN_POLL_MS = 250;
+
+// Serialized into the page. Poll only before opening the composer; keep the
+// final target/action proof synchronous with the one opening click.
+async function openTargetReply(findTargetArticle, owned, onTargetRoute, iterations, pollMs) {
+    const visible = (el) => !!el && el.isConnected
+        && !el.closest('[hidden], [aria-hidden="true"]')
+        && getComputedStyle(el).visibility !== 'hidden'
+        && (el.offsetParent !== null || el.getClientRects().length > 0);
+    for (let i = 0; i < iterations; i++) {
+        if (!onTargetRoute()) {
+            return { ok: false, message: 'The target tweet page changed before its Reply action was ready.' };
+        }
+        const article = findTargetArticle();
+        if (visible(article) && !Array.from(document.querySelectorAll('[role="dialog"]')).some(visible)) {
+            const buttons = owned(article, '[data-testid="reply"]').filter(visible);
+            if (buttons.length === 1 && !buttons[0].matches(':disabled,[aria-disabled="true"]')) {
+                buttons[0].click();
+                return { ok: true };
+            }
+        }
+        await new Promise(resolve => setTimeout(resolve, pollMs));
+    }
+    return { ok: false, message: 'Could not find a unique ready Reply action on the target tweet.' };
+}
 
 function buildReplyComposerUrl(rawUrl) {
     // Replaces the legacy local extractTweetId which used `/\/status\/(\d+)/`
@@ -63,18 +89,20 @@ async function openReplyComposer(page, rawUrl) {
     try {
         await page.wait({ selector: COMPOSER_SELECTOR, timeout: 15 });
         return { ok: true };
-    } catch {
+    } catch (error) {
+        if (!error?.message?.includes('Selector not found:')) throw error;
         // X sometimes leaves /compose/post?in_reply_to=<id> on the Home
         // timeline behind a loading dialog. Fall back to the canonical tweet
-        // page and click the visible Reply action there.
-        await page.goto(rawUrl, { waitUntil: 'load', settleMs: 2500 });
-        const clicked = requireReplyActionResult(await page.evaluate(`(() => {
-            const visible = (el) => !!el && (el.offsetParent !== null || el.getClientRects().length > 0);
-            const buttons = Array.from(document.querySelectorAll('[data-testid="reply"]'));
-            const btn = buttons.find((el) => visible(el) && !el.disabled && el.getAttribute('aria-disabled') !== 'true');
-            if (!btn) return { ok: false, message: 'Could not find the reply button on the target tweet.' };
-            btn.click();
-            return { ok: true };
+        // page. Its article/action can hydrate later than the page load event.
+        const { id } = parseTweetUrl(rawUrl);
+        await page.goto(`https://x.com/i/status/${id}`, { waitUntil: 'load', settleMs: 2500 });
+        // Opening a dialog is not idempotent: evaluate() can replay a script on
+        // target-navigation errors. Do not replay an opening whose result is lost.
+        const clicked = requireReplyActionResult(await evaluateOnce(page, `(async () => {
+            ${buildTwitterArticleScopeSource(id)}
+            return (${openTargetReply.toString()})(findTargetArticle, __twOwned,
+                () => __twGetStatusIdFromHref(window.location.href) === tweetId,
+                ${Math.ceil(SUBMIT_TIMEOUT_MS / OPEN_POLL_MS)}, ${OPEN_POLL_MS});
         })()`), 'Twitter target reply click');
         if (!clicked?.ok) return clicked;
         await page.wait({ selector: COMPOSER_SELECTOR, timeout: 15 });
@@ -236,6 +264,7 @@ cli({
         if (kwargs.image && kwargs['image-url']) {
             throw new CommandExecutionError('Use either --image or --image-url, not both.');
         }
+        const target = parseTweetUrl(kwargs.url);
         let localImagePath;
         let cleanupDir;
         try {
@@ -250,7 +279,6 @@ cli({
             // tweet page reply box, but X occasionally leaves that route on the
             // Home timeline behind a loading dialog. openReplyComposer falls
             // back to the target tweet's visible Reply action.
-            const target = parseTweetUrl(kwargs.url);
             const composer = await openReplyComposer(page, kwargs.url);
             if (!composer?.ok) {
                 throw new CommandExecutionError(composer?.message ?? 'Could not open the reply composer.', 'Open the tweet in the browser and check whether the reply box is available.');
