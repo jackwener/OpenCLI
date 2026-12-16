@@ -1030,13 +1030,16 @@ async function createOwnedTabLeaseUnlocked(leaseKey: string, initialUrl?: string
   // initial load can still expose about:blank, causing a duplicate tabs.update.
   const { windowId, initialTabId, idle } = await ensureOwnedContainerWindow(role, getWindowMode(leaseKey), cmd);
   let tab: chrome.tabs.Tab;
-
-  if (initialTabIsAvailable(initialTabId)) {
-    tab = await chrome.tabs.get(initialTabId);
-    if (idle) {
-      await consumeIdlePlaceholder(role, tab, windowId, idle.groupId);
-      ownedContainers[role].groupId = idle.groupId;
-    }
+  const fresh = cmd?.op === 'new-fresh';
+  const initial = initialTabIsAvailable(initialTabId) ? await chrome.tabs.get(initialTabId) : undefined;
+  const markerUrl = idle && initial?.url;
+  if (initial && idle) {
+    await consumeIdlePlaceholder(role, initial, windowId, idle.groupId);
+    ownedContainers[role].groupId = idle.groupId;
+  }
+  // A new window's initial tab is already fresh. An idle placeholder isn't.
+  if (initial && initialTabId !== undefined && !(fresh && idle)) {
+    tab = initial;
     if (!isTargetUrl(tab.url, targetUrl)) {
       tab = await chromeMutation('tabs.update', () => chrome.tabs.update(initialTabId, { url: targetUrl }), cmd);
       await new Promise(resolve => setTimeout(resolve, 300));
@@ -1050,6 +1053,18 @@ async function createOwnedTabLeaseUnlocked(leaseKey: string, initialUrl?: string
   const group = await ensureOwnedContainerGroup(role, windowId, [tabId]);
   const sessionWindowId = group?.windowId ?? tab.windowId;
   if (tab.windowId !== sessionWindowId) tab = await chrome.tabs.get(tabId);
+  if (fresh && idle && initial && idle.tabId !== tabId && windowId === sessionWindowId) {
+    // Creation and grouping yielded to Chrome. Never close a marker the user
+    // has since navigated, moved or regrouped, or the last tab in a window.
+    const live = await chrome.tabs.query({ windowId }).catch(() => []);
+    const old = live.find(t => t.id === idle.tabId);
+    if (old && !old.pendingUrl && !old.incognito && old.url === markerUrl
+      && (old.groupId ?? -1) === (idle.groupId ?? -1) && live.some(t => t.id === tabId)) {
+      await chromeMutation('tabs.remove', () => chrome.tabs.remove(idle.tabId), cmd).catch(() => {
+        // Tab creation succeeded. An unused marker must not turn it into a retry.
+      });
+    }
+  }
 
   setLeaseSession(leaseKey, {
     session: getSessionFromKey(leaseKey),
@@ -1859,7 +1874,8 @@ async function handleTabs(cmd: Command, leaseKey: string): Promise<Result> {
       }));
       return { id: cmd.id, ok: true, data };
     }
-    case 'new': {
+    case 'new':
+    case 'new-fresh': {
       if (cmd.url && !isSafeNavigationUrl(cmd.url)) {
         return { id: cmd.id, ok: false, error: 'Blocked URL scheme -- only http:// and https:// are allowed' };
       }

@@ -136,6 +136,12 @@ The extension observes native JavaScript dialogs per debugger attachment. A know
 
 Interactive grouping is optional. The profile preference `opencli_browser_tab_groups_enabled` defaults to true. An active owned lease or a verified idle marker anchors an ungrouped window. The browser-session group ledger or a verified idle marker establishes group ownership. An owned tab dragged into another group cannot authorize renaming or adopting it. Recovery restores leases without regrouping individual pages. First and additional tabs share a serialized lease acquisition path. A window or group can place a new tab. Only a newly created window's initial tab or a verified, unreserved idle marker may be reused by a new lease. Marker consumption rechecks the live URL, window membership and group placement after focus. Cleanup leaves shared, moved and navigating pages untouched. Failure to park a tab never authorizes deletion.
 
+`browser open --fresh` requests `tabs/new-fresh` and pins capture and navigation
+to the returned page. A stale fresh target never falls back to another tab.
+Older bridges reject the distinct operation before creation. A new window's
+first blank tab qualifies. A recovered idle marker can place a fresh tab,
+but can only be retired after checking both tabs again.
+
 Browser Bridge creates new owned background windows minimized on macOS. Chromium ignores minimization when `focused: false` is present, so that creation path omits focus and bounds. Reused containers and user-bound windows keep their state on background requests.
 
 Browser commands use one absolute deadline across queueing and attachment.

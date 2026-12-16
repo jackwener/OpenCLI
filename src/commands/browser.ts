@@ -377,7 +377,7 @@ async function getBrowserPage(
   session: string,
   targetPage?: string,
   profileSelection?: ProfileSelection,
-  opts: { windowMode?: BrowserWindowMode } = {},
+  opts: { windowMode?: BrowserWindowMode; skipStoredTarget?: boolean } = {},
 ): Promise<import('../types.js').IPage> {
   const { BrowserBridge } = await import('../browser/index.js');
   const bridge = new BrowserBridge();
@@ -393,6 +393,7 @@ async function getBrowserPage(
     windowMode: opts.windowMode ?? getBrowserWindowMode(undefined, 'foreground'),
   });
   const targetScope = getBrowserScope(session, profileSelection?.contextId);
+  if (opts.skipStoredTarget) return page;
   const resolvedTargetPage = targetPage
     ? await resolveBrowserTargetInSession(page, targetPage, { scope: targetScope, source: 'explicit' })
     : await resolveStoredBrowserTarget(page, targetScope);
@@ -662,11 +663,15 @@ export function registerBrowserCommands(program: Command): Command {
       let page: Awaited<ReturnType<typeof getBrowserPage>> | null = null;
       try {
         const command = args.at(-1) instanceof Command ? args.at(-1) as Command : undefined;
+        const fresh = command?.getOptionValue('fresh') === true;
+        if (fresh && getCommandOption(command, 'tab') !== undefined) {
+          return emitFailure({ code: 'invalid_args', message: 'Cannot combine --fresh with --tab.' }, EXIT_CODES.USAGE_ERROR);
+        }
         const targetPage = getBrowserTargetId(command);
         const session = getBrowserSession(command);
         const profileSelection = getBrowserProfileSelection(command);
         const windowMode = getBrowserWindowMode(command, 'foreground');
-        page = await getBrowserPage(session, targetPage, profileSelection, { windowMode });
+        page = await getBrowserPage(session, targetPage, profileSelection, { windowMode, skipStoredTarget: fresh });
         await fn(page, ...args);
       } catch (err) {
         if (isJavaScriptDialogMessage(getErrorMessage(err))) emitJavaScriptDialogError(getErrorMessage(err));
@@ -852,11 +857,29 @@ export function registerBrowserCommands(program: Command): Command {
 
   // ── Navigation ──
 
-  addBrowserTabOption(browser.command('open').argument('<url>').description('Open URL in the browser session'))
-    .action(browserAction(async (page, url) => {
+  addBrowserTabOption(
+    browser.command('open')
+      .argument('<url>')
+      .option('--fresh', 'Create a new automation tab instead of reusing an existing one')
+      .description('Open URL in the browser session'),
+  )
+    .action(browserAction(async (page, url, opts: { fresh?: boolean } = {}) => {
+      if (opts.fresh) {
+        if (!/^https?:\/\//.test(url) || !URL.canParse(url)) {
+          return emitFailure({ code: 'invalid_args', message: 'Expected an absolute HTTP or HTTPS URL for --fresh.' }, EXIT_CODES.USAGE_ERROR);
+        }
+        if (!page.newTab || !page.setActivePage) {
+          throw new CliError('unsupported_operation', 'This browser session does not support opening a fresh tab.', 'Update Browser Bridge and retry.');
+        }
+        const freshPage = await page.newTab(undefined, { fresh: true });
+        if (!freshPage) {
+          throw new CliError('missing_page_id', 'The new tab has no page identity.', 'Inspect browser tab list before opening another tab.');
+        }
+        page.setActivePage(freshPage);
+      }
       // Start session-level capture before navigation (catches initial requests)
       const hasSessionCapture = await page.startNetworkCapture?.() ?? false;
-      await page.goto(url);
+      await (opts.fresh ? page.goto(url, { allowStaleRetry: false }) : page.goto(url));
       await page.wait(2);
       // Fallback: inject JS interceptor when session capture is unavailable
       if (!hasSessionCapture) {
