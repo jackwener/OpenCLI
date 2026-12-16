@@ -54,7 +54,7 @@ function errorMessage(err: unknown): string {
 }
 
 /** Error codes meaning the executor's outcome is genuinely unknown — never auto-retry. */
-const UNKNOWN_OUTCOME_CODES = new Set(['command_result_unknown', 'command_lost', 'result_evicted', 'detached_mid_command', 'cdp_timeout']);
+const UNKNOWN_OUTCOME_CODES = new Set(['command_result_unknown', 'command_lost', 'result_evicted', 'detached_mid_command', 'cdp_timeout', 'chrome_call_timeout', 'outcome_unknown']);
 
 /**
  * True when a thrown error carries an unknown-outcome code — the browser-side
@@ -97,7 +97,7 @@ function findBrowserErrorCode(err: unknown, codes: ReadonlySet<string>): string 
  * These are authoritative — the message-pattern tables below are only a
  * fallback for extensions that predate error codes.
  *
- * `detached_mid_command` and `cdp_timeout` are deliberately non-retryable:
+ * Mid-command detach, CDP and Chrome call timeouts are non-retryable:
  * the action may still have taken effect. Legacy message matching is only
  * advice for replay-safe callers, never permission to dispatch a write again.
  */

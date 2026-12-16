@@ -134,6 +134,11 @@ Interactive grouping is optional. The profile preference `opencli_browser_tab_gr
 Browser Bridge creates new owned background windows minimized on macOS. Chromium ignores minimization when `focused: false` is present, so that creation path omits focus and bounds. Reused containers and user-bound windows keep their state on background requests.
 
 Browser commands use one absolute deadline across queueing and attachment.
+The bridge bounds Chrome window creation, tab creation and navigation calls
+to 30 seconds or the remaining command budget, whichever is shorter. A late
+Chrome reply cannot resume a lease acquisition. `chrome_call_timeout` means
+the operation might have taken effect. Keep the page for inspection and
+report `outcome: unknown` without replaying the command.
 Only typed pre-dispatch failures authorize a new transport attempt. Page exceptions
 carry `evaluation_failed` even if the message resembles a debugger error. Pipeline
 step retries apply only to `wait` and `snapshot`. Scripts, store actions and
