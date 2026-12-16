@@ -1,3 +1,4 @@
+import { pageReadError } from '../_shared/browser-errors.js';
 import { cli, Strategy } from '@jackwener/opencli/registry';
 import { ArgumentError, AuthRequiredError, CommandExecutionError } from '@jackwener/opencli/errors';
 import { decodeLinkedinRedirect, findJobDescriptionRoot, readJobPage } from './job-page.js';
@@ -251,13 +252,9 @@ async function fetchJobCards(page, input) {
 // Report a missing description per row. An auth wall stops the entire batch.
 async function enrichJobDetails(page, jobs) {
     const enriched = [];
-    for (let i = 0; i < jobs.length; i++) {
-        const job = jobs[i];
-        console.error(`[opencli:linkedin] Fetching details ${i + 1}/${jobs.length}: ${job.title}`);
+    for (const job of jobs) {
         if (!job.url) {
-            const reason = 'no url';
-            console.error(`[opencli:linkedin] Skipping detail for "${job.title}": ${reason}`);
-            enriched.push({ ...job, description: null, apply_url: null, detail_error: reason });
+            enriched.push({ ...job, description: null, apply_url: null, detail_error: 'no url' });
             continue;
         }
         try {
@@ -273,9 +270,9 @@ async function enrichJobDetails(page, jobs) {
         catch (err) {
             if (err instanceof AuthRequiredError)
                 throw err;
-            const reason = `fetch failed: ${err?.message || err}`;
-            console.error(`[opencli:linkedin] Detail fetch failed for ${job.url}: ${reason}`);
-            enriched.push({ ...job, description: null, apply_url: null, detail_error: reason });
+            const failure = pageReadError(err, 'LinkedIn job detail interrupted.', 'Check the active job tab before retrying.');
+            if (failure.code !== 'COMMAND_EXEC') throw failure;
+            enriched.push({ ...job, description: null, apply_url: null, detail_error: 'fetch failed: job unavailable' });
         }
     }
     return enriched;

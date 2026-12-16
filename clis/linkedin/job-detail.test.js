@@ -77,6 +77,34 @@ describe('linkedin job-detail adapter', () => {
     expect(row).toMatchObject({ title: 'Engineer', description: 'Build.' });
   });
 
+  it('does not replace the rendered job with an unlinked recommendation', async () => {
+    const { page } = jobPage(`<main><h1>Analyst</h1><div id="job-details">Forecast trends.</div>
+      <script type="application/ld+json">{"@type":"JobPosting","title":"Other role","description":"Other company"}</script></main>`);
+    await expect(command.func(page, { 'job-url': '123' })).resolves.toMatchObject([
+      { title: 'Analyst', description: 'Forecast trends.' },
+    ]);
+  });
+
+  it('prefers a linked posting to an unlinked recommendation or an unrelated Apply button', async () => {
+    const { page } = jobPage(`<main><h1>Analyst</h1><div id="job-details">Clipped</div>
+      <aside><a href="/company/side/">Side</a><a href="https://example.org/other">Apply</a></aside>
+      <script type="application/ld+json">[
+        {"@type":"JobPosting","title":"Analyst","url":"/jobs/view/123/","description":"Full description"},
+        {"@type":"JobPosting","title":"Other"}
+      ]</script></main>`);
+    await expect(command.func(page, { 'job-url': '123' })).resolves.toMatchObject([
+      { title: 'Analyst', description: 'Full description', company: '', apply_url: '', company_url: '' },
+    ]);
+  });
+
+  it('does not infer counts, dates or work mode from the description or sidebar', async () => {
+    const { page } = jobPage(`<main><h1>Analyst</h1><div id="job-details">Support Hybrid projects.</div>
+      <aside>Over 800 applicants · Posted 9 days ago</aside></main>`);
+    await expect(command.func(page, { 'job-url': '123' })).resolves.toMatchObject([
+      { title: 'Analyst', applicants: '', workplace_type: '', listed: '' },
+    ]);
+  });
+
   it('refuses a different landed job', async () => {
     const { page } = jobPage('<main><h1>Other job</h1></main>', 'https://www.linkedin.com/jobs/view/999/');
     await expect(command.func(page, { 'job-url': 'https://www.linkedin.com/jobs/view/123/' }))

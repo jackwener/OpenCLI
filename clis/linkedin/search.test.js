@@ -111,6 +111,14 @@ describe('linkedin enrichJobDetails (silent failure fix)', () => {
         };
     }
 
+    it('stops reading subsequent jobs after an interrupted browser action', async () => {
+        const page = makeFakePage();
+        page.goto.mockRejectedValueOnce(Object.assign(new Error('diagnostic-only'), { code: 'cdp_timeout' }));
+        await expect(enrichJobDetails(page, [{ url: '123' }, { url: '234' }]))
+            .rejects.toMatchObject({ code: 'cdp_timeout', message: expect.not.stringContaining('diagnostic-only') });
+        expect(page.goto).toHaveBeenCalledTimes(1);
+    });
+
     it('surfaces detail_error="no url" when row has no URL (instead of silent empty string)', async () => {
         const page = makeFakePage();
         const out = await enrichJobDetails(page, [
@@ -126,14 +134,15 @@ describe('linkedin enrichJobDetails (silent failure fix)', () => {
     });
 
     it('surfaces detail_error="fetch failed: ..." when goto throws (no silent swallow)', async () => {
-        const page = makeFakePage({ gotoFails: ['network down'] });
+        const page = makeFakePage({ gotoFails: ['diagnostic-only'] });
         const out = await enrichJobDetails(page, [
             { rank: 1, title: 'Fetch Fail', company: 'X', url: 'https://www.linkedin.com/jobs/view/1' },
         ]);
         expect(out).toHaveLength(1);
         expect(out[0].description).toBeNull();
         expect(out[0].apply_url).toBeNull();
-        expect(out[0].detail_error).toMatch(/^fetch failed: .*network down/);
+        expect(out[0].detail_error).toMatch(/^fetch failed:/);
+        expect(out[0].detail_error).not.toContain('diagnostic-only');
     });
 
     it('surfaces detail_error="missing description" on empty description (signals upstream gap, not crash)', async () => {

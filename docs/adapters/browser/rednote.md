@@ -67,4 +67,6 @@ The rednote command files are thin shims that import the DOM-extraction IIFEs an
 
 ## Search order
 
+Changing the active search page or query during filtering or scrolling stops the command with `target_navigated`.
+
 `--sort latest` requests the newest notes. `--sort popular` selects the site's comprehensive order, which can include other ranking signals besides likes. Omit `--sort` to keep the order shown on the page. An explicit sort fails if the page does not expose the control or confirm the chosen option.
