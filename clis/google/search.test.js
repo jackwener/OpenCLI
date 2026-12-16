@@ -1,8 +1,10 @@
 import { describe, it, expect, vi } from 'vitest';
 import { JSDOM } from 'jsdom';
 
-const { __test__ } = await import('./search.js');
-const { command, parseTbs, buildSearchUrl } = __test__;
+import { getRegistry } from '@jackwener/opencli/registry';
+import './search.js';
+
+const command = getRegistry().get('google/search');
 
 function createPageMock(evaluateResult = { items: [] }) {
     return {
@@ -13,11 +15,17 @@ function createPageMock(evaluateResult = { items: [] }) {
 }
 
 function createDomPageMock(html, url = 'https://www.google.com/search?q=test') {
-    const dom = new JSDOM(html, { url });
+    const dom = new JSDOM(html, { url, runScripts: 'outside-only' });
     return {
         goto: vi.fn().mockResolvedValue(undefined),
         wait: vi.fn().mockResolvedValue(undefined),
-        evaluate: vi.fn(async (source) => Function('document', `return (${source});`)(dom.window.document)),
+        evaluate: vi.fn(async (source) => {
+            try {
+                return dom.window.eval(typeof source === 'function' ? `(${source})()` : source);
+            } finally {
+                dom.window.close();
+            }
+        }),
     };
 }
 
@@ -28,24 +36,19 @@ describe('google search', () => {
         expect(tbsArg).toMatchObject({ name: 'tbs', choices: ['d', 'w', 'm', 'y'] });
     });
 
-    it('normalizes valid --tbs values and rejects invalid ones before navigation', async () => {
-        expect(parseTbs(undefined)).toBe('');
-        expect(parseTbs('d')).toBe('qdr:d');
-        expect(parseTbs('w')).toBe('qdr:w');
-        expect(parseTbs('m')).toBe('qdr:m');
-        expect(parseTbs('y')).toBe('qdr:y');
-        expect(parseTbs(' qdr:W ')).toBe('qdr:w');
-        expect(buildSearchUrl({ keyword: 'GLM-5 release', limit: 5, lang: 'en' }, 'qdr:m'))
-            .toBe('https://www.google.com/search?q=GLM-5%20release&hl=en&num=5&tbs=qdr:m');
-
+    it('passes the selected time range to Google', async () => {
         const page = createPageMock({
             items: [{ type: 'result', title: 'GLM-5', url: 'https://example.com', date: '5 days ago', snippet: 'Release notes' }],
         });
         await command.func(page, { keyword: 'GLM-5 release', limit: 5, lang: 'en', tbs: 'm' });
-        expect(page.goto).toHaveBeenCalledWith('https://www.google.com/search?q=GLM-5%20release&hl=en&num=5&tbs=qdr:m');
+        const url = new URL(page.goto.mock.calls[0][0]);
+        expect(Object.fromEntries(url.searchParams)).toEqual({ q: 'GLM-5 release', hl: 'en', num: '5', tbs: 'qdr:m' });
+    });
+
+    it.each([{ tbs: 'invalid' }, { limit: -1 }, { limit: 101 }])('rejects %j before navigation', async (args) => {
 
         const invalidPage = createPageMock();
-        await expect(command.func(invalidPage, { keyword: 'test', limit: 5, lang: 'en', tbs: 'invalid' }))
+        await expect(command.func(invalidPage, { keyword: 'test', ...args }))
             .rejects.toMatchObject({ code: 'ARGUMENT' });
         expect(invalidPage.goto).not.toHaveBeenCalled();
     });
@@ -131,6 +134,38 @@ describe('google search', () => {
                 snippet: '',
             },
         ]);
+    });
+
+    it('does not pick a title date, borrow one across cards, or exceed the limit', async () => {
+        const page = createDomPageMock(`<div id="rso">
+            <div><div><a href="https://example.com/a"><h3>Report <span>Jan 1, 2020</span></h3></a></div></div>
+            <div><a href="https://example.com/b"><h3>Two</h3></a><time>3 days ago</time></div>
+        </div>`);
+        const rows = await command.func(page, { keyword: 'report', limit: 1 });
+        expect(rows).toHaveLength(1);
+        expect(rows[0].date).toBe('');
+    });
+
+    it('keeps a short localized snippet and its adjacent time', async () => {
+        const page = createDomPageMock(`<div id="rso">
+          <div data-hveid="a"><a href="https://example.com/a"><h3>发布</h3></a>
+          <div class="VwiC3b">3天前 — 版本说明</div></div></div>`);
+        const rows = await command.func(page, { keyword: '发布' });
+        expect(rows[0]).toMatchObject({ date: '3天前', snippet: '版本说明' });
+    });
+
+    it('isolates each unmarked result and its standalone date', async () => {
+        const page = createDomPageMock(`<div id="rso"><div>
+            <div><a href="https://example.com/a"><h3>Report <span>Jan 1, 2020</span></h3></a></div>
+            <div><a href="https://example.com/b"><h3>Two</h3></a><span>3 days ago</span></div>
+        </div></div>`);
+        const rows = await command.func(page, { keyword: 'report' });
+        expect(rows.map(row => row.date)).toEqual(['', '3 days ago']);
+    });
+
+    it('distinguishes an absent result container from an empty result list', async () => {
+        await expect(command.func(createDomPageMock('<main>Consent</main>'), { keyword: 'test' }))
+            .rejects.toMatchObject({ code: 'COMMAND_EXEC' });
     });
 
     it('throws NOT_FOUND when #rso contains no extractable results', async () => {

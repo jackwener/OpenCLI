@@ -2429,8 +2429,6 @@ name = "opencli-app"
 version = "0.1.38"
 dependencies = [
  "libc",
- "objc2-app-kit",
- "objc2-foundation",
  "rusqlite",
  "serde",
  "serde_json",

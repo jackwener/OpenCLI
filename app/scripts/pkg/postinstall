@@ -10,26 +10,48 @@ KEEP_AWAKE_PLIST="/Library/LaunchDaemons/com.opencli.browserbridge.keepawake.pli
 RECEIPT_DIR="/Library/Application Support/BrowserBridge"
 RECEIPT_PATH="$RECEIPT_DIR/install-receipt.json"
 INSTALLED_AT="@$(date +%s)"
-PKG_VERSION="$(defaults read "$APP_BUNDLE/Contents/Info.plist" CFBundleShortVersionString 2>/dev/null || echo unknown)"
+PKG_VERSION="$(defaults read "$APP_BUNDLE/Contents/Info.plist" CFBundleShortVersionString 2>/dev/null || true)"
+if [ -n "$PKG_VERSION" ]; then
+  PKG_VERSION_JSON="\"$PKG_VERSION\""
+else
+  PKG_VERSION_JSON="null"
+fi
+
+stop_running_app_for_console_user() {
+  console_user="$(stat -f %Su /dev/console 2>/dev/null || true)"
+  if [ -z "$console_user" ] || [ "$console_user" = "root" ]; then
+    return 0
+  fi
+  console_uid="$(id -u "$console_user" 2>/dev/null || true)"
+  if [ -z "$console_uid" ]; then
+    return 0
+  fi
+  # Stop both current OpenCLIApp and any legacy BrowserBridge.app process before replacing.
+  pkill -u "$console_uid" -x opencli-app 2>/dev/null || true
+  pkill -u "$console_uid" -f "^$LEGACY_APP_BUNDLE/Contents/MacOS/" 2>/dev/null || true
+  wait_ticks=0
+  while [ "$wait_ticks" -lt 15 ] && {
+    pgrep -u "$console_uid" -x opencli-app >/dev/null 2>&1 ||
+    pgrep -u "$console_uid" -f "^$LEGACY_APP_BUNDLE/Contents/MacOS/" >/dev/null 2>&1
+  }; do
+    sleep 0.2
+    wait_ticks=$((wait_ticks + 1))
+  done
+  pkill -KILL -u "$console_uid" -x opencli-app 2>/dev/null || true
+  pkill -KILL -u "$console_uid" -f "^$LEGACY_APP_BUNDLE/Contents/MacOS/" 2>/dev/null || true
+}
 
 restart_app_for_console_user() {
   console_user="$(stat -f %Su /dev/console 2>/dev/null || true)"
   if [ -z "$console_user" ] || [ "$console_user" = "root" ]; then
     return 0
   fi
-
   console_uid="$(id -u "$console_user" 2>/dev/null || true)"
   if [ -z "$console_uid" ]; then
     return 0
   fi
-
-  # A pkg install replaces files on disk, but a menu-bar app process keeps
-  # running the old binary until it is restarted. Restart it so users do not
-  # keep invoking stale updater/config code after installation.
-  pkill -x opencli-app 2>/dev/null || true
-  sleep 0.5
   launchctl asuser "$console_uid" sudo -u "$console_user" \
-    open -na "$APP_BUNDLE" 2>/dev/null || true
+    open -a "$APP_BUNDLE" 2>/dev/null || true
 }
 
 if [ ! -x "$APP_BINARY" ]; then
@@ -38,19 +60,24 @@ if [ ! -x "$APP_BINARY" ]; then
   exit 1
 fi
 
-if [ -d "$LEGACY_APP_BUNDLE" ] && [ "$LEGACY_APP_BUNDLE" != "$APP_BUNDLE" ]; then
+stop_running_app_for_console_user
+
+if [ -d "$LEGACY_APP_BUNDLE" ] && [ ! -L "$LEGACY_APP_BUNDLE" ] && [ "$LEGACY_APP_BUNDLE" != "$APP_BUNDLE" ]; then
   rm -rf "$LEGACY_APP_BUNDLE"
 fi
 
+chown root:wheel "$CLI_PATH" 2>/dev/null || true
 chmod 0755 "$CLI_PATH"
 
 if [ -f "$KEEP_AWAKE_HELPER" ]; then
+  chown root:wheel "$KEEP_AWAKE_HELPER" || echo "warning: failed to chown keep-awake helper: $KEEP_AWAKE_HELPER" >&2
   chmod 0755 "$KEEP_AWAKE_HELPER" || echo "warning: failed to chmod keep-awake helper: $KEEP_AWAKE_HELPER" >&2
 else
   echo "warning: keep-awake helper missing after install: $KEEP_AWAKE_HELPER" >&2
 fi
 
 if [ -f "$KEEP_AWAKE_PLIST" ]; then
+  chown root:wheel "$KEEP_AWAKE_PLIST" || echo "warning: failed to chown keep-awake plist: $KEEP_AWAKE_PLIST" >&2
   chmod 0644 "$KEEP_AWAKE_PLIST" || echo "warning: failed to chmod keep-awake plist: $KEEP_AWAKE_PLIST" >&2
 else
   echo "warning: keep-awake plist missing after install: $KEEP_AWAKE_PLIST" >&2
@@ -62,7 +89,7 @@ cat >"$RECEIPT_PATH" <<JSON
   "schemaVersion": 1,
   "installedAt": "$INSTALLED_AT",
   "installedBy": "pkg",
-  "pkgVersion": "$PKG_VERSION",
+  "pkgVersion": $PKG_VERSION_JSON,
   "shimPath": "$CLI_PATH",
   "managedShimMarker": "OPENCLIAPP_MANAGED_SHIM"
 }

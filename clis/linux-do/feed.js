@@ -12,11 +12,10 @@
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { ArgumentError, AuthRequiredError, CommandExecutionError } from '@jackwener/opencli/errors';
+import { ArgumentError } from '@jackwener/opencli/errors';
 import { cli, Strategy } from '@jackwener/opencli/registry';
-import { BROWSER_JSON_SNIFF_FN, throwIfLoginWall } from '@jackwener/opencli/utils';
+import { ensureLinuxDoHome, fetchLinuxDoJson } from './client.js';
 import { toLocalTime } from './format.js';
-const LINUX_DO_HOME = 'https://linux.do';
 const LINUX_DO_METADATA_TTL_MS = 24 * 60 * 60 * 1000;
 let liveTagsPromise = null;
 let liveCategoriesPromise = null;
@@ -65,55 +64,6 @@ async function writeMetadataCache(name, data) {
     catch {
         // Cache write failures should never block command execution.
     }
-}
-async function ensureLinuxDoHome(page) {
-    if (!page)
-        throw new CommandExecutionError('Browser page required');
-    await page.goto(LINUX_DO_HOME);
-    await page.wait(2);
-}
-export async function fetchLinuxDoJson(page, apiPath, options = {}) {
-    if (!options.skipNavigate) {
-        await ensureLinuxDoHome(page);
-    }
-    if (!page)
-        throw new CommandExecutionError('Browser page required');
-    const result = await page.evaluate(`(async () => {
-    ${BROWSER_JSON_SNIFF_FN}
-    try {
-      const payload = await fetchJsonOrLoginWall(${JSON.stringify(apiPath)}, { credentials: 'include' });
-      if (payload?.__loginWall) return { kind: 'login-wall', sentinel: payload };
-      if (payload?.error) return { kind: 'http', status: payload.error };
-      return { kind: 'ok', data: payload };
-    } catch (error) {
-      return { kind: 'exception', detail: error instanceof Error ? error.message : String(error) };
-    }
-  })()`);
-    if (!result) {
-        throw new CommandExecutionError('linux.do returned an empty browser response');
-    }
-    if (result.kind === 'login-wall') {
-        throwIfLoginWall(result.sentinel, { url: apiPath });
-    }
-    if (result.kind === 'http') {
-        if (typeof result.status !== 'number') {
-            throw new CommandExecutionError('linux.do response reported a non-numeric HTTP status.');
-        }
-        if (result.status === 401 || result.status === 403) {
-            throw new AuthRequiredError('linux.do', `linux.do returned HTTP ${result.status}`);
-        }
-        const hint = result.status === 429
-            ? 'Stop retrying this channel and wait for the channel cooldown.'
-            : undefined;
-        throw new CommandExecutionError(`linux.do request failed: HTTP ${result.status ?? 'unknown'}`, hint);
-    }
-    if (result.kind === 'exception') {
-        throw new CommandExecutionError(`linux.do request failed: ${result.detail}`);
-    }
-    if (result.kind !== 'ok') {
-        throw new CommandExecutionError(`Unexpected linux.do response: ${JSON.stringify(result)}`);
-    }
-    return result.data;
 }
 function findMatchingTag(records, value) {
     const raw = value.trim();

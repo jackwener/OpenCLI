@@ -1,13 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-const { mockDownloadMedia, mockFormatCookieHeader } = vi.hoisted(() => ({
+const { mockDownloadMedia } = vi.hoisted(() => ({
     mockDownloadMedia: vi.fn(),
-    mockFormatCookieHeader: vi.fn(() => 'ct0=token'),
 }));
 vi.mock('@jackwener/opencli/download/media-download', () => ({
     downloadMedia: mockDownloadMedia,
-}));
-vi.mock('@jackwener/opencli/download', () => ({
-    formatCookieHeader: mockFormatCookieHeader,
 }));
 import { getRegistry } from '@jackwener/opencli/registry';
 import { ArgumentError, AuthRequiredError, CliError, CommandExecutionError, EmptyResultError } from '@jackwener/opencli/errors';
@@ -92,7 +88,6 @@ describe('twitter download helpers', () => {
     beforeEach(() => {
         mockDownloadMedia.mockReset();
         mockDownloadMedia.mockResolvedValue([{ index: 1, type: 'image', status: 'success', size: '1 KB' }]);
-        mockFormatCookieHeader.mockClear();
     });
 
     it('builds a UserMedia URL with userId, count and cursor', () => {
@@ -330,8 +325,9 @@ describe('twitter download helpers', () => {
             output: './out',
             subdir: 'jack',
             filenamePrefix: 'jack',
-            cookies: 'ct0=token',
+            browserCookies: expect.arrayContaining([expect.objectContaining({ domain: '.x.com' })]),
         }));
+        expect(mockDownloadMedia.mock.calls[0][1]).not.toHaveProperty('cookies');
         expect(rows).toEqual([
             {
                 index: 1,

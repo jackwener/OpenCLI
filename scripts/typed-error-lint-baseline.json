@@ -265,14 +265,6 @@
   },
   {
     "rule": "silent-clamp",
-    "command": "google/search",
-    "file": "clis/google/search.js",
-    "line": 27,
-    "text": "const limit = Math.max(1, Math.min(Number(args.limit), 100));",
-    "occurrence": 0
-  },
-  {
-    "rule": "silent-clamp",
     "command": "google/trends",
     "file": "clis/google/trends.js",
     "line": 21,
@@ -473,14 +465,6 @@
   },
   {
     "rule": "silent-clamp",
-    "command": "sinablog/search",
-    "file": "clis/sinablog/search.js",
-    "line": 51,
-    "text": "func: async (args) => searchSinaBlog(args.keyword, Math.max(1, Math.min(Number(args.limit) || 20, 50))),",
-    "occurrence": 0
-  },
-  {
-    "rule": "silent-clamp",
     "command": "sinafinance/news",
     "file": "clis/sinafinance/news.js",
     "line": 39,
@@ -581,14 +565,6 @@
     "file": "clis/stackoverflow/read.js",
     "line": 125,
     "text": "const pageSize = Math.min(SE_MAX_PAGE_SIZE, answers.length * commentsLimit);",
-    "occurrence": 0
-  },
-  {
-    "rule": "silent-clamp",
-    "command": "substack/search",
-    "file": "clis/substack/search.js",
-    "line": 74,
-    "text": "const limit = Math.max(1, Math.min(Number(args.limit) || 20, 50));",
     "occurrence": 0
   },
   {
@@ -973,14 +949,6 @@
     "file": "clis/weibo/feed.js",
     "line": 45,
     "text": "if (!data.ok) return { error: 'API error: ' + (data.msg || 'unknown') };",
-    "occurrence": 0
-  },
-  {
-    "rule": "silent-sentinel",
-    "command": "xiaohongshu/download",
-    "file": "clis/xiaohongshu/download.js",
-    "line": 53,
-    "text": "result.author = authorEl?.textContent?.trim() || 'unknown';",
     "occurrence": 0
   },
   {

@@ -2,29 +2,38 @@
 //!
 //! Supports Google Chrome (Stable/Beta/Canary), Microsoft Edge, Brave, Arc,
 //! Chromium, Vivaldi, and optional user-configured custom browser paths on
-//! both macOS and Windows.
+//! macOS, Windows, and Linux.
 //!
 //! Key guarantees:
-//! - On macOS, resolves registered bundle URLs through LaunchServices
-//!   (`NSWorkspace`) AND scans `/Applications`, `~/Applications`, and mounted
-//!   `/Volumes/*/Applications`, so browsers installed on external volumes are
-//!   discovered reliably.
-//! - Parses XML `Contents/Info.plist` in-process and caches versions by
-//!   `(path, mtime)` instead of spawning `/usr/libexec/PlistBuddy` every 5s.
-//! - Persists user preferences (`selectedBrowserId`, `customBrowserPath`,
-//!   `windowMode`, `closeOwnedTab`) under the app support directory.
+//! - On macOS, queries thread-safe CoreServices LaunchServices
+//!   (`LSCopyApplicationURLsForBundleIdentifier`) with explicit `CFRelease`
+//!   (zero AppKit `NSWorkspace` main-thread hazards, zero Objective-C
+//!   autorelease leaks) and scans `/Applications`, `~/Applications`, and
+//!   `/Volumes/*/Applications`.
+//! - On Windows, reads `App Paths` in-process via Win32 `RegGetValueW`
+//!   (handling `REG_SZ` & `REG_EXPAND_SZ`, zero `reg.exe` subprocesses).
+//! - Caches full browser discovery with a 60s TTL (invalidated on explicit
+//!   refresh or preference change) so 5s bridge polls never hammer LaunchServices,
+//!   network `/Volumes` mounts, or the Windows registry.
+//! - Validates `customBrowserPath` before persistence or execution.
 
 use serde::{Deserialize, Serialize};
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "macos")]
 use std::process::Command;
-#[cfg(not(windows))]
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
-#[cfg(not(windows))]
+use std::time::{Duration, Instant};
+#[cfg(target_os = "macos")]
 use std::time::SystemTime;
+
+const BROWSER_DISCOVERY_CACHE_TTL: Duration = Duration::from_secs(60);
+
+static PREFS_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -84,6 +93,88 @@ pub fn normalize_browser_preferences(mut prefs: BrowserPreferences) -> BrowserPr
     prefs
 }
 
+#[cfg(windows)]
+fn normalize_windows_verbatim_path(path: PathBuf) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+        let bytes = stripped.as_bytes();
+        if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\' {
+            return PathBuf::from(stripped);
+        }
+    }
+    path
+}
+
+/// Validate a user-supplied custom browser path so arbitrary files, directories,
+/// or scripts cannot be persisted and later executed by `open_browser_bridge_target`.
+pub fn validate_custom_browser_path(raw: &str) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Custom browser path cannot be empty.".to_string());
+    }
+    if trimmed.chars().any(|ch| ch.is_control() || ch == '\0') {
+        return Err("Custom browser path contains invalid control characters.".to_string());
+    }
+    let path = PathBuf::from(trimmed);
+    if !path.is_absolute() {
+        return Err("Custom browser path must be an absolute path.".to_string());
+    }
+    if !path.exists() {
+        return Err(format!("Custom browser path does not exist: {trimmed}"));
+    }
+
+    // Canonicalize BEFORE checking extension / bundle structure so symlinks like
+    // `fake.app -> /tmp/not_an_app` or `fake.exe -> script.bat` cannot bypass validation
+    // or persist a canonical target that fails re-validation on next discovery.
+    let canonical = fs::canonicalize(&path)
+        .map_err(|e| format!("Failed to resolve custom browser path {trimmed}: {e}"))?;
+    #[cfg(windows)]
+    let canonical = normalize_windows_verbatim_path(canonical);
+
+    #[cfg(target_os = "macos")]
+    {
+        let is_app = canonical
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("app"))
+            .unwrap_or(false);
+        if !is_app || !canonical.is_dir() || !canonical.join("Contents/Info.plist").is_file() {
+            return Err(
+                "Custom browser path on macOS must resolve to a valid .app bundle containing Contents/Info.plist."
+                    .to_string(),
+            );
+        }
+        return Ok(canonical);
+    }
+
+    #[cfg(windows)]
+    {
+        let is_exe = canonical
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("exe"))
+            .unwrap_or(false);
+        if !is_exe || !canonical.is_file() {
+            return Err(
+                "Custom browser path on Windows must resolve to an existing .exe file.".to_string(),
+            );
+        }
+        return Ok(canonical);
+    }
+
+    #[cfg(all(not(target_os = "macos"), not(windows)))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = fs::metadata(&canonical).map_err(|e| e.to_string())?;
+        if !meta.is_file() || (meta.permissions().mode() & 0o111) == 0 {
+            return Err(
+                "Custom browser path must resolve to an existing executable file.".to_string(),
+            );
+        }
+        Ok(canonical)
+    }
+}
+
 pub fn read_browser_preferences(path: &Path) -> BrowserPreferences {
     fs::read_to_string(path)
         .ok()
@@ -96,14 +187,27 @@ pub fn write_browser_preferences(
     path: &Path,
     prefs: &BrowserPreferences,
 ) -> Result<BrowserPreferences, String> {
-    let normalized = normalize_browser_preferences(prefs.clone());
+    let mut normalized = normalize_browser_preferences(prefs.clone());
+    if let Some(ref custom) = normalized.custom_browser_path {
+        let validated = validate_custom_browser_path(custom)?;
+        normalized.custom_browser_path = Some(validated.to_string_lossy().to_string());
+    }
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     let payload = serde_json::to_vec_pretty(&normalized).map_err(|e| e.to_string())?;
-    let tmp = path.with_extension("json.tmp");
+    let seq = PREFS_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("browser-preferences.json");
+    let tmp = path.with_file_name(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
     fs::write(&tmp, payload).map_err(|e| e.to_string())?;
-    fs::rename(&tmp, path).map_err(|e| e.to_string())?;
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err.to_string());
+    }
+    invalidate_browser_discovery_cache();
     Ok(normalized)
 }
 
@@ -118,8 +222,10 @@ struct BrowserDescriptor {
     macos_app_name: &'static str,
     #[cfg_attr(not(windows), allow(dead_code))]
     windows_rel_paths: &'static [&'static str],
+    /// Unique Windows `App Paths` registry exe name (None when shared with
+    /// Chrome Stable so Beta/Canary/Chromium don't duplicate or misattribute).
     #[cfg_attr(not(windows), allow(dead_code))]
-    windows_exe_name: &'static str,
+    windows_app_paths_exe: Option<&'static str>,
 }
 
 const SUPPORTED_BROWSERS: &[BrowserDescriptor] = &[
@@ -130,7 +236,7 @@ const SUPPORTED_BROWSERS: &[BrowserDescriptor] = &[
         macos_bundle_id: "com.google.Chrome",
         macos_app_name: "Google Chrome.app",
         windows_rel_paths: &["Google/Chrome/Application/chrome.exe"],
-        windows_exe_name: "chrome.exe",
+        windows_app_paths_exe: Some("chrome.exe"),
     },
     BrowserDescriptor {
         id: "edge",
@@ -139,7 +245,7 @@ const SUPPORTED_BROWSERS: &[BrowserDescriptor] = &[
         macos_bundle_id: "com.microsoft.edgemac",
         macos_app_name: "Microsoft Edge.app",
         windows_rel_paths: &["Microsoft/Edge/Application/msedge.exe"],
-        windows_exe_name: "msedge.exe",
+        windows_app_paths_exe: Some("msedge.exe"),
     },
     BrowserDescriptor {
         id: "brave",
@@ -148,7 +254,7 @@ const SUPPORTED_BROWSERS: &[BrowserDescriptor] = &[
         macos_bundle_id: "com.brave.Browser",
         macos_app_name: "Brave Browser.app",
         windows_rel_paths: &["BraveSoftware/Brave-Browser/Application/brave.exe"],
-        windows_exe_name: "brave.exe",
+        windows_app_paths_exe: Some("brave.exe"),
     },
     BrowserDescriptor {
         id: "arc",
@@ -156,8 +262,8 @@ const SUPPORTED_BROWSERS: &[BrowserDescriptor] = &[
         extensions_url: "chrome://extensions",
         macos_bundle_id: "company.thebrowser.Browser",
         macos_app_name: "Arc.app",
-        windows_rel_paths: &["Arc/Application/Arc.exe"],
-        windows_exe_name: "Arc.exe",
+        windows_rel_paths: &[],
+        windows_app_paths_exe: None,
     },
     BrowserDescriptor {
         id: "chromium",
@@ -166,7 +272,7 @@ const SUPPORTED_BROWSERS: &[BrowserDescriptor] = &[
         macos_bundle_id: "org.chromium.Chromium",
         macos_app_name: "Chromium.app",
         windows_rel_paths: &["Chromium/Application/chrome.exe"],
-        windows_exe_name: "chrome.exe",
+        windows_app_paths_exe: None,
     },
     BrowserDescriptor {
         id: "vivaldi",
@@ -175,7 +281,7 @@ const SUPPORTED_BROWSERS: &[BrowserDescriptor] = &[
         macos_bundle_id: "com.vivaldi.Vivaldi",
         macos_app_name: "Vivaldi.app",
         windows_rel_paths: &["Vivaldi/Application/vivaldi.exe"],
-        windows_exe_name: "vivaldi.exe",
+        windows_app_paths_exe: Some("vivaldi.exe"),
     },
     BrowserDescriptor {
         id: "chrome-beta",
@@ -184,7 +290,7 @@ const SUPPORTED_BROWSERS: &[BrowserDescriptor] = &[
         macos_bundle_id: "com.google.Chrome.beta",
         macos_app_name: "Google Chrome Beta.app",
         windows_rel_paths: &["Google/Chrome Beta/Application/chrome.exe"],
-        windows_exe_name: "chrome.exe",
+        windows_app_paths_exe: None,
     },
     BrowserDescriptor {
         id: "chrome-canary",
@@ -193,21 +299,49 @@ const SUPPORTED_BROWSERS: &[BrowserDescriptor] = &[
         macos_bundle_id: "com.google.Chrome.canary",
         macos_app_name: "Google Chrome Canary.app",
         windows_rel_paths: &["Google/Chrome SxS/Application/chrome.exe"],
-        windows_exe_name: "chrome.exe",
+        windows_app_paths_exe: None,
     },
 ];
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
 static VERSION_CACHE: OnceLock<Mutex<HashMap<PathBuf, (Option<SystemTime>, Option<String>)>>> =
     OnceLock::new();
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
 fn version_cache() -> &'static Mutex<HashMap<PathBuf, (Option<SystemTime>, Option<String>)>> {
     VERSION_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BrowserDiscoveryCacheKey {
+    home: Option<PathBuf>,
+    env_browser: Option<String>,
+    env_chrome: Option<String>,
+    custom_browser_path: Option<String>,
+}
+
+struct BrowserDiscoveryCacheEntry {
+    key: BrowserDiscoveryCacheKey,
+    checked_at: Instant,
+    browsers: Vec<DetectedBrowser>,
+}
+
+static BROWSER_DISCOVERY_CACHE: OnceLock<Mutex<Option<BrowserDiscoveryCacheEntry>>> =
+    OnceLock::new();
+
+fn browser_discovery_cache() -> &'static Mutex<Option<BrowserDiscoveryCacheEntry>> {
+    BROWSER_DISCOVERY_CACHE.get_or_init(|| Mutex::new(None))
+}
+
+pub fn invalidate_browser_discovery_cache() {
+    if let Ok(mut cache) = browser_discovery_cache().lock() {
+        *cache = None;
+    }
+}
+
 /// Extract `<key>CFBundleShortVersionString</key><string>...</string>` from an XML plist
 /// without spawning `/usr/libexec/PlistBuddy`.
+#[cfg(any(target_os = "macos", test))]
 pub fn parse_xml_plist_short_version(content: &str) -> Option<String> {
     const KEY_TAG: &str = "<key>CFBundleShortVersionString</key>";
     let start = content.find(KEY_TAG)?;
@@ -267,7 +401,7 @@ pub fn read_browser_version(app_path: &Path) -> Option<String> {
             .map(|(_, version)| version);
     }
 
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
     {
         let info = app_path.join("Contents/Info.plist");
         let mtime = fs::metadata(&info).and_then(|m| m.modified()).ok();
@@ -303,22 +437,95 @@ pub fn read_browser_version(app_path: &Path) -> Option<String> {
         }
         version
     }
+
+    #[cfg(all(not(target_os = "macos"), not(windows)))]
+    {
+        let _ = app_path;
+        None
+    }
 }
 
+/// Thread-safe, zero-autorelease-leak macOS LaunchServices bundle lookup via
+/// CoreServices + CoreFoundation C APIs (safe to call from background threads).
 #[cfg(target_os = "macos")]
 fn macos_registered_app_url(bundle_id: &str) -> Option<PathBuf> {
-    use objc2_app_kit::NSWorkspace;
-    use objc2_foundation::NSString;
+    use core::ffi::c_void;
 
-    let workspace = NSWorkspace::sharedWorkspace();
-    let ns_id = NSString::from_str(bundle_id);
-    let url = workspace.URLForApplicationWithBundleIdentifier(&ns_id)?;
-    let path = url.path()?;
-    let path_str = path.to_string();
-    if path_str.is_empty() {
-        None
-    } else {
-        Some(PathBuf::from(path_str))
+    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFStringCreateWithBytes(
+            alloc: *const c_void,
+            bytes: *const u8,
+            num_bytes: isize,
+            encoding: u32,
+            is_external_representation: u8,
+        ) -> *const c_void;
+        fn CFArrayGetCount(the_array: *const c_void) -> isize;
+        fn CFArrayGetValueAtIndex(the_array: *const c_void, idx: isize) -> *const c_void;
+        fn CFURLGetFileSystemRepresentation(
+            url: *const c_void,
+            resolve_against_base: u8,
+            buffer: *mut u8,
+            max_buf_len: isize,
+        ) -> u8;
+        fn CFRelease(cf: *const c_void);
+    }
+
+    #[link(name = "CoreServices", kind = "framework")]
+    extern "C" {
+        fn LSCopyApplicationURLsForBundleIdentifier(
+            in_bundle_identifier: *const c_void,
+            out_error: *mut *const c_void,
+        ) -> *const c_void;
+    }
+
+    let bytes = bundle_id.as_bytes();
+    unsafe {
+        let cf_id = CFStringCreateWithBytes(
+            core::ptr::null(),
+            bytes.as_ptr(),
+            bytes.len() as isize,
+            K_CF_STRING_ENCODING_UTF8,
+            0,
+        );
+        if cf_id.is_null() {
+            return None;
+        }
+        let mut cf_err: *const c_void = core::ptr::null();
+        let urls = LSCopyApplicationURLsForBundleIdentifier(cf_id, &mut cf_err);
+        CFRelease(cf_id);
+        if !cf_err.is_null() {
+            CFRelease(cf_err);
+        }
+        if urls.is_null() {
+            return None;
+        }
+
+        let mut found: Option<PathBuf> = None;
+        let count = CFArrayGetCount(urls);
+        let mut buf = [0u8; 4096];
+        for idx in 0..count {
+            let cf_url = CFArrayGetValueAtIndex(urls, idx);
+            if cf_url.is_null() {
+                continue;
+            }
+            if CFURLGetFileSystemRepresentation(cf_url, 1, buf.as_mut_ptr(), buf.len() as isize)
+                != 0
+            {
+                let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+                if let Ok(path_str) = std::str::from_utf8(&buf[..end]) {
+                    let candidate = PathBuf::from(path_str);
+                    if candidate.exists() {
+                        found = Some(candidate);
+                        break;
+                    }
+                }
+            }
+        }
+        CFRelease(urls);
+        found
     }
 }
 
@@ -361,34 +568,77 @@ pub fn macos_browser_candidates_for(
     candidates
 }
 
+/// In-process Windows `App Paths` registry lookup via Win32 `RegGetValueW`
+/// (zero `reg.exe` subprocess spawns; expands `REG_EXPAND_SZ` automatically).
 #[cfg(windows)]
 fn windows_app_path_from_registry(exe_name: &str) -> Option<PathBuf> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x08000000;
-    for hive in ["HKCU", "HKLM"] {
-        let key = format!(
-            r"{hive}\Software\Microsoft\Windows\CurrentVersion\App Paths\{exe_name}"
-        );
-        let output = Command::new("reg")
-            .creation_flags(CREATE_NO_WINDOW)
-            .args(["query", &key, "/ve"])
-            .output()
-            .ok()?;
-        if !output.status.success() {
+    use core::ffi::c_void;
+
+    const HKEY_CURRENT_USER: isize = 0x8000_0001u32 as i32 as isize;
+    const HKEY_LOCAL_MACHINE: isize = 0x8000_0002u32 as i32 as isize;
+    // Passing RRF_RT_REG_SZ without RRF_NOEXPAND accepts both REG_SZ and
+    // REG_EXPAND_SZ (expanding environment variables automatically).
+    const RRF_RT_REG_SZ: u32 = 0x0000_0002;
+    const ERROR_SUCCESS: i32 = 0;
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegGetValueW(
+            hkey: isize,
+            lp_sub_key: *const u16,
+            lp_value: *const u16,
+            dw_flags: u32,
+            pdw_type: *mut u32,
+            pv_data: *mut c_void,
+            pcb_data: *mut u32,
+        ) -> i32;
+    }
+
+    let sub_key: Vec<u16> = format!(
+        r"Software\Microsoft\Windows\CurrentVersion\App Paths\{exe_name}"
+    )
+    .encode_utf16()
+    .chain(std::iter::once(0))
+    .collect();
+
+    for hive in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
+        let mut size_bytes: u32 = 0;
+        let query_len = unsafe {
+            RegGetValueW(
+                hive,
+                sub_key.as_ptr(),
+                core::ptr::null(),
+                RRF_RT_REG_SZ,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                &mut size_bytes,
+            )
+        };
+        if query_len != ERROR_SUCCESS || size_bytes < 2 || size_bytes > 65_536 {
             continue;
         }
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        for line in stdout.lines() {
-            if let Some(idx) = line.find("REG_SZ") {
-                let raw = line[idx + "REG_SZ".len()..]
-                    .trim()
-                    .trim_matches('"');
-                if !raw.is_empty() {
-                    let path = PathBuf::from(raw);
-                    if path.exists() {
-                        return Some(path);
-                    }
-                }
+        let mut wide = vec![0u16; (size_bytes as usize).div_ceil(2)];
+        let status = unsafe {
+            RegGetValueW(
+                hive,
+                sub_key.as_ptr(),
+                core::ptr::null(),
+                RRF_RT_REG_SZ,
+                core::ptr::null_mut(),
+                wide.as_mut_ptr() as *mut c_void,
+                &mut size_bytes,
+            )
+        };
+        if status != ERROR_SUCCESS {
+            continue;
+        }
+        let end = wide.iter().position(|&c| c == 0).unwrap_or(wide.len());
+        let raw = String::from_utf16_lossy(&wide[..end]);
+        let trimmed = raw.trim().trim_matches('"');
+        if !trimmed.is_empty() {
+            let path = PathBuf::from(trimmed);
+            if path.is_file() {
+                return Some(path);
             }
         }
     }
@@ -416,6 +666,51 @@ fn infer_custom_browser_name(path: &Path) -> String {
         .unwrap_or_else(|| "Custom Browser".to_string())
 }
 
+fn non_empty_env_var(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+fn discovery_cache_key(prefs: &BrowserPreferences, home: Option<&Path>) -> BrowserDiscoveryCacheKey {
+    BrowserDiscoveryCacheKey {
+        home: home.map(Path::to_path_buf),
+        env_browser: non_empty_env_var("OPENCLI_BROWSER_PATH"),
+        env_chrome: non_empty_env_var("OPENCLI_CHROME_PATH"),
+        custom_browser_path: prefs.custom_browser_path.clone(),
+    }
+}
+
+/// Cached wrapper around `detect_supported_browsers` with a 60s TTL so
+/// 5-second background bridge polls do not repeatedly query LaunchServices,
+/// network `/Volumes` mounts, or the Windows registry.
+pub fn detect_supported_browsers_cached(
+    prefs: &BrowserPreferences,
+    home: Option<&Path>,
+    force_refresh: bool,
+) -> Vec<DetectedBrowser> {
+    let key = discovery_cache_key(prefs, home);
+    if !force_refresh {
+        if let Ok(cache) = browser_discovery_cache().lock() {
+            if let Some(entry) = cache.as_ref() {
+                if entry.key == key && entry.checked_at.elapsed() < BROWSER_DISCOVERY_CACHE_TTL {
+                    return entry.browsers.clone();
+                }
+            }
+        }
+    }
+    let browsers = detect_supported_browsers(prefs, home);
+    if let Ok(mut cache) = browser_discovery_cache().lock() {
+        *cache = Some(BrowserDiscoveryCacheEntry {
+            key,
+            checked_at: Instant::now(),
+            browsers: browsers.clone(),
+        });
+    }
+    browsers
+}
+
 /// Detect all supported Chromium-family browsers installed on the system,
 /// plus any valid custom browser configured via env (`OPENCLI_BROWSER_PATH` /
 /// `OPENCLI_CHROME_PATH`) or persisted `BrowserPreferences`.
@@ -426,26 +721,20 @@ pub fn detect_supported_browsers(
     let mut detected = Vec::new();
     let mut seen_paths = HashSet::new();
 
-    // 1. Custom browser override (env or persisted preference).
-    let custom_raw = std::env::var("OPENCLI_BROWSER_PATH")
-        .ok()
-        .or_else(|| std::env::var("OPENCLI_CHROME_PATH").ok())
+    // 1. Custom browser override (env or persisted preference), strictly validated.
+    let custom_raw = non_empty_env_var("OPENCLI_BROWSER_PATH")
+        .or_else(|| non_empty_env_var("OPENCLI_CHROME_PATH"))
         .or_else(|| prefs.custom_browser_path.clone());
     if let Some(raw) = custom_raw {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() {
-            let path = PathBuf::from(trimmed);
-            if path.exists() {
-                let canonical = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-                seen_paths.insert(canonical);
-                detected.push(DetectedBrowser {
-                    id: "custom".to_string(),
-                    name: infer_custom_browser_name(&path),
-                    path: path.to_string_lossy().to_string(),
-                    version: read_browser_version(&path),
-                    extensions_url: infer_extensions_url(&path).to_string(),
-                });
-            }
+        if let Ok(validated) = validate_custom_browser_path(&raw) {
+            seen_paths.insert(validated.clone());
+            detected.push(DetectedBrowser {
+                id: "custom".to_string(),
+                name: infer_custom_browser_name(&validated),
+                path: validated.to_string_lossy().to_string(),
+                version: read_browser_version(&validated),
+                extensions_url: infer_extensions_url(&validated).to_string(),
+            });
         }
     }
 
@@ -483,7 +772,7 @@ pub fn detect_supported_browsers(
                 for base in &windows_bases {
                     for rel in desc.windows_rel_paths {
                         let candidate = base.join(rel);
-                        if candidate.exists() {
+                        if candidate.is_file() {
                             found_win = Some(candidate);
                             break;
                         }
@@ -493,7 +782,9 @@ pub fn detect_supported_browsers(
                     }
                 }
                 if found_win.is_none() {
-                    found_win = windows_app_path_from_registry(desc.windows_exe_name);
+                    if let Some(exe_name) = desc.windows_app_paths_exe {
+                        found_win = windows_app_path_from_registry(exe_name);
+                    }
                 }
                 found_win
             }
@@ -630,6 +921,43 @@ mod tests {
             read_browser_version(&external_app).as_deref(),
             Some("155.0.8059.40")
         );
+        // CoreServices LaunchServices call succeeds cleanly on a background-safe path.
+        let safari = macos_registered_app_url("com.apple.Safari");
+        if let Some(p) = safari {
+            assert_eq!(p.extension().and_then(|e| e.to_str()), Some("app"));
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn validates_custom_browser_path_strictly() {
+        let root = make_temp_dir("validate-custom");
+        // Reject relative, missing, and non-browser script files.
+        assert!(validate_custom_browser_path("relative/path").is_err());
+        assert!(validate_custom_browser_path(&root.join("missing").to_string_lossy()).is_err());
+        let script = root.join("evil.sh");
+        fs::write(&script, "#!/bin/sh\necho hi\n").unwrap();
+        assert!(validate_custom_browser_path(&script.to_string_lossy()).is_err());
+
+        #[cfg(target_os = "macos")]
+        {
+            let bad_app = root.join("Empty.app");
+            fs::create_dir_all(&bad_app).unwrap();
+            assert!(validate_custom_browser_path(&bad_app.to_string_lossy()).is_err());
+
+            let good_app = root.join("CustomChrome.app");
+            fs::create_dir_all(good_app.join("Contents")).unwrap();
+            fs::write(good_app.join("Contents/Info.plist"), "<plist/>").unwrap();
+            assert!(validate_custom_browser_path(&good_app.to_string_lossy()).is_ok());
+        }
+
+        #[cfg(windows)]
+        {
+            let good_exe = root.join("chrome.exe");
+            fs::write(&good_exe, b"MZ").unwrap();
+            assert!(validate_custom_browser_path(&good_exe.to_string_lossy()).is_ok());
+        }
+
         let _ = fs::remove_dir_all(&root);
     }
 

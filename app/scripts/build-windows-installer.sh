@@ -44,17 +44,48 @@ fi
 # Tauri production mode is gated by the `custom-protocol` feature. `tauri build`
 # passes it automatically, but our macOS-hosted Windows cross-build must do it
 # explicitly or the WebView opens the dev server URL (127.0.0.1:1420).
+# Also pass TAURI_ENV_TARGET_TRIPLE so tauri-codegen reads the Windows target
+# config (skipping tauri.macos.conf.json), and merge tauri.release.conf.json so
+# official signed release builds embed the updater endpoint & pubkey.
+RELEASE_CONF="$ROOT/src-tauri/tauri.release.conf.json"
+USE_OFFICIAL_UPDATER="${ENABLE_OFFICIAL_UPDATER:-1}"
+rm -f "$INSTALLER" "$INSTALLER.sig"
+
+if [ "$USE_OFFICIAL_UPDATER" = "1" ]; then
+  TAURI_CONFIG="$(cat "$RELEASE_CONF")"
+  export TAURI_CONFIG
+else
+  unset TAURI_CONFIG || true
+fi
+export TAURI_ENV_TARGET_TRIPLE="$TARGET"
+
 (cd "$ROOT/src-tauri" && cargo xwin build \
   --target "$TARGET" \
   --release \
   --features custom-protocol \
   --bin opencli-app)
 
-(cd "$ROOT" && npx tauri bundle \
+# Avoid leaking TAURI_CONFIG into `tauri bundle`, which receives explicit `--config` overlays.
+unset TAURI_CONFIG || true
+
+set -- npx tauri bundle \
   --target "$TARGET" \
   --bundles nsis \
-  --config '{"bundle":{"createUpdaterArtifacts":true}}' \
-  --ci 2>&1 | tee "$BUNDLE_LOG")
+  --ci
+if [ "$USE_OFFICIAL_UPDATER" = "1" ]; then
+  set -- "$@" --config "$RELEASE_CONF"
+fi
+set -- "$@" --config '{"bundle":{"createUpdaterArtifacts":true}}'
+
+set +e
+(cd "$ROOT" && "$@") >"$BUNDLE_LOG" 2>&1
+bundle_rc=$?
+set -e
+cat "$BUNDLE_LOG"
+if [ "$bundle_rc" -ne 0 ]; then
+  echo "npx tauri bundle failed with exit code $bundle_rc" >&2
+  exit "$bundle_rc"
+fi
 if grep -q 'Failed to add bundler type to the binary' "$BUNDLE_LOG"; then
   echo "Tauri could not patch bundle metadata into the Windows executable" >&2
   exit 65

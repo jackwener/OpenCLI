@@ -65,12 +65,27 @@ describe('output TTY detection', () => {
     expect(out).toContain('alice');
   });
 
-  it('prints single markdown payloads without wrapping them in a table', () => {
-    render([{ markdown: '# Title\n\nBody' }], { fmt: 'md' });
-    const out = logSpy.mock.calls.map((c: unknown[]) => c[0]).join('\n');
-    expect(out).toBe('# Title\n\nBody');
-    expect(out).not.toContain('| markdown |');
+  it('keeps sibling fields when a response includes metadata', () => {
+    render([{ response: 'Answer', id: 7 }], { fmt: 'md' });
+    expect(logSpy).toHaveBeenCalledWith('| Answer | 7 |');
   });
+
+  // `plain` and `md` are two renderings of the same chat-style commands
+  // (claude/gemini/grok ask return `response`). A key added to one and not the
+  // other silently changes the output shape with `-f`.
+  it.each(['response', 'content', 'markdown', 'text', 'value'])(
+    'prints a single %s payload verbatim for both plain and md',
+    (key) => {
+      const payload = '# Title\n\n**bold** and a | pipe';
+      for (const fmt of ['plain', 'md']) {
+        logSpy.mockClear();
+        render([{ [key]: payload }], { fmt });
+        const out = logSpy.mock.calls.map((c: unknown[]) => c[0]).join('\n');
+        expect(out).toBe(payload);
+        expect(out).not.toContain('<br>');
+      }
+    },
+  );
 
   it('keeps markdown records on one physical row across embedded line breaks', () => {
     render([
