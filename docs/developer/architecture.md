@@ -40,9 +40,10 @@ opencli CLI
 - `src/registry-api.ts` — adapter-facing registration helpers
 - `src/adapter-loader.ts` — resolves manifest entries for CLI, direct execution and auth before validation or browser dispatch. A local user module registers into a private map per file revision. Failed imports leave the catalog untouched. The canonical name, access and browser mode must agree with the manifest.
 - `src/execution.ts` — argument validation and command execution. Numeric arguments require a nonblank value. `int` must fit the safe integer range. Use strings for opaque or 64-bit IDs.
-- `src/commanderAdapter.ts` — bridges registry metadata into Commander subcommands. The registry validates named argument aliases once. Help, Commander and leading-dash positional handling share the registered definitions for built-ins, overrides and plugins. The `--` separator preserves all remaining literal arguments. Only a top-level `--get-completions` invokes shell completion.
+- `src/commanderAdapter.ts` — registers site namespaces after discovery. Commander builds the selected site's leaf parsers at `preSubcommand`. Catalogs and site help read the same metadata without loading the executor. Auth loads the executor once per batch. The registry validates named argument aliases once. Help, Commander and leading-dash positional handling share the registered definitions for built-ins, overrides and plugins. The `--` separator preserves all remaining literal arguments. Only a top-level `--get-completions` invokes shell completion.
 - `src/output.ts` — `table`, `plain`, `json`, `jsonl`, `yaml`, `md` and `csv` formatting. Explicit `jsonl` emits one value per result line with no success envelope. An empty list or absent result emits zero lines. Errors retain the standard JSON envelope and nonzero exit status. Human and CSV output encode nested values as JSON. Tables preserve explicit row projections, infer sparse columns across rows and use the keys of a single result object when it shares no fields with the declared row schema.
 - `src/serialization.ts` — registry and manifest serialization helpers
+- `src/node-network.ts` — installs routing before plugin discovery and evaluates proxy settings per request. Direct fetches use the native client. The separate HTTP library loads on demand.
 
 ### Browser and Runtime
 
