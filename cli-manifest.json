@@ -43140,7 +43140,8 @@
       "replies",
       "retweets",
       "created_at",
-      "url"
+      "url",
+      "id"
     ],
     "type": "js",
     "modulePath": "xueqiu/comments.js",
