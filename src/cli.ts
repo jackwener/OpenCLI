@@ -113,8 +113,8 @@ export function createProgram(BUILTIN_CLIS: string, USER_CLIS: string): Command 
         site: opts.site,
       });
       if (opts.strict && !report.ok) { emitFailure({ code: 'convention_violations', message: 'Adapter convention violations found.', details: report }); return; }
-      const fmt = String(opts.format ?? 'json').toLowerCase();
-      if (fmt === 'json' || fmt === 'jsonl' || fmt === 'yaml' || fmt === 'yml') {
+      const fmt = opts.format;
+      if (fmt === 'json' || fmt === 'jsonl' || fmt === 'yaml') {
         renderOutput(report, { fmt });
       } else {
         console.log(renderConventionAuditText(report));

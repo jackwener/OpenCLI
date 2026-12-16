@@ -3200,6 +3200,13 @@
         "default": 20,
         "required": false,
         "help": "Number of results"
+      },
+      {
+        "name": "within-days",
+        "type": "int",
+        "default": 0,
+        "required": false,
+        "help": "Video search only: keep videos published in the last N days (0 = no limit); results stay in relevance order"
       }
     ],
     "columns": [
@@ -44324,6 +44331,13 @@
         "default": "",
         "required": false,
         "help": "Sort by: relevance, date, views, rating"
+      },
+      {
+        "name": "partial",
+        "type": "boolean",
+        "default": false,
+        "required": false,
+        "help": "Keep available rows at the continuation cap or on a repeated cursor"
       }
     ],
     "columns": [

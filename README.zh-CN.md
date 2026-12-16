@@ -18,6 +18,12 @@
     </td>
     <td valign="middle"><b>赞助商 <a href="https://niuproxy.com/?utm_source=OpenCLI&amp;utm_medium=OpenCLI&amp;ref=OpenCLI">NiuProxy</a>（Sponsor）</b> — NiuProxy Plus: 100TB $0.20/GB, 10TB $0.25/GB. PAY2: 10% off recharges. Promo: Nov 19–Dec 19, 2026.</td>
   </tr>
+  <tr>
+    <td width="252" valign="middle">
+      <a href="https://www.thordata.com/products/serp-api?op=rhea&amp;from=dpt"><img src="assets/thordata.svg" width="240" height="80" alt="Thordata"></a>
+    </td>
+    <td valign="middle"><b>赞助商 <a href="https://www.thordata.com/products/serp-api?op=rhea&amp;from=dpt">Thordata</a>（Sponsor）</b> — Give your AI agents live Google and Bing results with Thordata’s SERP API.</td>
+  </tr>
 </table>
 
 OpenCLI 是开源的 **通用浏览器自动化 CLI（AI Agent 浏览器控制与站点适配器框架）**（Apache-2.0，内置 170+ 站点适配器），可作为 **agent-browser 的替代工具**。直接复用本机已登录 Chrome 会话进行导航、点击、填表、提取和截图，无需导出 Cookie，命令本身不内置 LLM 推理开销。一行安装：`npm install -g @jackwener/opencli` · [竞品对比（browser-use / Playwright MCP / agent-browser）](https://opencli.info/compare) · [高频场景](https://opencli.info/use-cases) · [llms.txt](https://opencli.info/llms.txt) · [迁移指南](./docs/zh/guide/agent-browser-alternative.md)。
@@ -318,8 +324,8 @@ opencli weixin download --url "https://mp.weixin.qq.com/s/xxx" --output ./weixin
 
 ## 输出格式
 
-所有内置命令都支持 `--format` / `-f`，可选值为 `table`、`json`（默认）、`yaml`、`md`、`csv`、`jsonl`（每行一个 JSON 对象）。
-`list --catalog` 支持 `json` 和 `jsonl`，同时继续兼容 `--json`。
+适配器命令支持 `--format` / `-f`，可选值为 `table`、`plain`、`json`（默认）、`yaml`、`md`、`csv`、`jsonl`（每行一个 JSON 值）。
+`list --catalog` 支持 `json`、`jsonl` 和 `yaml`。
 
 ```bash
 opencli list -f yaml            # 用 YAML 列出命令注册表
