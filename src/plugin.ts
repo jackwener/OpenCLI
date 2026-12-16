@@ -1540,6 +1540,12 @@ export function resolveEsbuildBin(): string | null {
  */
 function transpilePluginTs(pluginDir: string): void {
   try {
+    const tsFiles = fs.readdirSync(pluginDir).filter(file =>
+      file.endsWith('.ts') && !file.endsWith('.d.ts') && !file.endsWith('.test.ts')
+      && !fs.existsSync(path.join(pluginDir, file.replace(/\.ts$/, '.js')))
+    );
+    if (!tsFiles.length) return;
+
     const esbuildBin = resolveEsbuildBin();
 
     if (!esbuildBin) {
@@ -1550,18 +1556,8 @@ function transpilePluginTs(pluginDir: string): void {
       return;
     }
 
-    const files = fs.readdirSync(pluginDir);
-    const tsFiles = files.filter(f =>
-      f.endsWith('.ts') && !f.endsWith('.d.ts') && !f.endsWith('.test.ts')
-    );
-
     for (const tsFile of tsFiles) {
       const jsFile = tsFile.replace(/\.ts$/, '.js');
-      const jsPath = path.join(pluginDir, jsFile);
-
-      // Skip if .js already exists (plugin may ship pre-compiled)
-      if (fs.existsSync(jsPath)) continue;
-
       try {
         execFileSync(esbuildBin, [tsFile, `--outfile=${jsFile}`, '--format=esm', '--platform=node'], {
           cwd: pluginDir,
