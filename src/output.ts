@@ -1,5 +1,5 @@
 /**
- * Output formatting: table, JSON, Markdown, CSV, YAML.
+ * Output formatting: table, JSON, JSON Lines, Markdown, CSV, YAML.
  */
 
 import { emitResult } from './command-output.js';
@@ -32,11 +32,19 @@ export function render(data: unknown, opts: RenderOptions = {}): void {
   const fmt = normalizeOutputFormat(opts.fmt ?? 'json');
   if (fmt === 'json') { emitResult(data); return; }
   switch (fmt) {
+    case 'jsonl': renderJsonLines(data); break;
     case 'plain': renderPlain(data); break;
-    case 'md': case 'markdown': renderMarkdown(data, opts); break;
+    case 'md': renderMarkdown(data, opts); break;
     case 'csv': renderCsv(data, opts); break;
-    case 'yaml': case 'yml': renderYaml(data); break;
+    case 'yaml': renderYaml(data); break;
     default: renderTable(data, opts); break;
+  }
+}
+
+function renderJsonLines(data: unknown): void {
+  if (data == null) return;
+  for (const row of Array.isArray(data) ? data : [data]) {
+    console.log(JSON.stringify(row) ?? 'null');
   }
 }
 
@@ -71,22 +79,22 @@ function renderTable(data: unknown, opts: RenderOptions): void {
   console.log(footer.join(' · '));
 }
 
+// Single-field chat payloads keep their line breaks in both human-readable formats.
+const SINGLE_PAYLOAD_KEYS = new Set(['response', 'content', 'markdown', 'text', 'value']);
+
+function printSinglePayload(rows: Record<string, unknown>[]): boolean {
+  if (rows.length !== 1) return false;
+  const entries = Object.entries(rows[0]);
+  if (entries.length !== 1) return false;
+  const [[key, value]] = entries;
+  if (!SINGLE_PAYLOAD_KEYS.has(key)) return false;
+  console.log(String(value ?? ''));
+  return true;
+}
+
 function renderPlain(data: unknown): void {
   const rows = normalizeRows(data);
-  if (!rows.length) return;
-
-  // Single-row single-field shortcuts for chat-style commands.
-  if (rows.length === 1) {
-    const row = rows[0];
-    const entries = Object.entries(row);
-    if (entries.length === 1) {
-      const [key, value] = entries[0];
-      if (key === 'response' || key === 'content' || key === 'markdown' || key === 'text' || key === 'value') {
-        console.log(String(value ?? ''));
-        return;
-      }
-    }
-  }
+  if (printSinglePayload(rows)) return;
 
   rows.forEach((row, index) => {
     const entries = Object.entries(row).filter(([, value]) => value !== undefined && value !== null && String(value) !== '');
@@ -97,42 +105,36 @@ function renderPlain(data: unknown): void {
   });
 }
 
+function markdownCell(value: unknown): string {
+  return String(value ?? '').replace(/\|/g, '\\|')
+    // Any embedded line break would split the physical table row.
+    .replace(/\r\n?|\n/g, '<br>');
+}
 
 function renderMarkdown(data: unknown, opts: RenderOptions): void {
   const rows = normalizeRows(data);
-  if (!rows.length) return;
-  if (rows.length === 1) {
-    const entries = Object.entries(rows[0]);
-    if (entries.length === 1) {
-      const [key, value] = entries[0];
-      if (key === 'content' || key === 'markdown' || key === 'text' || key === 'value') {
-        console.log(String(value ?? ''));
-        return;
-      }
-    }
-  }
+  if (!rows.length || printSinglePayload(rows)) return;
   const columns = resolveColumns(rows, opts);
-  console.log('| ' + columns.join(' | ') + ' |');
+  console.log('| ' + columns.map(markdownCell).join(' | ') + ' |');
   console.log('| ' + columns.map(() => '---').join(' | ') + ' |');
   for (const row of rows) {
-    console.log('| ' + columns.map(c => String((row as Record<string, unknown>)[c] ?? '')
-      .replace(/\|/g, '\\|')
-      // Any embedded line break would split the physical table row.
-      .replace(/\r\n?|\n/g, '<br>')).join(' | ') + ' |');
+    console.log('| ' + columns.map(c => markdownCell((row as Record<string, unknown>)[c])).join(' | ') + ' |');
   }
+}
+
+function csvCell(value: unknown): string {
+  const text = String(value ?? '');
+  return text.includes(',') || text.includes('"') || text.includes('\n') || text.includes('\r')
+    ? `"${text.replace(/"/g, '""')}"` : text;
 }
 
 function renderCsv(data: unknown, opts: RenderOptions): void {
   const rows = normalizeRows(data);
   if (!rows.length) return;
   const columns = resolveColumns(rows, opts);
-  console.log(columns.join(','));
+  console.log(columns.map(csvCell).join(','));
   for (const row of rows) {
-    console.log(columns.map(c => {
-      const v = String((row as Record<string, unknown>)[c] ?? '');
-      return v.includes(',') || v.includes('"') || v.includes('\n') || v.includes('\r')
-        ? `"${v.replace(/"/g, '""')}"` : v;
-    }).join(','));
+    console.log(columns.map(c => csvCell((row as Record<string, unknown>)[c])).join(','));
   }
 }
 

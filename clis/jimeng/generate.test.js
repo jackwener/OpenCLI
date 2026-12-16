@@ -5,11 +5,17 @@
  * feed here mimics the virtualized result list, where the image count can stay
  * flat while src values rotate (#2421).
  */
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 import { JSDOM } from 'jsdom';
-import { __test__ } from './generate.js';
+import { getRegistry } from '@jackwener/opencli/registry';
+import './generate.js';
+
+const command = getRegistry().get('jimeng/generate');
 
 const PROMPT = '一只在窗台晒太阳的猫';
+
+const pages = [];
+afterEach(() => { for (const page of pages.splice(0)) page.window.close(); });
 
 function createHarness({
     before = ['https://p3-sign.dreamina-sign/before-1.jpg'],
@@ -23,6 +29,7 @@ function createHarness({
       ${withButton ? '<button id="generate" class="lv-btn lv-btn-primary circle">生成</button>' : ''}
       <div id="feed">${before.map((src) => `<img src="${src}" />`).join('')}</div>
     </body>`, { url: 'https://jimeng.jianying.com/ai-tool/generate?type=image&workspace=0', runScripts: 'outside-only' });
+    pages.push(dom);
     const doc = dom.window.document;
     const editor = doc.querySelector('#editor');
     const button = doc.querySelector('#generate');
@@ -39,14 +46,13 @@ function createHarness({
         stepIndex += 1;
         if (step) step({ doc, editor, button, feed });
     };
-    const result = __test__.generateJimengImage({
-        document: doc,
-        sleep,
-        now: () => clock,
-        makeInputEvent: (init) => new dom.window.InputEvent('input', init),
-        prompt: PROMPT,
-        waitSec,
-    });
+    dom.window.Element.prototype.getClientRects = () => [{}];
+    dom.window.Date.now = () => clock;
+    dom.window.setTimeout = (resolve, ms) => sleep(ms).then(resolve);
+    const result = command.func({
+        wait: async () => {},
+        evaluateOnce: js => dom.window.eval(js),
+    }, { prompt: PROMPT, wait: waitSec });
     return { dom, doc, editor, button, feed, inputEvents, result, clicks: () => clicks };
 }
 
@@ -120,22 +126,43 @@ describe('jimeng generate', () => {
 
     it('reports a timeout without new images', async () => {
         const harness = createHarness({ waitSec: 2 });
-        const rows = await harness.result;
-        expect(rows[0]).toMatchObject({ status: 'timeout', image_count: 0 });
+        await expect(harness.result).rejects.toMatchObject({ code: 'command_result_unknown' });
         expect(harness.clicks()).toBe(1);
     });
 
     it('fails before clicking when the prompt editor is missing', async () => {
         const harness = createHarness({ withEditor: false });
-        const rows = await harness.result;
-        expect(rows[0]).toMatchObject({ status: 'failed', image_urls: 'Editor not found' });
+        await expect(harness.result).rejects.toMatchObject({ code: 'COMMAND_EXEC' });
         expect(harness.clicks()).toBe(0);
     });
 
     it('fails before clicking when the generate button is missing', async () => {
         const harness = createHarness({ withButton: false });
-        const rows = await harness.result;
-        expect(rows[0]).toMatchObject({ status: 'failed', image_urls: 'Generate button not found' });
-        expect(harness.inputEvents).toHaveLength(1);
+        await expect(harness.result).rejects.toMatchObject({ code: 'COMMAND_EXEC' });
+        expect(harness.inputEvents).toHaveLength(0);
+    });
+
+    it.each([{ model: 'other' }, { wait: -1 }, { prompt: ' ' }])('rejects unsupported input before editing the page %o', async args => {
+        await expect(command.func({}, { prompt: PROMPT, ...args })).rejects.toMatchObject({ code: 'ARGUMENT' });
+    });
+
+    it('preserves a draft restored on focus', async () => {
+        const h = createHarness({ steps: [({ editor }) => { editor.textContent = 'Draft'; }] });
+        await expect(h.result).rejects.toMatchObject({ code: 'COMMAND_EXEC' });
+        expect(h.editor.textContent).toBe('Draft');
+        expect(h.clicks()).toBe(0);
+    });
+
+    it.each(['busy', 'refresh', 'history'])('never treats %s as a completed generation', async scenario => {
+        const h = createHarness({ waitSec: 2, steps: [() => {}, () => {}, ({ button, feed }) => {
+            if (scenario === 'history') feed.insertAdjacentHTML('beforeend', '<img src="https://p3-sign.dreamina-sign/other.jpg">');
+            if (scenario === 'refresh') feed.firstElementChild.src += '?size=900';
+            if (scenario === 'busy') {
+                button.textContent = '生成中';
+                feed.firstElementChild.src = 'https://p3-sign.dreamina-sign/preview.jpg';
+            }
+        }] });
+        await expect(h.result).rejects.toMatchObject({ code: 'command_result_unknown' });
+        expect(h.clicks()).toBe(1);
     });
 });
