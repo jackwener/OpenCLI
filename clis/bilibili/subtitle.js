@@ -4,8 +4,13 @@ import { apiGet, resolveBvid, parsePageArg, selectVideoPart } from './utils.js';
 
 function cueTime(value) {
     if (typeof value === 'number') return value;
-    if (typeof value === 'string' && value.trim()) return Number(value);
+    if (typeof value === 'string' && /^\d+(?:\.\d+)?$/.test(value.trim())) return Number(value);
     return NaN;
+}
+
+// Only the BV prefix is case-insensitive.
+function canonicalBvid(id) {
+    return String(id).replace(/^bv/i, 'BV');
 }
 
 cli({
@@ -24,7 +29,7 @@ cli({
     func: async (page, kwargs) => {
         if (!page)
             throw new CommandExecutionError('Browser session required for bilibili subtitle');
-        const bvid = await resolveBvid(kwargs.bvid);
+        const bvid = canonicalBvid(await resolveBvid(kwargs.bvid));
         const selectedPage = parsePageArg(kwargs.page);
         // 1. 通过 view API 拿 cid。
         //    以前的实现走 page.goto(/video/<bvid>) + window.__INITIAL_STATE__.videoData.cid，
@@ -42,6 +47,9 @@ cli({
         }
         // --page 给定时用该集 cid（selectVideoPart 越界抛错）；缺省取整集默认 cid（P1，旧行为）。
         const video = view.data;
+        if (video?.bvid != null && canonicalBvid(video.bvid) !== bvid) {
+            throw new CommandExecutionError('视频详情返回的 BV 号与请求不匹配，请重试。');
+        }
         const part = selectedPage != null
             ? selectVideoPart(video, selectedPage)
             : (Array.isArray(video?.pages) ? video.pages.find(p => String(p?.cid) === String(video.cid)) : undefined);
@@ -67,12 +75,12 @@ cli({
             throw new CommandExecutionError(`获取视频播放信息失败: ${payload.message} (${payload.code})`);
         }
         const player = payload.data;
-        if ((player?.bvid != null && player.bvid !== bvid) ||
+        if ((player?.bvid != null && canonicalBvid(player.bvid) !== bvid) ||
             (player?.cid != null && String(player.cid) !== String(cid))) {
             throw new CommandExecutionError('播放器返回的 BV 号或分P cid 与请求不匹配，请重试。');
         }
-        const needLoginSubtitle = payload.data?.need_login_subtitle === true;
-        const subtitles = payload.data?.subtitle?.subtitles;
+        const needLoginSubtitle = player?.need_login_subtitle === true;
+        const subtitles = player?.subtitle?.subtitles;
         if (!Array.isArray(subtitles)) {
             throw new CommandExecutionError('获取到的字幕列表对象不符合数组格式');
         }
@@ -145,7 +153,8 @@ cli({
             ? 'ai' : aiType === 0 ? 'cc' : 'unknown';
         // A valid CDN response can still contain another video's cues. Allow timing
         // drift and silent endings. The view duration can span multiple parts.
-        const duration = Number(part?.duration ?? video?.duration);
+        const partDuration = cueTime(part?.duration);
+        const duration = Number.isFinite(partDuration) && partDuration > 0 ? partDuration : cueTime(video?.duration);
         const drift = Math.max(10, duration * 0.05);
         // 5. 数据映射
         return finalItems.map((item, idx) => {

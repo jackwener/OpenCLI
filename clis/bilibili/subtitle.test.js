@@ -27,6 +27,17 @@ describe('bilibili subtitle track identity', () => {
         expect(page.evaluate).not.toHaveBeenCalled();
     });
 
+    it('stops before requesting a player for a conflicting view identity', async () => {
+        const page = fixture({ view: { bvid: 'BV1WtAGzYEBm' } });
+        await expect(command.func(page, { bvid })).rejects.toThrow(/不匹配/);
+        expect(apiGet).toHaveBeenCalledTimes(1);
+    });
+
+    it('accepts a lowercase BV prefix without folding the case-sensitive video ID', async () => {
+        const page = fixture({ player: { bvid } });
+        await expect(command.func(page, { bvid: 'bv1xx411c7mD' })).resolves.toHaveLength(1);
+    });
+
     it('rejects an unrelated long track even when player IDs match', async () => {
         const page = fixture({ view: { duration: 130 }, player: { bvid, cid: '11' }, end: 3275.72 });
         await expect(command.func(page, { bvid })).rejects.toThrow(/时长/);
@@ -43,7 +54,7 @@ describe('bilibili subtitle track identity', () => {
         await expect(command.func(page, { bvid })).rejects.toThrow(/时长/);
     });
 
-    it.each([[null, 5], [0, ' '], [false, 5], [-1, 5], [7, 5]])(
+    it.each([[null, 5], [0, ' '], [false, 5], [-1, 5], [7, 5], ['0x1', 5]])(
         'rejects invalid cue bounds (%j, %j)', async (start, end) => {
             await expect(command.func(fixture({ start, end }), { bvid })).rejects.toThrow(/时间戳/);
         },
