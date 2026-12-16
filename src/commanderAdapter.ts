@@ -16,6 +16,7 @@ import { emitFailure } from './command-output.js';
 import { executeCommand, prepareCommandArgs } from './execution.js';
 import {
   commandHelpData,
+  formatCommandOptionTerm,
   formatCommandHelpText,
   formatCommandListTerm,
   formatSiteCommandDescription,
@@ -25,7 +26,7 @@ import {
   siteHelpData,
 } from './help.js';
 import { log } from './logger.js';
-import { normalizeOutputFormat } from './output-format.js';
+import { normalizeOutputFormat, OUTPUT_FORMAT_HELP } from './output-format.js';
 import { render as renderOutput } from './output.js';
 import { type CliCommand, fullName, getRegistry } from './registry.js';
 
@@ -46,15 +47,14 @@ export function registerCommandToProgram(siteCmd: Command, cmd: CliCommand): voi
       subCmd.argument(bracket, arg.help ?? '');
       positionalArgs.push(arg);
     } else {
-      const expectsValue = arg.required || arg.valueRequired;
-      const flag = expectsValue ? `--${arg.name} <value>` : `--${arg.name} [value]`;
+      const flag = formatCommandOptionTerm(arg);
       if (arg.required) subCmd.requiredOption(flag, arg.help ?? '');
       else if (arg.default != null) subCmd.option(flag, arg.help ?? '', String(arg.default));
       else subCmd.option(flag, arg.help ?? '');
     }
   }
   subCmd
-    .option('-f, --format <fmt>', 'Output format: table, plain, json, yaml, md, csv', normalizeOutputFormat, 'json')
+    .option('-f, --format <fmt>', OUTPUT_FORMAT_HELP, normalizeOutputFormat, 'json')
     .option('--trace <mode>', 'Trace capture: off, on, retain-on-failure', 'off')
     .option('-v, --verbose', 'Debug output', false);
   if (cmd.browser) {

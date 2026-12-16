@@ -160,7 +160,7 @@ for context, the full pattern table, and how to add an id to a listing.
 |----------|----------|----------|
 | Public | `Strategy.PUBLIC` | No auth needed |
 | Cookie | `Strategy.COOKIE` | Browser session cookies |
-| Intercept | `Strategy.INTERCEPT` | Capture browser requests/responses |
+| Intercept | `Strategy.INTERCEPT` | Observe new responses in the current document |
 | UI | `Strategy.UI` | Drive authenticated browser UI |
 
 ## Browser Session Reuse
@@ -219,6 +219,10 @@ The `page` parameter provides browser interaction methods:
 - `page.waitForSelector(selector)` — Wait for an element
 - `page.click(selector)` — Click an element
 - `page.type(selector, text)` — Type text into an input
+
+## Short options
+
+A named argument such as `{ name: 'limit', short: 'l', type: 'int', valueRequired: true }` accepts both `-l 10` and `--limit 10`. Both populate `kwargs.limit`. Use one unique ASCII letter per command. The CLI reserves `-f`, `-v` and `-h`. Digits remain available for negative positional values.
 
 ## The `kwargs` Object
 

@@ -393,11 +393,10 @@ async function getBrowserPage(
     windowMode: opts.windowMode ?? getBrowserWindowMode(undefined, 'foreground'),
   });
   const targetScope = getBrowserScope(session, profileSelection?.contextId);
+  if (opts.skipStoredTarget) return page;
   const resolvedTargetPage = targetPage
     ? await resolveBrowserTargetInSession(page, targetPage, { scope: targetScope, source: 'explicit' })
-    : opts.skipStoredTarget
-      ? undefined
-      : await resolveStoredBrowserTarget(page, targetScope);
+    : await resolveStoredBrowserTarget(page, targetScope);
   if (resolvedTargetPage) {
     if (!page.setActivePage) {
       throw new Error('This browser session does not support explicit tab targeting');
@@ -659,28 +658,20 @@ export function registerBrowserCommands(program: Command): Command {
   }
 
   /** Wrap browser actions with error handling and optional --json output */
-  function browserAction<Args extends unknown[]>(
-    fn: (page: Awaited<ReturnType<typeof getBrowserPage>>, ...args: Args) => Promise<unknown>,
-    actionOpts: {
-      validate?: (command: Command | undefined) => { code: string; message: string } | null;
-      skipStoredTarget?: (command: Command | undefined) => boolean;
-    } = {},
-  ) {
+  function browserAction<Args extends unknown[]>(fn: (page: Awaited<ReturnType<typeof getBrowserPage>>, ...args: Args) => Promise<unknown>) {
     return browserLifecycle(async (...args: Args) => {
       let page: Awaited<ReturnType<typeof getBrowserPage>> | null = null;
       try {
         const command = args.at(-1) instanceof Command ? args.at(-1) as Command : undefined;
-        const validationError = actionOpts.validate?.(command);
-        if (validationError) {
-          emitFailure(validationError, EXIT_CODES.USAGE_ERROR);
-          return;
+        const fresh = command?.getOptionValue('fresh') === true;
+        if (fresh && getCommandOption(command, 'tab') !== undefined) {
+          return emitFailure({ code: 'invalid_args', message: 'Cannot combine --fresh with --tab.' }, EXIT_CODES.USAGE_ERROR);
         }
         const targetPage = getBrowserTargetId(command);
         const session = getBrowserSession(command);
         const profileSelection = getBrowserProfileSelection(command);
         const windowMode = getBrowserWindowMode(command, 'foreground');
-        const skipStoredTarget = actionOpts.skipStoredTarget?.(command) ?? false;
-        page = await getBrowserPage(session, targetPage, profileSelection, { windowMode, skipStoredTarget });
+        page = await getBrowserPage(session, targetPage, profileSelection, { windowMode, skipStoredTarget: fresh });
         await fn(page, ...args);
       } catch (err) {
         if (isJavaScriptDialogMessage(getErrorMessage(err))) emitJavaScriptDialogError(getErrorMessage(err));
@@ -874,15 +865,15 @@ export function registerBrowserCommands(program: Command): Command {
   )
     .action(browserAction(async (page, url, opts: { fresh?: boolean } = {}) => {
       if (opts.fresh) {
-        if (!url.startsWith('http://') && !url.startsWith('https://')) {
-          throw new Error('Blocked URL scheme -- only http:// and https:// are allowed');
+        if (!/^https?:\/\//.test(url) || !URL.canParse(url)) {
+          return emitFailure({ code: 'invalid_args', message: 'Expected an absolute HTTP or HTTPS URL for --fresh.' }, EXIT_CODES.USAGE_ERROR);
         }
         if (!page.newTab || !page.setActivePage) {
-          throw new Error('This browser session does not support opening a fresh tab');
+          throw new CliError('unsupported_operation', 'This browser session does not support opening a fresh tab.', 'Update Browser Bridge and retry.');
         }
         const freshPage = await page.newTab(undefined, { fresh: true });
         if (!freshPage) {
-          throw new Error('Browser session did not return a page ID for the new tab');
+          throw new CliError('missing_page_id', 'The new tab has no page identity.', 'Inspect browser tab list before opening another tab.');
         }
         page.setActivePage(freshPage);
       }
@@ -899,18 +890,6 @@ export function registerBrowserCommands(program: Command): Command {
         url: currentUrl,
         ...(page.getActivePage?.() ? { page: page.getActivePage?.() } : {}),
       });
-    }, {
-      validate: (command) => {
-        const cmdOpts = command?.opts() as { fresh?: boolean; tab?: unknown } | undefined;
-        if (cmdOpts?.fresh && (getBrowserTargetId(command) !== undefined || getCommandOption(command, 'tab') !== undefined || cmdOpts.tab !== undefined)) {
-          return {
-            code: 'invalid_args',
-            message: 'Cannot combine --fresh with --tab.',
-          };
-        }
-        return null;
-      },
-      skipStoredTarget: (command) => Boolean((command?.opts() as { fresh?: boolean } | undefined)?.fresh),
     }));
 
   addBrowserTabOption(browser.command('back').description('Go back in browser history'))

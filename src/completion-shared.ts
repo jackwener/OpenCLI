@@ -53,7 +53,8 @@ complete -F _opencli_completions opencli
 
 export function zshCompletionScript(): string {
   return `# Zsh completion for opencli
-# Add to ~/.zshrc:  eval "$(opencli completion zsh)"
+# Add to ~/.zshrc after Zsh completion is initialized:
+#   eval "$(opencli completion zsh)"
 _opencli() {
   local -a completions
   local cword=$((CURRENT - 1))

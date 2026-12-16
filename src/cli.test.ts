@@ -1793,15 +1793,15 @@ describe('browser tab targeting commands', () => {
     }
   });
 
-  it('rejects blocked URL schemes before allocating a fresh tab', async () => {
+  it.each(['file:///local', 'https://'])('rejects %s before allocating a fresh tab', async url => {
     const program = createProgram('', '');
 
-    await program.parseAsync(['node', 'opencli', 'browser', '--session', 'test', 'open', 'file:///etc/passwd', '--fresh']);
+    await program.parseAsync(['node', 'opencli', 'browser', '--session', 'test', 'open', url, '--fresh']);
 
     expect(browserState.page?.newTab).not.toHaveBeenCalled();
     expect(browserState.page?.goto).not.toHaveBeenCalled();
-    expect(lastJsonLog().error.message).toContain('Blocked URL scheme');
-    expect(process.exitCode).toBe(1);
+    expect(lastJsonLog().error.code).toBe('invalid_args');
+    expect(process.exitCode).toBe(2);
   });
 
   it('fails clearly when browser open --fresh runs on a page that cannot create tabs', async () => {

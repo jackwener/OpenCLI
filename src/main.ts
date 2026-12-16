@@ -158,16 +158,10 @@ try {
     process.exit(EXIT_CODES.SUCCESS);
   }
 
-  // Preserve literal leading-dash adapter arguments; browser options are parsed by Commander.
+  // Resolve short flags against the same registry as Commander, including aliases and overrides.
   const { escapeLeadingDashPositional } = await import('./cli-argv-preprocess.js');
-  try {
-    const manifestPath = getCliManifestPath(BUILTIN_CLIS);
-    if (fs.existsSync(manifestPath)) {
-      const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf-8'));
-      if (Array.isArray(manifest)) process.argv.splice(2, process.argv.length - 2,
-        ...escapeLeadingDashPositional(process.argv.slice(2), manifest));
-    }
-  } catch { /* manifest unavailable; parse the original arguments */ }
+  process.argv.splice(2, process.argv.length - 2,
+    ...escapeLeadingDashPositional(process.argv.slice(2), getRegistry()));
 
   await emitHook('onStartup', { command: '__startup__', args: {} });
   await runCli(BUILTIN_CLIS, USER_CLIS);

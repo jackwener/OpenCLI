@@ -20,9 +20,9 @@
   </tr>
   <tr>
     <td width="252" valign="middle">
-      <a href="https://www.thordata.com/products/serp-api?op=rhea&amp;from=dpt"><img src="assets/thordata.svg" width="240" height="80" alt="Thordata"></a>
+      <a href="https://www.thordata.com/products/serp-api?op=rhea&amp;from=CLI"><img src="assets/thordata.svg" width="240" height="80" alt="Thordata"></a>
     </td>
-    <td valign="middle"><b>赞助商 <a href="https://www.thordata.com/products/serp-api?op=rhea&amp;from=dpt">Thordata</a>（Sponsor）</b> — Give your AI agents live Google and Bing results with Thordata’s SERP API.</td>
+    <td valign="middle"><b>赞助商 <a href="https://www.thordata.com/products/serp-api?op=rhea&amp;from=CLI">Thordata</a>（Sponsor）</b> — Give your AI agents live Google and Bing results with Thordata’s SERP API.</td>
   </tr>
 </table>
 
@@ -324,13 +324,15 @@ opencli weixin download --url "https://mp.weixin.qq.com/s/xxx" --output ./weixin
 
 ## 输出格式
 
-所有内置命令都支持 `--format` / `-f`，可选值为 `table`、`json`（默认）、`yaml`、`md`、`csv`。
-`list` 命令也支持同样的格式参数，同时继续兼容 `--json`。
+适配器命令支持 `--format` / `-f`，可选值为 `table`、`plain`、`json`（默认）、`yaml`、`md`、`csv`、`jsonl`（每行一个 JSON 值）。
+`list --catalog` 支持 `json`、`jsonl` 和 `yaml`。
 
 ```bash
 opencli list -f yaml            # 用 YAML 列出命令注册表
 opencli bilibili hot -f table   # 默认：富文本表格
 opencli bilibili hot -f json    # JSON（适合传给 jq 或者各类 AI Agent）
+opencli bilibili hot -f jsonl   # 每行输出一条结果
+opencli list --catalog -f jsonl # 每行输出一条命令
 opencli bilibili hot -f yaml    # YAML（更适合人类直接阅读）
 opencli bilibili hot -f md      # Markdown
 opencli bilibili hot -f csv     # CSV

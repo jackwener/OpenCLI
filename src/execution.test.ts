@@ -504,6 +504,29 @@ describe('executeCommand — non-browser timeout', () => {
     expect(closeWindow).toHaveBeenCalledTimes(count);
   });
 
+  it.each([
+    { code: 'page_load_failed', keepTab: false, closes: 1 },
+    { code: 'page_load_failed', keepTab: true, closes: 0 },
+    { code: 'command_result_unknown', keepTab: false, closes: 0 },
+    { code: 'javascript_dialog_open', keepTab: false, closes: 0 },
+  ])('honors page ownership on pre-navigation failure $code with keepTab=$keepTab', async ({ code, keepTab, closes }) => {
+    const closeWindow = vi.fn().mockResolvedValue(undefined);
+    const goto = vi.fn().mockRejectedValue(new BrowserCommandError('navigation failed', code));
+    const func = vi.fn();
+    vi.stubEnv('OPENCLI_SITE_SESSION', 'ephemeral');
+    vi.spyOn(runtime, 'browserSession').mockImplementation(async (_Factory, fn) =>
+      fn({ goto, closeWindow } as unknown as import('./types.js').IPage));
+    const cmd = cli({
+      site: 'test-execution', name: 'browser-pre-navigation-cleanup', access: 'read',
+      description: 'pre-navigation cleanup', browser: true, strategy: Strategy.COOKIE,
+      navigateBefore: 'https://example.com/inbox', func,
+    });
+
+    await expect(executeCommand(cmd, {}, false, { keepTab: String(keepTab) })).rejects.toThrow('Pre-navigation');
+    expect(func).not.toHaveBeenCalled();
+    expect(closeWindow).toHaveBeenCalledTimes(closes);
+  });
+
   it('lets env ephemeral override persistent metadata and closes the window on failure', async () => {
     const closeWindow = vi.fn().mockResolvedValue(undefined);
     const mockPage = { closeWindow } as any;

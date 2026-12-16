@@ -51,6 +51,32 @@ describe('cdp attach recovery', () => {
     vi.unstubAllGlobals();
   });
 
+  it.each([{ discarded: true }, { status: 'unloaded' }])('stops on a sleeping target %o without changing browser policy or reloading', async state => {
+    const { chrome, debuggerApi } = createChromeMock();
+    const update = vi.fn(), reload = vi.fn();
+    Object.assign(chrome.tabs, { update, reload });
+    const tab = await chrome.tabs.get(1);
+    chrome.tabs.get.mockResolvedValue({ ...tab, ...state });
+    vi.stubGlobal('chrome', chrome);
+    const { ensureAttached } = await import('./cdp');
+    await expect(ensureAttached(1)).rejects.toMatchObject({ code: 'tab_discarded' });
+    expect(debuggerApi.attach).not.toHaveBeenCalled();
+    expect(update).not.toHaveBeenCalled();
+    expect(reload).not.toHaveBeenCalled();
+    chrome.tabs.get.mockResolvedValue(tab);
+    await ensureAttached(1);
+    expect(debuggerApi.attach).toHaveBeenCalledTimes(1);
+  });
+
+  it('reports a restricted attachment without retrying it or guessing which extension was responsible', async () => {
+    const { chrome, debuggerApi } = createChromeMock();
+    debuggerApi.attach.mockRejectedValue(new Error('Cannot access a chrome-extension:// URL of different extension.'));
+    vi.stubGlobal('chrome', chrome);
+    const { ensureAttached } = await import('./cdp');
+    await expect(ensureAttached(1)).rejects.toMatchObject({ code: 'attach_restricted', hint: expect.stringContaining('tab') });
+    expect(debuggerApi.attach).toHaveBeenCalledTimes(1);
+  });
+
   it('does not mutate the DOM before a successful attach', async () => {
     const { chrome, debuggerApi, scripting } = createChromeMock();
     vi.stubGlobal('chrome', chrome);

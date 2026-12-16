@@ -3706,7 +3706,7 @@ describe('background tab isolation', () => {
     expect(create).not.toHaveBeenCalled();
   });
 
-  it('retires an idle placeholder tab after creating a fresh tab in a recovered idle window', async () => {
+  it.each(['unchanged', 'navigating', 'moved', 'regrouped'])('retires only an unchanged placeholder after fresh creation (%s)', async scenario => {
     const { chrome, tabs, create } = createChromeMock();
     const token = '12345678-1234-4123-8123-123456789abc';
     const idleUrl = `chrome-extension://opencli/idle.html#${token}`;
@@ -3716,6 +3716,15 @@ describe('background tab isolation', () => {
 
     const mod = await import('./background');
     await mod.__test__.reconcileTargetLeaseRegistry();
+    const original = create.getMockImplementation()!;
+    create.mockImplementationOnce(async args => {
+      const created = await original(args);
+      const old = tabs.find(tab => tab.id === 70)!;
+      if (scenario === 'navigating') old.pendingUrl = 'https://user.example/';
+      if (scenario === 'moved') old.windowId = 8;
+      if (scenario === 'regrouped') old.groupId = 900;
+      return created;
+    });
     const result = await mod.__test__.handleTabs(
       { id: 'fresh-idle', action: 'tabs', op: 'new-fresh', session: 'fresh-idle-session', surface: 'browser' },
       browserKey('fresh-idle-session'),
@@ -3724,7 +3733,8 @@ describe('background tab isolation', () => {
     expect(result).toMatchObject({ ok: true, page: 'target-10', data: { url: 'about:blank' } });
     expect(create).toHaveBeenCalledWith({ windowId: 7, url: 'about:blank', active: true });
     expect(chrome.windows.create).not.toHaveBeenCalled();
-    expect(chrome.tabs.remove).toHaveBeenCalledWith(70);
+    if (scenario === 'unchanged') expect(chrome.tabs.remove).toHaveBeenCalledWith(70);
+    else expect(chrome.tabs.remove).not.toHaveBeenCalled();
     expect((await chrome.storage.local.get('opencli_idle_interactive_v1')).opencli_idle_interactive_v1).toBeUndefined();
   });
 
@@ -3798,5 +3808,86 @@ describe('background tab isolation', () => {
     expect(update).not.toHaveBeenCalledWith(55, expect.anything());
     expect(mod.__test__.getSession(key)).toMatchObject({ windowId: 9, owned: false, preferredTabId: 55 });
     expect(tabs.find((tab) => tab.id === 55)?.url).toBe('https://user.example/app');
+  });
+
+  it('fails a chrome.tabs.create that never settles as chrome_call_timeout', async () => {
+    vi.useFakeTimers();
+    const { chrome } = createChromeMock();
+    chrome.tabs.create = vi.fn(() => new Promise<never>(() => {}));
+    vi.stubGlobal('chrome', chrome);
+
+    const mod = await import('./background');
+    mod.__test__.setAutomationWindowId(adapterKey('stuck'), 1);
+
+    const result = mod.__test__.handleCommand({
+      id: 'stuck-new',
+      action: 'tabs',
+      op: 'new',
+      url: 'https://stuck.example/',
+      session: 'stuck',
+      surface: 'adapter',
+    });
+    await vi.advanceTimersByTimeAsync(30_000);
+
+    expect(await result).toMatchObject({ id: 'stuck-new', ok: false, errorCode: 'chrome_call_timeout' });
+    expect((await result).error).toContain('chrome.tabs.create did not return within 30000ms');
+  });
+
+  it('does not dispatch an expired queued mutation or continue a late window creation', async () => {
+    vi.useFakeTimers();
+    const { chrome } = createChromeMock();
+    let finish!: () => void;
+    chrome.windows.create.mockImplementationOnce(async options => {
+      await new Promise<void>(resolve => { finish = resolve; });
+      return { ...options, id: 8 };
+    });
+    vi.stubGlobal('chrome', chrome);
+    const { __test__: bridge } = await import('./background');
+    const request = { action: 'tabs', op: 'new', url: 'https://example.com/', surface: 'adapter' } as const;
+    const first = bridge.handleCommand({ ...request, id: '1', session: 'first', deadlineAt: Date.now() + 2_000 });
+    const queued = bridge.handleCommand({ ...request, id: '2', session: 'next', deadlineAt: Date.now() + 1_000 });
+    await vi.advanceTimersByTimeAsync(1_700);
+    expect(await first).toMatchObject({ ok: false, errorCode: 'chrome_call_timeout' });
+    expect(await queued).toMatchObject({ ok: false, errorCode: 'command_expired' });
+    finish();
+    await vi.advanceTimersByTimeAsync(500);
+    expect(chrome.windows.create).toHaveBeenCalledTimes(1);
+    expect(chrome.tabs.create).not.toHaveBeenCalled();
+    expect(chrome.tabs.update).not.toHaveBeenCalled();
+  });
+
+  it('releases the lease queue after a chrome.windows.create timeout', async () => {
+    vi.useFakeTimers();
+    const { chrome } = createChromeMock();
+    chrome.windows.create = vi.fn(() => new Promise<never>(() => {}));
+    vi.stubGlobal('chrome', chrome);
+
+    const mod = await import('./background');
+
+    const stuck = mod.__test__.handleCommand({
+      id: 'stuck-container',
+      action: 'tabs',
+      op: 'new',
+      url: 'https://stuck.example/',
+      session: 'recover',
+      surface: 'adapter',
+    });
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(await stuck).toMatchObject({ ok: false, errorCode: 'chrome_call_timeout' });
+
+    // The queue must be free again, or every later command hangs behind
+    // it and the daemon reports command_result_unknown instead.
+    chrome.windows.create = vi.fn(async ({ url, focused, width, height, type }: any) => ({ id: 7, url, focused, width, height, type }));
+    const retry = mod.__test__.handleCommand({
+      id: 'recover-container',
+      action: 'tabs',
+      op: 'new',
+      url: 'https://recover.example/',
+      session: 'recover',
+      surface: 'adapter',
+    });
+    await vi.advanceTimersByTimeAsync(5_000);
+
+    expect(await retry).toMatchObject({ id: 'recover-container', ok: true });
   });
 });

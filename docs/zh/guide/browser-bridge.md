@@ -41,6 +41,8 @@ opencli browser --session baidu get title
 opencli browser --session baidu tab close <targetId>
 ```
 
+用 `open <url> --fresh` 新建标签页和文档。本次命令跳过已保存的选择，不能与 `--tab` 同用，也不能用于已绑定用户标签页的会话。新页仍使用同一个 Chrome 配置。后续可用返回的 `page` 指定该页。
+
 规则如下：
 
 - `opencli browser --session <session> open <url>` 和 `opencli browser --session <session> tab new [url]` 都会返回 `targetId`。

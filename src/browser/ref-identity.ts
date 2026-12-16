@@ -1,5 +1,15 @@
 /** Browser-side identity. Matching must stay independent of rendered previews. */
+export const REF_LIVE_JS = `
+  function liveElement(record) {
+    const el = record?.element?.deref();
+    return el?.isConnected && el.ownerDocument === document ? el : null;
+  }
+`;
+
 export const REF_FINGERPRINT_JS = `
+  function bindRef(el, fingerprint = fingerprintOf(el)) {
+    return { ...fingerprint, element: new WeakRef(el) };
+  }
   function fingerprintOf(el) {
     return {
       tag: el.tagName.toLowerCase(),
@@ -13,6 +23,7 @@ export const REF_FINGERPRINT_JS = `
 `;
 
 export const REF_MATCH_JS = `
+  ${REF_LIVE_JS}
   ${REF_FINGERPRINT_JS}
   function classifyMatch(fp, live) {
     if (fp.tag !== live.tag || (fp.id && fp.id !== live.id) || (fp.testId && fp.testId !== live.testId)) {
@@ -24,5 +35,18 @@ export const REF_MATCH_JS = `
     }
     // A stable DOM or test ID survives label changes and localization.
     return fp.id || fp.testId ? 'stable' : 'mismatch';
+  }
+`;
+
+// Short-lived reverse lookup only. Keeping a page-wide Map here would pin detached nodes.
+export const REF_INDEX_JS = `
+  ${REF_MATCH_JS}
+  function liveRefs(identity) {
+    const refs = new Map();
+    for (const [ref, fp] of Object.entries(identity)) {
+      const el = liveElement(fp);
+      if (el && classifyMatch(fp, fingerprintOf(el)) !== 'mismatch') refs.set(el, ref);
+    }
+    return refs;
   }
 `;

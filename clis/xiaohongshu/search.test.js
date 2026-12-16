@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { getRegistry } from '@jackwener/opencli/registry';
 import { JSDOM } from 'jsdom';
+import '../rednote/search.js';
 import {
     __test__,
     buildScrollHarvestJs,
@@ -133,6 +134,8 @@ const FILTER_FIXTURE = [
 ];
 
 function createFilterBehaviorPage(options = {}) {
+    const host = options.host ?? 'www.xiaohongshu.com';
+    const filters = options.filters ?? FILTER_FIXTURE;
     const filterMarkup = options.layout === 'ai-chat'
         ? '<div class="ai-chat-inner"><div class="filter ai-chat-filter"><span>筛选</span></div></div>'
         : '<div class="search-layout__top"><div class="filter"><span>筛选</span></div></div>';
@@ -141,9 +144,9 @@ function createFilterBehaviorPage(options = {}) {
         ${filterMarkup}
         <div class="search-layout__main"><div class="feeds-container"></div></div>
       </body>
-    `, { url: 'https://www.xiaohongshu.com/search_result?keyword=test' });
+    `, { url: `https://${host}/search_result?keyword=test` });
     const { document } = dom.window;
-    const state = Object.fromEntries(FILTER_FIXTURE.map(([group, choices]) => [group, choices[0]]));
+    const state = Object.fromEntries(filters.map(([group, choices]) => [group, choices[0]]));
     Object.assign(state, options.initial || {});
     const clicks = [];
     let panelRenders = 0;
@@ -151,6 +154,7 @@ function createFilterBehaviorPage(options = {}) {
     const trigger = document.querySelector('.filter');
     const main = document.querySelector('.search-layout__main');
     const feeds = document.querySelector('.feeds-container');
+    if (options.trigger) trigger.querySelector('span').textContent = options.trigger;
     markVisible(trigger);
     Object.defineProperty(document.body, 'innerText', {
         configurable: true,
@@ -177,7 +181,7 @@ function createFilterBehaviorPage(options = {}) {
         document.querySelector('.filter-panel')?.remove();
         const panel = document.createElement('div');
         panel.className = 'filter-panel';
-        for (const [groupLabel, choices] of FILTER_FIXTURE) {
+        for (const [groupLabel, choices] of filters) {
             const group = document.createElement('div');
             group.className = 'filters';
             const label = document.createElement('span');
@@ -266,10 +270,10 @@ function createFilterBehaviorPage(options = {}) {
         if (source.includes('const targetCount =')) {
             const empty = Boolean(document.querySelector('.search-empty-wrapper'));
             return harvestPayload(empty ? [] : [{
-                title: state['排序依据'],
+                title: state[filters[0][0]],
                 author: '作者',
                 likes: '8',
-                url: 'https://www.xiaohongshu.com/search_result/68e90be80000000004022e66',
+                url: `https://${host}/search_result/68e90be80000000004022e66`,
                 author_url: '',
             }], { stopReason: empty ? 'exhausted' : 'target' });
         }
@@ -282,8 +286,8 @@ function createFilterBehaviorPage(options = {}) {
     return page;
 }
 
-async function runFilterCommand(page, args) {
-    const command = getRegistry().get('xiaohongshu/search');
+async function runFilterCommand(page, args, site = 'xiaohongshu') {
+    const command = getRegistry().get(`${site}/search`);
     const settled = command.func(page, { query: '美食', limit: 1, ...args }).then(
         (value) => ({ value }),
         (error) => ({ error }),
@@ -1669,5 +1673,35 @@ describe('search readiness before body creation', () => {
             expire();
             await expect(pending).resolves.toBe('timeout');
         } finally { dom.window.close(); }
+    });
+});
+
+describe('rednote explicit sort', () => {
+    it.each([
+        ['Sort by', 'Popular', 'Latest'],
+        ['排序依據', '綜合', '最新'],
+        ['排序依据', '综合', '最新'],
+    ])('checks only the requested sort on %s', async (group, popular, latest) => {
+        vi.useFakeTimers();
+        try {
+            const page = createFilterBehaviorPage({ host: 'www.rednote.com', trigger: 'Filters', filters: [[group, [popular, latest]]] });
+            const first = await runFilterCommand(page, { sort: 'latest' }, 'rednote');
+            expect(first[0].title).toBe(latest);
+            await runFilterCommand(page, { sort: 'popular' }, 'rednote');
+            expect(page.filterClicks).toEqual([`${group}/${latest}`, `${group}/${popular}`]);
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it('does not silently return the current order on an unsupported layout', async () => {
+        vi.useFakeTimers();
+        try {
+            const page = createFilterBehaviorPage({ host: 'www.rednote.com', filters: [['Sort by', ['Popular']]] });
+            await expect(runFilterCommand(page, { sort: 'latest' }, 'rednote'))
+                .rejects.toMatchObject({ code: 'COMMAND_EXEC', message: expect.stringContaining('Rednote') });
+        } finally {
+            vi.useRealTimers();
+        }
     });
 });

@@ -75,6 +75,7 @@ export interface BuildManifestArgs {
 function toManifestArgs(args: CliCommand['args']): ManifestEntry['args'] {
   return args.map(arg => ({
     name: arg.name,
+    short: arg.short,
     type: arg.type ?? 'str',
     default: arg.default,
     required: !!arg.required,

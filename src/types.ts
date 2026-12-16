@@ -131,6 +131,7 @@ export interface IPage {
   consoleMessages(level?: string): Promise<any>;
   scroll(direction?: string, amount?: number): Promise<void>;
   autoScroll(options?: { times?: number; delayMs?: number }): Promise<void>;
+  /** Observe future requests in the current document only. Navigation replaces the hook. */
   installInterceptor(pattern: string): Promise<void>;
   getInterceptedRequests(): Promise<any[]>;
   waitForCapture(timeout?: number): Promise<void>;

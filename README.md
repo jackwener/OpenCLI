@@ -20,9 +20,9 @@
   </tr>
   <tr>
     <td width="252" valign="middle">
-      <a href="https://www.thordata.com/products/serp-api?op=rhea&amp;from=dpt"><img src="assets/thordata.svg" width="240" height="80" alt="Thordata"></a>
+      <a href="https://www.thordata.com/products/serp-api?op=rhea&amp;from=CLI"><img src="assets/thordata.svg" width="240" height="80" alt="Thordata"></a>
     </td>
-    <td valign="middle"><b>Sponsored by <a href="https://www.thordata.com/products/serp-api?op=rhea&amp;from=dpt">Thordata</a></b> — Give your AI agents live Google and Bing results with Thordata’s SERP API.</td>
+    <td valign="middle"><b>Sponsored by <a href="https://www.thordata.com/products/serp-api?op=rhea&amp;from=CLI">Thordata</a></b> — Give your AI agents live Google and Bing results with Thordata’s SERP API.</td>
   </tr>
 </table>
 
@@ -308,11 +308,13 @@ opencli xiaoyuzhou transcript 69dd0c98e2c8be31551f6a33 --output ./xiaoyuzhou-tra
 
 ## Output Formats
 
-All built-in commands support `--format` / `-f` with `json` (default), `table`, `yaml`, `md`, and `csv`.
+Adapter commands support `--format` / `-f` with `json` (default), `table`, `plain`, `yaml`, `md`, `csv`, and `jsonl` (one JSON value per line). `list --catalog` accepts `json`, `jsonl` and `yaml`.
 
 ```bash
 opencli bilibili hot -f json    # Pipe to jq or LLMs
 opencli bilibili hot -f csv     # Spreadsheet-friendly
+opencli bilibili hot -f jsonl   # One result per line
+opencli list --catalog -f jsonl # One command per line
 opencli bilibili hot -v         # Verbose: show pipeline debug steps
 ```
 

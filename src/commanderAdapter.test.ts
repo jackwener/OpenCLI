@@ -21,6 +21,8 @@ vi.mock('./output.js', () => ({
 }));
 
 import { registerCommandToProgram } from './commanderAdapter.js';
+import { commandHelpData, formatCommandHelpText } from './help.js';
+import { serializeAdapterCatalog } from './commands/list.js';
 
 describe('commanderAdapter arg passing', () => {
   const cmd: CliCommand = {
@@ -116,6 +118,44 @@ describe('commanderAdapter arg passing', () => {
 
     // prepareCommandArgs validates bools before dispatch; executeCommand should not be reached
     expect(mockExecuteCommand).not.toHaveBeenCalled();
+  });
+});
+
+describe('commanderAdapter short option aliases', () => {
+  const cmd: CliCommand = {
+    site: 'demo',
+    name: 'list', access: 'read',
+    description: 'List things',
+    browser: false,
+    args: [
+      { name: 'limit', short: 'l', type: 'int', default: 20, help: 'Max items' },
+      { name: 'output', short: 'o', type: 'str', help: 'Output file' },
+    ],
+    func: vi.fn(),
+  };
+
+  beforeEach(() => {
+    mockExecuteCommand.mockReset();
+    mockExecuteCommand.mockResolvedValue([]);
+    mockRenderOutput.mockReset();
+    process.exitCode = undefined;
+  });
+
+  it.each([['-l', '-o'], ['--limit', '--output']])('maps %s and %s to canonical argument names', async (limit, output) => {
+    const program = new Command();
+    registerCommandToProgram(program.command('demo'), cmd);
+    await program.parseAsync(['node', 'opencli', 'demo', 'list', limit, '10', output, 'out.json']);
+    const kwargs = mockExecuteCommand.mock.calls[0][1];
+    expect(Number(kwargs.limit)).toBe(10);
+    expect(kwargs.output).toBe('out.json');
+    expect(kwargs).not.toHaveProperty('l');
+  });
+
+  it('advertises the same alias in text, structured help and catalog output', () => {
+    expect(formatCommandHelpText(cmd)).toContain('-l, --limit');
+    const option = expect.objectContaining({ name: 'limit', short: 'l' });
+    expect(commandHelpData(cmd).command_options).toContainEqual(option);
+    expect(serializeAdapterCatalog([cmd])[0].args).toContainEqual(option);
   });
 });
 
