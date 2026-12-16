@@ -67,6 +67,36 @@ describe('Reddit ranked web search', () => {
     expect(Object.fromEntries(first.searchParams)).toMatchObject({ q: 'Note 7 recall China', sort: 'new', t: 'week', restrict_sr: '1', type: 'posts' });
     expect(f.fetch.mock.calls[2][0]).toContain('/by_id/t3_a,t3_b,t3_c.json');
   });
+  it.each([
+    { url: 'https://www.reddit.com/search/?q=other', body: unit('a') },
+    { body: unit('a') + partial('/svc/shreddit/search?cursor=next&sort=new') },
+    { body: unit('a') + partial('/svc/shreddit/search?cursor=next&t=week') },
+  ])('rejects a changed search before reading another page or post details (%#)', async first => {
+    const f = fixture([first, { body: listing(['a']), type: 'application/json' }]);
+    await expect(f.run()).rejects.toThrow(/search/);
+    expect(f.fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects a lost filter or changed cursor on the page that actually arrived', async () => {
+    const first = { body: unit('a') + partial('/svc/shreddit/search?cursor=next') };
+    for (const pages of [
+      [{ ...first, url: 'https://www.reddit.com/search/?q=test' }],
+      [first, { url: 'https://www.reddit.com/svc/shreddit/search?cursor=other', body: unit('b') }],
+    ]) {
+      const pageCount = pages.length;
+      const f = fixture([...pages, { body: listing(['a', 'b']), type: 'application/json' }]);
+      await expect(f.run({ query: 'test', sort: 'new' })).rejects.toMatchObject({ code: 'COMMAND_EXEC' });
+      expect(f.fetch).toHaveBeenCalledTimes(pageCount);
+    }
+  });
+
+  it('does not treat unknown later markup as exhaustion', async () => {
+    const f = fixture([{ body: unit('a') + partial('/svc/shreddit/search?cursor=next') },
+      { body: '<main>Changed layout</main>' }, { body: listing(['a']), type: 'application/json' }]);
+    await expect(f.run()).rejects.toMatchObject({ code: 'COMMAND_EXEC' });
+    expect(f.fetch).toHaveBeenCalledTimes(2);
+  });
+
   it('falls back only for initial unsupported markup', async () => {
     const f = fixture([{ body: '<main>New search layout</main>' }, { body: listing(['a']), type: 'application/json' }]);
     expect((await f.run()).map(r => r.id)).toEqual(['a']);

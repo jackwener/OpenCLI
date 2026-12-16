@@ -476,6 +476,40 @@ describe('youtube search', () => {
             .rejects.toBeInstanceOf(CommandExecutionError);
     });
 
+    it.each([
+        null, {}, { contents: { items: 'not an array' } },
+        { header: { items: [] } }, payload([{ unrecognizedRenderer: {} }]),
+        payload([video('')]), payload([continuation('')]),
+        payload([video('second', { url: '/watch?v=other' })]),
+    ])('does not call damaged continuation data a natural end with --partial (%#)', async next => {
+        const page = makePage({
+            initialData: payload([video('first'), continuation('next')]), responses: [response(next)],
+        });
+        await expect(getRegistry().get('youtube/search').func(page, { query: 'test', partial: true }))
+            .rejects.toBeInstanceOf(CommandExecutionError);
+    });
+
+    it('keeps an explicit end of results and distinguishes missing duration from a live broadcast', async () => {
+        const live = video('live', { duration: '' });
+        live.videoRenderer.badges = [{ metadataBadgeRenderer: { style: 'BADGE_STYLE_TYPE_LIVE_NOW' } }];
+        const page = makePage({
+            initialData: payload([video('first', { duration: '' }), live, continuation('next')]),
+            responses: [response({ onResponseReceivedCommands: [{ appendContinuationItemsAction: { continuationItems: [] } }] })],
+        });
+        const rows = await getRegistry().get('youtube/search').func(page, { query: 'test' });
+        expect(rows.map(r => r.duration)).toEqual([null, 'LIVE']);
+    });
+
+    it.each([
+        { fetchImpl: vi.fn().mockRejectedValue(new Error('diagnostic-only')) },
+        { responses: [response(null, { jsonError: new SyntaxError('diagnostic-only') })] },
+        { responses: [response({ error: { message: 'diagnostic-only' } })] },
+    ])('keeps untrusted continuation diagnostics out of the CLI error (%#)', async options => {
+        const page = makePage({ initialData: payload([video('first'), continuation('next')]), ...options });
+        await expect(getRegistry().get('youtube/search').func(page, { query: 'test', partial: true }))
+            .rejects.toMatchObject({ code: 'COMMAND_EXEC', message: expect.not.stringContaining('diagnostic-only') });
+    });
+
     it('reports valid empty results as EmptyResultError', async () => {
         const page = makePage({ initialData: payload([message('No results found')]) });
         await expect(getRegistry().get('youtube/search').func(page, { query: 'nothing', limit: 1 }))
