@@ -12,7 +12,6 @@
  */
 import { cli, Strategy } from '@jackwener/opencli/registry';
 import { ArgumentError, AuthRequiredError, CliError, CommandExecutionError, EmptyResultError } from '@jackwener/opencli/errors';
-import { formatCookieHeader } from '@jackwener/opencli/download';
 import { downloadMedia } from '@jackwener/opencli/download/media-download';
 import {
     resolveTwitterOperationMetadata,
@@ -501,7 +500,6 @@ async function downloadUserMedia(page, username, limit, output) {
     return downloadTwitterMedia(trimmed, {
         output,
         subdir: username,
-        cookies: formatCookieHeader(cookies),
         browserCookies: cookies,
         filenamePrefix: username,
         ytdlpExtraArgs: ['--merge-output-format', 'mp4'],
@@ -544,7 +542,7 @@ async function fetchSingleTweetMediaGraphql(page, target, ct0) {
 async function downloadSingleTweet(page, tweetUrl, output) {
     const target = parseTweetUrl(tweetUrl, { allowMediaSuffix: true });
     await page.goto(target.url);
-    const cookies = await page.getCookies({ domain: 'x.com' });
+    const cookies = await page.getCookies({ url: 'https://x.com' });
     const ct0 = cookies.find((c) => c.name === 'ct0')?.value || null;
 
     let items = null;
@@ -604,7 +602,6 @@ async function downloadSingleTweet(page, tweetUrl, output) {
     return downloadTwitterMedia(unique, {
         output,
         subdir: 'tweets',
-        cookies: formatCookieHeader(cookies),
         browserCookies: cookies,
         filenamePrefix: 'tweet',
         ytdlpExtraArgs: ['--merge-output-format', 'mp4'],

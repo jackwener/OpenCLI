@@ -1,3 +1,5 @@
+import { readPublicFeed, searchLimit } from '../_shared/public-feed.js';
+import { CommandExecutionError } from '@jackwener/opencli/errors';
 import { cli, Strategy } from '@jackwener/opencli/registry';
 function normalize(value) {
     return typeof value === 'string' ? value.replace(/\s+/g, ' ').trim() : '';
@@ -13,18 +15,14 @@ async function searchSinaBlog(keyword, limit) {
     url.searchParams.set('page', '1');
     url.searchParams.set('size', String(Math.max(limit, 10)));
     url.searchParams.set('from', 'search_result');
-    const resp = await fetch(url, {
-        headers: {
-            'User-Agent': 'Mozilla/5.0',
-            Accept: 'application/json',
-        },
+    const data = await readPublicFeed(url, {
+        label: 'Sina blog search', seconds: 5, json: true,
+        headers: { 'User-Agent': 'Mozilla/5.0', Accept: 'application/json' },
     });
-    if (!resp.ok)
-        throw new Error(`Sina blog search failed: HTTP ${resp.status}`);
-    const data = await resp.json();
-    const list = Array.isArray(data?.data?.list) ? data.data.list : [];
+    const list = data?.data?.list;
+    if (!Array.isArray(list)) throw new CommandExecutionError('Sina blog search returned an unexpected result format');
     return list
-        .filter((item) => normalize(item?.url).includes('blog.sina.com.cn/s/blog_'))
+        .filter((item) => /^https?:\/\/blog\.sina\.com\.cn\/s\/blog_/i.test(normalize(item?.url)))
         .slice(0, limit)
         .map((item, index) => ({
         rank: index + 1,
@@ -48,5 +46,5 @@ cli({
         { name: 'limit', type: 'int', default: 20, help: '返回的文章数量' },
     ],
     columns: ['rank', 'title', 'author', 'date', 'description', 'url'],
-    func: async (args) => searchSinaBlog(args.keyword, Math.max(1, Math.min(Number(args.limit) || 20, 50))),
+    func: async (args) => searchSinaBlog(args.keyword, searchLimit(args.limit)),
 });

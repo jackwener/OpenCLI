@@ -11,7 +11,6 @@ import { fileURLToPath } from 'node:url';
 const exec = promisify(execFile);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '../..');
-const MAIN = path.join(ROOT, 'dist', 'src', 'main.js');
 
 /**
  * Default stdout cap for `runCli`. `opencli list -f json` already weighs
@@ -34,7 +33,7 @@ export interface CliResult {
  */
 export async function runCli(
   args: string[],
-  opts: { timeout?: number; env?: Record<string, string>; maxBuffer?: number } = {},
+  opts: { root?: string; timeout?: number; env?: Record<string, string>; maxBuffer?: number } = {},
 ): Promise<CliResult> {
   // Keep the child timeout below the common 30s Vitest timeout so flaky
   // network commands return a structured non-zero result instead of killing
@@ -43,8 +42,9 @@ export async function runCli(
   const maxBuffer = opts.maxBuffer ?? DEFAULT_MAX_BUFFER_BYTES;
   try {
     const runtime = process.env.OPENCLI_TEST_RUNTIME || 'node';
-    const { stdout, stderr } = await exec(runtime, [MAIN, ...args], {
-      cwd: ROOT,
+    const cwd = opts.root ?? ROOT;
+    const { stdout, stderr } = await exec(runtime, [path.join(cwd, 'dist/src/main.js'), ...args], {
+      cwd,
       timeout,
       maxBuffer,
       env: {

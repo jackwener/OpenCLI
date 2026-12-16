@@ -34,5 +34,6 @@ opencli pinduoduo search 保温杯 -f json
 
 ## Limits
 
-- Only the first server-rendered page is read, so `--limit` is capped at 20.
+- Only the first server-rendered page is read. `--limit` accepts integers from 1 to 20.
+- A login page returns `AUTH_REQUIRED`. A verification page returns `SECURITY_BLOCK`. If the page never exposes a list, the command returns `COMMAND_EXEC`. An explicit empty list returns `EMPTY_RESULT`. The command rejects results from other pages and malformed goods IDs. Missing or invalid cent amounts leave `group_price` blank.
 - Sorting and paging run through a client-side request with risk-control fields and are not supported.

@@ -1,75 +1,6 @@
 import { cli, Strategy } from '@jackwener/opencli/registry';
 import { CliError } from '@jackwener/opencli/errors';
-import { WEREAD_UA, WEREAD_WEB_ORIGIN, WEREAD_DOMAIN } from './utils.js';
-
-const WEB_API = `${WEREAD_WEB_ORIGIN}/web`;
-
-function buildCookieHeader(cookies) {
-    return cookies.map((c) => `${c.name}=${c.value}`).join('; ');
-}
-
-async function postWebApiWithCookies(page, path, body) {
-    const url = `${WEB_API}${path}`;
-    const [apiCookies, domainCookies] = await Promise.all([
-        page.getCookies({ url }),
-        page.getCookies({ domain: WEREAD_DOMAIN }),
-    ]);
-    const merged = new Map();
-    for (const c of domainCookies) merged.set(c.name, c);
-    for (const c of apiCookies) merged.set(c.name, c);
-    const cookieHeader = buildCookieHeader(Array.from(merged.values()));
-
-    const resp = await fetch(url, {
-        method: 'POST',
-        headers: {
-            'User-Agent': WEREAD_UA,
-            'Content-Type': 'application/json',
-            'Origin': WEREAD_WEB_ORIGIN,
-            'Referer': `${WEREAD_WEB_ORIGIN}/`,
-            ...(cookieHeader ? { 'Cookie': cookieHeader } : {}),
-        },
-        body: JSON.stringify(body),
-    });
-
-    if (resp.status === 401) {
-        throw new CliError('AUTH_REQUIRED', 'Not logged in to WeRead', 'Please log in to weread.qq.com in Chrome first');
-    }
-
-    let data;
-    try {
-        data = await resp.json();
-    } catch {
-        throw new CliError('PARSE_ERROR', `Invalid JSON response for ${path}`, 'WeRead may have returned an HTML error page');
-    }
-
-    if (data?.errcode === -2010 || data?.errcode === -2012) {
-        throw new CliError('AUTH_REQUIRED', 'Not logged in to WeRead', 'Please log in to weread.qq.com in Chrome first');
-    }
-    if (!resp.ok) {
-        throw new CliError('FETCH_ERROR', `HTTP ${resp.status} for ${path}`, 'WeRead API may be temporarily unavailable');
-    }
-    return data;
-}
-
-async function postWebApi(path, body) {
-    const url = `${WEB_API}${path}`;
-    const resp = await fetch(url, {
-        method: 'POST',
-        headers: {
-            'User-Agent': WEREAD_UA,
-            'Content-Type': 'application/json',
-        },
-        body: JSON.stringify(body),
-    });
-    if (!resp.ok) {
-        throw new CliError('FETCH_ERROR', `HTTP ${resp.status} for ${path}`, 'WeRead API may be temporarily unavailable');
-    }
-    try {
-        return await resp.json();
-    } catch {
-        throw new CliError('PARSE_ERROR', `Invalid JSON response for ${path}`, 'WeRead may have returned an HTML error page');
-    }
-}
+import { postWebApi } from './utils.js';
 
 cli({
     site: 'weread',
@@ -90,10 +21,10 @@ cli({
         const bookId = String(args['book-id'] || '').trim();
         const rawMode = Boolean(args.raw);
 
-        const chapterData = await postWebApiWithCookies(page, '/book/chapterInfos', {
+        const chapterData = await postWebApi('/book/chapterInfos', {
             bookIds: [bookId],
             sinces: [0],
-        });
+        }, page);
         const chapters = chapterData?.data?.[0]?.updated ?? [];
         if (chapters.length === 0) {
             throw new CliError('NOT_FOUND', 'No chapters found for this book', 'Check that the book ID is correct');
