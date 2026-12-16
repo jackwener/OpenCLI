@@ -1,5 +1,7 @@
 import { cli, Strategy } from '@jackwener/opencli/registry';
 import { ArgumentError, CliError, CommandExecutionError } from '@jackwener/opencli/errors';
+import { pageLifetimeCode } from '@jackwener/opencli/browser/utils';
+import { pageReadError } from '../_shared/browser-errors.js';
 import { requireBoundedInteger, requireSearchQuery } from '../_shared/search-adapter.js';
 
 const PERIODS = ['d', 'w', 'm', 'y'];
@@ -30,14 +32,21 @@ cli({
             if (!PERIODS.includes(args.tbs)) throw new ArgumentError('--tbs must be one of d, w, m, y.');
             url.searchParams.set('tbs', `qdr:${args.tbs}`);
         }
-        await page.goto(url.href);
+        const hint = 'Verify the search query, time range and page in Google before retrying.';
+        await page.goto(url.href).catch(e => { throw pageReadError(e, 'Google search navigation failed.', hint); });
         try {
             await page.wait({ selector: '#rso a h3', timeout: 5 });
-        } catch {
+        } catch (error) {
+            if (pageLifetimeCode(error)) throw pageReadError(error, 'Google search was interrupted.', hint);
             // A page with only a featured answer may have no ordinary result links.
             await page.wait(2);
         }
         const result = await page.evaluate(String.raw`(() => {
+            const current = new URL(location.href);
+            const period = ${JSON.stringify(args.tbs ?? null)};
+            if (!['https://www.google.com', 'https://google.com'].includes(current.origin)
+                || current.pathname !== '/search' || current.searchParams.get('q') !== ${JSON.stringify(query)}
+                || (period && !current.searchParams.get('tbs')?.split(',').includes('qdr:' + period))) return { changed: true };
             const rso = document.querySelector('#rso');
             if (!rso) return { missing: true };
             const rows = [];
@@ -108,7 +117,8 @@ cli({
                 rows.push({ type: 'paa', title: text(question), url: '', date: '', snippet: '' });
             }
             return { items: rows };
-        })()`);
+        })()`).catch(e => { throw pageReadError(e, 'Google search extraction failed.', hint); });
+        if (result?.changed) throw new CommandExecutionError('Google did not retain the requested search.', hint);
         if (!Array.isArray(result?.items)) {
             throw new CommandExecutionError('Google search did not expose a result list.', 'Check whether the browser is showing a verification or consent page.');
         }

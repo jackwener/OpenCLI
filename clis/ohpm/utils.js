@@ -5,12 +5,32 @@ const OHPM_API = `${OHPM_BASE}/ohpmweb/registry/oh-package/openapi`;
 const UA = 'opencli-ohpm-adapter (+https://github.com/jackwener/opencli)';
 const PACKAGE_NAME = /^(?:@[A-Za-z0-9][A-Za-z0-9._-]*\/)?[A-Za-z0-9][A-Za-z0-9._-]*$/;
 
+const VERSION = /^[a-zA-Z0-9][a-zA-Z0-9.+_-]*$/;
+const isPackageName = name => typeof name === 'string' && name.length <= 214 && PACKAGE_NAME.test(name);
+const isVersion = version => typeof version === 'string' && VERSION.test(version);
+
+export function requireResultName(name) {
+    if (isPackageName(name)) return name;
+    throw new CommandExecutionError('Invalid OHPM result package name.', 'Check the registry response format.');
+}
+
+export function count(value) {
+    if (typeof value === 'string' && /^\d+$/.test(value.trim())) value = Number(value);
+    return Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
+export function packageStats(item) {
+    return {
+        likes: count(item.likes), points: count(item.points), popularity: count(item.popularity),
+    };
+}
+
 export function normalizeText(value) {
     return String(value ?? '').replace(/\s+/g, ' ').trim();
 }
 
 export function dateFromMs(value) {
-    const ms = Number(value);
+    const ms = count(value);
     if (!Number.isFinite(ms) || ms <= 0) return '';
     const date = new Date(ms);
     return Number.isNaN(date.getTime()) ? '' : date.toISOString().slice(0, 10);
@@ -28,7 +48,7 @@ export function requirePackageName(value) {
     if (name.length > 214) {
         throw new ArgumentError(`ohpm package name "${value}" is too long (max 214 chars)`);
     }
-    if (!PACKAGE_NAME.test(name)) {
+    if (!isPackageName(name)) {
         throw new ArgumentError(
             `ohpm package name "${value}" is not a valid package name`,
             'Names are 1-214 chars of letters / digits / "-._" (scoped form: "@scope/name").',
@@ -97,37 +117,46 @@ async function fetchRegistry(path, label) {
     }
 }
 
-export function requireRows(rows, label) {
-    if (!Array.isArray(rows)) throw new CommandExecutionError(`Missing ${label} rows`, 'Check the OHPM response format.');
-    if (!rows.length) throw new EmptyResultError(label, 'No matching entries in the registry.');
-    return rows;
+export function packagePage(page, label) {
+    const total = count(page?.total);
+    const rows = page?.rows;
+    if (!Array.isArray(rows) || (page.total != null && (total == null || total < rows.length || (total > 0 && !rows.length)))) {
+        throw new CommandExecutionError(`Inconsistent ${label} rows or total`, 'Check the OHPM registry response format.');
+    }
+    if (!rows.length) throw new EmptyResultError(label, 'No matching packages in the registry.');
+    return { total, rows };
 }
 
 export async function searchPackages(query, limit, sort) {
     const params = new URLSearchParams({
         condition: query, pageNum: '1', pageSize: String(limit), sortedType: sort, isHomePage: 'false',
     });
-    const result = await fetchRegistry(`search?${params}`, 'ohpm search');
-    if (!Array.isArray(result.rows) || result.rows.some(row => !row?.name)) {
+    const { rows } = packagePage(await fetchRegistry(`search?${params}`, 'ohpm search'), 'ohpm search');
+    if (rows.some(row => !isPackageName(row?.name) || (row.latestVersion != null && !isVersion(row.latestVersion)))) {
         throw new CommandExecutionError('Invalid OHPM search rows', 'Check the OHPM search response format.');
     }
-    return result.rows;
+    return rows;
 }
 
 export async function packageDetail(args, label) {
     const name = requirePackageName(args.name);
     const version = normalizeText(args.version);
-    if (args.version != null && !/^[a-zA-Z0-9][a-zA-Z0-9.+_-]*$/.test(version)) {
+    if (args.version != null && !isVersion(version)) {
         throw new ArgumentError('Invalid OHPM package version', 'Use a published version, for example 2.2.10.');
     }
     const path = [name, version].filter(Boolean).map(encodeURIComponent).join('/');
     const item = await fetchRegistry(`detail/${path}`, label);
-    if (item.name !== name || !item.version || (version && item.version !== version)) {
+    if (item.name !== name || !isVersion(item.version) || (version && item.version !== version)) {
         throw new CommandExecutionError('OHPM returned a different package or version', 'Check the package name and version.');
     }
     return item;
 }
 
 export async function hotKeywords() {
-    return requireRows(await fetchRegistry('frequency', 'ohpm keywords'), 'ohpm keywords');
+    const rows = await fetchRegistry('frequency', 'ohpm keywords');
+    if (!Array.isArray(rows) || rows.some(word => typeof word !== 'string' || !word.trim())) {
+        throw new CommandExecutionError('Invalid OHPM keyword.', 'Check the registry response format.');
+    }
+    if (!rows.length) throw new EmptyResultError('ohpm keywords', 'No current search keywords.');
+    return rows;
 }

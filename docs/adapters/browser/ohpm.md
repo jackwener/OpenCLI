@@ -43,7 +43,7 @@ opencli ohpm package @ohos/axios -f json
 | `dependents` | `rank, name, version, dependent, total, truncated, url` |
 | `keywords` | `rank, keyword` |
 
-The `name` column from `search` round-trips into `package` and `dependents`.
+The `name` column from `search` round-trips into `package` and `dependents`. Invalid package identities stop the read. Missing or unusable counts are `null`. An explicit zero stays zero.
 
 ## Options
 

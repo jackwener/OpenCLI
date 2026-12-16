@@ -1,3 +1,4 @@
+import { pageReadError } from '../_shared/browser-errors.js';
 import { ArgumentError, CommandExecutionError, EmptyResultError } from '@jackwener/opencli/errors';
 import { cli, Strategy } from '@jackwener/opencli/registry';
 
@@ -21,7 +22,7 @@ function normalizePositiveInteger(value, name, defaultValue, maxValue) {
 }
 
 function normalizePage(page) {
-    return normalizePositiveInteger(page, 'page', DEFAULT_PAGE);
+    return normalizePositiveInteger(page, 'page', DEFAULT_PAGE, Math.floor(Number.MAX_SAFE_INTEGER / MAX_LIMIT));
 }
 
 function normalizeLimit(limit) {
@@ -39,7 +40,7 @@ function buildSearchUrl(query, pageNo) {
     return searchUrl.toString();
 }
 
-function buildExtractSearchResultsEvaluate() {
+function buildExtractSearchResultsEvaluate(query, pageNo) {
     return String.raw`(() => {
         const clean = (value) => {
             return (value || '')
@@ -71,6 +72,12 @@ function buildExtractSearchResultsEvaluate() {
             || /验证码|安全验证|异常访问|访问过于频繁/.test(bodyText);
         const empty = /没有找到相关的微信文章|未找到相关|暂无相关|没有找到/.test(bodyText)
             || Boolean(document.querySelector('.no-result, .no_result, .s-noresult'));
+        const expected = ${JSON.stringify(query ?? null)};
+        const url = new URL(location.href);
+        const route = (url.origin === 'https://www.sogou.com' && url.pathname === '/iweixin')
+            || (url.origin === 'https://weixin.sogou.com' && url.pathname === '/weixin');
+        if (!blocked && expected != null && (!route || url.searchParams.get('query') !== expected
+            || (url.searchParams.get('page') ?? '1') !== ${JSON.stringify(String(pageNo))})) return { changed: true };
         const rows = [];
         const seen = new Set();
         let invalidCount = 0;
@@ -133,13 +140,15 @@ cli({
         try {
             await page.goto(searchUrl);
             await page.wait(2);
-            payload = await page.evaluate(buildExtractSearchResultsEvaluate());
+            payload = await page.evaluate(buildExtractSearchResultsEvaluate(query, pageNo));
         }
         catch (error) {
-            const detail = error instanceof Error ? error.message : String(error);
-            throw new CommandExecutionError('weixin search failed while loading Sogou results', detail);
+            throw pageReadError(error, 'weixin search failed while loading Sogou results', 'Check the selected page in Sogou and retry.');
         }
 
+        if (payload?.changed) {
+            throw new CommandExecutionError('Sogou did not open the requested Weixin results.', 'Verify the search query and page number in Sogou.');
+        }
         if (!payload || typeof payload !== 'object' || !Array.isArray(payload.rows)) {
             throw new CommandExecutionError('weixin search returned an unreadable browser payload', 'Sogou Weixin may have changed its result page structure.');
         }
@@ -159,7 +168,7 @@ cli({
         }
 
         return rows.slice(0, limit).map((row, index) => ({
-            rank: (pageNo - 1) * 10 + index + 1,
+            rank: (pageNo - 1) * MAX_LIMIT + index + 1,
             page: pageNo,
             title: row.title,
             url: row.url,

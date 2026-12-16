@@ -4,12 +4,12 @@
 // https://ohpm.openharmony.cn/ and returns package rows that round-trip into
 // `ohpm package`.
 import { cli, Strategy } from '@jackwener/opencli/registry';
-import { EmptyResultError } from '@jackwener/opencli/errors';
 import {
     searchPackages,
     dateFromMs,
     normalizeText,
     packageUrl,
+    packageStats,
     requireBoundedInt,
     requireSort,
     requireString,
@@ -37,9 +37,6 @@ cli({
         const limit = requireBoundedInt(args.limit, 20, 50);
         const sort = requireSort(args.sort);
         const rows = await searchPackages(query, limit, sort);
-        if (!rows.length) {
-            throw new EmptyResultError('ohpm search', `No OHPM packages matched "${query}".`);
-        }
         return rows.slice(0, limit).map((item, i) => {
             const name = normalizeText(item.name);
             return {
@@ -49,9 +46,7 @@ cli({
                 description: normalizeText(item.description),
                 license: normalizeText(item.license),
                 keywords: Array.isArray(item.keywords) ? item.keywords.join(', ') : '',
-                likes: item.likes != null ? Number(item.likes) : null,
-                points: item.points != null ? Number(item.points) : null,
-                popularity: item.popularity != null ? Number(item.popularity) : null,
+                ...packageStats(item),
                 publisher: normalizeText(item.publisherName || item.authorName),
                 org: normalizeText(item.org),
                 published: dateFromMs(item.latestPublishTime),

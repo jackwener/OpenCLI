@@ -174,3 +174,33 @@ describe('OHPM result contracts', () => {
         await expect(getRegistry().get('ohpm/search').func({ query: 'demo' })).rejects.toThrow(CommandExecutionError);
     });
 });
+
+
+it.each([
+    ['search', { rows: [{ name: 'bad name' }] }],
+    ['search', { rows: [{ name: 'demo', latestVersion: '..' }] }],
+    ['package', { name: 'demo', version: 1 }],
+    ['dependents', { name: 'demo', version: '1', dependent: { rows: [{}] } }],
+    ['dependents', { name: 'demo', version: '1', dependent: { rows: ['other'], total: 0 } }],
+    ['keywords', [null]],
+])('rejects unchainable upstream data in %s (%#)', async (name, body) => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(jsonResponse({ code: 200, body })));
+    await expect(getRegistry().get('ohpm/' + name).func({ name: 'demo', query: 'demo' })).rejects.toMatchObject({ code: 'COMMAND_EXEC' });
+});
+
+it('keeps omitted or unusable counts null across listing and detail', async () => {
+    const item = { name: 'demo', version: '1', description: 'fixture', likes: '', popularity: 'no', points: '0' };
+    for (const name of ['search', 'package']) {
+        const body = name === 'package' ? item : { rows: [item] };
+        vi.stubGlobal('fetch', vi.fn().mockResolvedValue(jsonResponse({ code: 200, body })));
+        await expect(getRegistry().get('ohpm/' + name).func({ query: 'demo', name: 'demo' }))
+            .resolves.toMatchObject([{ likes: null, popularity: null, points: 0 }]);
+    }
+});
+
+it.each(['dependents', 'search'])('does not classify contradictory %s totals as an empty result', async name => {
+    const listing = { rows: [], total: 2 };
+    const body = name === 'search' ? listing : { name: 'demo', version: '1', dependent: listing };
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(jsonResponse({ code: 200, body })));
+    await expect(getRegistry().get('ohpm/' + name).func({ name: 'demo', query: 'demo' })).rejects.toMatchObject({ code: 'COMMAND_EXEC' });
+});
