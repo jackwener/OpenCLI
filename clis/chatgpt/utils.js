@@ -538,6 +538,19 @@ const FOCUS_REASONING_SLIDER_JS = `(() => {
     return document.activeElement === row;
 })()`;
 
+// A closed composer menu may concatenate a numeric prefix with the
+// selected tier. A purchase button elsewhere is not model evidence.
+function composerModelButtons(isVisible) {
+    const pills = Array.from(document.querySelectorAll('button.__composer-pill[aria-haspopup="menu"]')).filter(isVisible);
+    if (pills.length) {
+        return pills.filter(button => button.getAttribute('aria-expanded') !== 'true')
+            .map(button => ({ button, label: button.textContent.trim().replace(/^\d+(?=[A-Za-z])/, '') }));
+    }
+    const legacy = 'form button, button[data-testid="model-switcher-dropdown-button"], button[aria-label*="model" i]';
+    return Array.from(document.querySelectorAll(legacy)).filter(isVisible)
+        .map(button => ({ button, label: button.textContent }));
+}
+
 export async function getCurrentChatGPTModel(page) {
     return requireObjectEvaluateResult(unwrapEvaluateResult(await page.evaluate(`(() => {
         const isVisible = (el) => {
@@ -596,13 +609,9 @@ export async function getCurrentChatGPTModel(page) {
                 label: testIdEntry[1].label,
             };
         }
-        const button = Array.from((form || document).querySelectorAll('button')).find((node) => {
-            if (!isVisible(node)) return false;
-            const text = normalize(node.textContent);
-            return Object.values(labels).some((entry) => entry.labels.some((label) => textMatchesLabel(text, label)));
-        });
-        const label = normalize(button?.textContent || '');
-        const entry = findEntryForText(label);
+        const candidates = (${composerModelButtons.toString()})(isVisible);
+        const entries = candidates.map(({ label }) => findEntryForText(label)).filter(Boolean);
+        const entry = entries.length === 1 ? entries[0] : null;
         return {
             model: entry?.key ?? null,
             label: entry?.value?.label ?? null,
@@ -819,9 +828,10 @@ export async function selectChatGPTModel(page, model) {
             'button[aria-label*="模型"]',
             'button[aria-label*="智能"]',
         ];
-        let button = Array.from(document.querySelectorAll('form button')).find((node) =>
-            isVisible(node) && labels.some((label) => textMatchesLabel(node.textContent, label))
-        );
+        const controls = (${composerModelButtons.toString()})(isVisible);
+        const matches = controls.filter(control => labels.some(label => textMatchesLabel(control.label, label)));
+        if (matches.length > 1) return { found: false };
+        let button = matches[0]?.button;
         if (!button) {
             button = menuButtonSelectors
                 .map((selector) => document.querySelector(selector))

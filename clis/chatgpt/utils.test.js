@@ -1357,6 +1357,26 @@ describe('chatgpt generation state', () => {
 
 describe('chatgpt current model detection', () => {
     it.each([
+        ['6Pro', false, 'pro'],
+        ['6Advanced', false, 'advanced'],
+        ['6Profile', false, null],
+        ['Pro', true, null],
+    ])('reads a compact tier only from the closed composer menu (%s, expanded=%s)', async (label, expanded, model) => {
+        const page = createDomEvaluatePage(`<form>
+          <button class="__composer-pill" aria-haspopup="menu" aria-expanded="${expanded}">${label}</button>
+          <button>Upgrade to Pro</button>
+        </form>`);
+        await expect(getCurrentChatGPTModel(page)).resolves.toMatchObject({ model });
+    });
+
+    it.each(['<form><button>6Pro</button></form>', '<nav><button>Upgrade to Pro</button></nav>'])(
+        'does not infer a tier from a different control (%s)', async html => {
+            const page = createDomEvaluatePage(html);
+            await expect(getCurrentChatGPTModel(page)).resolves.toEqual({ model: null, label: null });
+        },
+    );
+
+    it.each([
         ['Instant', { model: 'fast', label: 'Fast' }],
         ['Medium', { model: 'balanced', label: 'Balanced' }],
         ['Thinking', { model: 'advanced', label: 'Advanced' }],
