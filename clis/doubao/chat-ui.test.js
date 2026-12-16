@@ -44,7 +44,7 @@ describe('Doubao chat snapshot', () => {
                 <div data-foundation-type="receive-message-action-bar"></div>
             </div></div>`);
         expect(state.users).toEqual([{ id: 'user-1', text: 'Hello' }]);
-        expect(state.replies).toEqual([{ id: 'reply-1', text: 'Answer', links: ['https://example.com/source'], done: true }]);
+        expect(state.replies).toEqual([{ id: 'reply-1', userId: 'user-1', text: 'Answer', links: ['https://example.com/source'], done: true }]);
     });
     it('does not mark streaming content as complete even when the action bar exists', () => {
         const state = readState('<div data-reply-message="true" data-message-id="reply-1"><div class="md-box-root" data-streaming="true">Partial</div><div data-foundation-type="receive-message-action-bar"></div></div>');
@@ -79,7 +79,7 @@ describe('Doubao mode selection', () => {
         let label = options.initial || '豆包 快速';
         const item = { index: 1, text: '豆包 Future 專家', label: '豆包 Future', disabled: !!options.disabled };
         const page = {
-            evaluate: vi.fn(async () => ({ challenge: false, modeIndex: 3, modeSelector: '[id="mode:trigger"][aria-haspopup="menu"] button', modeLabel: label, modeItems: open ? [{ ...item, focused: focused && !options.lostFocus }] : [] })),
+            evaluate: vi.fn(async () => ({ url: 'https://www.doubao.com/chat', challenge: false, modeIndex: 3, modeSelector: '[id="mode:trigger"][aria-haspopup="menu"] button', modeLabel: label, modeItems: open ? [{ ...item, focused: focused && !options.lostFocus }] : [] })),
             click: vi.fn(async () => { open = true; }),
             focus: vi.fn(async () => { focused = true; }),
             pressKey: vi.fn(async () => { if (!options.noSwitch) label = item.label; open = false; }),
@@ -114,4 +114,17 @@ describe('Doubao mode selection', () => {
         await expect(selectDoubaoMode(page, 'expert')).rejects.toThrow('Could not confirm');
         expect(page.pressKey).toHaveBeenCalledTimes(1);
     });
+});
+
+it('does not route an editor to a send button in another form', () => {
+    const state = readState('<form><textarea></textarea></form><button id="flow-end-msg-send"></button>');
+    expect(state.sendReady).toBe(false);
+});
+
+it('keeps a localized send button in the same form ahead of unrelated buttons', () => {
+    const state = readState('<button id="flow-end-msg-send"></button><form><textarea></textarea><button>傳送</button></form>', document => {
+        document.elementFromPoint = () => document.querySelector('form button');
+    });
+    expect(state.sendReady).toBe(true);
+    expect(state.sendIndex).toBe(1);
 });

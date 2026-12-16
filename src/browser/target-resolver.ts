@@ -38,6 +38,9 @@
  * a caller actually traversed.
  */
 
+import { REF_MATCH_JS } from './ref-identity.js';
+import { RENDERED_TEXT_JS } from './rendered-text.js';
+
 export interface ResolveOptions {
   /**
    * When CSS matches multiple elements, pick the element at this 0-based
@@ -79,6 +82,7 @@ export function resolveTargetJs(ref: string, opts: ResolveOptions = {}): string 
       const ref = ${safeRef};
       const nth = ${nthJs};
       const firstOnMulti = ${firstOnMulti};
+      window.__resolved = null;
       const identity = window.__opencli_ref_identity || {};
 
       // ── Classify input ──
@@ -89,142 +93,59 @@ export function resolveTargetJs(ref: string, opts: ResolveOptions = {}): string 
       const isNumeric = /^\\d+$/.test(ref);
 
       if (isNumeric) {
-        // ── Ref path (cascading match levels) ──
-
-        // Shared helper: compute a fingerprint off a live element, same shape
-        // snapshot + find populate into \`__opencli_ref_identity\`. Kept inline
-        // (not imported) because this source string is compiled standalone.
-        function fingerprintOf(node) {
-          return {
-            tag: node.tagName.toLowerCase(),
-            role: node.getAttribute('role') || '',
-            text: (node.textContent || '').trim().slice(0, 30),
-            ariaLabel: node.getAttribute('aria-label') || '',
-            id: node.id || '',
-            testId: node.getAttribute('data-testid') || node.getAttribute('data-test') || '',
-          };
-        }
-
-        // Classify how strongly a live element matches a stored fingerprint.
-        // Returns one of 'exact' | 'stable' | 'mismatch'.
-        //
-        // 'exact'  — tag + every non-empty stored field agrees (±text prefix).
-        // 'stable' — tag agrees AND at least one strong id (id or testId) still
-        //            matches; soft signals (aria-label, role, text) may have
-        //            drifted. This covers SPA re-render / i18n label swaps.
-        // 'mismatch' otherwise.
-        function classifyMatch(fp, liveFp) {
-          if (fp.tag !== liveFp.tag) return 'mismatch';
-
-          const idMatch = !fp.id || fp.id === liveFp.id;
-          const testIdMatch = !fp.testId || fp.testId === liveFp.testId;
-          const roleMatch = !fp.role || fp.role === liveFp.role;
-          const ariaMatch = !fp.ariaLabel || fp.ariaLabel === liveFp.ariaLabel;
-          const textMatch = !fp.text || (
-            !!liveFp.text && (liveFp.text.startsWith(fp.text) || fp.text.startsWith(liveFp.text))
-          );
-
-          if (idMatch && testIdMatch && roleMatch && ariaMatch && textMatch) return 'exact';
-
-          // Strong id decides: if id + testId still agree and we had at least one
-          // of them, accept as stable regardless of soft-signal drift.
-          const hadStrongId = !!fp.id || !!fp.testId;
-          if (hadStrongId && idMatch && testIdMatch) return 'stable';
-
-          return 'mismatch';
-        }
-
-        // Try to recover a stale ref by searching the page for a live element
-        // whose fingerprint still matches. Uniqueness is required — if two
-        // candidates match equally well, we refuse rather than silently pick
-        // the wrong one. Covers ref annotations lost to a re-mount.
-        function reidentify(fp) {
-          if (!fp) return null;
-          const candidates = [];
-          function tryAdd(el) {
-            if (el && el.nodeType === 1 && classifyMatch(fp, fingerprintOf(el)) !== 'mismatch') {
-              if (candidates.indexOf(el) === -1) candidates.push(el);
-            }
-          }
-          // Prefer strong-id lookups. If id / testId is present and yields a
-          // unique element, that's our hit.
-          try {
-            if (fp.id) {
-              const byId = document.getElementById(fp.id);
-              if (byId) tryAdd(byId);
-            }
-            if (fp.testId) {
-              const byTestIdA = document.querySelectorAll('[data-testid="' + fp.testId.replace(/"/g, '\\\\"') + '"]');
-              for (let i = 0; i < byTestIdA.length; i++) tryAdd(byTestIdA[i]);
-              const byTestIdB = document.querySelectorAll('[data-test="' + fp.testId.replace(/"/g, '\\\\"') + '"]');
-              for (let i = 0; i < byTestIdB.length; i++) tryAdd(byTestIdB[i]);
-            }
-            // aria-label is only a useful shortlist when nothing stronger is set
-            if (candidates.length === 0 && fp.ariaLabel) {
-              const byAria = document.querySelectorAll('[aria-label="' + fp.ariaLabel.replace(/"/g, '\\\\"') + '"]');
-              for (let i = 0; i < byAria.length; i++) tryAdd(byAria[i]);
-            }
-          } catch (_) { /* bad selectors from weird fp values — skip */ }
-          return candidates.length === 1 ? candidates[0] : null;
-        }
-
+        ${REF_MATCH_JS}
         const fp = identity[ref];
-        let el = document.querySelector('[data-opencli-ref="' + ref + '"]');
-        if (!el) el = document.querySelector('[data-ref="' + ref + '"]');
-
-        // If the ref tag is gone from the DOM, last-chance reidentify.
-        if (!el) {
-          const recovered = reidentify(fp);
-          if (recovered) {
-            try {
-              recovered.setAttribute('data-opencli-ref', ref);
-              identity[ref] = fingerprintOf(recovered);
-            } catch (_) {}
-            window.__resolved = recovered;
-            return { ok: true, matches_n: 1, match_level: 'reidentified' };
-          }
+        let tagged = document.querySelectorAll('[data-opencli-ref="' + ref + '"]');
+        if (!tagged.length) tagged = document.querySelectorAll('[data-ref="' + ref + '"]');
+        if (tagged.length > 1) {
           return {
-            ok: false,
-            code: 'not_found',
-            message: 'ref=' + ref + ' not found in DOM',
-            hint: 'The element may have been removed. Re-run \`opencli browser state\` to get a fresh snapshot.',
+            ok: false, code: 'stale_ref', matches_n: tagged.length,
+            message: 'ref=' + ref + ' appears on multiple elements.',
+            hint: 'Re-run opencli browser state to refresh the page references.',
           };
         }
-
-        // No stored fingerprint (older page / unknown ref) — accept as exact.
-        if (!fp) {
-          window.__resolved = el;
-          return { ok: true, matches_n: 1, match_level: 'exact' };
+        const el = tagged[0];
+        if (el) {
+          // Older snapshots can carry a unique ref without a fingerprint.
+          const level = fp ? classifyMatch(fp, fingerprintOf(el)) : 'exact';
+          if (level !== 'mismatch') {
+            window.__resolved = el;
+            return { ok: true, matches_n: 1, match_level: level };
+          }
         }
 
-        const liveFp = fingerprintOf(el);
-        const level = classifyMatch(fp, liveFp);
-
-        if (level === 'exact' || level === 'stable') {
-          window.__resolved = el;
-          return { ok: true, matches_n: 1, match_level: level };
+        // A re-mounted component can lose its ref annotation. Only inspect
+        // candidates with the strongest available identifier and require
+        // uniqueness even for HTML IDs. Page values never enter a selector.
+        function reidentify() {
+          if (!fp) return null;
+          const selector = fp.id ? '[id]' : fp.testId ? '[data-testid], [data-test]' : fp.ariaLabel ? '[aria-label]' : '';
+          if (!selector) return null;
+          let match = null;
+          for (const node of document.querySelectorAll(selector)) {
+            if (fp.id && node.id !== fp.id) continue;
+            if (fp.testId && (node.getAttribute('data-testid') || node.getAttribute('data-test')) !== fp.testId) continue;
+            if (!fp.id && !fp.testId && node.getAttribute('aria-label') !== fp.ariaLabel) continue;
+            if (classifyMatch(fp, fingerprintOf(node)) === 'mismatch') continue;
+            if (match) return null;
+            match = node;
+          }
+          return match;
         }
-
-        // Tag / strong-id mismatch — try to find the real element elsewhere
-        // before giving up. Covers e.g. a modal re-mount that discarded the
-        // data-opencli-ref attribute on the surviving node.
-        const recovered = reidentify(fp);
-        if (recovered && recovered !== el) {
-          try {
-            el.removeAttribute('data-opencli-ref');
-            recovered.setAttribute('data-opencli-ref', ref);
-            identity[ref] = fingerprintOf(recovered);
-          } catch (_) {}
+        const recovered = reidentify();
+        if (recovered) {
+          el?.removeAttribute('data-opencli-ref');
+          recovered.setAttribute('data-opencli-ref', ref);
+          identity[ref] = fingerprintOf(recovered);
           window.__resolved = recovered;
           return { ok: true, matches_n: 1, match_level: 'reidentified' };
         }
-
         return {
           ok: false,
-          code: 'stale_ref',
-          message: 'ref=' + ref + ' was <' + fp.tag + '>' + (fp.text ? '"' + fp.text + '"' : '')
-            + ' but now points to <' + liveFp.tag + '>' + (liveFp.text ? '"' + liveFp.text.slice(0, 30) + '"' : ''),
-          hint: 'The page has changed since the last snapshot. Re-run \`opencli browser state\` to refresh.',
+          code: el ? 'stale_ref' : 'not_found',
+          message: el ? 'ref=' + ref + ' no longer identifies the original <' + fp.tag + '> element.'
+            : 'ref=' + ref + ' not found in DOM',
+          hint: 'The page may have changed. Re-run opencli browser state to get a fresh snapshot.',
         };
       }
 
@@ -267,12 +188,13 @@ export function resolveTargetJs(ref: string, opts: ResolveOptions = {}): string 
         }
 
         if (matches.length > 1 && !firstOnMulti) {
+          ${RENDERED_TEXT_JS}
           const candidates = [];
           const limit = Math.min(matches.length, 5);
           for (let i = 0; i < limit; i++) {
             const m = matches[i];
             const tag = m.tagName.toLowerCase();
-            const text = (m.textContent || '').trim().slice(0, 40);
+            const text = renderedText(m).slice(0, 40);
             const id = m.id ? '#' + m.id : '';
             candidates.push('<' + tag + id + '>' + (text ? ' "' + text + '"' : ''));
           }
@@ -368,8 +290,18 @@ export function boundingRectResolvedJs(opts: { skipScroll?: boolean; forClick?: 
       const rect = target.getBoundingClientRect();
       const w = Math.round(rect.width);
       const h = Math.round(rect.height);
-      let x = Math.round(rect.left + rect.width / 2);
-      let y = Math.round(rect.top + rect.height / 2);
+      // #2674: a retargeted ancestor usually spans sibling rows or padding, so
+      // its centre can be empty space where a trusted click hits the container
+      // background while the hit-test still answers with the container itself —
+      // the click reports success without activating what was resolved. Aim
+      // inside the resolved element's own box instead; events there still
+      // bubble to the ancestor's handler, so #2071 keeps working. A resolved
+      // element with no measurable box keeps the ancestor centre.
+      const selfRect = retargeted ? el.getBoundingClientRect() : rect;
+      const aim = (selfRect.width > 0 && selfRect.height > 0) ? selfRect : rect;
+      const hitTarget = aim === selfRect ? el : target;
+      let x = aim.left + aim.width / 2;
+      let y = aim.top + aim.height / 2;
       const visible = w > 0 && h > 0;
 
       // #2076: verify the click point actually lands on the target. A trusted
@@ -389,22 +321,25 @@ export function boundingRectResolvedJs(opts: { skipScroll?: boolean; forClick?: 
         let at = null;
         try { at = document.elementFromPoint(px, py); } catch (e) { return 'none'; }
         if (!at) return 'none';
-        if (at === target || target.contains(at)) return 'target';
-        if (at.contains && at.contains(target)) return 'ancestor';
+        if (at === hitTarget || hitTarget.contains(at)) return 'target';
+        if (at.contains && at.contains(hitTarget)) return 'ancestor';
         return 'other';
       };
       let hit = visible ? hitClass(x, y) : 'none';
       if (visible && hit !== 'target' && hit !== 'ancestor') {
+        // Probe inside the aim box, not the retargeted ancestor's: an ancestor
+        // probe can land on a sibling or empty gap and activate the wrong
+        // thing. See #2674.
         const cands = [
-          [rect.left + rect.width * 0.5, rect.top + rect.height * 0.25],
-          [rect.left + rect.width * 0.25, rect.top + rect.height * 0.5],
-          [rect.left + rect.width * 0.75, rect.top + rect.height * 0.5],
-          [rect.left + rect.width * 0.5, rect.top + rect.height * 0.75],
-          [rect.left + 3, rect.top + 3],
-          [rect.right - 3, rect.bottom - 3],
+          [aim.left + aim.width * 0.5, aim.top + aim.height * 0.25],
+          [aim.left + aim.width * 0.25, aim.top + aim.height * 0.5],
+          [aim.left + aim.width * 0.75, aim.top + aim.height * 0.5],
+          [aim.left + aim.width * 0.5, aim.top + aim.height * 0.75],
+          [aim.left + Math.min(3, aim.width / 2), aim.top + Math.min(3, aim.height / 2)],
+          [aim.right - Math.min(3, aim.width / 2), aim.bottom - Math.min(3, aim.height / 2)],
         ];
         for (const c of cands) {
-          const px = Math.round(c[0]), py = Math.round(c[1]);
+          const px = c[0], py = c[1];
           const hc = hitClass(px, py);
           if (hc === 'target' || hc === 'ancestor') { x = px; y = py; hit = hc; break; }
         }
@@ -429,15 +364,8 @@ export function clickResolvedJs(opts: { skipScroll?: boolean } = {}): string {
       const el = window.__resolved;
       if (!el) throw new Error('No resolved element');
       if (${shouldScroll}) el.scrollIntoView({ behavior: 'instant', block: 'center' });
-      const rect = el.getBoundingClientRect();
-      const x = Math.round(rect.left + rect.width / 2);
-      const y = Math.round(rect.top + rect.height / 2);
-      try {
-        el.click();
-        return { status: 'clicked', x, y, w: Math.round(rect.width), h: Math.round(rect.height) };
-      } catch (e) {
-        return { status: 'js_failed', x, y, w: Math.round(rect.width), h: Math.round(rect.height), error: e.message };
-      }
+      el.click();
+      return { status: 'clicked' };
     })()
   `;
 }
@@ -619,20 +547,19 @@ export function scrollResolvedJs(opts: { skipScroll?: boolean } = {}): string {
       const el = window.__resolved;
       if (!el) throw new Error('No resolved element');
       if (${shouldScroll}) el.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' });
-      return { scrolled: true, tag: el.tagName.toLowerCase(), text: (el.textContent || '').trim().slice(0, 80) };
+      ${RENDERED_TEXT_JS}
+      return { scrolled: true, tag: el.tagName.toLowerCase(), text: renderedText(el).slice(0, 80) };
     })()
   `;
 }
 
-/**
- * Generate JS to get text content of resolved element.
- */
-export function getTextResolvedJs(): string {
+export function getTextResolvedJs(opts: { raw?: boolean } = {}): string {
   return `
     (() => {
       const el = window.__resolved;
       if (!el) throw new Error('No resolved element');
-      return el.textContent?.trim() ?? null;
+      ${opts.raw ? '' : RENDERED_TEXT_JS}
+      return ${opts.raw ? 'el.textContent?.trim() ?? null' : 'renderedText(el)'};
     })()
   `;
 }

@@ -40,10 +40,10 @@ opencli doubao ask "请分析这个算法的边界条件" --mode expert --timeou
 or `--mode expert` to select a mode through Doubao's visible menu before sending.
 The expert choice is identified by its `专家` / `專家` badge, rather than a fixed
 model version. Available modes depend on the account and current web UI. Selection
-must be confirmed in the page; an unavailable or unconfirmed mode fails before
+must be confirmed in the page. An unavailable or unconfirmed mode fails before
 the prompt is sent. A selected mode is left in place after the command.
 
-`ask` defaults to a foreground window and a 120-second response wait. An explicit
+`ask` and `send` use a foreground window by default. `ask` waits up to 60 seconds for a reply by default. An explicit
 `--window` option still takes precedence. Longer expert responses may need a larger
 `--timeout`. The `--mode` option applies only to `ask`.
 
@@ -53,11 +53,10 @@ the prompt is sent. A selected mode is left in place after the command.
 - Doubao commands default to persistent site sessions, so consecutive `doubao ask` / `doubao read` / `doubao detail` invocations continue in the same Doubao page. Pass `--site-session ephemeral` for a one-shot tab.
 - `new` first tries the visible "New Chat / 新对话" button, then falls back to the new-thread route
 - `ask` uses DOM polling, so very long generations may need a larger `--timeout`
-- `ask` leaves an existing unsent draft untouched and refuses to overwrite it. It
-  submits once, confirms a new user message, and returns only a new, completed
+- `ask` and `send` leave drafts untouched, submit once and require a matching new user message. `ask` returns only a new, completed
   assistant reply. Homepage suggestions and sidebar text are not answer fallbacks.
 - If submission or completion cannot be confirmed, inspect the conversation before
-  retrying; the prompt may already have been sent. There is no automatic resend.
+  retrying. The prompt may already have been sent. There is no automatic resend.
   Use `--trace retain-on-failure` to retain local diagnostic evidence. Review traces
   for private information before sharing them.
 - Verification challenges require human action in Chrome. The adapter does not

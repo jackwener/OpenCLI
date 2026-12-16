@@ -1,6 +1,18 @@
 import { cli, Strategy } from '@jackwener/opencli/registry';
 import { AuthRequiredError, CommandExecutionError, EmptyResultError } from '@jackwener/opencli/errors';
 import { apiGet, resolveBvid, parsePageArg, selectVideoPart } from './utils.js';
+
+function cueTime(value) {
+    if (typeof value === 'number') return value;
+    if (typeof value === 'string' && /^\d+(?:\.\d+)?$/.test(value.trim())) return Number(value);
+    return NaN;
+}
+
+// Only the BV prefix is case-insensitive.
+function canonicalBvid(id) {
+    return String(id).replace(/^bv/i, 'BV');
+}
+
 cli({
     site: 'bilibili',
     name: 'subtitle',
@@ -13,11 +25,11 @@ cli({
         { name: 'lang', required: false, help: '字幕语言代码 (如 zh-CN, en-US, ai-zh)，默认取第一个' },
         { name: 'page', required: false, help: '分P 选集序号（从 1 开始）。多 P 视频取该集字幕；缺省取默认 P1' },
     ],
-    columns: ['index', 'from', 'to', 'content'],
+    columns: ['index', 'from', 'to', 'content', 'language', 'track_type'],
     func: async (page, kwargs) => {
         if (!page)
             throw new CommandExecutionError('Browser session required for bilibili subtitle');
-        const bvid = await resolveBvid(kwargs.bvid);
+        const bvid = canonicalBvid(await resolveBvid(kwargs.bvid));
         const selectedPage = parsePageArg(kwargs.page);
         // 1. 通过 view API 拿 cid。
         //    以前的实现走 page.goto(/video/<bvid>) + window.__INITIAL_STATE__.videoData.cid，
@@ -34,7 +46,14 @@ cli({
             throw new CommandExecutionError(`获取视频信息失败: ${view?.message ?? 'unknown'} (${view?.code})`);
         }
         // --page 给定时用该集 cid（selectVideoPart 越界抛错）；缺省取整集默认 cid（P1，旧行为）。
-        const cid = selectedPage != null ? selectVideoPart(view?.data, selectedPage).cid : view?.data?.cid;
+        const video = view.data;
+        if (video?.bvid != null && canonicalBvid(video.bvid) !== bvid) {
+            throw new CommandExecutionError('视频详情返回的 BV 号与请求不匹配，请重试。');
+        }
+        const part = selectedPage != null
+            ? selectVideoPart(video, selectedPage)
+            : (Array.isArray(video?.pages) ? video.pages.find(p => String(p?.cid) === String(video.cid)) : undefined);
+        const cid = selectedPage != null ? part.cid : video?.cid;
         if (!cid) {
             throw new CommandExecutionError(`无法从 view API 拿到 cid (bvid=${bvid})`);
         }
@@ -55,8 +74,13 @@ cli({
         if (payload.code !== 0) {
             throw new CommandExecutionError(`获取视频播放信息失败: ${payload.message} (${payload.code})`);
         }
-        const needLoginSubtitle = payload.data?.need_login_subtitle === true;
-        const subtitles = payload.data?.subtitle?.subtitles;
+        const player = payload.data;
+        if ((player?.bvid != null && canonicalBvid(player.bvid) !== bvid) ||
+            (player?.cid != null && String(player.cid) !== String(cid))) {
+            throw new CommandExecutionError('播放器返回的 BV 号或分P cid 与请求不匹配，请重试。');
+        }
+        const needLoginSubtitle = player?.need_login_subtitle === true;
+        const subtitles = player?.subtitle?.subtitles;
         if (!Array.isArray(subtitles)) {
             throw new CommandExecutionError('获取到的字幕列表对象不符合数组格式');
         }
@@ -123,18 +147,32 @@ cli({
         if (finalItems.length === 0) {
             throw new EmptyResultError('bilibili subtitle', '字幕文件中没有字幕片段。');
         }
+        const language = String(target.lan || '');
+        const aiType = target.ai_type;
+        const trackType = /^ai-/i.test(language) || (typeof aiType === 'number' && aiType > 0)
+            ? 'ai' : aiType === 0 ? 'cc' : 'unknown';
+        // A valid CDN response can still contain another video's cues. Allow timing
+        // drift and silent endings. The view duration can span multiple parts.
+        const partDuration = cueTime(part?.duration);
+        const duration = Number.isFinite(partDuration) && partDuration > 0 ? partDuration : cueTime(video?.duration);
+        const drift = Math.max(10, duration * 0.05);
         // 5. 数据映射
         return finalItems.map((item, idx) => {
-            const from = Number(item?.from);
-            const to = Number(item?.to);
-            if (!item || typeof item !== 'object' || !Number.isFinite(from) || !Number.isFinite(to)) {
+            const from = cueTime(item?.from);
+            const to = cueTime(item?.to);
+            if (!Number.isFinite(from) || !Number.isFinite(to) || from < 0 || to < from) {
                 throw new CommandExecutionError('字幕片段缺少有效 from/to 时间戳');
+            }
+            if (Number.isFinite(duration) && duration > 0 && to > duration + drift) {
+                throw new CommandExecutionError(`字幕结束时间 ${to}s 明显超出视频时长 ${duration}s，可能与当前分P不匹配，请重试。`);
             }
             return {
                 index: idx + 1,
                 from: from.toFixed(2) + 's',
                 to: to.toFixed(2) + 's',
-                content: String(item.content ?? '')
+                content: String(item.content ?? ''),
+                language,
+                track_type: trackType
             };
         });
     },

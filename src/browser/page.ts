@@ -9,14 +9,17 @@
  * page-scoped operations target the correct page without guessing.
  */
 
-import type { BrowserCookie, BrowserDownloadWaitResult, BrowserEvaluateFunction, ScreenshotOptions } from '../types.js';
+import type { CookieScope } from './cookies.js';
+import type { BrowserDownloadWaitResult, BrowserEvaluateFunction, ScreenshotOptions } from '../types.js';
 import { sendCommand, sendCommandFull } from './daemon-client.js';
-import { buildEvaluateExpression } from './utils.js';
+import { buildEvaluateExpression, isUnsupportedBrowserAction } from './utils.js';
 import { saveBase64ToFile } from '../utils.js';
 import { generateStealthJs } from './stealth.js';
 import { waitForDomStableJs } from './dom-helpers.js';
-import { CDPBasePage } from './base-page.js';
+import { CDPBasePage, runResolve } from './base-page.js';
+import { clickResolvedJs } from './target-resolver.js';
 import { classifyBrowserError } from './errors.js';
+import { CommandExecutionError } from '../errors.js';
 import { log } from '../logger.js';
 
 function isUnsupportedNetworkCaptureError(err: unknown): boolean {
@@ -123,7 +126,11 @@ export class Page extends CDPBasePage {
         ...this._cmdOpts(),
       };
       try {
-        await sendCommand('exec', combinedOpts);
+        // Only the bridge can distinguish a user cancellation from a transient
+        // debugger detach. A cached target is not proof of this navigation.
+        const confirmed = Number.isFinite(maxMs) && result.page && result.data && typeof result.data === 'object'
+          && 'timedOut' in result.data && result.data.timedOut === false;
+        await sendCommand('exec', confirmed ? { ...combinedOpts, navigationSettle: true } : combinedOpts);
       } catch (err) {
         const advice = classifyBrowserError(err);
         // Only settle-retry on target navigation (SPA client-side redirects).
@@ -184,23 +191,37 @@ export class Page extends CDPBasePage {
     }
   }
 
-  async getCookies(opts: { domain?: string; url?: string } = {}): Promise<BrowserCookie[]> {
-    const result = await sendCommand('cookies', { ...this._sessionOpts(), ...opts });
-    return Array.isArray(result) ? result : [];
+  /** Non-idempotent writes must not use evaluate's navigation retry. */
+  async evaluateOnce<T = unknown>(js: string): Promise<T> {
+    return await sendCommand('exec', { code: buildEvaluateExpression(js, []), ...this._cmdOpts() }) as T;
+  }
+
+  protected readCookies(opts: CookieScope): Promise<unknown> {
+    return sendCommand('cookies', { ...this._sessionOpts(), ...opts });
   }
 
   /** Release the current browser session lease in the extension */
   async closeWindow(): Promise<void> {
+    const closeOwnedTab = process.env.OPENCLI_CLOSE_OWNED_TAB === '1';
     try {
-      await sendCommand('close-window', { ...this._sessionOpts() });
-    } catch {
+      const result = await sendCommand(closeOwnedTab ? 'close-owned-tab' : 'close-window', {
+        ...this._sessionOpts(),
+      });
+      const cleanup = result && typeof result === 'object' && 'tabCleanup' in result ? result.tabCleanup : undefined;
+      if (closeOwnedTab && cleanup !== 'closed-owned-tab' && cleanup !== 'no-owned-tab') {
+        throw new CommandExecutionError('Browser Bridge did not acknowledge owned-tab cleanup; update the extension.');
+      }
+    } catch (err) {
+      if (closeOwnedTab) {
+        log.warn(`Owned-tab cleanup failed (session=${this.session}, surface=${this.surface}): ${err instanceof Error ? err.message : String(err)}. Retry cleanup separately or close the remaining tab manually; do not repeat the site action.`);
+        throw err;
+      }
       // Window may already be closed or daemon may be down
-    } finally {
-      this._page = undefined;
-      this._lastUrl = null;
-      this._networkCaptureUnsupported = false;
-      this._networkCaptureWarned = false;
     }
+    this._page = undefined;
+    this._lastUrl = null;
+    this._networkCaptureUnsupported = false;
+    this._networkCaptureWarned = false;
   }
 
   async tabs(): Promise<unknown[]> {
@@ -278,10 +299,11 @@ export class Page extends CDPBasePage {
     }
   }
 
-  async readNetworkCapture(): Promise<unknown[]> {
+  async readNetworkCapture(options: { retainIncomplete?: boolean } = {}): Promise<unknown[]> {
     if (this._networkCaptureUnsupported) return [];
     try {
       const result = await sendCommand('network-capture-read', {
+        ...options,
         ...this._cmdOpts(),
       });
       return Array.isArray(result) ? result : [];
@@ -345,66 +367,82 @@ export class Page extends CDPBasePage {
     });
   }
 
-  /** Precise click using DOM.getContentQuads/getBoxModel for inline elements */
-  async clickWithQuads(ref: string): Promise<void> {
-    const safeRef = JSON.stringify(ref);
-    const cssSelector = `[data-opencli-ref="${ref.replace(/"/g, '\\"')}"]`;
-
-    // Scroll element into view first
-    await this.evaluate(`
-      (() => {
-        const el = document.querySelector('[data-opencli-ref="' + ${safeRef} + '"]');
-        if (el) el.scrollIntoView({ behavior: 'instant', block: 'center' });
-        return !!el;
-      })()
-    `);
-
+  async locatorClick(locator: {
+    css?: string;
+    role?: string;
+    name?: string;
+    label?: string;
+    text?: string;
+    testid?: string;
+    timeoutMs?: number;
+  }): Promise<{ matches_n: number; match_level: 'exact' | 'stable' | 'reidentified'; click_method?: 'cdp' | 'js' | 'ax' }> {
     try {
-      // Find DOM node via CDP
-      const doc = await this.cdp('DOM.getDocument', {}) as { root: { nodeId: number } };
-      const result = await this.cdp('DOM.querySelectorAll', {
-        nodeId: doc.root.nodeId,
-        selector: cssSelector,
-      }) as { nodeIds: number[] };
-
-      if (!result.nodeIds?.length) throw new Error('DOM node not found');
-
-      const nodeId = result.nodeIds[0];
-
-      // Try getContentQuads first (precise for inline elements)
-      try {
-        const quads = await this.cdp('DOM.getContentQuads', { nodeId }) as { quads: number[][] };
-        if (quads.quads?.length) {
-          const q = quads.quads[0];
-          const cx = (q[0] + q[2] + q[4] + q[6]) / 4;
-          const cy = (q[1] + q[3] + q[5] + q[7]) / 4;
-          await this.nativeClick(Math.round(cx), Math.round(cy));
-          return;
+      const data = await sendCommand('interact', {
+        op: 'click',
+        locator: {
+          ...(locator.css ? { css: locator.css } : {}),
+          ...(locator.role ? { role: locator.role } : {}),
+          ...(locator.name ? { name: locator.name } : {}),
+          ...(locator.label ? { label: locator.label } : {}),
+          ...(locator.text ? { text: locator.text } : {}),
+          ...(locator.testid ? { testid: locator.testid } : {}),
+        },
+        ...(locator.timeoutMs ? { timeoutMs: locator.timeoutMs } : {}),
+        ...this._cmdOpts(),
+      }) as { matches_n?: number; match_level?: 'exact' | 'stable' | 'reidentified'; click_method?: 'cdp' | 'js' | 'ax' };
+      return {
+        matches_n: data.matches_n ?? 1,
+        match_level: data.match_level ?? 'exact',
+        click_method: data.click_method ?? 'cdp',
+      };
+    } catch (err) {
+      if (!isUnsupportedBrowserAction(err, 'interact')) throw err;
+      const hasSemantic = Boolean(locator.role || locator.name || locator.label || locator.text || locator.testid);
+      if (locator.css && !hasSemantic) {
+        const timeout = Math.max(200, Math.min(locator.timeoutMs ?? 8_000, 120_000));
+        const { waitForSelectorJs } = await import('./dom-helpers.js');
+        const found = await this.evaluate(waitForSelectorJs(locator.css, timeout));
+        if (!found) {
+          throw new Error(`Locator "${locator.css}" did not appear within ${timeout}ms`);
         }
-      } catch { /* fallthrough */ }
-
-      // Try getBoxModel
-      try {
-        const box = await this.cdp('DOM.getBoxModel', { nodeId }) as { model: { content: number[] } };
-        if (box.model?.content) {
-          const c = box.model.content;
-          const cx = (c[0] + c[2] + c[4] + c[6]) / 4;
-          const cy = (c[1] + c[3] + c[5] + c[7]) / 4;
-          await this.nativeClick(Math.round(cx), Math.round(cy));
-          return;
-        }
-      } catch { /* fallthrough */ }
-    } catch { /* fallthrough */ }
-
-    // Final fallback: regular click
-    await this.evaluate(`
-      (() => {
-        const el = document.querySelector('[data-opencli-ref="' + ${safeRef} + '"]');
-        if (!el) throw new Error('Element not found: ' + ${safeRef});
-        el.click();
-        return 'clicked';
-      })()
-    `);
+        return this.click(locator.css);
+      }
+      const { buildSemanticLocatorWaitJs, isFindError } = await import('./find.js');
+      const waited = await this.evaluate(buildSemanticLocatorWaitJs({
+        role: locator.role,
+        name: locator.name,
+        label: locator.label,
+        text: locator.text,
+        testid: locator.testid,
+        timeoutMs: locator.timeoutMs,
+      }));
+      if (isFindError(waited) || (waited && typeof waited === 'object' && 'error' in (waited as object))) {
+        const error = (waited as { error: { message?: string } }).error;
+        throw new Error(error?.message ?? 'Locator failed');
+      }
+      const ref = String((waited as { entries?: Array<{ ref: number }> }).entries?.[0]?.ref ?? '');
+      if (!ref) throw new Error('Locator resolved without a ref');
+      return this.click(ref);
+    }
   }
 
+  /** Precise click using DOM.getContentQuads/getBoxModel for inline elements */
+  async clickWithQuads(ref: string): Promise<void> {
+    await this.assertNativeInputVisible();
+    await runResolve(this, ref);
+    await this.evaluateOnce(`window.__resolved.scrollIntoView({ behavior: 'instant', block: 'center' })`);
+    const point = await this.elementCenter().catch(() => null);
+    if (point && await this.tryNativeClick(point.x, point.y)) return;
+    await this.evaluateOnce(clickResolvedJs({ skipScroll: true }));
+  }
+
+  private async elementCenter(): Promise<{ x: number; y: number } | null> {
+    const nodeId = await this.resolvedNodeId();
+    if (!nodeId) return null;
+    const quads = await this.cdp('DOM.getContentQuads', { nodeId }).catch(() => null) as { quads?: unknown[] } | null;
+    const center = this.quadCenter(quads?.quads?.[0]);
+    if (center) return center;
+    const box = await this.cdp('DOM.getBoxModel', { nodeId }) as { model?: { content?: unknown[] } };
+    return this.quadCenter(box.model?.content);
+  }
 }

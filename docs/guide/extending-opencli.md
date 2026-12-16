@@ -1,6 +1,6 @@
 # Extending OpenCLI
 
-OpenCLI has five extension paths. Pick the path based on where you want the source code to live and how you want commands to be shared.
+OpenCLI has four extension paths. Pick the path based on where you want the source code to live and how you want commands to be shared.
 
 | Goal | Use | Source location | Command surface |
 |------|-----|-----------------|-----------------|
@@ -8,7 +8,6 @@ OpenCLI has five extension paths. Pick the path based on where you want the sour
 | Quickly draft a private adapter on this machine | User adapter | `~/.opencli/clis/<site>/<command>.js` | `opencli <site> <command>` |
 | Edit an official adapter locally | Adapter override | `~/.opencli/clis/<site>/` | `opencli <site> <command>` |
 | Publish or install third-party commands | Plugin | Git repo, installed into `~/.opencli/plugins/` | `opencli <plugin> <command>` |
-| Wrap an existing local binary | External CLI | `~/.opencli/external-clis.yaml` | `opencli <tool> ...` |
 
 ## Personal commands in your own Git repo
 
@@ -18,7 +17,7 @@ Use a local plugin when you want the code to stay in a normal project directory 
 opencli plugin create my-cnn
 cd my-cnn
 git init
-opencli plugin install file://$(pwd)
+opencli plugin install "file://$(pwd)"
 opencli my-cnn hello
 ```
 
@@ -31,9 +30,10 @@ This is the recommended path for custom commands you own long-term.
 Use a user adapter when you want the fastest local adapter loop and do not need a separate project directory.
 
 ```bash
-opencli browser init cnn/top
+opencli adapter init cnn/top
 # edit ~/.opencli/clis/cnn/top.js
-opencli browser verify cnn/top
+opencli adapter check cnn/top
+opencli adapter test cnn/top
 opencli cnn top
 ```
 
@@ -45,34 +45,30 @@ User adapters are loaded from:
 
 This path is convenient for quick local automation. For code you want to version, review, or share, prefer a plugin.
 
-If the command takes required positional args and no fixture exists yet, seed the first verify run explicitly:
+`adapter check` fails with `validation_failed` if no command matches. Check the site and command names with `opencli list`.
+
+`adapter check` validates the definition. `adapter test` executes the command, so a write adapter can change account data. For a read-only adapter that accepts a URL and a limit, you can save a fixture on the first run.
 
 ```bash
-opencli browser verify instagram/collection-create --write-fixture --seed-args opencli-verify
-opencli browser verify example/detail --write-fixture --seed-args '["https://example.com/item/1", "--limit", 3]'
+opencli adapter check example/detail
+opencli adapter test example/detail --write-fixture --args '["https://example.com/item/1", "--limit", 3]'
+opencli adapter test example/detail
 ```
 
-`--seed-args` is only used when the fixture has no `args`. Once the fixture is written, `opencli browser verify` reads args from `~/.opencli/sites/<site>/verify/<command>.json`.
-
-`browser verify` also enforces row shape before fixture checks: each row should
-stay compact (at most 12 top-level keys), avoid nesting deeper than one level,
-and keep id-shaped fields such as `id` / `user_id` at the top level.
+The last run reuses the arguments from `~/.opencli/sites/example/verify/detail.json`. Passing `--args` overrides saved arguments for that run. Use `--update-fixture` only when you want to replace the saved arguments and expectations with the new result.
 
 ## Local overrides for official adapters
 
-Use `adapter eject` when you want to customize an existing official adapter.
+A local command in `~/.opencli/clis/<site>/` takes precedence over the bundled command with the same name. To override one command, keep just that file and any local helpers it imports. The other commands still use the packaged versions. No manifest edit is needed.
+
+Use `eject` to copy a whole site and `status` to see which sites have local files.
 
 ```bash
 opencli adapter eject twitter
-# edit ~/.opencli/clis/twitter/*.js
-opencli adapter reset twitter
+opencli adapter status
 ```
 
-Files in `~/.opencli/clis/<site>/<command>.js` override packaged adapters with the same `site/command` on this machine. `opencli browser verify <site>/<command>` also runs the local override, so a passing local verify does not prove that the packaged adapter was changed.
-
-The packaged `cli-manifest.json` only describes bundled adapters. User adapters are discovered at runtime and do not need manifest entries.
-
-After copying a local fix into the repository for a PR, remove the local copy or run `opencli adapter reset <site>` after merge. Otherwise the local file keeps shadowing future package updates. `opencli doctor` warns when it detects this shadowing.
+`adapter test` also runs the override. Local copies keep shadowing package updates until you remove them. Back up any edits first. `opencli adapter reset twitter` removes the entire local site directory, including custom commands.
 
 ## Plugins for sharing commands
 
@@ -117,18 +113,3 @@ opencli plugin install file:///absolute/path/opencli-plugins/packages/reuters
 ```
 
 Local `file://` installs expect the target directory itself to be a valid plugin with command files. For a monorepo root, push it to GitHub and install it with the GitHub monorepo flow.
-
-## External CLI passthrough
-
-Use external CLI registration when the command already exists as a binary on your machine and you want it available through `opencli`.
-
-```bash
-opencli external register my-tool \
-  --binary my-tool \
-  --install "npm i -g my-tool" \
-  --desc "My internal CLI"
-
-opencli my-tool --help
-```
-
-External CLIs pass stdio and exit codes through to the underlying binary.

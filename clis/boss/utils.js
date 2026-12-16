@@ -1,3 +1,4 @@
+import { evaluateOnce } from '@jackwener/opencli/browser/utils';
 import { ArgumentError, AuthRequiredError, CommandExecutionError, EmptyResultError } from '@jackwener/opencli/errors';
 
 // ── Constants ───────────────────────────────────────────────────────────────
@@ -95,8 +96,24 @@ export function assertOk(data, errorPrefix) {
     const prefix = errorPrefix ? `${errorPrefix}: ` : '';
     throw new CommandExecutionError(`${prefix}${data.message || 'Unknown error'} (code=${data.code})`);
 }
+// BOSS also uses GET for addMark/deleteMark. Only audited reads opt in to replay.
+const RETRYABLE_PATHS = new Set([
+    '/wapi/zpgeek/search/joblist.json',
+    '/wapi/zpjob/job/chatted/jobList',
+    '/wapi/zpchat/chatHelper/statistics',
+    '/wapi/zpchat/boss/historyMsg',
+    '/wapi/zpchat/geek/historyMsg',
+    '/wapi/zprelation/friend/label/get',
+    '/wapi/zprelation/friend/getBossFriendListV2.json',
+    '/wapi/zprelation/friend/greetRecSortList',
+    '/wapi/zprelation/friend/geekFilterByLabel',
+]);
+
+export function bossRead(page, url, opts = {}) {
+    return bossFetch(page, url, { ...opts, retryRead: true });
+}
 /**
- * Make a credentialed XHR request via page.evaluate().
+ * Make a credentialed XHR request without implicit navigation retries.
  *
  * This is the single XHR template — no more copy-pasting the same 15-line
  * XMLHttpRequest boilerplate across every adapter.
@@ -105,6 +122,10 @@ export function assertOk(data, errorPrefix) {
  * @throws On network error, timeout, JSON parse failure, or cookie expiry
  */
 export async function bossFetch(page, url, opts = {}) {
+    const target = new URL(url);
+    if (target.origin !== `https://${BOSS_DOMAIN}` || target.username || target.password || !target.pathname.startsWith('/wapi/')) {
+        throw new CommandExecutionError('Unexpected BOSS API destination');
+    }
     const method = opts.method ?? 'GET';
     const timeout = opts.timeout ?? DEFAULT_TIMEOUT;
     const body = opts.body ?? null;
@@ -112,15 +133,16 @@ export async function bossFetch(page, url, opts = {}) {
     const script = `
     async () => {
       return new Promise((resolve, reject) => {
+        if (location.origin !== ${JSON.stringify(target.origin)}) throw new Error('Not on BOSS');
         const xhr = new XMLHttpRequest();
         xhr.open(${JSON.stringify(method)}, ${JSON.stringify(url)}, true);
         xhr.withCredentials = true;
-        xhr.timeout = ${timeout};
+        xhr.timeout = ${JSON.stringify(timeout)};
         xhr.setRequestHeader('Accept', 'application/json');
         ${method === 'POST' ? `xhr.setRequestHeader('Content-Type', 'application/x-www-form-urlencoded');` : ''}
         xhr.onload = () => {
           try { resolve(JSON.parse(xhr.responseText)); }
-          catch(e) { reject(new Error('JSON parse failed: ' + xhr.responseText.substring(0, 200))); }
+          catch(e) { reject(new Error('Invalid JSON from BOSS (HTTP ' + xhr.status + ')')); }
         };
         xhr.onerror = () => reject(new Error('Network Error'));
         xhr.ontimeout = () => reject(new Error('Timeout'));
@@ -129,14 +151,17 @@ export async function bossFetch(page, url, opts = {}) {
     }
   `;
     let data;
-    try {
-        data = await page.evaluate(script);
-    } catch (error) {
-        if (error instanceof AuthRequiredError || error instanceof CommandExecutionError) {
-            throw error;
+    const retryRead = opts.retryRead === true && method === 'GET' && !body && RETRYABLE_PATHS.has(target.pathname);
+    for (let attempt = 0; ; attempt++) {
+        try {
+            data = await evaluateOnce(page, script);
+            break;
+        } catch (error) {
+            if (retryRead && attempt === 0 && error?.code === 'detached_mid_command') continue;
+            if (error instanceof AuthRequiredError || error instanceof CommandExecutionError) throw error;
+            const message = error instanceof Error ? error.message : String(error);
+            throw Object.assign(new CommandExecutionError(`Boss API request failed: ${message}`), { cause: error });
         }
-        const message = error instanceof Error ? error.message : String(error);
-        throw new CommandExecutionError(`Boss API request failed: ${message}`);
     }
     if (!data || typeof data !== 'object') {
         throw new CommandExecutionError('Boss API returned malformed response');
@@ -155,7 +180,7 @@ export async function fetchFriendList(page, opts = {}) {
     const pageNum = opts.pageNum ?? 1;
     const jobId = opts.jobId ?? '0';
     const url = `https://${BOSS_DOMAIN}/wapi/zprelation/friend/getBossFriendListV2.json?page=${pageNum}&status=0&jobId=${jobId}`;
-    const data = await bossFetch(page, url, { allowNonZero: opts.allowNonZero });
+    const data = await bossRead(page, url, { allowNonZero: opts.allowNonZero });
     if (opts.allowNonZero && data.code !== 0) return data;
     const list = data.zpData?.friendList;
     if (!Array.isArray(list)) {
@@ -168,7 +193,7 @@ export async function fetchFriendList(page, opts = {}) {
  */
 export async function fetchRecommendList(page) {
     const url = `https://${BOSS_DOMAIN}/wapi/zprelation/friend/greetRecSortList`;
-    const data = await bossFetch(page, url);
+    const data = await bossRead(page, url);
     const list = data.zpData?.friendList;
     if (!Array.isArray(list)) {
         throw new CommandExecutionError('Boss recommend response did not include zpData.friendList');
@@ -413,7 +438,7 @@ export async function fetchGeekFriendLabelList(page, opts = {}) {
     const labelId = opts.labelId ?? 0;
     const encryptSystemId = opts.encryptSystemId ?? '';
     const url = `https://${BOSS_DOMAIN}/wapi/zprelation/friend/geekFilterByLabel?labelId=${labelId}&encryptSystemId=${encodeURIComponent(encryptSystemId)}`;
-    const data = await bossFetch(page, url, { allowNonZero: opts.allowNonZero });
+    const data = await bossRead(page, url, { allowNonZero: opts.allowNonZero });
     if (opts.allowNonZero && data.code !== 0) return data;
     const list = data.zpData?.friendList;
     if (!Array.isArray(list)) {
@@ -466,7 +491,7 @@ export async function fetchGeekHistoryMsg(page, friend, opts = {}) {
     const bossId = friend.uid;
     const securityId = encodeURIComponent(friend.securityId || '');
     const url = `https://${BOSS_DOMAIN}/wapi/zpchat/geek/historyMsg?bossId=${bossId}&securityId=${securityId}&page=${pageNum}&c=20&src=0`;
-    const data = await bossFetch(page, url);
+    const data = await bossRead(page, url);
     const messages = data.zpData?.messages ?? data.zpData?.historyMsgList;
     if (!Array.isArray(messages)) {
         throw new CommandExecutionError('Boss geek history response did not include a message list');
