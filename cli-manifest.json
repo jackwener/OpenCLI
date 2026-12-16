@@ -37847,7 +37847,7 @@
   {
     "site": "twitter",
     "name": "post",
-    "description": "Post a new tweet/thread",
+    "description": "Publish a single post, optionally with up to four local images",
     "access": "write",
     "domain": "x.com",
     "strategy": "ui",
@@ -37877,7 +37877,7 @@
     "type": "js",
     "modulePath": "twitter/post.js",
     "sourceFile": "twitter/post.js",
-    "navigateBefore": true
+    "navigateBefore": false
   },
   {
     "site": "twitter",
@@ -37954,13 +37954,15 @@
       "status",
       "message",
       "text",
+      "id",
+      "url",
       "image",
       "image_url"
     ],
     "type": "js",
     "modulePath": "twitter/quote.js",
     "sourceFile": "twitter/quote.js",
-    "navigateBefore": true
+    "navigateBefore": false
   },
   {
     "site": "twitter",
@@ -38009,6 +38011,7 @@
       "message",
       "text",
       "url",
+      "id",
       "image",
       "images",
       "image_url"
@@ -38016,7 +38019,7 @@
     "type": "js",
     "modulePath": "twitter/reply.js",
     "sourceFile": "twitter/reply.js",
-    "navigateBefore": true
+    "navigateBefore": false
   },
   {
     "site": "twitter",

@@ -306,7 +306,8 @@ export function buildTwitterToastClassifierSource(excludeTweetId = null) {
                 try {
                     const url = new URL(href, window.location.origin);
                     const hostname = url.hostname.toLowerCase().replace(/^www\\./, '');
-                    if (!['x.com', 'twitter.com', 'mobile.twitter.com'].includes(hostname)) continue;
+                    if (url.protocol !== 'https:' || url.username || url.password || url.port
+                        || !['x.com', 'twitter.com', 'mobile.twitter.com'].includes(hostname)) continue;
                     const match = url.pathname.match(/^\\/([^/]+)\\/status\\/(\\d+)\\/?$/);
                     if (!match) continue;
                     if (__twToastExcludeId && match[2] === __twToastExcludeId) continue;
@@ -321,8 +322,10 @@ export function buildTwitterToastClassifierSource(excludeTweetId = null) {
         const __twClassifySubmitToasts = (toasts) => {
             const errorToast = toasts.find((el) => __twToastErrorRe.test(el.textContent || ''));
             if (errorToast) return { kind: 'error', message: (errorToast.textContent || '').trim() };
-            // Language-agnostic structural confirmation: X's fresh success toast links to the new /status/<id>.
+            // Generic alerts can also be mentions. Only the dedicated X toast
+            // can confirm by permalink alone, across interface languages.
             for (const toast of toasts) {
+                if (!toast.matches('[data-testid="toast"]')) continue;
                 const status = statusUrl(toast);
                 if (status.url) return { kind: 'success', ...status };
             }

@@ -16,7 +16,7 @@
 | `opencli twitter followers` | |
 | `opencli twitter notifications` | |
 | `opencli twitter device-follow` | Read the /i/timeline device-follow notification stream (tweets aggregated under a bell-icon "new posts from @userA and N others" notification) |
-| `opencli twitter post` | |
+| `opencli twitter post` | Publish one post. Paragraph breaks stay inside the post. |
 | `opencli twitter reply` | Reply to one status. Supply `--image`, `--images` (one to four comma-separated local paths), or `--image-url`. Remote image output uses `image_url` for replies and quotes. |
 | `opencli twitter delete` | Delete only the identified post. If X does not confirm the result, check it manually before trying again. |
 | `opencli twitter like` | |
@@ -44,7 +44,7 @@
 | `opencli twitter unlike` | |
 | `opencli twitter retweet` | |
 | `opencli twitter unretweet` | |
-| `opencli twitter quote` | |
+| `opencli twitter quote` | Quote a specific post after its card appears in the composer. |
 
 ## Usage Examples
 
@@ -99,6 +99,10 @@ opencli twitter trending -v
 - [Browser Bridge extension](/guide/browser-bridge) installed
 
 ## Notes
+
+- `post`, `reply` and `quote` check the active editor, requested target, full draft and attachment count before one submission. They leave existing drafts untouched.
+- A fresh success notification can confirm a single-line submission. Multiline text requires browser network capture so the returned post can be checked for truncation. When X supplies a verified permalink, the result includes `id` and `url` together.
+- If the outcome is `command_result_unknown`, check the account and the complete text before attempting another post. A closed editor alone cannot confirm publication.
 
 - Timeline-shaped commands emit `media_durations`, index-aligned 1:1 with `media_urls`: video length in milliseconds, `0` for photos
 - Video `media_urls` point at the highest-bitrate mp4 variant X offers (previously the lowest, 480x270)
