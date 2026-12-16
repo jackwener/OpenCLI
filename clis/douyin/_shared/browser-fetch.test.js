@@ -181,3 +181,13 @@ it('points login guidance to the site used by the request', async () => {
     expect((await readFailure(makeScriptPage(body), 'https://creator.douyin.com/api/test')).hint)
         .toContain('https://creator.douyin.com');
 });
+
+it.each(['network', 'timeout'])('distinguishes %s failures without depending on exception wording', async reason => {
+    const page = {
+        evaluate: script => new Function('fetch', `return (${script});`)((_url, { signal }) => {
+            if (reason === 'network') throw new Error('unavailable');
+            return new Promise((_, reject) => signal.addEventListener('abort', () => reject(new Error('unavailable'))));
+        }),
+    };
+    expect(await readFailure(page, endpoint, { timeoutMs: 5 })).toMatchObject({ code: 'COMMAND_EXEC', details: { reason } });
+});
