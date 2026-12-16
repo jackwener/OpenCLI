@@ -104,16 +104,13 @@ describe('douyin publish upload identifier handling', () => {
     ]);
   });
 
-  it('continues to create_v2 when the legacy fast detect API returns an empty response', async () => {
+  it('retries a typed empty pre-check before accepting a positive poll', async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'douyin-publish-safety-'));
     const video = path.join(tmpDir, 'video.mp4');
     fs.writeFileSync(video, Buffer.from('fake-video'));
     mocks.browserFetch.mockImplementation(async (_page, method, url) => {
       if (method === 'POST' && String(url).includes('/post_assistant/fast_detect/pre_check')) {
-        const error = Object.assign(new Error('transport wording changed'), { code: 'COMMAND_EXEC' });
-        error.errorCode = 'DOUYIN_EMPTY_RESPONSE';
-        error.phase = 'fast_detect/pre_check';
-        throw error;
+        throw Object.assign(new Error('wording changed'), { code: 'COMMAND_EXEC', details: { reason: 'empty', httpStatus: 200 } });
       }
       if (method === 'POST' && String(url).includes('/post_assistant/fast_detect/poll')) return { status: -1, has_done: true, detect_result: { reason_code: 0 }, detect_list: [] };
       if (method === 'POST' && String(url).includes('/aweme/create_v2/')) return { item_id: 'item-1' };
@@ -135,161 +132,40 @@ describe('douyin publish upload identifier handling', () => {
       no_safety_check: false,
     });
 
-    expect(mocks.browserFetch.mock.calls.some((call) => String(call[2]).includes('/post_assistant/fast_detect/pre_check'))).toBe(true);
-    expect(mocks.browserFetch.mock.calls.filter((call) => String(call[2]).includes('/post_assistant/fast_detect/pre_check'))).toHaveLength(3);
+    expect(mocks.browserFetch.mock.calls.filter((call) => String(call[2]).endsWith('/fast_detect/pre_check'))).toHaveLength(3);
     expect(mocks.browserFetch.mock.calls.some((call) => String(call[2]).includes('/aweme/create_v2/'))).toBe(true);
   });
 
-  it('retries fast detect from typed errors even when the message wording changes', async () => {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'douyin-publish-retry-'));
-    const video = path.join(tmpDir, 'video.mp4');
-    fs.writeFileSync(video, Buffer.from('fake-video'));
-    let preCheckCalls = 0;
-    mocks.browserFetch.mockImplementation(async (_page, method, url) => {
-      if (method === 'POST' && String(url).includes('/post_assistant/fast_detect/pre_check')) {
-        preCheckCalls += 1;
-        if (preCheckCalls === 1) {
-          const error = Object.assign(new Error('transport wording changed'), { code: 'COMMAND_EXEC' });
-          error.errorCode = 'DOUYIN_NETWORK_ERROR';
-          error.phase = 'fast_detect/pre_check';
-          throw error;
-        }
-        return { status_code: 0 };
-      }
-      if (method === 'POST' && String(url).includes('/post_assistant/fast_detect/poll')) return { status: 0 };
-      if (method === 'POST' && String(url).includes('/aweme/create_v2/')) return { aweme_id: 'aweme-retried' };
-      return { status_code: 0 };
-    });
-
-    const { getRegistry } = await import('@jackwener/opencli/registry');
-    getRegistry().delete('douyin/publish');
-    await import('./publish.js');
-    const cmd = getRegistry().get('douyin/publish');
-    if (!cmd) throw new Error('douyin publish command not registered');
-
-    await cmd.func({}, {
-      video,
-      title: 'OpenCLI自测',
-      schedule: new Date(Date.now() + 3 * 60 * 60 * 1000).toISOString(),
-      visibility: 'public',
-      caption: 'caption',
-      no_safety_check: false,
-    });
-
-    expect(preCheckCalls).toBe(2);
-    expect(mocks.browserFetch.mock.calls.filter((call) => String(call[2]).includes('/aweme/create_v2/'))).toHaveLength(1);
-  });
-
-  it('does not retry a non-transient typed error because its message contains a retry token', async () => {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'douyin-publish-no-retry-'));
-    const video = path.join(tmpDir, 'video.mp4');
-    fs.writeFileSync(video, Buffer.from('fake-video'));
-    mocks.browserFetch.mockImplementation(async (_page, method, url) => {
-      if (method === 'POST' && String(url).includes('/post_assistant/fast_detect/pre_check')) {
-        const error = Object.assign(new Error('Empty response wording from parser'), { code: 'COMMAND_EXEC' });
-        error.errorCode = 'DOUYIN_PARSE_ERROR';
-        error.phase = 'fast_detect/pre_check';
-        throw error;
-      }
-      if (method === 'POST' && String(url).includes('/aweme/create_v2/')) return { aweme_id: 'should-not-publish' };
-      return { status_code: 0 };
-    });
-
-    const { getRegistry } = await import('@jackwener/opencli/registry');
-    getRegistry().delete('douyin/publish');
-    await import('./publish.js');
-    const cmd = getRegistry().get('douyin/publish');
-    if (!cmd) throw new Error('douyin publish command not registered');
-
-    await expect(cmd.func({}, {
-      video,
-      title: 'OpenCLI自测',
-      schedule: new Date(Date.now() + 3 * 60 * 60 * 1000).toISOString(),
-      visibility: 'public',
-      caption: 'caption',
-      no_safety_check: false,
-    })).rejects.toMatchObject({ code: 'COMMAND_EXEC', errorCode: 'DOUYIN_PARSE_ERROR', phase: 'fast_detect/pre_check' });
-
-    expect(mocks.browserFetch.mock.calls.filter((call) => String(call[2]).includes('/post_assistant/fast_detect/pre_check'))).toHaveLength(1);
-    expect(mocks.browserFetch.mock.calls.some((call) => String(call[2]).includes('/aweme/create_v2/'))).toBe(false);
-  });
-
-  it('retries an actual HTTP 404', async () => {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'douyin-publish-http-404-'));
-    const video = path.join(tmpDir, 'video.mp4');
-    fs.writeFileSync(video, Buffer.from('fake-video'));
-    let preCheckCalls = 0;
-    mocks.browserFetch.mockImplementation(async (_page, method, url) => {
-      if (method === 'POST' && String(url).includes('/post_assistant/fast_detect/pre_check')) {
-        preCheckCalls += 1;
-        if (preCheckCalls === 1) {
-          throw Object.assign(new Error('business response changed'), {
-            code: 'COMMAND_EXEC',
-            errorCode: 'DOUYIN_HTTP_ERROR',
-            httpStatus: 404,
-            apiCode: 0,
-            phase: 'fast_detect/pre_check',
-          });
-        }
-        return { status_code: 0 };
-      }
-      if (method === 'POST' && String(url).includes('/post_assistant/fast_detect/poll')) return { status: 0 };
-      if (method === 'POST' && String(url).includes('/aweme/create_v2/')) return { aweme_id: 'aweme-http-retried' };
-      return { status_code: 0 };
-    });
-
-    const { getRegistry } = await import('@jackwener/opencli/registry');
-    getRegistry().delete('douyin/publish');
-    await import('./publish.js');
-    const cmd = getRegistry().get('douyin/publish');
-    if (!cmd) throw new Error('douyin publish command not registered');
-
-    await cmd.func({}, {
-      video,
-      title: 'OpenCLI自测',
-      schedule: new Date(Date.now() + 3 * 60 * 60 * 1000).toISOString(),
-      visibility: 'public',
-      caption: 'caption',
-      no_safety_check: false,
-    });
-
-    expect(preCheckCalls).toBe(2);
-  });
-
-  it('does not retry an API-level 404', async () => {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'douyin-publish-api-404-'));
-    const video = path.join(tmpDir, 'video.mp4');
-    fs.writeFileSync(video, Buffer.from('fake-video'));
-    mocks.browserFetch.mockImplementation(async (_page, method, url) => {
-      if (method === 'POST' && String(url).includes('/post_assistant/fast_detect/pre_check')) {
-        throw Object.assign(new Error('record not found'), {
-          code: 'COMMAND_EXEC',
-          errorCode: 'DOUYIN_API_ERROR',
-          apiCode: 404,
-          phase: 'fast_detect/pre_check',
-        });
-      }
-      if (method === 'POST' && String(url).includes('/aweme/create_v2/')) return { aweme_id: 'should-not-publish' };
-      return { status_code: 0 };
-    });
-
-    const { getRegistry } = await import('@jackwener/opencli/registry');
-    getRegistry().delete('douyin/publish');
-    await import('./publish.js');
-    const cmd = getRegistry().get('douyin/publish');
-    if (!cmd) throw new Error('douyin publish command not registered');
-
-    await expect(cmd.func({}, {
-      video,
-      title: 'OpenCLI自测',
-      schedule: new Date(Date.now() + 3 * 60 * 60 * 1000).toISOString(),
-      visibility: 'public',
-      caption: 'caption',
-      no_safety_check: false,
-    })).rejects.toMatchObject({ code: 'COMMAND_EXEC', errorCode: 'DOUYIN_API_ERROR', apiCode: 404 });
-
-    expect(mocks.browserFetch.mock.calls.filter((call) => String(call[2]).includes('/post_assistant/fast_detect/pre_check'))).toHaveLength(1);
-    expect(mocks.browserFetch.mock.calls.some((call) => String(call[2]).includes('/aweme/create_v2/'))).toBe(false);
+  it.each([
+    [{ httpStatus: 200, businessCode: 404 }, 'pre_check'],
+    [{ reason: 'parse', httpStatus: 200 }, 'poll'],
+    [{ reason: 'http', httpStatus: 403 }, 'pre_check'],
+    [{ reason: 'network' }, 'both'],
+  ])('stops before creation on failed checks %j in %s regardless of wording', async (details, phase) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'douyin-check-'));
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    try {
+      const video = path.join(dir, 'video.mp4');
+      fs.writeFileSync(video, 'fixture');
+      const suffix = `/post_assistant/fast_detect/${phase}`;
+      mocks.browserFetch.mockImplementation(async (_page, _method, url) => {
+        if (phase === 'both' || url.endsWith(suffix)) throw Object.assign(new Error(`Timeout 404 at ${suffix}`), { code: 'COMMAND_EXEC', details });
+        return { status: 0 };
+      });
+      const { getRegistry } = await import('@jackwener/opencli/registry');
+      getRegistry().delete('douyin/publish');
+      await import('./publish.js');
+      const settled = expect(getRegistry().get('douyin/publish').func({}, {
+        video, title: 'fixture', schedule: new Date(Date.now() + 3 * 60 * 60 * 1000).toISOString(),
+        visibility: 'private', caption: 'fixture',
+      })).rejects.toMatchObject({ code: 'COMMAND_EXEC', details: { ...details, phase: phase === 'both' ? 'poll' : phase } });
+      await Promise.all([settled, vi.runAllTimersAsync()]);
+      if (phase !== 'both') expect(mocks.browserFetch.mock.calls.filter(([, , url]) => url.endsWith(suffix))).toHaveLength(1);
+      expect(mocks.browserFetch.mock.calls.some(([, , url]) => url.includes('/aweme/create_v2/'))).toBe(false);
+    } finally {
+      vi.useRealTimers();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it('unwraps Browser Bridge envelopes around cover ImageX evaluate results', async () => {

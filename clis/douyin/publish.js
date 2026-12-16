@@ -54,16 +54,11 @@ const DEFAULT_COVER_TOOLS_INFO = JSON.stringify({
     initial_cover_uri: '',
     cut_coordinate: '',
 });
-function isFastDetectRetryable(error, phase) {
-    if (!error || error.phase !== phase) {
-        return false;
-    }
-    // Preserve retry behavior for transport-level 404s; an API-level 404 is a
-    // service result and should be surfaced unchanged.
-    return error.errorCode === 'DOUYIN_EMPTY_RESPONSE'
-        || error.errorCode === 'DOUYIN_NETWORK_ERROR'
-        || error.errorCode === 'DOUYIN_TIMEOUT'
-        || (error.errorCode === 'DOUYIN_HTTP_ERROR' && error.httpStatus === 404);
+function isFastDetectRetryable(error) {
+    if (error?.code !== 'COMMAND_EXEC') return false;
+    const { reason, httpStatus } = error.details ?? {};
+    return reason === 'empty' || reason === 'network' || reason === 'timeout'
+        || (reason === 'http' && httpStatus === 404);
 }
 function sleep(ms) {
     return new Promise((resolve) => setTimeout(resolve, ms));
@@ -74,13 +69,15 @@ function throwIfImagexError(action, payload) {
         throw new CommandExecutionError(`${action}失败: ${JSON.stringify(error)}`);
     }
 }
-async function tryFastDetectFetch(page, phase, method, url, options) {
+async function tryFastDetectFetch(page, phase, body) {
+    const url = `https://creator.douyin.com/aweme/v1/post_assistant/fast_detect/${phase}`;
     let lastError;
     for (let attempt = 1; attempt <= 3; attempt += 1) {
         try {
-            return { ok: true, value: await browserFetch(page, method, url, { ...options, phase }) };
+            return { ok: true, value: await browserFetch(page, 'POST', url, { body }) };
         } catch (error) {
-            if (!isFastDetectRetryable(error, phase)) {
+            if (error?.code === 'COMMAND_EXEC') error.details = { ...error.details, phase };
+            if (!isFastDetectRetryable(error)) {
                 throw error;
             }
             lastError = error;
@@ -208,27 +205,23 @@ cli({
         // the committed video_id and poster metadata directly.
         // ── Phase 7: Content safety check ───────────────────────────────────
         if (!kwargs.no_safety_check) {
-            const safetyUrl = 'https://creator.douyin.com/aweme/v1/post_assistant/fast_detect/pre_check';
             const safetyBody = {
                 video_id: videoId,
                 title,
                 desc: caption,
             };
-            const preCheck = await tryFastDetectFetch(page, 'fast_detect/pre_check', 'POST', safetyUrl, { body: safetyBody });
+            const preCheck = await tryFastDetectFetch(page, 'pre_check', safetyBody);
             if (!preCheck.ok) {
                 process.stderr.write('  内容安全预检接口无响应，继续轮询检测结果。\n');
             }
-            const pollUrl = 'https://creator.douyin.com/aweme/v1/post_assistant/fast_detect/poll';
             const deadline = Date.now() + 30_000;
             let safetyPassed = false;
             let pollUnavailableCount = 0;
             while (Date.now() < deadline) {
-                const poll = await tryFastDetectFetch(page, 'fast_detect/poll', 'POST', pollUrl, { body: safetyBody });
+                const poll = await tryFastDetectFetch(page, 'poll', safetyBody);
                 if (!poll.ok) {
                     pollUnavailableCount += 1;
-                    if (!preCheck.ok && pollUnavailableCount >= 3) {
-                        break;
-                    }
+                    if (!preCheck.ok && pollUnavailableCount >= 3) throw poll.error;
                     await sleep(2000);
                     continue;
                 }
@@ -239,17 +232,12 @@ cli({
                     break;
                 }
                 if (pollRes.status === 1) {
-                    throw new CommandExecutionError('内容安全检测不通过，请修改后重试', '使用 --no_safety_check 跳过');
+                    throw new CommandExecutionError('内容安全检测未通过', '请修改内容后重试。');
                 }
                 await sleep(2000);
             }
             if (!safetyPassed) {
-                if (!preCheck.ok && pollUnavailableCount >= 3) {
-                    process.stderr.write('  内容安全预检持续无响应，跳过本地预检，交由 create_v2 后的平台审核。\n');
-                }
-                else {
-                    throw new CommandExecutionError('内容安全检测超时（30s），请稍后重试', '如确认要跳过本地预检，可使用 --no_safety_check；提交后仍会走抖音平台审核');
-                }
+                throw new CommandExecutionError('未能确认内容安全检测结果', '请检查预检服务状态，稍后重试。');
             }
         }
         // ── Phase 8: create_v2 publish ──────────────────────────────────────

@@ -7,13 +7,12 @@ import type { IPage } from '../types.js';
 import { getStep, type StepHandler } from './registry.js';
 import { log } from '../logger.js';
 import { ConfigError } from '../errors.js';
-import { BROWSER_ONLY_STEPS } from '../capabilityRouting.js';
 import { isTransientBrowserError } from '../browser/errors.js';
 
 export interface PipelineContext {
   args?: Record<string, unknown>;
   debug?: boolean;
-  /** Max retry attempts per step (default: 2 for browser steps, 0 for others) */
+  /** Max retries for passive wait and snapshot steps (default 2). */
   stepRetries?: number;
 }
 
@@ -27,32 +26,25 @@ export async function executePipeline(
   let data: unknown = null;
   const total = pipeline.length;
 
-  try {
-    for (let i = 0; i < pipeline.length; i++) {
-      const step = pipeline[i];
-      if (!step || typeof step !== 'object') continue;
-      for (const [op, params] of Object.entries(step)) {
-        if (debug) debugStepStart(i + 1, total, op, params);
+  // The caller owns the page and its cleanup policy (including keepTab).
+  for (let i = 0; i < pipeline.length; i++) {
+    const step = pipeline[i];
+    if (!step || typeof step !== 'object') continue;
+    for (const [op, params] of Object.entries(step)) {
+      if (debug) debugStepStart(i + 1, total, op, params);
 
-        const handler = getStep(op);
-        if (handler) {
-          data = await executeStepWithRetry(handler, page, params, data, args, op, ctx.stepRetries);
-        } else {
-          throw new ConfigError(
-            `Unknown pipeline step "${op}" at index ${i}.`,
-            'Check the YAML pipeline step name or register the custom step before execution.',
-          );
-        }
-
-        if (debug) debugStepResult(data);
+      const handler = getStep(op);
+      if (handler) {
+        data = await executeStepWithRetry(handler, page, params, data, args, op, ctx.stepRetries);
+      } else {
+        throw new ConfigError(
+          `Unknown pipeline step "${op}" at index ${i}.`,
+          'Check the YAML pipeline step name or register the custom step before execution.',
+        );
       }
+
+      if (debug) debugStepResult(data);
     }
-  } catch (err) {
-    // Attempt cleanup: release automation tab lease on pipeline failure.
-    if (page?.closeWindow) {
-      try { await page.closeWindow(); } catch { /* ignore */ }
-    }
-    throw err;
   }
   return data;
 }
@@ -66,21 +58,17 @@ async function executeStepWithRetry(
   op: string,
   configRetries?: number,
 ): Promise<unknown> {
-  const maxRetries = configRetries ?? (BROWSER_ONLY_STEPS.has(op) ? 2 : 0);
-
-  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+  // A browser requirement says nothing about replay safety. The transport
+  // already handles failures it can prove occurred before dispatch.
+  const maxRetries = op === 'wait' || op === 'snapshot' ? configRetries ?? 2 : 0;
+  for (let attempt = 0; ; attempt++) {
     try {
       return await handler(page, params, data, args);
     } catch (err) {
-      if (attempt >= maxRetries) throw err;
-      // Only retry on transient browser errors
-      if (!isTransientBrowserError(err)) throw err;
-      // Brief delay before retry
+      if (attempt >= maxRetries || !isTransientBrowserError(err)) throw err;
       await new Promise(resolve => setTimeout(resolve, 1000));
     }
   }
-  // Unreachable
-  throw new Error(`Step "${op}" failed after ${maxRetries} retries`);
 }
 
 function debugStepStart(stepNum: number, total: number, op: string, params: unknown): void {

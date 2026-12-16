@@ -1,57 +1,12 @@
-import { AuthRequiredError, CommandExecutionError } from '@jackwener/opencli/errors';
+import { AuthRequiredError, CliError, CommandExecutionError, EXIT_CODES } from '@jackwener/opencli/errors';
 import { unwrapEvaluateResult } from './evaluate-result.js';
 
-const BROWSER_FETCH_ERROR_MARKER = '__opencli_douyin_error';
-const BROWSER_FETCH_HTTP_STATUS = '__opencli_douyin_http_status';
-const BROWSER_FETCH_PAYLOAD = '__opencli_douyin_payload';
-const REQUEST_ERROR_CODES = {
-    EMPTY_RESPONSE: 'DOUYIN_EMPTY_RESPONSE',
-    HTTP: 'DOUYIN_HTTP_ERROR',
-    NETWORK: 'DOUYIN_NETWORK_ERROR',
-    TIMEOUT: 'DOUYIN_TIMEOUT',
-    PARSE: 'DOUYIN_PARSE_ERROR',
-    API: 'DOUYIN_API_ERROR',
-    MALFORMED: 'DOUYIN_MALFORMED_RESPONSE',
-    EVALUATE: 'DOUYIN_EVALUATE_ERROR',
-};
+const signatureRejection = /\b(?:sign(?:ature)? invalid|invalid (?:request )?signature|signature verification failed)\b|签名(?:无效|错误|校验失败)/i;
+const verificationRequired = /\b(?:captcha|security verification|verification required|verify (?:that )?you(?: are|'re) human)\b|验证码|安全(?:验证|校验)|人机验证/i;
+const loginRequired = /\b(?:(?:log[ _-]?in|sign[ _-]?in)[ _-](?:is )?required|(?:please|must|need to) (?:log[ -]?in|sign[ -]?in)|not (?:logged|signed) in)\b|(?:未|请(?:先|重新)?)(?:登录|登陆)|(?:登录|登陆)后/i;
 
-export class DouyinRequestError extends CommandExecutionError {
-    constructor(errorCode, message, { hint, phase, httpStatus, apiCode, url } = {}) {
-        super(message, hint);
-        // Keep COMMAND_EXEC as the public envelope code. Consumers can use the
-        // request-specific code without depending on error-message wording.
-        this.errorCode = errorCode;
-        if (phase) this.phase = phase;
-        if (httpStatus !== undefined) this.httpStatus = httpStatus;
-        if (apiCode !== undefined) this.apiCode = apiCode;
-        if (url) this.url = url;
-    }
-}
-
-function isAuthLikeError(code, message) {
-    const text = String(message ?? '');
-    return code === 401 || code === 403 || /login|cookie|auth|captcha|verify|forbidden|permission|登录|登陆|权限|验证|验证码/i.test(text);
-}
-
-function requestError(code, message, options) {
-    return new DouyinRequestError(code, message, options);
-}
-
-function getRequestErrorCode(marker, statusCode) {
-    switch (marker) {
-        case 'HTTP':
-            return REQUEST_ERROR_CODES.HTTP;
-        case 'NETWORK':
-            return REQUEST_ERROR_CODES.NETWORK;
-        case 'TIMEOUT':
-            return REQUEST_ERROR_CODES.TIMEOUT;
-        case 'PARSE':
-            return REQUEST_ERROR_CODES.PARSE;
-        default:
-            if (statusCode === -1) return REQUEST_ERROR_CODES.NETWORK;
-            if (statusCode === -2) return REQUEST_ERROR_CODES.PARSE;
-            return REQUEST_ERROR_CODES.API;
-    }
+function stripUrlQueries(text) {
+    return text.replace(/(https?:\/\/[^\s"'<>?#]+)[?#][^\s"'<>]*/gi, '$1');
 }
 
 /**
@@ -59,14 +14,12 @@ function getRequestErrorCode(marker, statusCode) {
  * This ensures a_bogus signing and cookies are handled automatically by the browser.
  */
 export async function browserFetch(page, method, url, options = {}) {
+    const target = new URL(url);
+    const request = `${method} ${target.origin}${target.pathname}`;
     const js = `
     (async () => {
       const controller = new AbortController();
-      let timedOut = false;
-      const timer = setTimeout(() => {
-        timedOut = true;
-        controller.abort();
-      }, ${Number(options.timeoutMs ?? 30000)});
+      const timer = setTimeout(() => controller.abort(), ${Number(options.timeoutMs ?? 30000)});
       try {
         const res = await fetch(${JSON.stringify(url)}, {
           method: ${JSON.stringify(method)},
@@ -79,123 +32,101 @@ export async function browserFetch(page, method, url, options = {}) {
           ${options.body ? `body: JSON.stringify(${JSON.stringify(options.body)}),` : ''}
         });
         const text = await res.text();
-        // A retired or gated endpoint answers 200 with no body. Reporting that
-        // as a parse failure sends readers after the JSON instead of the
-        // endpoint (issue #1405 fixed it, #1587 dropped it again).
-        if (!text.trim()) {
-          return res.ok ? null : {
-            ${JSON.stringify(BROWSER_FETCH_ERROR_MARKER)}: 'HTTP',
-            ${JSON.stringify(BROWSER_FETCH_HTTP_STATUS)}: res.status,
-            ${JSON.stringify(BROWSER_FETCH_PAYLOAD)}: { status_msg: 'Empty response body' },
-          };
-        }
+        const response = { httpStatus: res.status };
+        if (res.status === 429) response.retryAfter = res.headers?.get('Retry-After');
+        if (!text.trim()) return response;
         try {
-          const payload = JSON.parse(text);
-          return res.ok ? payload : {
-            ${JSON.stringify(BROWSER_FETCH_ERROR_MARKER)}: 'HTTP',
-            ${JSON.stringify(BROWSER_FETCH_HTTP_STATUS)}: res.status,
-            ${JSON.stringify(BROWSER_FETCH_PAYLOAD)}: payload,
-          };
-        } catch (error) {
-          return {
-            ${JSON.stringify(BROWSER_FETCH_ERROR_MARKER)}: res.ok ? 'PARSE' : 'HTTP',
-            ${JSON.stringify(BROWSER_FETCH_HTTP_STATUS)}: res.ok ? undefined : res.status,
-            ${JSON.stringify(BROWSER_FETCH_PAYLOAD)}: {
-              status_code: res.ok ? -2 : undefined,
-              status_msg: \`JSON parse failed: \${text.slice(0, 500) || String(error && error.message || error)}\`,
-            },
-          };
+          return { ...response, data: JSON.parse(text) };
+        } catch {
+          return { ...response, bodyPreview: text.slice(0, 500) };
         }
       } catch (error) {
-        return {
-          ${JSON.stringify(BROWSER_FETCH_ERROR_MARKER)}: timedOut ? 'TIMEOUT' : 'NETWORK',
-          ${JSON.stringify(BROWSER_FETCH_PAYLOAD)}: {
-            status_code: -1,
-            status_msg: String(error && error.message || error),
-          },
-        };
+        return { failure: controller.signal.aborted ? 'timeout' : 'network' };
       } finally {
         clearTimeout(timer);
       }
     })()
   `;
-    let result;
+    let response;
     try {
-        result = unwrapEvaluateResult(await page.evaluate(js));
+        response = unwrapEvaluateResult(await page.evaluate(js));
     }
     catch (error) {
-        const code = error?.code === 'TIMEOUT' || error?.name === 'TimeoutError'
-            ? REQUEST_ERROR_CODES.TIMEOUT
-            : REQUEST_ERROR_CODES.EVALUATE;
-        throw requestError(
-            code,
-            `Douyin API request failed (${method} ${url}): ${error instanceof Error ? error.message : String(error)}`,
-            { phase: options.phase, url },
-        );
+        if (error instanceof CliError) throw error;
+        throw new CommandExecutionError(`Douyin API request failed (${request})`, 'Check the active Douyin page and browser connection.');
     }
-    const markedResult = result && typeof result === 'object' && !Array.isArray(result)
-        ? result[BROWSER_FETCH_ERROR_MARKER]
-        : undefined;
-    if (markedResult) {
-        const httpStatus = result[BROWSER_FETCH_HTTP_STATUS];
-        const payload = result[BROWSER_FETCH_PAYLOAD] ?? result;
-        const apiCode = payload && typeof payload === 'object' && !Array.isArray(payload)
-            ? payload.status_code
-            : undefined;
-        const msg = payload && typeof payload === 'object' && !Array.isArray(payload)
-            ? payload.status_msg ?? payload.message ?? `HTTP ${httpStatus}`
-            : `HTTP ${httpStatus}`;
-        if (markedResult === 'HTTP' && (isAuthLikeError(httpStatus, msg) || isAuthLikeError(apiCode, msg))) {
-            const error = new AuthRequiredError('creator.douyin.com', `Douyin API auth/permission error ${apiCode ?? httpStatus} at ${method} ${url}: ${msg}`);
-            if (options.phase) error.phase = options.phase;
-            if (httpStatus !== undefined) error.httpStatus = httpStatus;
-            if (apiCode !== undefined) error.apiCode = apiCode;
-            error.url = url;
-            throw error;
+
+    const { httpStatus, data, bodyPreview, failure } = response ?? {};
+    if (failure === 'timeout' || failure === 'network') {
+        const error = new CommandExecutionError(`Douyin API ${failure} failure at ${request}`, 'Check the connection before retrying.');
+        throw Object.assign(error, { details: { reason: failure } });
+    }
+    if (!Number.isInteger(httpStatus)) {
+        throw new CommandExecutionError(`Missing HTTP status from Douyin API (${request})`);
+    }
+    const httpOk = httpStatus >= 200 && httpStatus < 300;
+    const details = { httpStatus };
+    const businessCode = data?.status_code;
+    if (Number.isSafeInteger(businessCode) || (typeof businessCode === 'string' && /^-?\d{1,10}$/.test(businessCode))) {
+        details.businessCode = businessCode;
+    }
+    if (httpStatus === 429) {
+        const value = response.retryAfter;
+        const retryAfter = typeof value === 'string' && (/^\d{1,10}$/.test(value)
+            || (Number.isFinite(Date.parse(value)) && new Date(value).toUTCString() === value)) ? value : undefined;
+        const hint = retryAfter ? `Wait before retrying (Retry-After: ${retryAfter}).` : 'Wait before retrying.';
+        const error = new CliError('RATE_LIMITED', `Douyin API rate limited ${request} (HTTP 429)`, hint, EXIT_CODES.TEMPFAIL);
+        throw Object.assign(error, { details: { ...details, ...(retryAfter ? { retryAfter } : {}) } });
+    }
+
+    // A retired or gated endpoint may still answer 200 with an empty body (#1405, #1587).
+    if (httpOk && data == null && bodyPreview === undefined) {
+        const error = new CommandExecutionError(
+            `Empty response from Douyin API (${request})`,
+            'Check whether this endpoint still returns data on the Douyin page.',
+        );
+        throw Object.assign(error, { details: { ...details, reason: 'empty' } });
+    }
+    if (httpOk && bodyPreview === undefined) {
+        if (Array.isArray(data) || typeof data !== 'object') {
+            throw new CommandExecutionError(`Malformed response from Douyin API (${request})`);
         }
-        const errorCode = getRequestErrorCode(markedResult, apiCode);
-        throw requestError(
-            errorCode,
-            `Douyin API error ${apiCode ?? httpStatus} at ${method} ${url}: ${msg}`,
-            { phase: options.phase, httpStatus, apiCode, url },
-        );
+        if (!('status_code' in data) || businessCode === 0) return data;
     }
-    if (result == null) {
-        throw requestError(
-            REQUEST_ERROR_CODES.EMPTY_RESPONSE,
-            `Empty response from Douyin API (${method} ${url})`,
-            {
-                hint: 'The endpoint may have been retired or may now require signed parameters.',
-                phase: options.phase,
-                url,
-            },
-        );
+
+    // Do not treat scripts, comments or link attributes as explicit page messages.
+    const pageText = bodyPreview?.replace(/<!--[\s\S]*?(?:-->|$)|<(script|style)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi, ' ');
+    const title = pageText?.match(/<title[^>]*>\s*([^<]*?)\s*<\/title>/i)?.[1] ?? '';
+    const bodyMessage = typeof data === 'string' ? data : pageText?.replace(/<[^>]+>/g, ' ');
+    const message = stripUrlQueries([data?.status_msg, data?.message, bodyMessage]
+        .filter(value => typeof value === 'string').join(' ').replace(/\s+/g, ' '));
+    const where = `${request} (HTTP ${httpStatus})`;
+    // Security responses can mention signing in; prefer the more specific evidence.
+    if (signatureRejection.test(message)) {
+        const error = new CliError('SECURITY_BLOCK', `Douyin rejected the request signature for ${where}`,
+            'Signing in again will not fix a rejected request signature.');
+        throw Object.assign(error, { details: { ...details, reason: 'signature_rejected' } });
     }
-    if (Array.isArray(result) || typeof result !== 'object') {
-        throw requestError(
-            REQUEST_ERROR_CODES.MALFORMED,
-            `Malformed response from Douyin API (${method} ${url})`,
-            { phase: options.phase, url },
-        );
+    if (verificationRequired.test(message) || /^verification$/i.test(title)) {
+        const error = new CliError('SECURITY_BLOCK', `Douyin requires verification for ${where}`,
+            'Complete the verification in your browser before retrying.');
+        throw Object.assign(error, { details: { ...details, reason: 'verification_required' } });
     }
-    if (result && typeof result === 'object' && 'status_code' in result) {
-        const code = result.status_code;
-        if (code !== 0) {
-            const msg = result.status_msg ?? result.message ?? 'unknown error';
-            const marker = result[BROWSER_FETCH_ERROR_MARKER];
-            if (isAuthLikeError(code, msg)) {
-                const error = new AuthRequiredError('creator.douyin.com', `Douyin API auth/permission error ${code} at ${method} ${url}: ${msg}`);
-                if (options.phase) error.phase = options.phase;
-                error.apiCode = code;
-                error.url = url;
-                throw error;
-            }
-            throw requestError(
-                getRequestErrorCode(marker, code),
-                `Douyin API error ${code} at ${method} ${url}: ${msg}`,
-                { phase: options.phase, apiCode: code, url },
-            );
-        }
+    if (loginRequired.test(message) || /^(?:log[ -]?in|sign[ -]?in|登录|登陆)$/i.test(title)) {
+        throw Object.assign(new AuthRequiredError(target.hostname, `Douyin requires login for ${where}`), { details });
     }
-    return result;
+    if (httpStatus === 401 || httpStatus === 403) {
+        const error = new CommandExecutionError(`Douyin API refused access to ${where}`,
+            'Check whether this endpoint is accessible in the current browser session.');
+        throw Object.assign(error, { details });
+    }
+    // Do not echo HTTP error bodies or headers: they can include request data.
+    if (!httpOk) {
+        throw Object.assign(new CommandExecutionError(`Douyin API request failed for ${where}`), { details: { ...details, reason: 'http' } });
+    }
+    if (bodyPreview !== undefined) {
+        throw Object.assign(new CommandExecutionError(`JSON parse failed for ${where}`), { details: { ...details, reason: 'parse' } });
+    }
+    const label = details.businessCode === undefined ? 'Douyin API returned an invalid status' : `Douyin API error ${details.businessCode}`;
+    throw Object.assign(new CommandExecutionError(`${label} at ${where}`), { details });
 }

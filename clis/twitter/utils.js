@@ -201,7 +201,7 @@ export async function attachComposerImage(page, absImagePath, fileInputSelector 
 
 export function isRecoverableFileInputError(error) {
     const msg = error instanceof Error ? error.message : String(error);
-    return /unknown action|not supported|not[-\s]?allowed|notallowederror/i.test(msg);
+    return /unknown action|not supported|not[-\s]?allowed|notallowederror|fileChooserOpened not received within \d+s/i.test(msg);
 }
 
 export async function waitForComposerMediaReady(page, expectedCount = 1) {
@@ -310,6 +310,45 @@ export function applyTopByEngagement(rows, topN) {
         .map(entry => entry.row);
 }
 
+export function buildTwitterToastClassifierSource(excludeTweetId = null) {
+    return `
+        const __twToastExcludeId = ${JSON.stringify(excludeTweetId ? String(excludeTweetId) : null)};
+        const statusUrl = (root) => {
+            if (!root || typeof root.querySelectorAll !== 'function') return {};
+            const links = Array.from(root.querySelectorAll('a[href*="/status/"]'));
+            for (const link of links) {
+                const href = link.href || link.getAttribute('href') || '';
+                if (!href) continue;
+                try {
+                    const url = new URL(href, window.location.origin);
+                    const hostname = url.hostname.toLowerCase().replace(/^www\\./, '');
+                    if (!['x.com', 'twitter.com', 'mobile.twitter.com'].includes(hostname)) continue;
+                    const match = url.pathname.match(/^\\/([^/]+)\\/status\\/(\\d+)\\/?$/);
+                    if (!match) continue;
+                    if (__twToastExcludeId && match[2] === __twToastExcludeId) continue;
+                    return { url: url.href, id: match[2] };
+                } catch {}
+            }
+            return {};
+        };
+        // Check error toasts BEFORE success signals so "Your post was not sent" can never match success.
+        const __twToastErrorRe = /failed|error|try again|not sent|not posted|could not|something went wrong|发送失败|发布失败|无法发送|无法发布|请重试|出错|發送失敗|發布失敗|送信できません|投稿できません|전송할 수 없|не удалось|ошибка|повторите|nicht gesendet|fehlgeschlagen|impossible d['’]envoyer|échec|no se pudo|errore|não foi possível|gönderilemedi/i;
+        const __twToastSuccessRe = /your post was sent|your tweet was sent|your reply was sent|post sent|tweet sent|posted successfully|已发送|已发布|已发出|发布成功|发送成功|已傳送|已發佈|ポストを送信|ツイートを送信|返信を送信|게시물이 전송|답글이 전송|пост отправлен|твит отправлен|ответ отправлен|опубликован|post wurde gesendet|tweet wurde gesendet|antwort wurde gesendet|votre post a été envoyé|votre réponse a été envoyée|se envió tu post|se envió tu respuesta|seu post foi enviado|sua resposta foi enviada|il tuo post è stato inviato|gönderin paylaşıldı/i;
+        const __twClassifySubmitToasts = (toasts) => {
+            const errorToast = toasts.find((el) => __twToastErrorRe.test(el.textContent || ''));
+            if (errorToast) return { kind: 'error', message: (errorToast.textContent || '').trim() };
+            // Language-agnostic structural confirmation: X's fresh success toast links to the new /status/<id>.
+            for (const toast of toasts) {
+                const status = statusUrl(toast);
+                if (status.url) return { kind: 'success', ...status };
+            }
+            const successToast = toasts.find((el) => __twToastSuccessRe.test(el.textContent || ''));
+            if (successToast) return { kind: 'success', ...statusUrl(successToast) };
+            return null;
+        };
+    `;
+}
+
 export const __test__ = {
     resolveImagePath,
     resolveImageExtension,
@@ -319,5 +358,6 @@ export const __test__ = {
     waitForComposerMediaReady,
     computeEngagementScore,
     applyTopByEngagement,
+    buildTwitterToastClassifierSource,
     ENGAGEMENT_WEIGHTS,
 };

@@ -3,6 +3,7 @@ import { ArgumentError, AuthRequiredError, CommandExecutionError, EmptyResultErr
 import {
   canonicalizeLinkedInThreadUrl,
   normalizeWhitespace,
+  linkedInFetch,
   requireLinkedInCookie,
   unwrapEvaluateResult,
 } from './shared.js';
@@ -103,8 +104,7 @@ function buildFetchThreadPagesScript(apiUrls, csrf) {
     for (const url of urls) {
       let response;
       try {
-        response = await fetch(url, {
-          credentials: 'include',
+        response = await (${linkedInFetch.toString()})(url, {
           headers: {
             'csrf-token': ${JSON.stringify(csrf)},
             accept: 'application/vnd.linkedin.normalized+json+2.1',
