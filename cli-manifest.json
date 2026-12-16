@@ -30223,7 +30223,7 @@
     "name": "frontpage",
     "description": "Reddit Frontpage / r/all",
     "access": "read",
-    "domain": "reddit.com",
+    "domain": "www.reddit.com",
     "strategy": "cookie",
     "browser": true,
     "args": [
@@ -30250,7 +30250,7 @@
     "type": "js",
     "modulePath": "reddit/frontpage.js",
     "sourceFile": "reddit/frontpage.js",
-    "navigateBefore": "https://reddit.com"
+    "navigateBefore": false
   },
   {
     "site": "reddit",
@@ -30309,7 +30309,7 @@
         "type": "int",
         "default": 20,
         "required": false,
-        "help": "Number of posts"
+        "help": "Number of posts (1-100)"
       }
     ],
     "columns": [
@@ -30329,7 +30329,7 @@
     "type": "js",
     "modulePath": "reddit/hot.js",
     "sourceFile": "reddit/hot.js",
-    "navigateBefore": "https://www.reddit.com"
+    "navigateBefore": false
   },
   {
     "site": "reddit",
@@ -30367,7 +30367,7 @@
     "name": "popular",
     "description": "Reddit Popular posts (/r/popular)",
     "access": "read",
-    "domain": "reddit.com",
+    "domain": "www.reddit.com",
     "strategy": "cookie",
     "browser": true,
     "args": [
@@ -30398,7 +30398,7 @@
     "type": "js",
     "modulePath": "reddit/popular.js",
     "sourceFile": "reddit/popular.js",
-    "navigateBefore": "https://reddit.com"
+    "navigateBefore": false
   },
   {
     "site": "reddit",

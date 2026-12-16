@@ -10,7 +10,7 @@
 // self-contained) and returns `{ ok: true, data }` or `{ ok: false, failure }`.
 // `throwRedditFetchFailure` turns a failure into a typed error on the Node side.
 // The post-media helpers below are shared by the listing commands.
-import { AuthRequiredError, CliError, CommandExecutionError, EmptyResultError, EXIT_CODES } from '@jackwener/opencli/errors';
+import { ArgumentError, AuthRequiredError, CliError, CommandExecutionError, EmptyResultError, EXIT_CODES } from '@jackwener/opencli/errors';
 import { throwIfLoginWall } from '@jackwener/opencli/utils';
 
 export async function redditFetchJson(path, init) {
@@ -118,7 +118,27 @@ export async function fetchRedditListing(page, path, label = path) {
     if (!Array.isArray(children)) {
         throw new CommandExecutionError(`Reddit ${label} returned a malformed listing (missing data.children).`);
     }
+    if (children.some(child => !child?.data || typeof child.data !== 'object' || Array.isArray(child.data))) {
+        throw new CommandExecutionError(`Reddit ${label} returned a listing row without data.`);
+    }
     return children;
+}
+
+// A ranked feed has a single page and an explicit identity. Personal and
+// community listings can legitimately be empty, so keep that policy local.
+export async function fetchRankedFeed(page, name, path, limit) {
+    if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
+        throw new ArgumentError(`Reddit ${name} limit must be an integer from 1 to 100.`);
+    }
+    await page.goto('https://www.reddit.com');
+    const children = await fetchRedditListing(page, `${path}?limit=${limit}&raw_json=1`, path);
+    if (!children.length) {
+        const hint = path === '/hot.json'
+            ? 'Your frontpage was empty. Choose a feed explicitly with --subreddit <name> or run opencli reddit popular.'
+            : 'Reddit returned no posts for this feed. Check the selected feed or try again later.';
+        throw new EmptyResultError(`reddit ${name}`, hint);
+    }
+    return children.slice(0, limit);
 }
 
 export function decodeRedditHtml(value) {

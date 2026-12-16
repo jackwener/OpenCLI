@@ -70,6 +70,13 @@ opencli reddit hot -f json
 opencli reddit hot -v
 ```
 
+## Ranked feeds
+
+`hot` without a subreddit reads your frontpage. `hot --subreddit <name>`,
+`frontpage` (r/all) and `popular` (r/popular) select distinct feeds.
+These single-page commands accept `--limit` from 1 to 100. An empty feed
+returns `EMPTY_RESULT` (exit 66). Choose a different feed explicitly if needed.
+
 ## Auth-required commands
 
 `whoami`, `home`, `subscribed`, `saved`, `upvoted`, `subscribe`, `upvote`,
