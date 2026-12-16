@@ -23,7 +23,7 @@ function composeUrl(mode, target) {
 }
 
 // This function runs in the page. No drafts or page contents cross the bridge.
-async function actOnComposer({ mode, id, mark, fallback, images, phase, text }, statusId, mediaState, matches) {
+async function actOnComposer({ mode, id, mark, fallback, images, phase, text, deadline }, statusId, mediaState, matches) {
     const visible = el => !el.closest('[hidden],[inert],[aria-hidden="true"]')
         && getComputedStyle(el).visibility !== 'hidden'
         && (el.offsetParent !== null || el.getClientRects().length > 0);
@@ -32,6 +32,7 @@ async function actOnComposer({ mode, id, mark, fallback, images, phase, text }, 
     const prepare = phase === 'prepare';
     for (let attempt = 0; attempt < 60; attempt++) {
         if (attempt) await new Promise(resolve => setTimeout(resolve, 250));
+        if (deadline && Date.now() >= deadline) return fail('The command deadline expired before submission.');
         const route = new URL(location.href);
         if (!['https://x.com', 'https://twitter.com'].includes(route.origin)) return fail('Unexpected X composer origin.');
         if (/^\/(?:login|i\/flow\/(?:login|signup|challenge))(?:\/|$)/.test(route.pathname)
@@ -98,6 +99,7 @@ async function actOnComposer({ mode, id, mark, fallback, images, phase, text }, 
             if (actions[0].matches(':disabled,[aria-disabled="true"]')) continue;
             for (const toast of document.querySelectorAll('[role="alert"],[data-testid="toast"]')) toast.__opencliBeforeSubmit = mark;
             const clickedAt = Date.now();
+            if (deadline && clickedAt >= deadline) return fail('The command deadline expired before submission.');
             actions[0].click();
             return { ok: true, clickedAt };
         }
@@ -220,7 +222,7 @@ function creationReceipt(entry, context, text) {
         }
         if (context.images || quote) actual = actual.replace(/ https:\/\/t\.co\/\w+$/, '');
         if (normalize(actual) !== normalize(text)) throw uncertain();
-    } else if (text.includes('\n')) throw uncertain();
+    } else if (context.requireReceipt || text.includes('\n')) throw uncertain();
     const author = tweet.core?.user_results?.result?.legacy?.screen_name;
     const handle = typeof author === 'string' && /^\w{1,15}$/.test(author) ? author : 'i';
     return { id, url: `https://x.com/${handle}/status/${id}` };
@@ -256,7 +258,7 @@ async function confirm(page, context, text, capture, clickedAt) {
             throw error;
         }
         if (result?.kind === 'error') return { failure: true };
-        if (result?.kind !== 'success' || text.includes('\n')) continue;
+        if (result?.kind !== 'success' || context.requireReceipt || text.includes('\n')) continue;
         if (result.id == null && result.url == null) return {};
         if (typeof result.id !== 'string' || result.id === context.id || parseTweetUrl(result.url).id !== result.id) throw uncertain();
         return { id: result.id, url: result.url };
@@ -274,7 +276,7 @@ async function submit(page, context, text, act, capture) {
     return receipt;
 }
 
-export async function publishTwitter(page, mode, args) {
+export async function publishTwitter(page, mode, args, { requireReceipt = false, deadline } = {}) {
     if (!page) throw new CommandExecutionError(`Browser session required for twitter ${mode}`);
     const text = String(args.text ?? '').replace(/\r\n?/g, '\n');
     if (!text.trim()) throw new ArgumentError('Post text cannot be empty.');
@@ -286,13 +288,13 @@ export async function publishTwitter(page, mode, args) {
     const remote = args['image-url'] != null ? await downloadRemoteImage(args['image-url']) : null;
     try {
         const paths = remote ? [remote.absPath] : local;
-        const context = { mode, id: target?.id || null, mark: randomUUID(), images: paths.length };
+        const context = { mode, id: target?.id || null, mark: randomUUID(), images: paths.length, requireReceipt, deadline };
         const act = async phase => unwrapBrowserResult(await evaluateOnce(page, actionScript(context, phase, text)));
         await openComposer(page, context, target, act);
         const capture = typeof page.readNetworkCapture === 'function' && await page.startNetworkCapture?.('/CreateTweet') === true;
-        if (!capture && text.includes('\n')) throw new CommandExecutionError(
-            'Multiline posts require a browser that can verify the complete published text.',
-            'Update the browser extension before composing multiple paragraphs.');
+        if (!capture && (requireReceipt || text.includes('\n'))) throw new CommandExecutionError(
+            'Threads and multiline posts require a browser that can verify the complete published text.',
+            'Update the browser extension before posting.');
         if (paths.length) {
             await attachComposerImages(page, paths, `[data-opencli-upload="${context.mark}"]`);
             requireReady(await act('focus'));

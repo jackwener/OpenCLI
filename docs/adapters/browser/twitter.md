@@ -17,6 +17,7 @@
 | `opencli twitter notifications` | |
 | `opencli twitter device-follow` | Read the /i/timeline device-follow notification stream (tweets aggregated under a bell-icon "new posts from @userA and N others" notification) |
 | `opencli twitter post` | Publish one post. Paragraph breaks stay inside the post. |
+| `opencli twitter post-thread` | Chain posts using each verified parent. Review splits with `--dry-run`. |
 | `opencli twitter reply` | Reply to one status. Supply `--image`, `--images` (one to four comma-separated local paths), or `--image-url`. Remote image output uses `image_url` for replies and quotes. |
 | `opencli twitter delete` | Delete only the identified post. If X does not confirm the result, check it manually before trying again. |
 | `opencli twitter like` | |
@@ -92,6 +93,16 @@ opencli twitter trending -f json
 # Verbose mode
 opencli twitter trending -v
 ```
+
+## Posting a thread
+
+Use a line containing only `---` between posts. Blank lines stay in the same post. Pass either the text argument or a UTF-8 file.
+
+```bash
+opencli twitter post-thread --file thread.txt --dry-run
+```
+
+Omitting `--dry-run` publishes the posts in order. The delay defaults to 3,000 ms and `--timeout` sets the whole thread budget in seconds (default 600). Each post requires a new, matching creation receipt. A failure stops the chain and identifies the last verified parent if one exists. Published posts remain live. Check the account before continuing from the last verified post.
 
 ## Prerequisites
 

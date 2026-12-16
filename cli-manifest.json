@@ -37881,6 +37881,62 @@
   },
   {
     "site": "twitter",
+    "name": "post-thread",
+    "description": "Publish one thread by replying to each verified post in order",
+    "access": "write",
+    "domain": "x.com",
+    "strategy": "ui",
+    "browser": true,
+    "args": [
+      {
+        "name": "text",
+        "type": "string",
+        "required": false,
+        "positional": true,
+        "help": "Separate posts with a line containing only \"---\". Blank lines stay inside a post."
+      },
+      {
+        "name": "file",
+        "type": "string",
+        "required": false,
+        "help": "UTF-8 thread file instead of text"
+      },
+      {
+        "name": "dry-run",
+        "type": "bool",
+        "default": false,
+        "required": false,
+        "help": "Show the ordered segments without opening the composer or posting"
+      },
+      {
+        "name": "delay",
+        "type": "int",
+        "default": 3000,
+        "required": false,
+        "help": "Milliseconds between confirmed posts (0 to 60000)"
+      },
+      {
+        "name": "timeout",
+        "type": "int",
+        "default": 600,
+        "required": false,
+        "help": "Total thread budget in seconds"
+      }
+    ],
+    "columns": [
+      "status",
+      "index",
+      "id",
+      "url",
+      "text"
+    ],
+    "type": "js",
+    "modulePath": "twitter/post-thread.js",
+    "sourceFile": "twitter/post-thread.js",
+    "navigateBefore": false
+  },
+  {
+    "site": "twitter",
     "name": "profile",
     "description": "Fetch a Twitter user profile — bio, stats, etc. (defaults to the logged-in user when no username is given)",
     "access": "read",
