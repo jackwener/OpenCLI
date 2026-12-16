@@ -17531,7 +17531,7 @@
     "description": "Get Instagram user profile info",
     "access": "read",
     "domain": "www.instagram.com",
-    "strategy": "cookie",
+    "strategy": "intercept",
     "browser": true,
     "args": [
       {
@@ -17674,7 +17674,7 @@
     "description": "Search Instagram users",
     "access": "read",
     "domain": "www.instagram.com",
-    "strategy": "cookie",
+    "strategy": "intercept",
     "browser": true,
     "args": [
       {
