@@ -278,6 +278,31 @@ describe('disable built-in adapters E2E (#1423)', () => {
     }
   });
 
+  it('respects literal option names and rejects empty numbers in a local command', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'opencli-local-args-'));
+    const env = { OPENCLI_CONFIG_DIR: root, OPENCLI_DISABLE_BUILTINS: '1' };
+    try {
+      const site = join(root, 'clis', 'sample');
+      mkdirSync(site, { recursive: true });
+      writeFileSync(join(site, 'show.js'), `
+        import { cli } from '@jackwener/opencli/registry';
+        cli({ site: 'sample', name: 'show', access: 'read', browser: false,
+          args: [{ name: 'id', positional: true, required: true }, { name: 'text', positional: true },
+                 { name: 'limit', type: 'int', short: 'l', default: 20 }],
+          func: async ({ id, text, limit }) => ({ id, text, limit }) });
+      `);
+      for (const flag of ['-l', '--limit']) {
+        const missing = await runCli(['sample', 'show', 'id', flag], { env });
+        expect(missing.code).toBe(2);
+        expect(JSON.parse(missing.stdout).error.code).toBe('ARGUMENT');
+      }
+      const result = await runCli(['sample', 'show', '-id', '-l10', '--', '--get-completions'], { env });
+      expect(parseJsonOutput(result.stdout)).toEqual({ id: '-id', text: '--get-completions', limit: 10 });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it('honors config.json disabledSites for built-ins while allowing user overrides of the same site', async () => {
     const root = mkdtempSync(join(tmpdir(), 'opencli-disabled-sites-e2e-'));
     const home = join(root, 'home');

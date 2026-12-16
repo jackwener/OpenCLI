@@ -62,6 +62,33 @@ describe('output TTY detection', () => {
     expect(logSpy.mock.calls).toEqual([['{"status":"ready"}']]);
   });
 
+  it.each(['table', 'md', 'plain', 'csv'])('renders a coverage object instead of empty post columns in %s', fmt => {
+    const result = { posts: [{ text: 'a|b', id: 'post-42' }], receipt: { stop_reason: 'page_limit', completed: false } };
+    render(result, { fmt, columns: ['id', 'text'] });
+    const output = logSpy.mock.calls.flat().join('\n');
+    expect(output).toContain('post-42');
+    expect(output).toContain('page_limit');
+    expect(output).toContain('false');
+    expect(output).not.toContain('[object Object]');
+  });
+
+  it('infers sparse columns in first-seen order and still respects declared projections', () => {
+    const rows = [{ id: 0 }, { id: 1, details: { n: 2 } }];
+    render(rows, { fmt: 'csv' });
+    expect(logSpy.mock.calls.flat()).toEqual(['id,details', '0,', '1,"{""n"":2}"']);
+    logSpy.mockClear();
+    render(rows, { fmt: 'csv', columns: ['id'] });
+    expect(logSpy.mock.calls.flat()).toEqual(['id', '0', '1']);
+  });
+
+  it('keeps structured payloads intact, including single-field chat results', () => {
+    const data = { response: [{ citation: 'link' }] };
+    render(data, { fmt: 'plain' });
+    render(data, { fmt: 'json' });
+    render(data, { fmt: 'jsonl' });
+    expect(logSpy.mock.calls.flat()).toEqual(['[{"citation":"link"}]', JSON.stringify({ ok: true, data }), JSON.stringify(data)]);
+  });
+
   it('shows elapsed time when elapsed is 0', () => {
     Object.defineProperty(process.stdout, 'isTTY', { value: true, writable: true });
     render([{ name: 'alice' }], { fmt: 'table', columns: ['name'], elapsed: 0 });

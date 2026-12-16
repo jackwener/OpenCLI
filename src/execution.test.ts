@@ -20,6 +20,16 @@ afterEach(() => {
 });
 
 describe('coerceAndValidateArgs', () => {
+  it.each([true, false, '', '  ', '9007199254740993'])('does not silently turn %j into an integer', value => {
+    expect(() => coerceAndValidateArgs([{ name: 'count', type: 'int' }], { count: value })).toThrow(ArgumentError);
+  });
+
+  it('rejects a missing numeric value and preserves zero, negative numbers and boolean flags', () => {
+    const args = [{ name: 'weight', type: 'number' }, { name: 'offset', type: 'int' }, { name: 'all', type: 'bool' }];
+    expect(() => coerceAndValidateArgs(args, { weight: true })).toThrow(ArgumentError);
+    expect(coerceAndValidateArgs(args, { weight: '-0.25', offset: '0', all: true })).toEqual({ weight: -0.25, offset: 0, all: true });
+  });
+
   it('rejects fractional values for integer arguments', () => {
     const args = [{ name: 'limit', type: 'int' as const, help: 'Result limit' }];
 

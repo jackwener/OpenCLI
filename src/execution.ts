@@ -58,12 +58,16 @@ export function coerceAndValidateArgs(cmdArgs: Arg[], kwargs: CommandArgs): Comm
 
     if (val !== undefined && val !== null) {
       if (argDef.type === 'int' || argDef.type === 'number') {
+        // Commander represents an option without its optional value as true.
+        if (typeof val !== 'number' && (typeof val !== 'string' || !val.trim())) {
+          throw new ArgumentError(`Argument "${argDef.name}" requires a numeric value.`, argDef.help ?? 'Supply a number or omit the option.');
+        }
         const num = Number(val);
         if (!Number.isFinite(num)) {
           throw new ArgumentError(`Argument "${argDef.name}" must be a valid number. Received: "${val}"`);
         }
-        if (argDef.type === 'int' && !Number.isInteger(num)) {
-          throw new ArgumentError(`Argument "${argDef.name}" must be a valid integer. Received: "${val}"`);
+        if (argDef.type === 'int' && !Number.isSafeInteger(num)) {
+          throw new ArgumentError(`Argument "${argDef.name}" must be a safe integer. Received: "${val}"`);
         }
         result[argDef.name] = num;
       } else if (argDef.type === 'boolean' || argDef.type === 'bool') {

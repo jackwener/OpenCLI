@@ -79,8 +79,7 @@ function hasLocalEntries(dir: string): boolean {
 try {
   const skipUserDiscovery = argv[0] === 'convention-audit';
   const config = skipUserDiscovery ? undefined : loadUserConfig();
-  const getCompIdx = process.argv.indexOf('--get-completions');
-  const completion = getCompIdx === -1 ? undefined : parseCompletionArgs(process.argv.slice(getCompIdx + 1));
+  const completion = argv[0] === '--get-completions' ? parseCompletionArgs(argv.slice(1)) : undefined;
   if (completion && config) {
     const builtin = getCliManifestPath(BUILTIN_CLIS);
     const user = getCliManifestPath(USER_CLIS);
