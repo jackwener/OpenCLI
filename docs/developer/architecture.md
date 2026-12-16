@@ -169,6 +169,11 @@ dialogs preserve the page for verification. Native input may fall back to DOM
 events only before dispatch, when the capability is absent or an older bridge
 explicitly rejects the action. Geometry lookup and input dispatch are separate.
 A verified empty field can be filled again, but a changed value is preserved.
+A locator click requires a positive `clicked` acknowledgement for one match,
+with a recognized match level and dispatch method. An incomplete response
+means `command_result_unknown`. Never repeat the click through another path.
+Successful key and click dispatch cannot establish an application outcome
+such as a submitted form. Verify that separately on the page.
 
 ### Direct CDP mode
 

@@ -760,3 +760,33 @@ describe('Page.newTab', () => {
     expect(page.getActivePage()).toBe('target-fresh');
   });
 });
+
+describe('Page.locatorClick acknowledgement', () => {
+  const receipt = { clicked: true, matches_n: 1, match_level: 'exact', click_method: 'cdp' };
+
+  it.each([null, {}, { ...receipt, clicked: false }, { ...receipt, clicked: undefined },
+    { ...receipt, matches_n: 2 }, { ...receipt, match_level: 'maybe' }, { ...receipt, click_method: undefined }])(
+    'preserves an unconfirmed outcome without dispatching a fallback (%#)', async reply => {
+      const page = new Page('unconfirmed');
+      sendCommandMock.mockReset().mockResolvedValueOnce(reply);
+      await expect(page.locatorClick({ css: '#submit' })).rejects.toMatchObject({ code: 'command_result_unknown' });
+      expect(sendCommandMock).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each(['js', 'cdp'])('uses the received %s method for a confirmed interaction', async method => {
+    const page = new Page('verified');
+    sendCommandMock.mockReset().mockResolvedValueOnce({ ...receipt, click_method: method });
+    await expect(page.locatorClick({ role: 'button', name: 'Submit' })).resolves.toEqual({
+      matches_n: 1, match_level: 'exact', click_method: method,
+    });
+  });
+
+  it('uses a legacy locator only on an explicit unsupported action', async () => {
+    const page = new Page('legacy');
+    sendCommandMock.mockReset().mockRejectedValueOnce(new Error('Unknown action: interact')).mockResolvedValueOnce(true);
+    const click = vi.spyOn(page, 'click').mockResolvedValue({ matches_n: 1, match_level: 'exact', click_method: 'js' });
+    await expect(page.locatorClick({ css: '#submit' })).resolves.toMatchObject({ click_method: 'js' });
+    expect(click).toHaveBeenCalledExactlyOnceWith('#submit');
+  });
+});

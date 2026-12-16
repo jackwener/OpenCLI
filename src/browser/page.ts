@@ -16,8 +16,8 @@ import { buildEvaluateExpression, isUnsupportedBrowserAction } from './utils.js'
 import { saveBase64ToFile } from '../utils.js';
 import { generateStealthJs } from './stealth.js';
 import { waitForDomStableJs } from './dom-helpers.js';
-import { CDPBasePage, runResolve } from './base-page.js';
-import { clickResolvedJs } from './target-resolver.js';
+import { CDPBasePage, runResolve, unconfirmedInput } from './base-page.js';
+import { CHECK_CLICK_TARGET_JS } from './target-resolver.js';
 import { classifyBrowserError } from './errors.js';
 import { CommandExecutionError } from '../errors.js';
 import { log } from '../logger.js';
@@ -400,12 +400,13 @@ export class Page extends CDPBasePage {
         },
         ...(locator.timeoutMs ? { timeoutMs: locator.timeoutMs } : {}),
         ...this._cmdOpts(),
-      }) as { matches_n?: number; match_level?: 'exact' | 'stable' | 'reidentified'; click_method?: 'cdp' | 'js' | 'ax' };
-      return {
-        matches_n: data.matches_n ?? 1,
-        match_level: data.match_level ?? 'exact',
-        click_method: data.click_method ?? 'cdp',
-      };
+      }) as { clicked?: unknown; matches_n?: unknown; match_level?: unknown; click_method?: unknown } | null;
+      if (data?.clicked !== true || data.matches_n !== 1
+        || (data.match_level !== 'exact' && data.match_level !== 'stable' && data.match_level !== 'reidentified')
+        || (data.click_method !== 'cdp' && data.click_method !== 'js' && data.click_method !== 'ax')) {
+        throw unconfirmedInput('locator click');
+      }
+      return { matches_n: data.matches_n, match_level: data.match_level, click_method: data.click_method };
     } catch (err) {
       if (!isUnsupportedBrowserAction(err, 'interact')) throw err;
       const hasSemantic = Boolean(locator.role || locator.name || locator.label || locator.text || locator.testid);
@@ -441,10 +442,14 @@ export class Page extends CDPBasePage {
   async clickWithQuads(ref: string): Promise<void> {
     await this.assertNativeInputVisible();
     await runResolve(this, ref);
-    await this.evaluateOnce(`window.__resolved.scrollIntoView({ behavior: 'instant', block: 'center' })`);
+    await this.evaluateOnce(`(() => {
+      const el = window.__resolved;
+      ${CHECK_CLICK_TARGET_JS}
+      el.scrollIntoView({ behavior: 'instant', block: 'center' });
+    })()`);
     const point = await this.elementCenter().catch(() => null);
     if (point && await this.tryNativeClick(point.x, point.y)) return;
-    await this.evaluateOnce(clickResolvedJs({ skipScroll: true }));
+    await this.clickResolvedElement(true);
   }
 
   private async elementCenter(): Promise<{ x: number; y: number } | null> {

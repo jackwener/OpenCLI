@@ -48,6 +48,11 @@ import { cdpKeyPressEvents, keyModifierFlags } from './key-definitions.js';
 
 export const NATIVE_INPUT_VISIBILITY_JS = 'document.visibilityState';
 
+export function unconfirmedInput(action: string): CliError {
+  return new CliError('command_result_unknown', `The browser did not confirm the ${action}.`,
+    'Inspect the page before retrying. If this persists, update Browser Bridge and restart the daemon.');
+}
+
 export class NativeInputVisibilityError extends CommandExecutionError {
   constructor() {
     super('Native input requires a visible browser page; input was not dispatched.',
@@ -348,8 +353,13 @@ export abstract class BasePage implements IPage {
 
     // JS fallback: el.click() dispatches straight on __resolved, bypassing the
     // occluding overlay (also covers older backends / zero-rect targets).
-    await evaluateOnce(this, clickResolvedJs({ skipScroll: nativeScrolled }));
+    await this.clickResolvedElement(nativeScrolled);
     return { ...resolved, click_method: 'js', ...meta };
+  }
+
+  protected async clickResolvedElement(skipScroll: boolean): Promise<void> {
+    const receipt = await evaluateOnce(this, clickResolvedJs({ skipScroll })) as { status?: string } | null;
+    if (receipt?.status !== 'clicked') throw unconfirmedInput('DOM click');
   }
 
   protected async assertNativeInputVisible(): Promise<void> {
@@ -955,7 +965,8 @@ export abstract class BasePage implements IPage {
   async pressKey(key: string): Promise<void> {
     const parsed = parseKeyChord(key);
     if (!await this.tryNativeKeyPress(parsed.key, parsed.modifiers)) {
-      await evaluateOnce(this, pressKeyJs(parsed.key, parsed.modifiers));
+      const receipt = await evaluateOnce(this, pressKeyJs(parsed.key, parsed.modifiers));
+      if (receipt !== 'pressed') throw unconfirmedInput('DOM key press');
     }
   }
 

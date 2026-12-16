@@ -218,6 +218,11 @@ export function resolveTargetJs(ref: string, opts: ResolveOptions = {}): string 
   `;
 }
 
+export const CHECK_CLICK_TARGET_JS = `
+  if (el.isConnected === false) throw new Error('The click target left the document');
+  if (el.closest?.(':disabled, [aria-disabled="true"], [inert]')) throw new Error('The click target is disabled');
+`;
+
 /**
  * Generate JS that scrolls + measures `__resolved` without clicking.
  *
@@ -235,6 +240,7 @@ export function boundingRectResolvedJs(opts: { skipScroll?: boolean; forClick?: 
       if (${shouldScroll}) el.scrollIntoView({ behavior: 'instant', block: 'center' });
 
       const FOR_CLICK = ${forClick};
+      if (FOR_CLICK) { ${CHECK_CLICK_TARGET_JS} }
       // hover()/dblClick() want the plain element centre — the retarget + hit-test
       // below are click-only so those actions keep their original behaviour.
       if (!FOR_CLICK) {
@@ -366,6 +372,7 @@ export function clickResolvedJs(opts: { skipScroll?: boolean } = {}): string {
       const el = window.__resolved;
       if (!el) throw new Error('No resolved element');
       if (${shouldScroll}) el.scrollIntoView({ behavior: 'instant', block: 'center' });
+      ${CHECK_CLICK_TARGET_JS}
       el.click();
       return { status: 'clicked' };
     })()
