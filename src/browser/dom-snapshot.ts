@@ -20,7 +20,7 @@
  *  13. Incremental diff (mark new elements with *)
  *
  * Additional tools:
- *   - scrollToRefJs(ref) — scroll to a data-opencli-ref element
+ *   - scrollToRefJs(ref) — scroll to a referenced element
  *   - getFormStateJs()  — extract all form fields as structured JSON
  *
  * Compound sidecar:
@@ -31,7 +31,7 @@
  *   agents kept blowing turns on.
  */
 
-import { REF_FINGERPRINT_JS } from './ref-identity.js';
+import { REF_FINGERPRINT_JS, REF_INDEX_JS } from './ref-identity.js';
 import { resolveTargetJs, scrollResolvedJs } from './target-resolver.js';
 import { RENDERED_TEXT_JS } from './rendered-text.js';
 import { COMPOUND_INFO_JS } from './compound.js';
@@ -59,7 +59,7 @@ export interface DomSnapshotOptions {
   maxIframes?: number;
   /** Enable paint-order occlusion detection (default true) */
   paintOrderCheck?: boolean;
-  /** Annotate interactive elements with data-opencli-ref (default true) */
+  /** Annotate interactive elements with data-opencli-ref for legacy consumers (default false) */
   annotateRefs?: boolean;
   /** Report hidden interactive elements outside viewport (default true) */
   reportHidden?: boolean;
@@ -74,7 +74,7 @@ export interface DomSnapshotOptions {
 // ─── Utility JS Generators ───────────────────────────────────────────
 
 /**
- * Generate JS to scroll to an element identified by data-opencli-ref.
+ * Generate JS to scroll to an element by reference.
  * Completes the snapshot→action loop: snapshot identifies `[3]<button>`,
  * caller can then `scrollToRef('3')` to bring it into view.
  */
@@ -95,6 +95,9 @@ export function getFormStateJs(): string {
   return `
     (() => {
       ${RENDERED_TEXT_JS}
+      ${REF_INDEX_JS}
+      const identity = window.__opencli_ref_identity || {};
+      const refs = liveRefs(identity);
       const result = { forms: [], orphanFields: [] };
 
       // Collect all forms
@@ -126,7 +129,8 @@ export function getFormStateJs(): string {
         const type = (el.getAttribute('type') || (tag === 'textarea' ? 'textarea' : tag === 'select' ? 'select' : 'text')).toLowerCase();
         if (type === 'hidden' || type === 'submit' || type === 'button' || type === 'reset' || !isRendered(el)) return null;
         const name = el.name || el.id || null;
-        const ref = el.getAttribute('data-opencli-ref') || null;
+        const legacy = el.getAttribute('data-opencli-ref');
+        const ref = refs.get(el) ?? (legacy && !identity[legacy]?.element ? legacy : null);
         const label = findLabel(el);
         let value;
         if (tag === 'select') {
@@ -187,7 +191,7 @@ export function generateSnapshotJs(opts: DomSnapshotOptions = {}): string {
   const includeIframes = opts.includeIframes ?? true;
   const maxIframes = opts.maxIframes ?? 5;
   const paintOrderCheck = opts.paintOrderCheck ?? true;
-  const annotateRefs = opts.annotateRefs ?? true;
+  const annotateRefs = opts.annotateRefs ?? false;
   const reportHidden = opts.reportHidden ?? true;
   const filterAds = opts.filterAds ?? true;
   const markdownTables = opts.markdownTables ?? true;
@@ -651,10 +655,9 @@ export function generateSnapshotJs(opts: DomSnapshotOptions = {}): string {
   const refIdentity = {};
   function annotate(el) {
     interactiveIndex++;
-    if (!ANNOTATE_REFS) return;
     const ref = String(interactiveIndex);
-    el.setAttribute('data-opencli-ref', ref);
-    refIdentity[ref] = fingerprintOf(el);
+    if (ANNOTATE_REFS) el.setAttribute('data-opencli-ref', ref);
+    refIdentity[ref] = bindRef(el);
   }
   const compoundInfos = {};
   let iframeCount = 0;
@@ -921,7 +924,7 @@ export function generateSnapshotJs(opts: DomSnapshotOptions = {}): string {
   // Store hashes on window for next diff snapshot
   try { window.__opencli_prev_hashes = JSON.stringify(currentHashes); } catch {}
   // Store ref identity map for stale-ref detection by target resolver
-  if (ANNOTATE_REFS) { try { window.__opencli_ref_identity = refIdentity; } catch {} }
+  window.__opencli_ref_identity = refIdentity;
 
   return lines.join('\\n');
 })()

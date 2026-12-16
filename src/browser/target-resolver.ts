@@ -8,8 +8,8 @@
  *    browser parser decide what's valid. No frontend regex whitelist — the
  *    goal is that any selector accepted by `browser find --css` is accepted
  *    by the same selector on `get/click/type/select`.
- * 2. Ref path: cascading match levels (see below), using data-opencli-ref
- *    plus the fingerprint map populated by snapshot + find.
+ * 2. Ref path: cascading match levels (see below), using live nodes
+ *    and the fingerprint map populated by snapshot + find.
  * 3. CSS path: querySelectorAll + match-count policy (see ResolveOptions)
  * 4. Structured errors:
  *    - numeric: not_found / stale_ref
@@ -30,7 +30,7 @@
  *   3. REIDENTIFIED — original ref either missing from the DOM or fully
  *                     mismatched, but the fingerprint uniquely identifies
  *                     a single other live element via id / testId /
- *                     aria-label. Re-tag that element with the old ref and
+ *                     aria-label. Rebind that element to the old ref and
  *                     surface match_level so the caller knows we swapped.
  *
  * Only when all three fail do we emit `stale_ref`. Every success envelope
@@ -95,16 +95,20 @@ export function resolveTargetJs(ref: string, opts: ResolveOptions = {}): string 
       if (isNumeric) {
         ${REF_MATCH_JS}
         const fp = identity[ref];
-        let tagged = document.querySelectorAll('[data-opencli-ref="' + ref + '"]');
-        if (!tagged.length) tagged = document.querySelectorAll('[data-ref="' + ref + '"]');
-        if (tagged.length > 1) {
-          return {
-            ok: false, code: 'stale_ref', matches_n: tagged.length,
-            message: 'ref=' + ref + ' appears on multiple elements.',
-            hint: 'Re-run opencli browser state to refresh the page references.',
-          };
+        let el = liveElement(fp);
+        // A detached binding cannot be reclaimed by a matching page attribute.
+        if (!fp?.element) {
+          let tagged = document.querySelectorAll('[data-opencli-ref="' + ref + '"]');
+          if (!tagged.length) tagged = document.querySelectorAll('[data-ref="' + ref + '"]');
+          if (tagged.length > 1) {
+            return {
+              ok: false, code: 'stale_ref', matches_n: tagged.length,
+              message: 'ref=' + ref + ' appears on multiple elements.',
+              hint: 'Re-run opencli browser state to refresh the page references.',
+            };
+          }
+          el = tagged[0];
         }
-        const el = tagged[0];
         if (el) {
           // Older snapshots can carry a unique ref without a fingerprint.
           const level = fp ? classifyMatch(fp, fingerprintOf(el)) : 'exact';
@@ -134,16 +138,14 @@ export function resolveTargetJs(ref: string, opts: ResolveOptions = {}): string 
         }
         const recovered = reidentify();
         if (recovered) {
-          el?.removeAttribute('data-opencli-ref');
-          recovered.setAttribute('data-opencli-ref', ref);
-          identity[ref] = fingerprintOf(recovered);
+          identity[ref] = bindRef(recovered);
           window.__resolved = recovered;
           return { ok: true, matches_n: 1, match_level: 'reidentified' };
         }
         return {
           ok: false,
-          code: el ? 'stale_ref' : 'not_found',
-          message: el ? 'ref=' + ref + ' no longer identifies the original <' + fp.tag + '> element.'
+          code: fp ? 'stale_ref' : 'not_found',
+          message: fp ? 'ref=' + ref + ' no longer identifies the original <' + fp.tag + '> element.'
             : 'ref=' + ref + ' not found in DOM',
           hint: 'The page may have changed. Re-run opencli browser state to get a fresh snapshot.',
         };

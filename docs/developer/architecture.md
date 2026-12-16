@@ -58,11 +58,14 @@ Browser Bridge and direct CDP evaluate the same rendered-text helper for
 `browser get text --raw` explicitly requests DOM `textContent`, which may include
 sensitive data in scripts and hidden nodes. Rendered text can still contain
 personal information visible on the page. Default previews omit hidden field values
-and mask or omit passwords. A fresh annotated DOM snapshot replaces its previous
-references, and interactive tables follow the same walk as other controls.
-Snapshots, CSS find, semantic find and action resolution share a DOM fingerprint
-that stays independent of the preview. Copied annotations cannot identify a unique
-target. A new find allocates distinct references and a stale action asks for a refresh.
+and mask or omit passwords. Each fresh DOM snapshot replaces the page's reference
+table. Snapshot and find bind numbers to weak element references and fingerprints
+without adding attributes to page controls. Forms, scroll, semantic waits and
+screenshot labels use the same bindings. Only the temporary screenshot overlay
+writes labels. Older DOM annotations must be unique and cannot reclaim a detached
+binding. Actions can recover a unique matching replacement by ID, test ID or
+accessible label. Otherwise they report a stale reference. Interactive tables
+follow the same walk as other controls.
 
 ### Pipeline Engine
 

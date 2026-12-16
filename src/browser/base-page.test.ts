@@ -150,7 +150,6 @@ describe('BasePage annotatedScreenshot', () => {
 
     expect(page.scripts[0]).toContain('const VIEWPORT_EXPAND = 0');
     expect(page.scripts[2]).toContain('__opencli_visual_ref_overlay');
-    expect(page.scripts[2]).toContain('[data-opencli-ref]');
     expect(page.scripts[3]).toContain('__opencli_visual_ref_overlay');
     expect(page.screenshotCalls).toEqual([{ path: '/tmp/opencli.png', annotate: false }]);
   });
