@@ -27,7 +27,9 @@ export async function verifyClis(opts: VerifyOptions): Promise<VerifyReport> {
   const report = validateClisWithTarget(opts.target);
   let smoke: VerifyReport['smoke'] = null;
   if (opts.smoke) {
-    smoke = await runSmokeTests(opts.builtinClis);
+    smoke = report.ok
+      ? await runSmokeTests(opts.builtinClis)
+      : { requested: true, executed: false, ok: false, summary: 'Skipped because adapter validation failed.' };
   }
   return { ok: report.ok && (smoke?.ok ?? true), validation: report, smoke };
 }
