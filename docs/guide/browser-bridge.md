@@ -158,3 +158,34 @@ also stop the action. Select the intended tab and restore/uncover its window,
 then retry. OpenCLI does not automatically focus the window or replay a blocked
 native action through synthetic DOM events. Visibility is a precondition, not a
 verification that the application completed the requested action.
+
+## External browser backends (experimental)
+
+To use a browser SDK instead of the extension, explicitly select a trusted provider.
+The module runs with your user privileges, including when you run `doctor`.
+Only use an absolute path you control. Unset `OPENCLI_BACKEND_MODULE` to restore
+normal routing. Do not combine it with `OPENCLI_CDP_ENDPOINT`.
+
+```sh
+export OPENCLI_BACKEND_MODULE=/absolute/path/to/provider.mjs
+opencli doctor
+opencli browser --session demo open https://example.org/
+opencli browser --session demo close
+```
+
+The module must default-export a class with asynchronous prototype methods
+`connect(options)` and `close()`. Import the types `IBrowserFactory` and `IPage`
+from `@jackwener/opencli/browser/backend`. Pin the OpenCLI version while this API
+is experimental. No discovery or installation step runs. Doctor checks the
+module contract only and does not open a browser.
+
+- Each command creates a factory. `connect` returns a page for the requested
+  `surface` and `session`. Reject unsupported options such as explicit profile
+  selection before opening a page.
+- `close()` disconnects the client even after a failed connection. Preserve
+  named sessions across processes. Expose the session name on the page and
+  implement `page.closeWindow()` to release it on explicit close or ephemeral
+  adapter cleanup. Never close unrelated user tabs.
+- Only ephemeral adapter sessions are supported. Use `--site-session ephemeral`
+  where applicable. Tab binding, daemon session listing and native Chrome
+  commands require the extension. Unsupported routes fail without fallback.

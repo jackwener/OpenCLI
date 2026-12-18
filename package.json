@@ -22,6 +22,7 @@
     "./utils": "./dist/src/utils.js",
     "./logger": "./dist/src/logger.js",
     "./browser/cdp": "./dist/src/browser/cdp.js",
+    "./browser/backend": "./dist/src/browser/backend.js",
     "./browser/page": "./dist/src/browser/page.js",
     "./browser/utils": "./dist/src/browser/utils.js",
     "./download": "./dist/src/download/index.js",
