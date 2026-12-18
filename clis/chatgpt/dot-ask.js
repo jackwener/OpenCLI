@@ -53,7 +53,7 @@ export const dotAskCommand = cli({
         const thread = await openChatGPTDot(page, 'chatgpt dot-ask');
         const baseline = await readDotTranscript(page, { textOnly: true });
         const baselineIds = new Set(baseline.map((message) => message.Id));
-        const sent = await sendDotMessage(page, prompt);
+        const sent = await sendDotMessage(page, prompt, baselineIds);
         if (!sent) {
             throw new CommandExecutionError(
                 'Failed to send message to your ChatGPT dot',

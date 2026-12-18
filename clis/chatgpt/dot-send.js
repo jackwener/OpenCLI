@@ -4,7 +4,7 @@ import {
     CHATGPT_DOMAIN,
     requireNonEmptyPrompt,
 } from './utils.js';
-import { CHATGPT_DOTS_URL, openChatGPTDot, sendDotMessage } from './dot-helpers.js';
+import { CHATGPT_DOTS_URL, openChatGPTDot, readDotTranscript, sendDotMessage } from './dot-helpers.js';
 
 export const dotSendCommand = cli({
     site: 'chatgpt',
@@ -19,18 +19,19 @@ export const dotSendCommand = cli({
     args: [
         { name: 'prompt', positional: true, required: true, help: 'Message to send' },
     ],
-    columns: ['Status', 'Dot', 'InjectedText'],
+    columns: ['Status', 'Dot', 'Url', 'InjectedText'],
     example: 'opencli chatgpt dot-send "What needs my decision today?"',
     func: async (page, kwargs) => {
         const prompt = requireNonEmptyPrompt(kwargs.prompt, 'chatgpt dot-send');
         const thread = await openChatGPTDot(page, 'chatgpt dot-send');
-        const sent = await sendDotMessage(page, prompt);
+        const baselineIds = new Set((await readDotTranscript(page, { textOnly: true })).map((message) => message.Id));
+        const sent = await sendDotMessage(page, prompt, baselineIds);
         if (!sent) {
             throw new CommandExecutionError(
                 'Failed to send message to your ChatGPT dot',
                 `Open ${CHATGPT_DOTS_URL} and verify the composer is ready.`,
             );
         }
-        return [{ Status: 'Success', Dot: thread.dotName, InjectedText: prompt }];
+        return [{ Status: 'Success', Dot: thread.dotName, Url: thread.url, InjectedText: prompt }];
     },
 });

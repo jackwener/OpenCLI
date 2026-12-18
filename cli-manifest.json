@@ -5736,6 +5736,7 @@
     "columns": [
       "Status",
       "Dot",
+      "Url",
       "InjectedText"
     ],
     "type": "js",

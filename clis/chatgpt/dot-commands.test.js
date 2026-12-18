@@ -110,11 +110,17 @@ function makeDotPage({ url = THREAD_URL, html = `${threadHtml()}${COMPOSER}`, re
 const composerOf = (page) => page.dom.window.document.querySelector('[contenteditable="true"][role="textbox"]');
 const sendButtonOf = (page) => page.dom.window.document.getElementById('send');
 
-/** Stand in for the editor: typing fills the composer and enables "Send"; sending clears it. */
-function emulateDotComposer(page, { onSend } = {}) {
+/**
+ * Stand in for the editor: typing fills the composer and enables "Send"; a
+ * click clears the composer and, unless `post` is false, adds the message as
+ * the user's new row (id `sent-row`) before `onSend` runs.
+ */
+function emulateDotComposer(page, { onSend, post = true } = {}) {
     const { document } = page.dom.window;
+    let draft = '';
     document.execCommand = (command, showUi, value) => {
         if (command !== 'insertText') return false;
+        draft = value;
         const paragraph = document.createElement('p');
         paragraph.textContent = value;
         composerOf(page).replaceChildren(paragraph);
@@ -128,6 +134,7 @@ function emulateDotComposer(page, { onSend } = {}) {
         const send = sendButtonOf(page);
         send.disabled = true;
         send.setAttribute('aria-disabled', 'true');
+        if (post) appendRow(page, userRow('sent-row', '2026-12-16T03:35:09.000000Z', draft.replace(/&/g, '&amp;').replace(/</g, '&lt;')));
         if (onSend) onSend();
     });
 }
@@ -255,7 +262,7 @@ describe('chatgpt dot-send', () => {
         const clickSpy = vi.spyOn(sendButtonOf(page), 'click');
 
         await expect(dotSendCommand.func(page, { prompt: 'What needs my decision today?' }))
-            .resolves.toEqual([{ Status: 'Success', Dot: 'SOTA', InjectedText: 'What needs my decision today?' }]);
+            .resolves.toEqual([{ Status: 'Success', Dot: 'SOTA', Url: THREAD_URL, InjectedText: 'What needs my decision today?' }]);
 
         expect(clickSpy).toHaveBeenCalledTimes(1);
         expect(composerOf(page).textContent).toBe('');
@@ -289,6 +296,26 @@ describe('chatgpt dot-send', () => {
         expect(clickSpy).not.toHaveBeenCalled();
     });
 
+    it('does not report success when the composer cleared but the message never appears in the thread', async () => {
+        const page = makeDotPage();
+        emulateDotComposer(page, { post: false });
+        const clickSpy = vi.spyOn(sendButtonOf(page), 'click');
+
+        await expect(dotSendCommand.func(page, { prompt: 'hello' }))
+            .rejects.toMatchObject({ code: 'COMMAND_EXEC', hint: expect.stringContaining('dot-read') });
+        // The click is never repeated: the outcome is unknown, not "not sent".
+        expect(clickSpy).toHaveBeenCalledTimes(1);
+    });
+
+    it('does not mistake an earlier message with the same text for the new one', async () => {
+        const page = makeDotPage();
+        emulateDotComposer(page, { post: false });
+        // The thread already holds "hello" from an earlier exchange.
+        appendRow(page, userRow('older-hello', '2026-12-15T13:00:00.000000Z', 'hello'));
+
+        await expect(dotSendCommand.func(page, { prompt: 'hello' })).rejects.toMatchObject({ code: 'COMMAND_EXEC' });
+    });
+
     it('refuses an empty message', async () => {
         await expect(dotSendCommand.func(makeDotPage(), { prompt: '   ' })).rejects.toMatchObject({ code: 'ARGUMENT' });
     });
@@ -301,13 +328,12 @@ describe('chatgpt dot-ask', () => {
         let ticks = 0;
         page.onSleep = () => {
             ticks += 1;
-            if (ticks === 1) appendRow(page, userRow('m5', '2026-12-16T03:35:09.922629Z', 'status?'));
             if (ticks === 2) appendRow(page, dotRow('m6', '2026-12-16T03:35:13.894105Z', '<p>Still <em>all</em> clear</p>'));
         };
 
         await expect(dotAskCommand.func(page, { prompt: 'status?', stable: 4 }))
             .resolves.toEqual([{ Dot: 'SOTA', Url: THREAD_URL, Response: 'Still all clear' }]);
-        // One wait to submit, one to see the composer clear, one to register the transcript,
+        // One wait to see the composer clear, one to see the message posted, one to register the transcript,
         // then two more for the transcript to count as unchanged for 4 seconds.
         expect(ticks).toBe(6);
     });
@@ -334,7 +360,6 @@ describe('chatgpt dot-ask', () => {
         let ticks = 0;
         page.onSleep = () => {
             ticks += 1;
-            if (ticks === 1) appendRow(page, userRow('m5', '2026-12-16T03:35:09.000000Z', 'status?'));
             if (ticks === 2) appendRow(page, dotRow('m6', '2026-12-16T03:35:13.000000Z', '<p>Part <strong>one</strong></p>'));
             if (ticks === 4) appendRow(page, dotRow('m7', '2026-12-16T03:35:20.000000Z', '<p>Part two</p>'));
         };
@@ -349,7 +374,6 @@ describe('chatgpt dot-ask', () => {
         let ticks = 0;
         page.onSleep = () => {
             ticks += 1;
-            if (ticks === 1) appendRow(page, userRow('m5', '2026-12-16T03:35:09.000000Z', 'status?'));
             if (ticks === 2) {
                 appendRow(page, dotRow('m6', '2026-12-16T03:35:13.000000Z', '<p>Part one</p>'));
                 setTyping(page, true);

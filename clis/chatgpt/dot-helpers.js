@@ -35,6 +35,8 @@ const SEND_LABEL_SOURCE = '^(?:send(?: (?:message|prompt))?|发送(?:消息|提�
 const DOT_THREAD_LOAD_SECONDS = 30;
 // Messages can render a moment after the composer; a brand-new dot has none.
 const DOT_ROWS_LOAD_SECONDS = 10;
+// How long a submitted message may take to appear as a new row of the user's.
+const DOT_POST_SECONDS = 10;
 
 const TEXT_HELPERS_JS = `
     const normalizeDotText = (value) => String(value || '')
@@ -347,16 +349,40 @@ async function confirmDotComposerCleared(page, text) {
 }
 
 /**
- * Type `text` into the dot composer and submit it once.
- * Returns true when ChatGPT accepted the message and cleared the composer.
+ * True once `text` shows up as a new row of the user's own. Rows that were
+ * already in the thread (`baselineIds`) do not count, so resending the same
+ * words is still confirmed by the new row.
  */
-export async function sendDotMessage(page, text) {
+async function confirmDotMessagePosted(page, baselineIds, text) {
+    const expected = cleanPromptText(text);
+    const startTime = Date.now();
+    do {
+        const posted = (await getDotMessages(page, { textOnly: true }))
+            .some((message) => message.Role === 'User' && !baselineIds.has(message.Id) && cleanPromptText(message.Text) === expected);
+        if (posted) return true;
+        await page.sleep(0.5);
+    } while (Date.now() - startTime < DOT_POST_SECONDS * 1000);
+    return false;
+}
+
+/**
+ * Type `text` into the dot composer and submit it once.
+ * Returns true when the message has appeared as a new row in the thread.
+ * `baselineIds` holds the message IDs that were in the thread before sending.
+ */
+export async function sendDotMessage(page, text, baselineIds) {
     if (typeof text !== 'string' || !text.trim()) throw new ArgumentError('A non-empty dot message is required');
     if (!await fillDotComposer(page, text)) return false;
     if (!await submitDotComposer(page, text)) return false;
     if (!await confirmDotComposerCleared(page, text)) {
         throw new CommandExecutionError(
             'ChatGPT dot composer still holds the message after submitting',
+            'The message was not sent. Open https://chatgpt.com/dots to check the composer, then send again.',
+        );
+    }
+    if (!await confirmDotMessagePosted(page, baselineIds, text)) {
+        throw new CommandExecutionError(
+            'ChatGPT cleared the composer but the message did not appear in the dot thread',
             'Run "opencli chatgpt dot-read" to see whether your dot received it before sending again.',
         );
     }
