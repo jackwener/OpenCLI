@@ -1,3 +1,4 @@
+import { loadBrowserBackend, type BrowserBackend } from './browser/backend.js';
 import { BrowserBridge, CDPBridge } from './browser/index.js';
 import type { IPage } from './types.js';
 import { TimeoutError } from './errors.js';
@@ -12,6 +13,11 @@ export { DEFAULT_BROWSER_COMMAND_TIMEOUT, DEFAULT_BROWSER_CONNECT_TIMEOUT };
 export function getBrowserFactory(): new () => IBrowserFactory {
   if (process.env.OPENCLI_CDP_ENDPOINT) return CDPBridge;
   return BrowserBridge;
+}
+
+export async function resolveBrowserFactory(): Promise<BrowserBackend> {
+  const file = process.env.OPENCLI_BACKEND_MODULE;
+  return file ? loadBrowserBackend(file) : getBrowserFactory();
 }
 
 export type BrowserWindowMode = 'foreground' | 'background';

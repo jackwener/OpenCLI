@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { Command, InvalidArgumentError } from 'commander';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
@@ -21,7 +22,8 @@ import { getAttributesResolvedJs, getTextResolvedJs, getValueResolvedJs, isAutoc
 import { CliError, EXIT_CODES, getErrorMessage } from '../errors.js';
 import { installCommanderNamespaceStructuredHelp } from '../help.js';
 import { log } from '../logger.js';
-import type { BrowserWindowMode } from '../runtime.js';
+import { requireBrowserBridge } from '../browser/backend.js';
+import type { BrowserWindowMode, IBrowserFactory } from '../runtime.js';
 import type { BrowserDownloadWaitResult, IPage, ScreenshotOptions } from '../types.js';
 
 
@@ -363,7 +365,9 @@ async function resolveBrowserTargetInSession(
 }
 
 function getBrowserScope(session: string, contextId?: string): string {
-  return contextId ? `${contextId}:${session}` : session;
+  const scope = contextId ? `${contextId}:${session}` : session;
+  const backend = process.env.OPENCLI_BACKEND_MODULE;
+  return backend ? `external-${createHash('sha256').update(JSON.stringify([backend, scope])).digest('hex')}` : scope;
 }
 
 async function resolveStoredBrowserTarget(page: import('../types.js').IPage, scope: string): Promise<string | undefined> {
@@ -374,13 +378,12 @@ async function resolveStoredBrowserTarget(page: import('../types.js').IPage, sco
 
 /** Create a browser page for browser commands. Uses a named browser session for continuity. */
 async function getBrowserPage(
+  bridge: IBrowserFactory,
   session: string,
   targetPage?: string,
   profileSelection?: ProfileSelection,
   opts: { windowMode?: BrowserWindowMode; skipStoredTarget?: boolean } = {},
 ): Promise<import('../types.js').IPage> {
-  const { BrowserBridge } = await import('../browser/index.js');
-  const bridge = new BrowserBridge();
   // Internal GC timeout for browser sessions. Not the per-command runtime timeout.
   const envTimeout = process.env.OPENCLI_BROWSER_IDLE_TIMEOUT;
   const idleTimeout = envTimeout ? parseInt(envTimeout, 10) : undefined;
@@ -660,7 +663,7 @@ export function registerBrowserCommands(program: Command): Command {
   /** Wrap browser actions with error handling and optional --json output */
   function browserAction<Args extends unknown[]>(fn: (page: Awaited<ReturnType<typeof getBrowserPage>>, ...args: Args) => Promise<unknown>) {
     return browserLifecycle(async (...args: Args) => {
-      let page: Awaited<ReturnType<typeof getBrowserPage>> | null = null;
+      let bridge: IBrowserFactory | undefined;
       try {
         const command = args.at(-1) instanceof Command ? args.at(-1) as Command : undefined;
         const fresh = command?.getOptionValue('fresh') === true;
@@ -671,11 +674,17 @@ export function registerBrowserCommands(program: Command): Command {
         const session = getBrowserSession(command);
         const profileSelection = getBrowserProfileSelection(command);
         const windowMode = getBrowserWindowMode(command, 'foreground');
-        page = await getBrowserPage(session, targetPage, profileSelection, { windowMode, skipStoredTarget: fresh });
+        const { resolveBrowserFactory } = await import('../runtime.js');
+        const Factory = await resolveBrowserFactory();
+        bridge = new Factory();
+        const page = await getBrowserPage(bridge, session, targetPage, profileSelection, { windowMode, skipStoredTarget: fresh });
         await fn(page, ...args);
       } catch (err) {
         if (isJavaScriptDialogMessage(getErrorMessage(err))) emitJavaScriptDialogError(getErrorMessage(err));
         else emitFailure(err);
+      } finally {
+        // Disconnect this client without releasing the named session.
+        await bridge?.close().catch(() => {});
       }
     });
   }
@@ -692,6 +701,7 @@ export function registerBrowserCommands(program: Command): Command {
         const session = getBrowserSession(command);
         const profileSelection = getBrowserProfileSelection(command);
         const contextId = profileSelection?.contextId;
+        requireBrowserBridge('Tab binding');
         const { BrowserBridge } = await import('../browser/index.js');
         const bridge = new BrowserBridge();
         await bridge.connect({ timeout: DEFAULT_BROWSER_CONNECT_TIMEOUT, session, surface: 'browser', ...profileRouteParams(profileSelection) });
@@ -725,6 +735,7 @@ export function registerBrowserCommands(program: Command): Command {
     .option('--surface <surface>', 'Filter by surface: browser or adapter')
     .action(browserLifecycle(async (opts: { surface?: string }, command: Command) => {
       try {
+        requireBrowserBridge('Session listing');
         const rawSurface = opts.surface?.trim();
         if (rawSurface && rawSurface !== 'browser' && rawSurface !== 'adapter') {
           emitFailure({
@@ -1045,6 +1056,7 @@ export function registerBrowserCommands(program: Command): Command {
     try {
       const command = args.at(-1) as Command;
       const method = args[0] as string | undefined;
+      requireBrowserBridge('Native Chrome commands');
       const chromeArgs = mode === 'chrome-call' ? JSON.parse(args[1]) : [];
       if (!Array.isArray(chromeArgs)) throw Object.assign(new Error('Chrome arguments must be a JSON array.'), { code: 'invalid_args' });
       const result = await sendCommand(mode, {
