@@ -2127,6 +2127,129 @@
     "sourceFile": "autohome/score.js"
   },
   {
+    "site": "baidu",
+    "name": "search",
+    "description": "百度网页搜索（时间范围为检索条件，不保证原文发布时间）",
+    "access": "read",
+    "domain": "www.baidu.com",
+    "strategy": "public",
+    "browser": true,
+    "args": [
+      {
+        "name": "query",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "关键词"
+      },
+      {
+        "name": "limit",
+        "type": "int",
+        "default": 10,
+        "required": false,
+        "help": "最多返回条数，1–50"
+      },
+      {
+        "name": "page",
+        "type": "int",
+        "default": 1,
+        "required": false,
+        "help": "起始页，1–100"
+      },
+      {
+        "name": "time",
+        "type": "str",
+        "default": "all",
+        "required": false,
+        "help": "相对时间范围",
+        "choices": [
+          "all",
+          "day",
+          "week",
+          "month",
+          "year"
+        ]
+      },
+      {
+        "name": "start-date",
+        "type": "str",
+        "required": false,
+        "valueRequired": true,
+        "help": "开始日期 YYYY-MM-DD（北京时间）"
+      },
+      {
+        "name": "end-date",
+        "type": "str",
+        "required": false,
+        "valueRequired": true,
+        "help": "结束日期 YYYY-MM-DD（含当天）"
+      },
+      {
+        "name": "site",
+        "type": "str",
+        "required": false,
+        "valueRequired": true,
+        "help": "限定域名，例如 gov.cn"
+      },
+      {
+        "name": "filetype",
+        "type": "str",
+        "default": "all",
+        "required": false,
+        "help": "文件类型",
+        "choices": [
+          "all",
+          "pdf",
+          "doc",
+          "xls",
+          "ppt",
+          "rtf",
+          "txt"
+        ]
+      },
+      {
+        "name": "exact",
+        "type": "bool",
+        "default": false,
+        "required": false,
+        "help": "精确匹配"
+      },
+      {
+        "name": "intitle",
+        "type": "str",
+        "required": false,
+        "valueRequired": true,
+        "help": "标题包含"
+      },
+      {
+        "name": "inurl",
+        "type": "str",
+        "required": false,
+        "valueRequired": true,
+        "help": "网址包含"
+      },
+      {
+        "name": "exclude",
+        "type": "str",
+        "required": false,
+        "valueRequired": true,
+        "help": "排除词或短语"
+      }
+    ],
+    "columns": [
+      "rank",
+      "title",
+      "url",
+      "snippet",
+      "date",
+      "page"
+    ],
+    "type": "js",
+    "modulePath": "baidu/search.js",
+    "sourceFile": "baidu/search.js",
+    "navigateBefore": false
+  },
+  {
     "site": "baidu-scholar",
     "name": "search",
     "description": "百度学术搜索",
