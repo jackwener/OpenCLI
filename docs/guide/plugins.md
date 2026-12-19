@@ -220,6 +220,7 @@ On startup, if both `my-command.ts` and `my-command.js` exist, the `.js` version
 |------|------|-------------|
 | [opencli-plugin-albato](https://github.com/vecyang1/opencli-plugin-albato) | JS | Albato automation workflow management: scenario inspection, start/pause, failure diagnosis, and retry |
 | [opencli-plugin-amap](https://github.com/vecyang1/opencli-plugin-amap) | JS | AutoNavi / 高德地图 spot & route extraction, coordinate decoders (GCJ-02 & WGS-84), and SSR search |
+| [bitpont](https://github.com/bitpont/integrations/tree/main/opencli) | JS | Distinguish native assets from token contracts and compare decimals for the same symbol in [Bitpont’s Arc catalog](https://www.bitpont.com/bridge/networks/evm-5042/). Install with `opencli plugin install github:bitpont/integrations/bitpont`. |
 | [opencli-plugin-github-trending](https://github.com/ByteYue/opencli-plugin-github-trending) | TS | GitHub Trending repositories |
 | [opencli-plugin-goofish](https://github.com/vecyang1/opencli-plugin-goofish) | JS | Goofish / 闲鱼 buyer orders, favorites, IM chat, profile, item search, and fulfillment stats |
 | [opencli-plugin-hot-digest](https://github.com/ByteYue/opencli-plugin-hot-digest) | TS | Multi-platform trending aggregator (zhihu, weibo, bilibili, v2ex, stackoverflow, reddit, linux-do) |
