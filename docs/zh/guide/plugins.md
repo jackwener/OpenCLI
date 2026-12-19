@@ -188,6 +188,7 @@ cli({
 
 - [`opencli-plugin-albato`](https://github.com/vecyang1/opencli-plugin-albato)：Albato 自动化工作流管理：方案查看、启停控制、失败诊断与重试
 - [`opencli-plugin-amap`](https://github.com/vecyang1/opencli-plugin-amap)：高德地图收藏地点与路线导出、坐标转换 (GCJ-02/WGS-84) 与 SSR 搜索
+- [`bitpont`](https://github.com/bitpont/integrations/tree/main/opencli)：在 [Bitpont 的 Arc 跨链代币目录](https://www.bitpont.com/bridge/networks/evm-5042/)中区分同名原生资产与代币合约，核对合约地址和小数位数。使用 `opencli plugin install github:bitpont/integrations/bitpont` 安装。
 - `opencli-plugin-github-trending`：GitHub Trending 仓库
 - [`opencli-plugin-goofish`](https://github.com/vecyang1/opencli-plugin-goofish)：闲鱼买家订单、收藏夹、私信消息、个人资料、商品搜索与交易履约统计
 - `opencli-plugin-hot-digest`：多平台热点聚合（zhihu、weibo、bilibili、v2ex、stackoverflow、reddit、linux-do）
