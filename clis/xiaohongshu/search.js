@@ -380,7 +380,7 @@ function requireTrustedHarvestRow(row, index, webHost) {
 }
 // Runs on both domains. Revalidate after waits and between virtualized
 // frames, before changing filters or returning a batch.
-function matchesSearch(location, webHost, query) {
+export function matchesSearch(location, webHost, query) {
     if (location.origin !== 'https://' + webHost) return false;
     const ai = location.pathname === '/search_result_ai';
     if (!ai && location.pathname !== '/search_result') return false;
@@ -391,7 +391,7 @@ function matchesSearch(location, webHost, query) {
     try { return ai && decodeURIComponent(values[0]) === query; } catch { return false; }
 }
 
-function searchResult(payload) {
+export function searchResult(payload) {
     const result = unwrapEvaluateResult(payload);
     if (result?.status === 'changed') {
         throw new CliError('target_navigated', 'The active search page or query changed.', 'Check the current tab before retrying.');
@@ -1160,7 +1160,7 @@ export function buildScrollHarvestJs(webHost, targetCount, options = {}) {
     `;
 }
 
-async function collectSearchHarvest(page, query, limit, requestedFilters, siteConfig = XHS_SEARCH_SITE) {
+export async function waitForSearchContent(page, siteConfig = XHS_SEARCH_SITE) {
     const { site, displayName, webHost, includeLoginModal } = siteConfig;
     const waitJs = includeLoginModal ? buildWaitForContentJs({ includeLoginModal: true }) : WAIT_FOR_CONTENT_JS;
     const waitResult = unwrapEvaluateResult(await page.evaluate(waitJs));
@@ -1176,6 +1176,11 @@ async function collectSearchHarvest(page, query, limit, requestedFilters, siteCo
     if (waitResult !== 'content') {
         throw new CommandExecutionError(`Unexpected ${displayName} search wait payload shape.`);
     }
+}
+
+async function collectSearchHarvest(page, query, limit, requestedFilters, siteConfig = XHS_SEARCH_SITE) {
+    const { displayName, webHost } = siteConfig;
+    await waitForSearchContent(page, siteConfig);
     if (requestedFilters.length > 0) {
         requireFilterApplication(await evaluateOnce(page, buildApplySearchFiltersJs(requestedFilters, webHost, query)), siteConfig);
     }
@@ -1216,7 +1221,7 @@ function requireSearchEntry(payload, stage, siteConfig = XHS_SEARCH_SITE) {
  * before anything is submitted) does this load the result URL directly, and
  * that landing is held to the same route, keyword, and wall checks.
  */
-async function openSearchResults(page, query, siteConfig = XHS_SEARCH_SITE) {
+export async function openSearchResults(page, query, siteConfig = XHS_SEARCH_SITE) {
     const { displayName, webHost, includeLoginModal } = siteConfig;
     const exploreUrl = webHost === XHS_SEARCH_SITE.webHost ? EXPLORE_URL : `https://${webHost}/explore`;
     const entryOpts = { includeLoginModal, webHost };
