@@ -2,6 +2,7 @@
 // Resources are POST /resource/<Name>Resource/{get,create}/ with a form-urlencoded body
 // and the X-CSRFToken + X-Pinterest-PWS-Handler headers; feeds paginate via `bookmark`.
 import { ArgumentError, AuthRequiredError, CommandExecutionError } from '@jackwener/opencli/errors';
+import { evaluateOnce } from '@jackwener/opencli/browser/utils';
 
 export const PINTEREST_DOMAIN = 'www.pinterest.com';
 export const PINTEREST_BASE = 'https://www.pinterest.com';
@@ -13,6 +14,8 @@ export const SECTION_PAGE_SIZE = 50;
 export const MAX_PIN_LIMIT = 1000;
 /** Runaway guard for one call: covers MAX_PIN_LIMIT even on feeds stuck at 25-row pages. */
 const MAX_FEED_PAGES = 60;
+/** Stop paging after this many consecutive pages yield zero new items. */
+const MAX_CONSECUTIVE_EMPTY_PAGES = 2;
 /** Columns shared by every command that lists pins via toPinRow. */
 export const PIN_ROW_COLUMNS = [
   'pinId', 'title', 'description', 'pinner', 'board', 'link', 'domain', 'createdAt',
@@ -173,7 +176,7 @@ export function parsePinIds(raw) {
  * One bad pin must not abort the rest, so failures become `status: 'failed'` rows — but if every
  * pin fails the first error is rethrown, so a rejected session still exits non-zero.
  */
-export async function runPinBatch(ids, action) {
+export async function runPinBatch(ids, action, failureDefaults = {}) {
   const rows = [];
   let firstError = null;
   for (const id of ids) {
@@ -181,7 +184,7 @@ export async function runPinBatch(ids, action) {
       rows.push({ pinId: id, ...(await action(id)), status: 'success', message: '' });
     } catch (err) {
       firstError = firstError || err;
-      rows.push({ pinId: id, status: 'failed', message: (err && err.message) || String(err) });
+      rows.push({ pinId: id, ...failureDefaults, status: 'failed', message: (err && err.message) || String(err) });
     }
   }
   if (firstError && rows.every((row) => row.status === 'failed')) throw firstError;
@@ -322,7 +325,18 @@ export function toPinRow(pin) {
 }
 
 /** In-page fetch for a resource action; values are JSON-encoded so input can't break out. */
-function resourceFetchScript(url, body) {
+function resourceFetchScript(url, { body = null, sourceUrl = null, options = null, stagedField = null }) {
+  const buildBodyJs = stagedField
+    ? `
+      const staged = window[${JSON.stringify(stagedField.stagingKey)}];
+      if (!Array.isArray(staged) || staged.length !== ${stagedField.expectedChunks}) {
+        return { __fetchError: 'Staged upload payload is incomplete' };
+      }
+      const payloadOptions = { ...${JSON.stringify(options)}, [${JSON.stringify(stagedField.optionKey)}]: staged.join('') };
+      const body = 'source_url=' + encodeURIComponent(${JSON.stringify(sourceUrl)}) + '&data=' + encodeURIComponent(JSON.stringify({ options: payloadOptions, context: {} }));
+    `
+    : `const body = ${JSON.stringify(body)};`;
+
   return `
     (async () => {
       // page.goto can resolve before Pinterest has set csrftoken, and posting without it is a
@@ -335,6 +349,7 @@ function resourceFetchScript(url, body) {
       }
       if (!csrf) return { __noCsrf: true };
       try {
+        ${buildBodyJs}
         const resp = await fetch(${JSON.stringify(url)}, {
           method: 'POST',
           credentials: 'include',
@@ -343,7 +358,7 @@ function resourceFetchScript(url, body) {
             'X-CSRFToken': csrf,
             'X-Pinterest-PWS-Handler': ${JSON.stringify(PWS_HANDLER)},
           },
-          body: ${JSON.stringify(body)},
+          body,
         });
         const text = await resp.text();
         if (!resp.ok) {
@@ -357,18 +372,23 @@ function resourceFetchScript(url, body) {
         try { return JSON.parse(text); } catch { return { __malformed: true }; }
       } catch (err) {
         return { __fetchError: (err && err.message) || String(err) };
-      }
+      }${stagedField ? ` finally { try { delete window[${JSON.stringify(stagedField.stagingKey)}]; } catch {} }` : ''}
     })()
   `;
 }
 
 /** POST a resource action ('get' | 'create' | 'update' | 'delete'); returns { data, results, bookmark }. */
-export async function pinterestResourceFetch(page, resource, options, sourceUrl, action = 'get') {
-  const data = JSON.stringify({ options, context: {} });
-  const body = `source_url=${encodeURIComponent(sourceUrl)}&data=${encodeURIComponent(data)}`;
+export async function pinterestResourceFetch(page, resource, options, sourceUrl, action = 'get', fetchOptions = {}) {
   const url = `/resource/${resource}/${action}/`;
+  const isWrite = fetchOptions.write ?? (WRITE_ACTIONS.has(action) || action !== 'get');
+  const script = fetchOptions.stagedField
+    ? resourceFetchScript(url, { sourceUrl, options, stagedField: fetchOptions.stagedField })
+    : resourceFetchScript(url, {
+      body: `source_url=${encodeURIComponent(sourceUrl)}&data=${encodeURIComponent(JSON.stringify({ options, context: {} }))}`,
+    });
 
-  const raw = unwrapEvaluateResult(await page.evaluate(resourceFetchScript(url, body)));
+  // Route mutations through evaluateOnce so transient disconnects never replay a write.
+  const raw = unwrapEvaluateResult(await (isWrite ? evaluateOnce(page, script) : page.evaluate(script)));
 
   if (raw?.__fetchError) {
     throw new CommandExecutionError(`Pinterest request failed: ${raw.__fetchError}`);
@@ -383,7 +403,7 @@ export async function pinterestResourceFetch(page, resource, options, sourceUrl,
     const status = raw.__httpError;
     // Reads work anonymously, so their 403 is a rejected request, not a login prompt;
     // writes genuinely need login, so treat their 403 as auth too.
-    if (status === 401 || (WRITE_ACTIONS.has(action) && status === 403)) {
+    if (status === 401 || (isWrite && status === 403)) {
       // Pinterest also answers 401 for writes it refuses on a logged-in session (e.g. editing the
       // link of a scraped pin), so pass its own message through instead of only saying "log in".
       throw new AuthRequiredError(
@@ -413,20 +433,20 @@ export async function pinterestResourceFetch(page, resource, options, sourceUrl,
 }
 
 /** POST a /create/ mutation; returns the created resource_response.data. */
-export async function pinterestResourceCreate(page, resource, options, sourceUrl) {
-  const { data } = await pinterestResourceFetch(page, resource, options, sourceUrl, 'create');
+export async function pinterestResourceCreate(page, resource, options, sourceUrl, fetchOptions = {}) {
+  const { data } = await pinterestResourceFetch(page, resource, options, sourceUrl, 'create', { ...fetchOptions, write: true });
   return data;
 }
 
 /** POST an /update/ mutation; returns the updated resource_response.data. */
-export async function pinterestResourceUpdate(page, resource, options, sourceUrl) {
-  const { data } = await pinterestResourceFetch(page, resource, options, sourceUrl, 'update');
+export async function pinterestResourceUpdate(page, resource, options, sourceUrl, fetchOptions = {}) {
+  const { data } = await pinterestResourceFetch(page, resource, options, sourceUrl, 'update', { ...fetchOptions, write: true });
   return data;
 }
 
 /** POST a /delete/ mutation; resolves once the request succeeds (data is usually null). */
-export async function pinterestResourceDelete(page, resource, options, sourceUrl) {
-  const { data } = await pinterestResourceFetch(page, resource, options, sourceUrl, 'delete');
+export async function pinterestResourceDelete(page, resource, options, sourceUrl, fetchOptions = {}) {
+  const { data } = await pinterestResourceFetch(page, resource, options, sourceUrl, 'delete', { ...fetchOptions, write: true });
   return data;
 }
 
@@ -547,17 +567,21 @@ export async function collectResults(
 ) {
   const rows = [];
   const seen = new Set();
+  const seenBookmarks = new Set();
   let bookmark = startBookmark || null;
+  if (bookmark) seenBookmarks.add(bookmark);
   let nextBookmark = '';
-  // Runaway guard only: --limit, the end sentinel and a repeated bookmark stop normal paging.
-  // Some feeds return fixed 25-row pages whatever page_size asks for, so the guard must not be
-  // derived from MAX_PAGE_SIZE or a large --limit would stop short without saying so.
+  let consecutiveEmptyPages = 0;
+  // Runaway guard only: --limit, the end sentinel, a repeated bookmark, or consecutive empty pages
+  // stop paging. Some feeds return fixed 25-row pages whatever page_size asks for, so the guard
+  // must not be derived from MAX_PAGE_SIZE or a large --limit would stop short without saying so.
   for (let pageIndex = 0; pageIndex < MAX_FEED_PAGES && rows.length < limit; pageIndex++) {
     const options = { ...baseOptions, page_size: Math.min(limit - rows.length, maxPageSize) };
     if (bookmark) options.bookmarks = [bookmark];
 
     const { results, bookmark: next } = await pinterestResourceFetch(page, resource, options, sourceUrl);
 
+    const beforeCount = rows.length;
     for (const item of results) {
       const row = mapItem(item);
       if (!row) continue;
@@ -568,12 +592,20 @@ export async function collectResults(
       if (!exposeCursor && rows.length >= limit) break;
     }
 
-    if (!next || next === bookmark || next === '-end-') {
+    if (!next || next === '-end-' || seenBookmarks.has(next)) {
       nextBookmark = '';
       break;
     }
+    seenBookmarks.add(next);
     bookmark = next;
     nextBookmark = next;
+
+    if (rows.length === beforeCount) {
+      consecutiveEmptyPages += 1;
+      if (consecutiveEmptyPages >= MAX_CONSECUTIVE_EMPTY_PAGES) break;
+    } else {
+      consecutiveEmptyPages = 0;
+    }
   }
 
   return exposeCursor ? rows.map((row) => ({ ...row, nextBookmark })) : rows;

@@ -19,7 +19,7 @@
 | `opencli pinterest save` | Save a pin to your profile or a board |
 | `opencli pinterest save-batch` | Save multiple pins to your profile or a board from a comma-separated pin list |
 | `opencli pinterest pin-create` | Create a pin from an image URL or a local image file onto a board |
-| `opencli pinterest pin-update` | Update a pin's title, description, alt text, or board |
+| `opencli pinterest pin-update` | Update a pin's title, description, link, alt text, or board |
 | `opencli pinterest pin-update-batch` | Update or move multiple pins from a comma-separated pin list |
 | `opencli pinterest pin-delete` | Delete one of your own pins |
 | `opencli pinterest pin-delete-batch` | Delete multiple of your own pins from a comma-separated pin list |

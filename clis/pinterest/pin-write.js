@@ -18,9 +18,11 @@ export function readPinUpdateInput(kwargs) {
   const fields = {};
   const title = optionalText(kwargs.title);
   const description = optionalText(kwargs.description);
+  const link = optionalText(kwargs.link);
   const altText = optionalText(kwargs['alt-text']);
   if (title !== undefined) fields.title = title;
   if (description !== undefined) fields.description = description;
+  if (link !== undefined) fields.link = link;
   if (altText !== undefined) fields.alt_text = altText;
 
   const boardRef = String(kwargs.board ?? '').trim();
@@ -31,7 +33,7 @@ export function readPinUpdateInput(kwargs) {
     if (section === undefined) {
       throw new ArgumentError(
         'nothing to update',
-        'Pass at least one of --title, --description, --alt-text, or --board',
+        'Pass at least one of --title, --description, --link, --alt-text, or --board',
       );
     }
   }

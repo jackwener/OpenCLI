@@ -28213,6 +28213,13 @@
         "required": true,
         "positional": true,
         "help": "<username>/<slug>, a board URL, or a numeric board id, e.g. janedoe/my-board"
+      },
+      {
+        "name": "limit",
+        "type": "int",
+        "default": 50,
+        "required": false,
+        "help": "Number of sections (max 250)"
       }
     ],
     "columns": [
@@ -28552,7 +28559,7 @@
   {
     "site": "pinterest",
     "name": "pin-update",
-    "description": "Update a pin's title, description, alt text, or board",
+    "description": "Update a pin's title, description, link, alt text, or board",
     "access": "write",
     "domain": "www.pinterest.com",
     "strategy": "cookie",
@@ -28576,6 +28583,12 @@
         "type": "string",
         "required": false,
         "help": "New pin description (pass \"\" to clear)"
+      },
+      {
+        "name": "link",
+        "type": "string",
+        "required": false,
+        "help": "New destination link (pass \"\" to clear)"
       },
       {
         "name": "alt-text",
@@ -28635,6 +28648,12 @@
         "type": "string",
         "required": false,
         "help": "New pin description (pass \"\" to clear)"
+      },
+      {
+        "name": "link",
+        "type": "string",
+        "required": false,
+        "help": "New destination link (pass \"\" to clear)"
       },
       {
         "name": "alt-text",

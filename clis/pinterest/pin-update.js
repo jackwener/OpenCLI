@@ -7,7 +7,7 @@ cli({
   site: 'pinterest',
   name: 'pin-update',
   access: 'write',
-  description: 'Update a pin\'s title, description, alt text, or board',
+  description: 'Update a pin\'s title, description, link, alt text, or board',
   domain: 'www.pinterest.com',
   strategy: Strategy.COOKIE,
   args: [
@@ -16,6 +16,8 @@ cli({
     // alone, so passing "" can clear it.
     { name: 'title', type: 'string', help: 'New pin title (pass "" to clear)' },
     { name: 'description', type: 'string', help: 'New pin description (pass "" to clear)' },
+    // Pinterest refuses link edits on scraped pins, so this only works on pins whose link you own.
+    { name: 'link', type: 'string', help: 'New destination link (pass "" to clear)' },
     { name: 'alt-text', type: 'string', help: 'New alt text (pass "" to clear)' },
     { name: 'board', type: 'string', default: '', help: 'Move the pin to this board: <username>/<slug>, board URL, or board id (lands on the board root unless --section is given)' },
     { name: 'section', type: 'string', help: 'With --board: board section id or slug to move the pin into ("" = board root)' },

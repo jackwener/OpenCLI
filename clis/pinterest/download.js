@@ -22,7 +22,18 @@ import {
 } from './utils.js';
 
 const DEFAULT_LIMIT = 25;
+const DEFAULT_TIMEOUT = 600;
 const DEFAULT_EXT = { image: '.jpg', video: '.mp4' };
+
+function parseHttpMediaUrl(raw) {
+  let parsed;
+  try {
+    parsed = new URL(String(raw ?? ''));
+  } catch {
+    return null;
+  }
+  return parsed.protocol === 'http:' || parsed.protocol === 'https:' ? parsed : null;
+}
 
 /** Fetch the full pin; only `detailed` carries mp4 renditions and every carousel slot. */
 async function fetchPinDetail(page, id) {
@@ -39,7 +50,11 @@ function toMediaItems(pin) {
   const id = String(pin.id);
   const media = collectPinMedia(pin);
   return media.map((item, i) => {
-    const ext = item.hls ? '.mp4' : (path.extname(new URL(item.url).pathname) || DEFAULT_EXT[item.kind]);
+    const parsed = parseHttpMediaUrl(item.url);
+    if (!parsed) {
+      throw new CommandExecutionError(`Pin ${id} returned an invalid or non-http(s) media URL`);
+    }
+    const ext = item.hls ? '.mp4' : (path.extname(parsed.pathname) || DEFAULT_EXT[item.kind]);
     // pinId / index ride along so each downloadMedia result can be mapped back to its pin.
     const mediaItem = {
       pinId: id,
@@ -53,8 +68,8 @@ function toMediaItems(pin) {
 }
 
 /** Download the items and map downloadMedia's per-file results back onto their pins. */
-async function downloadItems(items, output) {
-  const results = await downloadMedia(items, { output, timeout: 300000 });
+async function downloadItems(items, output, timeoutMs) {
+  const results = await downloadMedia(items, { output, timeout: timeoutMs });
   return items.map((item, i) => {
     const result = results[i] || { status: 'failed', size: 'no result' };
     const ok = result.status === 'success';
@@ -104,8 +119,15 @@ cli({
       throw new ArgumentError('--section requires --board', 'Sections belong to a board, so pass --board too');
     }
 
+    const timeoutMs = requireLimit(kwargs.timeout, { fallback: DEFAULT_TIMEOUT, name: 'timeout' }) * 1000;
+
+    // Probe yt-dlp lazily only when a pin actually requires HLS download.
     // Without yt-dlp, downloadMedia would save the playlist text itself as the "video".
-    const hasYtdlp = checkYtdlp();
+    let ytdlpAvailable = null;
+    const hasYtdlp = () => {
+      if (ytdlpAvailable === null) ytdlpAvailable = checkYtdlp();
+      return ytdlpAvailable;
+    };
     const HLS_HINT = 'Pinterest serves this video as an HLS playlist only; install yt-dlp to download it';
 
     if (hasPin) {
@@ -119,10 +141,10 @@ cli({
       if (items.length === 0) {
         throw new CommandExecutionError(`Pin ${id} has no downloadable media`);
       }
-      if (!hasYtdlp && items.some((item) => item.type === 'video-ytdlp')) {
+      if (items.some((item) => item.type === 'video-ytdlp') && !hasYtdlp()) {
         throw new CommandExecutionError(`Pin ${id} cannot be downloaded without yt-dlp`, HLS_HINT);
       }
-      const rows = await downloadItems(items, output);
+      const rows = await downloadItems(items, output, timeoutMs);
       const failed = rows.filter((row) => row.status !== 'success');
       // A single pin either downloads completely or the command fails, as before.
       if (failed.length > 0) {
@@ -189,17 +211,23 @@ cli({
           continue;
         }
       }
-      const pinItems = toMediaItems(pin);
+      let pinItems;
+      try {
+        pinItems = toMediaItems(pin);
+      } catch (err) {
+        skipped.push(failedRow(pinId, getErrorMessage(err)));
+        continue;
+      }
       if (pinItems.length === 0) {
         skipped.push(failedRow(pinId, 'pin has no downloadable media'));
-      } else if (!hasYtdlp && pinItems.some((item) => item.type === 'video-ytdlp')) {
+      } else if (pinItems.some((item) => item.type === 'video-ytdlp') && !hasYtdlp()) {
         skipped.push(failedRow(pinId, HLS_HINT));
       } else {
         items.push(...pinItems);
       }
     }
 
-    const rows = [...(items.length > 0 ? await downloadItems(items, output) : []), ...skipped];
+    const rows = [...(items.length > 0 ? await downloadItems(items, output, timeoutMs) : []), ...skipped];
 
     // Per-file failures are reported in the rows, but a run that saved nothing is a failure.
     if (!rows.some((row) => row.status === 'success')) {

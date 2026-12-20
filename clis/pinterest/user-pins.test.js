@@ -67,4 +67,30 @@ describe('pinterest user-pins', () => {
     await expect(cmd.func(createPageMock([]), { username: 'janedoe', bookmark: '-end-' })).rejects.toThrow(ArgumentError);
   });
 
+  it('stops after two consecutive empty pages instead of spinning and preserves nextBookmark', async () => {
+    const page = createPageMock([
+      feed([pin({ id: '1' })], 'bm1'),
+      feed([{ type: 'pin', id: 'ad1', is_promoted: true }], 'bm2'),
+      feed([], 'bm3'),
+      feed([pin({ id: '2' })], 'bm4'),
+    ]);
+    const rows = await cmd.func(page, { username: 'janedoe', limit: 10 });
+    expect(rows.map((r) => r.pinId)).toEqual(['1']);
+    expect(rows[0].nextBookmark).toBe('bm3');
+    expect(page.evaluate).toHaveBeenCalledTimes(3); // 1 real + 2 consecutive empty
+  });
+
+  it('stops on repeated bookmark cycles and clears nextBookmark', async () => {
+    const page = createPageMock([
+      feed([pin({ id: '1' })], 'bm1'),
+      feed([pin({ id: '2' })], 'bm2'),
+      feed([pin({ id: '3' })], 'bm1'),
+      feed([pin({ id: '4' })], 'bm3'),
+    ]);
+    const rows = await cmd.func(page, { username: 'janedoe', limit: 10 });
+    expect(rows.map((r) => r.pinId)).toEqual(['1', '2', '3']);
+    expect(rows[0].nextBookmark).toBe('');
+    expect(page.evaluate).toHaveBeenCalledTimes(3);
+  });
+
 });

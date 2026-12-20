@@ -3,6 +3,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { cli, Strategy } from '@jackwener/opencli/registry';
+import { evaluateOnce } from '@jackwener/opencli/browser/utils';
 import { ArgumentError, CommandExecutionError } from '@jackwener/opencli/errors';
 import { PINTEREST_BASE, movePinToSection, pinterestResourceCreate, resolveBoardId, resolveBoardTarget, resolveSection } from './utils.js';
 
@@ -10,6 +11,23 @@ const UPLOAD_EXTENSIONS = new Set(['.jpg', '.jpeg', '.png', '.webp', '.gif', '.b
 // The image travels base64-encoded inside the create request, so keep it well under what the
 // page can post in one form body.
 const MAX_UPLOAD_BYTES = 20 * 1024 * 1024;
+// Daemon HTTP commands are capped at 1 MB; stage base64 uploads in <= 192 KiB chunks when larger.
+const UPLOAD_CHUNK_CHARS = 192 * 1024;
+
+function buildStageUploadChunkScript(stagingKey, chunk) {
+  return `(() => {
+    const key = ${JSON.stringify(stagingKey)};
+    if (!Array.isArray(window[key])) {
+      Object.defineProperty(window, key, { value: [], writable: true, enumerable: false, configurable: true });
+    }
+    window[key].push(${JSON.stringify(chunk)});
+    return window[key].length;
+  })()`;
+}
+
+function buildCleanupUploadStageScript(stagingKey) {
+  return `(() => { try { delete window[${JSON.stringify(stagingKey)}]; } catch {} return true; })()`;
+}
 
 /**
  * Turn the image argument into the PinResource/create source options: a remote URL is scraped
@@ -88,13 +106,38 @@ cli({
     // Validate --section before creating, so a bad value fails before a pin exists.
     const sectionId = section ? (await resolveSection(page, boardId, section, boardPath)).sectionId : '';
 
-    const options = { board_id: boardId, ...source };
+    const { image_base64: imageBase64, ...restSource } = source;
+    const options = { board_id: boardId, ...restSource };
     if (title) options.title = title;
     if (description) options.description = description;
     if (link) options.link = link;
     if (altText) options.alt_text = altText;
 
-    const created = await pinterestResourceCreate(page, 'PinResource', options, boardPath);
+    let created;
+    if (imageBase64 !== undefined && imageBase64.length > UPLOAD_CHUNK_CHARS) {
+      const stagingKey = `__opencli_pinterest_upload_${Date.now().toString(36)}_${Math.random().toString(36).slice(2)}`;
+      const chunks = [];
+      for (let offset = 0; offset < imageBase64.length; offset += UPLOAD_CHUNK_CHARS) {
+        chunks.push(imageBase64.slice(offset, offset + UPLOAD_CHUNK_CHARS));
+      }
+      let stagedAny = false;
+      try {
+        for (const chunk of chunks) {
+          stagedAny = true;
+          await evaluateOnce(page, buildStageUploadChunkScript(stagingKey, chunk));
+        }
+        created = await pinterestResourceCreate(page, 'PinResource', options, boardPath, {
+          stagedField: { optionKey: 'image_base64', stagingKey, expectedChunks: chunks.length },
+        });
+      } finally {
+        if (stagedAny) {
+          await evaluateOnce(page, buildCleanupUploadStageScript(stagingKey)).catch(() => {});
+        }
+      }
+    } else {
+      if (imageBase64 !== undefined) options.image_base64 = imageBase64;
+      created = await pinterestResourceCreate(page, 'PinResource', options, boardPath);
+    }
     const newId = created && created.id;
     if (!newId) {
       throw new CommandExecutionError('Pin creation did not return a pin id');

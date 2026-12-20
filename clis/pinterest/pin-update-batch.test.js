@@ -32,12 +32,25 @@ describe('pinterest pin-update-batch', () => {
     expect(sentOptions(page, 3)).toEqual({ id: '222', board_id: '999', board_section_id: 'sec-1' });
   });
 
-  it('reports a failed pin as a row and carries on with the rest', async () => {
+  it('reports a failed pin as a row with all declared columns and carries on with the rest', async () => {
     const page = createPageMock([{ __httpError: 404, message: 'not found' }, updated('222')]);
     const rows = await cmd.func(page, { pins: '111,222', title: 'T' });
-    expect(rows[0]).toMatchObject({ pinId: '111', status: 'failed' });
-    expect(rows[0].message).toMatch(/not found/);
-    expect(rows[1]).toMatchObject({ pinId: '222', status: 'success', title: 'T' });
+    expect(rows[0]).toEqual({
+      pinId: '111',
+      title: '',
+      board: '',
+      url: '',
+      status: 'failed',
+      message: expect.stringMatching(/not found/),
+    });
+    expect(rows[1]).toEqual({
+      pinId: '222',
+      title: 'T',
+      board: 'Target Board',
+      url: 'https://www.pinterest.com/pin/222/',
+      status: 'success',
+      message: '',
+    });
   });
 
   it('rethrows the first error when every pin fails', async () => {

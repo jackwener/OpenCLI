@@ -17,6 +17,7 @@ cli({
     // alone, so passing "" can clear it.
     { name: 'title', type: 'string', help: 'New pin title (pass "" to clear)' },
     { name: 'description', type: 'string', help: 'New pin description (pass "" to clear)' },
+    { name: 'link', type: 'string', help: 'New destination link (pass "" to clear)' },
     { name: 'alt-text', type: 'string', help: 'New alt text (pass "" to clear)' },
     { name: 'board', type: 'string', default: '', help: 'Move the pins to this board: <username>/<slug>, board URL, or board id (lands on the board root unless --section is given)' },
     { name: 'section', type: 'string', help: 'With --board: board section id or slug to move the pins into ("" = board root)' },
@@ -36,6 +37,6 @@ cli({
         board: (updated.board && updated.board.name) || input.boardRef,
         url: `${PINTEREST_BASE}/pin/${updated.id}/`,
       };
-    });
+    }, { title: '', board: '', url: '' });
   },
 });

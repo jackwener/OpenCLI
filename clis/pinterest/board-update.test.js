@@ -1,4 +1,4 @@
-import { beforeAll, describe, expect, it } from 'vitest';
+import { beforeAll, describe, expect, it, vi } from 'vitest';
 import { getRegistry } from '@jackwener/opencli/registry';
 import { ArgumentError, AuthRequiredError, CommandExecutionError } from '@jackwener/opencli/errors';
 import { createPageMock } from '../test-utils.js';
@@ -89,10 +89,13 @@ describe('pinterest board-update', () => {
   });
 
   it('unarchives with a delete on the same endpoint and rejects both flags together', async () => {
-    const page = createPageMock([boardMeta('999'), { resource_response: { data: null } }]);
+    const evaluateOnce = vi.fn().mockResolvedValueOnce({ resource_response: { data: null } });
+    const page = createPageMock([boardMeta('999')], { evaluateOnce });
     const result = await cmd.func(page, { board: 'janedoe/my-board', unarchive: true });
     expect(result[0].archived).toBe(false);
-    expect(page.evaluate.mock.calls[1][0]).toContain('/resource/ApiResource/delete/');
+    expect(page.evaluate).toHaveBeenCalledTimes(1); // BoardResource/get read
+    expect(evaluateOnce).toHaveBeenCalledTimes(1); // ApiResource/delete write
+    expect(evaluateOnce.mock.calls[0][0]).toContain('/resource/ApiResource/delete/');
 
     await expect(cmd.func(createPageMock([]), { board: 'janedoe/my-board', archive: true, unarchive: true }))
       .rejects.toThrow(/cannot be combined/);
