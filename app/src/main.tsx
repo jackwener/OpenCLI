@@ -5,6 +5,7 @@ import { Toaster } from 'sonner';
 import '@/styles/globals.css';
 import { RootErrorBoundary } from '@/components/shared/error-boundary';
 import { Spinner } from '@/components/ui/spinner';
+import { useResolvedAppearanceMode } from '@/hooks/use-appearance';
 import { StatusProvider, useStatus } from '@/hooks/use-status';
 import { PopoverApp } from '@/features/popover/PopoverApp';
 import { STORAGE_KEYS } from '@/lib/storage';
@@ -65,14 +66,22 @@ function RootRouter({ kind, windowLabel }: { kind: WindowKind; windowLabel: stri
 
   // Signal Rust once the WebView React tree has painted so initial window reveal
   // never flashes black/unthemed frames on macOS 27 / WebKit 623 (#2030).
+  // When the window starts hidden (`visibilityState === 'hidden'`), WKWebView may
+  // suspend `requestAnimationFrame`, so also fire a short timer fallback.
   useEffect(() => {
+    let sent = false;
+    const notify = () => {
+      if (sent) return;
+      sent = true;
+      void tauri.frontendReady(windowLabel).catch(() => {});
+    };
     let raf2 = 0;
     const raf1 = window.requestAnimationFrame(() => {
-      raf2 = window.requestAnimationFrame(() => {
-        void tauri.frontendReady(windowLabel).catch(() => {});
-      });
+      raf2 = window.requestAnimationFrame(notify);
     });
+    const timer = window.setTimeout(notify, document.visibilityState === 'hidden' ? 50 : 250);
     return () => {
+      window.clearTimeout(timer);
       window.cancelAnimationFrame(raf1);
       if (raf2) window.cancelAnimationFrame(raf2);
     };
@@ -104,6 +113,7 @@ function RootRouter({ kind, windowLabel }: { kind: WindowKind; windowLabel: stri
 
 function AppShell() {
   const [{ label, kind }] = useState(resolveWindowKind);
+  const resolvedTheme = useResolvedAppearanceMode();
 
   useEffect(() => {
     const onError = (event: ErrorEvent) => {
@@ -128,6 +138,7 @@ function AppShell() {
       <StatusProvider>
         <RootRouter kind={kind} windowLabel={label} />
         <Toaster
+          theme={resolvedTheme}
           position="bottom-right"
           richColors
           closeButton

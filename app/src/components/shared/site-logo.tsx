@@ -6,6 +6,19 @@ import {
 } from '@/lib/site-icons';
 import { cn } from '@/lib/cn';
 
+/** Compute linearized WCAG relative luminance (0..1) of a 6-digit hex color to spot dark-on-dark icons. */
+function isDarkBrandHex(hex: string): boolean {
+  const clean = hex.replace(/^#/, '');
+  if (clean.length !== 6) return false;
+  const toLinear = (channel: number) =>
+    channel <= 0.03928 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
+  const r = toLinear(parseInt(clean.slice(0, 2), 16) / 255);
+  const g = toLinear(parseInt(clean.slice(2, 4), 16) / 255);
+  const b = toLinear(parseInt(clean.slice(4, 6), 16) / 255);
+  const luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  return luminance < 0.1;
+}
+
 export function SiteLogo({
   site,
   size = 'md',
@@ -21,16 +34,21 @@ export function SiteLogo({
   const asset = resolveSiteIconAsset(site);
 
   if (brand) {
+    const darkHex = isDarkBrandHex(brand.hex);
     return (
       <span
         className={cn(
           box,
-          'inline-flex shrink-0 items-center justify-center border border-border/70 bg-muted/70',
+          'inline-flex shrink-0 items-center justify-center border border-border/70 bg-muted/70 text-foreground',
           className,
         )}
         aria-hidden="true"
       >
-        <svg viewBox="0 0 24 24" className={imgSize} fill={`#${brand.hex}`}>
+        <svg
+          viewBox="0 0 24 24"
+          className={cn(imgSize, darkHex && 'dark:fill-current')}
+          fill={`#${brand.hex}`}
+        >
           <path d={brand.path} />
         </svg>
       </span>

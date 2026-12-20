@@ -1,7 +1,8 @@
-import { ArgumentError, AuthRequiredError, CommandExecutionError } from '@jackwener/opencli/errors';
+import { coverageArg, paginateTimeline, timelineEntries, timelineLimit } from './pagination.js';
+import { ArgumentError, AuthRequiredError } from '@jackwener/opencli/errors';
 import { cli, Strategy } from '@jackwener/opencli/registry';
-import { extractAuthorAvatar, extractMedia, extractCard, extractQuotedTweet, normalizeTwitterGraphqlPayload, resolveTwitterOperationMetadata, describeTwitterApiError } from './shared.js';
-import { TWITTER_BEARER_TOKEN, applyTopByEngagement } from './utils.js';
+import { extractAuthorAvatar, extractMedia, extractCard, extractQuotedTweet, resolveTwitterOperationMetadata } from './shared.js';
+import { TWITTER_BEARER_TOKEN } from './utils.js';
 
 // ── Public-search operator surface ─────────────────────────────────────
 //
@@ -41,7 +42,6 @@ const PRODUCT_TO_GRAPHQL_PRODUCT = Object.freeze({
     photos: 'Photos',
     videos: 'Videos',
 });
-const MAX_PAGINATION_PAGES = 100;
 
 const SEARCH_TIMELINE_OPERATION = {
     queryId: 'Yw6L66Pw54NHKuq4Dp7b4Q',
@@ -233,32 +233,7 @@ function tweetToRow(result, seen) {
 }
 
 function parseSearchTimeline(data, seen) {
-    const rows = [];
-    let nextCursor = null;
-    const instructions = data?.data?.search_by_raw_query?.search_timeline?.timeline?.instructions || [];
-    const visit = (value) => {
-        if (!value || typeof value !== 'object') return;
-        if (value.tweet_results?.result) {
-            const row = tweetToRow(value.tweet_results.result, seen);
-            if (row) rows.push(row);
-        }
-        if (
-            (value.entryType === 'TimelineTimelineCursor' || value.__typename === 'TimelineTimelineCursor')
-            && (value.cursorType === 'Bottom' || value.cursorType === 'ShowMore')
-            && value.value
-        ) {
-            nextCursor = value.value;
-        }
-        if (Array.isArray(value)) {
-            for (const item of value) visit(item);
-            return;
-        }
-        for (const child of Object.values(value)) {
-            if (child && typeof child === 'object') visit(child);
-        }
-    };
-    visit(instructions);
-    return { rows, nextCursor };
+    return timelineEntries(data?.data?.search_by_raw_query?.search_timeline?.timeline?.instructions, seen, tweetToRow);
 }
 
 cli({
@@ -277,6 +252,7 @@ cli({
         { name: 'has', type: 'string', choices: HAS_CHOICES, help: 'Restrict to tweets that have media|images|videos|links|replies. Maps to X\'s `filter:<has>` operator.' },
         { name: 'exclude', type: 'string', choices: EXCLUDE_CHOICES, help: 'Exclude tweets matching <type>: replies|retweets|media|links. Maps to X\'s `-filter:<x>` operator (retweets → -filter:nativeretweets).' },
         { name: 'limit', type: 'int', default: 15, help: 'Maximum number of tweets to return (default 15). Result count after server-side filtering.' },
+        coverageArg,
         { name: 'top-by-engagement', type: 'int', default: 0, help: 'When set to N>0, re-rank the results by weighted engagement (likes×1 + retweets×3 + replies×2 + bookmarks×5 + log10(views+1)×0.5) and return the top N. Default 0 keeps X\'s native ordering.' },
     ],
     columns: ['id', 'author', 'author_avatar', 'bio', 'text', 'created_at', 'likes', 'retweets', 'replies', 'views', 'url', 'has_media', 'media_urls', 'media_posters', 'media_durations', 'card', 'quoted_tweet', 'author_verified'],
@@ -285,9 +261,7 @@ cli({
         if (!finalQuery) {
             throw new ArgumentError('twitter search query is empty', 'Provide a non-empty <query>, or use at least one of --from / --has / --exclude.');
         }
-        if (!Number.isInteger(Number(kwargs.limit)) || Number(kwargs.limit) <= 0) {
-            throw new ArgumentError('twitter search --limit must be a positive integer', 'Example: opencli twitter search opencli --limit 15');
-        }
+        const limit = timelineLimit(kwargs.limit ?? 15);
         const cookies = await page.getCookies({ url: 'https://x.com' });
         const ct0 = cookies.find((c) => c.name === 'ct0')?.value || null;
         if (!ct0) throw new AuthRequiredError('x.com', 'Not logged into x.com (no ct0 cookie)');
@@ -301,39 +275,25 @@ cli({
             'Content-Type': 'application/json',
         });
         const product = resolveSearchProduct(kwargs);
-        const results = [];
-        const seen = new Set();
-        const seenCursors = new Set();
-        let cursor = null;
-        // Runaway guard only; --limit, empty pages, and cursor exhaustion control normal pagination.
-        for (let i = 0; i < MAX_PAGINATION_PAGES && results.length < kwargs.limit; i++) {
-            const fetchCount = Number(kwargs.limit) - results.length + 10;
-            const [requestUrl, requestPayload] = buildSearchTimelineRequest(operation, finalQuery, product, fetchCount, cursor);
-            const requestBody = JSON.stringify(requestPayload);
-            const data = normalizeTwitterGraphqlPayload(await page.evaluate(`async () => {
-        const options = {
-          method: 'POST',
-          headers: ${headers},
-          credentials: 'include',
-        };
-        options['body'] = ${JSON.stringify(requestBody)};
-        const r = await fetch(${JSON.stringify(requestUrl)}, {
-          ...options,
+        return paginateTimeline(kwargs, {
+            operation: 'SearchTimeline', limit, parse: parseSearchTimeline,
+            fetchPage: async (cursor, remaining) => {
+                const [requestUrl, requestPayload] = buildSearchTimelineRequest(operation, finalQuery, product, remaining + 10, cursor);
+                const requestBody = JSON.stringify(requestPayload);
+                return page.evaluate(`async () => {
+                    const options = {
+                      method: 'POST',
+                      headers: ${headers},
+                      credentials: 'include',
+                    };
+                    options['body'] = ${JSON.stringify(requestBody)};
+                    const r = await fetch(${JSON.stringify(requestUrl)}, {
+                      ...options,
+                    });
+                    return r.ok ? await r.json() : { error: r.status };
+                }`);
+            },
         });
-        return r.ok ? await r.json() : { error: r.status };
-      }`));
-            if (data?.error) {
-                if (results.length === 0) throw new CommandExecutionError(describeTwitterApiError('SearchTimeline', data.error));
-                break;
-            }
-            const { rows, nextCursor } = parseSearchTimeline(data, seen);
-            results.push(...rows);
-            if (rows.length === 0 || !nextCursor || nextCursor === cursor || seenCursors.has(nextCursor)) break;
-            seenCursors.add(nextCursor);
-            cursor = nextCursor;
-        }
-        const trimmed = results.slice(0, kwargs.limit);
-        return applyTopByEngagement(trimmed, kwargs['top-by-engagement']);
     }
 });
 

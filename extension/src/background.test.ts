@@ -196,7 +196,7 @@ function createChromeMock() {
       attach: vi.fn(),
       detach: vi.fn(),
       sendCommand: vi.fn(),
-      onDetach: { addListener: vi.fn() } as Listener<(source: { tabId?: number }) => void>,
+      onDetach: { addListener: vi.fn(), removeListener: vi.fn() } as Listener<(source: { tabId?: number }, reason: string) => void>,
       onEvent: { addListener: vi.fn() } as Listener<(source: any, method: string, params: any) => void>,
     },
     windows: {
@@ -517,6 +517,68 @@ describe('background tab isolation', () => {
     expect(waitForDownload).toHaveBeenCalledWith('receipt', 1234);
   });
 
+  describe('set-file-input without file URL access', () => {
+    const fileAccessFailure = {
+      ok: false,
+      errorCode: 'file_access_denied',
+      error: expect.stringMatching(/^Not allowed: /),
+      errorHint: expect.stringContaining('Allow access to file URLs'),
+    };
+
+    async function upload(fileAccess: (() => Promise<boolean>) | undefined, cdpError?: Error) {
+      const { chrome } = createChromeMock();
+      vi.stubGlobal('chrome', { ...chrome, ...(fileAccess ? { extension: { isAllowedFileSchemeAccess: fileAccess } } : {}) });
+      const setFileInputFiles = vi.fn(async () => { if (cdpError) throw cdpError; });
+      vi.doMock('./cdp', () => ({
+        registerListeners: vi.fn(),
+        registerFrameTracking: vi.fn(),
+        hasActiveNetworkCapture: vi.fn(() => false),
+        detach: vi.fn(async () => {}),
+        setFileInputFiles,
+      }));
+      const mod = await import('./background');
+      mod.__test__.setAutomationWindowId(adapterKey('douyin'), 1);
+      const result = await mod.__test__.handleCommand({
+        id: 'upload',
+        action: 'set-file-input',
+        files: ['/tmp/a.mp4'],
+        session: 'douyin',
+        surface: 'adapter',
+      });
+      return { result, setFileInputFiles };
+    }
+
+    it('preserves successful uploads even if file URL access is disabled', async () => {
+      const probe = vi.fn(async () => false);
+      const { result } = await upload(probe);
+      expect(result.ok).toBe(true);
+      expect(probe).not.toHaveBeenCalled();
+    });
+
+    it('explains a denied file operation when file access is off', async () => {
+      const { result, setFileInputFiles } = await upload(async () => false, new Error('{"code":-32000,"message":"Not allowed"}'));
+      expect(result).toMatchObject(fileAccessFailure);
+      expect(setFileInputFiles).toHaveBeenCalledTimes(1);
+    });
+
+    it('preserves a denial when the permission is unknown', async () => {
+      const denied = new Error('{"code":-32000,"message":"Not allowed"}');
+      expect((await upload(undefined, denied)).result.error).toBe(denied.message);
+    });
+
+    it('preserves a selector failure regardless of the permission', async () => {
+      const unrelated = new Error('No element found matching selector');
+      expect((await upload(async () => false, unrelated)).result.error).toBe(unrelated.message);
+    });
+
+    it('keeps the original CDP error when file access is on', async () => {
+      const { result, setFileInputFiles } = await upload(async () => true, new Error('{"code":-32000,"message":"Not allowed"}'));
+      expect(setFileInputFiles).toHaveBeenCalledWith(1, ['/tmp/a.mp4'], undefined, undefined);
+      expect(result).toMatchObject({ ok: false, error: '{"code":-32000,"message":"Not allowed"}' });
+      expect(result).not.toHaveProperty('errorHint');
+    });
+  });
+
   it('routes exec frameIndex through the same cross-origin frame ordering as handleFrames', async () => {
     const { chrome } = createChromeMock();
     vi.stubGlobal('chrome', chrome);
@@ -725,13 +787,36 @@ describe('background tab isolation', () => {
     expect(update).not.toHaveBeenCalledWith(70, expect.anything());
   });
 
-  it('marks the last interactive placeholder and recovers it after worker reload', async () => {
+  it('reuses the ungrouped adapter window after losing the session registry', async () => {
     const { chrome, tabs, groups } = createChromeMock();
-    tabs.push({ id: 70, windowId: 7, url: 'https://automation.example', active: true, status: 'complete', groupId: 400 });
-    groups.push({ id: 400, windowId: 7, title: 'OpenCLI Browser', color: 'orange', collapsed: false });
+    tabs.push({ id: 70, windowId: 7, url: 'https://adapter.example', active: true, status: 'complete', groupId: -1 });
     vi.stubGlobal('chrome', chrome);
     let mod = await import('./background');
     await mod.__test__.reconcileTargetLeaseRegistry();
+    mod.__test__.setSession(adapterKey('owned'), { windowId: 7, owned: true, preferredTabId: 70 });
+    await mod.__test__.handleCommand({ id: 'close', action: 'close-window', session: 'owned', surface: 'adapter' });
+
+    await chrome.storage.session.set({ opencli_target_lease_registry_v2: undefined });
+    vi.resetModules();
+    mod = await import('./background');
+    await mod.__test__.reconcileTargetLeaseRegistry();
+    expect(mod.__test__.getInteractiveContainer().windowId).toBeNull();
+    const tabId = await mod.__test__.resolveTabId(undefined, adapterKey('again'), 'https://target.example');
+    expect(tabId).toBe(70);
+    expect(tabs.find(tab => tab.id === 70)?.url).toBe('https://target.example');
+    expect(chrome.windows.create).not.toHaveBeenCalled();
+    expect(chrome.tabs.remove).not.toHaveBeenCalled();
+    expect(groups).toHaveLength(0);
+    expect((await chrome.storage.local.get('opencli_idle_automation_v1')).opencli_idle_automation_v1).toBeUndefined();
+  });
+
+  it('marks the last interactive placeholder and recovers it after worker reload', async () => {
+    const { chrome, tabs, groups } = createChromeMock();
+    tabs.push({ id: 70, windowId: 7, url: 'https://automation.example', active: true, status: 'complete', groupId: -1 });
+    vi.stubGlobal('chrome', chrome);
+    let mod = await import('./background');
+    await mod.__test__.reconcileTargetLeaseRegistry();
+    await mod.__test__.ensureOwnedContainerGroup('interactive', 7, [70]);
     mod.__test__.setSession(browserKey('owned'), { windowId: 7, owned: true, preferredTabId: 70 });
     await mod.__test__.handleCommand({ id: 'close', action: 'close-window', session: 'owned', surface: 'browser' });
     expect(tabs.find(tab => tab.id === 70)?.url).toMatch(/^chrome-extension:\/\/opencli\/idle.html#/);
@@ -936,41 +1021,19 @@ describe('background tab isolation', () => {
     expect(chrome.windows.create).not.toHaveBeenCalled();
   });
 
-  it('propagates untitled owned group scan errors before creating a replacement window', async () => {
-    const { chrome } = createChromeMock();
+  it('never enumerates unrelated groups to infer ownership from an active tab', async () => {
+    const { chrome, tabs, groups } = createChromeMock();
     vi.stubGlobal('chrome', chrome);
-    await chrome.storage.session.set({
-      opencli_target_lease_registry_v2: {
-        version: 2,
-        contextId: 'user-default',
-        ownedContainers: {
-          interactive: { windowId: null, groupIds: [] },
-          automation: { windowId: null },
-        },
-        leases: {
-          [browserKey('scan-error')]: {
-            windowId: 1,
-            owned: true,
-            preferredTabId: 1,
-            contextId: 'user-default',
-            ownership: 'owned',
-            lifecycle: 'ephemeral',
-            windowRole: 'interactive',
-            idleDeadlineAt: Date.now() + 30_000,
-            updatedAt: Date.now(),
-          },
-        },
-      },
-    });
-
     const mod = await import('./background');
     await mod.__test__.reconcileTargetLeaseRegistry();
-    chrome.tabGroups.query.mockRejectedValueOnce(new Error('permission denied'));
-
-    await expect(mod.__test__.ensureOwnedContainerGroup('interactive', null, []))
-      .rejects.toThrow('permission denied');
-
-    expect(chrome.windows.create).not.toHaveBeenCalled();
+    mod.__test__.setSession(browserKey('moved'), { windowId: 1, owned: true, preferredTabId: 1 });
+    tabs[0].groupId = 77;
+    groups.push({ id: 77, windowId: 1, title: 'Private', collapsed: false });
+    chrome.tabGroups.query.mockClear().mockRejectedValue(new Error('group enumeration unavailable'));
+    await expect(mod.__test__.ensureOwnedContainerGroup('interactive', null, [])).resolves.toBeNull();
+    expect(chrome.tabGroups.query).not.toHaveBeenCalled();
+    expect(chrome.tabGroups.update).not.toHaveBeenCalled();
+    expect(groups[0].title).toBe('Private');
   });
 
   it('propagates owned tab inspection errors instead of completing group recovery', async () => {
@@ -1077,7 +1140,7 @@ describe('background tab isolation', () => {
     );
 
     expect(result).toEqual({ id: 'implicit-close', ok: true, data: { closed: 'target-1' } });
-    expect(chrome.tabs.update).toHaveBeenCalledWith(1, { url: 'about:blank', active: true });
+    expect(chrome.tabs.update).toHaveBeenCalledWith(1, { url: 'about:blank' });
     expect(mod.__test__.getSession(adapterKey('twitter'))).toBeNull();
   });
 
@@ -1424,6 +1487,83 @@ describe('background tab isolation', () => {
     expect(firstWs.sent.some((entry) => entry.includes('stale-command'))).toBe(false);
   });
 
+  it.each([
+    ['transient', 2, true],
+    ['second failure', 2, false],
+    ['user cancellation', 1, false],
+    ['target cancellation', 1, false],
+    ['cancelled during redirect', 1, false],
+    ['different document', 1, false],
+    ['lease replaced', 1, false],
+    ['deadline expired', 0, false],
+    ['pending navigation', 0, false],
+    ['target changed', 1, false],
+    ['target lost during recovery', 2, false],
+    ['page closed', 1, false],
+    ['unmarked exec', 1, false],
+    ['unrelated detach message', 1, false],
+  ] as const)('guards post-navigation setup after a detach (%s)', async (scenario, attempts, ok) => {
+    const { chrome, tabs, update, create } = createChromeMock();
+    vi.stubGlobal('chrome', chrome);
+    const mod = await import('./background');
+    const key = browserKey('test');
+    mod.__test__.setSession(key, { windowId: 1, owned: true, preferredTabId: 1 });
+    let evaluations = 0;
+    if (scenario === 'pending navigation') Object.assign(tabs[0], { pendingUrl: 'https://next.example' });
+    chrome.debugger.sendCommand = vi.fn(async (target, method, params) => {
+      if (method !== 'Runtime.evaluate' || params.expression !== 'document.readyState') return {};
+      expect(target).toEqual({ tabId: 1 });
+      evaluations++;
+      if (evaluations === 1) {
+        if (scenario === 'target changed') chrome.debugger.getTargets.mockResolvedValue([]);
+        if (scenario === 'different document') tabs[0].url = 'https://another.example/';
+        if (scenario === 'lease replaced') mod.__test__.setSession(key, { windowId: 1, owned: true, preferredTabId: 1 });
+        if (scenario === 'page closed') tabs.shift();
+        if (scenario === 'user cancellation' || scenario === 'target cancellation' || scenario === 'cancelled during redirect') {
+          for (const [listener] of chrome.debugger.onDetach.addListener.mock.calls) {
+            listener(scenario === 'target cancellation' ? { targetId: 'target-1' } : { tabId: 1 }, 'canceled_by_user');
+          }
+          if (scenario === 'cancelled during redirect') throw new Error('Inspected target navigated or closed');
+        }
+        if (scenario === 'unrelated detach message') throw new Error('Detached iframe');
+        throw new Error('Detached while handling command.');
+      }
+      if (scenario === 'second failure') throw new Error('Detached while handling command.');
+      if (scenario === 'target lost during recovery') chrome.debugger.getTargets.mockResolvedValue([]);
+      return { result: { value: 'complete' } };
+    });
+    const request = {
+      id: 'setup', action: 'exec' as const, session: 'test', surface: 'browser' as const,
+      page: 'target-1', code: 'document.readyState', navigationSettle: scenario !== 'unmarked exec',
+      deadlineAt: scenario === 'deadline expired' ? Date.now() - 1 : undefined,
+    };
+    const result = await mod.__test__.handleExec(request, key);
+    expect(evaluations).toBe(attempts);
+    expect(result.ok).toBe(ok);
+    if (ok) expect(result).toMatchObject({ page: 'target-1', data: 'complete' });
+    else if (scenario === 'deadline expired') expect(result.errorCode).toBe('command_expired');
+    else if (scenario === 'pending navigation') expect(result.errorCode).toBe('stale_page');
+    else if (scenario !== 'unrelated detach message') expect(result.errorCode).toBe('detached_mid_command');
+    expect(update).not.toHaveBeenCalled();
+    expect(create).not.toHaveBeenCalled();
+  });
+
+  it('keeps a page exception distinct from a debugger attach failure', async () => {
+    const { chrome } = createChromeMock();
+    vi.stubGlobal('chrome', chrome);
+    const mod = await import('./background');
+    const key = browserKey('test');
+    mod.__test__.setSession(key, { windowId: 1, owned: true, preferredTabId: 1 });
+    chrome.debugger.sendCommand = vi.fn(async (_, method, params) => {
+      if (method === 'Runtime.evaluate' && params.expression === 'doWork()') {
+        return { exceptionDetails: { text: 'attach failed: document action' } };
+      }
+      return {};
+    });
+    const result = await mod.__test__.handleExec({ id: 'eval', action: 'exec', code: 'doWork()', page: 'target-1' }, key);
+    expect(result).toMatchObject({ ok: false, errorCode: 'evaluation_failed', error: 'attach failed: document action' });
+  });
+
   it('can execute concurrently on two pages in the same session', async () => {
     const { chrome, tabs } = createChromeMock();
     tabs.push({
@@ -1511,6 +1651,76 @@ describe('background tab isolation', () => {
     expect(create).toHaveBeenCalledWith({ windowId: 1, url: 'about:blank', active: true });
   });
 
+  it.each(['about:blank', 'data:text/plain,notes'])('does not claim a user %s tab inside an active adapter window', async url => {
+    const { chrome, tabs } = createChromeMock();
+    vi.stubGlobal('chrome', chrome);
+    const mod = await import('./background');
+    await mod.__test__.resolveTabId(undefined, adapterKey('first'));
+    tabs.push({ id: 77, windowId: 1, url, active: false, status: 'complete', groupId: -1 });
+    const id = await mod.__test__.resolveTabId(undefined, adapterKey('second'), 'https://second.example');
+    expect(id).not.toBe(77);
+    expect(tabs.find(t => t.id === 77)?.url).toBe(url);
+  });
+
+  it('never navigates a user page added to a managed group when starting another lease', async () => {
+    const { chrome, tabs } = createChromeMock();
+    vi.stubGlobal('chrome', chrome);
+    const mod = await import('./background');
+    const first = await mod.__test__.resolveTabId(undefined, browserKey('first'));
+    const { windowId, groupId } = tabs.find(t => t.id === first)!;
+    tabs.push({ id: 77, windowId, groupId, url: 'https://user.example', active: false, status: 'complete' });
+    const id = await mod.__test__.resolveTabId(undefined, browserKey('second'), 'https://second.example');
+    expect(id).not.toBe(77);
+    expect(tabs.find(t => t.id === 77)?.url).toBe('https://user.example');
+  });
+
+  it.each(['storage', 'update', 'ungroup'])('does not delete the final tab when %s fails during release', async stage => {
+    const { chrome, tabs } = createChromeMock();
+    vi.stubGlobal('chrome', chrome);
+    const mod = await import('./background');
+    await mod.__test__.reconcileTargetLeaseRegistry();
+    tabs.push({ id: 70, windowId: 7, groupId: -1, url: 'https://work.example', active: true, status: 'complete' });
+    await mod.__test__.ensureOwnedContainerGroup('interactive', 7, [70]);
+    mod.__test__.setSession(browserKey('owner'), { windowId: 7, owned: true, preferredTabId: 70 });
+    const method = stage === 'storage' ? chrome.storage.local.set : stage === 'update' ? chrome.tabs.update : chrome.tabs.ungroup;
+    method.mockRejectedValueOnce(new Error('temporary interruption'));
+    await mod.__test__.handleCommand({ id: 'release', action: 'close-window', session: 'owner' });
+    expect(method).toHaveBeenCalled();
+    expect(chrome.tabs.remove).not.toHaveBeenCalled();
+    expect(mod.__test__.getSession(browserKey('owner'))).toBeNull();
+  });
+
+  it.each(['bound', 'moved', 'regrouped', 'navigating'])('leaves a %s tab alone during ordinary release', async kind => {
+    const { chrome, tabs } = createChromeMock();
+    vi.stubGlobal('chrome', chrome);
+    const mod = await import('./background');
+    await mod.__test__.reconcileTargetLeaseRegistry();
+    mod.__test__.setSession(browserKey('owner'), { windowId: 1, owned: true, preferredTabId: 1 });
+    if (kind === 'bound') mod.__test__.setSession(browserKey('borrower'), { windowId: 1, owned: false, preferredTabId: 1 });
+    if (kind === 'moved') tabs[0].windowId = 2;
+    if (kind === 'regrouped') tabs[0].groupId = 99;
+    if (kind === 'navigating') Object.assign(tabs[0], { pendingUrl: 'https://next.example' });
+    const result = await mod.__test__.handleCommand({ id: 'release', action: 'close-window', session: 'owner' });
+    expect(result.ok).toBe(true);
+    expect(chrome.tabs.update).not.toHaveBeenCalled();
+    expect(chrome.tabs.remove).not.toHaveBeenCalled();
+    expect(mod.__test__.getSession(browserKey('owner'))).toBeNull();
+    if (kind === 'bound') expect(mod.__test__.getSession(browserKey('borrower'))?.preferredTabId).toBe(1);
+  });
+
+  it('keeps the user-selected tab active in a mixed window during release', async () => {
+    const { chrome, tabs } = createChromeMock();
+    vi.stubGlobal('chrome', chrome);
+    const mod = await import('./background');
+    await mod.__test__.reconcileTargetLeaseRegistry();
+    tabs[0].active = false;
+    tabs[2].active = true;
+    mod.__test__.setSession(adapterKey('owner'), { windowId: 1, owned: true, preferredTabId: 1 });
+    await mod.__test__.handleCommand({ id: 'release', action: 'close-window', surface: 'adapter', session: 'owner' });
+    expect(chrome.tabs.update).not.toHaveBeenCalledWith(1, expect.objectContaining({ active: true }));
+    expect(tabs[2].active).toBe(true);
+  });
+
   it('releases owned sessions without closing the shared container', async () => {
     const { chrome } = createChromeMock();
     vi.stubGlobal('chrome', chrome);
@@ -1531,6 +1741,34 @@ describe('background tab isolation', () => {
     await mod.__test__.handleCommand({ id: 'close-first', action: 'close-window', session: 'first', surface: 'adapter' });
     expect(chrome.tabs.update).toHaveBeenCalledWith(1, { url: 'about:blank' });
     expect(chrome.windows.remove).not.toHaveBeenCalled();
+  });
+
+  it.each(['another window', 'a user group', 'a pending navigation'])('rechecks placement before explicit cleanup after %s', async destination => {
+    const { chrome, tabs } = createChromeMock();
+    vi.stubGlobal('chrome', chrome);
+    const mod = await import('./background');
+    const tabId = await mod.__test__.resolveTabId(undefined, browserKey('moved'));
+    const tab = tabs.find(row => row.id === tabId)!;
+    if (destination === 'a user group') tab.groupId = 88;
+    if (destination === 'another window') tab.windowId = 2;
+    if (destination === 'a pending navigation') Object.assign(tab, { pendingUrl: 'https://next.example' });
+    const result = await mod.__test__.handleCommand({ id: 'cleanup', action: 'close-owned-tab', session: 'moved' });
+    expect(result).toMatchObject({ ok: false });
+    expect(chrome.tabs.ungroup).not.toHaveBeenCalled();
+    expect(chrome.tabs.remove).not.toHaveBeenCalled();
+  });
+
+  it('does not follow a moved lease into a user window when creating a new tab', async () => {
+    const { chrome, tabs } = createChromeMock();
+    vi.stubGlobal('chrome', chrome);
+    const mod = await import('./background');
+    const key = browserKey('moved');
+    const tabId = await mod.__test__.resolveTabId(undefined, key);
+    Object.assign(tabs.find(tab => tab.id === tabId)!, { windowId: 2, groupId: -1 });
+    const result = await mod.__test__.handleTabs({ id: 'new', action: 'tabs', op: 'new', session: 'moved' }, key);
+    expect(result.ok).toBe(true);
+    expect(chrome.tabs.create).not.toHaveBeenCalledWith(expect.objectContaining({ windowId: 2 }));
+    expect(tabs.find(tab => tab.id === tabId)).toMatchObject({ windowId: 2, groupId: -1 });
   });
 
   it('opts into closing only the owned tab, preserving user pages and other sessions', async () => {
@@ -1719,7 +1957,7 @@ describe('background tab isolation', () => {
       ok: true,
       data: { closed: 'target-1' },
     }));
-    expect(chrome.tabs.update).toHaveBeenCalledWith(1, { url: 'about:blank', active: true });
+    expect(chrome.tabs.update).toHaveBeenCalledWith(1, { url: 'about:blank' });
     expect(chrome.windows.remove).not.toHaveBeenCalled();
     expect(mod.__test__.getSession(adapterKey('twitter'))).toBeNull();
   });
@@ -1790,9 +2028,15 @@ describe('background tab isolation', () => {
       },
     });
 
+    chrome.storage.session.set.mockClear();
     const mod = await import('./background');
     await mod.__test__.reconcileTargetLeaseRegistry();
 
+    expect(chrome.storage.session.set).toHaveBeenCalled();
+    for (const [items] of chrome.storage.session.set.mock.calls) {
+      const saved = items.opencli_target_lease_registry_v2 as { leases: Record<string, unknown> };
+      expect(Object.keys(saved.leases).sort()).toEqual([adapterKey('twitter'), browserKey('default')].sort());
+    }
     expect(mod.__test__.getSession(adapterKey('twitter'))).toEqual(expect.objectContaining({
       owned: true,
       ownership: 'owned',
@@ -1874,8 +2118,9 @@ describe('background tab isolation', () => {
     expect(mod.__test__.getSession(adapterKey('alarm'))).toBeNull();
   });
 
-  it('reuses the placeholder tab left by an idle release', async () => {
+  it('reuses the marked placeholder tab left by an idle release in a single-tab window', async () => {
     const { chrome, tabs } = createChromeMock();
+    tabs.splice(2, 1);
     vi.stubGlobal('chrome', chrome);
 
     const mod = await import('./background');
@@ -1884,7 +2129,7 @@ describe('background tab isolation', () => {
     const onAlarmListener = chrome.alarms.onAlarm.addListener.mock.calls[0][0];
     await onAlarmListener({ name: `opencli:lease-idle:${encodeURIComponent(adapterKey('first'))}` });
 
-    expect(tabs[0].url).toBe('about:blank');
+    expect(tabs[0].url).toMatch(/^chrome-extension:\/\/opencli\/idle\.html#/);
     expect(chrome.windows.remove).not.toHaveBeenCalled();
     chrome.windows.create.mockClear();
 
@@ -1896,9 +2141,13 @@ describe('background tab isolation', () => {
   });
 
   it('deduplicates concurrent automation container creation', async () => {
-    const { chrome } = createChromeMock();
+    const { chrome, tabs } = createChromeMock();
+    chrome.windows.create.mockImplementation(async ({ url, focused, width, height, type }: any) => {
+      tabs.push({ id: 70, windowId: 7, url, active: true, status: 'complete', groupId: -1 });
+      return { id: 7, url, focused, width, height, type };
+    });
     chrome.windows.get = vi.fn(async (windowId: number) => {
-      if (windowId === 90 || windowId === 91) throw new Error(`stale window ${windowId}`);
+      if (windowId === 90 || windowId === 91) throw new Error(`No window with id: ${windowId}`);
       return { id: windowId, focused: false };
     });
     vi.stubGlobal('chrome', chrome);
@@ -1915,6 +2164,8 @@ describe('background tab isolation', () => {
     expect(first).toEqual(expect.objectContaining({ ok: true }));
     expect(second).toEqual(expect.objectContaining({ ok: true }));
     expect(chrome.windows.create).toHaveBeenCalledTimes(1);
+    // The first lease uses the initial tab. No unclaimed about:blank survives.
+    expect(tabs.filter(tab => tab.windowId === 7).map(tab => tab.url).sort()).toEqual(['https://a.example', 'https://b.example']);
   });
 
   it('does not create a visible tab group for adapter automation windows', async () => {
@@ -1931,11 +2182,139 @@ describe('background tab isolation', () => {
     expect(chrome.tabGroups.update).not.toHaveBeenCalled();
   });
 
-  it('keeps browser groups while adapter sessions stay ungrouped in separate owned windows', async () => {
+  describe('browser tab group compatibility', () => {
+    let mock: ReturnType<typeof createChromeMock>;
+
+    beforeEach(() => {
+      vi.useFakeTimers();
+      mock = createChromeMock();
+      let nextWindowId = 20;
+      let nextTabId = 200;
+      mock.chrome.windows.create = vi.fn(async ({ url, focused, width, height, type }: any) => {
+        const windowId = nextWindowId++;
+        mock.tabs.push({
+          id: nextTabId++, windowId, url, title: url, active: true, status: 'complete', groupId: -1,
+        });
+        return { id: windowId, url, focused, width, height, type };
+      });
+      vi.stubGlobal('chrome', mock.chrome);
+    });
+
+    async function command(mod: typeof import('./background'), cmd: Parameters<typeof mod.__test__.handleCommand>[0]) {
+      const result = mod.__test__.handleCommand(cmd);
+      await vi.advanceTimersByTimeAsync(500);
+      return result;
+    }
+
+    it('honors the profile grouping preference without modifying a same-name user group', async () => {
+      const { chrome, tabs, groups } = mock;
+      groups.push({ id: 77, windowId: 2, title: 'OpenCLI Browser', color: 'orange', collapsed: false });
+      tabs[1].groupId = 77;
+      await chrome.storage.local.set({ opencli_browser_tab_groups_enabled: false });
+      const mod = await import('./background');
+      for (const session of ['one', 'two']) {
+        expect(await command(mod, {
+          id: session, action: 'navigate', surface: 'browser', session, url: 'https://site.example',
+        })).toMatchObject({ ok: true });
+      }
+      expect(chrome.windows.create).toHaveBeenCalledTimes(1);
+      expect(chrome.tabs.group).not.toHaveBeenCalled();
+      expect(chrome.tabs.ungroup).not.toHaveBeenCalled();
+      expect(tabs[1].groupId).toBe(77);
+
+      await chrome.storage.local.set({ opencli_browser_tab_groups_enabled: true });
+      expect(await command(mod, {
+        id: 'three', action: 'navigate', surface: 'browser', session: 'three', url: 'https://other.example',
+      })).toMatchObject({ ok: true });
+      expect(chrome.tabs.group).toHaveBeenCalled();
+      expect(tabs[1].groupId).toBe(77);
+    });
+
+    it('creates a fresh tab for another session when grouping is absent', async () => {
+      const { chrome, tabs } = mock;
+      Reflect.deleteProperty(chrome, 'tabGroups');
+      const mod = await import('./background');
+      expect(await command(mod, {
+        id: 'first', action: 'navigate', surface: 'browser', session: 'a', url: 'https://first.example',
+      })).toMatchObject({ ok: true });
+      tabs.push({ id: 77, windowId: 20, url: 'about:blank', groupId: -1, active: false });
+      expect(await command(mod, {
+        id: 'next', action: 'navigate', surface: 'browser', session: 'b', url: 'https://second.example',
+      })).toMatchObject({ ok: true });
+      expect(tabs.find(tab => tab.id === 77)?.url).toBe('about:blank');
+      expect(chrome.windows.create).toHaveBeenCalledTimes(1);
+      expect(chrome.tabs.group).not.toHaveBeenCalled();
+    });
+
+    it('falls back to ungrouped tabs after Opera rejects a new group', async () => {
+      const { chrome, tabs } = mock;
+      const userTabs = tabs.map(tab => ({ ...tab }));
+      chrome.tabGroups.update.mockRejectedValue(new Error('No group with id: 100'));
+      const mod = await import('./background');
+
+      const first = await command(mod, {
+        id: 'opera-open', action: 'navigate', op: 'new', surface: 'browser', session: 'opera', url: 'https://first.example',
+      });
+      expect(first).toMatchObject({ ok: true, data: { url: 'https://first.example' } });
+      expect(mod.__test__.getInteractiveContainer()).toEqual({ windowId: 20, groupId: null, groupIds: [] });
+      expect(await mod.__test__.ensureOwnedContainerGroup('interactive', 20, [200])).toBeNull();
+      const groupCalls = chrome.tabs.group.mock.calls.length;
+      const updateCalls = chrome.tabGroups.update.mock.calls.length;
+      const getCalls = chrome.tabGroups.get.mock.calls.length;
+      const queryCalls = chrome.tabGroups.query.mock.calls.length;
+      expect(groupCalls).toBe(1);
+      expect(updateCalls).toBe(1);
+
+      expect(await command(mod, {
+        id: 'opera-nav', action: 'navigate', surface: 'browser', session: 'opera', url: 'https://next.example',
+      })).toMatchObject({ ok: true, data: { url: 'https://next.example' } });
+      expect(await command(mod, {
+        id: 'opera-session', action: 'tabs', op: 'new', surface: 'browser', session: 'second', url: 'https://second.example',
+      })).toMatchObject({ ok: true, data: { url: 'https://second.example' } });
+
+      expect(chrome.tabs.group).toHaveBeenCalledTimes(groupCalls);
+      expect(chrome.tabGroups.update).toHaveBeenCalledTimes(updateCalls);
+      expect(chrome.tabGroups.get).toHaveBeenCalledTimes(getCalls);
+      expect(chrome.tabGroups.query).toHaveBeenCalledTimes(queryCalls);
+      expect(chrome.windows.create).toHaveBeenCalledTimes(1);
+      expect(mod.__test__.getSession(browserKey('second'))?.windowId).toBe(20);
+      expect(tabs.slice(0, userTabs.length)).toEqual(userTabs);
+      expect(chrome.tabs.ungroup).not.toHaveBeenCalled();
+      expect(chrome.tabs.remove).not.toHaveBeenCalled();
+      expect(chrome.windows.remove).not.toHaveBeenCalled();
+    });
+
+    it('rediscovers candidates when Chrome removes a group between query and update', async () => {
+      const { chrome, tabs, groups } = mock;
+      const mod = await import('./background');
+      expect(await command(mod, {
+        id: 'initial-group', action: 'navigate', surface: 'browser', session: 'first', url: 'https://first.example',
+      })).toMatchObject({ ok: true });
+      groups[0].title = 'Renamed';
+      chrome.tabGroups.update.mockImplementationOnce(async (id) => {
+        groups.splice(0);
+        for (const tab of tabs) if (tab.groupId === id) tab.groupId = -1;
+        throw new Error(`No group with id: ${id}`);
+      });
+
+      expect(await command(mod, {
+        id: 'race', action: 'tabs', op: 'new', surface: 'browser', session: 'first', url: 'https://next.example',
+      })).toMatchObject({ ok: true, data: { url: 'https://next.example' } });
+      expect(mod.__test__.getInteractiveContainer().groupId).toBe(101);
+      expect(groups).toEqual([expect.objectContaining({ id: 101, title: 'OpenCLI Browser' })]);
+      const stored = await chrome.storage.session.get('opencli_target_lease_registry_v2');
+      expect(stored.opencli_target_lease_registry_v2).not.toHaveProperty('tabGroupsUnavailable');
+      expect(chrome.windows.create).toHaveBeenCalledTimes(1);
+    });
+
+  });
+
+  it.each(['mac', 'win'])('keeps foreground and background creation separate on %s', async os => {
     const { chrome, tabs, groups } = createChromeMock();
+    Object.assign(chrome.runtime, { getPlatformInfo: async () => ({ os }) });
     let nextWindowId = 20;
     let nextTabId = 200;
-    chrome.windows.create = vi.fn(async ({ url, focused, width, height, type }: any) => {
+    chrome.windows.create = vi.fn(async ({ url, focused, width, height, type, state }: any) => {
       const windowId = nextWindowId++;
       const tab: MockTab = {
         id: nextTabId++,
@@ -1947,7 +2326,7 @@ describe('background tab isolation', () => {
         groupId: -1,
       };
       tabs.push(tab);
-      return { id: windowId, url, focused, width, height, type };
+      return { id: windowId, url, focused, width, height, type, state };
     });
     vi.stubGlobal('chrome', chrome);
 
@@ -1957,8 +2336,19 @@ describe('background tab isolation', () => {
 
     expect(tabs.find((tab) => tab.id === browserTabId)?.windowId).toBe(20);
     expect(tabs.find((tab) => tab.id === adapterTabId)?.windowId).toBe(21);
-    expect(chrome.windows.create).toHaveBeenNthCalledWith(1, expect.objectContaining({ focused: true }));
-    expect(chrome.windows.create).toHaveBeenNthCalledWith(2, expect.objectContaining({ focused: false }));
+    expect(chrome.windows.create).toHaveBeenNthCalledWith(1, {
+      url: 'about:blank',
+      focused: true,
+      width: 1280,
+      height: 900,
+      type: 'normal',
+    });
+    const background = os === 'mac'
+      ? { state: 'minimized' }
+      : { focused: false, width: 1280, height: 900 };
+    expect(chrome.windows.create).toHaveBeenNthCalledWith(2, {
+      url: 'about:blank', type: 'normal', ...background,
+    });
     expect(groups).toEqual([
       expect.objectContaining({ windowId: 20, title: 'OpenCLI Browser' }),
     ]);
@@ -2491,6 +2881,75 @@ describe('background tab isolation', () => {
     expect(result.errorCode).toBe('bind_identity_mismatch');
   });
 
+  it.each([
+    ['expired locator', 'command_expired', []],
+    ['changed origin', 'bind_identity_mismatch', []],
+    ['covered after hover', 'target_navigated', ['mouseMoved']],
+    ['expired after click', 'command_result_unknown', ['mouseMoved', 'mousePressed', 'mouseReleased']],
+    ['detached on release', 'command_result_unknown', ['mouseMoved', 'mousePressed', 'mouseReleased']],
+    ['unknown operation', 'invalid_interaction', []],
+  ] as const)('stops an interrupted gesture (%s)', async (scenario, errorCode, expected) => {
+    vi.useFakeTimers();
+    const { chrome, tabs } = createChromeMock();
+    vi.stubGlobal('chrome', chrome);
+    const mouse: string[] = [];
+    const deadlineAt = Date.now() + 5_000;
+    chrome.debugger.sendCommand.mockImplementation(async (target: any, method: string, params?: any) => {
+      if (method === 'Runtime.evaluate' && params?.expression.includes('nativeRole')) {
+        if (scenario === 'expired locator') vi.setSystemTime(deadlineAt + 1);
+        if (scenario === 'changed origin') tabs.find(tab => tab.id === target.tabId)!.url = 'https://other.example/';
+        return { result: { value: { matches_n: 1, match_level: 'exact', rect: { x: 12, y: 34, w: 40, h: 10 }, visibilityState: 'visible' } } };
+      }
+      if (scenario === 'covered after hover' && mouse.length && method === 'Runtime.evaluate') {
+        return { result: { value: false } };
+      }
+      if (method === 'Input.dispatchMouseEvent') {
+        mouse.push(params.type);
+        if (params.type === 'mouseReleased') {
+          if (scenario === 'expired after click') vi.setSystemTime(deadlineAt + 1);
+          if (scenario === 'detached on release') throw new Error('Debugger is not attached to the tab');
+        }
+      }
+      return { result: { value: true } };
+    });
+    const { __test__: bridge } = await import('./background');
+    await bridge.handleBind({ id: 'bind', action: 'bind', session: 'default' }, browserKey('default'));
+    const result = await bridge.handleCommand({
+      id: 'click', action: 'interact', op: scenario === 'unknown operation' ? 'select' : 'dblclick',
+      deadlineAt, session: 'default', surface: 'browser', locator: { role: 'button', name: 'Save' },
+    });
+    expect(result).toMatchObject({ ok: false, errorCode });
+    expect(mouse).toEqual(expected);
+  });
+
+  it.each(['insert-text', 'set-file-input'] as const)('does not dispatch %s after attachment uses the budget', async action => {
+    vi.useFakeTimers();
+    const { chrome } = createChromeMock();
+    vi.stubGlobal('chrome', chrome);
+    const { __test__: bridge } = await import('./background');
+    await bridge.handleBind({ id: 'bind', action: 'bind', session: 'default' }, browserKey('default'));
+    const deadlineAt = Date.now() + 1_000;
+    chrome.debugger.sendCommand.mockResolvedValue({});
+    chrome.debugger.attach.mockImplementation(async () => { vi.setSystemTime(deadlineAt + 1); });
+    const result = await bridge.handleCommand({
+      id: 'input', action, text: 'sample', files: ['/tmp/example.png'], session: 'default', deadlineAt, surface: 'browser',
+    });
+    expect(result, JSON.stringify(result)).toMatchObject({ ok: false, errorCode: 'command_expired' });
+    expect(chrome.debugger.sendCommand.mock.calls.map(call => call[1])).not.toContain('Input.insertText');
+    expect(chrome.debugger.sendCommand.mock.calls.map(call => call[1])).not.toContain('Page.setInterceptFileChooserDialog');
+  });
+
+  it('keeps a lost page receipt after execution out of the pre-dispatch retry path', async () => {
+    const { chrome } = createChromeMock();
+    vi.stubGlobal('chrome', chrome);
+    chrome.debugger.sendCommand.mockResolvedValue({ result: { value: 1 } });
+    const { __test__: bridge } = await import('./background');
+    await bridge.handleBind({ id: 'bind', action: 'bind', session: 'default' }, browserKey('default'));
+    vi.spyOn(await import('./identity'), 'resolveTargetId').mockRejectedValueOnce(new Error('No tab with id: 2'));
+    const result = await bridge.handleCommand({ id: 'save', action: 'exec', session: 'default', code: 'save()' });
+    expect(result).toMatchObject({ ok: false, errorCode: 'command_result_unknown' });
+  });
+
   it('interact waits for a locator then clicks via CDP mouse events', async () => {
     const { chrome } = createChromeMock();
     vi.stubGlobal('chrome', chrome);
@@ -2499,7 +2958,7 @@ describe('background tab isolation', () => {
       if (method === 'Runtime.evaluate' && expression.includes('nativeRole')) {
         return { result: { value: { matches_n: 1, match_level: 'exact', rect: { x: 12, y: 34, w: 40, h: 10 }, visibilityState: 'visible' } } };
       }
-      if (method === 'Runtime.evaluate') return { result: { value: 1 } };
+      if (method === 'Runtime.evaluate') return { result: { value: true } };
       return {};
     });
     const mod = await import('./background');
@@ -2844,7 +3303,7 @@ describe('background tab isolation', () => {
     expect(finalRegistry.ownedContainers.interactive.groupId).toBeUndefined();
     expect(mod.__test__.getInteractiveContainer().groupId).toBe(200);
     // The lease was released down the proper owned-placeholder path, not wiped.
-    expect(chrome.tabs.update).toHaveBeenCalledWith(1, { url: 'about:blank', active: true });
+    expect(chrome.tabs.update).toHaveBeenCalledWith(1, { url: 'about:blank' });
     expect(mod.__test__.getSession(adapterKey('twitter'))).toBeNull();
   });
 
@@ -2898,6 +3357,99 @@ describe('background tab isolation', () => {
     expect(mod.__test__.getInteractiveContainer().groupId).toBe(200);
     // The unrelated lease survived the unrelated tab-close.
     expect(finalRegistry.leases[adapterKey('twitter')]).toBeDefined();
+  });
+
+  it('keeps user pages in place when two known groups coexist', async () => {
+    const { chrome, tabs, groups } = createChromeMock();
+    vi.stubGlobal('chrome', chrome);
+    for (const id of [5, 7]) {
+      groups.push({ id: id * 10, windowId: id, title: 'OpenCLI Browser', collapsed: false });
+      tabs.push({ id: id * 100, windowId: id, groupId: id * 10, url: 'https://user.example', active: true });
+    }
+    await chrome.storage.session.set({
+      [REGISTRY_KEY]: {
+        version: 2, contextId: 'user-default',
+        ownedContainers: { interactive: { windowId: 5, groupIds: [50, 70] }, automation: { windowId: null } },
+        leases: {},
+      },
+    });
+    const mod = await import('./background');
+    await mod.__test__.reconcileTargetLeaseRegistry();
+    expect(chrome.tabs.move).not.toHaveBeenCalled();
+    expect(tabs.find(tab => tab.id === 700)).toMatchObject({ windowId: 7, groupId: 70 });
+  });
+
+  it.each(['another window', 'a user group', 'an untitled group'])('does not reclaim an expired tab moved into %s before worker restart', async destination => {
+    const { chrome, tabs, groups } = createChromeMock();
+    vi.stubGlobal('chrome', chrome);
+    if (destination === 'another window') tabs[0].windowId = 2;
+    else {
+      tabs[0].groupId = 81;
+      groups.push({ id: 81, windowId: 1, title: destination === 'a user group' ? 'Planning' : '', collapsed: false });
+    }
+    const original = structuredClone({ tabs, groups });
+    await chrome.storage.session.set({
+      [REGISTRY_KEY]: {
+        version: 2, contextId: 'user-default',
+        ownedContainers: { interactive: { windowId: 1, groupIds: [] }, automation: { windowId: null } },
+        leases: {
+          [browserKey('owner')]: { windowId: 1, preferredTabId: 1, contextId: 'user-default', updatedAt: Date.now(),
+            surface: 'browser', session: 'owner', kind: 'owned', owned: true, idleDeadlineAt: Date.now() - 1 },
+        },
+      },
+    });
+    const mod = await import('./background');
+    await mod.__test__.reconcileTargetLeaseRegistry();
+    expect(mod.__test__.getSession(browserKey('owner'))).toBeNull();
+    expect({ tabs, groups }).toEqual(original);
+    expect(chrome.tabs.group).not.toHaveBeenCalled();
+    expect(chrome.tabs.remove).not.toHaveBeenCalled();
+    expect(mod.__test__.getInteractiveContainer().groupIds).toEqual([]);
+  });
+
+  it('restores a shared tab without grouping it before the borrower is known', async () => {
+    const { chrome } = createChromeMock();
+    vi.stubGlobal('chrome', chrome);
+    const tab = { windowId: 1, preferredTabId: 1, contextId: 'user-default', updatedAt: Date.now(), surface: 'browser' };
+    await chrome.storage.session.set({
+      [REGISTRY_KEY]: {
+        version: 2, contextId: 'user-default',
+        ownedContainers: { interactive: { windowId: 1, groupIds: [] }, automation: { windowId: null } },
+        leases: {
+          [browserKey('owner')]: { ...tab, session: 'owner', kind: 'owned', owned: true, idleDeadlineAt: Date.now() - 1 },
+          [browserKey('bound')]: { ...tab, session: 'bound', kind: 'bound', owned: false, idleDeadlineAt: 0,
+            bindIdentity: { tabId: 1, origin: 'https://automation.example' } },
+        },
+      },
+    });
+    const mod = await import('./background');
+    await mod.__test__.reconcileTargetLeaseRegistry();
+    expect(mod.__test__.getSession(browserKey('bound'))?.preferredTabId).toBe(1);
+    expect(chrome.tabs.group).not.toHaveBeenCalled();
+    expect(chrome.tabs.update).not.toHaveBeenCalled();
+  });
+
+  it('restores borrowers before expiring a shared owner from the registry', async () => {
+    const { chrome } = createChromeMock();
+    vi.stubGlobal('chrome', chrome);
+    const tab = { windowId: 1, preferredTabId: 1, contextId: 'user-default', updatedAt: Date.now() };
+    await chrome.storage.session.set({
+      [REGISTRY_KEY]: {
+        version: 2, contextId: 'user-default',
+        ownedContainers: { interactive: { windowId: null, groupIds: [] }, automation: { windowId: 1 } },
+        leases: {
+          [adapterKey('owner')]: { ...tab, surface: 'adapter', session: 'owner', kind: 'owned', owned: true, idleDeadlineAt: Date.now() - 1 },
+          [browserKey('bound')]: { ...tab, surface: 'browser', session: 'bound', kind: 'bound', owned: false, idleDeadlineAt: 0,
+            bindIdentity: { tabId: 1, origin: 'https://automation.example' } },
+        },
+      },
+    });
+    const mod = await import('./background');
+    await mod.__test__.reconcileTargetLeaseRegistry();
+    expect(mod.__test__.getSession(browserKey('bound'))?.preferredTabId).toBe(1);
+    expect(mod.__test__.getSession(adapterKey('owner'))).toBeNull();
+    expect(chrome.tabs.update).not.toHaveBeenCalled();
+    expect(chrome.tabs.remove).not.toHaveBeenCalled();
   });
 
   it('adopts an untitled orphan group through the session ledger instead of creating a new one', async () => {
@@ -3119,5 +3671,297 @@ describe('background tab isolation', () => {
     expect(chrome.storage.local.remove).toHaveBeenCalledWith(REGISTRY_KEY);
     const leftover = (await chrome.storage.local.get(REGISTRY_KEY) as any)[REGISTRY_KEY];
     expect(leftover).toBeUndefined();
+  });
+
+  it('creates a fresh tab instead of reusing an available automation tab on a new session when op is new-fresh', async () => {
+    const { chrome, tabs, groups, create, update } = createChromeMock();
+    tabs[0].url = 'https://example.com/';
+    tabs[0].title = 'Example';
+    tabs[0].status = 'complete';
+    tabs[0].groupId = 100;
+    groups.push({ id: 100, windowId: 1, title: 'OpenCLI Browser', color: 'orange', collapsed: false });
+    await chrome.storage.session.set({
+      opencli_target_lease_registry_v2: {
+        version: 2,
+        contextId: 'user-default',
+        ownedContainers: {
+          interactive: { windowId: 1, groupIds: [100] },
+          automation: { windowId: null },
+        },
+        leases: {},
+      },
+    });
+
+    const onUpdatedListeners: Array<(id: number, info: chrome.tabs.TabChangeInfo, tab: chrome.tabs.Tab) => void> = [];
+    chrome.tabs.onUpdated.addListener = vi.fn((fn) => { onUpdatedListeners.push(fn); });
+    chrome.tabs.onUpdated.removeListener = vi.fn((fn) => {
+      const idx = onUpdatedListeners.indexOf(fn);
+      if (idx >= 0) onUpdatedListeners.splice(idx, 1);
+    });
+    chrome.tabs.update = vi.fn(async (tabId: number, updates: { active?: boolean; url?: string }) => {
+      update(tabId, updates);
+      const tab = tabs.find((entry) => entry.id === tabId);
+      if (!tab) throw new Error(`Unknown tab ${tabId}`);
+      if (updates.active !== undefined) tab.active = updates.active;
+      if (updates.url !== undefined) tab.url = updates.url;
+      tab.status = 'complete';
+      for (const listener of [...onUpdatedListeners]) {
+        listener(tabId, { status: 'complete', url: tab.url }, tab as chrome.tabs.Tab);
+      }
+      return tab;
+    });
+    vi.stubGlobal('chrome', chrome);
+
+    const mod = await import('./background');
+    await mod.__test__.reconcileTargetLeaseRegistry();
+    const key = browserKey('fresh-session');
+    expect(mod.__test__.getSession(key)).toBeNull();
+
+    const created = await mod.__test__.handleTabs(
+      { id: 'fresh-new', action: 'tabs', op: 'new-fresh', session: 'fresh-session', surface: 'browser' },
+      key,
+    );
+
+    expect(created).toMatchObject({ ok: true, page: 'target-10', data: { url: 'about:blank' } });
+    expect(create).toHaveBeenCalledWith({ windowId: 1, url: 'about:blank', active: true });
+    expect(tabs.find((tab) => tab.id === 1)?.url).toBe('https://example.com/');
+
+    const navigated = await mod.__test__.handleNavigate(
+      { id: 'fresh-nav', action: 'navigate', url: 'https://example.com/', page: 'target-10', session: 'fresh-session', surface: 'browser' },
+      key,
+    );
+
+    expect(navigated).toMatchObject({ ok: true, page: 'target-10', data: { url: 'https://example.com/', timedOut: false } });
+    expect(update).toHaveBeenCalledWith(10, { url: 'https://example.com/' });
+    expect(tabs.find((tab) => tab.id === 1)?.url).toBe('https://example.com/');
+  });
+
+  it('keeps default idle placeholder reuse unchanged when op is new without fresh', async () => {
+    const { chrome, tabs, create, update } = createChromeMock();
+    const token = '12345678-1234-4123-8123-123456789abc';
+    const idleUrl = `chrome-extension://opencli/idle.html#${token}`;
+    tabs.push({ id: 70, windowId: 7, url: idleUrl, active: true, status: 'complete', groupId: -1 });
+    await chrome.storage.local.set({ opencli_idle_interactive_v1: token });
+    vi.stubGlobal('chrome', chrome);
+
+    const mod = await import('./background');
+    await mod.__test__.reconcileTargetLeaseRegistry();
+    const key = browserKey('default-reuse-session');
+    expect(mod.__test__.getSession(key)).toBeNull();
+
+    const created = await mod.__test__.handleTabs(
+      { id: 'default-new', action: 'tabs', op: 'new', url: 'https://example.com/', session: 'default-reuse-session', surface: 'browser' },
+      key,
+    );
+
+    expect(created).toMatchObject({ ok: true, page: 'target-70' });
+    expect(create).not.toHaveBeenCalled();
+    expect(update).toHaveBeenCalledWith(70, { url: 'https://example.com/' });
+    expect(chrome.tabs.remove).not.toHaveBeenCalled();
+  });
+
+  it('uses the newly created window blank tab for new-fresh when no container window exists yet', async () => {
+    const { chrome, create } = createChromeMock();
+    vi.stubGlobal('chrome', chrome);
+
+    const mod = await import('./background');
+    const result = await mod.__test__.handleTabs(
+      { id: 'fresh-first-win', action: 'tabs', op: 'new-fresh', session: 'fresh-new-win', surface: 'browser' },
+      browserKey('fresh-new-win'),
+    );
+
+    expect(result).toMatchObject({ ok: true, page: 'target-1', data: { url: 'about:blank' } });
+    expect(chrome.windows.create).toHaveBeenCalledWith(expect.objectContaining({ url: 'about:blank' }));
+    expect(create).not.toHaveBeenCalled();
+  });
+
+  it.each(['unchanged', 'navigating', 'moved', 'regrouped'])('retires only an unchanged placeholder after fresh creation (%s)', async scenario => {
+    const { chrome, tabs, create } = createChromeMock();
+    const token = '12345678-1234-4123-8123-123456789abc';
+    const idleUrl = `chrome-extension://opencli/idle.html#${token}`;
+    tabs.push({ id: 70, windowId: 7, url: idleUrl, active: true, status: 'complete', groupId: -1 });
+    await chrome.storage.local.set({ opencli_idle_interactive_v1: token });
+    vi.stubGlobal('chrome', chrome);
+
+    const mod = await import('./background');
+    await mod.__test__.reconcileTargetLeaseRegistry();
+    const original = create.getMockImplementation()!;
+    create.mockImplementationOnce(async args => {
+      const created = await original(args);
+      const old = tabs.find(tab => tab.id === 70)!;
+      if (scenario === 'navigating') old.pendingUrl = 'https://user.example/';
+      if (scenario === 'moved') old.windowId = 8;
+      if (scenario === 'regrouped') old.groupId = 900;
+      return created;
+    });
+    const result = await mod.__test__.handleTabs(
+      { id: 'fresh-idle', action: 'tabs', op: 'new-fresh', session: 'fresh-idle-session', surface: 'browser' },
+      browserKey('fresh-idle-session'),
+    );
+
+    expect(result).toMatchObject({ ok: true, page: 'target-10', data: { url: 'about:blank' } });
+    expect(create).toHaveBeenCalledWith({ windowId: 7, url: 'about:blank', active: true });
+    expect(chrome.windows.create).not.toHaveBeenCalled();
+    if (scenario === 'unchanged') expect(chrome.tabs.remove).toHaveBeenCalledWith(70);
+    else expect(chrome.tabs.remove).not.toHaveBeenCalled();
+    expect((await chrome.storage.local.get('opencli_idle_interactive_v1')).opencli_idle_interactive_v1).toBeUndefined();
+  });
+
+  it('recovers cleanly via createOwnedTabLease when an existing owned session window is gone during new-fresh', async () => {
+    const { chrome, create } = createChromeMock();
+    vi.stubGlobal('chrome', chrome);
+
+    const mod = await import('./background');
+    await mod.__test__.handleCommand({ id: 'ready', action: 'sessions' });
+    chrome.windows.get.mockRejectedValueOnce(new Error('No window with id: 999'));
+    const key = browserKey('stale-owned');
+    mod.__test__.setSession(key, { windowId: 999, owned: true, preferredTabId: 999 });
+
+    const result = await mod.__test__.handleTabs(
+      { id: 'fresh-stale', action: 'tabs', op: 'new-fresh', session: 'stale-owned', surface: 'browser' },
+      key,
+    );
+
+    expect(result).toMatchObject({ ok: true, page: 'target-1', data: { url: 'about:blank' } });
+    expect(chrome.windows.get).toHaveBeenCalledWith(999);
+    expect(chrome.windows.create).toHaveBeenCalledTimes(1);
+    expect(create).not.toHaveBeenCalled();
+  });
+
+  it('does not let a concurrent new-fresh caller steal the newly created window tab', async () => {
+    const { chrome, create } = createChromeMock();
+    let releaseWinCreate!: () => void;
+    chrome.windows.create.mockImplementationOnce(({ url, focused, width, height, type }: any) => new Promise((resolve) => {
+      releaseWinCreate = () => resolve({ id: 1, url, focused, width, height, type });
+    }));
+    vi.stubGlobal('chrome', chrome);
+
+    const mod = await import('./background');
+    await mod.__test__.handleCommand({ id: 'ready', action: 'sessions' });
+    const keyA = browserKey('concurrent-a');
+    const keyB = browserKey('concurrent-b');
+    // Caller A enters resolveTab -> createOwnedTabLease -> ensureOwnedContainerWindow (starts windows.create)
+    mod.__test__.setSession(keyA, { windowId: 999, owned: true, preferredTabId: null });
+    const reqA = mod.__test__.resolveTabId(undefined, keyA, 'https://a.example');
+    await vi.waitFor(() => {
+      expect(chrome.windows.create).toHaveBeenCalledTimes(1);
+    });
+    // Caller B runs new-fresh concurrently while Caller A holds the lease mutation queue
+    const reqB = mod.__test__.handleTabs(
+      { id: 'fresh-concurrent', action: 'tabs', op: 'new-fresh', session: 'concurrent-b', surface: 'browser' },
+      keyB,
+    );
+    releaseWinCreate();
+
+    const [tabA, resB] = await Promise.all([reqA, reqB]);
+    expect(tabA).toBe(1);
+    expect(resB).toMatchObject({ ok: true, page: 'target-10', data: { url: 'about:blank' } });
+    expect(create).toHaveBeenCalledWith({ windowId: 1, url: 'about:blank', active: true });
+  });
+
+  it('rejects fresh tab creation on an already-bound user session without touching the bound tab', async () => {
+    const { chrome, tabs, create, update } = createChromeMock();
+    tabs.push({ id: 55, windowId: 9, url: 'https://user.example/app', title: 'User App', active: true, status: 'complete', groupId: -1 });
+    vi.stubGlobal('chrome', chrome);
+
+    const mod = await import('./background');
+    await mod.__test__.handleCommand({ id: 'ready', action: 'sessions' });
+    const key = browserKey('bound-user');
+    mod.__test__.setSession(key, { windowId: 9, owned: false, preferredTabId: 55 });
+
+    const result = await mod.__test__.handleTabs(
+      { id: 'fresh-bound', action: 'tabs', op: 'new-fresh', session: 'bound-user', surface: 'browser' },
+      key,
+    );
+
+    expect(result).toMatchObject({
+      ok: false,
+      errorCode: 'bound_tab_mutation_blocked',
+    });
+    expect(create).not.toHaveBeenCalled();
+    expect(update).not.toHaveBeenCalledWith(55, expect.anything());
+    expect(mod.__test__.getSession(key)).toMatchObject({ windowId: 9, owned: false, preferredTabId: 55 });
+    expect(tabs.find((tab) => tab.id === 55)?.url).toBe('https://user.example/app');
+  });
+
+  it('fails a chrome.tabs.create that never settles as chrome_call_timeout', async () => {
+    vi.useFakeTimers();
+    const { chrome } = createChromeMock();
+    chrome.tabs.create = vi.fn(() => new Promise<never>(() => {}));
+    vi.stubGlobal('chrome', chrome);
+
+    const mod = await import('./background');
+    mod.__test__.setAutomationWindowId(adapterKey('stuck'), 1);
+
+    const result = mod.__test__.handleCommand({
+      id: 'stuck-new',
+      action: 'tabs',
+      op: 'new',
+      url: 'https://stuck.example/',
+      session: 'stuck',
+      surface: 'adapter',
+    });
+    await vi.advanceTimersByTimeAsync(30_000);
+
+    expect(await result).toMatchObject({ id: 'stuck-new', ok: false, errorCode: 'chrome_call_timeout' });
+    expect((await result).error).toContain('chrome.tabs.create did not return within 30000ms');
+  });
+
+  it('does not dispatch an expired queued mutation or continue a late window creation', async () => {
+    vi.useFakeTimers();
+    const { chrome } = createChromeMock();
+    let finish!: () => void;
+    chrome.windows.create.mockImplementationOnce(async options => {
+      await new Promise<void>(resolve => { finish = resolve; });
+      return { ...options, id: 8 };
+    });
+    vi.stubGlobal('chrome', chrome);
+    const { __test__: bridge } = await import('./background');
+    const request = { action: 'tabs', op: 'new', url: 'https://example.com/', surface: 'adapter' } as const;
+    const first = bridge.handleCommand({ ...request, id: '1', session: 'first', deadlineAt: Date.now() + 2_000 });
+    const queued = bridge.handleCommand({ ...request, id: '2', session: 'next', deadlineAt: Date.now() + 1_000 });
+    await vi.advanceTimersByTimeAsync(1_700);
+    expect(await first).toMatchObject({ ok: false, errorCode: 'chrome_call_timeout' });
+    expect(await queued).toMatchObject({ ok: false, errorCode: 'command_expired' });
+    finish();
+    await vi.advanceTimersByTimeAsync(500);
+    expect(chrome.windows.create).toHaveBeenCalledTimes(1);
+    expect(chrome.tabs.create).not.toHaveBeenCalled();
+    expect(chrome.tabs.update).not.toHaveBeenCalled();
+  });
+
+  it('releases the lease queue after a chrome.windows.create timeout', async () => {
+    vi.useFakeTimers();
+    const { chrome } = createChromeMock();
+    chrome.windows.create = vi.fn(() => new Promise<never>(() => {}));
+    vi.stubGlobal('chrome', chrome);
+
+    const mod = await import('./background');
+
+    const stuck = mod.__test__.handleCommand({
+      id: 'stuck-container',
+      action: 'tabs',
+      op: 'new',
+      url: 'https://stuck.example/',
+      session: 'recover',
+      surface: 'adapter',
+    });
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(await stuck).toMatchObject({ ok: false, errorCode: 'chrome_call_timeout' });
+
+    // The queue must be free again, or every later command hangs behind
+    // it and the daemon reports command_result_unknown instead.
+    chrome.windows.create = vi.fn(async ({ url, focused, width, height, type }: any) => ({ id: 7, url, focused, width, height, type }));
+    const retry = mod.__test__.handleCommand({
+      id: 'recover-container',
+      action: 'tabs',
+      op: 'new',
+      url: 'https://recover.example/',
+      session: 'recover',
+      surface: 'adapter',
+    });
+    await vi.advanceTimersByTimeAsync(5_000);
+
+    expect(await retry).toMatchObject({ id: 'recover-container', ok: true });
   });
 });

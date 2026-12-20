@@ -1,18 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { JSDOM } from 'jsdom';
 
-const { mockDownloadMedia, mockFormatCookieHeader } = vi.hoisted(() => ({
-    mockDownloadMedia: vi.fn(),
-    mockFormatCookieHeader: vi.fn(() => 'web_session=abc'),
-}));
-
+const mockDownloadMedia = vi.hoisted(() => vi.fn());
 vi.mock('@jackwener/opencli/download/media-download', () => ({
     downloadMedia: mockDownloadMedia,
 }));
-vi.mock('@jackwener/opencli/download', () => ({
-    formatCookieHeader: mockFormatCookieHeader,
-}));
-
 import { getRegistry } from '@jackwener/opencli/registry';
 import { log } from '@jackwener/opencli/logger';
 import { buildSearchExtractJs } from '../xiaohongshu/search.js';
@@ -336,6 +328,16 @@ describe('rednote note & download (shared runners — #2903)', () => {
             message: expect.stringContaining('Rednote security block'),
         });
         expect(blockedPage.goto).toHaveBeenCalledTimes(2);
+    });
+
+    it('passes only validated media to the downloader without exporting a Rednote session', async () => {
+        const noteId = makeNoteId(1);
+        const url = 'https://sns-video-bd.xhscdn.com/clip.mp4?quality=high';
+        const page = createPageMock(vi.fn().mockResolvedValue({ noteId, media: [{ type: 'video', url, filename: 'ignored' }] }));
+        await downloadCmd.func(page, { 'note-id': `https://www.rednote.com/explore/${noteId}?xsec_token=fixture`, output: './out' });
+        expect(mockDownloadMedia.mock.calls.at(-1)[0]).toEqual([{ type: 'video', url }]);
+        expect(mockDownloadMedia.mock.calls.at(-1)[1]).not.toHaveProperty('cookies');
+        expect(page.getCookies).not.toHaveBeenCalled();
     });
 
     it('rednote download throws CommandExecutionError on malformed payload and SECURITY_BLOCK on persistent block', async () => {

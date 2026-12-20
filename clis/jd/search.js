@@ -1,6 +1,6 @@
-import { CommandExecutionError } from '@jackwener/opencli/errors';
+import { ArgumentError, CommandExecutionError, EmptyResultError } from '@jackwener/opencli/errors';
 import { cli, Strategy } from '@jackwener/opencli/registry';
-import { clampInt, requireNonEmptyQuery } from '../_shared/common.js';
+import { requireNonEmptyQuery } from '../_shared/common.js';
 import { detectJdGate, jdGateError } from './page-state.js';
 
 const SHOP_SUFFIX_PATTERN = '(?:京东自营旗舰店|官方旗舰店|京东自营|旗舰店|专卖店|自营店)';
@@ -16,10 +16,12 @@ export function extractShopFromCardText(text) {
     // Prefer the segment after the last price token so store words in titles
     // and secondary subsidy prices don't pollute shop matching.
     const priceIdx = normalized.lastIndexOf('¥');
-    const tail = priceIdx >= 0 ? normalized.slice(priceIdx).replace(/^¥[\d,.]+/, '') : normalized;
+    // The next badge can start with a digit, with no space after the price.
+    const tail = priceIdx >= 0 ? normalized.slice(priceIdx).replace(/^¥[\d,]+(?:\.\d{1,2})?/, '') : normalized;
     const cleaned = tail
         .replace(/已售\s*\d+(?:\.\d+)?[万千百十]?\+?/g, '\n')
-        .replace(/\d+(?:\.\d+)?[万千百十]?\+?\s*(?:条?评价|人(?:加购|付款|购买|收藏|已买))/g, '\n')
+        .replace(/(?:\d+(?:\.\d+)?[万千百十]?\+?|[万千百十]?\+)\s*(?:条?评价|人(?:加购|付款|购买|收藏|已买|复购)|%?好评)/g, '\n')
+        .replace(/好评率\s*\d+(?:\.\d+)?%|品牌超级店/g, '\n')
         .replace(/\d+天(?:加购|销量|热销|好评)?(?:飙升|增长)\d+(?:\.\d+)?倍/g, '\n')
         .replace(/(?:飙升|增长)\d+(?:\.\d+)?倍/g, '\n')
         .replace(/(?:每?满\d+减\d+|立减\d+(?:\.\d+)?元?|券后¥?[\d.]+|补贴[\d.]+元?|\d+期免息)/g, '\n')
@@ -30,40 +32,26 @@ export function extractShopFromCardText(text) {
     return match ? match[1] : '';
 }
 
+function searchGate(gate) {
+    if (gate.isLoginPage || gate.isRateLimited || gate.hasSecurityChallenge) return { count: 0, gate };
+    if (location.origin !== 'https://search.jd.com') return { unexpectedPage: true };
+    return null;
+}
+
 async function pollSearchPageReady(page) {
     return page.evaluate(`
       (async () => {
         const detectJdGate = ${detectJdGate.toString()};
-        const gateIfEmpty = () => {
-          if (document.querySelectorAll('div[data-sku]').length > 0) return null;
-          const gate = detectJdGate();
-          return gate.isLoginPage || gate.isRateLimited || gate.hasSecurityChallenge
-            ? {
-                href: gate.href,
-                isLoginPage: gate.isLoginPage,
-                isRateLimited: gate.isRateLimited,
-                hasSecurityChallenge: gate.hasSecurityChallenge,
-              }
-            : null;
-        };
-        const isGenuineEmpty = () => {
-          if (document.querySelectorAll('div[data-sku]').length > 0) return false;
-          const text = document.body?.innerText || document.body?.textContent || '';
-          return /没有找到相关|暂无相关商品|换个关键词|没有找到.{0,12}商品/.test(text);
-        };
-        for (let i = 0; i < 24; i++) {
+        for (let i = 0; ; i++) {
+          const blocked = (${searchGate.toString()})(detectJdGate());
+          if (blocked) return blocked;
           const count = document.querySelectorAll('div[data-sku]').length;
-          if (count > 0) return { count, gate: null, isGenuineEmpty: false };
-          const gate = gateIfEmpty();
-          if (gate) return { count: 0, gate, isGenuineEmpty: false };
-          if (isGenuineEmpty()) return { count: 0, gate: null, isGenuineEmpty: true };
+          if (count > 0) return { count };
+          const text = document.body?.innerText || document.body?.textContent || '';
+          const isGenuineEmpty = /没有找到相关|暂无相关商品|换个关键词|没有找到.{0,12}商品/.test(text);
+          if (i === 24 || isGenuineEmpty) return { count, isGenuineEmpty };
           await new Promise(r => setTimeout(r, 500));
         }
-        return {
-          count: document.querySelectorAll('div[data-sku]').length,
-          gate: gateIfEmpty(),
-          isGenuineEmpty: isGenuineEmpty(),
-        };
       })()
     `);
 }
@@ -75,25 +63,13 @@ async function extractSearchItems(page, limit) {
         const SHOP_SUFFIX_PATTERN = ${JSON.stringify(SHOP_SUFFIX_PATTERN)};
         const extractShopFromCardText = ${extractShopFromCardText.toString()};
         const normalize = v => (v || '').replace(/\\s+/g, ' ').trim();
+        const blocked = (${searchGate.toString()})(detectJdGate());
+        if (blocked) return blocked;
         const items = document.querySelectorAll('div[data-sku]');
-        if (items.length === 0) {
-          const gate = detectJdGate();
-          if (gate.isLoginPage || gate.isRateLimited || gate.hasSecurityChallenge) {
-            return {
-              gate: {
-                href: gate.href,
-                isLoginPage: gate.isLoginPage,
-                isRateLimited: gate.isRateLimited,
-                hasSecurityChallenge: gate.hasSecurityChallenge,
-              },
-            };
-          }
-          return { items: [] };
-        }
         const results = [];
         for (const el of items) {
           const sku = el.getAttribute('data-sku') || '';
-          if (!sku) continue;
+          if (!/^\\d+$/.test(sku)) continue;
           const text = normalize(el.textContent);
           if (text.length < 10) continue;
 
@@ -148,7 +124,10 @@ cli({
     columns: ['rank', 'title', 'price', 'shop', 'sku', 'url'],
     navigateBefore: false,
     func: async (page, kwargs) => {
-        const limit = clampInt(kwargs.limit, 10, 1, 30);
+        const limit = Number(kwargs.limit ?? 10);
+        if (!Number.isInteger(limit) || limit < 1 || limit > 30) {
+            throw new ArgumentError('limit must be an integer from 1 to 30', 'Use --limit 10 for the first ten products.');
+        }
         const query = requireNonEmptyQuery(kwargs.query);
         const searchUrl = `https://search.jd.com/Search?keyword=${encodeURIComponent(query)}&enc=utf-8`;
 
@@ -157,15 +136,15 @@ cli({
         for (let attempt = 0; attempt < 2; attempt += 1) {
             await page.goto(searchUrl);
             const readiness = await pollSearchPageReady(page);
-            if (!readiness || typeof readiness !== 'object') {
-                throw new CommandExecutionError(`Unexpected JD search readiness payload: ${JSON.stringify(readiness)}`);
+            if (!Number.isInteger(readiness?.count) || readiness.count < 0) {
+                throw new CommandExecutionError('Invalid JD search readiness response.', 'Check the search page in your browser.');
             }
             const readyGateError = jdGateError(readiness.gate, 'JD search');
             if (readyGateError) throw readyGateError;
 
             if (readiness.count === 0) {
-                if (readiness.isGenuineEmpty || attempt === 1) {
-                    return [];
+                if (readiness.isGenuineEmpty) {
+                    throw new EmptyResultError('jd search', 'JD reported no matching products. Try another search term.');
                 }
                 continue;
             }
@@ -177,13 +156,14 @@ cli({
             const gateError = jdGateError(data?.gate, 'JD search');
             if (gateError) throw gateError;
             if (!Array.isArray(data?.items)) {
-                throw new CommandExecutionError(`Unexpected JD search payload: ${JSON.stringify(data)}`);
+                throw new CommandExecutionError('Invalid JD search response.', 'Check the search page in your browser.');
             }
-            if (data.items.length > 0 || attempt === 1) {
-                return data.items;
-            }
+            if (data.items.length > 0) return data.items;
         }
-        return [];
+        throw new CommandExecutionError(
+            'JD search did not render readable product cards after two attempts.',
+            'Check the page in your browser. If products are visible, report the changed card layout.',
+        );
     },
 });
 

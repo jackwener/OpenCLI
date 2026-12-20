@@ -1,7 +1,82 @@
-import { describe, expect, it } from 'vitest';
+import { JSDOM } from 'jsdom';
+import { describe, expect, it, vi } from 'vitest';
 
-import { appendAudienceRows, appendTrendRows, parseCreatorNoteDetailDomData, parseCreatorNoteDetailText } from './creator-note-detail.js';
+import { fetchCreatorNoteDetailRows, appendAudienceRows, appendTrendRows, parseCreatorNoteDetailDomData, parseCreatorNoteDetailText } from './creator-note-detail.js';
 describe('xiaohongshu creator-note-detail', () => {
+    const id = '6954f5e3000000001f0079f9';
+    const detail = 'https://creator.xiaohongshu.com/statistics/note-detail';
+    it('keeps a metric in its declared section', () => {
+        const metrics = [{ metric: '观看数', value: '100' }, { metric: '点赞数', value: '3' }];
+        const rows = parseCreatorNoteDetailDomData({ sections: [{ title: '互动数据', metrics }] }, id);
+        expect(rows.filter(row => row.section === '互动数据').map(row => row.metric)).toEqual(['点赞数']);
+    });
+    it.each([id, `${detail}?source=dashboard&noteId=${id}`])('uses only the note ID from %s', async input => {
+        const page = {
+            goto: vi.fn(), wait: vi.fn(),
+            evaluate: async js => js.includes('function observeCreator') ? 'ready' : ({ sections: [{ title: '基础数据', metrics: [{ metric: '曝光数', value: '10' }] }] }),
+        };
+        const rows = await fetchCreatorNoteDetailRows(page, input);
+        expect(rows[0]).toMatchObject({ metric: 'note_id', value: id });
+        expect(page.goto).toHaveBeenCalledWith('https://creator.xiaohongshu.com/statistics');
+    });
+    it.each([
+        `${detail}?noteId=${id}&noteId=${id}`, `${detail}?noteId=${id}%26extra`,
+        `https://creator.xiaohongshu.com.example/statistics/note-detail?noteId=${id}`,
+        `https://creator.xiaohongshu.com/other?noteId=${id}`, 'bad-id',
+    ])('rejects malformed or unrelated input before navigation: %s', async input => {
+        const page = { goto: vi.fn() };
+        await expect(fetchCreatorNoteDetailRows(page, input)).rejects.toMatchObject({ code: 'ARGUMENT' });
+        expect(page.goto).not.toHaveBeenCalled();
+    });
+    it('does not install a hook or change the history on a login redirect', async () => {
+        const dom = new JSDOM('', { url: 'https://creator.xiaohongshu.com/login', runScripts: 'outside-only' });
+        const fetch = dom.window.fetch = vi.fn();
+        const page = { goto: vi.fn(), wait: vi.fn(), evaluate: async js => dom.window.eval(js) };
+        try {
+            await expect(fetchCreatorNoteDetailRows(page, id)).rejects.toMatchObject({ code: 'AUTH_REQUIRED' });
+            expect(dom.window.location.pathname).toBe('/login');
+            expect(dom.window.fetch).toBe(fetch);
+        } finally { dom.window.close(); }
+    });
+
+    it('ignores a different note and restores hooks after a scoped XHR capture', async () => {
+        const dom = new JSDOM('', { url: 'https://creator.xiaohongshu.com/statistics', runScripts: 'outside-only' });
+        const { window } = dom;
+        class FakeRequest extends window.EventTarget {
+            open(_method, url) { this.responseURL = url; }
+            send() {
+                this.status = 200;
+                this.responseText = this.responseURL.endsWith(id) ? '{"data":{"gender":[]}}' : 'unrelated';
+                this.dispatchEvent(new window.Event('load'));
+            }
+        }
+        window.XMLHttpRequest = FakeRequest;
+        const open = FakeRequest.prototype.open;
+        const fetch = window.fetch = vi.fn();
+        window.addEventListener('popstate', () => {
+            for (const value of ['bbbbbbbbbbbbbbbbbbbbbbbb', id]) {
+                const xhr = new window.XMLHttpRequest();
+                xhr.open('GET', '/api/galaxy/creator/datacenter/note/audience/source/detail?note_id=' + value);
+                xhr.send();
+            }
+        });
+        const captures = [];
+        const page = { goto: vi.fn(), wait: vi.fn(), evaluate: async source => {
+            if (source.includes('.shell-container')) return { sections: [{ title: '基础数据', metrics: [{ metric: '曝光数', value: '10' }] }] };
+            const value = await window.eval(source);
+            captures.push(JSON.stringify(value));
+            return value;
+        } };
+        try {
+            await expect(fetchCreatorNoteDetailRows(page, id)).resolves.toContainEqual(expect.objectContaining({ metric: '曝光数' }));
+            expect(captures.join('')).toContain('gender');
+            expect(captures.join('')).not.toContain('unrelated');
+            expect(window.XMLHttpRequest).toBe(FakeRequest);
+            expect(FakeRequest.prototype.open).toBe(open);
+            expect(window.fetch).toBe(fetch);
+        } finally { dom.window.close(); }
+    });
+
     it('parses note detail page text into info and metric rows', () => {
         const bodyText = `笔记数据详情
 示例内容复盘
@@ -72,20 +147,20 @@ describe('xiaohongshu creator-note-detail', () => {
                 {
                     title: '基础数据',
                     metrics: [
-                        { label: '曝光数', value: '898204', extra: '粉丝占比 0.5%' },
-                        { label: '观看数', value: '148284', extra: '粉丝占比 0.6%' },
-                        { label: '封面点击率', value: '17.1%', extra: '粉丝 19.1%' },
-                        { label: '平均观看时长', value: '30.1秒', extra: '粉丝 17.7秒' },
-                        { label: '涨粉数', value: '101', extra: '' },
+                        { metric: '曝光数', value: '898204', extra: '粉丝占比 0.5%' },
+                        { metric: '观看数', value: '148284', extra: '粉丝占比 0.6%' },
+                        { metric: '封面点击率', value: '17.1%', extra: '粉丝 19.1%' },
+                        { metric: '平均观看时长', value: '30.1秒', extra: '粉丝 17.7秒' },
+                        { metric: '涨粉数', value: '101', extra: '' },
                     ],
                 },
                 {
                     title: '互动数据',
                     metrics: [
-                        { label: '点赞数', value: '2280', extra: '粉丝占比 3.6%' },
-                        { label: '评论数', value: '319', extra: '粉丝占比 9.4%' },
-                        { label: '收藏数', value: '466', extra: '粉丝占比 9.4%' },
-                        { label: '分享数', value: '33', extra: '粉丝占比 17.7%' },
+                        { metric: '点赞数', value: '2280', extra: '粉丝占比 3.6%' },
+                        { metric: '评论数', value: '319', extra: '粉丝占比 9.4%' },
+                        { metric: '收藏数', value: '466', extra: '粉丝占比 9.4%' },
+                        { metric: '分享数', value: '33', extra: '粉丝占比 17.7%' },
                     ],
                 },
             ],
@@ -175,4 +250,19 @@ describe('xiaohongshu creator-note-detail', () => {
         ]);
     });
 
+});
+
+it('stops when the selected Creator Center note changes while waiting', async () => {
+    const dom = new JSDOM('', { url: 'https://creator.xiaohongshu.com/statistics', runScripts: 'outside-only' });
+    dom.window.fetch = vi.fn();
+    const page = {
+        goto: vi.fn(),
+        wait: () => dom.window.history.replaceState({}, '', '?noteId=bbbbbbbbbbbbbbbbbbbbbbbb'),
+        evaluate: async source => source.includes('.shell-container')
+            ? { sections: [{ title: '基础数据', metrics: [{ metric: '曝光数', value: '10' }] }] }
+            : dom.window.eval(source),
+    };
+    try {
+        await expect(fetchCreatorNoteDetailRows(page, '6954f5e3000000001f0079f9')).rejects.toMatchObject({ code: 'COMMAND_EXEC' });
+    } finally { dom.window.close(); }
 });

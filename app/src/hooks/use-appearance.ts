@@ -74,21 +74,25 @@ export function applyAppearance(mode: ThemeMode, palette: ColorPalette): Appeara
 // Synchronously apply before React renders to prevent any un-themed frame.
 applyAppearance(readStoredTheme(), readStoredPalette());
 
-function emitSettingsChanged(next: Partial<SettingsChangedPayload>) {
-  const payload: SettingsChangedPayload = {
-    theme: next.theme ?? readStoredTheme(),
-    language: next.language ?? readStoredLanguage(),
-    palette: next.palette ?? readStoredPalette(),
-  };
+// Per-window token so async Tauri event self-echoes never revert rapid local toggles.
+const WINDOW_EVENT_SOURCE_ID =
+  typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+    ? crypto.randomUUID()
+    : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+
+type TaggedSettingsChangedPayload = SettingsChangedPayload & { sourceId?: string };
+
+function emitSettingsChanged(next: SettingsChangedPayload) {
+  const tagged: TaggedSettingsChangedPayload = { ...next, sourceId: WINDOW_EVENT_SOURCE_ID };
   if (isTauriRuntime()) {
-    void emit(SETTINGS_CHANGED_EVENT, payload);
+    void emit(SETTINGS_CHANGED_EVENT, tagged).catch(() => {});
   }
-  window.dispatchEvent(new CustomEvent(SETTINGS_CHANGED_EVENT, { detail: payload }));
+  window.dispatchEvent(new CustomEvent(SETTINGS_CHANGED_EVENT, { detail: tagged }));
 }
 
 function subscribeSettingsChanged(handler: (payload: SettingsChangedPayload) => void): () => void {
   const onDom = (e: Event) => {
-    const payload = (e as CustomEvent<SettingsChangedPayload>).detail;
+    const payload = (e as CustomEvent<TaggedSettingsChangedPayload>).detail;
     if (payload) handler(payload);
   };
   window.addEventListener(SETTINGS_CHANGED_EVENT, onDom);
@@ -96,12 +100,16 @@ function subscribeSettingsChanged(handler: (payload: SettingsChangedPayload) => 
   let cancelled = false;
   let unlistenTauri: (() => void) | null = null;
   if (isTauriRuntime()) {
-    void listen<SettingsChangedPayload>(SETTINGS_CHANGED_EVENT, (event) => {
-      if (event.payload) handler(event.payload);
-    }).then((fn) => {
-      if (cancelled) fn();
-      else unlistenTauri = fn;
-    });
+    void listen<TaggedSettingsChangedPayload>(SETTINGS_CHANGED_EVENT, (event) => {
+      const payload = event.payload;
+      if (!payload || payload.sourceId === WINDOW_EVENT_SOURCE_ID) return;
+      handler(payload);
+    })
+      .then((fn) => {
+        if (cancelled) fn();
+        else unlistenTauri = fn;
+      })
+      .catch(() => {});
   }
 
   return () => {
@@ -133,8 +141,8 @@ export function useTheme() {
 
   useEffect(() => {
     return subscribeSettingsChanged((next) => {
-      if (!isThemeMode(next.theme)) return;
-      setThemeState((prev) => (prev === next.theme ? prev : next.theme));
+      if (!next.theme || !isThemeMode(next.theme)) return;
+      setThemeState((prev) => (prev === next.theme ? prev : next.theme!));
     });
   }, []);
 
@@ -171,12 +179,39 @@ export function usePalette() {
 
   useEffect(() => {
     return subscribeSettingsChanged((next) => {
-      if (!isColorPalette(next.palette)) return;
-      setPaletteState((prev) => (prev === next.palette ? prev : next.palette));
+      if (!next.palette || !isColorPalette(next.palette)) return;
+      setPaletteState((prev) => (prev === next.palette ? prev : next.palette!));
     });
   }, []);
 
   return [palette, setPalette] as const;
+}
+
+/** Reactive resolved appearance mode (`'light' | 'dark'`) for portals like Sonner `<Toaster>`. */
+export function useResolvedAppearanceMode(): AppearanceMode {
+  const [resolved, setResolved] = useState<AppearanceMode>(() =>
+    typeof document !== 'undefined' && document.documentElement.classList.contains('dark')
+      ? 'dark'
+      : 'light',
+  );
+
+  useEffect(() => {
+    const sync = () => {
+      const next: AppearanceMode = document.documentElement.classList.contains('dark')
+        ? 'dark'
+        : 'light';
+      setResolved((prev) => (prev === next ? prev : next));
+    };
+    const observer = new MutationObserver(sync);
+    observer.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ['class', 'data-palette', 'data-theme'],
+    });
+    sync();
+    return () => observer.disconnect();
+  }, []);
+
+  return resolved;
 }
 
 export function useLanguage(osLocale?: string | null) {
@@ -203,8 +238,8 @@ export function useLanguage(osLocale?: string | null) {
 
   useEffect(() => {
     return subscribeSettingsChanged((next) => {
-      if (!isLanguage(next.language)) return;
-      setLanguageState((prev) => (prev === next.language ? prev : next.language));
+      if (!next.language || !isLanguage(next.language)) return;
+      setLanguageState((prev) => (prev === next.language ? prev : next.language!));
     });
   }, []);
 

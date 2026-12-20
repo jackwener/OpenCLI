@@ -4,11 +4,12 @@
  * Provides a typed send() function that posts a Command and returns a Result.
  */
 
+import { assertBrowserDispatch, browserCommandScope, type DaemonRunContext } from './command-scope.js';
 import { sleep } from '../utils.js';
 import type { SlotGrantData, SlotPolicy } from '../site-slots.js';
 import { BrowserConnectError, SessionBusyError } from '../errors.js';
 import { COMMAND_RESULT_UNKNOWN_CODE, COMMAND_RESULT_UNKNOWN_HINT } from '../daemon-utils.js';
-import { classifyBrowserError } from './errors.js';
+import { classifyBrowserError, isUnknownOutcomeError } from './errors.js';
 import { profileRouteParams, resolveProfileSelection } from './profile.js';
 import { DEFAULT_BROWSER_CONNECT_TIMEOUT, getConfiguredBrowserCommandTimeout } from './config.js';
 import { ensureBrowserBridgeReady } from './daemon-lifecycle.js';
@@ -37,32 +38,15 @@ export function generateRunId(): string {
   return `run_${process.pid}_${Date.now()}_${++_idCounter}`;
 }
 
-/**
- * Identity of the CLI command run currently driving the browser, attached to
- * every command so the daemon can arbitrate the write lease. Module-level and
- * one-per-invocation, matching `setDaemonCommandTimeoutSeconds`. Null for read
- * and ephemeral commands, which are never lease-arbitrated.
- */
-export interface DaemonRunContext {
-  runId: string;
-  command: string;
-  access: 'read' | 'write';
-}
-
-let _runContext: DaemonRunContext | null = null;
+export type { DaemonRunContext } from './command-scope.js';
 
 export function setDaemonRunContext(ctx: DaemonRunContext | null): void {
-  _runContext = ctx;
+  browserCommandScope().lease = ctx;
 }
 
-/**
- * Clear the run context only if it still belongs to `runId`. Used by deferred
- * cleanup (an adapter that outlived its CLI timeout settles later): by then a
- * newer run may own the context, and unconditionally nulling it would strip
- * that run's lease heartbeats mid-flight.
- */
 export function clearDaemonRunContext(runId: string): void {
-  if (_runContext?.runId === runId) _runContext = null;
+  const scope = browserCommandScope();
+  if (scope.lease?.runId === runId) scope.lease = null;
 }
 
 /**
@@ -122,20 +106,18 @@ const EXTENSION_OP_TIMEOUT_MARGIN_MS = 15_000;
 /** Client aborts only this long after the daemon timer should have fired. */
 const HTTP_TIMEOUT_MARGIN_MS = 10_000;
 
-let _userCommandTimeoutSeconds: number | null = null;
-
 /**
  * Propagate the user's `--timeout` down to the transport layer. Without this
  * the daemon/HTTP deadlines stay at their defaults and a long-running command
  * gets aborted mid-flight even though the user explicitly allowed more time.
  */
 export function setDaemonCommandTimeoutSeconds(seconds: number | null): void {
-  _userCommandTimeoutSeconds = typeof seconds === 'number' && seconds > 0 ? Math.ceil(seconds) : null;
+  browserCommandScope().timeout = typeof seconds === 'number' && seconds > 0 ? Math.ceil(seconds) : null;
 }
 
 function effectiveCommandTimeoutSeconds(params: Omit<DaemonCommand, 'id' | 'action'>): number {
   const envTimeout = getConfiguredBrowserCommandTimeout();
-  const base = _userCommandTimeoutSeconds ?? envTimeout ?? DEFAULT_COMMAND_TIMEOUT_SECONDS;
+  const base = browserCommandScope().timeout ?? envTimeout ?? DEFAULT_COMMAND_TIMEOUT_SECONDS;
   if (typeof params.timeoutMs === 'number' && params.timeoutMs > 0) {
     return Math.max(base, Math.ceil((params.timeoutMs + EXTENSION_OP_TIMEOUT_MARGIN_MS) / 1000));
   }
@@ -166,27 +148,7 @@ export function supportsCommandJournal(version: string | null | undefined, compa
   return !!compatRange && versionAtLeast(version, MIN_JOURNAL_EXTENSION_VERSION);
 }
 
-/** Error codes meaning the executor's outcome is genuinely unknown — never auto-retry. */
-const UNKNOWN_OUTCOME_CODES = new Set(['command_result_unknown', 'command_lost', 'result_evicted']);
-
-/**
- * True when a thrown error carries an unknown-outcome code — the browser-side
- * command may still be running even though the client gave up. Callers use this
- * to decide whether it is safe to release a persistent site-session lease: it is
- * not, because the still-running command keeps mutating the tab. Walks the cause
- * chain so a wrapped `BrowserCommandError` is still recognized.
- */
-export function isUnknownOutcomeError(err: unknown): boolean {
-  const seen = new Set<unknown>();
-  let current: unknown = err;
-  while (current && typeof current === 'object' && !seen.has(current)) {
-    seen.add(current);
-    const code = (current as { code?: unknown }).code;
-    if (typeof code === 'string' && UNKNOWN_OUTCOME_CODES.has(code)) return true;
-    current = (current as { cause?: unknown }).cause;
-  }
-  return false;
-}
+export { isUnknownOutcomeError } from './errors.js';
 
 /** Max transport attempts for one logical command (same id throughout). */
 const TRANSPORT_MAX_ATTEMPTS = 4;
@@ -231,6 +193,8 @@ export interface DaemonCommand extends Partial<SlotPolicy> {
   /** Target page identity (targetId). Cross-layer contract with the extension. */
   page?: string;
   code?: string;
+  /** Internal idempotent setup after a confirmed navigate. Never set for user scripts. */
+  navigationSettle?: boolean;
   chromeMethod?: string;
   chromeArgs?: unknown[];
   session?: string;
@@ -362,6 +326,8 @@ async function sendCommandRaw(
   action: DaemonCommand['action'],
   params: Omit<DaemonCommand, 'id' | 'action'>,
 ): Promise<DaemonResult> {
+  assertBrowserDispatch();
+  const { lease } = browserCommandScope();
   const timeoutSeconds = effectiveCommandTimeoutSeconds(params);
   const deadlineAt = Date.now() + timeoutSeconds * 1000;
   const rawWindowMode = process.env.OPENCLI_WINDOW;
@@ -394,6 +360,7 @@ async function sendCommandRaw(
   const ensureBridge = async (): Promise<void> => {
     // Bound the connect wait by the command's remaining budget so repeated
     // daemon failures cannot stretch the total wall time far past --timeout.
+    assertBrowserDispatch();
     const remainingSeconds = Math.ceil((deadlineAt - Date.now()) / 1000);
     const health = await ensureBrowserBridgeReady({
       timeoutSeconds: Math.max(1, Math.min(DEFAULT_BROWSER_CONNECT_TIMEOUT, remainingSeconds)),
@@ -409,6 +376,7 @@ async function sendCommandRaw(
   };
 
   for (let attempt = 1; attempt <= TRANSPORT_MAX_ATTEMPTS; attempt++) {
+    assertBrowserDispatch();
     if (attempt > 1 && Date.now() >= deadlineAt) {
       throw new BrowserCommandError(
         'Browser command deadline exhausted across transport retries.',
@@ -430,11 +398,7 @@ async function sendCommandRaw(
       // Carry the run identity so the daemon can acquire/refresh the write
       // lease on the persistent site session. The same runId across every exec
       // of one command is the heartbeat that keeps a long-running holder alive.
-      ...(_runContext && {
-        runId: _runContext.runId,
-        command: _runContext.command,
-        access: _runContext.access,
-      }),
+      ...lease,
     };
     try {
       const res = await requestDaemon('/command', {
@@ -455,7 +419,7 @@ async function sendCommandRaw(
         throw new SessionBusyError(result.error ?? 'The site session is busy.', result.errorHint);
       }
 
-      if (result.errorCode && UNKNOWN_OUTCOME_CODES.has(result.errorCode)) {
+      if (isUnknownOutcomeError({ code: result.errorCode })) {
         throw new BrowserCommandError(result.error ?? 'Browser command result is unknown', result.errorCode, result.errorHint);
       }
 
@@ -481,7 +445,7 @@ async function sendCommandRaw(
       }
 
       const advice = classifyBrowserError(new BrowserCommandError(result.error ?? '', result.errorCode));
-      if (advice.kind === 'extension-transient' && !semanticRetryUsed) {
+      if (result.errorCode && advice.kind === 'extension-transient' && !semanticRetryUsed) {
         semanticRetryUsed = true;
         id = generateId();
         await sleep(advice.delayMs);

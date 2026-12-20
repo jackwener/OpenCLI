@@ -3,9 +3,31 @@ set -eu
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="OpenCLIApp"
-APP_PATH="${APP_PATH:-$ROOT/src-tauri/target/release/bundle/macos/${APP_NAME}.app}"
 VERSION="$(cd "$ROOT" && node -e "console.log(require('./package.json').version)")"
-ARCH="${BROWSERBRIDGE_PKG_ARCH:-$(uname -m | sed 's/x86_64/x64/;s/arm64/aarch64/')}"
+HOST_ARCH="$(uname -m | sed 's/x86_64/x64/;s/arm64/aarch64/')"
+ARCH="${BROWSERBRIDGE_PKG_ARCH:-$HOST_ARCH}"
+case "$ARCH" in
+  aarch64|arm64)
+    ARCH="aarch64"
+    CARGO_TARGET="aarch64-apple-darwin"
+    ;;
+  x64|x86_64)
+    ARCH="x64"
+    CARGO_TARGET="x86_64-apple-darwin"
+    ;;
+  *)
+    echo "unsupported BROWSERBRIDGE_PKG_ARCH: $ARCH (expected aarch64 or x64)" >&2
+    exit 64
+    ;;
+esac
+
+if [ -n "${APP_PATH:-}" ]; then
+  : # explicit override
+elif [ "$ARCH" != "$HOST_ARCH" ]; then
+  APP_PATH="$ROOT/src-tauri/target/$CARGO_TARGET/release/bundle/macos/${APP_NAME}.app"
+else
+  APP_PATH="$ROOT/src-tauri/target/release/bundle/macos/${APP_NAME}.app"
+fi
 OUT_DIR="$ROOT/src-tauri/target/release/bundle/macos"
 ARCHIVE="$OUT_DIR/${APP_NAME}_${VERSION}_${ARCH}.app.tar.gz"
 TMP_DIR="$ROOT/target/updater-artifact"

@@ -22,8 +22,9 @@ export function AccountArchivePage({ language, t }: { language: Language; t: T }
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState('');
   const [addOpen, setAddOpen] = useState(false);
-  const [syncingHandle, setSyncingHandle] = useState<string | null>(null);
-  const [exportingHandle, setExportingHandle] = useState<string | null>(null);
+  const [addingAccount, setAddingAccount] = useState(false);
+  const [syncingHandles, setSyncingHandles] = useState<Set<string>>(() => new Set());
+  const [exportingHandles, setExportingHandles] = useState<Set<string>>(() => new Set());
   const [selectedHandle, setSelectedHandle] = useState<string | null>(null);
   const [pendingDelete, setPendingDelete] = useState<AccountArchiveAccount | null>(null);
   const [deleting, setDeleting] = useState(false);
@@ -45,8 +46,10 @@ export function AccountArchivePage({ language, t }: { language: Language; t: T }
     void loadAccounts();
   }, [loadAccounts]);
 
-  async function syncAccount(handle: string, limit = 200) {
-    setSyncingHandle(handle);
+  async function syncAccount(handle: string, limit = 200, fromAddDialog = false): Promise<boolean> {
+    if (syncingHandles.has(handle)) return false;
+    setSyncingHandles((prev) => new Set(prev).add(handle));
+    if (fromAddDialog) setAddingAccount(true);
     try {
       const res = await tauri.accountArchiveSyncTwitter({ handle, limit });
       const dup = Math.max(0, res.fetched - res.inserted);
@@ -55,12 +58,19 @@ export function AccountArchivePage({ language, t }: { language: Language; t: T }
           .replace('{new}', String(res.inserted))
           .replace('{dup}', String(dup)),
       );
-      setAddOpen(false);
+      if (fromAddDialog) setAddOpen(false);
       await loadAccounts();
+      return true;
     } catch (error) {
       toast.error(`${t('archiveSyncFailed')}: ${formatError(error)}`);
+      return false;
     } finally {
-      setSyncingHandle(null);
+      if (fromAddDialog) setAddingAccount(false);
+      setSyncingHandles((prev) => {
+        const next = new Set(prev);
+        next.delete(handle);
+        return next;
+      });
     }
   }
 
@@ -69,7 +79,8 @@ export function AccountArchivePage({ language, t }: { language: Language; t: T }
     format: 'jsonl' | 'markdown',
     query?: string,
   ) {
-    setExportingHandle(handle);
+    if (exportingHandles.has(handle)) return;
+    setExportingHandles((prev) => new Set(prev).add(handle));
     try {
       const res = await tauri.accountArchiveExport({
         account: handle,
@@ -92,7 +103,11 @@ export function AccountArchivePage({ language, t }: { language: Language; t: T }
     } catch (error) {
       toast.error(`${t('archiveExportFailed')}: ${formatError(error)}`);
     } finally {
-      setExportingHandle(null);
+      setExportingHandles((prev) => {
+        const next = new Set(prev);
+        next.delete(handle);
+        return next;
+      });
     }
   }
 
@@ -129,8 +144,8 @@ export function AccountArchivePage({ language, t }: { language: Language; t: T }
       <AccountDetailView
         account={selectedAccount}
         language={language}
-        syncing={syncingHandle === selectedAccount.handle}
-        exporting={exportingHandle === selectedAccount.handle}
+        syncing={syncingHandles.has(selectedAccount.handle)}
+        exporting={exportingHandles.has(selectedAccount.handle)}
         onBack={() => setSelectedHandle(null)}
         onSync={() => void syncAccount(selectedAccount.handle, 200)}
         onExport={(format, query) => void exportAccount(selectedAccount.handle, format, query)}
@@ -192,8 +207,8 @@ export function AccountArchivePage({ language, t }: { language: Language; t: T }
               key={`${account.platform}:${account.handle}`}
               account={account}
               language={language}
-              syncing={syncingHandle === account.handle}
-              exporting={exportingHandle === account.handle}
+              syncing={syncingHandles.has(account.handle)}
+              exporting={exportingHandles.has(account.handle)}
               onSync={() => void syncAccount(account.handle, 200)}
               onBrowse={() => setSelectedHandle(account.handle)}
               onExport={(format) => void exportAccount(account.handle, format)}
@@ -207,8 +222,8 @@ export function AccountArchivePage({ language, t }: { language: Language; t: T }
       <AddAccountDialog
         open={addOpen}
         onOpenChange={setAddOpen}
-        syncing={Boolean(syncingHandle)}
-        onSubmit={syncAccount}
+        syncing={addingAccount}
+        onSubmit={(handle, limit) => syncAccount(handle, limit, true)}
         t={t}
       />
 

@@ -91,6 +91,15 @@ describe('evalExpr', () => {
   it('supports a quoted pipe as a join separator in a rendered template', () => {
     expect(render("tags: ${{ item.tags | join('|') }}", { item: { tags: ['a', 'b'] } })).toBe('tags: a|b');
   });
+  it.each([
+    ["replace('a','x,y')", 'a a', 'x,y x,y'],
+    ["replace(',', ';')", 'a,b,c', 'a;b;c'],
+    ['replace("x,y", "a,b") | upper', 'x,y!', 'A,B!'],
+    ["replace('x,y')", 'x,y', 'x,y'],
+    ['replace(a,b)', 'a', 'b'],
+  ])('respects argument boundaries in %s', (filter, x, expected) => {
+    expect(evalExpr('item.x | ' + filter, { item: { x } })).toBe(expected);
+  });
   it('chains filters whose arguments contain pipes', () => {
     expect(evalExpr("item.title | replace('|', '-') | upper", { item: { title: 'a|b' } })).toBe('A-B');
   });
@@ -134,6 +143,16 @@ describe('evalExpr', () => {
   it('applies join filter', () => {
     expect(evalExpr('item.tags | join(,)', { item: { tags: ['a', 'b', 'c'] } })).toBe('a,b,c');
   });
+
+  it.each(["''", '""'])('preserves an explicit empty join separator %s', (separator) => {
+    expect(render('${{ item.parts | join(' + separator + ') }}', {
+      item: { parts: ['https://example.com/', 'article/', '123'] },
+    })).toBe('https://example.com/article/123');
+  });
+
+  it('uses the default separator when join has no argument', () => {
+    expect(evalExpr('item.tags | join', { item: { tags: ['a', 'b'] } })).toBe('a, b');
+  });
   it('applies upper filter', () => {
     expect(evalExpr('item.name | upper', { item: { name: 'hello' } })).toBe('HELLO');
   });
@@ -148,6 +167,32 @@ describe('evalExpr', () => {
   });
   it('applies length filter', () => {
     expect(evalExpr('item.items | length', { item: { items: [1, 2, 3] } })).toBe(3);
+  });
+  it.each([
+    ['https://cdn.example/images/photo.jpg?token=a.b#preview', 'photo.jpg', '.jpg'],
+    ['https://cdn.example/images/photo.jpg?next=/other/file.png', 'photo.jpg', '.jpg'],
+    ['https://cdn.example/images/photo.jpg#preview/other.png', 'photo.jpg', '.jpg'],
+    ['https://cdn.example/download?format=.json', 'download', ''],
+    ['file:///tmp/report.pdf?version=2#page=1', 'report.pdf', '.pdf'],
+    ['https://example.com/图片/中文 名.jpg', '中文 名.jpg', '.jpg'],
+    ['https://example.com/%E5%9B%BE%E7%89%87%2Ejpg', '图片.jpg', '.jpg'],
+    ['https://example.com/report.pdf/?next=/file.txt', 'report.pdf', '.pdf'],
+    ['https://example.com/?download=1', '', ''],
+    ['https://example.com/a%2Fb%5Cc.jpg', 'a%2Fb%5Cc.jpg', '.jpg'],
+    ['https://example.com/bad%zz.txt', 'bad%zz.txt', '.txt'],
+  ])('extracts filenames from the pathname of %s', (url, basename, ext) => {
+    expect(evalExpr('item.url | basename', { item: { url } })).toBe(basename);
+    expect(evalExpr('item.url | ext', { item: { url } })).toBe(ext);
+  });
+  it.each([
+    ['/tmp/report.pdf', 'report.pdf', '.pdf'],
+    [String.raw`C:\reports\report.pdf`, 'report.pdf', '.pdf'],
+    ['report?draft#1.txt', 'report?draft#1.txt', '.txt'],
+    ['archive.tar.gz', 'archive.tar.gz', '.gz'],
+    ['README', 'README', ''],
+  ])('preserves filename filters for the local path %s', (url, basename, ext) => {
+    expect(evalExpr('item.url | basename', { item: { url } })).toBe(basename);
+    expect(evalExpr('item.url | ext', { item: { url } })).toBe(ext);
   });
   it('applies json filter to strings with quotes', () => {
     expect(evalExpr('args.keyword | json', { args: { keyword: "O'Reilly" } })).toBe('"O\'Reilly"');
@@ -167,6 +212,18 @@ describe('render', () => {
   it('renders multiple inline expressions', () => {
     expect(render('${{ item.first }}-${{ item.second }}', { item: { first: 'X', second: 'Y' } })).toBe('X-Y');
   });
+  it('uses the same expression boundaries for typed and interpolated values', () => {
+    const nested = '${{ {nested: {id: item.id}} }}';
+    expect(render('  ' + nested + '  ', { item: { id: 2 } })).toEqual({ nested: { id: 2 } });
+    expect(render('id=${{ ({nested: {id: item.id}}).nested.id }}-${{ index }}', { item: { id: 2 }, index: 1 })).toBe('id=2-1');
+    expect(render('value=${{ `${item.id}}}` }}!', { item: { id: 2 } })).toBe('value=2}}!');
+  });
+
+  it('keeps a bare filter separator and an incomplete placeholder literal', () => {
+    expect(render('path=${{ item.parts | join(/) }}&n=${{ index }} ${{ unfinished', { item: { parts: ['a', 'b'] }, index: 1 }))
+      .toBe('path=a/b&n=1 ${{ unfinished');
+  });
+
   it('returns non-string values as-is', () => {
     expect(render(42, {})).toBe(42);
     expect(render(null, {})).toBeNull();
@@ -237,5 +294,37 @@ describe('sanitizeContext (via VM sandbox path)', () => {
     const ctx = { args };
     // The expression must not throw even if the args object has a cycle.
     expect(() => evalExpr('args.keep || "fallback"', ctx)).not.toThrow();
+  });
+
+  it('leaves unused source collections untouched even for a row property named data', () => {
+    let reads = 0;
+    const source = [{ get n() { reads++; return 7; } }];
+    const ctx = { item: { data: 3 }, index: 4, data: source, root: source };
+    expect(evalExpr('index + 1', ctx)).toBe(5);
+    expect(evalExpr('Number(item.data)', ctx)).toBe(3);
+    expect(reads).toBe(0);
+    expect(evalExpr('data[0].n + root.length', ctx)).toBe(8);
+  });
+
+  it('observes updates to a reused input object without leaking changes back', () => {
+    const ctx = { item: { count: 1 } };
+    expect(evalExpr('item.count++', ctx)).toBe(1);
+    expect(ctx.item.count).toBe(1);
+    ctx.item.count = 7;
+    expect(evalExpr('item.count + 1', ctx)).toBe(8);
+  });
+
+  it('does not retain reassigned globals between evaluations', () => {
+    expect(evalExpr('Math = 1', {})).toBe(1);
+    expect(evalExpr('Math.ceil(1.5)', {})).toBe(2);
+  });
+
+  it('keeps indirect and escaped source reads isolated across VM evaluations', () => {
+    const ctx = { data: [{ n: 7 }], root: [1, 2] };
+    expect(evalExpr('this["data"][0].n + this.root.length', ctx)).toBe(9);
+    expect(evalExpr('d\\u0061ta[0].n + r\\u006fot.length', ctx)).toBe(9);
+    expect(evalExpr('data[0].n++', ctx)).toBe(7);
+    expect(evalExpr('data[0].n++', ctx)).toBe(7);
+    expect(ctx.data[0].n).toBe(7);
   });
 });

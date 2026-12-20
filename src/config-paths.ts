@@ -11,6 +11,11 @@ export function getOpenCliConfigDir(homeDir: string = os.homedir()): string {
   return path.join(homeDir, '.opencli');
 }
 
+/** Root OpenCLI user config file path: `<configDir>/config.json`. */
+export function getOpenCliConfigPath(homeDir?: string): string {
+  return path.join(getOpenCliConfigDir(homeDir), 'config.json');
+}
+
 /** User adapter overrides directory: `<configDir>/clis`. */
 export function getUserClisDir(homeDir?: string): string {
   return path.join(getOpenCliConfigDir(homeDir), 'clis');

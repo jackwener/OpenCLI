@@ -3,7 +3,7 @@ import { cli, Strategy } from '@jackwener/opencli/registry';
 cli({
   site: 'binance',
   name: 'gainers',
-    access: 'read',
+  access: 'read',
   description: 'Top gaining trading pairs by 24h price change',
   domain: 'data-api.binance.vision',
   strategy: Strategy.PUBLIC,
@@ -15,9 +15,9 @@ cli({
   pipeline: [
     { fetch: { url: 'https://data-api.binance.vision/api/v3/ticker/24hr' } },
     { filter: 'item.priceChangePercent' },
-    { map: { symbol: '${{ item.symbol }}', price: '${{ item.lastPrice }}', change_24h: '${{ item.priceChangePercent }}', volume: '${{ item.quoteVolume }}', sort_change: '${{ Number(item.priceChangePercent) }}' } },
-    { sort: { by: 'sort_change', order: 'desc' } },
-    { map: { rank: '${{ index + 1 }}', symbol: '${{ item.symbol }}', price: '${{ item.lastPrice }}', change_24h: '${{ item.priceChangePercent }}', volume: '${{ item.quoteVolume }}' } },
+    { map: { ticker: '${{ item }}', sort_key: '${{ Number(item.priceChangePercent) }}' } },
+    { sort: { by: 'sort_key', order: 'desc' } },
     { limit: '${{ args.limit }}' },
+    { map: { rank: '${{ index + 1 }}', symbol: '${{ item.ticker.symbol }}', price: '${{ item.ticker.lastPrice }}', change_24h: '${{ item.ticker.priceChangePercent }}', volume: '${{ item.ticker.quoteVolume }}' } },
   ],
 });

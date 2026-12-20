@@ -6,6 +6,7 @@
  * Flow: ArticleData → TurndownService → image download → frontmatter → .md file
  */
 
+import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import TurndownService from 'turndown';
@@ -416,7 +417,9 @@ export async function downloadArticle(
     cleanSelectors,
   );
 
-  const safeTitle = sanitizeFilename(data.title, maxTitleLength);
+  // Keep repeat downloads stable without merging distinct punctuation-only articles.
+  const safeTitle = sanitizeFilename(data.title, maxTitleLength) ||
+    `untitled-${createHash('sha256').update(data.sourceUrl || `${data.title}\n${data.contentHtml}`).digest('hex').slice(0, 12)}`;
 
   // Download images only when writing to disk. In stdout mode remote URLs
   // stay intact so the piped output is self-contained.

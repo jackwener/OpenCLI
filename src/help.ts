@@ -1,6 +1,6 @@
 import { Command, type Argument as CommanderArgument, type Option as CommanderOption } from 'commander';
 import yaml from 'js-yaml';
-import { OUTPUT_FORMATS } from './output-format.js';
+import { OUTPUT_FORMAT_HELP, OUTPUT_FORMATS } from './output-format.js';
 import type { Arg, CliCommand } from './registry.js';
 import { fullName } from './registry.js';
 import { formatCommandExample } from './serialization.js';
@@ -31,7 +31,7 @@ const COMMON_OPTIONS = [
   {
     flags: '-f, --format <fmt>',
     name: 'format',
-    help: 'Output format: table, plain, json, yaml, md, csv',
+    help: OUTPUT_FORMAT_HELP,
     default: 'json',
     choices: OUTPUT_FORMATS,
   },
@@ -156,6 +156,7 @@ export function formatRootAdapterHelpText(groups: RootAdapterGroups): string {
 function compactArg(arg: Arg): Record<string, unknown> {
   return {
     name: arg.name,
+    ...(arg.short ? { short: arg.short } : {}),
     ...(arg.type && arg.type !== 'string' ? { type: arg.type } : {}),
     ...(arg.positional ? { positional: true } : {}),
     ...(arg.required ? { required: true } : {}),
@@ -408,9 +409,9 @@ function formatPositionals(args: readonly Arg[]): string {
     .join(' ');
 }
 
-function formatCommandOptionTerm(arg: Arg): string {
-  if (arg.required || arg.valueRequired) return `--${arg.name} <value>`;
-  return `--${arg.name} [value]`;
+export function formatCommandOptionTerm(arg: Arg): string {
+  const prefix = arg.short ? `-${arg.short}, ` : '';
+  return `${prefix}--${arg.name} ${arg.required || arg.valueRequired ? '<value>' : '[value]'}`;
 }
 
 export function formatCommandListTerm(cmd: CliCommand): string {
@@ -492,7 +493,7 @@ export function commandHelpData(cmd: CliCommand): Record<string, unknown> {
     ...compactCommand(cmd),
     common_options: COMMON_OPTIONS.map(compactCommonOption),
     ...(cmd.browser ? { browser_common_options: BROWSER_COMMON_OPTIONS.map(compactCommonOption) } : {}),
-    output_formats: ['table', 'plain', 'yaml', 'json', 'md', 'csv'],
+    output_formats: OUTPUT_FORMATS,
   };
 }
 
