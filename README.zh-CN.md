@@ -26,13 +26,13 @@
   </tr>
   <tr>
     <td width="252" valign="middle" align="center">
-      <a href="https://ipcrazy.com/zh?utm_source=opencli&amp;utm_medium=sponsor&amp;ref=opencli"><img src="assets/ipcrazy.png" width="80" height="80" alt="IPCrazy"><br><b>IPCrazy</b></a>
+      <a href="https://ipcrazy.com/zh?utm_source=opencli&amp;utm_medium=sponsor&amp;ref=opencli"><img src="assets/ipcrazy.png" width="80" height="80" alt="IPCrazy"></a>
     </td>
     <td valign="middle"><b>赞助商 <a href="https://ipcrazy.com/zh?utm_source=opencli&amp;utm_medium=sponsor&amp;ref=opencli">IPCrazy</a></b> — 覆盖 229 个国家/地区的纯净住宅与静态 ISP 代理（HTTP/SOCKS5），原生支持 @ipcrazy/mcp-server 接入 AI Agent 与浏览器自动化——$1.69/GB 起，$1 起充。</td>
   </tr>
   <tr>
     <td width="252" valign="middle" align="center">
-      <a href="https://crazyrouter.com/zh?utm_source=opencli&amp;utm_medium=sponsor&amp;ref=opencli"><img src="assets/crazyrouter.png" width="80" height="80" alt="CrazyRouter"><br><b>CrazyRouter</b></a>
+      <a href="https://crazyrouter.com/zh?utm_source=opencli&amp;utm_medium=sponsor&amp;ref=opencli"><img src="assets/crazyrouter.png" width="80" height="80" alt="CrazyRouter"></a>
     </td>
     <td valign="middle"><b>赞助商 <a href="https://crazyrouter.com/zh?utm_source=opencli&amp;utm_medium=sponsor&amp;ref=opencli">CrazyRouter</a></b> — 专为 Claude Code、Cursor 与 AI Agent 打造的一站式大模型 API 网关：一个 Key 畅调 Claude、GPT、Gemini、DeepSeek 等 600+ 模型，按量计费、稳定低延迟。</td>
   </tr>
