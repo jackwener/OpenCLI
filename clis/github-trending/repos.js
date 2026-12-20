@@ -1,27 +1,17 @@
 // github-trending — repositories from https://github.com/trending (public HTML, no auth).
 import { cli, Strategy } from '@jackwener/opencli/registry';
-import { ArgumentError, CommandExecutionError, EmptyResultError } from '@jackwener/opencli/errors';
+import { CommandExecutionError, EmptyResultError } from '@jackwener/opencli/errors';
+import {
+    cleanText,
+    decodeHtmlEntities,
+    fetchTrendingHtml,
+    hasExplicitEmptyTrending,
+    parseLimit,
+    parseSince,
+    stripTags,
+} from './utils.js';
 
-const SINCE = {
-    daily: 'daily',
-    weekly: 'weekly',
-    monthly: 'monthly',
-};
-
-function decodeHtmlEntities(value) {
-    return String(value ?? '')
-        .replace(/&amp;/g, '&')
-        .replace(/&lt;/g, '<')
-        .replace(/&gt;/g, '>')
-        .replace(/&quot;/g, '"')
-        .replace(/&#0?39;/g, "'")
-        .replace(/&#x27;/gi, "'")
-        .replace(/&nbsp;/g, ' ');
-}
-
-function stripTags(value) {
-    return String(value ?? '').replace(/<[^>]*>/g, '');
-}
+const PARSER_DRIFT_HINT = 'GitHub Trending HTML structure may have changed; check https://github.com/trending and update the adapter if needed.';
 
 function parseCount(value) {
     if (value == null) return null;
@@ -37,14 +27,9 @@ function escapeRegExp(value) {
 function assertCount(value, field, repo) {
     const count = parseCount(value);
     if (count == null) {
-        throw new CommandExecutionError(`github-trending parser drift: missing ${field} for ${repo}`);
+        throw new CommandExecutionError(`github-trending parser drift: missing ${field} for ${repo}`, PARSER_DRIFT_HINT);
     }
     return count;
-}
-
-function hasExplicitEmptyTrending(html) {
-    return /don.t have any trending repositories/i.test(stripTags(html))
-        || /no trending repositories/i.test(stripTags(html));
 }
 
 function parseTrendingHtml(html, limit) {
@@ -53,8 +38,8 @@ function parseTrendingHtml(html, limit) {
     const rows = [];
 
     if (blocks.length === 0) {
-        if (hasExplicitEmptyTrending(html)) return rows;
-        throw new CommandExecutionError('github-trending parser drift: no repository rows found');
+        if (hasExplicitEmptyTrending(html, 'repositories')) return rows;
+        throw new CommandExecutionError('github-trending parser drift: no repository rows found', PARSER_DRIFT_HINT);
     }
 
     for (const raw of blocks) {
@@ -62,17 +47,15 @@ function parseTrendingHtml(html, limit) {
 
         const nameMatch = block.match(/<h2\b[\s\S]*?href="\/([^"/?#]+\/[^"/?#]+)"/);
         if (!nameMatch) {
-            throw new CommandExecutionError('github-trending parser drift: missing repository link');
+            throw new CommandExecutionError('github-trending parser drift: missing repository link', PARSER_DRIFT_HINT);
         }
         const repo = decodeHtmlEntities(nameMatch[1]).trim();
         if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo)) {
-            throw new CommandExecutionError(`github-trending parser drift: invalid repository identity "${repo}"`);
+            throw new CommandExecutionError(`github-trending parser drift: invalid repository identity "${repo}"`, PARSER_DRIFT_HINT);
         }
 
         const descMatch = block.match(/<p class="col-9 color-fg-muted[^"]*">([\s\S]*?)<\/p>/);
-        const description = descMatch
-            ? decodeHtmlEntities(stripTags(descMatch[1]).replace(/\s+/g, ' ')).trim()
-            : '';
+        const description = descMatch ? cleanText(descMatch[1]) : '';
 
         const langMatch = block.match(/<span itemprop="programmingLanguage">([\s\S]*?)<\/span>/);
         const language = langMatch ? decodeHtmlEntities(stripTags(langMatch[1])).trim() : null;
@@ -111,42 +94,11 @@ cli({
     ],
     columns: ['rank', 'repo', 'description', 'language', 'stars', 'forks', 'starsSince', 'url'],
     func: async (args) => {
-        const sinceKey = String(args.since ?? 'daily').toLowerCase();
-        const since = SINCE[sinceKey];
-        if (!since) {
-            throw new ArgumentError(`Unknown --since "${sinceKey}". Valid: ${Object.keys(SINCE).join(', ')}`);
-        }
-
-        const n = Number(args.limit ?? 25);
-        if (!Number.isInteger(n) || n <= 0) {
-            throw new ArgumentError('--limit must be a positive integer');
-        }
-        if (n > 25) {
-            throw new ArgumentError('--limit must be <= 25 (GitHub Trending lists at most 25 repositories)');
-        }
-        const limit = n;
-
+        const since = parseSince(args.since);
+        const limit = parseLimit(args.limit, 'repositories');
         const language = String(args.language ?? '').trim();
-        const path = language ? `/trending/${encodeURIComponent(language)}` : '/trending';
-        const url = new URL(`https://github.com${path}`);
-        url.searchParams.set('since', since);
+        const html = await fetchTrendingHtml('/trending', { language, since });
 
-        let resp;
-        try {
-            resp = await fetch(url, {
-                headers: {
-                    'User-Agent': 'Mozilla/5.0 (compatible; opencli/github-trending)',
-                    Accept: 'text/html',
-                },
-            });
-        } catch (error) {
-            throw new CommandExecutionError(`github-trending request failed: ${error?.message || error}`);
-        }
-        if (!resp.ok) {
-            throw new CommandExecutionError(`github-trending request failed: HTTP ${resp.status}`);
-        }
-
-        const html = await resp.text();
         const rows = parseTrendingHtml(html, limit);
         if (rows.length === 0) {
             throw new EmptyResultError('github-trending', language

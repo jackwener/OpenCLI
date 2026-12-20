@@ -1,46 +1,46 @@
 // github-trending developers — developers from https://github.com/trending/developers (public HTML, no auth).
 import { cli, Strategy } from '@jackwener/opencli/registry';
-import { ArgumentError, CommandExecutionError, EmptyResultError } from '@jackwener/opencli/errors';
-
-const SINCE = {
-    daily: 'daily',
-    weekly: 'weekly',
-    monthly: 'monthly',
-};
+import { CommandExecutionError, EmptyResultError } from '@jackwener/opencli/errors';
+import {
+    cleanText,
+    decodeHtmlEntities,
+    fetchTrendingHtml,
+    hasExplicitEmptyTrending,
+    parseLimit,
+    parseSince,
+} from './utils.js';
 
 const LOGIN_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?$/;
 const REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
-
-function decodeHtmlEntities(value) {
-    return String(value ?? '')
-        .replace(/&lt;/g, '<')
-        .replace(/&gt;/g, '>')
-        .replace(/&quot;/g, '"')
-        .replace(/&#0?39;/g, "'")
-        .replace(/&#x27;/gi, "'")
-        .replace(/&nbsp;/g, ' ')
-        .replace(/&amp;/g, '&');
-}
-
-function stripTags(value) {
-    return String(value ?? '').replace(/<[^>]*>/g, '');
-}
-
-function cleanText(value) {
-    return decodeHtmlEntities(stripTags(value)).replace(/\s+/g, ' ').trim();
-}
-
-function hasExplicitEmptyTrending(html) {
-    return /don.t have any trending developers/i.test(stripTags(html));
-}
+const PARSER_DRIFT_HINT = 'GitHub Trending HTML structure may have changed; check https://github.com/trending/developers and update the adapter if needed.';
 
 // Each developer row is `<article class="Box-row ...">` and contains a nested
-// `<article>` for the popular repo, so rows are split at each Box-row start
-// instead of matching up to the first `</article>`.
+// `<article>` for the popular repo, so track <article> tag depth to slice each
+// row cleanly up to its matching `</article>` without bleeding into page footer.
 function splitRows(html) {
-    const starts = Array.from(html.matchAll(/<article\b[^>]*class="[^"]*\bBox-row\b[^"]*"[^>]*>/g))
-        .map((match) => match.index);
-    return starts.map((start, i) => html.slice(start, i + 1 < starts.length ? starts[i + 1] : undefined));
+    const starts = Array.from(html.matchAll(/<article\b[^>]*class="[^"]*\bBox-row\b[^"]*"[^>]*>/g));
+    return starts.map((match, i) => {
+        const start = match.index;
+        const contentStart = start + match[0].length;
+        const nextStart = i + 1 < starts.length ? starts[i + 1].index : html.length;
+        const segment = html.slice(contentStart, nextStart);
+        const tagRe = /<\/?article\b[^>]*>/gi;
+        let depth = 1;
+        let tagMatch;
+        while ((tagMatch = tagRe.exec(segment)) !== null) {
+            if (tagMatch[0].startsWith('</')) {
+                depth -= 1;
+                if (depth === 0) {
+                    return html.slice(start, contentStart + tagMatch.index + tagMatch[0].length);
+                }
+            } else if (!tagMatch[0].endsWith('/>')) {
+                depth += 1;
+            }
+        }
+        const boundary = segment.search(/<\/main\b|<footer\b/i);
+        const end = boundary === -1 ? nextStart : contentStart + boundary;
+        return html.slice(start, end);
+    });
 }
 
 function parseDevelopersHtml(html, limit) {
@@ -49,19 +49,19 @@ function parseDevelopersHtml(html, limit) {
     const rows = [];
 
     if (blocks.length === 0) {
-        if (hasExplicitEmptyTrending(text)) return rows;
-        throw new CommandExecutionError('github-trending parser drift: no developer rows found');
+        if (hasExplicitEmptyTrending(text, 'developers')) return rows;
+        throw new CommandExecutionError('github-trending parser drift: no developer rows found', PARSER_DRIFT_HINT);
     }
 
     for (const block of blocks) {
         const heading = block.match(/<h1\b[^>]*class="h3 lh-condensed"[^>]*>([\s\S]*?)<\/h1>/);
         const loginMatch = heading?.[1].match(/href="\/([^"/?#]+)"/);
         if (!loginMatch) {
-            throw new CommandExecutionError('github-trending parser drift: missing developer link');
+            throw new CommandExecutionError('github-trending parser drift: missing developer link', PARSER_DRIFT_HINT);
         }
         const username = decodeHtmlEntities(loginMatch[1]).trim();
         if (!LOGIN_RE.test(username)) {
-            throw new CommandExecutionError(`github-trending parser drift: invalid developer login "${username}"`);
+            throw new CommandExecutionError(`github-trending parser drift: invalid developer login "${username}"`, PARSER_DRIFT_HINT);
         }
 
         // GitHub shows the login under the heading only when the account has a
@@ -76,7 +76,10 @@ function parseDevelopersHtml(html, limit) {
             const repoMatch = repoHeading[1].match(/href="\/([^"?#]+)"/);
             popularRepo = repoMatch ? decodeHtmlEntities(repoMatch[1]).trim() : '';
             if (!REPO_RE.test(popularRepo)) {
-                throw new CommandExecutionError(`github-trending parser drift: invalid popular repository "${popularRepo}" for ${username}`);
+                throw new CommandExecutionError(
+                    `github-trending parser drift: invalid popular repository "${popularRepo}" for ${username}`,
+                    PARSER_DRIFT_HINT,
+                );
             }
             const descMatch = block.slice(repoHeading.index + repoHeading[0].length)
                 .match(/^\s*<div\b[^>]*class="f6 color-fg-muted mt-1"[^>]*>([\s\S]*?)<\/div>/);
@@ -86,8 +89,8 @@ function parseDevelopersHtml(html, limit) {
         rows.push({
             username,
             name,
-            popularRepo,
-            popularRepoDescription,
+            popular_repo: popularRepo,
+            popular_repo_description: popularRepoDescription,
             url: `https://github.com/${username}`,
         });
         if (rows.length >= limit) break;
@@ -108,44 +111,13 @@ cli({
         { name: 'language', type: 'string', default: '', help: 'Filter by programming language slug, e.g. python, rust, "c++"' },
         { name: 'limit', type: 'int', default: 25, help: 'Number of developers to return (max 25)' },
     ],
-    columns: ['rank', 'username', 'name', 'popularRepo', 'popularRepoDescription', 'url'],
+    columns: ['rank', 'username', 'name', 'popular_repo', 'popular_repo_description', 'url'],
     func: async (args) => {
-        const sinceKey = String(args.since ?? 'daily').toLowerCase();
-        const since = SINCE[sinceKey];
-        if (!since) {
-            throw new ArgumentError(`Unknown --since "${sinceKey}". Valid: ${Object.keys(SINCE).join(', ')}`);
-        }
-
-        const n = Number(args.limit ?? 25);
-        if (!Number.isInteger(n) || n <= 0) {
-            throw new ArgumentError('--limit must be a positive integer');
-        }
-        if (n > 25) {
-            throw new ArgumentError('--limit must be <= 25 (GitHub Trending lists at most 25 developers)');
-        }
-        const limit = n;
-
+        const since = parseSince(args.since);
+        const limit = parseLimit(args.limit, 'developers');
         const language = String(args.language ?? '').trim();
-        const path = language ? `/trending/developers/${encodeURIComponent(language)}` : '/trending/developers';
-        const url = new URL(`https://github.com${path}`);
-        url.searchParams.set('since', since);
+        const html = await fetchTrendingHtml('/trending/developers', { language, since });
 
-        let resp;
-        try {
-            resp = await fetch(url, {
-                headers: {
-                    'User-Agent': 'Mozilla/5.0 (compatible; opencli/github-trending)',
-                    Accept: 'text/html',
-                },
-            });
-        } catch (error) {
-            throw new CommandExecutionError(`github-trending request failed: ${error?.message || error}`);
-        }
-        if (!resp.ok) {
-            throw new CommandExecutionError(`github-trending request failed: HTTP ${resp.status}`);
-        }
-
-        const html = await resp.text();
         const rows = parseDevelopersHtml(html, limit);
         if (rows.length === 0) {
             throw new EmptyResultError('github-trending', language
@@ -153,8 +125,15 @@ cli({
                 : `no trending developers (${since})`);
         }
 
-        return rows.map((row, index) => ({ rank: index + 1, ...row }));
+        return rows.map((row, index) => ({
+            rank: index + 1,
+            username: row.username,
+            name: row.name,
+            popular_repo: row.popular_repo,
+            popular_repo_description: row.popular_repo_description,
+            url: row.url,
+        }));
     },
 });
 
-export const __test__ = { parseDevelopersHtml };
+export const __test__ = { parseDevelopersHtml, splitRows };

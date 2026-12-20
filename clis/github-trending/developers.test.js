@@ -1,9 +1,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ArgumentError, CommandExecutionError, EmptyResultError } from '@jackwener/opencli/errors';
 import { getRegistry } from '@jackwener/opencli/registry';
+import { decodeHtmlEntities } from './utils.js';
 import { __test__ } from './developers.js';
+import './repos.js';
 
-const { parseDevelopersHtml } = __test__;
+const { parseDevelopersHtml, splitRows } = __test__;
 
 // Trimmed from the server-rendered https://github.com/trending/developers markup,
 // including its `class="..." >` spacing and the nested popular-repo <article>.
@@ -41,31 +43,64 @@ afterEach(() => {
     vi.unstubAllGlobals();
 });
 
+describe('github-trending utils - decodeHtmlEntities', () => {
+    it('decodes &amp; last so double-encoded entities are not unescaped twice', () => {
+        expect(decodeHtmlEntities('&amp;lt;script&amp;gt; &amp;quot;a&amp;quot; &amp;amp;')).toBe('&lt;script&gt; &quot;a&quot; &amp;');
+    });
+});
+
 describe('github-trending developers - parseDevelopersHtml', () => {
     it('parses logins, display names and popular repos across nested articles', () => {
         expect(parseDevelopersHtml(PAGE, 25)).toEqual([
             {
                 username: 'tt-a1i',
                 name: '',
-                popularRepo: 'tt-a1i/archify',
-                popularRepoDescription: 'Turn any idea & plan into a diagram',
+                popular_repo: 'tt-a1i/archify',
+                popular_repo_description: 'Turn any idea & plan into a diagram',
                 url: 'https://github.com/tt-a1i',
             },
             {
                 username: 'koala73',
                 name: 'Elie Habib',
-                popularRepo: 'koala73/worldmonitor',
-                popularRepoDescription: 'Real-time "global" dashboard',
+                popular_repo: 'koala73/worldmonitor',
+                popular_repo_description: 'Real-time "global" dashboard',
                 url: 'https://github.com/koala73',
             },
             {
                 username: 'jay23606',
                 name: 'Jay',
-                popularRepo: '',
-                popularRepoDescription: '',
+                popular_repo: '',
+                popular_repo_description: '',
                 url: 'https://github.com/jay23606',
             },
         ]);
+    });
+
+    it('bounds the final Box-row so page footer HTML cannot corrupt the last developer', () => {
+        const pageWithFooter = `<main><div class="Box">
+${row({ login: 'tt-a1i', rank: 1, repo: 'tt-a1i/archify', description: 'Diagram tool' })}
+${row({ login: 'bare-dev', rank: 2 })}
+</div></main>
+<footer class="footer">
+  <p class="f4 text-normal mb-1"><a href="/footer-login">footer-login</a></p>
+  <article>
+    <h1 class="h4 lh-condensed"><a href="/footer-org/footer-repo">footer-repo</a></h1>
+    <div class="f6 color-fg-muted mt-1">Footer noise</div>
+  </article>
+</footer>`;
+
+        const blocks = splitRows(pageWithFooter);
+        expect(blocks).toHaveLength(2);
+        expect(blocks[1]).not.toContain('footer-repo');
+        expect(blocks[1]).not.toContain('footer-login');
+
+        expect(parseDevelopersHtml(pageWithFooter, 25)[1]).toEqual({
+            username: 'bare-dev',
+            name: '',
+            popular_repo: '',
+            popular_repo_description: '',
+            url: 'https://github.com/bare-dev',
+        });
     });
 
     it('stops at the limit', () => {
@@ -77,8 +112,14 @@ describe('github-trending developers - parseDevelopersHtml', () => {
         expect(parseDevelopersHtml(empty, 25)).toEqual([]);
     });
 
-    it('treats a page without rows or an empty state as parser drift', () => {
-        expect(() => parseDevelopersHtml('<html><body>redesigned</body></html>', 25)).toThrow(CommandExecutionError);
+    it('treats a page without rows or an empty state as parser drift with an actionable hint', () => {
+        try {
+            parseDevelopersHtml('<html><body>redesigned</body></html>', 25);
+            expect.fail('expected CommandExecutionError');
+        } catch (err) {
+            expect(err).toBeInstanceOf(CommandExecutionError);
+            expect(err.hint).toBeTruthy();
+        }
     });
 
     it('treats a row without a developer heading as parser drift', () => {
@@ -90,23 +131,29 @@ describe('github-trending developers - parseDevelopersHtml', () => {
 describe('github-trending developers - command', () => {
     const command = getRegistry().get('github-trending/developers');
 
-    it('requests the language and period page and ranks the rows', async () => {
+    it('requests the language and period page with a timeout signal and ranks the rows', async () => {
         const fetchMock = vi.fn().mockResolvedValue(htmlResponse(PAGE));
         vi.stubGlobal('fetch', fetchMock);
 
         const rows = await command.func({ language: 'c++', since: 'Weekly', limit: 2 });
 
         expect(String(fetchMock.mock.calls[0][0])).toBe('https://github.com/trending/developers/c%2B%2B?since=weekly');
-        expect(rows.map((r) => [r.rank, r.username])).toEqual([[1, 'tt-a1i'], [2, 'koala73']]);
+        expect(fetchMock.mock.calls[0][1].signal).toBeInstanceOf(AbortSignal);
+        expect(rows.map((r) => [r.rank, r.username, r.popular_repo])).toEqual([
+            [1, 'tt-a1i', 'tt-a1i/archify'],
+            [2, 'koala73', 'koala73/worldmonitor'],
+        ]);
     });
 
-    it('rejects invalid --since and --limit before fetching', async () => {
+    it('rejects invalid --since and --limit with actionable hints before fetching', async () => {
         const fetchMock = vi.fn();
         vi.stubGlobal('fetch', fetchMock);
 
-        await expect(command.func({ since: 'yearly' })).rejects.toBeInstanceOf(ArgumentError);
-        await expect(command.func({ limit: 0 })).rejects.toBeInstanceOf(ArgumentError);
-        await expect(command.func({ limit: 26 })).rejects.toBeInstanceOf(ArgumentError);
+        for (const badArgs of [{ since: 'yearly' }, { limit: 0 }, { limit: 26 }]) {
+            await expect(command.func(badArgs)).rejects.toSatisfy(
+                (err) => err instanceof ArgumentError && typeof err.hint === 'string' && err.hint.length > 0,
+            );
+        }
         expect(fetchMock).not.toHaveBeenCalled();
     });
 
@@ -115,8 +162,28 @@ describe('github-trending developers - command', () => {
         await expect(command.func({ language: 'cobol' })).rejects.toBeInstanceOf(EmptyResultError);
     });
 
-    it('raises CommandExecutionError on HTTP errors', async () => {
+    it('raises CommandExecutionError with hint on HTTP errors', async () => {
         vi.stubGlobal('fetch', vi.fn().mockResolvedValue(htmlResponse('', 429)));
-        await expect(command.func({})).rejects.toThrow(/HTTP 429/);
+        await expect(command.func({})).rejects.toSatisfy(
+            (err) => err instanceof CommandExecutionError && /HTTP 429/.test(err.message) && Boolean(err.hint),
+        );
+    });
+
+    it('repos command avoids double-decoding entities via shared utils', async () => {
+        const reposCommand = getRegistry().get('github-trending/repos');
+        const repoPage = `<article class="Box-row">
+<h2><a href="/acme/demo">acme / demo</a></h2>
+<p class="col-9 color-fg-muted my-1 pr-4">Escaped &amp;lt;tag&amp;gt; &amp;amp; text</p>
+<span itemprop="programmingLanguage">TypeScript</span>
+<a href="/acme/demo/stargazers">1,234</a>
+<a href="/acme/demo/forks">56</a>
+<span>78 stars today</span>
+</article>`;
+        const fetchMock = vi.fn().mockResolvedValue(htmlResponse(repoPage));
+        vi.stubGlobal('fetch', fetchMock);
+
+        const rows = await reposCommand.func({ limit: 1 });
+        expect(fetchMock.mock.calls[0][1].signal).toBeInstanceOf(AbortSignal);
+        expect(rows[0].description).toBe('Escaped &lt;tag&gt; &amp; text');
     });
 });

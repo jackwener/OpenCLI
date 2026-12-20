@@ -13083,8 +13083,8 @@
       "rank",
       "username",
       "name",
-      "popularRepo",
-      "popularRepoDescription",
+      "popular_repo",
+      "popular_repo_description",
       "url"
     ],
     "type": "js",

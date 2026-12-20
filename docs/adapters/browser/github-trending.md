@@ -37,7 +37,7 @@ opencli github-trending developers --language rust --since weekly --limit 10
 
 `repos`: `rank`, `repo`, `description`, `language`, `stars`, `forks`, `starsSince`, `url`
 
-`developers`: `rank`, `username`, `name`, `popularRepo`, `popularRepoDescription`, `url`. `name` is empty when the account has no display name, and both popular-repo columns are empty when GitHub shows no popular repository for that developer.
+`developers`: `rank`, `username`, `name`, `popular_repo`, `popular_repo_description`, `url`. `name` is empty when the account has no display name, and both popular-repo columns are empty when GitHub shows no popular repository for that developer.
 
 ## Notes
 
