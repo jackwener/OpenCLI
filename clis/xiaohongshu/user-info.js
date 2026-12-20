@@ -12,12 +12,18 @@
  * notes_count is not exposed by the web profile page and is emitted as null.
  */
 import { cli, Strategy } from '@jackwener/opencli/registry';
-import { AuthRequiredError, CommandExecutionError, EmptyResultError } from '@jackwener/opencli/errors';
-import { isXiaohongshuHost, normalizeXhsAvatar, parseXhsCount, PINIA_ACCESS_JS, requireXhsUserId, xhsProfileUrl } from './pinia-helpers.js';
+import { AuthRequiredError, CliError, CommandExecutionError, EmptyResultError, TimeoutError } from '@jackwener/opencli/errors';
+import { pageReadError } from '../_shared/browser-errors.js';
+import { assertExpectedPageUrl, normalizeXhsAvatar, parseXhsCount, PINIA_ACCESS_JS, requireXhsUserId, xhsProfileUrl } from './pinia-helpers.js';
 import { unwrapEvaluateResult } from './shared.js';
 
 const HYDRATION_RETRIES = 8;
 const HYDRATION_WAIT_SECONDS = 1.5;
+const PENDING_FETCH_STATUSES = new Set(['pending', 'loading', 'fetching']);
+const FAILED_FETCH_STATUSES = new Set(['rejected', 'error', 'fail', 'failed']);
+const AUTH_ERROR_CODES = new Set([-100, 401]);
+const SECURITY_BLOCK_CODES = new Set([300015, 300017, 429, 461]);
+const NOT_FOUND_MESSAGE_RE = /用户不存在|账号已注销|账户已注销|查无此人|user not found|account.*deleted/i;
 
 /**
  * Snapshot the profile store. Reads both the Pinia store (preferred; always
@@ -37,11 +43,18 @@ export const USER_INFO_SNAPSHOT_JS = `
     const fetching = __xhsClone(store ? store.userFetchingStatus : pick(state, 'userFetchingStatus'));
     const pathName = (typeof location !== 'undefined' && location.pathname) || '';
     const href = (typeof location !== 'undefined' && location.href) || '';
+    const onLoginPage = pathName === '/login' || pathName.indexOf('/login/') === 0;
+    const bodyText = (document.body && (document.body.innerText || document.body.textContent)) || '';
+    const securityBlock = pathName === '/website-login/captcha' || pathName.indexOf('/website-login/captcha/') === 0
+      || pathName === '/website-login/error' || pathName.indexOf('/website-login/error/') === 0
+      || /error_code=(?:300015|300017|300031)(?:&|$)/.test(href)
+      || /请求太频繁|访问频次异常|安全限制|浏览器运行环境异常/.test(bodyText);
     return {
       storePresent: Boolean(store || state),
       pageData,
       fetchingStatus: typeof fetching === 'string' ? fetching : null,
-      loginWall: __xhsLoggedOut() || pathName.indexOf('/login') === 0,
+      loginWall: __xhsLoggedOut() || onLoginPage,
+      securityBlock,
       pathName,
       href,
     };
@@ -50,6 +63,32 @@ export const USER_INFO_SNAPSHOT_JS = `
 
 function isPlainObject(value) {
     return value != null && typeof value === 'object' && !Array.isArray(value);
+}
+
+export function isUserFetchingPending(status) {
+    return typeof status === 'string' && PENDING_FETCH_STATUSES.has(status.trim().toLowerCase());
+}
+
+function isUserFetchingFailed(status) {
+    return typeof status === 'string' && FAILED_FETCH_STATUSES.has(status.trim().toLowerCase());
+}
+
+function parseResultFailure(result) {
+    if (!isPlainObject(result)) {
+        return { failed: false, numericCode: null, rawCodeText: '', message: '' };
+    }
+    const rawCode = result.code;
+    const rawCodeText = rawCode !== undefined && rawCode !== null ? String(rawCode).trim() : '';
+    const numericCode = rawCodeText !== '' ? Number(rawCodeText) : null;
+    const hasNonZeroCode = rawCodeText !== '' && (numericCode === null || !Number.isFinite(numericCode) || numericCode !== 0);
+    const failed = hasNonZeroCode || result.success === false;
+    const message = String(result.message ?? result.msg ?? '').trim();
+    return {
+        failed,
+        numericCode: numericCode !== null && Number.isFinite(numericCode) ? numericCode : null,
+        rawCodeText,
+        message,
+    };
 }
 
 export function hasUserPageData(snapshot) {
@@ -97,8 +136,14 @@ export async function readXhsUserInfoSnapshot(page, maxRetries = HYDRATION_RETRI
         if (!isPlainObject(snapshot)) {
             break;
         }
-        if (snapshot.loginWall === true || hasUserPageData(snapshot) || snapshot.fetchingStatus === 'rejected') {
+        if (snapshot.loginWall === true || snapshot.securityBlock === true) {
             break;
+        }
+        if (!isUserFetchingPending(snapshot.fetchingStatus)) {
+            const resultInfo = parseResultFailure(snapshot.pageData?.result);
+            if (hasUserPageData(snapshot) || isUserFetchingFailed(snapshot.fetchingStatus) || resultInfo.failed) {
+                break;
+            }
         }
         await page.wait({ time: waitSeconds });
         snapshot = unwrapEvaluateResult(await page.evaluate(USER_INFO_SNAPSHOT_JS));
@@ -110,38 +155,74 @@ export async function readXhsUserInfoSnapshot(page, maxRetries = HYDRATION_RETRI
 }
 
 export async function fetchXhsUserInfo(page, userId, webHost = 'www.xiaohongshu.com') {
-    await page.goto(xhsProfileUrl(userId, webHost));
-    const snapshot = await readXhsUserInfoSnapshot(page);
-    if (snapshot.loginWall === true) {
-        throw new AuthRequiredError(webHost, 'Xiaohongshu profile requires login (page redirected to /login or session expired); re-login and retry.');
+    try {
+        await page.goto(xhsProfileUrl(userId, webHost));
+        const snapshot = await readXhsUserInfoSnapshot(page);
+        const parsedHref = assertExpectedPageUrl(snapshot.href, webHost, 'xiaohongshu/user-info', 'profile host');
+        if (snapshot.loginWall === true || /^\/login(?:\/|$)/i.test(parsedHref.pathname)) {
+            throw new AuthRequiredError(webHost, 'Xiaohongshu profile requires login (page redirected to /login or session expired); re-login and retry.');
+        }
+        if (snapshot.securityBlock === true || /^\/website-login\/(?:captcha|error)(?:\/|$)/i.test(parsedHref.pathname)) {
+            throw new CliError(
+                'SECURITY_BLOCK',
+                'Xiaohongshu profile request was blocked by request-frequency or security controls.',
+                'Wait before retrying or use a different logged-in browser session.',
+            );
+        }
+        const matchedHrefProfile = parsedHref.pathname.match(/^\/user\/profile\/([a-zA-Z0-9]{8,32})\/?$/);
+        const snapshotPath = typeof snapshot.pathName === 'string' && snapshot.pathName ? snapshot.pathName : parsedHref.pathname;
+        const matchedSnapshotProfile = snapshotPath.match(/^\/user\/profile\/([a-zA-Z0-9]{8,32})\/?$/);
+        if (matchedHrefProfile?.[1] !== userId || matchedSnapshotProfile?.[1] !== userId) {
+            const actual = matchedHrefProfile?.[1] !== userId ? parsedHref.pathname : snapshotPath;
+            throw new CommandExecutionError(`xiaohongshu/user-info: expected profile ${userId}, got ${actual || '<empty>'}`);
+        }
+        if (isUserFetchingPending(snapshot.fetchingStatus)) {
+            throw new TimeoutError(
+                'xiaohongshu user-info',
+                HYDRATION_RETRIES * HYDRATION_WAIT_SECONDS,
+                `Profile data for user ${userId} was still loading (${snapshot.fetchingStatus}); retry to avoid reading stale profile data.`,
+            );
+        }
+        const resultInfo = parseResultFailure(snapshot.pageData?.result);
+        if (resultInfo.numericCode !== null && AUTH_ERROR_CODES.has(resultInfo.numericCode)) {
+            throw new AuthRequiredError(
+                webHost,
+                `Xiaohongshu profile request requires login (code ${resultInfo.numericCode}${resultInfo.message ? `: ${resultInfo.message}` : ''}); re-login and retry.`,
+            );
+        }
+        if (resultInfo.numericCode !== null && SECURITY_BLOCK_CODES.has(resultInfo.numericCode)) {
+            throw new CliError(
+                'SECURITY_BLOCK',
+                `Xiaohongshu profile request was blocked by risk control (code ${resultInfo.numericCode}${resultInfo.message ? `: ${resultInfo.message}` : ''}).`,
+                'Wait before retrying or use a different logged-in browser session.',
+            );
+        }
+        if (resultInfo.failed) {
+            if (!hasUserPageData(snapshot) && NOT_FOUND_MESSAGE_RE.test(resultInfo.message)) {
+                throw new EmptyResultError('xiaohongshu user-info', `User ${userId} was not found or is unavailable (${resultInfo.message}).`);
+            }
+            const codeLabel = resultInfo.rawCodeText ? `code ${resultInfo.rawCodeText}` : 'request failed';
+            throw new CommandExecutionError(
+                `Xiaohongshu profile request failed (${codeLabel}${resultInfo.message ? `: ${resultInfo.message}` : ''}).`,
+            );
+        }
+        if (!hasUserPageData(snapshot)) {
+            if (isUserFetchingFailed(snapshot.fetchingStatus)) {
+                throw new CommandExecutionError(`Xiaohongshu profile request failed (status: ${snapshot.fetchingStatus}).`);
+            }
+            if (snapshot.storePresent !== true) {
+                throw new CommandExecutionError('Malformed Xiaohongshu user snapshot: user store was not found');
+            }
+            throw new EmptyResultError('xiaohongshu user-info', `No profile data was rendered for user ${userId} (account may be deleted or private).`);
+        }
+        return mapXhsUserInfo(snapshot.pageData, userId, webHost);
     }
-    if (typeof snapshot.href === 'string' && snapshot.href) {
-        let parsedHref;
-        try {
-            parsedHref = new URL(snapshot.href);
+    catch (err) {
+        if (err instanceof CliError) {
+            throw err;
         }
-        catch {
-            throw new CommandExecutionError('Malformed Xiaohongshu user snapshot: invalid page URL');
-        }
-        if (parsedHref.protocol !== 'https:' || !isXiaohongshuHost(parsedHref.hostname)) {
-            throw new CommandExecutionError(`xiaohongshu/user-info: expected Xiaohongshu profile host, got ${parsedHref.hostname}`);
-        }
+        throw pageReadError(err, 'Xiaohongshu user-info failed.', 'Check the active profile page and browser connection.');
     }
-    const pathName = typeof snapshot.pathName === 'string' ? snapshot.pathName : '';
-    const matchedProfile = pathName.match(/^\/user\/profile\/([a-zA-Z0-9]{8,32})\/?$/);
-    if (matchedProfile?.[1] !== userId) {
-        throw new CommandExecutionError(`xiaohongshu/user-info: expected profile ${userId}, got ${pathName || '<empty>'}`);
-    }
-    if (!hasUserPageData(snapshot)) {
-        if (snapshot.fetchingStatus === 'rejected' || snapshot.pageData?.result?.code) {
-            throw new EmptyResultError('xiaohongshu user-info', `User ${userId} was not found or is unavailable (${snapshot.pageData?.result?.message ?? 'profile request rejected'}).`);
-        }
-        if (snapshot.storePresent !== true) {
-            throw new CommandExecutionError('Malformed Xiaohongshu user snapshot: user store was not found');
-        }
-        throw new EmptyResultError('xiaohongshu user-info', `No profile data was rendered for user ${userId} (account may be deleted or private).`);
-    }
-    return mapXhsUserInfo(snapshot.pageData, userId, webHost);
 }
 
 export const XHS_USER_INFO_COLUMNS = ['user_id', 'nickname', 'red_id', 'desc', 'fans', 'follows', 'likes_collects', 'notes_count', 'following', 'follow_status', 'ip_location', 'avatar', 'url'];

@@ -1324,6 +1324,27 @@ export async function runSearch(page, kwargs, siteConfig = XHS_SEARCH_SITE) {
     }
 }
 
+function assertNoNoteOnlySearchFlags(kwargs) {
+    const optionSources = kwargs?.__opencliOptionSources && typeof kwargs.__opencliOptionSources === 'object'
+        ? kwargs.__opencliOptionSources
+        : null;
+    const incompatible = [];
+    for (const { arg, defaultValue } of SEARCH_FILTERS) {
+        const value = kwargs?.[arg];
+        const explicitCli = optionSources?.[arg] === 'cli';
+        const nonDefaultValue = value !== undefined && value !== defaultValue;
+        if (explicitCli || nonDefaultValue) {
+            incompatible.push(`--${arg}`);
+        }
+    }
+    if (incompatible.length > 0) {
+        throw new ArgumentError(
+            `${incompatible.join(', ')} cannot be used with --type user (these filters apply only to note search).`,
+            'Remove the note-only filter flags or omit --type user to search notes.',
+        );
+    }
+}
+
 export const command = cli({
     site: 'xiaohongshu',
     name: 'search',
@@ -1350,8 +1371,13 @@ export const command = cli({
     func: async (page, kwargs) => {
         const searchType = kwargs.type ?? 'notes';
         if (searchType === 'user') {
+            assertNoNoteOnlySearchFlags(kwargs);
+            const query = String(kwargs.query ?? '').trim();
+            if (!query) {
+                throw new ArgumentError('Xiaohongshu search requires a non-empty query.');
+            }
             const limit = parseLimit(kwargs.limit);
-            return await searchXhsUsers(page, String(kwargs.query ?? ''), limit, XHS_SEARCH_SITE.webHost);
+            return await searchXhsUsers(page, query, limit, XHS_SEARCH_SITE.webHost);
         }
         if (searchType !== 'notes') {
             throw new ArgumentError(`--type must be one of: notes, user, got ${JSON.stringify(searchType)}`);

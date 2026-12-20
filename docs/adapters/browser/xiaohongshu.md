@@ -38,6 +38,15 @@ Creator Center links use IDs from the analytics response or the same note card. 
 # Search for notes
 opencli xiaohongshu search 美食 --limit 10
 
+# Search for user accounts
+opencli xiaohongshu search 机器学习 --type user --limit 10
+
+# Read a user profile card
+opencli xiaohongshu user-info 5d8f88dc0000000001005d3a
+
+# List accounts followed by the logged-in user
+opencli xiaohongshu user-following --limit 50
+
 # Combine visible search-panel filters
 opencli xiaohongshu search 美食 --sort latest --note-type video --publish-time week
 
@@ -108,8 +117,8 @@ Creator Center commands observe only the requested analytics endpoints while the
 > `comment-delete` removes one of your own comments and takes the `comment_id` that `comment` printed (the `comments` read command does not expose ids). It goes through the same bundled API module, calling the wrapper for `/api/sns/web/v1/comment/delete` — on the web the "…" affordance only appears while the pointer is over the comment and the menu then opens on *click*, not on hover — reading it as a hover-expanded menu is the natural mistake and wastes a lot of time, and long-pressing your own comment in the mobile app opens the note share sheet rather than a delete option. Its error handling is deliberately the **opposite** of `comment`'s: posting is not idempotent, so an accepted-but-unconfirmed post is reported as success to stop callers double-posting, whereas deleting is idempotent, so an unconfirmed delete **fails loudly** — re-running it is harmless, while a false success would leave the comment up. `--execute` is required for both.
 > `follow` and `unfollow` are write commands on the public profile page. They verify the browser stayed on the requested `/user/profile/<id>` target before clicking, and verify the visible follow-state button after the action.
 > `publish --card-text` uses creator-center 文字配图. It requires generated card images to appear in the current composer before filling title/body or submitting. If you request `--card-style`, that exact live page style must be selected; unavailable styles fail instead of silently falling back.
-> `user-info` reads the server-rendered profile store (`__INITIAL_STATE__.user.userPageData`, the same store `user` reads notes from), so it needs no signed API call: `fans` / `follows` / `likes_collects` are numbers, `following` is a boolean derived from `follow_status` (`none|follows|fans|both`), and `notes_count` is `null` because the web profile does not expose it.
-> `search --type user` drives the search page's own `search` store (`getUserLists` / `loadMoreUsers`, the "用户" tab) instead of replaying the signed user-search request, and returns `user_id`, `nickname`, `red_id`, `avatar`, `desc`, `fans`, `notes_count`, `followed`, `url`; counts are numbers, unknown values are `null` (the user-search API carries no bio, so `desc` is usually `null`). Pass a `user_id` on to `user-info` for the full profile card.
+> `user-info` reads the profile store (`user.userPageData`, falling back to `__INITIAL_STATE__.user.userPageData`) after `userFetchingStatus` finishes loading, so it needs no signed API call: `fans` / `follows` / `likes_collects` are numbers, `following` is a boolean derived from `follow_status` (`none|follows|fans|both`), and `notes_count` is `null` because the web profile does not expose it.
+> `search --type user` drives the search page's own `search` store (`getUserLists` / `loadMoreUsers`, the "用户" tab) instead of replaying the signed user-search request, deduplicates results by `user_id` across pages, and returns `user_id`, `nickname`, `red_id`, `avatar`, `desc`, `fans`, `notes_count`, `followed`, `url`; counts are numbers, unknown values are `null` (the user-search API carries no bio, so `desc` is usually `null`). Note-only filter flags (`--sort`, `--note-type`, `--publish-time`, `--scope`, `--location`) are rejected with `ArgumentError` when `--type user` is passed. Pass a `user_id` on to `user-info` for the full profile card.
 
 ## Prerequisites
 

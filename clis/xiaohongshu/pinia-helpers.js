@@ -14,7 +14,7 @@
  *   document.querySelector('#app').__vue_app__.config.globalProperties.$pinia._s
  * (a Map keyed by store id: 'user', 'search', 'feed', ...).
  */
-import { ArgumentError } from '@jackwener/opencli/errors';
+import { ArgumentError, CommandExecutionError } from '@jackwener/opencli/errors';
 
 /** Accept raw ids like `5d8f88dc0000000001005d3a` as well as `/user/profile/<id>` URLs. */
 const USER_ID_RE = /^[a-zA-Z0-9]{8,32}$/;
@@ -22,6 +22,42 @@ const USER_ID_RE = /^[a-zA-Z0-9]{8,32}$/;
 export function isXiaohongshuHost(hostname) {
     const host = String(hostname || '').toLowerCase();
     return host === 'xiaohongshu.com' || host.endsWith('.xiaohongshu.com');
+}
+
+export function isExpectedSiteHost(hostname, webHost = 'www.xiaohongshu.com') {
+    const host = String(hostname || '').toLowerCase().trim();
+    const expected = String(webHost || '').toLowerCase().trim();
+    if (!host || !expected) {
+        return false;
+    }
+    const root = expected.startsWith('www.') ? expected.slice(4) : expected;
+    if (!root || !root.includes('.')) {
+        return false;
+    }
+    return host === root || host.endsWith(`.${root}`);
+}
+
+/**
+ * Validate that a browser page URL uses strict `https:` with no credentials or
+ * custom port and belongs to the expected site host (`xiaohongshu.com` /
+ * `*.xiaohongshu.com` or host-aware `webHost` such as `www.rednote.com`).
+ */
+export function assertExpectedPageUrl(rawUrl, webHost = 'www.xiaohongshu.com', commandLabel = 'xiaohongshu', hostNoun = 'host') {
+    if (typeof rawUrl !== 'string' || !rawUrl.trim()) {
+        throw new CommandExecutionError(`${commandLabel}: missing page URL`);
+    }
+    let parsed;
+    try {
+        parsed = new URL(rawUrl);
+    }
+    catch {
+        throw new CommandExecutionError(`${commandLabel}: invalid page URL`);
+    }
+    if (parsed.protocol !== 'https:' || parsed.username || parsed.password || parsed.port || !isExpectedSiteHost(parsed.hostname, webHost)) {
+        const hostLabel = isXiaohongshuHost(webHost) ? 'Xiaohongshu' : webHost;
+        throw new CommandExecutionError(`${commandLabel}: expected ${hostLabel} ${hostNoun}, got ${parsed.origin || rawUrl}`);
+    }
+    return parsed;
 }
 
 /**
@@ -38,7 +74,7 @@ export function requireXhsUserId(raw, commandLabel = 'xiaohongshu') {
         catch {
             throw new ArgumentError(`${commandLabel}: invalid profile URL`);
         }
-        if (parsed.protocol !== 'https:' || !isXiaohongshuHost(parsed.hostname)) {
+        if (parsed.protocol !== 'https:' || parsed.username || parsed.password || parsed.port || !isXiaohongshuHost(parsed.hostname)) {
             throw new ArgumentError(`${commandLabel}: profile URL must be an https://*.xiaohongshu.com URL`);
         }
         const match = parsed.pathname.match(/^\/user\/profile\/([a-zA-Z0-9]{8,32})\/?$/);
@@ -116,22 +152,52 @@ export const PINIA_ACCESS_JS = `
   };
   const __xhsLoggedOut = () => {
     const user = __xhsStore('user');
-    const loggedIn = user ? __xhsClone(user.loggedIn) : null;
-    const onLoginPage = typeof location !== 'undefined' && location.pathname.indexOf('/login') === 0;
+    let loggedIn = user ? __xhsClone(user.loggedIn) : null;
+    if (loggedIn === null && window.__INITIAL_STATE__ && window.__INITIAL_STATE__.user) {
+      const raw = window.__INITIAL_STATE__.user.loggedIn;
+      loggedIn = __xhsClone(raw && typeof raw === 'object' && '_value' in raw ? raw._value : raw);
+    }
+    const path = (typeof location !== 'undefined' && location.pathname) || '';
+    const onLoginPage = path === '/login' || path.indexOf('/login/') === 0;
     return onLoginPage || loggedIn === false;
   };
 `;
 
 /**
  * JS that resolves once the Pinia registry (and optionally a named store) is
- * reachable, or times out. Returns 'ready' | 'timeout'.
+ * reachable, or fails fast on wrong host / login wall / security block, or
+ * times out. Returns 'ready' | 'login_wall' | 'wrong_host' | 'security_block' | 'timeout'.
  */
-export function buildWaitForStoreJs(storeId, timeoutMs = 8000) {
+export function buildWaitForStoreJs(storeId, timeoutMs = 8000, webHost = 'www.xiaohongshu.com') {
     return `
     new Promise((resolve) => {
       ${PINIA_ACCESS_JS}
+      const expectedHost = ${JSON.stringify(webHost)}.toLowerCase();
+      const expectedRoot = expectedHost.startsWith('www.') ? expectedHost.slice(4) : expectedHost;
+      const isExpectedOrigin = () => {
+        try {
+          const parsed = new URL((typeof location !== 'undefined' && location.href) || '');
+          const h = parsed.hostname.toLowerCase();
+          return parsed.protocol === 'https:' && !parsed.username && !parsed.password && !parsed.port
+            && expectedRoot.includes('.') && (h === expectedRoot || h.endsWith('.' + expectedRoot));
+        } catch {
+          return false;
+        }
+      };
+      const isSecurityBlocked = () => {
+        const path = (typeof location !== 'undefined' && location.pathname) || '';
+        const href = (typeof location !== 'undefined' && location.href) || '';
+        const text = (document.body && (document.body.innerText || document.body.textContent)) || '';
+        return path === '/website-login/captcha' || path.indexOf('/website-login/captcha/') === 0
+          || path === '/website-login/error' || path.indexOf('/website-login/error/') === 0
+          || /error_code=(?:300015|300017|300031)(?:&|$)/.test(href)
+          || /请求太频繁|访问频次异常|安全限制|浏览器运行环境异常|Requests too frequent|Scan with logged-in/i.test(text);
+      };
       const deadline = Date.now() + ${Number(timeoutMs)};
       const check = () => {
+        if (!isExpectedOrigin()) return resolve('wrong_host');
+        if (__xhsLoggedOut()) return resolve('login_wall');
+        if (isSecurityBlocked()) return resolve('security_block');
         if (__xhsStore(${JSON.stringify(storeId)})) return resolve('ready');
         if (Date.now() > deadline) return resolve('timeout');
         setTimeout(check, 200);

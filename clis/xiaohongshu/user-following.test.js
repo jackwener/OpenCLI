@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { JSDOM } from 'jsdom';
 import { getRegistry } from '@jackwener/opencli/registry';
 import { ArgumentError, AuthRequiredError, CommandExecutionError, EmptyResultError, TimeoutError } from '@jackwener/opencli/errors';
 import { __test__, collectFollowingFromCapture, mapXhsFollowing, parseLimit } from './user-following.js';
@@ -20,8 +21,19 @@ function rawFollowing(id, nick = 'n') {
     return { verify_type: 0, limit_msg_status: 0, user_id: id, nick_name: nick, avatar: 'https://sns-avatar-qc.xhscdn.com/avatar/a?imageView2/2/w/80/format/jpg', status: 2 };
 }
 
-function makePage({ self = { loggedOut: false, userId: selfId, guest: false }, captures = [] } = {}) {
-    const evaluate = vi.fn().mockResolvedValue(self);
+function makePage({
+    self = { storePresent: true, loggedOut: false, userId: selfId, guest: false, pathName: '/explore', href: 'https://www.xiaohongshu.com/explore' },
+    selfSequence = null,
+    captures = [],
+} = {}) {
+    const evaluate = vi.fn();
+    if (Array.isArray(selfSequence)) {
+        for (const item of selfSequence) evaluate.mockResolvedValueOnce(item);
+        evaluate.mockResolvedValue(selfSequence[selfSequence.length - 1]);
+    }
+    else {
+        evaluate.mockResolvedValue(self);
+    }
     const readNetworkCapture = vi.fn();
     for (const batch of captures) readNetworkCapture.mockResolvedValueOnce(batch);
     readNetworkCapture.mockResolvedValue([]);
@@ -95,10 +107,100 @@ describe('xiaohongshu user-following', () => {
         expect(page.startNetworkCapture).not.toHaveBeenCalled();
     });
 
-    it('maps a logged-out session to AuthRequiredError', async () => {
+    it('maps a logged-out session or /login redirect to AuthRequiredError without waiting out hydration', async () => {
         const command = getRegistry().get('xiaohongshu/user-following');
-        const page = makePage({ self: { loggedOut: true, userId: '', guest: false } });
-        await expect(command.func(page, { limit: 10 })).rejects.toBeInstanceOf(AuthRequiredError);
+        const loggedOut = makePage({ self: { storePresent: true, loggedOut: true, userId: '', guest: false, pathName: '/explore', href: 'https://www.xiaohongshu.com/explore' } });
+        await expect(command.func(loggedOut, { limit: 10 })).rejects.toBeInstanceOf(AuthRequiredError);
+        expect(loggedOut.wait).not.toHaveBeenCalled();
+
+        const loginRedirect = makePage({ self: { storePresent: false, loggedOut: false, userId: '', guest: false, pathName: '/login', href: 'https://www.xiaohongshu.com/login?redirect=/explore' } });
+        await expect(command.func(loginRedirect, { limit: 10 })).rejects.toBeInstanceOf(AuthRequiredError);
+        expect(loginRedirect.wait).not.toHaveBeenCalled();
+
+        const profileLoginRedirect = makePage({
+            selfSequence: [
+                { storePresent: true, loggedOut: false, userId: selfId, guest: false, pathName: '/explore', href: 'https://www.xiaohongshu.com/explore' },
+                { loggedOut: false, pathName: '/login', href: 'https://www.xiaohongshu.com/login' },
+            ],
+            captures: [[]],
+        });
+        await expect(command.func(profileLoginRedirect, { limit: 10 })).rejects.toBeInstanceOf(AuthRequiredError);
+        expect(profileLoginRedirect.wait).not.toHaveBeenCalled();
+    });
+
+    it('waits for Pinia hydration on /explore before reading self identity', async () => {
+        const command = getRegistry().get('xiaohongshu/user-following');
+        const page = makePage({
+            selfSequence: [
+                { storePresent: false, loggedOut: false, userId: '', guest: false, pathName: '/explore', href: 'https://www.xiaohongshu.com/explore' },
+                { storePresent: true, loggedOut: false, userId: '', guest: false, pathName: '/explore', href: 'https://www.xiaohongshu.com/explore' },
+                { storePresent: true, loggedOut: false, userId: selfId, guest: false, pathName: '/explore', href: 'https://www.xiaohongshu.com/explore' },
+            ],
+            captures: [[imEntry(1, [rawFollowing('a'.repeat(24), 'A')])], [imEntry(2, [])]],
+        });
+        const rows = await command.func(page, { limit: 200 });
+        expect(rows).toHaveLength(1);
+        expect(page.wait).toHaveBeenCalledTimes(3); // 2 hydration waits + 1 capture poll wait
+    });
+
+    it('surfaces auth and non-zero IM API errors instead of timing out', async () => {
+        const acc = new Map();
+        const seen = new Set();
+        expect(() => collectFollowingFromCapture([{
+            url: 'https://edith.xiaohongshu.com/api/im/web/users/following/all?page=1&size=200',
+            responseStatus: 200,
+            responsePreview: JSON.stringify({ code: -100, success: false, msg: '登录已过期' }),
+        }], seen, acc)).toThrow(AuthRequiredError);
+
+        expect(() => collectFollowingFromCapture([{
+            url: 'https://edith.xiaohongshu.com/api/im/web/users/following/all?page=1&size=200',
+            responseStatus: 401,
+            responsePreview: JSON.stringify({ code: 401, msg: 'unauthorized' }),
+        }], seen, acc)).toThrow(AuthRequiredError);
+
+        expect(() => collectFollowingFromCapture([{
+            url: 'https://edith.xiaohongshu.com/api/im/web/users/following/all?page=1&size=200',
+            responseStatus: 401,
+            responsePreview: '',
+        }], seen, acc)).toThrow(AuthRequiredError);
+
+        expect(() => collectFollowingFromCapture([{
+            url: 'https://edith.xiaohongshu.com/api/im/web/users/following/all?page=1&size=200',
+            responseStatus: 200,
+            responsePreview: JSON.stringify({ code: 300015, success: false, msg: '浏览器运行环境异常' }),
+        }], seen, acc)).toThrow(CommandExecutionError);
+
+        expect(() => collectFollowingFromCapture([{
+            url: 'https://edith.xiaohongshu.com/api/im/web/users/following/all?page=1&size=200',
+            responseStatus: 500,
+            responsePreview: 'Server Error',
+        }], seen, acc)).toThrow(CommandExecutionError);
+
+        const command = getRegistry().get('xiaohongshu/user-following');
+        const authErrPage = makePage({
+            captures: [[{
+                url: 'https://edith.xiaohongshu.com/api/im/web/users/following/all?page=1&size=200',
+                responseStatus: 200,
+                responsePreview: JSON.stringify({ code: -100, success: false, msg: '请先登录' }),
+            }]],
+        });
+        await expect(command.func(authErrPage, { limit: 10 })).rejects.toBeInstanceOf(AuthRequiredError);
+    });
+
+    it('reads SELF_ID_JS in JSDOM across SSR fallback and /login redirect', () => {
+        const ssrDom = new JSDOM('<div id="app"></div>', { url: 'https://www.xiaohongshu.com/explore', runScripts: 'outside-only' });
+        const stores = new Map([['user', { userInfo: {}, loggedIn: true }]]);
+        ssrDom.window.document.querySelector('#app').__vue_app__ = { config: { globalProperties: { $pinia: { _s: stores } } } };
+        ssrDom.window.__INITIAL_STATE__ = { user: { userInfo: { _value: { userId: selfId, guest: false } } } };
+        const ssrResult = ssrDom.window.eval(__test__.SELF_ID_JS);
+        expect(ssrResult).toMatchObject({ storePresent: true, loggedOut: false, userId: selfId, guest: false, pathName: '/explore' });
+        ssrDom.window.close();
+
+        const loginDom = new JSDOM('<div id="app"></div>', { url: 'https://www.xiaohongshu.com/login', runScripts: 'outside-only' });
+        const loginResult = loginDom.window.eval(__test__.SELF_ID_JS);
+        expect(loginResult.loggedOut).toBe(true);
+        expect(loginResult.pathName).toBe('/login');
+        loginDom.window.close();
     });
 
     it('fails with TimeoutError when the page never finishes the IM capture', async () => {
