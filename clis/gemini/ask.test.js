@@ -59,26 +59,6 @@ vi.mock('./utils.js', async () => {
     };
 });
 
-// Mock models.js — stub the split discovery script functions.
-const modelsMock = vi.hoisted(() => ({
-    pickModelPickerScript: vi.fn().mockReturnValue('__PICKER_SCRIPT__'),
-    readMenuModelsScript: vi.fn().mockReturnValue('__READ_MODELS_SCRIPT__'),
-    clickThinkingToggleScript: vi.fn().mockReturnValue('__TOGGLE_SCRIPT__'),
-    extractThinkingScript: vi.fn().mockReturnValue('__EXTRACT_THINKING_SCRIPT__'),
-}));
-vi.mock('./models.js', () => ({
-    pickModelPickerScript: modelsMock.pickModelPickerScript,
-    readMenuModelsScript: modelsMock.readMenuModelsScript,
-    clickThinkingToggleScript: modelsMock.clickThinkingToggleScript,
-    extractThinkingScript: modelsMock.extractThinkingScript,
-    __test__: {
-        pickModelPickerScript: modelsMock.pickModelPickerScript,
-        readMenuModelsScript: modelsMock.readMenuModelsScript,
-        clickThinkingToggleScript: modelsMock.clickThinkingToggleScript,
-        extractThinkingScript: modelsMock.extractThinkingScript,
-    },
-}));
-
 import { askCommand, __test__ } from './ask.js';
 
 const { validateAskModelValue } = __test__;
@@ -143,6 +123,10 @@ function setupDiscoveryEmpty(page) {
 // ── validateAskModelValue ────────────────────────────────────────────────
 
 describe('validateAskModelValue', () => {
+    it.each(['auto', '4-hydrogen', '4-neon', '4-carbon', '5-argon'])('accepts current mode id %s', value => {
+        expect(() => validateAskModelValue(value)).not.toThrow();
+    });
+
     it('accepts canonical model ids', () => {
         expect(() => validateAskModelValue('2.5-flash')).not.toThrow();
         expect(() => validateAskModelValue('2.5-flash-lite')).not.toThrow();
@@ -188,11 +172,6 @@ describe('validateAskModelValue', () => {
     });
 });
 
-/**
- * Helper: set up the two evaluate calls needed for thinking validation:
- *   1. discoverModelsScript (via page.evaluate)
- *   2. getCurrentGeminiModel (mocked separately)
- */
 function setupDiscoveryAndModel(page, discoveredModels, currentModel) {
     // Multi-step discovery: picker click → read models → close.
     vi.mocked(page.evaluate).mockResolvedValueOnce({ ok: true });
@@ -219,6 +198,12 @@ describe('gemini ask orchestration', () => {
         vi.clearAllMocks();
     });
 
+    it.each([{ model: 'pro' }, { thinking: 'invalid' }, { prompt: '   ' }])('validates %j before starting a chat', async args => {
+        const page = createPageMock();
+        await expect(askCommand.func(page, { prompt: 'hello', timeout: 10, new: 'true', ...args })).rejects.toThrow();
+        expect(mocks.startNewGeminiChat).not.toHaveBeenCalled();
+        expect(mocks.sendGeminiMessage).not.toHaveBeenCalled();
+    });
     // ── Baseline behavior (no --model) ───────────────────────────────────
 
     it('captures baseline, sends, waits for confirmed submission, then waits with the remaining timeout', async () => {
@@ -474,6 +459,14 @@ describe('gemini ask orchestration', () => {
         ).rejects.toBeInstanceOf(CommandExecutionError);
     });
 
+    it('closes the model menu after invalid discovery without switching models', async () => {
+        const page = createPageMock();
+        setupDiscoveryNonArray(page);
+        await expect(askCommand.func(page, { prompt: 'hello', model: '2.5-pro', timeout: 20 })).rejects.toBeInstanceOf(CommandExecutionError);
+        expect(page.evaluate).toHaveBeenLastCalledWith(expect.stringContaining('document.body.click'));
+        expect(mocks.selectGeminiModel).not.toHaveBeenCalled();
+    });
+
     it('typed-fails malformed Browser Bridge envelopes during model discovery', async () => {
         const page = createPageMock();
         mocks.ensureGeminiPage.mockResolvedValue(undefined);
@@ -647,7 +640,7 @@ describe('gemini ask thinking selection', () => {
             });
         } catch (e) { err = e; }
         expect(err).toBeInstanceOf(ArgumentError);
-        expect(err.message).toContain("--thinking must be 'standard' or 'extended'");
+        expect(err.message).toContain("--thinking must be 'low', 'medium', 'high', 'standard' or 'extended'");
         expect(mocks.selectGeminiThinking).not.toHaveBeenCalled();
         expect(mocks.readGeminiSnapshot).not.toHaveBeenCalled();
         expect(mocks.sendGeminiMessage).not.toHaveBeenCalled();
@@ -660,7 +653,7 @@ describe('gemini ask thinking selection', () => {
             await askCommand.func(page, { prompt: 'test', timeout: 20, thinking: '' });
         } catch (e) { err = e; }
         expect(err).toBeInstanceOf(ArgumentError);
-        expect(err.message).toContain("--thinking must be 'standard' or 'extended'");
+        expect(err.message).toContain("--thinking must be 'low', 'medium', 'high', 'standard' or 'extended'");
     });
 
     // ── Current-model-scoped validation ──────────────────────────────
@@ -961,6 +954,7 @@ describe('gemini ask thinking selection', () => {
         expect(err.hint).toContain("standard");
         expect(err.hint).not.toContain("extended");
 
+        expect(mocks.selectGeminiModel).not.toHaveBeenCalled();
         expect(mocks.selectGeminiThinking).not.toHaveBeenCalled();
         expect(mocks.readGeminiSnapshot).not.toHaveBeenCalled();
     });
@@ -1216,5 +1210,20 @@ describe('gemini ask thinking selection', () => {
         // (for selection, not for restoration).
         expect(mocks.selectGeminiModel).toHaveBeenCalledTimes(1);
         expect(mocks.selectGeminiThinking).toHaveBeenCalledTimes(1);
+    });
+});
+
+
+describe('current thinking levels', () => {
+    it.each(['low', 'medium', 'high'])('accepts %s', async thinking => {
+        const page = createPageMock();
+        mocks.ensureGeminiPage.mockResolvedValue(undefined);
+        setupDiscoveryAndModel(page, [{ model: '4-neon', thinkingValues: [] }], '4-neon');
+        setupHappyPath();
+        mocks.selectGeminiThinking.mockResolvedValueOnce(thinking);
+        mocks.waitForGeminiResponse.mockReset().mockResolvedValueOnce('OK');
+        const result = await askCommand.func(page, { prompt: 'test', timeout: 20, thinking });
+        expect(mocks.selectGeminiThinking).toHaveBeenCalledWith(page, thinking);
+        expect(result).toEqual([{ response: '💬 OK' }]);
     });
 });

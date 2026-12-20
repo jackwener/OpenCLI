@@ -4,19 +4,18 @@ import { createServer } from 'node:http';
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { promisify } from 'node:util';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { installTestBridge, testChromeFlags, type TestBridge } from './bridge-install.js';
 const exec = promisify(execFile);
-const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
+let install: TestBridge;
 let temp = '';
-let port: number;
 let chrome: ChildProcess | undefined;
 let daemon: ChildProcess | undefined;
 let site: ReturnType<typeof createServer>;
 let siteUrl: string;
 let stderr = '';
-const env = () => ({...process.env, HOME:path.join(temp,'home'), OPENCLI_DAEMON_PORT:'', OPENCLI_PROFILE:'', OPENCLI_NO_UPDATE_CHECK:'1'});
+let slowNavigations = 0;
+const env = () => ({...process.env, ...install.env});
 async function cli(args: string[]) {
   try {
     const result = await exec(process.execPath,[path.join(temp,'app/dist/src/main.js'),...args],{env:env(),timeout:30_000,maxBuffer:4*1024*1024});
@@ -54,30 +53,17 @@ async function stop(child?: ChildProcess) {
 beforeAll(async () => {
   const executable = process.env.CHROME_PATH;
   if (!executable || !fs.existsSync(executable)) throw new Error('Set CHROME_PATH to Chrome for Testing or Chromium for this opt-in smoke.');
-  temp = fs.mkdtempSync(path.join(os.tmpdir(),'opencli-p0-chrome-'));
-  const app = path.join(temp,'app');
-  fs.mkdirSync(path.join(temp,'home'),{recursive:true});
-  fs.mkdirSync(app);
-  fs.cpSync(path.join(root,'dist'),path.join(app,'dist'),{recursive:true});
-  for (const file of ['package.json','cli-manifest.json']) fs.copyFileSync(path.join(root,file),path.join(app,file));
-  for (const dir of ['node_modules','clis']) fs.symlinkSync(path.join(root,dir),path.join(app,dir),'dir');
-  const extension = path.join(temp,'extension');
-  fs.mkdirSync(path.join(extension,'dist'),{recursive:true});
-  for (const file of ['manifest.json','popup.html','popup.js']) if (fs.existsSync(path.join(root,'extension',file))) fs.copyFileSync(path.join(root,'extension',file),path.join(extension,file));
-  fs.cpSync(path.join(root,'extension/icons'),path.join(extension,'icons'),{recursive:true});
-  const reservation = createServer();
-  await new Promise<void>(resolve => reservation.listen(0,'127.0.0.1',resolve));
-  port = (reservation.address() as any).port;
-  await new Promise<void>(resolve => reservation.close(() => resolve()));
-  // Product keeps its fixed port; patch only the disposable test installation.
-  const constants = path.join(app,'dist/src/constants.js');
-  fs.writeFileSync(constants,fs.readFileSync(constants,'utf8').replace(/19825/g,String(port)));
-  fs.writeFileSync(path.join(extension,'dist/background.js'),fs.readFileSync(path.join(root,'extension/dist/background.js'),'utf8').replace(/19825/g,String(port)));
+  install = await installTestBridge(true);
+  temp = install.temp;
+  const { app, extension, port } = install;
   daemon = spawn(process.execPath,[path.join(app,'dist/src/daemon.js')],{env:env(),stdio:['ignore','ignore','pipe']});
   daemon.stderr?.on('data',chunk => {stderr += chunk;});
-  await until(async () => (await fetch(`http://127.0.0.1:${port}/ping`)).ok,'daemon');
+  await until(async () => {
+    const res = await fetch(`http://127.0.0.1:${port}/status`, { headers: { 'X-OpenCLI': '1' } });
+    return !!daemon?.pid && (await res.json()).pid === daemon.pid;
+  }, 'test daemon');
   chrome = spawn(executable,[`--user-data-dir=${path.join(temp,'profile')}`,`--disable-extensions-except=${extension}`,`--load-extension=${extension}`,
-    '--headless=new','--no-sandbox','--no-first-run','--no-default-browser-check','--disable-background-networking','--disable-sync','about:blank'],{stdio:['ignore','ignore','pipe']});
+    '--headless=new',...testChromeFlags,'--no-first-run','--no-default-browser-check','--disable-background-networking','--disable-sync','about:blank'],{stdio:['ignore','ignore','pipe']});
   chrome.stderr?.on('data',chunk => {stderr = (stderr+chunk).slice(-10_000);});
   await until(async () => (await (await fetch(`http://127.0.0.1:${port}/status`,{headers:{'X-OpenCLI':'1'}})).json() as any).extensionConnected,'extension');
   site = createServer((req,res) => {
@@ -86,7 +72,15 @@ beforeAll(async () => {
       res.end("fetch('/api/items').then(r=>r.json()); function latent(id) { return fetch(`/api/items/${id}`); }");
     } else if (req.url === '/api/items') {
       res.setHeader('content-type','application/json'); res.end('[{"id":42,"title":"fixture"}]');
-    } else { res.setHeader('content-type','text/html'); res.end('<!doctype html><title>P0 fixture</title><script src="/app.js"></script><h1>Fixture</h1><button id=save onclick="this.textContent=\'Saved\'">Save</button>'); }
+    } else {
+      res.setHeader('content-type','text/html');
+      const respond = () => res.end('<!doctype html><title>P0 fixture</title><script src="/app.js"></script><h1>Fixture</h1><button id=save onclick="this.textContent=\'Saved\'">Save</button>');
+      if (req.url === '/?slow') {
+        slowNavigations++;
+        const timer = setTimeout(respond, 1500);
+        res.on('close', () => clearTimeout(timer));
+      } else respond();
+    }
   });
   await new Promise<void>(resolve => site.listen(0,'127.0.0.1',resolve));
   siteUrl = `http://127.0.0.1:${(site.address() as any).port}/`;
@@ -95,7 +89,7 @@ beforeAll(async () => {
 afterAll(async () => {
   await stop(chrome); await stop(daemon);
   if (site) await new Promise<void>(resolve => site.close(() => resolve()));
-  if (temp) fs.rmSync(temp,{recursive:true,force:true,maxRetries:3,retryDelay:200});
+  install?.cleanup();
 });
 
 describe('P0 real Chrome', () => {
@@ -160,9 +154,12 @@ describe('P0 real Chrome', () => {
     fs.writeFileSync(path.join(dir,'local.js'), `import {cli,Strategy} from '@jackwener/opencli/registry';
       cli({site:'p0fixture',name:'local',description:'Fixture',access:'read',browser:false,strategy:Strategy.PUBLIC,
         args:[{name:'id',type:'int',default:7}],func:async args => [{id:args.id}]});`);
-    fs.writeFileSync(path.join(dir,'browser.js'), `import {cli,Strategy} from '@jackwener/opencli/registry';
-      cli({site:'p0fixture',name:'browser',description:'Fixture',access:'read',browser:true,navigateBefore:false,
-        func:async (page,args) => { await page.goto(${JSON.stringify(siteUrl)}); return page.evaluate('fetch("/api/items").then(r => r.json())'); }});`);
+    for (const name of ['browser', 'prenavigate']) {
+      fs.writeFileSync(path.join(dir,`${name}.js`), `import {cli,Strategy} from '@jackwener/opencli/registry';
+        cli({site:'p0fixture',name:${JSON.stringify(name)},description:'Fixture',access:'read',browser:true,
+          navigateBefore:${JSON.stringify(name === 'prenavigate' ? siteUrl + '?slow' : false)},
+          func:async (page,args) => { await page.goto(${JSON.stringify(siteUrl + '?slow')}); return page.evaluate('fetch("/api/items").then(r => r.json())'); }});`);
+    }
     fs.writeFileSync(path.join(dir, 'stream.js'), `import {cli,Strategy} from '@jackwener/opencli/registry';
       cli({site:'p0fixture',name:'stream',description:'Raw export fixture',access:'read',browser:false,strategy:Strategy.PUBLIC,
         args:[{name:'stdout',type:'boolean',default:false}],func:async args => {
@@ -176,7 +173,13 @@ describe('P0 real Chrome', () => {
     expect((await cli(['adapter', 'check', 'p0fixture/local'])).ok).toBe(true);
     expect(await cli(['p0fixture','local','--id','42','-f','json'])).toEqual([{id:42}]);
     expect(await cli(['adapter', 'test', 'p0fixture/local', '--args', '{"id":42}'])).toMatchObject({ name: 'p0fixture/local', rows: 1, result: [{ id: 42 }] });
-    expect(await cli(['p0fixture','browser','-f','json'])).toEqual([{id:42,title:'fixture'}]);
-  },30_000);
+    for (const name of ['browser', 'prenavigate']) {
+      for (const trace of [[], ['--trace', 'retain-on-failure'], []]) {
+        const before = slowNavigations;
+        expect(await cli(['p0fixture',name,'-f','json', ...trace])).toEqual([{id:42,title:'fixture'}]);
+        expect(slowNavigations - before).toBe(1);
+      }
+    }
+  },60_000);
 
 });

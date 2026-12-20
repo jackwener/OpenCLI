@@ -1,4 +1,5 @@
 /** CLI wire format. Human-readable exports remain available through --format. */
+import { isUnknownOutcomeError } from './browser/errors.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { toEnvelope, type ErrorEnvelope } from './errors.js';
 
@@ -34,7 +35,7 @@ export function emitFailure(error: unknown, exitCode?: number): void {
       if (details[key] !== undefined) (envelope.error as unknown as Record<string, unknown>)[key] = details[key];
     }
   }
-  if (['command_result_unknown', 'command_lost', 'result_evicted', 'outcome_unknown', 'detached_mid_command', 'cdp_timeout'].includes(envelope.error.code)) {
+  if (isUnknownOutcomeError(error)) {
     (envelope.error as unknown as Record<string, unknown>).outcome = 'unknown';
   }
   const details = envelope.error as unknown as Record<string, unknown>;

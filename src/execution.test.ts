@@ -20,6 +20,16 @@ afterEach(() => {
 });
 
 describe('coerceAndValidateArgs', () => {
+  it.each([true, false, '', '  ', '9007199254740993'])('does not silently turn %j into an integer', value => {
+    expect(() => coerceAndValidateArgs([{ name: 'count', type: 'int' }], { count: value })).toThrow(ArgumentError);
+  });
+
+  it('rejects a missing numeric value and preserves zero, negative numbers and boolean flags', () => {
+    const args = [{ name: 'weight', type: 'number' }, { name: 'offset', type: 'int' }, { name: 'all', type: 'bool' }];
+    expect(() => coerceAndValidateArgs(args, { weight: true })).toThrow(ArgumentError);
+    expect(coerceAndValidateArgs(args, { weight: '-0.25', offset: '0', all: true })).toEqual({ weight: -0.25, offset: 0, all: true });
+  });
+
   it('rejects fractional values for integer arguments', () => {
     const args = [{ name: 'limit', type: 'int' as const, help: 'Result limit' }];
 
@@ -484,6 +494,49 @@ describe('executeCommand — non-browser timeout', () => {
     vi.restoreAllMocks();
   });
 
+  it.each([
+    ['ordinary', false, 1], ['ordinary', true, 0], ['command_result_unknown', false, 0],
+    ['javascript_dialog_open', false, 0], ['cdp_timeout', false, 0], ['detached_mid_command', false, 0],
+  ] as const)('owns pipeline cleanup once (%s, keepTab=%s)', async (code, keepTab, count) => {
+    const closeWindow = vi.fn().mockResolvedValue(undefined);
+    const error = new BrowserCommandError('action interrupted', code);
+    const click = vi.fn().mockRejectedValue(error);
+    vi.spyOn(runtime, 'browserSession').mockImplementation(async (_Factory, fn) =>
+      fn({ click, closeWindow } as unknown as import('./types.js').IPage));
+    vi.stubEnv('OPENCLI_SITE_SESSION', 'ephemeral');
+    const cmd = cli({
+      site: 'test-execution', name: 'browser-pipeline-cleanup', access: 'write',
+      description: 'test pipeline ownership', browser: true, strategy: Strategy.PUBLIC,
+      pipeline: [{ click: '1' }],
+    });
+    await expect(executeCommand(cmd, {}, false, { keepTab: String(keepTab) })).rejects.toBe(error);
+    expect(click).toHaveBeenCalledTimes(1);
+    expect(closeWindow).toHaveBeenCalledTimes(count);
+  });
+
+  it.each([
+    { code: 'page_load_failed', keepTab: false, closes: 1 },
+    { code: 'page_load_failed', keepTab: true, closes: 0 },
+    { code: 'command_result_unknown', keepTab: false, closes: 0 },
+    { code: 'javascript_dialog_open', keepTab: false, closes: 0 },
+  ])('honors page ownership on pre-navigation failure $code with keepTab=$keepTab', async ({ code, keepTab, closes }) => {
+    const closeWindow = vi.fn().mockResolvedValue(undefined);
+    const goto = vi.fn().mockRejectedValue(new BrowserCommandError('navigation failed', code));
+    const func = vi.fn();
+    vi.stubEnv('OPENCLI_SITE_SESSION', 'ephemeral');
+    vi.spyOn(runtime, 'browserSession').mockImplementation(async (_Factory, fn) =>
+      fn({ goto, closeWindow } as unknown as import('./types.js').IPage));
+    const cmd = cli({
+      site: 'test-execution', name: 'browser-pre-navigation-cleanup', access: 'read',
+      description: 'pre-navigation cleanup', browser: true, strategy: Strategy.COOKIE,
+      navigateBefore: 'https://example.com/inbox', func,
+    });
+
+    await expect(executeCommand(cmd, {}, false, { keepTab: String(keepTab) })).rejects.toThrow('Pre-navigation');
+    expect(func).not.toHaveBeenCalled();
+    expect(closeWindow).toHaveBeenCalledTimes(closes);
+  });
+
   it('lets env ephemeral override persistent metadata and closes the window on failure', async () => {
     const closeWindow = vi.fn().mockResolvedValue(undefined);
     const mockPage = { closeWindow } as any;
@@ -822,6 +875,64 @@ describe('executeCommand — persistent write lease release', () => {
     });
   }
 
+  it('isolates overlapping adapter leases and transport deadlines through settlement', async () => {
+    vi.spyOn(runtime, 'browserSession').mockImplementation(async (_Factory, fn) => fn({} as any));
+    const release = vi.spyOn(daemonClient, 'releaseSiteSessionLease').mockResolvedValue(undefined);
+    const transport = vi.fn(async (_url, init) => new Response(JSON.stringify({ ok: true, data: JSON.parse(init.body) })));
+    vi.stubGlobal('fetch', transport);
+    let resume!: () => void, signal!: () => void;
+    const started = new Promise<void>(resolve => { signal = resolve; });
+    const gate = new Promise<void>(resolve => { resume = resolve; });
+    const run = (seconds: number, wait: boolean) => executeCommand({
+      ...persistentWriteCmd(async () => {
+        if (wait) { signal(); await gate; }
+        return daemonClient.sendCommand('exec', { code: '1' });
+      }),
+      args: [{ name: 'timeout', type: 'int' }],
+    }, { timeout: seconds });
+    try {
+      const first = run(41, true);
+      await started;
+      const second = await run(73, false);
+      resume();
+      expect(second).toMatchObject({ timeout: 73, runId: release.mock.calls[0][0].runId });
+      expect(await first).toMatchObject({ timeout: 41, runId: release.mock.calls[1][0].runId });
+      expect(release.mock.calls[0][0].runId).not.toBe(release.mock.calls[1][0].runId);
+    } finally {
+      resume();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('stops later dispatch from a timed-out adapter while allowing cleanup', async () => {
+    vi.useFakeTimers();
+    vi.spyOn(runtime, 'browserSession').mockImplementation(async (_Factory, fn) => fn({} as any));
+    const release = vi.spyOn(daemonClient, 'releaseSiteSessionLease').mockResolvedValue(undefined);
+    const transport = vi.fn(async () => new Response(JSON.stringify({ ok: true })));
+    vi.stubGlobal('fetch', transport);
+    let resume!: () => void;
+    const gate = new Promise<void>(resolve => { resume = resolve; });
+    const handled = vi.fn();
+    try {
+      const cmd = persistentWriteCmd(async () => {
+        await gate;
+        return daemonClient.sendCommand('exec', { code: 'post()' }).catch(handled);
+      });
+      const failure = executeCommand(cmd, {}).catch(error => error);
+      await vi.advanceTimersByTimeAsync(30 * 60 * 1000);
+      expect(await failure).toMatchObject({ code: 'TIMEOUT', outcome: 'unknown' });
+      expect(release).not.toHaveBeenCalled();
+      resume();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(transport).not.toHaveBeenCalled();
+      expect(handled).toHaveBeenCalledWith(expect.objectContaining({ code: 'command_expired' }));
+      expect(release).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('releases the lease after a successful persistent write', async () => {
     vi.spyOn(capRouting, 'shouldUseBrowserSession').mockReturnValue(true);
     vi.spyOn(runtime, 'browserSession').mockImplementation(async (_Factory, fn) => fn({} as any));
@@ -875,11 +986,8 @@ describe('executeCommand — persistent write lease release', () => {
     const clearCtxSpy = vi.spyOn(daemonClient, 'clearDaemonRunContext');
 
     try {
-      // runWithTimeout does not cancel the adapter promise, and the process
-      // only exits when the event loop drains — the adapter can keep driving
-      // the tab well past the lease TTL. The run context must stay bound (its
-      // follow-up commands heartbeat the lease, blocking challengers) and the
-      // lease released only when the adapter actually settles.
+      // New requests stop on expiry. A pending request can still own the page
+      // until the adapter settles, so its lease stays bound through timeout.
       let finishAdapter!: () => void;
       const adapterGate = new Promise<void>((resolve) => { finishAdapter = resolve; });
       const cmd = persistentWriteCmd(async () => { await adapterGate; return [{ ok: true }]; });
@@ -935,6 +1043,18 @@ describe('executeCommand — persistent write lease release', () => {
       vi.restoreAllMocks();
       daemonClient.setDaemonRunContext(null);
     }
+  });
+
+  it('does not navigate over an uncertain persistent-page probe', async () => {
+    const error = new BrowserCommandError('unknown', 'command_result_unknown');
+    const goto = vi.fn();
+    const release = vi.spyOn(daemonClient, 'releaseSiteSessionLease').mockResolvedValue(undefined);
+    vi.spyOn(runtime, 'browserSession').mockImplementation(async (_Factory, fn) =>
+      fn({ getCurrentUrl: async () => { throw error; }, goto } as any));
+    const cmd = { ...persistentWriteCmd(async () => []), domain: 'example.org', navigateBefore: 'https://example.org/' };
+    await expect(executeCommand(cmd, {})).rejects.toBe(error);
+    expect(goto).not.toHaveBeenCalled();
+    expect(release).not.toHaveBeenCalled();
   });
 
   it('does NOT release the lease when pre-navigation fails with an unknown outcome', async () => {
