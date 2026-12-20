@@ -241,3 +241,157 @@ describe('linked user adapters E2E', () => {
     }
   });
 });
+
+describe('disable built-in adapters E2E (#1423)', () => {
+  it('disables all built-in adapters via OPENCLI_DISABLE_BUILTINS=1 while preserving user adapters', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'opencli-disable-builtins-'));
+    const home = join(root, 'home');
+    const userClis = join(home, '.opencli', 'clis', 'custom-only');
+    const env = { HOME: home, USERPROFILE: home, OPENCLI_CONFIG_DIR: join(home, '.opencli'), OPENCLI_DISABLE_BUILTINS: '1' };
+
+    try {
+      mkdirSync(userClis, { recursive: true });
+      writeFileSync(
+        join(userClis, 'ping.js'),
+        "import { cli, Strategy } from '@jackwener/opencli/registry';\n"
+        + "cli({ site: 'custom-only', name: 'ping', access: 'read', description: 'custom adapter', strategy: Strategy.PUBLIC, browser: false, func: async () => [{ ok: true }] });\n",
+      );
+
+      const customListed = await runCli(['list', '--site', 'custom-only'], { env });
+      expect(customListed.code).toBe(0);
+      expect(parseJsonOutput(customListed.stdout).commands).toEqual([
+        { command: 'custom-only ping', description: 'custom adapter', access: 'read' },
+      ]);
+
+      const builtinListed = await runCli(['list', '--site', 'hackernews'], { env });
+      expect(builtinListed.code).toBe(0);
+      expect(parseJsonOutput(builtinListed.stdout).commands).toEqual([]);
+
+      const comp = await runCli(['--get-completions'], { env });
+      expect(comp.code).toBe(0);
+      const candidates = comp.stdout.trim().split('\n');
+      expect(candidates).toContain('custom-only');
+      expect(candidates).not.toContain('hackernews');
+      expect(candidates).not.toContain('twitter');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('respects literal option names and rejects empty numbers in a local command', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'opencli-local-args-'));
+    const env = { OPENCLI_CONFIG_DIR: root, OPENCLI_DISABLE_BUILTINS: '1' };
+    try {
+      const site = join(root, 'clis', 'sample');
+      mkdirSync(site, { recursive: true });
+      writeFileSync(join(site, 'show.js'), `
+        import { cli } from '@jackwener/opencli/registry';
+        cli({ site: 'sample', name: 'show', access: 'read', browser: false,
+          args: [{ name: 'id', positional: true, required: true }, { name: 'text', positional: true },
+                 { name: 'limit', type: 'int', short: 'l', default: 20 }],
+          func: async ({ id, text, limit }) => ({ id, text, limit }) });
+      `);
+      for (const flag of ['-l', '--limit']) {
+        const missing = await runCli(['sample', 'show', 'id', flag], { env });
+        expect(missing.code).toBe(2);
+        expect(JSON.parse(missing.stdout).error.code).toBe('ARGUMENT');
+      }
+      const result = await runCli(['sample', 'show', '-id', '-l10', '--', '--get-completions'], { env });
+      expect(parseJsonOutput(result.stdout)).toEqual({ id: '-id', text: '--get-completions', limit: 10 });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('completes only live aliases after a local manifest overrides a built-in command', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'opencli-override-completion-'));
+    const env = { HOME: root, USERPROFILE: root, OPENCLI_CONFIG_DIR: root };
+    try {
+      mkdirSync(join(root, 'clis', 'autohome'), { recursive: true });
+      const local = { site: 'autohome', name: 'brand', aliases: ['mine'], access: 'read', browser: false, modulePath: 'autohome/brand.js' };
+      writeFileSync(join(root, 'cli-manifest.json'), JSON.stringify([local]));
+      const names = async () => {
+        const result = await runCli(['--get-completions', 'autohome', '--cursor', '2'], { env });
+        expect(result.code).toBe(0);
+        return result.stdout.trim().split('\n');
+      };
+      const replaced = await names();
+      expect(replaced).toContain('mine');
+      expect(replaced).not.toContain('series');
+      writeFileSync(join(root, 'cli-manifest.json'), JSON.stringify([local, { ...local, name: 'bad', access: 'unrecognized' }]));
+      const restored = await names();
+      expect(restored).toContain('series');
+      expect(restored).not.toContain('mine');
+      expect(restored).not.toContain('bad');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('honors config.json disabledSites for built-ins while allowing user overrides of the same site', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'opencli-disabled-sites-e2e-'));
+    const home = join(root, 'home');
+    const configDir = join(home, '.opencli');
+    const userHnDir = join(configDir, 'clis', 'hackernews');
+    const env = { HOME: home, USERPROFILE: home, OPENCLI_CONFIG_DIR: configDir };
+
+    try {
+      mkdirSync(userHnDir, { recursive: true });
+      writeFileSync(
+        join(configDir, 'config.json'),
+        JSON.stringify({ disabledSites: ['hackernews', 'arxiv'] }),
+      );
+      writeFileSync(
+        join(userHnDir, 'custom.js'),
+        "import { cli, Strategy } from '@jackwener/opencli/registry';\n"
+        + "cli({ site: 'hackernews', name: 'custom', access: 'read', description: 'user override', strategy: Strategy.PUBLIC, browser: false, func: async () => [{ source: 'user' }] });\n",
+      );
+
+      const arxivListed = await runCli(['list', '--site', 'arxiv'], { env });
+      expect(arxivListed.code).toBe(0);
+      expect(parseJsonOutput(arxivListed.stdout).commands).toEqual([]);
+
+      const hnListed = await runCli(['list', '--site', 'hackernews'], { env });
+      expect(hnListed.code).toBe(0);
+      expect(parseJsonOutput(hnListed.stdout).commands).toEqual([
+        { command: 'hackernews custom', description: 'user override', access: 'read' },
+      ]);
+
+      const executed = await runCli(['hackernews', 'custom'], { env });
+      expect(executed.code).toBe(0);
+      expect(parseJsonOutput(executed.stdout)).toEqual([{ source: 'user' }]);
+
+      // Fast-path completion excludes disabled built-in arxiv.
+      const comp = await runCli(['--get-completions'], { env });
+      expect(comp.code).toBe(0);
+      expect(comp.stdout.trim().split('\n')).not.toContain('arxiv');
+      const local = await runCli(['--get-completions', 'hackernews', '--cursor', '2'], { env });
+      expect(local.stdout.trim().split('\n')).toEqual(['custom']);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('fails fast with a structured CONFIG error envelope when config.json is invalid', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'opencli-bad-config-e2e-'));
+    const home = join(root, 'home');
+    const configDir = join(home, '.opencli');
+    const env = { HOME: home, USERPROFILE: home, OPENCLI_CONFIG_DIR: configDir };
+
+    try {
+      mkdirSync(configDir, { recursive: true });
+      writeFileSync(join(configDir, 'config.json'), JSON.stringify({ disableBuiltins: 'not-a-bool' }));
+
+      const res = await runCli(['list'], { env });
+      expect(res.code).not.toBe(0);
+      const err = parseJsonOutput(res.stdout);
+      expect(err.ok).toBe(false);
+      expect(err.error.code).toBe('CONFIG');
+      expect(err.error.message).toContain('disableBuiltins');
+      expect(res.code).toBe(78);
+      expect((await runCli(['--version'], { env })).code).toBe(0);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});

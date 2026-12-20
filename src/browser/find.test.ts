@@ -42,7 +42,8 @@ describe('buildSemanticFindJs', () => {
       ],
     });
     const button = dom.window.document.querySelector('button')!;
-    expect(button.getAttribute('data-opencli-ref')).toBe('1');
+    expect(dom.window.eval(resolveTargetJs('1'))).toMatchObject({ ok: true });
+    expect(dom.window.__resolved).toBe(button);
     expect((dom.window as any).__opencli_ref_identity['1']).toMatchObject({ tag: 'button', ariaLabel: 'Save expense' });
   });
 
@@ -236,7 +237,7 @@ describe('CSS find and target resolution', () => {
     expect(dom.window.eval(resolveTargetJs('1'))).toMatchObject({ ok: true, match_level: 'stable' });
     dom.window.document.body.innerHTML = '<button id="save">Save again</button>';
     expect(dom.window.eval(resolveTargetJs('1'))).toMatchObject({ ok: true, match_level: 'reidentified' });
-    expect(dom.window.document.querySelector('button')!.getAttribute('data-opencli-ref')).toBe('1');
+    expect(dom.window.document.querySelector('[data-opencli-ref]')).toBeNull();
     expect(dom.window.eval(resolveTargetJs('1'))).toMatchObject({ ok: true, match_level: 'exact' });
   });
 

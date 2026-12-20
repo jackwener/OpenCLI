@@ -2,17 +2,10 @@ import { cli, Strategy } from '@jackwener/opencli/registry';
 import { ArgumentError, CommandExecutionError } from '@jackwener/opencli/errors';
 import {
     CHATGPT_DOMAIN,
-    currentChatGPTUrl,
-    ensureChatGPTComposer,
-    ensureOnChatGPT,
+    prepareChatGPTPromptTarget,
     getChatGPTResponsePairCounts,
     getVisibleMessages,
-    normalizeBooleanFlag,
-    openChatGPTConversation,
-    navigateToProject,
-    parseChatGPTConversationId,
     sendChatGPTMessage,
-    startNewChat,
     uploadChatGPTFiles,
     waitForChatGPTResponse,
 } from './utils.js';
@@ -66,29 +59,11 @@ export const askFileCommand = cli({
             throw new ArgumentError('--timeout must be a positive integer (seconds)');
         }
 
-        if (normalizeBooleanFlag(kwargs.new) && kwargs.conversation) {
-            throw new ArgumentError('chatgpt ask-file cannot use --new and --conversation together');
-        }
-        if (kwargs.project && kwargs.conversation) {
-            throw new ArgumentError('chatgpt ask-file cannot use --project and --conversation together');
-        }
-
-        if (kwargs.conversation) {
-            await openChatGPTConversation(page, kwargs.conversation);
-        } else if (kwargs.project) {
-            await navigateToProject(page, kwargs.project);
-        } else if (normalizeBooleanFlag(kwargs.new)) {
-            await startNewChat(page);
-        } else {
-            await ensureOnChatGPT(page);
-        }
-
-        await ensureChatGPTComposer(page, 'ChatGPT ask-file requires an authenticated session with an active composer.');
-
+        const route = await prepareChatGPTPromptTarget(page, kwargs, 'ask-file');
         // 1. Upload files into composer
         let uploadResult;
         try {
-            uploadResult = await uploadChatGPTFiles(page, filePaths);
+            uploadResult = await uploadChatGPTFiles(page, filePaths, route);
         } catch (err) {
             throw new CommandExecutionError(
                 `Failed to attach files: ${err instanceof Error ? err.message : String(err)}`
@@ -104,20 +79,15 @@ export const askFileCommand = cli({
         const baselinePairCounts = getChatGPTResponsePairCounts(baselineMessages, prompt);
 
         // 2. Send prompt
-        const sent = await sendChatGPTMessage(page, prompt);
-        if (!sent) {
-            throw new CommandExecutionError('Failed to send message to ChatGPT');
-        }
+        const sent = await sendChatGPTMessage(page, prompt, route);
+        if (!sent) throw new CommandExecutionError('ChatGPT did not submit the prompt. Check the composer and conversation.');
+        const { conversationId, conversationUrl } = sent;
 
-        // 3. Wait for response with proactive UI error interception
-        const responseText = await waitForChatGPTResponse(page, baselineCount, prompt, timeout, { baselinePairCounts });
-
-        const currentUrl = await currentChatGPTUrl(page);
-        const conversationId = parseChatGPTConversationId(currentUrl) || '';
+        const responseText = await waitForChatGPTResponse(page, baselineCount, prompt, timeout, { baselinePairCounts, conversationUrl });
 
         return [{
             conversation_id: conversationId,
-            conversation_url: currentUrl,
+            conversation_url: conversationUrl,
             attachments: filePaths.length,
             response: responseText,
         }];

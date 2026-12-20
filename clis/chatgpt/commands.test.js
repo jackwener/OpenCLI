@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { CommandExecutionError, EmptyResultError } from '@jackwener/opencli/errors';
 import { getRegistry } from '@jackwener/opencli/registry';
 import './ask.js';
+import './ask-file.js';
 import './send.js';
 import './read.js';
 import './history.js';
@@ -118,6 +119,12 @@ describe('chatgpt browser command registration', () => {
             expect(cmd.navigateBefore).toBe(false);
             expect(cmd.access).toBe(access);
         }
+    });
+
+    it('rejects conflicting file targets before trying to navigate or upload', async () => {
+        const cmd = getRegistry().get('chatgpt/ask-file');
+        await expect(cmd.func({}, { prompt: 'hello', file: 'doc.txt', new: true, conversation: '12345678' }))
+            .rejects.toThrow('cannot use --new and --conversation together');
     });
 
     it('rejects using project and conversation routing together', async () => {

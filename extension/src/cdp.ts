@@ -134,21 +134,29 @@ function isDebuggableUrl(url?: string): boolean {
   return url.startsWith('http://') || url.startsWith('https://') || url === 'about:blank' || url.startsWith('data:');
 }
 
-export async function ensureAttached(tabId: number, aggressiveRetry: boolean = false): Promise<void> {
-  // Verify the tab URL is debuggable before attempting attach
+// Checking a target must not reload a bound page or override Chrome's Memory Saver policy.
+async function checkAttachTarget(tabId: number): Promise<void> {
+  let tab: chrome.tabs.Tab;
   try {
-    const tab = await chrome.tabs.get(tabId);
-    if (!isDebuggableUrl(tab.url)) {
-      // Invalidate cache if previously attached
-      attached.delete(tabId);
-      throw new Error(`Cannot debug tab ${tabId}: URL is ${tab.url ?? 'unknown'}`);
-    }
-  } catch (e) {
-    // Re-throw our own error, catch only chrome.tabs.get failures
-    if (e instanceof Error && e.message.startsWith('Cannot debug tab')) throw e;
+    tab = await chrome.tabs.get(tabId);
+  } catch {
     attached.delete(tabId);
     throw new Error(`Tab ${tabId} no longer exists`);
   }
+  if (tab.discarded || tab.status === 'unloaded') {
+    attached.delete(tabId);
+    throw new CommandFailure('tab_discarded', 'Chrome unloaded the selected tab.',
+      'Activate the tab in Chrome, wait for it to load and verify its contents before retrying.');
+  }
+  if (!isDebuggableUrl(tab.url)) {
+    attached.delete(tabId);
+    throw new CommandFailure('attach_restricted', 'Chrome does not allow debugging this tab.',
+      'Select a regular web page and check the tab identity.');
+  }
+}
+
+export async function ensureAttached(tabId: number, aggressiveRetry: boolean = false): Promise<void> {
+  await checkAttachTarget(tabId);
 
   if (attached.has(tabId)) {
     // Probing a blocked page would detach the very session needed to answer it.
@@ -166,10 +174,7 @@ export async function ensureAttached(tabId: number, aggressiveRetry: boolean = f
     }
   }
 
-  // Retry attach up to 3 times — other extensions (1Password, Playwright MCP Bridge)
-  // can temporarily interfere with chrome.debugger. A short delay usually resolves it.
-  // Normal commands: 2 retries, 500ms delay (fast fail for non-browser use)
-  // Browser commands: 5 retries, 1500ms delay (aggressive, tolerates extension interference)
+  // Recheck the target between transient failures. A restricted target needs user action.
   const MAX_ATTACH_RETRIES = aggressiveRetry ? 5 : 2;
   const RETRY_DELAY_MS = aggressiveRetry ? 1500 : 500;
   let lastError = '';
@@ -191,43 +196,19 @@ export async function ensureAttached(tabId: number, aggressiveRetry: boolean = f
       lastError = '';
       break; // Success
     } catch (e: unknown) {
-      lastError = e instanceof Error ? e.message : String(e);
+      lastError = (e instanceof Error ? e.message : String(e)) || 'Chrome rejected the attachment';
+      if (lastError.includes('Cannot access a chrome-extension:// URL')) {
+        throw new CommandFailure('attach_restricted', 'Chrome refused debugger access to an extension resource on this tab.',
+          'Verify the intended web tab in Chrome. If this persists on a normal page, report the Chrome and Bridge versions.');
+      }
       if (attempt < MAX_ATTACH_RETRIES) {
-        console.warn(`[opencli] attach attempt ${attempt}/${MAX_ATTACH_RETRIES} failed: ${lastError}, retrying in ${RETRY_DELAY_MS}ms...`);
         await new Promise(resolve => setTimeout(resolve, RETRY_DELAY_MS));
-        // Re-verify tab URL before retrying (it may have changed)
-        try {
-          const tab = await chrome.tabs.get(tabId);
-          if (!isDebuggableUrl(tab.url)) {
-            lastError = `Tab URL changed to ${tab.url} during retry`;
-            break; // Don't retry if URL became un-debuggable
-          }
-        } catch {
-          // Tab is gone — don't fail early here.
-          // Later retry layers can re-resolve a fresh automation tab/window.
-          lastError = `Tab ${tabId} no longer exists`;
-          // Don't break; fall through to retry
-        }
+        await checkAttachTarget(tabId);
       }
     }
   }
 
-  if (lastError) {
-    // Log detailed diagnostics for debugging extension conflicts
-    let finalUrl = 'unknown';
-    let finalWindowId = 'unknown';
-    try {
-      const tab = await chrome.tabs.get(tabId);
-      finalUrl = tab.url ?? 'undefined';
-      finalWindowId = String(tab.windowId);
-    } catch { /* tab gone */ }
-    console.warn(`[opencli] attach failed for tab ${tabId}: url=${finalUrl}, windowId=${finalWindowId}, error=${lastError}`);
-
-    const hint = lastError.includes('chrome-extension://')
-      ? '. Tip: another Chrome extension may be interfering — try disabling other extensions'
-      : '';
-    throw new Error(`attach failed: ${lastError}${hint}`);
-  }
+  if (lastError) throw new Error(`attach failed: ${lastError}`);
   attached.set(tabId, new AbortController());
   await sendDebuggerCommand({ tabId }, 'Page.enable', undefined, CDP_PROBE_TIMEOUT_MS).catch(() => {});
 
@@ -382,16 +363,21 @@ export async function setFileInputFiles(
   tabId: number,
   files: string[],
   selector?: string,
+  timeoutMs: number = CDP_COMMAND_TIMEOUT_MS,
 ): Promise<void> {
+  const expiresAt = Date.now() + timeoutMs;
   await ensureAttached(tabId);
 
+  const send = async (method: string, params?: Record<string, unknown>) =>
+    sendDebuggerCommand({ tabId }, method, params, remainingBudget(expiresAt));
+
   // Enable DOM + Page domains. Page is needed for file-chooser interception.
-  await sendDebuggerCommand({ tabId }, 'DOM.enable');
-  await sendDebuggerCommand({ tabId }, 'Page.enable');
+  await send('DOM.enable');
+  await send('Page.enable');
 
   // Find the file input element (used to trigger the chooser).
   const query = selector || 'input[type="file"]';
-  const found = await sendDebuggerCommand({ tabId }, 'Runtime.evaluate', {
+  const found = await send('Runtime.evaluate', {
     expression: `!!document.querySelector(${JSON.stringify(query)})`,
     returnByValue: true,
   }) as { result?: { value?: boolean } };
@@ -404,13 +390,15 @@ export async function setFileInputFiles(
   // allowed"). The only accepted path is file-chooser interception: enable it,
   // programmatically open the chooser, and use the backendNodeId that the
   // intercepted Page.fileChooserOpened event hands back. See issue #2108.
-  await sendDebuggerCommand({ tabId }, 'Page.setInterceptFileChooserDialog', { enabled: true });
+  await send('Page.setInterceptFileChooserDialog', { enabled: true });
   try {
     const backendNodeId = await new Promise<number>((resolve, reject) => {
+      const budget = remainingBudget(expiresAt);
       const timer = setTimeout(() => {
         cleanup();
-        reject(new Error('Page.fileChooserOpened not received within 5s — the input may not have opened a file chooser'));
-      }, 5000);
+        reject(budget <= 5_000 ? new CommandFailure('command_expired', 'File selection expired before dispatch.')
+          : new Error('Page.fileChooserOpened not received within 5s — the input may not have opened a file chooser'));
+      }, Math.min(5_000, budget));
       const listener = (source: chrome.debugger.Debuggee, method: string, params: unknown) => {
         if (source.tabId !== tabId || method !== 'Page.fileChooserOpened') return;
         // This is our chooser event — settle now either way, so a malformed
@@ -428,7 +416,7 @@ export async function setFileInputFiles(
       // Open the chooser programmatically — interception suppresses the native
       // dialog and fires Page.fileChooserOpened instead. Chrome requires user
       // activation even for visible inputs; hidden inputs need no style changes.
-      void sendDebuggerCommand({ tabId }, 'Runtime.evaluate', {
+      void send('Runtime.evaluate', {
         expression: `document.querySelector(${JSON.stringify(query)}).click()`,
         userGesture: true,
       }).catch((err) => {
@@ -438,7 +426,7 @@ export async function setFileInputFiles(
     });
 
     // backendNodeId from the intercepted chooser IS accepted by Chrome.
-    await sendDebuggerCommand({ tabId }, 'DOM.setFileInputFiles', {
+    await send('DOM.setFileInputFiles', {
       files,
       backendNodeId,
     });
@@ -573,6 +561,26 @@ function clearFrameTarget(targetId: string): void {
   frameTargetKeys.delete(targetId);
 }
 
+/**
+ * List frame targets for one tab via the chrome.debugger API.
+ *
+ * CDP `Target.getTargets` is rejected for extension clients (the handler runs
+ * auto-attach-only), but `chrome.debugger.getTargets()` does list OOPIF frame
+ * targets — surfaced as `type: "other"`, because `type: "iframe"` is not a
+ * chrome.debugger TargetInfo value at all. See issue #2223.
+ */
+export async function getIframeTargets(tabId: number): Promise<Array<{ targetId: string; url: string; name: string }>> {
+  const targets = await chrome.debugger.getTargets();
+  return targets
+    .filter((candidate) => candidate.tabId === tabId && (candidate.type === 'iframe' || candidate.type === 'other'))
+    .map((candidate) => ({
+      targetId: String(candidate.id || ''),
+      url: String(candidate.url || ''),
+      name: String(candidate.title || ''),
+    }))
+    .filter((candidate) => candidate.targetId);
+}
+
 async function ensureFrameTarget(
   tabId: number,
   frameId: string,
@@ -585,13 +593,6 @@ async function ensureFrameTarget(
   const existing = frameTargets.get(key);
   if (existing) return existing;
 
-  await sendDebuggerCommand({ tabId }, 'Target.setDiscoverTargets', { discover: true }).catch(() => {});
-  await sendDebuggerCommand({ tabId }, 'Target.setAutoAttach', {
-    autoAttach: true,
-    waitForDebuggerOnStart: false,
-    flatten: true,
-    filter: [{ type: 'iframe', exclude: false }],
-  }).catch(() => {});
   const targetId = await resolveFrameTargetId(tabId, frameId, targetUrl);
   try {
     await chrome.debugger.attach({ targetId } as chrome.debugger.Debuggee, '1.3');
@@ -605,23 +606,16 @@ async function ensureFrameTarget(
 }
 
 async function resolveFrameTargetId(tabId: number, frameId: string, targetUrl?: string): Promise<string> {
-  const result = await sendDebuggerCommand({ tabId }, 'Target.getTargets').catch(() => null) as
-    | { targetInfos?: Array<{ targetId?: string; id?: string; type?: string; url?: string }> }
-    | null;
-  const targets = result?.targetInfos ?? [];
-  const frameTarget = targets.find((candidate) => {
-    const candidateId = candidate.targetId || candidate.id;
-    return candidate.type === 'iframe'
-      && (
-        candidateId === frameId
-        || (!!targetUrl && candidate.url === targetUrl)
-      );
-  });
-  const targetId = frameTarget?.targetId || frameTarget?.id;
-  if (targetId) return targetId;
+  const targets = await getIframeTargets(tabId);
+  // Exact id only: for ordinary RenderFrame OOPIF targets the DOM owner's
+  // frameId and the target id derive from the same DevTools frame token, so
+  // they are equal. Never fall back by URL — a same-src sibling frame in this
+  // tab would make a URL match ambiguous, and a stale frame must not be
+  // silently reidentified. See issue #2223.
+  const match = targets.find((candidate) => candidate.targetId === frameId);
+  if (match) return match.targetId;
   const candidates = targets
-    .filter((target) => target.type === 'iframe')
-    .map((target) => `${target.targetId || target.id || '?'} ${target.url || ''}`)
+    .map((target) => `${target.targetId} ${target.url}`)
     .join('; ');
   throw new Error(`No iframe target found for frame ${frameId}${targetUrl ? ` (${targetUrl})` : ''}. Candidates: ${candidates || 'none'}`);
 }
@@ -644,9 +638,11 @@ export async function sendCommandInFrameTarget(
 export async function insertText(
   tabId: number,
   text: string,
+  timeoutMs: number = CDP_COMMAND_TIMEOUT_MS,
 ): Promise<void> {
+  const expiresAt = Date.now() + timeoutMs;
   await ensureAttached(tabId);
-  await sendDebuggerCommand({ tabId }, 'Input.insertText', { text });
+  await sendDebuggerCommand({ tabId }, 'Input.insertText', { text }, remainingBudget(expiresAt));
 }
 
 export function registerFrameTracking(): void {

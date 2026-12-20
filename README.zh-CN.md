@@ -20,9 +20,27 @@
   </tr>
   <tr>
     <td width="252" valign="middle">
-      <a href="https://www.thordata.com/products/serp-api?op=rhea&amp;from=dpt"><img src="assets/thordata.svg" width="240" height="80" alt="Thordata"></a>
+      <a href="https://everyinfra.com/app?ref=opencli&amp;sub=opencli"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/everyinfra-logo-dark.png"><source media="(prefers-color-scheme: light)" srcset="assets/everyinfra-logo-light.png"><img src="assets/everyinfra-logo-light.png" width="240" height="80" alt="EveryInfra"></picture></a>
     </td>
-    <td valign="middle"><b>赞助商 <a href="https://www.thordata.com/products/serp-api?op=rhea&amp;from=dpt">Thordata</a>（Sponsor）</b> — Give your AI agents live Google and Bing results with Thordata’s SERP API.</td>
+    <td valign="middle"><b>赞助商 <a href="https://everyinfra.com/app?ref=opencli&amp;sub=opencli">EveryInfra 万有引擎</a>（Sponsor）</b> — 提供小红书、X/Twitter、TikTok、YouTube、B 站、Reddit 等 126 个平台的数据 API 与托管 MCP 服务，按量计费，每千次调用 0.56 美元起。</td>
+  </tr>
+  <tr>
+    <td width="252" valign="middle">
+      <a href="https://www.thordata.com/products/serp-api?op=rhea&amp;from=CLI"><img src="assets/thordata.svg" width="240" height="80" alt="Thordata"></a>
+    </td>
+    <td valign="middle"><b>赞助商 <a href="https://www.thordata.com/products/serp-api?op=rhea&amp;from=CLI">Thordata</a>（Sponsor）</b> — Give your AI agents live Google and Bing results with Thordata’s SERP API.</td>
+  </tr>
+  <tr>
+    <td width="252" valign="middle" align="center">
+      <a href="https://ipcrazy.com/zh?utm_source=opencli&amp;utm_medium=sponsor&amp;ref=opencli"><img src="assets/ipcrazy.png" width="80" height="80" alt="IPCrazy"></a>
+    </td>
+    <td valign="middle"><b>赞助商 <a href="https://ipcrazy.com/zh?utm_source=opencli&amp;utm_medium=sponsor&amp;ref=opencli">IPCrazy</a></b> — 覆盖 229 个国家/地区的纯净住宅与静态 ISP 代理（HTTP/SOCKS5），原生支持 @ipcrazy/mcp-server 接入 AI Agent 与浏览器自动化——$1.69/GB 起，$1 起充。</td>
+  </tr>
+  <tr>
+    <td width="252" valign="middle" align="center">
+      <a href="https://crazyrouter.com/zh?utm_source=opencli&amp;utm_medium=sponsor&amp;ref=opencli"><img src="assets/crazyrouter.png" width="80" height="80" alt="CrazyRouter"></a>
+    </td>
+    <td valign="middle"><b>赞助商 <a href="https://crazyrouter.com/zh?utm_source=opencli&amp;utm_medium=sponsor&amp;ref=opencli">CrazyRouter</a></b> — 专为 Claude Code、Cursor 与 AI Agent 打造的一站式大模型 API 网关：一个 Key 畅调 Claude、GPT、Gemini、DeepSeek 等 600+ 模型，按量计费、稳定低延迟。</td>
   </tr>
 </table>
 
@@ -155,6 +173,20 @@ npx skills add jackwener/opencli --skill opencli-browser
 npx skills add jackwener/opencli --skill opencli-usage
 ```
 
+### 作为 Agent 插件安装
+
+这些 skill 也以插件市场（`.agents/plugins/marketplace.json`）形式发布，支持插件市场的 Agent 可一步安装：
+
+```bash
+# Codex
+codex plugin marketplace add jackwener/OpenCLI
+codex plugin add opencli@opencli
+
+# Claude Code
+claude plugin marketplace add jackwener/OpenCLI
+claude plugin install opencli@opencli
+```
+
 OpenCLI 当前已不再发布 sitemap skills。升级后，旧版 `opencli-sitemap-author` 和
 `opencli-browser-sitemap` 仍可能留在 Agent 单独管理的 skills 目录中。如果副本仍存在，请使用 Agent
 管理器提供的卸载方式；没有时只删除这两个文件夹即可（例如 `~/.agents/skills/opencli-sitemap-author`，
@@ -232,7 +264,7 @@ Browser Bridge daemon 与扩展的通信端口固定为 `localhost:19825`，不�
 | 站点 | 命令 |
 |------|------|
 | **xiaohongshu** | `search` `ask` `note` `comments` `notifications` `feed` `user` `saved` `liked` `download` `publish` `follow` `unfollow` `creator-notes` `creator-note-detail` `creator-notes-summary` `creator-profile` `creator-stats` |
-| **bilibili** | `hot` `search` `me` `favorite` `history` `feed` `subtitle` `summary` `video` `comments` `dynamic` `ranking` `following` `follow` `unfollow` `user-videos` `download` `creator-stats` |
+| **bilibili** | `hot` `search` `me` `favorite` `history` `feed` `subtitle` `summary` `video` `comments` `dynamic` `ranking` `following` `follow` `unfollow` `user-videos` `download` `creator-stats` `watch-later` `watch-later-add` |
 | **zhihu** | `hot` `search` `question` `download` `follow` `like` `favorite` `comment` `answer` |
 | **hackernews** | `top` `new` `best` `ask` `show` `jobs` `search` `user` |
 | **hltv** | `search` `player-summary` `player-matches` `player-form` `player-map-pool` `player-vs-team` `player-teammate-impact` `player-duel` `match-map` `match-series` `team-matches` `team-map-pool` `event-matches` |
@@ -324,13 +356,15 @@ opencli weixin download --url "https://mp.weixin.qq.com/s/xxx" --output ./weixin
 
 ## 输出格式
 
-所有内置命令都支持 `--format` / `-f`，可选值为 `table`、`json`（默认）、`yaml`、`md`、`csv`。
-`list` 命令也支持同样的格式参数，同时继续兼容 `--json`。
+适配器命令支持 `--format` / `-f`，可选值为 `table`、`plain`、`json`（默认）、`yaml`、`md`、`csv`、`jsonl`（每行一个 JSON 值）。
+`list --catalog` 支持 `json`、`jsonl` 和 `yaml`。
 
 ```bash
 opencli list -f yaml            # 用 YAML 列出命令注册表
 opencli bilibili hot -f table   # 默认：富文本表格
 opencli bilibili hot -f json    # JSON（适合传给 jq 或者各类 AI Agent）
+opencli bilibili hot -f jsonl   # 每行输出一条结果
+opencli list --catalog -f jsonl # 每行输出一条命令
 opencli bilibili hot -f yaml    # YAML（更适合人类直接阅读）
 opencli bilibili hot -f md      # Markdown
 opencli bilibili hot -f csv     # CSV
@@ -359,8 +393,10 @@ Albato、Goofish 和 Taobao 需要从本地 adapter 子目录安装，见[安装
 
 | 插件 | 类型 | 描述 |
 |------|------|------|
+| [opencli-plugin-aistudio](https://github.com/a179-sanae/opencli-plugin-aistudio) | JS | Google AI Studio 文本/多模态问答、Nano Banana 3 生图、TTS 语音、Omni/Veo 视频生成与实时模型发现 |
 | [opencli-plugin-albato](https://github.com/vecyang1/opencli-plugin-albato) | JS | Albato 自动化工作流管理：方案查看、启停控制、失败诊断与重试 |
 | [opencli-plugin-amap](https://github.com/vecyang1/opencli-plugin-amap) | JS | 高德地图收藏地点与路线导出、坐标转换 (GCJ-02/WGS-84) 与 SSR 搜索 |
+| [opencli-plugin-claspo](https://github.com/vecyang1/opencli-plugin-claspo) | JS | Claspo 弹窗与小部件自动化：多步骤外观提取、精准文案修改与线上发布 |
 | [opencli-plugin-github-trending](https://github.com/ByteYue/opencli-plugin-github-trending) | JS | GitHub Trending 仓库 |
 | [opencli-plugin-goofish](https://github.com/vecyang1/opencli-plugin-goofish) | JS | 闲鱼买家订单、收藏夹、私信消息、个人资料、商品搜索与交易履约统计 |
 | [opencli-plugin-hot-digest](https://github.com/ByteYue/opencli-plugin-hot-digest) | JS | 多平台热榜聚合 |

@@ -34,4 +34,14 @@ describe('rest-countries country adapter', () => {
             url: 'https://restcountries.com/v3.1/alpha/jpn',
         });
     });
+
+    it('surfaces an API error body returned with HTTP 200 as a typed error', async () => {
+        vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(JSON.stringify({
+            success: false, errors: [{ message: 'Field limit exceeded' }],
+        }), { status: 200 })));
+        await expect(cmd.func({ name: 'japan', limit: 5 })).rejects.toMatchObject({
+            code: 'COMMAND_EXEC',
+            message: expect.stringContaining('Field limit exceeded'),
+        });
+    });
 });

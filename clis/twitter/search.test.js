@@ -90,7 +90,7 @@ describe('twitter search command', () => {
                 },
             },
         };
-        const { rows } = parseSearchTimeline(payload, new Set());
+        const { tweets: rows } = parseSearchTimeline(payload, new Set());
         expect(rows).toHaveLength(1);
         expect(rows[0].author).toBe('');
         expect(rows[0].id).toBe('2');
@@ -109,7 +109,7 @@ describe('twitter search command', () => {
             type: 'TimelineAddEntries',
             entries: [tweet('1', { favorite_count: 5 }), tweet('2', { favorite_count: 1, retweet_count: 4, reply_count: 3 })],
         }] } } } } };
-        const { rows } = parseSearchTimeline(payload, new Set());
+        const { tweets: rows } = parseSearchTimeline(payload, new Set());
         expect(rows.map(({ id, retweets, replies }) => ({ id, retweets, replies }))).toEqual([
             { id: '1', retweets: 0, replies: 0 },
             { id: '2', retweets: 4, replies: 3 },

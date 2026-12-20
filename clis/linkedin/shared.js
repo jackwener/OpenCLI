@@ -14,6 +14,45 @@ export function linkedInFetch(path, options) {
   return fetch(target.href, { ...options, mode: 'same-origin', credentials: 'same-origin', redirect: 'error' });
 }
 
+// Keep request failures separate from ordinary JSON results and never
+// include response bodies or page exception text in diagnostics.
+async function readVoyagerJson(url, csrf, request) {
+  try {
+    const res = await request(url, {
+      headers: {
+        'csrf-token': csrf,
+        accept: 'application/json',
+        'x-restli-protocol-version': '2.0.0',
+      },
+    });
+    if (res.status === 401 || res.status === 403) return { authRequired: true, error: 'HTTP ' + res.status };
+    if (!res.ok) return { error: 'HTTP ' + res.status };
+    const contentType = res.headers?.get?.('content-type') || '';
+    if (/\btext\/html\b/i.test(contentType)) {
+      return { authRequired: true, error: 'HTML auth/checkpoint response' };
+    }
+    try {
+      return { json: await res.json() };
+    } catch {
+      return { error: 'response was not valid JSON' };
+    }
+  } catch {
+    return { error: 'request failed' };
+  }
+}
+
+export async function getVoyagerJson(page, path, csrf, label) {
+  const result = unwrapEvaluateResult(await page.evaluate(
+    `(${readVoyagerJson.toString()})(${JSON.stringify(path)}, ${JSON.stringify(csrf)}, ${linkedInFetch.toString()})`,
+  ));
+  if (result?.authRequired) throw new AuthRequiredError(LINKEDIN_DOMAIN, `LinkedIn ${label} requires login (${result.error})`);
+  if (result?.error || !result?.json || typeof result.json !== 'object' || Array.isArray(result.json)) {
+    throw new CommandExecutionError(`LinkedIn ${label} failed (${result?.error || 'expected JSON object'})`,
+      'Check the page in LinkedIn. For HTTP 429, wait before retrying.');
+  }
+  return result.json;
+}
+
 export function unwrapEvaluateResult(payload) {
   if (payload && typeof payload === 'object' && 'data' in payload && 'session' in payload) return payload.data;
   return payload;
