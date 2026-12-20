@@ -5,9 +5,8 @@
  */
 import { cli, Strategy } from '@jackwener/opencli/registry';
 import { ArgumentError, AuthRequiredError, CommandExecutionError, EmptyResultError } from '@jackwener/opencli/errors';
-import { looksLinkedInAuthWall, normalizeWhitespace, unwrapEvaluateResult } from './shared.js';
+import { LINKEDIN_DOMAIN, looksLinkedInAuthWall, normalizeWhitespace, parseLimit as parseBoundedLimit, requireLinkedInCookie, unwrapEvaluateResult } from './shared.js';
 
-const LINKEDIN_DOMAIN = 'www.linkedin.com';
 const SEARCH_URL_BASE = 'https://www.linkedin.com/search/results/people/';
 const MAX_LIMIT = 10;
 
@@ -17,14 +16,7 @@ function requireStringArg(args, key, label = key) {
     return value;
 }
 
-function parseLimit(value) {
-    if (value === undefined || value === null || value === '') return 5;
-    const limit = Number(value);
-    if (!Number.isInteger(limit) || limit < 1 || limit > MAX_LIMIT) {
-        throw new ArgumentError(`--limit must be an integer between 1 and ${MAX_LIMIT}`);
-    }
-    return limit;
-}
+const parseLimit = value => parseBoundedLimit(value, 5, MAX_LIMIT);
 
 function buildSearchUrl(keywords) {
     return SEARCH_URL_BASE + '?keywords=' + encodeURIComponent(keywords);
@@ -199,19 +191,7 @@ cli({
             throw new CommandExecutionError(`LinkedIn people search navigation failed: ${error?.message || error}`);
         }
 
-        let cookies;
-        try {
-            cookies = await page.getCookies({ url: 'https://www.linkedin.com' });
-        } catch (error) {
-            throw new CommandExecutionError(`LinkedIn cookie lookup failed: ${error?.message || error}`);
-        }
-        if (!Array.isArray(cookies)) {
-            throw new CommandExecutionError('LinkedIn cookie lookup returned malformed payload');
-        }
-        const jsession = cookies.find((c) => c.name === 'JSESSIONID')?.value;
-        if (!jsession) {
-            throw new AuthRequiredError(LINKEDIN_DOMAIN, 'LinkedIn JSESSIONID cookie not found. Please sign in to LinkedIn in the browser.');
-        }
+        await requireLinkedInCookie(page, 'linkedin people-search');
 
         let result;
         try {

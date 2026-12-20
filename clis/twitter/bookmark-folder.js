@@ -158,8 +158,9 @@ cli({
 
         const allTweets = [];
         const seen = new Set();
+        const seenCursors = new Set();
         let cursor = null;
-        // Runaway guard only; --limit and cursor exhaustion control normal pagination.
+        // Runaway guard only; --limit, empty pages, and cursor exhaustion control normal pagination.
         for (let i = 0; i < MAX_PAGINATION_PAGES && allTweets.length < limit; i++) {
             const fetchCount = Math.min(100, limit - allTweets.length + 10);
             const apiUrl = buildFolderTimelineUrl(queryId, folderId, fetchCount, cursor);
@@ -174,7 +175,8 @@ cli({
             }
             const { tweets, nextCursor } = parseBookmarkFolderTimeline(data, seen);
             allTweets.push(...tweets);
-            if (!nextCursor || nextCursor === cursor) break;
+            if (tweets.length === 0 || !nextCursor || nextCursor === cursor || seenCursors.has(nextCursor)) break;
+            seenCursors.add(nextCursor);
             cursor = nextCursor;
         }
         const trimmed = allTweets.slice(0, limit);

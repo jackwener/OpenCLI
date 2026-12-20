@@ -1,8 +1,8 @@
 import { cli, Strategy } from '@jackwener/opencli/registry';
-import { AuthRequiredError, CommandExecutionError, EmptyResultError } from '@jackwener/opencli/errors';
+import { CommandExecutionError, EmptyResultError } from '@jackwener/opencli/errors';
 import {
     LINKEDIN_DOMAIN,
-    unwrapEvaluateResult,
+    getVoyagerJson,
     requireLinkedInCookie,
     normalizeWhitespace,
     parseLimit,
@@ -11,34 +11,6 @@ import {
 
 const CONNECTIONS_PATH = '/voyager/api/relationships/connections';
 const PAGE_SIZE = 40;
-
-// Runs in-page: fetch the legacy voyager connections REST endpoint with the
-// session csrf token. Returns { authRequired } / { error } / { json }.
-async function fetchConnections(url, csrf) {
-    try {
-        const res = await fetch(url, {
-            credentials: 'include',
-            headers: {
-                'csrf-token': csrf,
-                accept: 'application/json',
-                'x-restli-protocol-version': '2.0.0',
-            },
-        });
-        if (res.status === 401 || res.status === 403) return { authRequired: true, error: 'HTTP ' + res.status };
-        if (!res.ok) return { error: 'HTTP ' + res.status };
-        const contentType = res.headers?.get?.('content-type') || '';
-        if (/\btext\/html\b/i.test(contentType)) {
-            return { authRequired: true, error: 'HTML auth/checkpoint response' };
-        }
-        try {
-            return { json: await res.json() };
-        } catch {
-            return { error: 'response was not valid JSON' };
-        }
-    } catch (e) {
-        return { error: 'fetch failed: ' + ((e && e.message) || String(e)) };
-    }
-}
 
 function optionalText(value, field) {
     if (value == null) return '';
@@ -94,17 +66,9 @@ cli({
         while (rows.length < limit) {
             const remaining = limit - rows.length;
             const count = remaining < PAGE_SIZE ? remaining : PAGE_SIZE;
-            const url = `${CONNECTIONS_PATH}?start=${start}&count=${count}`;
-            const fetched = unwrapEvaluateResult(
-                await page.evaluate(`(${fetchConnections.toString()})(${JSON.stringify(url)}, ${JSON.stringify(csrf)})`),
-            );
-            if (fetched && fetched.authRequired) {
-                throw new AuthRequiredError(LINKEDIN_DOMAIN, 'LinkedIn connections API authentication failed: ' + fetched.error);
-            }
-            if (!fetched || fetched.error || !fetched.json) {
-                throw new CommandExecutionError('LinkedIn connections API returned an unexpected response: ' + ((fetched && fetched.error) || 'no data'));
-            }
-            const elements = fetched.json.elements;
+            // Most recently added first, so a caller can stop once it passes a date.
+            const url = `${CONNECTIONS_PATH}?start=${start}&count=${count}&sortType=RECENTLY_ADDED`;
+            const { elements } = await getVoyagerJson(page, url, csrf, 'connections');
             if (!Array.isArray(elements)) {
                 throw new CommandExecutionError('LinkedIn connections API returned a malformed payload: missing elements array');
             }
@@ -123,4 +87,4 @@ cli({
     },
 });
 
-export const __test__ = { fetchConnections, mapConnection };
+export const __test__ = { mapConnection };

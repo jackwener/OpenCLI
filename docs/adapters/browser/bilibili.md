@@ -36,6 +36,9 @@ opencli bilibili hot --limit 5
 # Search videos
 opencli bilibili search 黑神话 --limit 10
 
+# Only videos published in the last 7 days (still ranked by relevance)
+opencli bilibili search 黑神话 --limit 10 --within-days 7
+
 # Read one creator's videos
 opencli bilibili user-videos 2 --limit 10
 
@@ -100,12 +103,15 @@ opencli bilibili hot -v
 
 ## Notes
 
-- `subtitle` includes the selected track's `language` and `track_type` on every row. `track_type` is `ai` for an AI-marked track, `cc` for an explicitly non-AI track, and `unknown` when the source does not identify the track type.
+- `subtitle` includes the selected track's `language` and `track_type` on every row. `track_type` is `ai` for an AI-marked track, `cc` for an explicitly non-AI track, and `null` when the source does not identify the track type. An unavailable `--lang` gives `EMPTY_RESULT`. Omit it to read the first track.
 
 - `opencli bilibili feed` without `uid` reads your following feed
 - `opencli bilibili feed <uid-or-name>` reads a specific user's dynamics
 - `user-videos` fills `likes` from one extra medialist request per page (`arc/search`'s `vlist[]` carries no like count at all, so the column used to read `0` for every row). `likes_known` says whether that row's number is real — medialist only lists uploads in pubdate order and skips some (paid courses, charging-exclusive), so rows it does not cover report `likes: 0, likes_known: false` rather than a fake zero. With `--order click`/`stow` most rows fall outside that order and stay unknown
 - `feed`, `search`, `user-videos` and `video` also emit machine-readable columns next to the display ones: `duration_sec` (seconds), `plays`/`likes`/`danmaku` (numbers, `万`/`亿` text parsed), `pub_ts`/`created_ts`/`pubdate_ts` (unix seconds), plus `bvid`, `cover`, `mid` and `face`. The display columns (`time`, `date`, `publish_time`, `duration`, `score`, `author`) keep their old meaning and format
+- Video search returns an exact `bvid` for `video` and `subtitle`. Missing activity counts and publication timestamps are `null`. An explicit zero stays zero.
+- `search --within-days N` keeps only videos published in the last N days, using the same server-side filter as the 发布时间 picker on search.bilibili.com (`pubtime_begin_s` / `pubtime_end_s`); results stay in relevance order. Use `0` for no time filter. A positive window with `--type user` is rejected.
+- `duration_sec` accepts the four-digit minute totals search returns for 合集 videos (`"2398:14"` → 143894)
 - `opencli bilibili favorite` defaults to the first favorite folder when `--fid` is omitted
 - `feed-detail` expects the dynamic ID from a `https://t.bilibili.com/<id>` URL
 - `comments` emits `rpid`; pass a top-level row's `rpid` to `comments --parent` to read its reply thread

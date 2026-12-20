@@ -133,6 +133,22 @@ describe('huodongxing events adapter', () => {
     expect(() => buildEventsUrl({ date: '2026-06-12', dateTo: '2026-06-09' })).toThrow(ArgumentError);
   });
 
+  it('includes single days and intervals across the year boundary', () => {
+    const rows = [{ time: '12/30 ~ 01/02' }, { time: '01/01' }, { time: '01/01 ~ 01/03' }, { time: '01/04' }];
+    expect(filterRowsByDateRange(rows, { date: '2026-12-31', dateTo: '2027-01-01' }).map(row => row.time))
+      .toEqual(['12/30 ~ 01/02', '01/01', '01/01 ~ 01/03']);
+    expect(filterRowsByDateRange(rows, { date: '2027-01-01' }).map(row => row.time))
+      .toEqual(['12/30 ~ 01/02', '01/01', '01/01 ~ 01/03']);
+  });
+
+  it('checks calendar validity and treats relative ranges in China time', () => {
+    const referenceDate = new Date('2026-12-31T16:00:00Z');
+    const rows = [{ time: '今天 ~ 明天' }, { time: '12/31' }, { time: '01/03' }];
+    expect(filterRowsByDateRange(rows, { date: '2027-01-02', referenceDate })).toMatchObject([{ time: '今天 ~ 明天' }]);
+    expect(filterRowsByDateRange([{ time: '02/29' }], { date: '2027-03-01' })).toEqual([]);
+    expect(filterRowsByDateRange([{ time: '02/29' }], { date: '2028-02-29' })).toHaveLength(1);
+  });
+
   it('filters Huodongxing loose date results by parsed event date overlap', () => {
     const rows = [
       { rank: 1, id: 'future', time: '07/23 周四 09:00' },

@@ -266,7 +266,7 @@ export function buildTeamMatchesUrl(args) {
   const period = String(args.period ?? 'all');
   const event = parseEventRef(args.event);
 
-  const url = new URL(`/team/${teamId}/${slug}`, BASE);
+  const url = new URL(`/stats/teams/matches/${teamId}/${slug}`, BASE);
   const range = resolvePeriod(period);
   if (range) {
     url.searchParams.set('startDate', range.startDate);
@@ -377,69 +377,65 @@ export async function readPlayerMatches(page, args, limit) {
 
 export async function readTeamMatches(page, args, limit) {
   const { url, teamId, slug, filters } = buildTeamMatchesUrl(args);
+  await gotoAndWait(page, url, 'table tbody', 'hltv team stats matches page');
 
-  await gotoAndWait(page, url, '.team-row, .match-table', 'hltv team profile matches page');
-
-  const rows = await page.evaluate((payload) => {
+  // The profile shows recent series. The stats table has one stable mapstats link per map.
+  const rows = await page.evaluate((maxRows) => {
     const clean = (value) => String(value ?? '').replace(/\s+/g, ' ').trim();
-    const teamName = clean(document.querySelector('.profile-team-name, .teamName, .context-item-name')?.textContent)
-      || payload.slug;
-    const filtersText = Object.entries(payload.filters).map(([key, value]) => `${key}=${value}`).join(',');
+    const team = clean(document.querySelector('.context-item-name, .profile-team-name')?.textContent);
     const out = [];
-
-    for (const tr of document.querySelectorAll('tr.team-row')) {
-      if (out.length >= payload.limit) break;
-      const text = clean(tr.innerText);
-      if (text.includes('-:-')) continue;
-      const link = tr.querySelector('a[href*="/matches/"]');
-      const matchUrl = link ? new URL(link.getAttribute('href'), payload.base).toString() : null;
-      const score = text.match(/\s(\d+)\s*:\s*(\d+)\s/);
-      if (!score) continue;
-      const before = text.slice(0, score.index).trim();
-      const after = text.slice(score.index + score[0].length).replace(/\bMatch\b.*$/, '').trim();
-      const date = (before.match(/\d{2}\/\d{2}\/\d{4}/)?.[0]) ?? (before.match(/\d{2}:\d{2}/)?.[0]) ?? '';
-      const teamText = before.replace(date, '').trim() || teamName;
-      const opponent = after || clean(link?.textContent);
-      const teamScore = Number(score[1]);
-      const opponentScore = Number(score[2]);
+    for (const tr of document.querySelectorAll('table tbody tr')) {
+      if (out.length >= maxRows) break;
+      const map = tr.querySelector('td.statsMapPlayed');
+      const link = tr.querySelector('a[href*="/stats/matches/mapstatsid/"]');
+      if (!map && !link) continue;
+      const event = tr.querySelector('td.gtSmartphone-only:not(.text-center)') || tr.querySelector('td.smartphone-only');
       out.push({
-        rank: payload.offset + out.length + 1,
-        date,
-        team: teamText || teamName,
-        teamScore,
-        opponent,
-        opponentScore,
-        map: 'series',
-        event: null,
-        roundDiff: teamScore === null || opponentScore === null ? null : teamScore - opponentScore,
-        matchId: matchUrl ? (new URL(matchUrl).pathname.match(/\/matches\/(\d+)\//)?.[1] ?? null) : null,
-        matchUrl,
-        teamId: payload.teamId,
-        teamName,
-        filters: filtersText,
+        date: clean(tr.querySelector('td.time')?.textContent),
+        team,
+        opponent: clean(tr.querySelector('td.teamCol')?.textContent).replace(/\s*Head-to-head\s*$/i, ''),
+        map: clean(map?.textContent),
+        event: clean(event?.textContent) || null,
+        score: clean(map?.nextElementSibling?.textContent),
+        outcome: clean(tr.querySelector('td.match-won, td.match-lost')?.textContent).toUpperCase(),
+        href: link?.getAttribute('href'),
       });
     }
     return out;
-  }, { base: BASE, teamId, slug, filters, limit, offset: filters.offset });
+  }, limit);
 
-  return assertRequiredFields(rows.map((row) => ({
-    rank: row.rank,
-    date: parseHltvDate(row.date),
-    team: row.teamName || row.team,
-    opponent: row.opponent,
-    map: row.map,
-    result: rowResult(parseNumber(row.teamScore), parseNumber(row.opponentScore)),
-    teamId: row.teamId,
-    matchStatsId: row.matchId,
-    details: {
-      teamScore: parseNumber(row.teamScore),
-      opponentScore: parseNumber(row.opponentScore),
-      event: row.event,
-      roundDiff: parseNumber(row.roundDiff),
-      matchUrl: row.matchUrl,
-      filters: row.filters,
-    },
-  })), 'hltv team-matches', ['rank', 'date', 'team', 'opponent', 'teamId', 'matchStatsId']);
+  const command = 'hltv team-matches';
+  const filtersText = Object.entries(filters).map(([key, value]) => `${key}=${value}`).join(',');
+  const matches = assertRows(rows, command).map((row, index) => {
+    const matchUrl = absolutizeUrl(row.href);
+    const score = row.score.match(/^(\d+)\s*[-:]\s*(\d+)$/);
+    const teamScore = score ? Number(score[1]) : null;
+    const opponentScore = score ? Number(score[2]) : null;
+    const result = rowResult(teamScore, opponentScore);
+    const outcome = row.outcome === 'W' ? 'win' : row.outcome === 'L' ? 'loss' : null;
+    if (result && outcome && result !== outcome) {
+      throw new CommandExecutionError(`${command} row ${index + 1} has conflicting score and outcome`);
+    }
+    return {
+      rank: filters.offset + index + 1,
+      date: parseHltvDate(row.date),
+      team: row.team || slug,
+      opponent: row.opponent,
+      map: row.map,
+      result: result ?? outcome,
+      teamId,
+      matchStatsId: extractIdFromUrl(matchUrl, 'matchStats'),
+      details: {
+        teamScore,
+        opponentScore,
+        event: row.event,
+        roundDiff: score ? teamScore - opponentScore : null,
+        matchUrl,
+        filters: filtersText,
+      },
+    };
+  });
+  return assertRequiredFields(matches, command, ['rank', 'date', 'team', 'opponent', 'map', 'result', 'teamId', 'matchStatsId']);
 }
 
 export function parseHltvDate(value) {
@@ -838,8 +834,8 @@ export async function readPerformanceKillMatrix(page, mapstatsUrl) {
 
 export async function gotoAndWait(page, url, selector, label) {
   try {
-    await page.goto(url.toString(), { waitUntil: 'domcontentloaded', settleMs: 1000, timeout: 20000 });
-    await page.wait({ selector, timeout: 15000 });
+    await page.goto(url.toString(), { settleMs: 1000 });
+    await page.wait({ selector, timeout: 15 });
   } catch (error) {
     if (/timeout/i.test(String(error?.message ?? error))) {
       throw new TimeoutError(label, 15);

@@ -48,6 +48,33 @@ describe('generated interceptors', () => {
     },
   );
 
+  it('does not carry buffered data or errors into a new step in the same document', async () => {
+    const run = realm();
+    const install = () => run(`(${generateInterceptorJs('"/api/"')})()`);
+    install();
+    await run(`fetch('/api/first')`);
+    await run(`fetch('/api/bad')`);
+    install();
+    expect(run(`(${generateReadInterceptedJs()})()`)).toEqual([]);
+    expect(run('window.__opencli_intercepted_errors')).toEqual([]);
+  });
+
+  it('keeps pending responses in the step that started them, even across incremental reads', async () => {
+    const run = realm();
+    const install = () => run(`(${generateInterceptorJs('"/api/"')})()`);
+    const read = () => run(`(${generateReadInterceptedJs()})()`);
+    run(`XMLHttpRequest.prototype.send = function () { window.pending = this }`);
+    install();
+    const old = run(`fetch('/api/old')`);
+    run(`request('/api/older', '{"old":true}')`);
+    install();
+    const current = run(`fetch('/api/current')`);
+    expect(read()).toEqual([]);
+    run('pending.onLoad()');
+    await Promise.all([old, current]);
+    expect(read()).toEqual([{ url: '/api/current' }]);
+  });
+
   it('records malformed matching responses without consuming the caller response', async () => {
     const run = realm();
     run(`(${generateInterceptorJs('"/api/"')})()`);

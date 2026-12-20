@@ -18,7 +18,7 @@
   - `news` — RSS feed, supports top stories and keyword search
   - `suggest` — JSON API, no auth needed
   - `trends` — RSS feed, supports different regions
-- `google search` uses browser mode to extract results from google.com.
+- `google search` uses browser mode. Pass `--tbs d`, `w`, `m` or `y` for the past day, week, month or year. The `date` column preserves Google's displayed date or relative time and stays empty when absent. `--limit` accepts 1–100 rows.
 - `google images` uses browser mode to extract visible Google Images results. By default it opens image previews and decodes Google's `imgurl` value so `imageUrl` is the original file URL when Google exposes it. Use `--resolve false` to skip preview clicks and return faster thumbnail-only rows.
 
 ## Current limitations
