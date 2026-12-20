@@ -1,6 +1,6 @@
 {
   "name": "opencli",
-  "description": "Agent skills for OpenCLI: drive your logged-in Chrome, discover and run 170+ site adapters, author new adapters, auto-fix broken ones, and route searches.",
+  "description": "Agent skills for OpenCLI: drive your logged-in Chrome, discover and run site adapters, author new adapters, and auto-fix broken ones.",
   "author": {
     "name": "jackwener",
     "url": "https://opencli.info/"
@@ -22,7 +22,6 @@
     "./opencli-adapter-author",
     "./opencli-autofix",
     "./opencli-browser",
-    "./opencli-usage",
-    "./smart-search"
+    "./opencli-usage"
   ]
 }

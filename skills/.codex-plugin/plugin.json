@@ -1,6 +1,6 @@
 {
   "name": "opencli",
-  "description": "Agent skills for OpenCLI: drive your logged-in Chrome, discover and run 170+ site adapters, author new adapters, auto-fix broken ones, and route searches.",
+  "description": "Agent skills for OpenCLI: drive your logged-in Chrome, discover and run site adapters, author new adapters, and auto-fix broken ones.",
   "author": {
     "name": "jackwener",
     "url": "https://opencli.info/"
@@ -22,21 +22,19 @@
     "./opencli-adapter-author",
     "./opencli-autofix",
     "./opencli-browser",
-    "./opencli-usage",
-    "./smart-search"
+    "./opencli-usage"
   ],
   "interface": {
     "displayName": "OpenCLI",
-    "shortDescription": "Drive Chrome and 170+ site adapters from your agent",
-    "longDescription": "OpenCLI turns websites and your logged-in Chrome into deterministic command-line interfaces for AI agents. This plugin packages the repository's agent skills so a coding agent can discover and run opencli commands, drive pages with opencli browser (navigate, click, fill, extract, capture network evidence), author new site adapters, repair broken adapters, and route searches to the right source.\n\nInstall the opencli CLI and the Browser Bridge extension first (see the OpenCLI README); the skills call the opencli command on your machine.",
+    "shortDescription": "Drive Chrome and site adapters from your agent",
+    "longDescription": "OpenCLI turns websites and your logged-in Chrome into deterministic command-line interfaces for AI agents. This plugin packages the repository's official OpenCLI agent skills so a coding agent can discover and run opencli commands, drive pages with opencli browser (navigate, click, fill, extract, capture network evidence), author new site adapters, and repair broken adapters.\n\nInstall the opencli CLI and the Browser Bridge extension first (see the OpenCLI README); the skills call the opencli command on your machine.",
     "developerName": "jackwener",
     "category": "Developer Tools",
     "capabilities": [
       "Browser automation",
       "Site adapters",
       "Adapter authoring",
-      "Adapter auto-repair",
-      "Search routing"
+      "Adapter auto-repair"
     ],
     "websiteURL": "https://opencli.info/",
     "defaultPrompt": [

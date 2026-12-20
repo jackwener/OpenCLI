@@ -173,6 +173,20 @@ npx skills add jackwener/opencli --skill opencli-browser
 npx skills add jackwener/opencli --skill opencli-usage
 ```
 
+### 作为 Agent 插件安装
+
+这些 skill 也以插件市场（`.agents/plugins/marketplace.json`）形式发布，支持插件市场的 Agent 可一步安装：
+
+```bash
+# Codex
+codex plugin marketplace add jackwener/OpenCLI
+codex plugin add opencli@opencli
+
+# Claude Code
+claude plugin marketplace add jackwener/OpenCLI
+claude plugin install opencli@opencli
+```
+
 OpenCLI 当前已不再发布 sitemap skills。升级后，旧版 `opencli-sitemap-author` 和
 `opencli-browser-sitemap` 仍可能留在 Agent 单独管理的 skills 目录中。如果副本仍存在，请使用 Agent
 管理器提供的卸载方式；没有时只删除这两个文件夹即可（例如 `~/.agents/skills/opencli-sitemap-author`，

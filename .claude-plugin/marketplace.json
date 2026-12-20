@@ -9,7 +9,7 @@
     {
       "name": "opencli",
       "displayName": "OpenCLI",
-      "description": "Agent skills for OpenCLI: drive your logged-in Chrome, discover and run 170+ site adapters, author new adapters, auto-fix broken ones, and route searches.",
+      "description": "Agent skills for OpenCLI: drive your logged-in Chrome, discover and run site adapters, author new adapters, and auto-fix broken ones.",
       "source": "./skills",
       "author": {
         "name": "jackwener",
