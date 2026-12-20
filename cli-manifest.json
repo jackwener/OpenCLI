@@ -43458,7 +43458,12 @@
         "type": "str",
         "default": "mentions",
         "required": false,
-        "help": "Notification type: mentions, likes, or connections"
+        "help": "Notification type: mentions, likes, or connections",
+        "choices": [
+          "mentions",
+          "likes",
+          "connections"
+        ]
       },
       {
         "name": "limit",

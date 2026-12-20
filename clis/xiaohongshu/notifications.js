@@ -1,5 +1,6 @@
 import { cli, Strategy } from '@jackwener/opencli/registry';
 import { ArgumentError, AuthRequiredError, CommandExecutionError, EmptyResultError } from '@jackwener/opencli/errors';
+import { log } from '@jackwener/opencli/logger';
 import { PINIA_ACCESS_JS } from './pinia-helpers.js';
 import { unwrapEvaluateResult } from './shared.js';
 
@@ -33,10 +34,21 @@ export function parseNotificationLimit(raw) {
     return parsed;
 }
 
+function pickUserNickname(item) {
+    for (const container of [item?.userInfo, item?.user, item?.user_info]) {
+        if (!container || typeof container !== 'object') continue;
+        for (const key of ['nickname', 'nickName', 'nick_name']) {
+            const value = container[key];
+            if (value != null && value !== '') return String(value);
+        }
+    }
+    return '';
+}
+
 export function mapNotificationRow(item, index) {
     return {
         rank: index + 1,
-        user: item?.userInfo?.nickname || item?.user?.nickname || item?.user_info?.nickname || '',
+        user: pickUserNickname(item),
         action: item?.title ?? '',
         content: item?.commentInfo?.content ?? item?.comment_info?.content ?? '',
         note: item?.itemInfo?.content ?? item?.item_info?.content ?? '',
@@ -74,9 +86,8 @@ export function buildNotificationsScript(type, limit) {
       while (store.isFetching && Date.now() < deadline) {
         await sleep(100);
       }
+      return !store.isFetching;
     };
-
-    await waitNotFetching(${FETCH_SETTLE_TIMEOUT_MS});
 
     const targetType = ${JSON.stringify(type)};
     const targetTabKey = ${Number(tabKey)};
@@ -85,48 +96,179 @@ export function buildNotificationsScript(type, limit) {
     const readTabState = () => {
       const map = store.notificationMap;
       if (!map || typeof map !== 'object') return null;
-      return map[targetType] || null;
+      return map[targetType] ?? null;
     };
 
     const readMessageList = () => {
       const tabState = readTabState();
+      if (Array.isArray(tabState)) return tabState;
       if (Array.isArray(tabState?.messageList)) return tabState.messageList;
       if (Array.isArray(tabState?.messages)) return tabState.messages;
       if (store.activeTabKey === targetTabKey && Array.isArray(store.activeTabMessageList)) {
         return store.activeTabMessageList;
       }
-      return [];
+      return null;
     };
 
+    const readHasMore = () => {
+      const tabState = readTabState();
+      return tabState && typeof tabState === 'object' && !Array.isArray(tabState)
+        ? tabState.hasMore
+        : undefined;
+    };
+
+    const serializeItems = (list) => {
+      const cloned = __xhsClone(list.slice(0, targetLimit));
+      return Array.isArray(cloned) ? cloned : null;
+    };
+
+    const initialSettled = await waitNotFetching(${FETCH_SETTLE_TIMEOUT_MS});
     store.activeTabKey = targetTabKey;
 
+    if (!initialSettled) {
+      if (__xhsLoggedOut()) return { error: 'auth_required' };
+      const partialList = readMessageList();
+      if (Array.isArray(partialList) && partialList.length > 0) {
+        const cloned = serializeItems(partialList);
+        if (!cloned) return { error: 'clone_failed', detail: 'failed to serialize notification items from Pinia store' };
+        return {
+          error: null,
+          items: cloned,
+          stopReason: partialList.length >= targetLimit ? 'limit' : 'fetch_timeout',
+          rounds: 0,
+          hasMore: readHasMore() ?? null,
+        };
+      }
+      return {
+        error: 'fetch_timeout',
+        detail: 'notification store remained fetching (isFetching=true) with 0 items collected',
+      };
+    }
+
     let prevLen = -1;
+    let rounds = 0;
+    let stopReason = null;
     for (let round = 0; round < ${MAX_PAGINATION_ROUNDS}; round++) {
       const currentList = readMessageList();
-      if (currentList.length >= targetLimit) break;
-      const tabState = readTabState();
-      if (tabState && tabState.hasMore === false && (round > 0 || currentList.length > 0)) break;
-      if (round > 0 && currentList.length <= prevLen) break;
+      const currentLen = Array.isArray(currentList) ? currentList.length : -1;
+      if (currentLen >= targetLimit) {
+        stopReason = 'limit';
+        break;
+      }
+      const hasMore = readHasMore();
+      if (hasMore === false && (round > 0 || currentLen > 0)) {
+        stopReason = 'exhausted';
+        break;
+      }
+      if (round > 0 && currentLen <= prevLen) {
+        stopReason = hasMore === false ? 'exhausted' : 'stalled';
+        break;
+      }
 
-      prevLen = currentList.length;
-      await waitNotFetching(${FETCH_SETTLE_TIMEOUT_MS});
+      prevLen = currentLen;
+      const preSettled = await waitNotFetching(${FETCH_SETTLE_TIMEOUT_MS});
+      if (!preSettled) {
+        if (__xhsLoggedOut()) return { error: 'auth_required' };
+        const afterList = readMessageList();
+        if (!Array.isArray(afterList) || afterList.length === 0) {
+          return {
+            error: 'fetch_timeout',
+            detail: 'notification store remained fetching (isFetching=true) before pagination round ' + (round + 1) + ' with 0 items collected',
+          };
+        }
+        stopReason = afterList.length >= targetLimit ? 'limit' : 'fetch_timeout';
+        break;
+      }
+
       store.activeTabKey = targetTabKey;
       try {
         await store.getNotification();
       } catch (e) {
         return { error: 'action_failed', detail: e?.message || String(e) };
       }
-      await waitNotFetching(${FETCH_SETTLE_TIMEOUT_MS});
+      rounds++;
+
+      const postSettled = await waitNotFetching(${FETCH_SETTLE_TIMEOUT_MS});
+      if (__xhsLoggedOut()) {
+        return { error: 'auth_required' };
+      }
+
+      const afterList = readMessageList();
+      if (!postSettled) {
+        if (Array.isArray(afterList) && afterList.length >= targetLimit) {
+          stopReason = 'limit';
+          break;
+        }
+        if (!Array.isArray(afterList) || afterList.length === 0) {
+          return {
+            error: 'fetch_timeout',
+            detail: 'notification store remained fetching (isFetching=true) after pagination round ' + rounds + ' with 0 items collected',
+          };
+        }
+        stopReason = 'fetch_timeout';
+        break;
+      }
+
+      if (!Array.isArray(afterList)) {
+        return {
+          error: 'missing_notification_tab',
+          detail: 'notification store has no message list array for tab "' + targetType + '"',
+        };
+      }
+      if (afterList.length >= targetLimit) {
+        stopReason = 'limit';
+        break;
+      }
+      const afterHasMore = readHasMore();
+      if (afterHasMore === false) {
+        stopReason = 'exhausted';
+        break;
+      }
+      if (afterList.length <= prevLen) {
+        stopReason = afterList.length === 0 ? 'empty' : 'stalled';
+        break;
+      }
     }
 
     if (__xhsLoggedOut()) {
       return { error: 'auth_required' };
     }
 
-    const rawList = readMessageList().slice(0, targetLimit);
+    const finalList = readMessageList();
+    if (!Array.isArray(finalList)) {
+      return {
+        error: 'missing_notification_tab',
+        detail: 'notification store has no message list array for tab "' + targetType + '"',
+      };
+    }
+
+    const finalHasMore = readHasMore();
+    if (!stopReason) {
+      if (finalList.length >= targetLimit) {
+        stopReason = 'limit';
+      } else if (finalHasMore === false) {
+        stopReason = 'exhausted';
+      } else if (rounds >= ${MAX_PAGINATION_ROUNDS}) {
+        stopReason = 'max_rounds';
+      } else {
+        stopReason = 'stalled';
+      }
+    }
+
+    const cloned = serializeItems(finalList);
+    if (!cloned) {
+      return {
+        error: 'clone_failed',
+        detail: 'failed to serialize notification items from Pinia store',
+      };
+    }
+
     return {
       error: null,
-      items: __xhsClone(rawList) || [],
+      items: cloned,
+      stopReason,
+      rounds,
+      hasMore: finalHasMore ?? null,
     };
   })()
 `;
@@ -145,6 +287,7 @@ export const command = cli({
         {
             name: 'type',
             default: 'mentions',
+            choices: ['mentions', 'likes', 'connections'],
             help: 'Notification type: mentions, likes, or connections',
         },
         { name: 'limit', type: 'int', default: 20, help: 'Number of notifications to return' },
@@ -179,6 +322,22 @@ export const command = cli({
                 `No ${type} notifications found.`,
             );
         }
-        return payload.items.slice(0, limit).map((item, idx) => mapNotificationRow(item, idx));
+        const items = payload.items.slice(0, limit);
+        if (items.length < limit && payload.hasMore !== false) {
+            if (payload.stopReason === 'max_rounds') {
+                log.warn(
+                    `xiaohongshu/notifications: stopped after reaching max pagination rounds (${payload.rounds ?? MAX_PAGINATION_ROUNDS}) with ${items.length}/${limit} ${type} notifications; more may be available.`,
+                );
+            } else if (payload.stopReason === 'fetch_timeout') {
+                log.warn(
+                    `xiaohongshu/notifications: timed out waiting for notification store fetch to settle (isFetching remained true) after ${payload.rounds ?? 0} round(s); returning ${items.length}/${limit} ${type} notifications.`,
+                );
+            } else if (payload.stopReason === 'stalled') {
+                log.warn(
+                    `xiaohongshu/notifications: pagination stopped without new items after ${payload.rounds ?? 0} round(s) while hasMore was not false; returning ${items.length}/${limit} ${type} notifications.`,
+                );
+            }
+        }
+        return items.map((item, idx) => mapNotificationRow(item, idx));
     },
 });

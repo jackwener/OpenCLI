@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import vm from 'node:vm';
 import { ArgumentError, AuthRequiredError, CommandExecutionError, EmptyResultError } from '@jackwener/opencli/errors';
+import { log } from '@jackwener/opencli/logger';
 import { getRegistry } from '@jackwener/opencli/registry';
 import {
     buildNotificationsScript,
@@ -17,6 +18,45 @@ function createPageMock(evaluateImpl) {
     };
 }
 
+function createPiniaPageMock(notificationStore, { loggedIn = true, pathname = '/notification', fastClock = false } = {}) {
+    const stores = new Map([
+        ['user', { loggedIn }],
+        ['notification', notificationStore],
+    ]);
+    const mockDocument = {
+        querySelector: (sel) => (sel === '#app'
+            ? { __vue_app__: { config: { globalProperties: { $pinia: { _s: stores } } } } }
+            : null),
+    };
+    return createPageMock(async (script) => {
+        if (!fastClock) {
+            return await vm.runInNewContext(script, {
+                document: mockDocument,
+                location: { pathname },
+                setTimeout,
+                Date,
+                Promise,
+                JSON,
+            });
+        }
+        let now = 1_700_000_000_000;
+        const fakeDate = { now: () => now };
+        const fakeSetTimeout = (fn, ms = 0) => {
+            now += Number(ms) || 0;
+            Promise.resolve().then(fn);
+            return 0;
+        };
+        return await vm.runInNewContext(script, {
+            document: mockDocument,
+            location: { pathname },
+            setTimeout: fakeSetTimeout,
+            Date: fakeDate,
+            Promise,
+            JSON,
+        });
+    });
+}
+
 describe('xiaohongshu/notifications (#3047)', () => {
     const command = getRegistry().get('xiaohongshu/notifications');
 
@@ -30,6 +70,7 @@ describe('xiaohongshu/notifications (#3047)', () => {
         expect(command.strategy).toBe('cookie');
         expect(command.navigateBefore).toBe(false);
         expect(command.columns).toEqual(['rank', 'user', 'action', 'content', 'note', 'time']);
+        expect(command.args.find((a) => a.name === 'type')?.choices).toEqual(['mentions', 'likes', 'connections']);
         expect(NOTIFICATION_TAB_KEYS).toEqual({ mentions: 0, likes: 1, connections: 2 });
     });
 
@@ -163,5 +204,143 @@ describe('xiaohongshu/notifications (#3047)', () => {
 
         const script = buildNotificationsScript('likes', 10);
         expect(script).toContain('targetTabKey = 1');
+    });
+
+    it('maps nickName and nick_name variants across userInfo, user, and user_info', () => {
+        expect(mapNotificationRow({ userInfo: { nickName: 'CamelUserInfo' }, title: '赞了' }, 0).user).toBe('CamelUserInfo');
+        expect(mapNotificationRow({ userInfo: { nick_name: 'SnakeUserInfo' }, title: '赞了' }, 0).user).toBe('SnakeUserInfo');
+        expect(mapNotificationRow({ user: { nickName: 'CamelUser' }, title: '关注了' }, 0).user).toBe('CamelUser');
+        expect(mapNotificationRow({ user: { nick_name: 'SnakeUser' }, title: '关注了' }, 0).user).toBe('SnakeUser');
+        expect(mapNotificationRow({ user_info: { nickName: 'CamelLegacy' }, title: '评论了' }, 0).user).toBe('CamelLegacy');
+        expect(mapNotificationRow({ user_info: { nick_name: 'SnakeLegacy' }, title: '评论了' }, 0).user).toBe('SnakeLegacy');
+        expect(mapNotificationRow({ userInfo: {}, user: { nickName: 'FallbackUser' }, title: '关注了' }, 0).user).toBe('FallbackUser');
+    });
+
+    it('throws CommandExecutionError (missing_notification_tab) instead of EmptyResultError on Pinia schema drift', async () => {
+        const missingMapStore = {
+            activeTabKey: 0,
+            isFetching: false,
+            async getNotification() {},
+        };
+        const missingMapPage = createPiniaPageMock(missingMapStore);
+        await expect(command.func(missingMapPage, { type: 'mentions', limit: 5 })).rejects.toSatisfy(
+            (err) => err instanceof CommandExecutionError && /missing_notification_tab/.test(err.message),
+        );
+
+        const driftedTabStore = {
+            activeTabKey: 1,
+            isFetching: false,
+            notificationMap: {
+                likes: { items: [], hasMore: false },
+            },
+            async getNotification() {},
+        };
+        const driftedTabPage = createPiniaPageMock(driftedTabStore);
+        await expect(command.func(driftedTabPage, { type: 'likes', limit: 5 })).rejects.toSatisfy(
+            (err) => err instanceof CommandExecutionError && /missing_notification_tab/.test(err.message),
+        );
+
+        // Genuine empty tab still throws EmptyResultError without emitting a truncation warning
+        const warnSpy = vi.spyOn(log, 'warn').mockImplementation(() => {});
+        const genuineEmptyStore = {
+            activeTabKey: 1,
+            isFetching: false,
+            notificationMap: {
+                likes: { messageList: [], hasMore: false },
+            },
+            async getNotification() {},
+        };
+        const genuineEmptyPage = createPiniaPageMock(genuineEmptyStore);
+        await expect(command.func(genuineEmptyPage, { type: 'likes', limit: 5 })).rejects.toBeInstanceOf(EmptyResultError);
+        expect(warnSpy).not.toHaveBeenCalled();
+    });
+
+    it('fails explicitly on waitNotFetching timeout with 0 progress and warns on partial timeout', async () => {
+        const stuckEmptyStore = {
+            activeTabKey: 0,
+            isFetching: true,
+            notificationMap: {
+                mentions: { messageList: [], hasMore: true },
+            },
+            async getNotification() {},
+        };
+        const stuckEmptyPage = createPiniaPageMock(stuckEmptyStore, { fastClock: true });
+        await expect(command.func(stuckEmptyPage, { type: 'mentions', limit: 5 })).rejects.toSatisfy(
+            (err) => err instanceof CommandExecutionError && /fetch_timeout/.test(err.message),
+        );
+
+        const warnSpy = vi.spyOn(log, 'warn').mockImplementation(() => {});
+        let calls = 0;
+        const stuckPartialStore = {
+            activeTabKey: 0,
+            isFetching: false,
+            notificationMap: {
+                likes: { messageList: [], hasMore: true },
+            },
+            async getNotification() {
+                calls++;
+                if (calls === 1) {
+                    this.notificationMap.likes.messageList.push(
+                        { userInfo: { nickname: 'Alice' }, title: '赞了你的笔记', time: '1m' },
+                    );
+                } else {
+                    this.isFetching = true;
+                }
+            },
+        };
+        const stuckPartialPage = createPiniaPageMock(stuckPartialStore, { fastClock: true });
+        const rows = await command.func(stuckPartialPage, { type: 'likes', limit: 5 });
+        expect(rows).toHaveLength(1);
+        expect(rows[0].user).toBe('Alice');
+        expect(warnSpy).toHaveBeenCalledWith(expect.stringMatching(/isFetching|timed out/i));
+    });
+
+    it('warns via log.warn when stopping at MAX_PAGINATION_ROUNDS or stalling with items < limit and hasMore !== false', async () => {
+        const warnSpy = vi.spyOn(log, 'warn').mockImplementation(() => {});
+        let counter = 0;
+        const endlessStore = {
+            activeTabKey: 0,
+            isFetching: false,
+            notificationMap: {
+                mentions: { messageList: [], hasMore: true },
+            },
+            async getNotification() {
+                counter++;
+                this.notificationMap.mentions.messageList.push({
+                    userInfo: { nickname: `User${counter}` },
+                    title: '评论了你',
+                    time: `${counter}m`,
+                });
+            },
+        };
+        const endlessPage = createPiniaPageMock(endlessStore, { fastClock: true });
+        const rows = await command.func(endlessPage, { type: 'mentions', limit: 25 });
+        expect(rows).toHaveLength(10);
+        expect(warnSpy).toHaveBeenCalledWith(expect.stringMatching(/max pagination rounds.*10\/25/i));
+
+        warnSpy.mockClear();
+        let stallCalls = 0;
+        const stalledStore = {
+            activeTabKey: 0,
+            isFetching: false,
+            notificationMap: {
+                connections: { messageList: [], hasMore: true },
+            },
+            async getNotification() {
+                stallCalls++;
+                if (stallCalls === 1) {
+                    this.notificationMap.connections.messageList.push({
+                        user: { nickName: 'OnlyOne' },
+                        title: '关注了你',
+                        time: '5m',
+                    });
+                }
+            },
+        };
+        const stalledPage = createPiniaPageMock(stalledStore, { fastClock: true });
+        const stalledRows = await command.func(stalledPage, { type: 'connections', limit: 5 });
+        expect(stalledRows).toHaveLength(1);
+        expect(stalledRows[0].user).toBe('OnlyOne');
+        expect(warnSpy).toHaveBeenCalledWith(expect.stringMatching(/without new items.*1\/5/i));
     });
 });
