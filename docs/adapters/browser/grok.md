@@ -164,10 +164,10 @@ opencli grok delete 7c4197f2-10a1-4ebb-a84a-fea89f4f1d06 --yes true
 | `detail` | `Role, Text` |
 | `export` | `index, id, title, date, url` |
 | `export-all` | `index, id, title, date, url, status, messageCount, error, messagesJson` |
-| `conversations` | `index, id, title, createdAt, updatedAt, starred, temporary, url` |
-| `transcript` | `index, id, parentId, role, text, model, effort, createdAt, partial, thinkingStartTime, thinkingEndTime, steps, attachments` |
-| `bots` | `index, id, name, description, isGroup, createdAt, updatedAt, lastActivityAt, url` |
-| `bot-transcript` | `index, id, kind, type, role, text, createdAt, requestId, entryVersion, replyTo, extras` |
+| `conversations` | `index, id, title, created_at, updated_at, starred, temporary, url` |
+| `transcript` | `index, id, parent_id, role, text, model, effort, created_at, partial, thinking_start_time, thinking_end_time, steps, attachments` |
+| `bots` | `index, id, name, description, is_group, created_at, updated_at, last_activity_at, url` |
+| `bot-transcript` | `index, id, kind, type, role, text, created_at, request_id, entry_version, reply_to, extras` |
 | `ask` | `response` |
 | `send` | `Status, Prompt` |
 | `new` | `Status` |
@@ -189,8 +189,8 @@ opencli grok delete 7c4197f2-10a1-4ebb-a84a-fea89f4f1d06 --yes true
 - `history` reads the visible sidebar — if Grok lazy-loads older conversations, scroll the sidebar in your browser before re-running, or use `detail <id>` directly.
 - `export` opens the full history dialog and scrolls it to collect real `https://grok.com/c/<id>` conversation URLs. Malformed history rows are treated as selector drift, not silently dropped.
 - `export-all` visits each conversation URL and records per-conversation `status`. A page with no visible transcript produces an `empty` row with an `error` message; malformed transcript rows produce a `failed` row; malformed history or manifest identity fails before export.
-- `conversations` and `transcript` read the JSON endpoints the Grok web app itself uses (`/rest/app-chat/`), so text is the original markdown and IDs are Grok's own. `transcript` returns every turn in the conversation tree: an edited prompt appears as a sibling turn with the same `parentId`, and Grok does not mark which branch is active. Each `steps` item keeps the step `tags` and `text`, the tool calls (`toolCalls[].id/name/input`) and their results (`toolResults[].toolCallId/kind/content`); other non-empty step fields are kept under `extras`. A transcript is never returned with turns missing.
-- Bots have no REST endpoint. `bots` and `bot-transcript` open their own connection to the bot relay the page uses (`wss://grok.com/ws/bot/`, JSON-RPC 2.0), make only read calls, and close it. `bot-transcript` reads the archive whole and merges the newest entries from the live tail; for an entry present in both, the higher `entryVersion` wins and the archive wins a tie. `text` is the user message, the bot's text reply, a widget prompt, or an approval summary; the remaining entry fields (the user's widget answer in `respondedValue`, reactions, attachment metadata, event details) are kept under `extras`. A bot transcript holds only what the bot sent, not its internal tool use.
+- `conversations` and `transcript` read the JSON endpoints the Grok web app itself uses (`/rest/app-chat/`), so text is the original markdown and IDs are Grok's own. `transcript` returns every turn in the conversation tree: an edited prompt appears as a sibling turn with the same `parent_id`, and Grok does not mark which branch is active. Each `steps` item keeps the step `tags` and `text`, the tool calls (`tool_calls[].id/name/input`) and their results (`tool_results[].tool_call_id/kind/content`); other non-empty step fields are kept under `extras`. A transcript is never returned with turns missing.
+- Bots have no REST endpoint. `bots` and `bot-transcript` open their own connection to the bot relay the page uses (`wss://grok.com/ws/bot/`, JSON-RPC 2.0), make only read calls, and close it. `bot-transcript` reads the archive whole and merges the newest entries from the live tail; for an entry present in both, the higher `entry_version` wins and the archive wins a tie. `text` is the user message, the bot's text reply, a widget prompt, or an approval summary; the remaining entry fields (the user's widget answer in `respondedValue`, reactions, attachment metadata, event details) are kept under `extras`. A bot transcript holds only what the bot sent, not its internal tool use.
 - `pin`, `unpin`, and `delete` operate on conversations visible in the sidebar. `pin` / `unpin` verify the post-action context-menu state; `delete --yes` verifies the sidebar entry disappears before returning success.
 - `status` returns `Model` / `SessionId` as `null` when they cannot be detected (e.g. page still loading) rather than a string sentinel — branch on `null` in agent code.
 - DOM or product changes on Grok can break composer detection — `opencli grok status` is the quickest sanity check.

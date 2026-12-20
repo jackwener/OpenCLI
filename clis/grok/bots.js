@@ -15,7 +15,7 @@ cli({
     navigateBefore: false,
     siteSession: 'persistent',
     args: [],
-    columns: ['index', 'id', 'name', 'description', 'isGroup', 'createdAt', 'updatedAt', 'lastActivityAt', 'url'],
+    columns: ['index', 'id', 'name', 'description', 'is_group', 'created_at', 'updated_at', 'last_activity_at', 'url'],
     func: async (page) => {
         await ensureOnGrok(page);
         const userId = await requireGrokUserId(page);

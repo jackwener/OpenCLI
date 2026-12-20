@@ -24,7 +24,7 @@ cli({
         { name: 'id', positional: true, required: true, help: 'Bot ID (UUID) or full https://grok.com/bot/<id> URL' },
         { name: 'timeout', type: 'int', default: 300, help: 'Max seconds for the whole read' },
     ],
-    columns: ['index', 'id', 'kind', 'type', 'role', 'text', 'createdAt', 'requestId', 'entryVersion', 'replyTo', 'extras'],
+    columns: ['index', 'id', 'kind', 'type', 'role', 'text', 'created_at', 'request_id', 'entry_version', 'reply_to', 'extras'],
     func: async (page, kwargs) => {
         const agentId = parseGrokBotId(kwargs.id);
         await ensureOnGrok(page);

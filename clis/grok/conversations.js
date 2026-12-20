@@ -17,15 +17,14 @@ cli({
     args: [
         { name: 'limit', type: 'int', default: 0, help: 'Max conversations, in the order grok.com lists them; 0 lists all' },
     ],
-    columns: ['index', 'id', 'title', 'createdAt', 'updatedAt', 'starred', 'temporary', 'url'],
+    columns: ['index', 'id', 'title', 'created_at', 'updated_at', 'starred', 'temporary', 'url'],
     func: async (page, kwargs) => {
-        const limit = normalizeLimit(kwargs.limit);
+        const limit = normalizeLimit(kwargs?.limit);
         await ensureOnGrok(page);
-        const conversations = await listConversations(page);
+        const conversations = await listConversations(page, { limit });
         if (!conversations.length) {
             throw new EmptyResultError('grok conversations', 'The signed-in account has no Grok chats.');
         }
-        const rows = conversations.map(normalizeConversationRow);
-        return limit ? rows.slice(0, limit) : rows;
+        return conversations.map(normalizeConversationRow);
     },
 });

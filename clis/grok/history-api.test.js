@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { getRegistry } from '@jackwener/opencli/registry';
 import { ArgumentError, AuthRequiredError, CliError, CommandExecutionError, EmptyResultError, LoginWallError, TimeoutError } from '@jackwener/opencli/errors';
 import {
     BOT_ARCHIVE_TOP_CURSOR,
@@ -14,8 +15,13 @@ import {
     normalizeTranscriptRows,
     parseGrokBotId,
     relayError,
+    requireGrokUserId,
     runBotRelayInPage,
 } from './history-api.js';
+import './conversations.js';
+import './transcript.js';
+import './bots.js';
+import './bot-transcript.js';
 
 const BOT = '0e3b9a52-6d4f-4c1e-8a27-93f5b1c0d6e4';
 const CONV = '7c4197f2-10a1-4ebb-a84a-fea89f4f1d06';
@@ -71,6 +77,25 @@ describe('grokFetchJson', () => {
     });
 });
 
+describe('requireGrokUserId', () => {
+    it('supports both current session.userId and older next-auth user.id shapes', async () => {
+        const page = { fetchJson: vi.fn() };
+        page.fetchJson.mockResolvedValueOnce({ status: 'authenticated', session: { userId: 'u-current' } });
+        await expect(requireGrokUserId(page)).resolves.toBe('u-current');
+
+        page.fetchJson.mockResolvedValueOnce({ user: { id: 'u-legacy', name: 'Old' } });
+        await expect(requireGrokUserId(page)).resolves.toBe('u-legacy');
+
+        page.fetchJson.mockResolvedValueOnce({ session: { userId: '' }, user: { id: 'u-fallback' } });
+        await expect(requireGrokUserId(page)).resolves.toBe('u-fallback');
+    });
+
+    it('throws AuthRequiredError when session has no user id', async () => {
+        const page = { fetchJson: vi.fn().mockResolvedValueOnce({}) };
+        await expect(requireGrokUserId(page)).rejects.toBeInstanceOf(AuthRequiredError);
+    });
+});
+
 describe('grok chat history', () => {
     it('follows page tokens until the list ends', async () => {
         const page = {
@@ -83,6 +108,25 @@ describe('grok chat history', () => {
         expect(page.fetchJson.mock.calls[1][0]).toContain('pageToken=t1');
     });
 
+    it('stops paginating once limit rows are collected', async () => {
+        const page = {
+            fetchJson: vi.fn()
+                .mockResolvedValueOnce({
+                    conversations: [
+                        { conversationId: CONV },
+                        { conversationId: CONV.replace('7c', '8c') },
+                        { conversationId: CONV.replace('7c', '9c') },
+                    ],
+                    nextPageToken: 't1',
+                })
+                .mockResolvedValueOnce({ conversations: [{ conversationId: CONV.replace('7c', 'ac') }] }),
+        };
+        const rows = await listConversations(page, { limit: 2 });
+        expect(rows).toHaveLength(2);
+        expect(rows.map((r) => r.conversationId)).toEqual([CONV, CONV.replace('7c', '8c')]);
+        expect(page.fetchJson).toHaveBeenCalledTimes(1);
+    });
+
     it('fails instead of looping on a repeated page token', async () => {
         const page = { fetchJson: vi.fn().mockResolvedValue({ conversations: [], nextPageToken: 'same' }) };
         await expect(listConversations(page)).rejects.toBeInstanceOf(CommandExecutionError);
@@ -92,7 +136,7 @@ describe('grok chat history', () => {
         expect(normalizeConversationRow({
             conversationId: CONV.toUpperCase(), title: 'Hi', createTime: '2026-10-01T00:00:00Z', modifyTime: '2026-10-02T00:00:00Z', starred: true,
         }, 0)).toEqual({
-            index: 1, id: CONV, title: 'Hi', createdAt: '2026-10-01T00:00:00.000Z', updatedAt: '2026-10-02T00:00:00.000Z',
+            index: 1, id: CONV, title: 'Hi', created_at: '2026-10-01T00:00:00.000Z', updated_at: '2026-10-02T00:00:00.000Z',
             starred: true, temporary: false, url: `https://grok.com/c/${CONV}`,
         });
         expect(() => normalizeConversationRow({ title: 'x' }, 0)).toThrow(CommandExecutionError);
@@ -125,38 +169,46 @@ describe('grok chat history', () => {
         }])).toEqual([{
             tags: ['tool_usage_card'],
             text: ['searching'],
-            toolCalls: [{ id: 'c1', name: 'webSearch', input: { query: 'q' } }],
-            toolResults: [{ toolCallId: 'c1', kind: 'webSearchResults', content: { results: [{ url: 'https://a' }] } }],
+            tool_calls: [{ id: 'c1', name: 'webSearch', input: { query: 'q' } }],
+            tool_results: [{ tool_call_id: 'c1', kind: 'webSearchResults', content: { results: [{ url: 'https://a' }] } }],
             extras: { xposts: [{ id: 1 }] },
         }]);
     });
 
-    it('maps turns to rows without dropping empty messages', () => {
+    it('maps turns to rows without dropping empty messages or inventing role sentinels', () => {
         const rows = normalizeTranscriptRows(
-            [{ responseId: 'a' }, { responseId: 'b' }],
+            [{ responseId: 'a' }, { responseId: 'b' }, { responseId: 'c' }],
             [
                 { responseId: 'a', sender: 'human', message: 'hi', createTime: '2026-10-01T00:00:00Z', parentResponseId: 'outside', model: '' },
                 { responseId: 'b', sender: 'assistant', message: '', parentResponseId: 'a', model: 'grok-4', partial: true,
+                    thinkingStartTime: '2026-10-01T00:00:01Z', thinkingEndTime: '2026-10-01T00:00:02Z',
                     metadata: { request_metadata: { effort: 'high' } }, cardAttachmentsJson: ['{}'], imageAttachments: [] },
+                { responseId: 'c', message: 'no sender' },
             ],
         );
-        expect(rows[0]).toMatchObject({ index: 1, id: 'a', parentId: 'outside', role: 'user', text: 'hi', model: null, attachments: null });
-        expect(rows[1]).toMatchObject({ index: 2, id: 'b', parentId: 'a', role: 'assistant', text: null, model: 'grok-4', effort: 'high',
-            partial: true, attachments: { cardAttachmentsJson: ['{}'] } });
+        expect(rows[0]).toMatchObject({ index: 1, id: 'a', parent_id: 'outside', role: 'user', text: 'hi', model: null, attachments: null });
+        expect(rows[1]).toMatchObject({
+            index: 2, id: 'b', parent_id: 'a', role: 'assistant', text: null, model: 'grok-4', effort: 'high',
+            partial: true, thinking_start_time: '2026-10-01T00:00:01.000Z', thinking_end_time: '2026-10-01T00:00:02.000Z',
+            attachments: { cardAttachmentsJson: ['{}'] },
+        });
+        expect(rows[2].role).toBeNull();
     });
 });
 
 describe('grok bot rows', () => {
     it('normalizes a bot', () => {
-        expect(normalizeBotRow({ id: BOT, name: 'Trip Planner', createdAt: 0, updatedAt: 1000, isGroup: false }, 0)).toMatchObject({
-            index: 1, id: BOT, name: 'Trip Planner', description: null, createdAt: '1970-01-01T00:00:00.000Z', url: `https://grok.com/bot/${BOT}`,
+        expect(normalizeBotRow({ id: BOT, name: 'Trip Planner', createdAt: 0, updatedAt: 1000, lastActivityAt: 2000, isGroup: false }, 0)).toMatchObject({
+            index: 1, id: BOT, name: 'Trip Planner', description: null, is_group: false,
+            created_at: '1970-01-01T00:00:00.000Z', updated_at: '1970-01-01T00:00:01.000Z', last_activity_at: '1970-01-01T00:00:02.000Z',
+            url: `https://grok.com/bot/${BOT}`,
         });
         expect(() => normalizeBotRow({ name: 'x' }, 0)).toThrow(CommandExecutionError);
     });
 
     it('extracts text and role per entry kind and keeps the rest as extras', () => {
         const rows = [
-            { kind: 'message', id: 't0u', role: 'user', content: 'hello', richText: '<p>hello</p>', timestampMs: 0, requestId: 'q', entryVersion: 3 },
+            { kind: 'message', id: 't0u', role: 'user', content: 'hello', richText: '<p>hello</p>', timestampMs: 0, requestId: 'q', entryVersion: 3, replyTo: 'r0' },
             { kind: 'send-message', id: 't0s0', message: { type: 'text', content: 'reply' }, requestId: 'q', entryVersion: 4 },
             { kind: 'send-message', id: 't0s1', message: { type: 'widget', widget: { prompt: 'pick', options: [] } }, respondedValue: 'A' },
             { kind: 'send-message', id: 't0s2', message: { type: 'auto-review-approval', approval: { summary: 'ok?' } } },
@@ -171,6 +223,12 @@ describe('grok bot rows', () => {
             ['system', 'name-changed', null],
             ['user', null, null],
         ]);
+        expect(rows[0]).toMatchObject({
+            created_at: '1970-01-01T00:00:00.000Z',
+            request_id: 'q',
+            entry_version: 3,
+            reply_to: 'r0',
+        });
         expect(rows[0].extras).toEqual({ content: 'hello', richText: '<p>hello</p>' });
         expect(rows[2].extras).toMatchObject({ respondedValue: 'A' });
         expect(rows[5].extras).toEqual({ file_name: 'x.png' });
@@ -207,10 +265,16 @@ describe('mergeBotEntries', () => {
 });
 
 describe('relayError', () => {
-    it('maps relay failures to typed errors', () => {
+    it('maps relay failures to typed errors without unknown sentinels', () => {
         expect(relayError({ code: 'TIMEOUT', method: 'bot.command' }, 'grok bots')).toBeInstanceOf(TimeoutError);
         expect(relayError({ code: 'RPC', method: 'bot.command', error: { code: -32000 } }, 'grok bots')).toBeInstanceOf(CommandExecutionError);
         expect(relayError({ code: 'CLOSED', closeCode: 4409 }, 'grok bots').message).toContain('4409');
+        const closedNoCode = relayError({ code: 'CLOSED' }, 'grok bots');
+        expect(closedNoCode).toBeInstanceOf(CommandExecutionError);
+        expect(closedNoCode.message).not.toContain('unknown');
+        const decodeNoId = relayError({ code: 'DECODE' }, 'grok bots');
+        expect(decodeNoId).toBeInstanceOf(CommandExecutionError);
+        expect(decodeNoId.hint).not.toContain('unknown');
         expect(relayError({ code: 'PAGE_LIMIT', pages: 3 }, 'grok bots')).toBeInstanceOf(CommandExecutionError);
     });
 });
@@ -264,14 +328,14 @@ describe('runBotRelayInPage', () => {
         sockets = [];
         handlers = { onFrame: () => {} };
         vi.stubGlobal('WebSocket', FakeSocket);
-        vi.stubGlobal('location', { host: 'grok.com' });
+        vi.stubGlobal('location', { host: 'sub.grok.com' });
     });
 
     afterEach(() => {
         vi.unstubAllGlobals();
     });
 
-    it('says hello, answers pings and lists agents', async () => {
+    it('pins the relay host to grok.com, says hello, answers pings and lists agents', async () => {
         serve(() => ({ result: [{ id: BOT }] }));
         const result = await runBotRelayInPage('u 1', task({ type: 'agents' }));
         expect(result).toEqual({ ok: true, agents: [{ id: BOT }] });
@@ -317,5 +381,145 @@ describe('runBotRelayInPage', () => {
 
         handlers.onFrame = (socket) => socket.onclose?.({ code: 4409, reason: 'replaced' });
         expect(await runBotRelayInPage('u', task({ type: 'agents' }))).toEqual({ ok: false, code: 'CLOSED', closeCode: 4409, reason: 'replaced' });
+    });
+});
+
+describe('grok history CLI commands', () => {
+    function getCommand(name) {
+        const cmd = getRegistry().get(`grok/${name}`);
+        expect(cmd?.func).toBeTypeOf('function');
+        return cmd;
+    }
+
+    function createGrokPage({ fetchJson = vi.fn(), evaluate = vi.fn() } = {}) {
+        return {
+            fetchJson,
+            goto: vi.fn(async () => {}),
+            wait: vi.fn(async () => {}),
+            evaluate: vi.fn(async (arg, ...rest) => {
+                if (arg === 'window.location.href') return 'https://grok.com/';
+                return evaluate(arg, ...rest);
+            }),
+        };
+    }
+
+    it('declares strictly snake_case columns for all four commands', () => {
+        for (const name of ['conversations', 'transcript', 'bots', 'bot-transcript']) {
+            const cmd = getCommand(name);
+            expect(cmd.columns.length).toBeGreaterThan(0);
+            for (const col of cmd.columns) {
+                expect(col).toMatch(/^[a-z][a-z0-9_]*$/);
+            }
+        }
+    });
+
+    it('conversations returns snake_case rows matching declared columns and stops at limit', async () => {
+        const cmd = getCommand('conversations');
+        const page = createGrokPage({
+            fetchJson: vi.fn()
+                .mockResolvedValueOnce({
+                    conversations: [
+                        { conversationId: CONV, title: 'First', createTime: '2026-10-01T00:00:00Z', modifyTime: '2026-10-02T00:00:00Z', starred: true },
+                        { conversationId: CONV.replace('7c', '8c'), title: 'Second' },
+                    ],
+                    nextPageToken: 'next-page',
+                }),
+        });
+        const rows = await cmd.func(page, { limit: 1 });
+        expect(rows).toHaveLength(1);
+        expect(page.fetchJson).toHaveBeenCalledTimes(1);
+        expect(Object.keys(rows[0]).sort()).toEqual([...cmd.columns].sort());
+        expect(rows[0]).toMatchObject({
+            index: 1, id: CONV, title: 'First', created_at: '2026-10-01T00:00:00.000Z', updated_at: '2026-10-02T00:00:00.000Z', starred: true, temporary: false,
+        });
+
+        const emptyPage = createGrokPage({ fetchJson: vi.fn().mockResolvedValueOnce({ conversations: [] }) });
+        await expect(cmd.func(emptyPage, { limit: 0 })).rejects.toBeInstanceOf(EmptyResultError);
+    });
+
+    it('transcript returns snake_case rows matching declared columns and rejects empty conversations', async () => {
+        const cmd = getCommand('transcript');
+        const page = createGrokPage({
+            fetchJson: vi.fn(async (url) => {
+                if (url.endsWith('/response-node')) {
+                    return { responseNodes: [{ responseId: 'r1', sender: 'human' }] };
+                }
+                return {
+                    responses: [{
+                        responseId: 'r1',
+                        parentResponseId: 'p0',
+                        sender: 'human',
+                        message: 'hello',
+                        model: 'grok-4',
+                        createTime: '2026-10-01T00:00:00Z',
+                    }],
+                };
+            }),
+        });
+        const rows = await cmd.func(page, { id: `https://grok.com/c/${CONV}` });
+        expect(rows).toHaveLength(1);
+        expect(Object.keys(rows[0]).sort()).toEqual([...cmd.columns].sort());
+        expect(rows[0]).toMatchObject({ index: 1, id: 'r1', parent_id: 'p0', role: 'user', text: 'hello' });
+
+        const emptyPage = createGrokPage({
+            fetchJson: vi.fn(async () => ({ responseNodes: [] })),
+        });
+        await expect(cmd.func(emptyPage, { id: CONV })).rejects.toBeInstanceOf(EmptyResultError);
+    });
+
+    it('bots returns snake_case rows matching declared columns and handles legacy session shape', async () => {
+        const cmd = getCommand('bots');
+        const page = createGrokPage({
+            fetchJson: vi.fn().mockResolvedValueOnce({ user: { id: 'u-legacy' } }),
+            evaluate: vi.fn().mockResolvedValueOnce({
+                ok: true,
+                agents: [{ id: BOT, name: 'Helper', isGroup: true, createdAt: 0, updatedAt: 1000, lastActivityAt: 2000 }],
+            }),
+        });
+        const rows = await cmd.func(page, {});
+        expect(rows).toHaveLength(1);
+        expect(Object.keys(rows[0]).sort()).toEqual([...cmd.columns].sort());
+        expect(rows[0]).toMatchObject({
+            index: 1, id: BOT, name: 'Helper', is_group: true,
+            created_at: '1970-01-01T00:00:00.000Z', updated_at: '1970-01-01T00:00:01.000Z', last_activity_at: '1970-01-01T00:00:02.000Z',
+        });
+
+        const emptyPage = createGrokPage({
+            fetchJson: vi.fn().mockResolvedValueOnce({ session: { userId: 'u-1' } }),
+            evaluate: vi.fn().mockResolvedValueOnce({ ok: true, agents: [] }),
+        });
+        await expect(cmd.func(emptyPage, {})).rejects.toBeInstanceOf(EmptyResultError);
+
+        const badShapePage = createGrokPage({
+            fetchJson: vi.fn().mockResolvedValueOnce({ session: { userId: 'u-1' } }),
+            evaluate: vi.fn().mockResolvedValueOnce({ ok: true, agents: { not: 'an-array' } }),
+        });
+        await expect(cmd.func(badShapePage, {})).rejects.toBeInstanceOf(CommandExecutionError);
+    });
+
+    it('bot-transcript returns snake_case rows matching declared columns and rejects empty transcripts', async () => {
+        const cmd = getCommand('bot-transcript');
+        const page = createGrokPage({
+            fetchJson: vi.fn().mockResolvedValueOnce({ session: { userId: 'u-1' } }),
+            evaluate: vi.fn().mockResolvedValueOnce({
+                ok: true,
+                tail: [{ id: 'e2', kind: 'send-message', message: { type: 'text', content: 'hi' }, timestampMs: 1000, requestId: 'req1', entryVersion: 2, replyTo: 'e1' }],
+                archivePages: [[{ seq: '1', updatedSeq: '1', entry: { id: 'e1', kind: 'message', role: 'user', content: 'yo', timestampMs: 0 } }]],
+            }),
+        });
+        const rows = await cmd.func(page, { id: `https://grok.com/bot/${BOT}` });
+        expect(rows).toHaveLength(2);
+        expect(Object.keys(rows[0]).sort()).toEqual([...cmd.columns].sort());
+        expect(Object.keys(rows[1]).sort()).toEqual([...cmd.columns].sort());
+        expect(rows[1]).toMatchObject({
+            index: 2, id: 'e2', kind: 'send-message', type: 'text', role: 'assistant', text: 'hi',
+            request_id: 'req1', entry_version: 2, reply_to: 'e1',
+        });
+
+        const emptyPage = createGrokPage({
+            fetchJson: vi.fn().mockResolvedValueOnce({ session: { userId: 'u-1' } }),
+            evaluate: vi.fn().mockResolvedValueOnce({ ok: true, tail: [], archivePages: [] }),
+        });
+        await expect(cmd.func(emptyPage, { id: BOT })).rejects.toBeInstanceOf(EmptyResultError);
     });
 });

@@ -19,8 +19,8 @@ cli({
         { name: 'timeout', type: 'int', default: 120, help: 'Max seconds for the whole read' },
     ],
     columns: [
-        'index', 'id', 'parentId', 'role', 'text', 'model', 'effort', 'createdAt', 'partial',
-        'thinkingStartTime', 'thinkingEndTime', 'steps', 'attachments',
+        'index', 'id', 'parent_id', 'role', 'text', 'model', 'effort', 'created_at', 'partial',
+        'thinking_start_time', 'thinking_end_time', 'steps', 'attachments',
     ],
     func: async (page, kwargs) => {
         const conversationId = parseGrokSessionId(kwargs.id);

@@ -118,14 +118,17 @@ export async function grokFetchJson(page, url, opts = {}, { label = url, onNotFo
 
 export async function requireGrokUserId(page) {
     const body = await grokFetchJson(page, '/api/auth/session', {}, { label: 'Grok session lookup' });
-    const userId = nonEmptyString(body?.session?.userId);
+    // Current shape: { status: "authenticated", session: { userId, ... } }
+    // Older next-auth shape: { user: { id, ... } }
+    const userId = nonEmptyString(body?.session?.userId) ?? nonEmptyString(body?.user?.id);
     if (!userId) throw new AuthRequiredError(GROK_DOMAIN, 'Sign in to grok.com in the browser, then retry.');
     return userId;
 }
 
 // --- Chats -----------------------------------------------------------------
 
-export async function listConversations(page) {
+export async function listConversations(page, { limit = 0 } = {}) {
+    const maxItems = normalizeLimit(limit);
     const conversations = [];
     const seenTokens = new Set();
     let token = '';
@@ -137,6 +140,9 @@ export async function listConversations(page) {
             throw malformed('Grok conversation list', 'Expected a conversations array.');
         }
         conversations.push(...body.conversations);
+        if (maxItems > 0 && conversations.length >= maxItems) {
+            return conversations.slice(0, maxItems);
+        }
         token = nonEmptyString(body.nextPageToken) ?? '';
         if (!token) return conversations;
         if (seenTokens.has(token)) {
@@ -159,8 +165,8 @@ export function normalizeConversationRow(conversation, index) {
         index: index + 1,
         id,
         title: nonEmptyString(conversation.title),
-        createdAt: isoTime(conversation.createTime),
-        updatedAt: isoTime(conversation.modifyTime),
+        created_at: isoTime(conversation.createTime),
+        updated_at: isoTime(conversation.modifyTime),
         starred: conversation.starred === true,
         temporary: conversation.temporary === true,
         url: `https://grok.com/c/${id}`,
@@ -216,7 +222,7 @@ function normalizeToolResult(result) {
     if (!isPlainObject(result)) return null;
     const kind = Object.keys(result).find((key) => key !== 'toolUsageCardId') ?? null;
     return {
-        toolCallId: nonEmptyString(result.toolUsageCardId),
+        tool_call_id: nonEmptyString(result.toolUsageCardId),
         kind,
         content: kind ? result[kind] : null,
     };
@@ -241,17 +247,17 @@ export function normalizeSteps(steps) {
         return {
             tags: Array.isArray(step.tags) ? step.tags.map(String) : [],
             text: Array.isArray(step.text) ? step.text.filter((t) => typeof t === 'string') : [],
-            toolCalls: Array.isArray(step.toolUsageCards) ? step.toolUsageCards.map(normalizeToolCall).filter(Boolean) : [],
-            toolResults: Array.isArray(step.toolUsageResults) ? step.toolUsageResults.map(normalizeToolResult).filter(Boolean) : [],
+            tool_calls: Array.isArray(step.toolUsageCards) ? step.toolUsageCards.map(normalizeToolCall).filter(Boolean) : [],
+            tool_results: Array.isArray(step.toolUsageResults) ? step.toolUsageResults.map(normalizeToolResult).filter(Boolean) : [],
             ...(Object.keys(extras).length ? { extras } : {}),
         };
     });
 }
 
 function normalizeSender(sender) {
-    const value = String(sender ?? '').toLowerCase();
+    const value = String(sender ?? '').trim().toLowerCase();
     if (value === 'human') return 'user';
-    return value || 'unknown';
+    return value || null;
 }
 
 export function normalizeTranscriptRows(nodes, responses) {
@@ -260,15 +266,15 @@ export function normalizeTranscriptRows(nodes, responses) {
         return {
             index: index + 1,
             id: response.responseId,
-            parentId: nonEmptyString(response.parentResponseId ?? nodes[index]?.parentResponseId),
+            parent_id: nonEmptyString(response.parentResponseId ?? nodes[index]?.parentResponseId),
             role: normalizeSender(response.sender ?? nodes[index]?.sender),
             text: nonEmptyString(response.message),
             model: nonEmptyString(response.model),
             effort: nonEmptyString(response.metadata?.request_metadata?.effort),
-            createdAt: isoTime(response.createTime),
+            created_at: isoTime(response.createTime),
             partial: response.partial === true,
-            thinkingStartTime: isoTime(response.thinkingStartTime),
-            thinkingEndTime: isoTime(response.thinkingEndTime),
+            thinking_start_time: isoTime(response.thinkingStartTime),
+            thinking_end_time: isoTime(response.thinkingEndTime),
             steps: normalizeSteps(response.steps),
             attachments: Object.keys(attachments).length ? attachments : null,
         };
@@ -345,7 +351,7 @@ export function runBotRelayInPage(userId, task) {
             return { ok: true, tail: tail.entries, archivePages };
         };
         try {
-            socket = new WebSocket(`wss://${location.host}/ws/bot/?uid=${encodeURIComponent(userId)}`);
+            socket = new WebSocket(`wss://grok.com/ws/bot/?uid=${encodeURIComponent(userId)}`);
         } catch (error) {
             resolve({ ok: false, code: 'CONNECT', detail: String(error) });
             return;
@@ -388,8 +394,9 @@ export function relayError(result, label) {
         return new CommandExecutionError(`${label}: ${result.method ?? 'relay'} failed`, detail || undefined);
     }
     if (code === 'CLOSED') {
+        const closeDetail = result.closeCode != null ? ` (code ${result.closeCode})` : '';
         return new CommandExecutionError(
-            `${label}: bot relay closed the connection (code ${result.closeCode ?? 'unknown'})`,
+            `${label}: bot relay closed the connection${closeDetail}`,
             'Reload grok.com in the browser and retry.',
         );
     }
@@ -398,7 +405,10 @@ export function relayError(result, label) {
     if (code === 'PAGE_LIMIT' || code === 'CURSOR_REPEAT') {
         return new CommandExecutionError(`${label}: transcript paging did not terminate after ${result.pages} pages`, 'The transcript cannot be read completely; retry later.');
     }
-    if (code === 'DECODE') return malformed(label, `Could not decode archived entry ${result.entryId ?? '(unknown)'}.`);
+    if (code === 'DECODE') {
+        const target = result.entryId ? ` ${result.entryId}` : '';
+        return malformed(label, `Could not decode archived entry${target}.`);
+    }
     return malformed(label, result?.detail ?? 'Unexpected bot relay result.');
 }
 
@@ -418,10 +428,10 @@ export function normalizeBotRow(agent, index) {
         id,
         name: nonEmptyString(agent.name),
         description: nonEmptyString(agent.description),
-        isGroup: agent.isGroup === true,
-        createdAt: isoTime(agent.createdAt),
-        updatedAt: isoTime(agent.updatedAt),
-        lastActivityAt: isoTime(agent.lastActivityAt),
+        is_group: agent.isGroup === true,
+        created_at: isoTime(agent.createdAt),
+        updated_at: isoTime(agent.updatedAt),
+        last_activity_at: isoTime(agent.lastActivityAt),
         url: `https://grok.com/bot/${id}`,
     };
 }
@@ -509,10 +519,10 @@ export function normalizeBotEntryRow(entry, index) {
         type: nonEmptyString(entry.message?.type ?? entry.event?.type),
         role: botEntryRole(entry),
         text: botEntryText(entry),
-        createdAt: isoTime(entry.timestampMs),
-        requestId: nonEmptyString(entry.requestId),
-        entryVersion: Number.isInteger(entry.entryVersion) ? entry.entryVersion : null,
-        replyTo: nonEmptyString(entry.replyTo),
+        created_at: isoTime(entry.timestampMs),
+        request_id: nonEmptyString(entry.requestId),
+        entry_version: Number.isInteger(entry.entryVersion) ? entry.entryVersion : null,
+        reply_to: nonEmptyString(entry.replyTo),
         extras: Object.keys(extras).length ? extras : null,
     };
 }
