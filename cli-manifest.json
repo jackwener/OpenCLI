@@ -42686,7 +42686,7 @@
     "description": "小红书通知 (mentions/likes/connections)",
     "access": "read",
     "domain": "www.xiaohongshu.com",
-    "strategy": "intercept",
+    "strategy": "cookie",
     "browser": true,
     "args": [
       {
@@ -42715,7 +42715,7 @@
     "type": "js",
     "modulePath": "xiaohongshu/notifications.js",
     "sourceFile": "xiaohongshu/notifications.js",
-    "navigateBefore": true
+    "navigateBefore": false
   },
   {
     "site": "xiaohongshu",
