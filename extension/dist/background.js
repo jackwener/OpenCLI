@@ -2218,7 +2218,7 @@ function locatorConfirmExpression(x, y, click) {
 function locatorFocusExpression() {
   return `(() => {
     const el = window.__resolved;
-    if (!el || !el.isConnected || typeof el.focus !== 'function') return false;
+    if (!el || !el.isConnected || typeof el.focus !== 'function') return { ok: false };
     try {
       if (el.ownerDocument && el.ownerDocument.defaultView && typeof el.ownerDocument.defaultView.focus === 'function') {
         el.ownerDocument.defaultView.focus();
@@ -2229,7 +2229,8 @@ function locatorFocusExpression() {
     while (active && active.shadowRoot && active.shadowRoot.activeElement) {
       active = active.shadowRoot.activeElement;
     }
-    return active === el || (typeof el.matches === 'function' && el.matches(':focus'));
+    const isActive = active === el || (typeof el.matches === 'function' && el.matches(':focus'));
+    return { ok: true, active: Boolean(isActive) };
   })()`;
 }
 function locatorPrepareFillExpression(value) {
@@ -2260,6 +2261,14 @@ function locatorPrepareFillExpression(value) {
     const structuredDateTypes = new Set(['date', 'time', 'datetime-local', 'month', 'week', 'color', 'range']);
     const isInput = tag === 'input' && !nonEditableInputTypes.has(rawType);
     const isTextarea = tag === 'textarea';
+    const isReadOnlyControl = (isInput || isTextarea) && (
+      original.readOnly === true
+      || (original.hasAttribute && original.hasAttribute('readonly'))
+      || (original.getAttribute && original.getAttribute('aria-readonly') === 'true')
+    );
+    if (isReadOnlyControl || (!editableHost && original.getAttribute && original.getAttribute('aria-readonly') === 'true')) {
+      return { ok: false, reason: 'not_editable', tag, type: rawType, readonly: true };
+    }
     const el = editableHost || ((isInput || isTextarea) ? original : null);
 
     if (!el) {
@@ -2385,6 +2394,9 @@ function locatorDomFillFallbackExpression(value) {
       return true;
     }
     const tag = el.tagName ? el.tagName.toLowerCase() : '';
+    if (el.readOnly === true || (el.hasAttribute && el.hasAttribute('readonly')) || (el.getAttribute && el.getAttribute('aria-readonly') === 'true')) {
+      return false;
+    }
     const proto = tag === 'textarea'
       ? (win.HTMLTextAreaElement ? win.HTMLTextAreaElement.prototype : HTMLTextAreaElement.prototype)
       : (win.HTMLInputElement ? win.HTMLInputElement.prototype : HTMLInputElement.prototype);
@@ -4600,7 +4612,7 @@ async function releaseLeaseUnlocked(leaseKey) {
       await safeDetach(extraId);
       evictTab(extraId);
       const extraTab = await chrome.tabs.get(extraId).catch(() => null);
-      if (extraTab && !extraTab.pendingUrl && (hasOwnedPlacement(extraTab, session.windowId, role) || session.ownedTabIds.has(extraId))) {
+      if (extraTab && !extraTab.pendingUrl && hasOwnedPlacement(extraTab, session.windowId, role)) {
         if (tabGroupsAvailable && extraTab.groupId !== void 0 && extraTab.groupId !== chrome.tabGroups.TAB_GROUP_ID_NONE && (interactiveGroupLedger.has(extraTab.groupId) || ownedContainers.interactive.groupId === extraTab.groupId)) {
           await chrome.tabs.ungroup(extraId).catch(() => {
           });
@@ -4991,25 +5003,28 @@ async function handleFinish(cmd, leaseKey) {
           data: { finished: true, session: sessionName, mode, ownership: "owned", handedOffPages, closedPages }
         };
       }
+      const role = getOwnedWindowRole(leaseKey);
       for (const id of tabIds) {
         if (keepTabIds.has(id)) {
           const pageId = await handoffOwnedTab(leaseKey, session, id);
           if (pageId) handedOffPages.push(pageId);
         } else {
           const pageId = await resolveTargetId(id).catch(() => void 0);
-          if (pageId) closedPages.push(pageId);
           if (!isTabSharedWithOtherLease(leaseKey, id)) {
             closingTabs.add(id);
             try {
               const tab = await chrome.tabs.get(id).catch(() => null);
-              if (tab && tabGroupsAvailable && tab.groupId !== void 0 && tab.groupId !== chrome.tabGroups.TAB_GROUP_ID_NONE && (interactiveGroupLedger.has(tab.groupId) || ownedContainers.interactive.groupId === tab.groupId)) {
-                await chrome.tabs.ungroup(id).catch(() => {
-                });
-              }
               await safeDetach(id);
-              await chrome.tabs.remove(id).catch(() => {
-              });
-              evictTab(id);
+              if (tab && !tab.pendingUrl && hasOwnedPlacement(tab, session.windowId, role)) {
+                if (tabGroupsAvailable && tab.groupId !== void 0 && tab.groupId !== chrome.tabGroups.TAB_GROUP_ID_NONE && (interactiveGroupLedger.has(tab.groupId) || ownedContainers.interactive.groupId === tab.groupId)) {
+                  await chrome.tabs.ungroup(id).catch(() => {
+                  });
+                }
+                await chrome.tabs.remove(id).catch(() => {
+                });
+                evictTab(id);
+                if (pageId) closedPages.push(pageId);
+              }
             } finally {
               closingTabs.delete(id);
             }
@@ -5135,7 +5150,7 @@ async function handleInteract(cmd, leaseKey) {
   const evalQuickInTarget = async (expression) => {
     if (targetFrame) {
       const value = await evaluateInFrame(tabId, expression, targetFrame.frameId, aggressive, commandBudgetMs(cmd));
-      return { value, hasException: false };
+      return { value };
     }
     const res = await sendDebuggerCommand(
       { tabId },
@@ -5143,7 +5158,11 @@ async function handleInteract(cmd, leaseKey) {
       { expression, returnByValue: true, awaitPromise: true },
       commandBudgetMs(cmd)
     );
-    return { value: res.result?.value, hasException: Boolean(res.exceptionDetails) };
+    if (res.exceptionDetails) {
+      const errMsg = res.exceptionDetails.exception?.description || res.exceptionDetails.text || "Eval error";
+      throw new CommandFailure("evaluation_failed", errMsg);
+    }
+    return { value: res.result?.value };
   };
   const interactResult = async (payload) => {
     const pageMeta = await collectPageMeta(tabId);
@@ -5256,8 +5275,18 @@ async function handleInteract(cmd, leaseKey) {
   commandBudgetMs(cmd);
   if (op === "focus") {
     const focused = await evalQuickInTarget(locatorFocusExpression());
+    const focusOutcome = focused.value;
+    if (!focusOutcome || focusOutcome.ok !== true) {
+      return {
+        id: cmd.id,
+        ok: false,
+        errorCode: "not_focusable",
+        error: "Target element is detached or does not support focus."
+      };
+    }
     return interactResult({
-      focused: focused.value === true,
+      focused: true,
+      active: focusOutcome.active === true,
       matches_n: 1,
       match_level: waited.match_level,
       rect,

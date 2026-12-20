@@ -2468,7 +2468,7 @@ async function releaseLeaseUnlocked(leaseKey: string): Promise<void> {
       await safeDetach(extraId);
       identity.evictTab(extraId);
       const extraTab = await chrome.tabs.get(extraId).catch(() => null);
-      if (extraTab && !extraTab.pendingUrl && (hasOwnedPlacement(extraTab, session.windowId, role) || session.ownedTabIds.has(extraId))) {
+      if (extraTab && !extraTab.pendingUrl && hasOwnedPlacement(extraTab, session.windowId, role)) {
         if (tabGroupsAvailable && extraTab.groupId !== undefined && extraTab.groupId !== chrome.tabGroups.TAB_GROUP_ID_NONE
           && (interactiveGroupLedger.has(extraTab.groupId) || ownedContainers.interactive.groupId === extraTab.groupId)) {
           await chrome.tabs.ungroup(extraId).catch(() => {});
@@ -2926,29 +2926,31 @@ async function handleFinish(cmd: Command, leaseKey: string): Promise<Result> {
         };
       }
 
+      const role = getOwnedWindowRole(leaseKey);
       for (const id of tabIds) {
         if (keepTabIds.has(id)) {
           const pageId = await handoffOwnedTab(leaseKey, session, id);
           if (pageId) handedOffPages.push(pageId);
         } else {
           const pageId = await identity.resolveTargetId(id).catch(() => undefined);
-          if (pageId) closedPages.push(pageId);
           if (!isTabSharedWithOtherLease(leaseKey, id)) {
             closingTabs.add(id);
             try {
               const tab = await chrome.tabs.get(id).catch(() => null);
-              if (
-                tab
-                && tabGroupsAvailable
-                && tab.groupId !== undefined
-                && tab.groupId !== chrome.tabGroups.TAB_GROUP_ID_NONE
-                && (interactiveGroupLedger.has(tab.groupId) || ownedContainers.interactive.groupId === tab.groupId)
-              ) {
-                await chrome.tabs.ungroup(id).catch(() => {});
-              }
               await safeDetach(id);
-              await chrome.tabs.remove(id).catch(() => {});
-              identity.evictTab(id);
+              if (tab && !tab.pendingUrl && hasOwnedPlacement(tab, session.windowId, role)) {
+                if (
+                  tabGroupsAvailable
+                  && tab.groupId !== undefined
+                  && tab.groupId !== chrome.tabGroups.TAB_GROUP_ID_NONE
+                  && (interactiveGroupLedger.has(tab.groupId) || ownedContainers.interactive.groupId === tab.groupId)
+                ) {
+                  await chrome.tabs.ungroup(id).catch(() => {});
+                }
+                await chrome.tabs.remove(id).catch(() => {});
+                identity.evictTab(id);
+                if (pageId) closedPages.push(pageId);
+              }
             } finally {
               closingTabs.delete(id);
             }
@@ -3092,18 +3094,27 @@ async function handleInteract(cmd: Command, leaseKey: string): Promise<Result> {
     return executor.evaluateAsync(tabId, expression, aggressive, budgetMs);
   };
 
-  const evalQuickInTarget = async (expression: string): Promise<{ value: unknown; hasException: boolean }> => {
+  const evalQuickInTarget = async (expression: string): Promise<{ value: unknown }> => {
     if (targetFrame) {
       const value = await executor.evaluateInFrame(tabId, expression, targetFrame.frameId, aggressive, commandBudgetMs(cmd));
-      return { value, hasException: false };
+      return { value };
     }
-    const res = await sendDebuggerCommand<{ result?: { value?: unknown }; exceptionDetails?: unknown }>(
+    const res = await sendDebuggerCommand<{
+      result?: { value?: unknown };
+      exceptionDetails?: { exception?: { description?: string }; text?: string };
+    }>(
       { tabId },
       'Runtime.evaluate',
       { expression, returnByValue: true, awaitPromise: true },
       commandBudgetMs(cmd),
     );
-    return { value: res.result?.value, hasException: Boolean(res.exceptionDetails) };
+    if (res.exceptionDetails) {
+      const errMsg = res.exceptionDetails.exception?.description
+        || res.exceptionDetails.text
+        || 'Eval error';
+      throw new CommandFailure('evaluation_failed', errMsg);
+    }
+    return { value: res.result?.value };
   };
 
   const interactResult = async (payload: Record<string, unknown>): Promise<Result> => {
@@ -3241,8 +3252,18 @@ async function handleInteract(cmd: Command, leaseKey: string): Promise<Result> {
 
   if (op === 'focus') {
     const focused = await evalQuickInTarget(locatorFocusExpression());
+    const focusOutcome = focused.value as { ok?: boolean; active?: boolean } | null;
+    if (!focusOutcome || focusOutcome.ok !== true) {
+      return {
+        id: cmd.id,
+        ok: false,
+        errorCode: 'not_focusable',
+        error: 'Target element is detached or does not support focus.',
+      };
+    }
     return interactResult({
-      focused: focused.value === true,
+      focused: true,
+      active: focusOutcome.active === true,
       matches_n: 1,
       match_level: waited.match_level,
       rect,

@@ -5,6 +5,7 @@ import {
   keyModifierFlags,
   locatorConfirmExpression,
   locatorDomFillFallbackExpression,
+  locatorFocusExpression,
   locatorPrepareFillExpression,
   locatorReadCheckableExpression,
   locatorSelectOptionExpression,
@@ -353,6 +354,42 @@ describe('atomic interaction helpers & key chords', () => {
       // non-editable button fails closed with reason: not_editable
       (dom.window as any).__resolved = dom.window.document.getElementById('btn');
       expect(dom.window.eval(locatorPrepareFillExpression('hi'))).toMatchObject({ ok: false, reason: 'not_editable' });
+    } finally {
+      dom.window.close();
+    }
+  });
+
+  it('rejects readonly and aria-readonly controls without mutating their values and returns structured focus receipts', () => {
+    const dom = makeVisualDom(`
+      <input id="ro-text" type="text" readonly value="locked-text" />
+      <input id="ro-date" type="date" readonly value="2026-01-01" />
+      <textarea id="ro-area" readonly>locked-area</textarea>
+      <div id="ro-aria" role="textbox" aria-readonly="true">locked-aria</div>
+      <input id="focus-in" type="text" />
+      <div id="plain-div">Plain</div>
+    `);
+    try {
+      for (const id of ['ro-text', 'ro-date', 'ro-area', 'ro-aria']) {
+        const el = dom.window.document.getElementById(id) as HTMLInputElement;
+        (dom.window as any).__resolved = el;
+        expect(dom.window.eval(locatorPrepareFillExpression('hacked'))).toMatchObject({
+          ok: false,
+          reason: 'not_editable',
+        });
+        expect(dom.window.eval(locatorDomFillFallbackExpression('hacked'))).toBe(false);
+      }
+      expect((dom.window.document.getElementById('ro-text') as HTMLInputElement).value).toBe('locked-text');
+      expect((dom.window.document.getElementById('ro-date') as HTMLInputElement).value).toBe('2026-01-01');
+      expect((dom.window.document.getElementById('ro-area') as HTMLTextAreaElement).value).toBe('locked-area');
+
+      // Focus receipt returns { ok: true, active: true } on tabbable input, { ok: false } when detached
+      const focusInput = dom.window.document.getElementById('focus-in')!;
+      (dom.window as any).__resolved = focusInput;
+      expect(dom.window.eval(locatorFocusExpression())).toEqual({ ok: true, active: true });
+
+      const detached = dom.window.document.createElement('input');
+      (dom.window as any).__resolved = detached;
+      expect(dom.window.eval(locatorFocusExpression())).toEqual({ ok: false });
     } finally {
       dom.window.close();
     }

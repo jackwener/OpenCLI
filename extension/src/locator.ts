@@ -1084,7 +1084,7 @@ export function locatorConfirmExpression(x: number, y: number, click: boolean): 
 export function locatorFocusExpression(): string {
   return `(() => {
     const el = window.__resolved;
-    if (!el || !el.isConnected || typeof el.focus !== 'function') return false;
+    if (!el || !el.isConnected || typeof el.focus !== 'function') return { ok: false };
     try {
       if (el.ownerDocument && el.ownerDocument.defaultView && typeof el.ownerDocument.defaultView.focus === 'function') {
         el.ownerDocument.defaultView.focus();
@@ -1095,7 +1095,8 @@ export function locatorFocusExpression(): string {
     while (active && active.shadowRoot && active.shadowRoot.activeElement) {
       active = active.shadowRoot.activeElement;
     }
-    return active === el || (typeof el.matches === 'function' && el.matches(':focus'));
+    const isActive = active === el || (typeof el.matches === 'function' && el.matches(':focus'));
+    return { ok: true, active: Boolean(isActive) };
   })()`;
 }
 
@@ -1135,6 +1136,14 @@ export function locatorPrepareFillExpression(value: string): string {
     const structuredDateTypes = new Set(['date', 'time', 'datetime-local', 'month', 'week', 'color', 'range']);
     const isInput = tag === 'input' && !nonEditableInputTypes.has(rawType);
     const isTextarea = tag === 'textarea';
+    const isReadOnlyControl = (isInput || isTextarea) && (
+      original.readOnly === true
+      || (original.hasAttribute && original.hasAttribute('readonly'))
+      || (original.getAttribute && original.getAttribute('aria-readonly') === 'true')
+    );
+    if (isReadOnlyControl || (!editableHost && original.getAttribute && original.getAttribute('aria-readonly') === 'true')) {
+      return { ok: false, reason: 'not_editable', tag, type: rawType, readonly: true };
+    }
     const el = editableHost || ((isInput || isTextarea) ? original : null);
 
     if (!el) {
@@ -1261,6 +1270,9 @@ export function locatorDomFillFallbackExpression(value: string): string {
       return true;
     }
     const tag = el.tagName ? el.tagName.toLowerCase() : '';
+    if (el.readOnly === true || (el.hasAttribute && el.hasAttribute('readonly')) || (el.getAttribute && el.getAttribute('aria-readonly') === 'true')) {
+      return false;
+    }
     const proto = tag === 'textarea'
       ? (win.HTMLTextAreaElement ? win.HTMLTextAreaElement.prototype : HTMLTextAreaElement.prototype)
       : (win.HTMLInputElement ? win.HTMLInputElement.prototype : HTMLInputElement.prototype);

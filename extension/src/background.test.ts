@@ -4414,4 +4414,133 @@ describe('background tab isolation', () => {
       data: { messages: [expect.objectContaining({ type: 'info', text: 'deleted item' })] },
     });
   });
+
+  it('preserves moved or user-grouped extra tabs during multi-tab releaseLease and finish close', async () => {
+    const { chrome, tabs, groups } = createChromeMock();
+    groups.push({ id: 555, windowId: 1, title: 'Personal Group', color: 'blue', collapsed: false });
+    vi.stubGlobal('chrome', chrome);
+
+    const mod = await import('./background');
+
+    // Scenario A: releaseLease on multi-tab session where extra tab 1 was dragged to user window 2
+    const keyA = browserKey('moved-extra-release');
+    await mod.__test__.handleTabs(
+      { id: 'ma-1', action: 'tabs', op: 'new-fresh', session: 'moved-extra-release', surface: 'browser' },
+      keyA,
+    );
+    await mod.__test__.handleTabs(
+      { id: 'ma-2', action: 'tabs', op: 'new', url: 'https://stay.example/', session: 'moved-extra-release', surface: 'browser' },
+      keyA,
+    );
+    // User moves extra tab 1 into window 2
+    tabs.find((t) => t.id === 1)!.windowId = 2;
+    tabs.find((t) => t.id === 1)!.groupId = -1;
+
+    await mod.__test__.handleCommand({
+      id: 'close-ma',
+      action: 'close-window',
+      session: 'moved-extra-release',
+      surface: 'browser',
+    });
+    expect(chrome.tabs.remove).not.toHaveBeenCalledWith(1);
+
+    // Scenario B: finishMode: 'close' with keepPages where non-kept tab was dragged into a user group
+    chrome.tabs.remove.mockClear();
+    const keyB = browserKey('grouped-extra-finish');
+    await mod.__test__.handleTabs(
+      { id: 'mb-1', action: 'tabs', op: 'new-fresh', session: 'grouped-extra-finish', surface: 'browser' },
+      keyB,
+    );
+    const secondB = await mod.__test__.handleTabs(
+      { id: 'mb-2', action: 'tabs', op: 'new', url: 'https://keep-b.example/', session: 'grouped-extra-finish', surface: 'browser' },
+      keyB,
+    );
+    const firstBTabId = [...(mod.__test__.getSession(keyB)?.ownedTabIds ?? [])][0];
+    // User moves non-kept tab into personal group 555
+    tabs.find((t) => t.id === firstBTabId)!.groupId = 555;
+
+    const finishRes = await mod.__test__.handleCommand({
+      id: 'finish-mb',
+      action: 'finish',
+      finishMode: 'close',
+      keepPages: [secondB.page!],
+      session: 'grouped-extra-finish',
+      surface: 'browser',
+    });
+    expect(finishRes).toMatchObject({ ok: true, data: { closedPages: [] } });
+    expect(chrome.tabs.remove).not.toHaveBeenCalledWith(firstBTabId);
+    expect(tabs.find((t) => t.id === firstBTabId)?.groupId).toBe(555);
+  });
+
+  it('enforces positive focus receipts and fails closed with evaluation_failed on page exceptions in handleInteract', async () => {
+    const { chrome } = createChromeMock();
+    let focusReturn: unknown = { ok: false };
+    let throwEvalException = false;
+    vi.mocked(chrome.debugger.sendCommand).mockImplementation(async (_target: any, method: string, params?: any) => {
+      const expr = typeof params?.expression === 'string' ? params.expression : '';
+      if (method === 'Runtime.evaluate') {
+        if (expr.includes('nativeRole')) {
+          return {
+            result: {
+              value: { matches_n: 1, match_level: 'exact', rect: { x: 10, y: 10, w: 30, h: 15 }, tag: 'input', visibilityState: 'visible' },
+            },
+          };
+        }
+        if (throwEvalException && expr.includes('filledInPage')) {
+          return {
+            exceptionDetails: { text: 'Uncaught', exception: { description: 'Error: getter exploded' } },
+          };
+        }
+        if (expr.includes('isActive')) {
+          return { result: { value: focusReturn } };
+        }
+        return { result: { value: 1 } };
+      }
+      return {};
+    });
+    vi.stubGlobal('chrome', chrome);
+
+    const mod = await import('./background');
+    await mod.__test__.handleBind({ id: 'bind-f', action: 'bind', session: 'default' }, browserKey('default'));
+
+    // Detached/unfocusable target fails closed instead of returning ok:true, focused:false
+    const failedFocus = await mod.__test__.handleCommand({
+      id: 'f-fail',
+      action: 'interact',
+      op: 'focus',
+      locator: { css: '#gone' },
+      session: 'default',
+      surface: 'browser',
+    });
+    expect(failedFocus).toMatchObject({ ok: false, errorCode: 'not_focusable' });
+
+    // Connected target returns ok:true with focused:true
+    focusReturn = { ok: true, active: true };
+    const okFocus = await mod.__test__.handleCommand({
+      id: 'f-ok',
+      action: 'interact',
+      op: 'focus',
+      locator: { css: '#input' },
+      session: 'default',
+      surface: 'browser',
+    });
+    expect(okFocus).toMatchObject({ ok: true, data: expect.objectContaining({ focused: true, active: true }) });
+
+    // Page exception during fill surfaces evaluation_failed instead of not_editable
+    throwEvalException = true;
+    const evalFailFill = await mod.__test__.handleCommand({
+      id: 'fill-exc',
+      action: 'interact',
+      op: 'fill',
+      value: 'abc',
+      locator: { css: '#input' },
+      session: 'default',
+      surface: 'browser',
+    });
+    expect(evalFailFill).toMatchObject({
+      ok: false,
+      errorCode: 'evaluation_failed',
+      error: expect.stringContaining('getter exploded'),
+    });
+  });
 });
