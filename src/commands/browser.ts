@@ -684,11 +684,15 @@ export function registerBrowserCommands(program: Command): Command {
   type BrowserSessionCommandContext = {
     session: string;
     contextId?: string;
+    opts: Record<string, unknown>;
   };
 
   function browserSessionCommandAction(fn: (ctx: BrowserSessionCommandContext) => Promise<void>) {
     return browserLifecycle(async (optsOrCommand: unknown, maybeCommand?: Command) => {
       const command = optsOrCommand instanceof Command ? optsOrCommand : maybeCommand;
+      const opts = (optsOrCommand instanceof Command || !optsOrCommand || typeof optsOrCommand !== 'object')
+        ? {}
+        : optsOrCommand as Record<string, unknown>;
       try {
         const session = getBrowserSession(command);
         const profileSelection = getBrowserProfileSelection(command);
@@ -696,15 +700,23 @@ export function registerBrowserCommands(program: Command): Command {
         const { BrowserBridge } = await import('../browser/index.js');
         const bridge = new BrowserBridge();
         await bridge.connect({ timeout: DEFAULT_BROWSER_CONNECT_TIMEOUT, session, surface: 'browser', ...profileRouteParams(profileSelection) });
-        await fn({ session, contextId });
+        await fn({ session, contextId, opts });
       } catch (err) { emitFailure(err); }
     });
   }
 
   browser.command('bind')
-    .description('Bind the current Chrome tab/window to the browser session named by <session>')
-    .action(browserSessionCommandAction(async ({ session, contextId }) => {
-      const data = await bindTab(session, { ...(contextId && { contextId }) });
+    .description('Bind the current Chrome tab/window (or a named tab by --page / --url without focusing it) to the browser session named by <session>')
+    .option('--page <targetId>', 'Bind a specific tab by targetId without focusing it')
+    .option('--url <url>', 'Bind the unique debuggable tab at this exact URL without focusing it')
+    .action(browserSessionCommandAction(async ({ session, contextId, opts }) => {
+      const page = typeof opts.page === 'string' && opts.page.trim() ? opts.page.trim() : undefined;
+      const url = typeof opts.url === 'string' && opts.url.trim() ? opts.url.trim() : undefined;
+      const data = await bindTab(session, {
+        ...(contextId && { contextId }),
+        ...(page && { page }),
+        ...(url && { url }),
+      });
       saveBrowserTargetState(undefined, getBrowserScope(session, contextId));
       emitResult({ session, ...((data && typeof data === 'object') ? data as Record<string, unknown> : { data }) });
     }));

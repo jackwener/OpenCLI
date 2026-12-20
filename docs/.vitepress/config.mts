@@ -160,6 +160,7 @@ export default defineConfig({
                 { text: 'Lobsters', link: '/adapters/browser/lobsters' },
                 { text: 'Steam', link: '/adapters/browser/steam' },
                 { text: 'OHPM', link: '/adapters/browser/ohpm' },
+                { text: 'Hongguo', link: '/adapters/browser/hongguo' },
               ],
             },
           ],
