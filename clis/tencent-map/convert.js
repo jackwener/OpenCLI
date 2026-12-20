@@ -29,9 +29,9 @@ cli({
     strategy: Strategy.PUBLIC,
     browser: false,
     args: [
-        { name: 'coords', type: 'string', required: true, positional: true, help: '一个或多个 "lat,lng"，用 ; 分隔；纬度在前' },
-        { name: 'from', type: 'string', default: DEFAULT_FROM, help: '源坐标系：wgs84(GPS) / gcj02(腾讯·高德) / bd09(百度)' },
-        { name: 'to', type: 'string', default: DEFAULT_TO, help: '目标坐标系：wgs84 / gcj02 / bd09' },
+        { name: 'coords', type: 'str', required: true, positional: true, help: '一个或多个 "lat,lng"，用 ; 分隔；纬度在前' },
+        { name: 'from', type: 'str', default: DEFAULT_FROM, help: '源坐标系：wgs84(GPS) / gcj02(腾讯·高德) / bd09(百度)' },
+        { name: 'to', type: 'str', default: DEFAULT_TO, help: '目标坐标系：wgs84 / gcj02 / bd09' },
     ],
     columns: COLUMNS,
     func: async (args) => {

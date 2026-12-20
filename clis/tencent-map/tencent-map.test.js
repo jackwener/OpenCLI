@@ -1,10 +1,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { getRegistry } from '@jackwener/opencli/registry';
-import { ArgumentError, EmptyResultError } from '@jackwener/opencli/errors';
+import { ArgumentError, EmptyResultError, TimeoutError } from '@jackwener/opencli/errors';
 import {
     bd09ToGcj02, convertCoord, formatLatLng, gcj02ToWgs84, haversineMeters,
     normalizeCrs, outOfChina, parseLatLng, parseLatLngList, wgs84ToGcj02,
 } from './coords.js';
+import { numberOrNull } from './utils.js';
 import './search.js';
 import './address.js';
 import './locate.js';
@@ -215,6 +216,69 @@ describe('tencent-map search', () => {
     it('rejects a region that would break the boundary DSL', async () => {
         await expect(cmd.func({ keyword: 'x', region: 'region(深圳市,0)', limit: 5 })).rejects.toBeInstanceOf(ArgumentError);
     });
+
+    it('maps null and empty-string coordinates to null instead of 0', async () => {
+        mockFetch([['/place/v1/search', {
+            status: 0,
+            message: 'Success',
+            count: 1,
+            data: [{
+                id: 'poi-null-coord',
+                title: '无坐标地点',
+                address: '深圳市',
+                location: { lat: null, lng: '' },
+                ad_info: { adcode: '440305', province: '广东省', city: '深圳市', district: '南山区' },
+            }],
+        }]]);
+        const rows = await cmd.func({ keyword: '无坐标地点', region: '深圳市', limit: 5 });
+        expect(rows[0].lat).toBeNull();
+        expect(rows[0].lng).toBeNull();
+    });
+
+    it('deduplicates poi_id across pages and stops when a page adds no new rows', async () => {
+        const makeItem = (i) => ({
+            id: `poi-${i}`,
+            title: `地点 ${i}`,
+            address: `地址 ${i}`,
+            location: { lat: 22.5 + i * 0.001, lng: 113.9 },
+            ad_info: { adcode: '440305', province: '广东省', city: '深圳市', district: '南山区' },
+        });
+        const page1 = Array.from({ length: 20 }, (_, i) => makeItem(i + 1));
+        // Page 2 repeats 19 items from page 1 and adds 1 new item (full page of 20)
+        const page2 = [...page1.slice(0, 19), makeItem(21)];
+        // Page 3 repeats only already-seen items (full page of 20) -> must stop here, never request page 4
+        const page3 = [...page1];
+
+        let calls = 0;
+        global.fetch = vi.fn((url) => {
+            calls++;
+            const u = new URL(String(url));
+            const pageIndex = Number(u.searchParams.get('page_index'));
+            const data = pageIndex === 1 ? page1 : pageIndex === 2 ? page2 : page3;
+            return Promise.resolve(new Response(JSON.stringify({ status: 0, message: 'Success', count: 60, data }), { status: 200 }));
+        });
+
+        const rows = await cmd.func({ keyword: '地点', region: '深圳市', limit: 40 });
+        expect(calls).toBe(3);
+        expect(rows).toHaveLength(21);
+        expect(rows.map((r) => r.poi_id)).toEqual(Array.from({ length: 21 }, (_, i) => `poi-${i + 1}`));
+        expect(rows.map((r) => r.rank)).toEqual(Array.from({ length: 21 }, (_, i) => i + 1));
+    });
+
+    it('passes an AbortSignal and maps fetch timeouts to TimeoutError with hint', async () => {
+        let receivedSignal;
+        global.fetch = vi.fn((_url, init) => {
+            receivedSignal = init?.signal;
+            return Promise.reject(new DOMException('The operation was aborted due to timeout', 'TimeoutError'));
+        });
+        await expect(cmd.func({ keyword: '腾讯', region: '深圳市', limit: 5 })).rejects.toMatchObject({
+            name: 'TimeoutError',
+            code: 'TIMEOUT',
+            hint: expect.any(String),
+        });
+        await expect(cmd.func({ keyword: '腾讯', region: '深圳市', limit: 5 })).rejects.toBeInstanceOf(TimeoutError);
+        expect(receivedSignal).toBeInstanceOf(AbortSignal);
+    });
 });
 
 describe('tencent-map address', () => {
@@ -267,6 +331,41 @@ describe('tencent-map address', () => {
         const rows = await cmd.func({ address: '广东省深圳市南山区海天二路33号', verify: true });
         expect(rows[0].verify_address).toBe('广东省深圳市南山区海天二路33号');
     });
+
+    it('keeps missing or blank numeric metrics as null instead of coercing to 0', async () => {
+        mockFetch([['/geocoder/v1/', {
+            status: 0,
+            message: 'Success',
+            result: {
+                title: '腾讯滨海大厦',
+                location: { lng: 113.935338, lat: 22.522807 },
+                ad_info: { adcode: '440305' },
+                address_components: { province: '广东省', city: '深圳市', district: '南山区' },
+                similarity: null,
+                reliability: '',
+                level: '   ',
+                deviation: false,
+            },
+        }]]);
+        const rows = await cmd.func({ address: '广东省深圳市南山区海天二路33号' });
+        expect(rows[0].similarity).toBeNull();
+        expect(rows[0].reliability).toBeNull();
+        expect(rows[0].level).toBeNull();
+        expect(rows[0].deviation).toBeNull();
+    });
+
+    it('raises EmptyResultError when resolved lat/lng are null or empty strings', async () => {
+        mockFetch([['/geocoder/v1/', {
+            status: 0,
+            message: 'Success',
+            result: {
+                title: '缺失坐标',
+                location: { lat: null, lng: '' },
+                address_components: { province: '广东省', city: '深圳市' },
+            },
+        }]]);
+        await expect(cmd.func({ address: '广东省深圳市缺失坐标' })).rejects.toBeInstanceOf(EmptyResultError);
+    });
 });
 
 describe('tencent-map locate', () => {
@@ -299,6 +398,26 @@ describe('tencent-map locate', () => {
     it('raises EmptyResultError when the point has no address', async () => {
         mockFetch([['/geocoder/v1/', { status: 0, message: 'Success', result: { location: { lat: 0, lng: 0 } } }]]);
         await expect(cmd.func({ location: '0,0' })).rejects.toBeInstanceOf(EmptyResultError);
+    });
+
+    it('keeps missing or blank lat/lng and poi_count as null rather than 0', async () => {
+        mockFetch([['/geocoder/v1/', {
+            status: 0,
+            message: 'Success',
+            result: {
+                location: { lat: null, lng: '' },
+                address: '广东省深圳市南山区海天二路',
+                poi_count: '',
+                pois: [],
+                address_component: { nation: '中国', province: '广东省', city: '深圳市', district: '南山区' },
+                ad_info: { adcode: '440305', phone_area_code: '0755' },
+                formatted_addresses: { standard_address: '广东省深圳市南山区海天二路33号' },
+            },
+        }]]);
+        const rows = await cmd.func({ location: '22.522807,113.935338' });
+        expect(rows[0].lat).toBe(22.522807);
+        expect(rows[0].lng).toBe(113.935338);
+        expect(rows[0].poi_count).toBeNull();
     });
 });
 
@@ -333,5 +452,34 @@ describe('tencent-map convert', () => {
 
     it('rejects an unknown CRS', async () => {
         await expect(cmd.func({ coords: '22.5,113.9', from: 'mars', to: 'gcj02' })).rejects.toBeInstanceOf(ArgumentError);
+    });
+});
+
+describe('tencent-map command metadata', () => {
+    it('uses canonical manifest arg types (str/int/boolean)', () => {
+        const reg = getRegistry();
+        for (const name of ['tencent-map/search', 'tencent-map/address', 'tencent-map/locate', 'tencent-map/convert']) {
+            const cmd = reg.get(name);
+            for (const arg of cmd.args) {
+                expect(['str', 'int', 'boolean']).toContain(arg.type);
+            }
+        }
+    });
+
+    it('numberOrNull returns null for null, undefined, blank strings, booleans, and non-numbers', () => {
+        expect(numberOrNull(null)).toBeNull();
+        expect(numberOrNull(undefined)).toBeNull();
+        expect(numberOrNull('')).toBeNull();
+        expect(numberOrNull('   ')).toBeNull();
+        expect(numberOrNull(false)).toBeNull();
+        expect(numberOrNull(true)).toBeNull();
+        expect(numberOrNull([])).toBeNull();
+        expect(numberOrNull({})).toBeNull();
+        expect(numberOrNull(NaN)).toBeNull();
+        expect(numberOrNull(Infinity)).toBeNull();
+        expect(numberOrNull('abc')).toBeNull();
+        expect(numberOrNull(0)).toBe(0);
+        expect(numberOrNull('0')).toBe(0);
+        expect(numberOrNull('22.522807')).toBe(22.522807);
     });
 });

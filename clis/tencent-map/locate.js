@@ -7,7 +7,7 @@
 // `nearest_poi` carries the closest named place the gateway matched, which is
 // usually far more actionable than a raw administrative address.
 import { cli, Strategy } from '@jackwener/opencli/registry';
-import { APPTAG, emptyResult, tmapRequest } from './utils.js';
+import { APPTAG, emptyResult, numberOrNull, tmapRequest } from './utils.js';
 import { formatLatLng, parseLatLng } from './coords.js';
 
 const COLUMNS = [
@@ -15,10 +15,6 @@ const COLUMNS = [
     'nation', 'province', 'city', 'district', 'street', 'street_number',
     'adcode', 'phone_area_code', 'nearest_poi', 'poi_count',
 ];
-
-function numberOrNull(value) {
-    return Number.isFinite(Number(value)) ? Number(value) : null;
-}
 
 cli({
     site: 'tencent-map',
@@ -29,7 +25,7 @@ cli({
     strategy: Strategy.PUBLIC,
     browser: false,
     args: [
-        { name: 'location', type: 'string', required: true, positional: true, help: '坐标，纬度在前："lat,lng"，如 22.522807,113.935338' },
+        { name: 'location', type: 'str', required: true, positional: true, help: '坐标，纬度在前："lat,lng"，如 22.522807,113.935338' },
     ],
     columns: COLUMNS,
     func: async (args) => {

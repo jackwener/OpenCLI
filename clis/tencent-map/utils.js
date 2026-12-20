@@ -13,12 +13,13 @@
 //   2. `place/v1/search` additionally REQUIRES `boundary`, and `region(全国,0)`
 //      is accepted syntactically but always yields 0 results — so a nationwide
 //      keyword lookup must go through `place/v1/suggestion` instead.
-import { ArgumentError, CommandExecutionError, EmptyResultError } from '@jackwener/opencli/errors';
+import { ArgumentError, CommandExecutionError, EmptyResultError, TimeoutError } from '@jackwener/opencli/errors';
 
 export const TMAP_HOST = 'h5gw.map.qq.com';
 export const TMAP_BASE = `https://${TMAP_HOST}/ws`;
 export const TMAP_KEY = '[你的key]';
 export const TMAP_REFERER = 'https://lbs.qq.com/';
+export const TMAP_TIMEOUT_MS = 15_000;
 
 const UA = 'Mozilla/5.0 (compatible; opencli-tencent-map/1.0)';
 
@@ -33,6 +34,14 @@ export const APPTAG = {
 export const STATUS_OK = 0;
 /** `348 参数错误` — the request was well-formed but the input cannot be resolved. */
 export const STATUS_BAD_ARGUMENT = 348;
+
+/** Parse a finite number; return null for null/undefined/blank/boolean/non-numeric values instead of coercing to 0. */
+export function numberOrNull(value) {
+    if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+    if (typeof value !== 'string' || !value.trim()) return null;
+    const n = Number(value);
+    return Number.isFinite(n) ? n : null;
+}
 
 export function requireString(value, name) {
     if (typeof value !== 'string' || !value.trim()) {
@@ -78,13 +87,24 @@ export async function tmapRequest(path, params, label, {
     url.searchParams.set('output', 'json');
     if (apptag) url.searchParams.set('apptag', apptag);
 
+    const signal = AbortSignal.timeout(TMAP_TIMEOUT_MS);
+    const timeoutSeconds = TMAP_TIMEOUT_MS / 1000;
+    const timeoutHint = `Tencent Maps gateway did not respond within ${timeoutSeconds}s. Retry shortly or check connectivity to ${TMAP_HOST}.`;
+
     let resp;
     try {
         resp = await fetch(url, {
             headers: { 'User-Agent': UA, Referer: TMAP_REFERER, accept: 'application/json' },
+            signal,
         });
     } catch (err) {
-        throw new CommandExecutionError(`${label} request failed: ${err?.message || err}`);
+        if (signal.aborted || err?.name === 'TimeoutError' || err?.name === 'AbortError') {
+            throw new TimeoutError(label, timeoutSeconds, timeoutHint);
+        }
+        throw new CommandExecutionError(
+            `${label} request failed: ${err?.message || err}`,
+            `Check network connectivity to ${TMAP_HOST} and retry.`,
+        );
     }
     if (!resp.ok) {
         throw new CommandExecutionError(`${label} returned HTTP ${resp.status}`);
@@ -94,6 +114,9 @@ export async function tmapRequest(path, params, label, {
     try {
         body = await resp.json();
     } catch (err) {
+        if (signal.aborted || err?.name === 'TimeoutError' || err?.name === 'AbortError') {
+            throw new TimeoutError(label, timeoutSeconds, timeoutHint);
+        }
         throw new CommandExecutionError(`${label} returned a non-JSON body (${err?.message || err})`);
     }
     if (!body || typeof body !== 'object') {

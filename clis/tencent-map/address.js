@@ -15,7 +15,7 @@
 // level 7). `--verify` is the authoritative check: it reverse-geocodes the
 // resolved point and reports what that coordinate actually is.
 import { cli, Strategy } from '@jackwener/opencli/registry';
-import { APPTAG, STATUS_BAD_ARGUMENT, assembleAddress, emptyResult, requireString, tmapRequest } from './utils.js';
+import { APPTAG, STATUS_BAD_ARGUMENT, assembleAddress, emptyResult, numberOrNull, requireString, tmapRequest } from './utils.js';
 import { formatLatLng } from './coords.js';
 
 const ARGUMENT_HINT = 'Tencent needs a city in the text: try `--region 深圳市`, use the full 省/市/区/街道/门牌, '
@@ -49,10 +49,6 @@ function houseNumberOf(streetNumber) {
     return /^\d+$/.test(text) ? `${text}号` : text;
 }
 
-function numberOrNull(value) {
-    return Number.isFinite(Number(value)) ? Number(value) : null;
-}
-
 cli({
     site: 'tencent-map',
     name: 'address',
@@ -62,9 +58,9 @@ cli({
     strategy: Strategy.PUBLIC,
     browser: false,
     args: [
-        { name: 'address', type: 'string', required: true, positional: true, help: '地址文本，需含城市，如「深圳市南山区海天二路33号」' },
-        { name: 'region', type: 'string', default: '', help: '城市名；当地址里没写城市时作为前缀补充（网关没有独立的 region 参数）' },
-        { name: 'verify', type: 'bool', default: false, help: '对解析出的坐标再做一次反查，把该点真实的地址填进 verify_address' },
+        { name: 'address', type: 'str', required: true, positional: true, help: '地址文本，需含城市，如「深圳市南山区海天二路33号」' },
+        { name: 'region', type: 'str', default: '', help: '城市名；当地址里没写城市时作为前缀补充（网关没有独立的 region 参数）' },
+        { name: 'verify', type: 'boolean', default: false, help: '对解析出的坐标再做一次反查，把该点真实的地址填进 verify_address' },
     ],
     columns: COLUMNS,
     func: async (args) => {
@@ -90,7 +86,7 @@ cli({
         const parts = hit.address_components && typeof hit.address_components === 'object' ? hit.address_components : {};
 
         let verifyAddress = null;
-        if (args.verify) {
+        if (args.verify === true || args.verify === 'true') {
             const reverse = await tmapRequest('/geocoder/v1/', {
                 location: formatLatLng(lat, lng),
             }, 'tencent-map address --verify', { apptag: APPTAG.geocoder });

@@ -35152,21 +35152,21 @@
     "args": [
       {
         "name": "address",
-        "type": "string",
+        "type": "str",
         "required": true,
         "positional": true,
         "help": "地址文本，需含城市，如「深圳市南山区海天二路33号」"
       },
       {
         "name": "region",
-        "type": "string",
+        "type": "str",
         "default": "",
         "required": false,
         "help": "城市名；当地址里没写城市时作为前缀补充（网关没有独立的 region 参数）"
       },
       {
         "name": "verify",
-        "type": "bool",
+        "type": "boolean",
         "default": false,
         "required": false,
         "help": "对解析出的坐标再做一次反查，把该点真实的地址填进 verify_address"
@@ -35205,21 +35205,21 @@
     "args": [
       {
         "name": "coords",
-        "type": "string",
+        "type": "str",
         "required": true,
         "positional": true,
         "help": "一个或多个 \"lat,lng\"，用 ; 分隔；纬度在前"
       },
       {
         "name": "from",
-        "type": "string",
+        "type": "str",
         "default": "wgs84",
         "required": false,
         "help": "源坐标系：wgs84(GPS) / gcj02(腾讯·高德) / bd09(百度)"
       },
       {
         "name": "to",
-        "type": "string",
+        "type": "str",
         "default": "gcj02",
         "required": false,
         "help": "目标坐标系：wgs84 / gcj02 / bd09"
@@ -35249,7 +35249,7 @@
     "args": [
       {
         "name": "location",
-        "type": "string",
+        "type": "str",
         "required": true,
         "positional": true,
         "help": "坐标，纬度在前：\"lat,lng\"，如 22.522807,113.935338"
@@ -35287,14 +35287,14 @@
     "args": [
       {
         "name": "keyword",
-        "type": "string",
+        "type": "str",
         "required": true,
         "positional": true,
         "help": "关键词，如「腾讯滨海大厦」"
       },
       {
         "name": "region",
-        "type": "string",
+        "type": "str",
         "default": "",
         "required": false,
         "help": "城市名限定范围（如 深圳市）；省略则在全国范围用输入提示接口检索"

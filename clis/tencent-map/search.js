@@ -10,7 +10,7 @@
 // the two rank differently and an agent comparing runs deserves to know.
 import { ArgumentError } from '@jackwener/opencli/errors';
 import { cli, Strategy } from '@jackwener/opencli/registry';
-import { APPTAG, TMAP_MAX_PAGES, TMAP_PAGE_SIZE, emptyResult, normalizeLimit, requireString, tmapRequest } from './utils.js';
+import { APPTAG, TMAP_MAX_PAGES, TMAP_PAGE_SIZE, emptyResult, normalizeLimit, numberOrNull, requireString, tmapRequest } from './utils.js';
 
 const DEFAULT_LIMIT = 10;
 const MAX_LIMIT = 60;
@@ -26,15 +26,16 @@ const COLUMNS = [
 function readSearchItem(item, rank) {
     const info = item?.ad_info && typeof item.ad_info === 'object' ? item.ad_info : {};
     const point = item?.location && typeof item.location === 'object' ? item.location : {};
+    const rawId = item?.id != null ? String(item.id).trim() : '';
     return {
         rank,
         title: typeof item?.title === 'string' ? item.title : null,
         address: typeof item?.address === 'string' ? item.address : null,
-        lat: Number.isFinite(Number(point.lat)) ? Number(point.lat) : null,
-        lng: Number.isFinite(Number(point.lng)) ? Number(point.lng) : null,
+        lat: numberOrNull(point.lat),
+        lng: numberOrNull(point.lng),
         category: typeof item?.category === 'string' ? item.category : null,
         tel: typeof item?.tel === 'string' && item.tel ? item.tel : null,
-        poi_id: item?.id != null ? String(item.id) : null,
+        poi_id: rawId || null,
         adcode: info.adcode != null ? String(info.adcode) : null,
         province: typeof info.province === 'string' ? info.province : null,
         city: typeof info.city === 'string' ? info.city : null,
@@ -45,15 +46,16 @@ function readSearchItem(item, rank) {
 
 function readSuggestionItem(item, rank) {
     const point = item?.location && typeof item.location === 'object' ? item.location : {};
+    const rawId = item?.id != null ? String(item.id).trim() : '';
     return {
         rank,
         title: typeof item?.title === 'string' ? item.title : null,
         address: typeof item?.address === 'string' ? item.address : null,
-        lat: Number.isFinite(Number(point.lat)) ? Number(point.lat) : null,
-        lng: Number.isFinite(Number(point.lng)) ? Number(point.lng) : null,
+        lat: numberOrNull(point.lat),
+        lng: numberOrNull(point.lng),
         category: typeof item?.category === 'string' ? item.category : null,
         tel: null,
-        poi_id: item?.id != null ? String(item.id) : null,
+        poi_id: rawId || null,
         adcode: item?.adcode != null ? String(item.adcode) : null,
         province: typeof item?.province === 'string' ? item.province : null,
         city: typeof item?.city === 'string' ? item.city : null,
@@ -71,8 +73,8 @@ cli({
     strategy: Strategy.PUBLIC,
     browser: false,
     args: [
-        { name: 'keyword', type: 'string', required: true, positional: true, help: '关键词，如「腾讯滨海大厦」' },
-        { name: 'region', type: 'string', default: '', help: '城市名限定范围（如 深圳市）；省略则在全国范围用输入提示接口检索' },
+        { name: 'keyword', type: 'str', required: true, positional: true, help: '关键词，如「腾讯滨海大厦」' },
+        { name: 'region', type: 'str', default: '', help: '城市名限定范围（如 深圳市）；省略则在全国范围用输入提示接口检索' },
         { name: 'limit', type: 'int', default: DEFAULT_LIMIT, help: `返回条数 (max ${MAX_LIMIT})` },
     ],
     columns: COLUMNS,
@@ -94,6 +96,7 @@ cli({
         const readItem = isRegional ? readSearchItem : readSuggestionItem;
 
         const rows = [];
+        const seenPoiIds = new Set();
         for (let pageIndex = 1; pageIndex <= TMAP_MAX_PAGES && rows.length < limit; pageIndex++) {
             const body = await tmapRequest(path, {
                 keyword,
@@ -105,11 +108,18 @@ cli({
 
             const items = Array.isArray(body.data) ? body.data : [];
             if (items.length === 0) break;
+            let added = 0;
             for (const item of items) {
                 if (rows.length >= limit) break;
-                rows.push(readItem(item, rows.length + 1));
+                const row = readItem(item, rows.length + 1);
+                if (row.poi_id !== null) {
+                    if (seenPoiIds.has(row.poi_id)) continue;
+                    seenPoiIds.add(row.poi_id);
+                }
+                rows.push(row);
+                added++;
             }
-            if (items.length < pageSize) break;
+            if (added === 0 || items.length < pageSize) break;
         }
 
         if (rows.length === 0) {
