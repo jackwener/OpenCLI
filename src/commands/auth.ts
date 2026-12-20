@@ -243,24 +243,47 @@ function declaredSessionCookies(cmd: CliCommand): Set<string> | null {
   return valid.length > 0 ? new Set(valid) : null;
 }
 
-/** Latest expiry (epoch seconds) among the named cookies; null when none of them has one. */
-async function sessionCookieExpiry(page: IPage, url: string, names: Set<string>): Promise<number | null> {
-  let cookies: BrowserCookie[];
+/** Latest positive expiry (epoch seconds) per named session cookie. */
+async function sessionCookieExpiry(page: IPage, url: string, names: Set<string>): Promise<Map<string, number>> {
+  let cookies: unknown;
   try {
     cookies = await page.getCookies({ url });
   } catch {
     // Expiry is a diagnostic. Not being able to read it must not turn a
     // successful touch into an error; the row stays `touched` without fields.
-    return null;
+    return new Map();
   }
-  let latest: number | null = null;
-  for (const cookie of cookies) {
-    if (!names.has(cookie.name)) continue;
+  if (!Array.isArray(cookies)) return new Map();
+  const expiries = new Map<string, number>();
+  for (const cookie of cookies as BrowserCookie[]) {
+    if (!cookie || typeof cookie !== 'object' || !names.has(cookie.name)) continue;
     const expiry = cookie.expirationDate;
-    if (typeof expiry !== 'number' || !Number.isFinite(expiry)) continue;
+    // CDP reports -1 for session-only cookies; ignore non-positive or unrepresentable values.
+    if (typeof expiry !== 'number' || !Number.isFinite(expiry) || expiry <= 0) continue;
+    if (Number.isNaN(new Date(expiry * 1000).getTime())) continue;
+    const current = expiries.get(cookie.name);
+    if (current === undefined || expiry > current) expiries.set(cookie.name, expiry);
+  }
+  return expiries;
+}
+
+function latestExpiry(expiries: ReadonlyMap<string, number>): number | null {
+  let latest: number | null = null;
+  for (const expiry of expiries.values()) {
     if (latest === null || expiry > latest) latest = expiry;
   }
   return latest;
+}
+
+function hasExtendedCookieExpiry(
+  before: ReadonlyMap<string, number>,
+  after: ReadonlyMap<string, number>,
+): boolean {
+  for (const [name, afterExpiry] of after) {
+    const beforeExpiry = before.get(name);
+    if (beforeExpiry !== undefined && afterExpiry > beforeExpiry) return true;
+  }
+  return false;
 }
 
 function expiryIso(epochSeconds: number | null): string | undefined {
@@ -276,13 +299,16 @@ function expiryIso(epochSeconds: number | null): string | undefined {
  */
 function withSessionCookieExpiry(refreshFunc: BrowserCommandFunc, url: string, names: Set<string>): BrowserCommandFunc {
   return async (page, kwargs, debug) => {
-    const before = expiryIso(await sessionCookieExpiry(page, url, names));
+    const beforeExpiries = await sessionCookieExpiry(page, url, names);
     const result = await refreshFunc(page, kwargs, debug);
-    const after = expiryIso(await sessionCookieExpiry(page, url, names));
+    const afterExpiries = await sessionCookieExpiry(page, url, names);
+    const before = expiryIso(latestExpiry(beforeExpiries));
+    const after = expiryIso(latestExpiry(afterExpiries));
     if (before === undefined && after === undefined) return result;
     const base = result && typeof result === 'object' && !Array.isArray(result) ? result as Record<string, unknown> : {};
     return {
       ...base,
+      cookie_expiry_extended: hasExtendedCookieExpiry(beforeExpiries, afterExpiries),
       ...(before !== undefined ? { cookie_expiry_before: before } : {}),
       ...(after !== undefined ? { cookie_expiry_after: after } : {}),
     };
@@ -337,6 +363,9 @@ function normalizeRefreshStatus(result: unknown, expiry: CookieExpiryFields): 'r
   if (result && typeof result === 'object' && !Array.isArray(result)) {
     const row = result as Record<string, unknown>;
     if (row.status === 'refreshed' || row.refreshed === true) return 'refreshed';
+    if (typeof row.cookie_expiry_extended === 'boolean') {
+      return row.cookie_expiry_extended ? 'refreshed' : 'touched';
+    }
   }
   // A later session expiry after the touch is visible evidence of a refresh.
   // Unknown or unchanged expiry stays the best-effort `touched`.

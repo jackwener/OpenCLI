@@ -318,9 +318,9 @@ describe('auth refresh cookie expiry diagnostics', () => {
   const BEFORE = Date.parse('2026-06-10T00:00:00.000Z') / 1000;
   const AFTER = Date.parse('2026-06-20T00:00:00.000Z') / 1000;
 
-  function sessionCookie(expirationDate?: number) {
+  function sessionCookie(expirationDate?: number, name = 'sid') {
     return {
-      name: 'sid',
+      name,
       value: 'secret-session-value',
       domain: '.alpha.example.com',
       path: '/',
@@ -334,7 +334,7 @@ describe('auth refresh cookie expiry diagnostics', () => {
   }
 
   // Each getCookies call returns the next snapshot: before the touch, then after it.
-  function runWithCookieSnapshots(...snapshots: Array<unknown[] | Error>) {
+  function runWithCookieSnapshots(...snapshots: Array<unknown | Error>) {
     const getCookies = vi.fn();
     for (const snapshot of snapshots) {
       if (snapshot instanceof Error) getCookies.mockRejectedValueOnce(snapshot);
@@ -458,6 +458,81 @@ describe('auth refresh cookie expiry diagnostics', () => {
     expect(rows[0]?.status).toBe('not_logged_in');
     expect(rows[0]?.last_touched_at).toBe('');
     expect(rows[0]).not.toHaveProperty('cookie_expiry_after');
+  });
+
+  it('ignores non-positive cookie expiries such as CDP -1 session cookies', async () => {
+    registerWithSessionCookies('alpha', ['sid']);
+    runWithCookieSnapshots([sessionCookie(-1)], [sessionCookie(-1)]);
+
+    const sessionOnly = await collectAuthRefresh({ sites: 'alpha', statePath: await tempStatePath(), now });
+
+    expect(sessionOnly[0]?.status).toBe('touched');
+    expect(sessionOnly[0]).not.toHaveProperty('cookie_expiry_before');
+    expect(sessionOnly[0]).not.toHaveProperty('cookie_expiry_after');
+
+    runWithCookieSnapshots([sessionCookie(-1)], [sessionCookie(AFTER)]);
+
+    const becamePersistent = await collectAuthRefresh({ sites: 'alpha', statePath: await tempStatePath(), now });
+
+    expect(becamePersistent[0]?.status).toBe('touched');
+    expect(becamePersistent[0]).not.toHaveProperty('cookie_expiry_before');
+    expect(becamePersistent[0]?.cookie_expiry_after).toBe('2026-06-20T00:00:00.000Z');
+
+    runWithCookieSnapshots([sessionCookie(0)], [sessionCookie(0)]);
+
+    const zeroExpiry = await collectAuthRefresh({ sites: 'alpha', statePath: await tempStatePath(), now });
+
+    expect(zeroExpiry[0]?.status).toBe('touched');
+    expect(zeroExpiry[0]).not.toHaveProperty('cookie_expiry_before');
+    expect(zeroExpiry[0]).not.toHaveProperty('cookie_expiry_after');
+  });
+
+  it('keeps touched without throwing when getCookies returns a non-array', async () => {
+    registerWithSessionCookies('alpha', ['sid']);
+    runWithCookieSnapshots(null, { cookies: [sessionCookie(AFTER)] });
+
+    const rows = await collectAuthRefresh({ sites: 'alpha', statePath: await tempStatePath(), now });
+
+    expect(rows[0]).toEqual({
+      site: 'alpha',
+      status: 'touched',
+      last_touched_at: now.toISOString(),
+      next_refresh_at: '2026-06-07T12:00:00.000Z',
+      error: '',
+    });
+  });
+
+  it('reports refreshed when any declared session cookie extends its expiry despite a later unchanged cookie', async () => {
+    const LATER = Date.parse('2026-12-31T00:00:00.000Z') / 1000;
+    registerWithSessionCookies('alpha', ['sid', 'long_lived']);
+    runWithCookieSnapshots(
+      [sessionCookie(BEFORE, 'sid'), sessionCookie(LATER, 'long_lived')],
+      [sessionCookie(AFTER, 'sid'), sessionCookie(LATER, 'long_lived')],
+    );
+
+    const rows = await collectAuthRefresh({ sites: 'alpha', statePath: await tempStatePath(), now });
+
+    expect(rows[0]).toMatchObject({
+      status: 'refreshed',
+      cookie_expiry_before: '2026-12-31T00:00:00.000Z',
+      cookie_expiry_after: '2026-12-31T00:00:00.000Z',
+    });
+  });
+
+  it('keeps touched when different declared session cookies appear before and after without any cookie extending', async () => {
+    registerWithSessionCookies('alpha', ['sid', 'long_lived']);
+    runWithCookieSnapshots(
+      [sessionCookie(BEFORE, 'sid')],
+      [sessionCookie(AFTER, 'long_lived')],
+    );
+
+    const rows = await collectAuthRefresh({ sites: 'alpha', statePath: await tempStatePath(), now });
+
+    expect(rows[0]).toMatchObject({
+      status: 'touched',
+      cookie_expiry_before: '2026-06-10T00:00:00.000Z',
+      cookie_expiry_after: '2026-06-20T00:00:00.000Z',
+    });
   });
 });
 
