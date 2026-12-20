@@ -593,14 +593,6 @@
   },
   {
     "rule": "silent-clamp",
-    "command": "weibo/hot",
-    "file": "clis/weibo/hot.js",
-    "line": 18,
-    "text": "const count = Math.min(kwargs.limit || 30, 50);",
-    "occurrence": 0
-  },
-  {
-    "rule": "silent-clamp",
     "command": "weibo/search",
     "file": "clis/weibo/search.js",
     "line": 21,
