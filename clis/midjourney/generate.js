@@ -206,12 +206,10 @@ cli({
     if (remainingForSubmission < 1) throw new TimeoutError('Midjourney job submission', timeout);
     const submitTimeout = Math.min(remainingForSubmission, 75);
     let jobIds = [];
-    let submitCaptures = [];
     if (captureReady && typeof page.waitForCapture === 'function') {
       try {
         await page.waitForCapture(Math.min(submitTimeout, 20));
-        submitCaptures = await page.getInterceptedRequests();
-        jobIds = submittedJobIdsFromCaptures(submitCaptures, plan.repeat, baselineIds);
+        jobIds = submittedJobIdsFromCaptures(await page.getInterceptedRequests(), plan.repeat, baselineIds);
       } catch (error) {
         if (error instanceof CommandExecutionError) throw error;
       }

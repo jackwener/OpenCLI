@@ -4,7 +4,9 @@ import path from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import {
   cancelMidjourneyJob,
+  clearImagePrompts,
   clickVisibleControl,
+  closeImagePanel,
   creditsToFastMinutes,
   downloadOriginals,
   downloadRawVideo,
@@ -689,16 +691,17 @@ it('a failed second drop fails verification: one leftover thumbnail is not two',
 });
 
 it('a late-rendering drop verifies after bounded retries, extra thumbnails do not', async () => {
-  panelPage([attachCell(), styleCell(), imageCell({ thumb: 'bg' })]); // installs getComputedStyle
+  panelPage([attachCell(), styleCell(), imageCell()]); // installs getComputedStyle
   const emptyDoc = globalThis.document;
-  panelPage([attachCell(), styleCell(), imageCell()]);
-  const emptyAgain = globalThis.document;
+  panelPage([attachCell(), styleCell(), slotCell('Image Prompts', 'Select\nimages\nbelow')]);
+  const emptyWithHint = globalThis.document;
   panelPage([attachCell(), styleCell(), imageCell({ thumb: 'bg' })]);
   const filledDoc = globalThis.document;
-  const docs = [emptyDoc, emptyAgain, filledDoc];
+  const docs = [emptyDoc, emptyWithHint, filledDoc];
   let phase = 0;
+  const wait = vi.fn(async () => {});
   const latePage = {
-    wait: async () => {},
+    wait,
     evaluate: async (fn, ...args) => {
       globalThis.document = docs[Math.min(phase, docs.length - 1)];
       phase += 1;
@@ -706,11 +709,65 @@ it('a late-rendering drop verifies after bounded retries, extra thumbnails do no
     },
   };
   await verifyDropSettled(latePage, SLOT_HEADINGS.image, { requireThumbnail: true, expectedCount: 1, sourceUrl: THUMB_A });
+  expect(phase).toBe(3);
+  expect(wait).toHaveBeenCalledTimes(2);
   // More thumbnails than expected is bad state, not rendering lag: no retry.
   const extra = panelPage([attachCell(), styleCell({ thumb: 'bg', urls: [THUMB_A, THUMB_B] }), imageCell()]);
-  await expect(verifyDropSettled({ wait: async () => {}, evaluate: extra.evaluate }, SLOT_HEADINGS.style, {
+  const noRetryWait = vi.fn(async () => {});
+  await expect(verifyDropSettled({ wait: noRetryWait, evaluate: extra.evaluate }, SLOT_HEADINGS.style, {
     requireThumbnail: true, expectedCount: 1, sourceUrl: THUMB_A,
   })).rejects.toThrow(/the slot shows 2/);
+  expect(noRetryWait).not.toHaveBeenCalled();
+});
+
+it('empty-state "Select images below" hint reports 0 thumbnails instead of slot not found', async () => {
+  const emptyHintPage = panelPage([
+    slotCell('Attach to prompt', 'Select images below'),
+    slotCell('Style reference', 'Select\nimages\nbelow'),
+    slotCell('Image Prompts', 'Select\nimage\nbelow'),
+  ]);
+  // verifyPromptAttachments treats an empty-hint Attach to prompt section as empty (0 pins), not unreadable.
+  await verifyPromptAttachments(emptyHintPage, [THUMB_A]);
+  // verifyReferenceTarget reports "the slot shows 0" rather than "the slot was not found".
+  await expect(verifyReferenceTarget(emptyHintPage, SLOT_HEADINGS.style, {
+    expectedCount: 1,
+    sourceUrl: THUMB_A,
+  })).rejects.toThrow(/expected 1 thumbnail\(s\), the slot shows 0/);
+  // End Frame still fails closed when showing its empty-state hint, and passes once filled.
+  const emptyEndFrame = panelPage([slotCell('End Frame', 'Select image below')]);
+  await expect(verifyReferenceTarget(emptyEndFrame, SLOT_HEADINGS.end, { requireThumbnail: false }))
+    .rejects.toThrow(/not verified/);
+  const filledEndFrame = panelPage([slotCell('End Frame', 'Loaded')]);
+  await verifyReferenceTarget(filledEndFrame, SLOT_HEADINGS.end, { requireThumbnail: false });
+});
+
+it('clearImagePrompts and closeImagePanel match controls and headings case-insensitively', async () => {
+  const input = node('input', { attrs: { type: 'file', accept: 'image/*' } });
+  const clearBtn = node('button', { attrs: { title: 'clear image prompts' } });
+  const addBtn = node('button', { attrs: { 'aria-label': 'add images' } });
+  const heading = node('div', { text: 'image prompts' });
+  const root = node('div', { kids: [node('div', { kids: [input, heading] }), clearBtn, addBtn] });
+  globalThis.document = {
+    querySelectorAll: (selector) => {
+      if (selector === '[data-opencli-image-input]') return [];
+      if (selector === 'input[type="file"][accept*="image"]') return [input];
+      return root.querySelectorAll(selector);
+    },
+    querySelector: () => null,
+  };
+  globalThis.getComputedStyle = () => ({ display: 'block', backgroundImage: 'none' });
+  input.setAttribute = (name, val) => { input.attrs[name] = val; };
+  input.removeAttribute = (name) => { delete input.attrs[name]; };
+  const clicks = [];
+  const page = {
+    evaluate: async (fn, ...args) => fn(...args),
+    nativeClick: async (x, y) => { clicks.push([x, y]); },
+    wait: async () => {},
+  };
+  await clearImagePrompts(page);
+  expect(clicks).toHaveLength(1);
+  await closeImagePanel(page);
+  expect(clicks).toHaveLength(2);
 });
 
 it('a slot holding more than the dropped references fails closed', async () => {

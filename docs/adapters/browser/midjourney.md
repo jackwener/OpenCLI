@@ -93,7 +93,7 @@ Local reference files go through the reference panel, matched by heading (`Image
 
 - The slot must show exactly one new thumbnail per dropped file — the dropped image among them (size variants like `..._384_N.png` match). A drop that silently misses leaves the previous thumbnail behind and fails the command.
 - Uploading also pins the file under the panel's `Attach to prompt` heading. Before the paid submit, every pinned image must be one this command uploaded; stale pinned images stop the submission.
-- When the Browser Bridge supports response capture, the captured submit request is cross-checked: it must mention every uploaded reference. A mismatch is reported together with the submitted job ids.
+- After submission, recent history is checked for the submitted jobs' `full_command` and must contain at least one `https://s.mj.run/` reference link per uploaded image (plus any remote `s.mj.run` links in the prompt). A shortfall is reported together with the submitted job ids (best-effort if history is unavailable or lags).
 
 Known limits, observed on the web panel on 2026-09-30 with V8.2 selected:
 

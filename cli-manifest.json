@@ -24359,7 +24359,7 @@
     "sourceFile": "midjourney/action.js",
     "navigateBefore": "https://www.midjourney.com/imagine",
     "siteSession": "persistent",
-    "defaultWindowMode": "background"
+    "defaultWindowMode": "foreground"
   },
   {
     "site": "midjourney",

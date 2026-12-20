@@ -1009,25 +1009,38 @@ export async function openImagePanel(page) {
 export async function clearImagePrompts(page) {
   await openImagePanel(page);
   const clearVisible = unwrapEvaluateResult(await page.evaluate(() => {
-    const button = document.querySelector('button[title="Clear Image Prompts"]');
-    if (!button) return false;
-    const rect = button.getBoundingClientRect();
-    return rect.width > 0 && rect.height > 0;
+    const norm = (value) => String(value || '').trim().replace(/\s+/g, ' ').toLowerCase();
+    const isVisible = (node) => {
+      const rect = node.getBoundingClientRect();
+      return rect.width > 0 && rect.height > 0 && getComputedStyle(node).display !== 'none';
+    };
+    return [...document.querySelectorAll('button')].some((button) => (
+      isVisible(button)
+      && !button.disabled
+      && [button.textContent, button.title, button.getAttribute('aria-label')]
+        .some((value) => norm(value) === 'clear image prompts')
+    ));
   }));
   if (clearVisible) await clickVisibleControl(page, 'Clear Image Prompts');
 }
 
 export async function closeImagePanel(page) {
-  const visible = Boolean(unwrapEvaluateResult(await page.evaluate(() => {
+  const visible = Boolean(unwrapEvaluateResult(await page.evaluate((panelHeadings) => {
+    const norm = (value) => String(value || '').trim().replace(/\s+/g, ' ').toLowerCase();
     const isVisible = (node) => {
       const rect = node.getBoundingClientRect();
       return rect.width > 0 && rect.height > 0 && getComputedStyle(node).display !== 'none';
     };
-    const clear = document.querySelector('button[title="Clear Image Prompts"]');
+    const wantedHeadings = panelHeadings.map(norm);
+    const clear = [...document.querySelectorAll('button')].find((button) => (
+      isVisible(button)
+      && [button.textContent, button.title, button.getAttribute('aria-label')]
+        .some((value) => norm(value) === 'clear image prompts')
+    ));
     const slot = [...document.querySelectorAll('div,span')]
-      .find((node) => node.children.length === 0 && node.textContent?.trim() === 'Image Prompts' && isVisible(node));
-    return Boolean((clear && isVisible(clear)) || slot);
-  })));
+      .find((node) => node.children.length === 0 && wantedHeadings.includes(norm(node.textContent)) && isVisible(node));
+    return Boolean(clear || slot);
+  }, ALL_PANEL_HEADINGS)));
   if (!visible) return;
   await clickVisibleControl(page, 'Add Images');
   await page.wait(0.25);
@@ -1144,10 +1157,11 @@ function refUrlBase(url) {
   return String(url).split(/[?#]/, 1)[0].replace(/_\d+_N(?=\.[a-z]+$)/i, '').toLowerCase();
 }
 
-// Reads the thumbnail URLs shown in one reference-panel slot. Returns null
-// when the heading is absent, an empty array when the slot holds no thumbnail.
-async function readSlotThumbnails(page, slotHeadings) {
-  const urls = unwrapEvaluateResult(await page.evaluate((headings, allHeadings) => {
+// Reads one reference-panel slot. Returns null when the heading is absent,
+// `{ urls: [], empty: true }` when the slot shows its empty-state hint, or
+// `{ urls, empty: false }` with the visible thumbnail URLs.
+async function readSlotState(page, slotHeadings) {
+  const state = unwrapEvaluateResult(await page.evaluate((headings, allHeadings) => {
     const wanted = headings.map((heading) => heading.toLowerCase());
     const labelNode = [...document.querySelectorAll('div,span')]
       .find((node) => node.children.length === 0 && wanted.includes(node.textContent?.trim().toLowerCase()));
@@ -1164,8 +1178,9 @@ async function readSlotThumbnails(page, slotHeadings) {
       if (peerLabels.some((peer) => text.includes(peer))) break;
       // The current panel wraps the hint across lines ("Select\nimages\nbelow").
       const empty = [...target.querySelectorAll('div')]
-        .some((node) => /^select images? below$/i.test((node.textContent || '').replace(/\s+/g, ' ').trim()));
-      if (!empty && target.querySelector('button,img')) {
+        .some((node) => visible(node) && /^select images? below$/i.test((node.textContent || '').replace(/\s+/g, ' ').trim()));
+      if (empty) return { urls: [], empty: true };
+      if (target.querySelector('button,img')) {
         // A filled slot shows each reference as a thumbnail: an <img> in older
         // layouts, a CSS background image in the current one.
         const urls = [];
@@ -1175,19 +1190,30 @@ async function readSlotThumbnails(page, slotHeadings) {
           const background = /url\(["']?([^"')]+)["']?\)/.exec(getComputedStyle(element).backgroundImage || '');
           if (background && !urls.includes(background[1])) urls.push(background[1]);
         }
-        return urls;
+        return { urls, empty: false };
       }
     }
     return null;
   }, slotHeadings, ALL_PANEL_HEADINGS));
-  return Array.isArray(urls) ? urls : null;
+  return state && Array.isArray(state.urls) ? state : null;
+}
+
+// Reads the thumbnail URLs shown in one reference-panel slot. Returns null
+// when the heading is absent, an empty array when the slot holds no thumbnail.
+async function readSlotThumbnails(page, slotHeadings) {
+  const state = await readSlotState(page, slotHeadings);
+  return state ? state.urls : null;
 }
 
 export async function verifyReferenceTarget(page, slotHeadings, { requireThumbnail = true, expectedCount = null, sourceUrl = null } = {}) {
   const slotLabel = slotHeadings[0];
-  const urls = await readSlotThumbnails(page, slotHeadings);
-  if (urls === null) throw new CommandExecutionError(`Midjourney ${slotLabel} reference assignment was not verified: the slot was not found`);
-  if (!requireThumbnail) return;
+  const state = await readSlotState(page, slotHeadings);
+  if (state === null) throw new CommandExecutionError(`Midjourney ${slotLabel} reference assignment was not verified: the slot was not found`);
+  if (!requireThumbnail) {
+    if (state.empty) throw new CommandExecutionError(`Midjourney ${slotLabel} reference assignment was not verified: the slot is still empty`);
+    return;
+  }
+  const { urls } = state;
   if (expectedCount != null && urls.length !== expectedCount) {
     throw new CommandExecutionError(
       `Midjourney ${slotLabel} reference assignment was not verified: expected ${expectedCount} thumbnail(s), the slot shows ${urls.length}`,
