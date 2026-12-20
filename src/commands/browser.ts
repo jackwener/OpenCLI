@@ -4,6 +4,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { getOpenCliCacheDir } from '../config-paths.js';
 import { runResolve } from '../browser/base-page.js';
+import { withBrowserCommand } from '../browser/command-scope.js';
 import { DEFAULT_BROWSER_CONNECT_TIMEOUT } from '../browser/config.js';
 import { bindTab, BrowserCommandError, sendCommand, setDaemonCommandTimeoutSeconds, type DaemonLocatorSpec, type PageMeta } from '../browser/daemon-client.js';
 import { fetchDaemonStatus, type DaemonSessionActivity } from '../browser/daemon-transport.js';
@@ -636,7 +637,7 @@ export function registerBrowserCommands(program: Command): Command {
               EXIT_CODES.CONFIG_ERROR,
             ));
           }
-          return action(...args);
+          return withBrowserCommand(() => action(...args));
         });
       } catch (error) {
         context.error = error;
@@ -3675,17 +3676,18 @@ export function registerBrowserCommands(program: Command): Command {
         reject(err);
       };
 
-      // In Vitest worker threads, `process.stdin.isTTY` is undefined even when
-      // no input was piped and stdin never emits 'end'. Guard implicit stdin
-      // probing under VITEST so missing-code tests fail fast instead of hanging.
-      if (!explicitDash && process.env.VITEST && stdin.readableLength === 0) {
+      // When no explicit "-" was passed and `stdin.isTTY` is falsy (e.g. a parent
+      // process spawned with an unclosed default `stdio: 'pipe'`), avoid hanging
+      // forever when no bytes are buffered and none arrive within a short first-byte
+      // window. Explicit `browser run-code -` waits indefinitely for EOF.
+      if (!explicitDash && stdin.readableLength === 0) {
         idleTimer = setTimeout(() => {
           if (!receivedAny) {
             cleanup();
             stdin.pause?.();
             resolve(null);
           }
-        }, 25);
+        }, 50);
         idleTimer.unref?.();
       }
 

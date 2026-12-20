@@ -3,11 +3,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { Readable } from 'node:stream';
+import { PassThrough, Readable } from 'node:stream';
 import { pathToFileURL } from 'node:url';
 import { JSDOM } from 'jsdom';
 import yaml from 'js-yaml';
 import { BasePage } from './browser/base-page.js';
+import { assertBrowserDispatch, browserCommandScope } from './browser/command-scope.js';
 import { buildEvaluateExpression } from './browser/utils.js';
 import { cli, getRegistry, Strategy } from './registry.js';
 import { BrowserCommandError } from './browser/daemon-client.js';
@@ -4111,6 +4112,98 @@ describe('Playwright-aligned browser CLI commands (Wave 2B)', () => {
         error: { code: 'file_not_found', hint: expect.any(String), exitCode: 2 },
       });
       expect(process.exitCode).toBe(2);
+    });
+
+    it('fails fast on an unclosed empty non-TTY stdin pipe without VITEST env, while explicit "-" waits for delayed chunks until EOF', async () => {
+      const page = new JsdomCliTestPage('<html><head><title>Pipe Test</title></head><body></body></html>');
+      openDoms.push(page.dom);
+      browserState.page = page;
+
+      const origStdin = process.stdin;
+      vi.stubEnv('VITEST', '');
+      const unclosedEmptyPipe = new PassThrough();
+      const delayedDashPipe = new PassThrough();
+      try {
+        Object.defineProperty(process, 'stdin', {
+          value: unclosedEmptyPipe,
+          configurable: true,
+        });
+        await createProgram('', '').parseAsync([
+          'node', 'opencli', 'browser', '--session', 'test', 'run-code',
+        ]);
+        expect(lastEnvelope()).toMatchObject({ ok: false, error: { code: 'usage_error', exitCode: 2 } });
+        expect(process.exitCode).toBe(2);
+
+        process.exitCode = undefined;
+        consoleLogSpy.mockClear();
+        Object.defineProperty(process, 'stdin', {
+          value: delayedDashPipe,
+          configurable: true,
+        });
+        setTimeout(() => {
+          delayedDashPipe.write('return (await page.title())');
+          setTimeout(() => {
+            delayedDashPipe.end(' + " (delayed)";');
+          }, 20);
+        }, 80);
+
+        await createProgram('', '').parseAsync([
+          'node', 'opencli', 'browser', '--session', 'test', 'run-code', '-',
+        ]);
+        expect(process.exitCode).toBeUndefined();
+        expect(lastData().result).toBe('Pipe Test (delayed)');
+      } finally {
+        unclosedEmptyPipe.destroy();
+        delayedDashPipe.destroy();
+        Object.defineProperty(process, 'stdin', { value: origStdin, configurable: true });
+      }
+    });
+
+    it('isolates browserLifecycle in withBrowserCommand so late dispatches after run-code --timeout hit command_expired', async () => {
+      const dispatchedInputs: string[] = [];
+      let expiredErrorCode: string | null = null;
+      let notifyLateAttempt!: () => void;
+      const lateAttempted = new Promise<void>((resolve) => {
+        notifyLateAttempt = resolve;
+      });
+
+      const page = new JsdomCliTestPage('<html><head><title>Scope</title></head><body></body></html>');
+      openDoms.push(page.dom);
+      const origEvaluate = page.evaluate.bind(page);
+      page.evaluate = (async (input: any, ...args: any[]) => {
+        try {
+          assertBrowserDispatch();
+        } catch (err) {
+          expiredErrorCode = (err as { code?: string })?.code ?? null;
+          notifyLateAttempt();
+          throw err;
+        }
+        dispatchedInputs.push(String(input));
+        return await origEvaluate(input, ...args);
+      }) as typeof page.evaluate;
+      browserState.page = page;
+
+      await createProgram('', '').parseAsync([
+        'node', 'opencli', 'browser', '--session', 'test', 'run-code',
+        `async (page) => {
+          await new Promise((r) => setTimeout(r, 75));
+          await page.evaluate('"late-dispatch"');
+        }`,
+        '--timeout', '25ms',
+      ]);
+
+      // Outer standalone scope was never polluted and CLI returned TEMPFAIL (75)
+      const countAtTimeout = dispatchedInputs.length;
+      expect(browserCommandScope().timeout).toBeNull();
+      expect(browserCommandScope().expired).toBe(false);
+      expect(lastEnvelope()).toMatchObject({ ok: false, error: { exitCode: 75 } });
+      expect(process.exitCode).toBe(75);
+
+      // Late dispatch inside the timed-out snippet hits assertBrowserDispatch() -> command_expired
+      await lateAttempted;
+      expect(expiredErrorCode).toBe('command_expired');
+      expect(dispatchedInputs).toHaveLength(countAtTimeout);
+      expect(dispatchedInputs).not.toContain('"late-dispatch"');
     });
   });
 
