@@ -346,7 +346,7 @@ function canStepsUseExtensionInteract(page: IPage, steps: readonly LocatorStep[]
     ) {
       return false;
     }
-    if (s.caseSensitive === true && !s.exact) {
+    if ((s.caseSensitive === true && !s.exact) || (s.caseSensitive === false && s.exact === true)) {
       return false;
     }
     if (s.testid && s.exact === false) {
@@ -374,6 +374,14 @@ function canStepsUseExtensionInteract(page: IPage, steps: readonly LocatorStep[]
     }
   }
   return true;
+}
+
+function unconfirmedLocatorAction(verb: string): CliError {
+  return new CliError(
+    'command_result_unknown',
+    `The browser did not confirm the locator ${verb}.`,
+    'Inspect the page before retrying.',
+  );
 }
 
 function normalizeBridgeError(err: unknown): unknown {
@@ -407,8 +415,11 @@ const LOCATOR_STEP_RUNNER_JS = `
   ${REF_FRAME_OFFSET_JS}
   ${LOCATOR_ENGINE_JS}
 
-  function makeRefResolver(identity) {
+  function makeRefResolver(identity, axResolvedRefId) {
     return function resolveRefById(id) {
+      if (axResolvedRefId && String(id) === String(axResolvedRefId) && window.__resolved && window.__resolved.isConnected !== false) {
+        return window.__resolved;
+      }
       const fp = identity[id];
       const el = liveElement(fp);
       if (el && (!fp || classifyMatch(fp, fingerprintOf(el)) !== 'mismatch')) return el;
@@ -782,6 +793,7 @@ function buildLocatorInstantQueryJs(
   steps: readonly LocatorStep[],
   frameSelectorChains: ReadonlyArray<readonly LocatorStep[]>,
   mode: 'count' | 'allTextContents' | 'allInnerTexts' | 'isVisible',
+  axResolvedRefId?: string,
 ): string {
   const isCssLike = isCssOnlySteps(steps);
   return `
@@ -790,12 +802,13 @@ function buildLocatorInstantQueryJs(
       const FRAME_CHAINS = ${JSON.stringify(frameSelectorChains)};
       const MODE = ${JSON.stringify(mode)};
       const IS_CSS_LIKE = ${JSON.stringify(isCssLike)};
+      const AX_RESOLVED_REF_ID = ${JSON.stringify(axResolvedRefId ?? null)};
 
       ${LOCATOR_STEP_RUNNER_JS}
 
       const identity = (window.__opencli_ref_identity = window.__opencli_ref_identity || {});
       const refs = liveRefs(identity);
-      const resolveRefFn = makeRefResolver(identity);
+      const resolveRefFn = makeRefResolver(identity, AX_RESOLVED_REF_ID);
 
       let rootScope = document;
       if (FRAME_CHAINS.length > 0) {
@@ -1263,6 +1276,7 @@ export class Locator {
       const step = this.steps[0];
       if (
         step.ref
+        && (step.nth === undefined || step.nth === null || step.nth === 0 || step.nth === -1)
         && !step.css
         && !step.role
         && !step.hasText
@@ -1543,7 +1557,23 @@ export class Locator {
     const timeoutMs = normalizeTimeoutMs(opts?.timeout);
     if (!opts?.force) {
       const ext = await this._tryExtensionInteract('dblclick', { timeoutMs });
-      if (ext.handled) return;
+      if (ext.handled) {
+        const data = ext.data as {
+          clicked?: unknown;
+          matches_n?: unknown;
+          match_level?: unknown;
+          click_method?: unknown;
+        } | null;
+        if (
+          data?.clicked !== true
+          || data.matches_n !== 1
+          || (data.match_level !== 'exact' && data.match_level !== 'stable' && data.match_level !== 'reidentified')
+          || (data.click_method !== 'cdp' && data.click_method !== 'js')
+        ) {
+          throw unconfirmedLocatorAction('double-click');
+        }
+        return;
+      }
     }
 
     const resolved = await this._waitAndResolveInPage({
@@ -1592,7 +1622,13 @@ export class Locator {
     const timeoutMs = normalizeTimeoutMs(opts?.timeout);
     if (!opts?.force) {
       const ext = await this._tryExtensionInteract('hover', { timeoutMs });
-      if (ext.handled) return;
+      if (ext.handled) {
+        const data = ext.data as { hovered?: unknown; matches_n?: unknown } | null;
+        if (data?.hovered !== true || data.matches_n !== 1) {
+          throw unconfirmedLocatorAction('hover');
+        }
+        return;
+      }
     }
 
     const resolved = await this._waitAndResolveInPage({
@@ -1641,7 +1677,13 @@ export class Locator {
   async focus(opts?: LocatorActionOptions): Promise<void> {
     const timeoutMs = normalizeTimeoutMs(opts?.timeout);
     const ext = await this._tryExtensionInteract('focus', { timeoutMs });
-    if (ext.handled) return;
+    if (ext.handled) {
+      const data = ext.data as { focused?: unknown; matches_n?: unknown } | null;
+      if (data?.focused !== true || data.matches_n !== 1) {
+        throw unconfirmedLocatorAction('focus');
+      }
+      return;
+    }
 
     const resolved = await this._waitAndResolveInPage({
       timeoutMs,
@@ -1670,7 +1712,13 @@ export class Locator {
     const timeoutMs = normalizeTimeoutMs(opts?.timeout);
     if (!opts?.force) {
       const ext = await this._tryExtensionInteract('fill', { value, timeoutMs });
-      if (ext.handled) return;
+      if (ext.handled) {
+        const data = ext.data as { filled?: unknown; matches_n?: unknown } | null;
+        if (data?.filled !== true || data.matches_n !== 1) {
+          throw unconfirmedLocatorAction('fill');
+        }
+        return;
+      }
     }
 
     const resolved = await this._waitAndResolveInPage({
@@ -1734,7 +1782,13 @@ export class Locator {
     }
     const timeoutMs = normalizeTimeoutMs(opts?.timeout);
     const ext = await this._tryExtensionInteract('press', { key, timeoutMs });
-    if (ext.handled) return;
+    if (ext.handled) {
+      const data = ext.data as { pressed?: unknown } | null;
+      if (data?.pressed !== true) {
+        throw unconfirmedLocatorAction('key press');
+      }
+      return;
+    }
 
     const resolved = await this._waitAndResolveInPage({
       timeoutMs,
@@ -1773,7 +1827,13 @@ export class Locator {
       ...(delayMs !== undefined ? { delayMs } : {}),
       timeoutMs,
     });
-    if (ext.handled) return;
+    if (ext.handled) {
+      const data = ext.data as { typed?: unknown; matches_n?: unknown } | null;
+      if (data?.typed !== true || data.matches_n !== 1) {
+        throw unconfirmedLocatorAction('type');
+      }
+      return;
+    }
 
     const resolved = await this._waitAndResolveInPage({
       timeoutMs,
@@ -1886,7 +1946,13 @@ export class Locator {
     const timeoutMs = normalizeTimeoutMs(opts?.timeout);
     if (!opts?.force) {
       const ext = await this._tryExtensionInteract(checked ? 'check' : 'uncheck', { timeoutMs });
-      if (ext.handled) return;
+      if (ext.handled) {
+        const data = ext.data as { checked?: unknown; matches_n?: unknown } | null;
+        if (data?.checked !== checked || data.matches_n !== 1) {
+          throw unconfirmedLocatorAction(checked ? 'check' : 'uncheck');
+        }
+        return;
+      }
     }
 
     const resolved = await this._waitAndResolveInPage({
@@ -1973,10 +2039,14 @@ export class Locator {
     if (extValues !== null) {
       const ext = await this._tryExtensionInteract('select-option', { values: extValues, timeoutMs });
       if (ext.handled) {
-        const data = ext.data as { values?: unknown; selected?: unknown } | null;
-        if (Array.isArray(data?.values)) return data.values.map(String);
-        if (Array.isArray(data?.selected)) return data.selected.map(String);
-        return [];
+        const data = ext.data as { values?: unknown; selected?: unknown; matches_n?: unknown } | null;
+        const chosen = Array.isArray(data?.values)
+          ? data.values
+          : (Array.isArray(data?.selected) ? data.selected : null);
+        if (chosen === null || data?.matches_n !== 1) {
+          throw unconfirmedLocatorAction('selectOption');
+        }
+        return chosen.map(String);
       }
     }
 
@@ -1995,14 +2065,14 @@ export class Locator {
       values?: string[];
     } | null>(buildSelectOptionOnResolvedJs(specs), resolved.frameIndex, true);
 
-    if (!outcome?.ok) {
+    if (!outcome?.ok || !Array.isArray(outcome.values)) {
       throw new CliError(
         outcome?.code ?? 'not_selectable',
         outcome?.message ?? 'Failed to select option',
         outcome?.hint,
       );
     }
-    return Array.isArray(outcome.values) ? outcome.values : [];
+    return outcome.values;
   }
 
   async setInputFiles(files: string | string[], opts?: LocatorActionOptions): Promise<void> {
@@ -2241,9 +2311,22 @@ export class Locator {
       throw new ArgumentError('Mixing numeric frame indices with nested CSS frameLocators is not supported.');
     }
 
+    const host = this.page as IPage & InternalLocatorHost;
+    const step0Ref = this.frameSegments.length === 0 ? (this.steps[0]?.ref ?? null) : null;
+    const isExplicitAxRef = step0Ref !== null && this.steps[0]?.refSource === 'ax';
+    let axResolvedRefId: string | undefined;
+
+    if (step0Ref && (isExplicitAxRef || host.hasInMemoryAxRef?.(step0Ref))) {
+      const materialized = await host.materializeAxRefInPage?.(step0Ref);
+      if (materialized) {
+        axResolvedRefId = step0Ref;
+      }
+    }
+
     let targetFrameIndex = directFrameIdx;
+    const effectiveChains = () => (targetFrameIndex !== undefined ? [] : (selectorChains ?? []));
     let res = await this._evalInContext<Record<string, unknown>>(
-      buildLocatorInstantQueryJs(this.steps, targetFrameIndex !== undefined ? [] : (selectorChains ?? []), mode),
+      buildLocatorInstantQueryJs(this.steps, effectiveChains(), mode, axResolvedRefId),
       targetFrameIndex,
     );
     if (res && res.ok === false && res.crossOrigin === true && targetFrameIndex === undefined) {
@@ -2253,9 +2336,31 @@ export class Locator {
         res.name as string | undefined,
       );
       res = await this._evalInContext<Record<string, unknown>>(
-        buildLocatorInstantQueryJs(this.steps, [], mode),
+        buildLocatorInstantQueryJs(this.steps, [], mode, axResolvedRefId),
         targetFrameIndex,
       );
+    }
+
+    const isEmptyValue = (val: unknown): boolean => {
+      if (mode === 'count') return val === 0;
+      if (mode === 'isVisible') return val === false;
+      return Array.isArray(val) && val.length === 0;
+    };
+
+    if (
+      !axResolvedRefId
+      && step0Ref
+      && res?.ok === true
+      && isEmptyValue(res.value)
+      && await host.hasOrLoadAxRef?.(step0Ref)
+    ) {
+      const materialized = await host.materializeAxRefInPage?.(step0Ref);
+      if (materialized) {
+        res = await this._evalInContext<Record<string, unknown>>(
+          buildLocatorInstantQueryJs(this.steps, effectiveChains(), mode, step0Ref),
+          targetFrameIndex,
+        );
+      }
     }
 
     if (!res || res.ok !== true) {
@@ -2387,7 +2492,13 @@ export class Locator {
     const timeoutMs = normalizeTimeoutMs(opts?.timeout);
 
     const ext = await this._tryExtensionInteract('wait', { state, timeoutMs });
-    if (ext.handled) return;
+    if (ext.handled) {
+      const data = ext.data as { waited?: unknown } | null;
+      if (data?.waited !== true) {
+        throw unconfirmedLocatorAction('wait');
+      }
+      return;
+    }
 
     await this._waitAndResolveInPage({
       timeoutMs,

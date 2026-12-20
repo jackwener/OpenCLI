@@ -444,6 +444,80 @@ describe('Locator & FrameLocator against real JSDOM DOM + Shadow DOM', () => {
     expect(() => page.locator('div').nth(1.5)).toThrow(ArgumentError);
     expect(() => page.frameLocator(-1)).toThrow(ArgumentError);
   });
+
+  it('resolves instant queries (count, isVisible, isHidden, all, allTextContents, allInnerTexts) across cross-process --source ax refs', async () => {
+    const html = `
+      <!DOCTYPE html>
+      <html>
+        <body>
+          <button id="pub-btn">Publish Article</button>
+          <button id="hidden-btn" hidden>Hidden Draft</button>
+        </body>
+      </html>
+    `;
+    const page1 = new JsdomPage(html);
+    const pubBtn = page1.dom.window.document.getElementById('pub-btn')!;
+    const hiddenBtn = page1.dom.window.document.getElementById('hidden-btn')!;
+
+    const attachAxCdp = (p: JsdomPage) => {
+      p.cdp = vi.fn(async (method: string, params?: Record<string, unknown>) => {
+        if (method === 'Accessibility.getFullAXTree') {
+          return {
+            nodes: [
+              { nodeId: '1', role: { value: 'RootWebArea' }, name: { value: 'Editor' }, childIds: ['2', '3'] },
+              { nodeId: '2', role: { value: 'button' }, name: { value: 'Publish Article' }, backendDOMNodeId: 101 },
+              { nodeId: '3', role: { value: 'button' }, name: { value: 'Hidden Draft' }, backendDOMNodeId: 102 },
+            ],
+          };
+        }
+        if (method === 'Page.getFrameTree') {
+          return { frameTree: { frame: { id: 'root', url: 'https://app.example/form' } } };
+        }
+        if (method === 'Runtime.evaluate') {
+          const expr = String(params?.expression ?? '');
+          return { result: { value: p.dom.window.eval(expr) } };
+        }
+        if (method === 'DOM.resolveNode') {
+          if (params?.backendNodeId === 101) return { object: { objectId: 'obj-101' } };
+          if (params?.backendNodeId === 102) return { object: { objectId: 'obj-102' } };
+        }
+        if (method === 'Runtime.callFunctionOn') {
+          const targetEl = params?.objectId === 'obj-101' ? pubBtn : hiddenBtn;
+          const fnDecl = String(params?.functionDeclaration ?? '');
+          const fn = p.dom.window.eval(`(${fnDecl})`) as () => unknown;
+          return { result: { value: fn.call(targetEl) } };
+        }
+        return {};
+      });
+    };
+
+    attachAxCdp(page1);
+    const snap = await page1.snapshot({ source: 'ax', interactiveOnly: true });
+    expect(String(snap)).toContain('[1]button "Publish Article"');
+
+    // Simulate a second CLI process (`page2`) sharing the same live in-page window (no in-memory `_axRefs`, no `__opencli_ref_identity`)
+    const page2 = new JsdomPage('<div></div>');
+    (page2 as unknown as { dom: JSDOM }).dom = page1.dom;
+    attachAxCdp(page2);
+    expect((page1.dom.window as unknown as Record<string, unknown>).__opencli_ref_identity).toBeUndefined();
+
+    const ref1 = page2.getByRef('e1');
+    expect(await ref1.count()).toBe(1);
+    expect(await ref1.isVisible()).toBe(true);
+    expect(await ref1.isHidden()).toBe(false);
+    expect(await ref1.allTextContents()).toEqual(['Publish Article']);
+    expect(await ref1.allInnerTexts()).toEqual(['Publish Article']);
+
+    const items = await ref1.all();
+    expect(items).toHaveLength(1);
+    expect(await items[0].textContent()).toBe('Publish Article');
+    expect(await ref1.nth(1).count()).toBe(0);
+
+    const ref2 = page2.getByRef('ax2');
+    expect(await ref2.count()).toBe(1);
+    expect(await ref2.isVisible()).toBe(false);
+    expect(await ref2.isHidden()).toBe(true);
+  });
 });
 
 describe('Locator routing on Page (Extension Bridge) & CDPPage (Direct CDP)', () => {
@@ -560,5 +634,130 @@ describe('Locator routing on Page (Extension Bridge) & CDPPage (Direct CDP)', ()
 
     expect(send).toHaveBeenCalledWith('Input.insertText', { text: 'hello cdp' });
     await bridge.close();
+  });
+
+  it('requires positive confirmation receipts on all extension interact verbs without DOM replay', async () => {
+    const page = new Page('receipt-check');
+    const loc = page.locator('#target');
+
+    const cases: Array<{
+      label: string;
+      run: () => Promise<unknown>;
+      badReplies: unknown[];
+      goodReply: unknown;
+      expectedResult?: unknown;
+    }> = [
+      {
+        label: 'dblclick',
+        run: () => loc.dblclick(),
+        badReplies: [null, {}, { clicked: true, matches_n: 2, match_level: 'exact', click_method: 'cdp' }, { clicked: true, matches_n: 1, match_level: 'exact' }],
+        goodReply: { clicked: true, matches_n: 1, match_level: 'exact', click_method: 'cdp' },
+      },
+      {
+        label: 'hover',
+        run: () => loc.hover(),
+        badReplies: [null, {}, { hovered: false, matches_n: 1 }, { hovered: true, matches_n: 2 }],
+        goodReply: { hovered: true, matches_n: 1 },
+      },
+      {
+        label: 'focus',
+        run: () => loc.focus(),
+        badReplies: [null, {}, { focused: true }],
+        goodReply: { focused: true, matches_n: 1 },
+      },
+      {
+        label: 'fill',
+        run: () => loc.fill('abc'),
+        badReplies: [null, {}, { filled: false, matches_n: 1 }, { filled: true, matches_n: 0 }],
+        goodReply: { filled: true, matches_n: 1 },
+      },
+      {
+        label: 'press',
+        run: () => loc.press('Enter'),
+        badReplies: [null, {}, { pressed: false }],
+        goodReply: { pressed: true },
+      },
+      {
+        label: 'pressSequentially',
+        run: () => loc.pressSequentially('hi'),
+        badReplies: [null, {}, { typed: true }, { typed: false, matches_n: 1 }],
+        goodReply: { typed: true, matches_n: 1 },
+      },
+      {
+        label: 'check',
+        run: () => loc.check(),
+        badReplies: [null, {}, { checked: false, matches_n: 1 }, { checked: true, matches_n: 2 }],
+        goodReply: { checked: true, matches_n: 1 },
+      },
+      {
+        label: 'uncheck',
+        run: () => loc.uncheck(),
+        badReplies: [null, {}, { checked: true, matches_n: 1 }],
+        goodReply: { checked: false, matches_n: 1 },
+      },
+      {
+        label: 'selectOption',
+        run: () => loc.selectOption('pro'),
+        badReplies: [null, {}, { values: ['pro'] }, { selected: 'pro', matches_n: 1 }],
+        goodReply: { values: ['pro'], selected: ['pro'], matches_n: 1 },
+        expectedResult: ['pro'],
+      },
+      {
+        label: 'waitFor',
+        run: () => loc.waitFor({ state: 'visible' }),
+        badReplies: [null, {}, { waited: false }],
+        goodReply: { waited: true, state: 'visible', matches_n: 1 },
+      },
+    ];
+
+    for (const c of cases) {
+      for (const bad of c.badReplies) {
+        sendCommandMock.mockReset().mockResolvedValueOnce(bad);
+        await expect(c.run(), `${c.label} should reject malformed receipt ${JSON.stringify(bad)}`).rejects.toMatchObject({
+          code: 'command_result_unknown',
+        });
+        expect(sendCommandMock).toHaveBeenCalledTimes(1);
+      }
+
+      sendCommandMock.mockReset().mockResolvedValueOnce(c.goodReply);
+      const out = await c.run();
+      if (c.expectedResult !== undefined) {
+        expect(out).toEqual(c.expectedResult);
+      }
+      expect(sendCommandMock).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it('routes case-insensitive exact selectors (text="sign in"i and :text-is("sign in"i)) on Page through locator-engine.ts instead of extension interact', async () => {
+    const dom = new JSDOM(
+      `<!DOCTYPE html><html><body><button id="signin">Sign In</button><button id="other">Sign In With SSO</button></body></html>`,
+      { url: 'https://app.example/login', runScripts: 'dangerously' },
+    );
+    domInstances.push(dom);
+    installLayoutRects(dom.window);
+
+    let clicks = 0;
+    dom.window.document.getElementById('signin')!.addEventListener('click', () => {
+      clicks++;
+    });
+
+    const page = new Page('case-insensitive-exact');
+    sendCommandMock.mockImplementation(async (action: string, params?: Record<string, unknown>) => {
+      if (action === 'exec') {
+        return await dom.window.eval(String(params?.code ?? ''));
+      }
+      if (action === 'cdp') {
+        throw new Error('Unknown action: cdp');
+      }
+      throw new Error(`Unexpected daemon action: ${action}`);
+    });
+
+    await page.locator('text="sign in"i').click();
+    expect(clicks).toBe(1);
+    expect(sendCommandMock).not.toHaveBeenCalledWith('interact', expect.anything());
+
+    await page.locator('button:text-is("sign in"i)').click();
+    expect(clicks).toBe(2);
+    expect(sendCommandMock).not.toHaveBeenCalledWith('interact', expect.anything());
   });
 });
