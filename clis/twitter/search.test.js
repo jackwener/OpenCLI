@@ -90,7 +90,7 @@ describe('twitter search command', () => {
                 },
             },
         };
-        const { rows } = parseSearchTimeline(payload, new Set());
+        const { tweets: rows } = parseSearchTimeline(payload, new Set());
         expect(rows).toHaveLength(1);
         expect(rows[0].author).toBe('');
         expect(rows[0].id).toBe('2');
@@ -109,7 +109,7 @@ describe('twitter search command', () => {
             type: 'TimelineAddEntries',
             entries: [tweet('1', { favorite_count: 5 }), tweet('2', { favorite_count: 1, retweet_count: 4, reply_count: 3 })],
         }] } } } } };
-        const { rows } = parseSearchTimeline(payload, new Set());
+        const { tweets: rows } = parseSearchTimeline(payload, new Set());
         expect(rows.map(({ id, retweets, replies }) => ({ id, retweets, replies }))).toEqual([
             { id: '1', retweets: 0, replies: 0 },
             { id: '2', retweets: 4, replies: 3 },
@@ -215,6 +215,124 @@ describe('twitter search filter helpers', () => {
             expect(FROM_USER_PATTERN.test('a'.repeat(15))).toBe(true);
             expect(FROM_USER_PATTERN.test('a'.repeat(16))).toBe(false);
             expect(FROM_USER_PATTERN.test('alice/bob')).toBe(false);
+        });
+    });
+
+    describe('pagination guards (#2818)', () => {
+        function makeSearchPayload(tweetIds, bottomCursor) {
+            const entries = tweetIds.map((id) => ({
+                entryId: `tweet-${id}`,
+                content: {
+                    itemContent: {
+                        tweet_results: {
+                            result: {
+                                __typename: 'Tweet',
+                                rest_id: id,
+                                legacy: {
+                                    id_str: id,
+                                    full_text: `Tweet ${id}`,
+                                    created_at: 'Mon Nov 15 20:00:00 +0000 2026',
+                                    favorite_count: 1,
+                                    retweet_count: 0,
+                                    reply_count: 0,
+                                },
+                                core: {
+                                    user_results: {
+                                        result: {
+                                            legacy: { screen_name: 'alice', name: 'Alice' },
+                                        },
+                                    },
+                                },
+                            },
+                        },
+                    },
+                },
+            }));
+            if (bottomCursor) {
+                entries.push({
+                    entryId: 'cursor-bottom',
+                    content: {
+                        entryType: 'TimelineTimelineCursor',
+                        cursorType: 'Bottom',
+                        value: bottomCursor,
+                    },
+                });
+            }
+            return {
+                data: {
+                    search_by_raw_query: {
+                        search_timeline: {
+                            timeline: {
+                                instructions: [{ type: 'TimelineAddEntries', entries }],
+                            },
+                        },
+                    },
+                },
+            };
+        }
+
+        function createSearchPage(pagePayloads) {
+            let fetchCalls = 0;
+            const page = {
+                getCookies: vi.fn().mockResolvedValue([{ name: 'ct0', value: 'csrf-token' }]),
+                goto: vi.fn().mockResolvedValue(undefined),
+                evaluate: vi.fn(async (script) => {
+                    if (typeof script === 'string' && script.includes('/i/api/graphql/')) {
+                        const idx = fetchCalls;
+                        fetchCalls += 1;
+                        return pagePayloads[Math.min(idx, pagePayloads.length - 1)];
+                    }
+                    return null;
+                }),
+            };
+            return { page, getFetchCalls: () => fetchCalls };
+        }
+
+        it('stops immediately on a zero-result page even when X returns rotating Bottom cursors', async () => {
+            const cmd = getRegistry().get('twitter/search');
+            let n = 0;
+            const page = {
+                getCookies: vi.fn().mockResolvedValue([{ name: 'ct0', value: 'csrf-token' }]),
+                goto: vi.fn().mockResolvedValue(undefined),
+                evaluate: vi.fn(async (script) => {
+                    if (typeof script === 'string' && script.includes('/i/api/graphql/')) {
+                        n += 1;
+                        return makeSearchPayload([], `rotating-cursor-${n}`);
+                    }
+                    return null;
+                }),
+            };
+
+            const rows = await cmd.func(page, { query: 'zz9q7nothing', limit: 20 });
+            expect(rows).toEqual([]);
+            expect(n).toBe(1);
+        });
+
+        it('stops a sparse query as soon as a follow-up page yields zero new tweets', async () => {
+            const cmd = getRegistry().get('twitter/search');
+            const { page, getFetchCalls } = createSearchPage([
+                makeSearchPayload(['1001', '1002'], 'cursor-1'),
+                makeSearchPayload([], 'cursor-2'),
+                makeSearchPayload([], 'cursor-3'),
+            ]);
+
+            const rows = await cmd.func(page, { query: 'sparse query', limit: 20 });
+            expect(rows.map((r) => r.id)).toEqual(['1001', '1002']);
+            expect(getFetchCalls()).toBe(2);
+        });
+
+        it('breaks on cursor cycles (A -> B -> A) instead of looping to MAX_PAGINATION_PAGES', async () => {
+            const cmd = getRegistry().get('twitter/search');
+            const { page, getFetchCalls } = createSearchPage([
+                makeSearchPayload(['1001'], 'cursor-A'),
+                makeSearchPayload(['1002'], 'cursor-B'),
+                makeSearchPayload(['1003'], 'cursor-A'),
+                makeSearchPayload(['1004'], 'cursor-B'),
+            ]);
+
+            const rows = await cmd.func(page, { query: 'cycle query', limit: 20 });
+            expect(rows.map((r) => r.id)).toEqual(['1001', '1002', '1003']);
+            expect(getFetchCalls()).toBe(3);
         });
     });
 });

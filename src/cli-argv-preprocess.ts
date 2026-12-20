@@ -1,21 +1,13 @@
-/** Escape leading-dash adapter positional arguments. */
-/**
- * Minimal manifest shape consumed by escapeLeadingDashPositional. Imported
- * lazily by main.ts so this module stays dependency-free.
- */
-export interface DashPositionalManifestEntry {
-  site: string;
-  name: string;
-  args?: Array<{ name: string; positional?: boolean; required?: boolean; valueRequired?: boolean; default?: unknown }>;
-  browser?: boolean;
-}
+import type { CliCommand } from './registry.js';
+
+type CommandOptions = Pick<CliCommand, 'args'> & { browser?: boolean };
 
 const ROOT_VALUE_FLAGS: ReadonlySet<string> = new Set(['--profile']);
 
 type OptionValueMode = 'none' | 'required' | 'optional';
 type OptionParse = { values: string[]; nextIndex: number };
 
-function knownCommandOptions(cmd: DashPositionalManifestEntry): Map<string, OptionValueMode> {
+function knownCommandOptions(cmd: CommandOptions): Map<string, OptionValueMode> {
   const options = new Map<string, OptionValueMode>([
     ['-h', 'none'],
     ['--help', 'none'],
@@ -34,7 +26,9 @@ function knownCommandOptions(cmd: DashPositionalManifestEntry): Map<string, Opti
     if (arg.positional) continue;
     // Keep in sync with commanderAdapter.ts:
     // required/valueRequired -> `<value>`; otherwise -> `[value]`.
-    options.set(`--${arg.name}`, arg.required || arg.valueRequired ? 'required' : 'optional');
+    const mode: OptionValueMode = arg.required || arg.valueRequired ? 'required' : 'optional';
+    options.set(`--${arg.name}`, mode);
+    if (arg.short) options.set(`-${arg.short}`, mode);
   }
   return options;
 }
@@ -48,7 +42,10 @@ function consumeKnownOption(argv: readonly string[], index: number, options: Rea
   if (!mode && eq === -1 && token.startsWith('-') && !token.startsWith('--') && token.length > 2) {
     const shortKey = token.slice(0, 2);
     const shortMode = options.get(shortKey);
-    if (shortMode === 'required') {
+    // Attached short value like `-l10`: Commander accepts it for both value-taking
+    // modes (`-l <value>` and `-l [value]`), so consume the whole token as one
+    // option for either — not just `required`.
+    if (shortMode === 'required' || shortMode === 'optional') {
       return { values: [token], nextIndex: index + 1 };
     }
   }
@@ -77,14 +74,9 @@ function consumeKnownOption(argv: readonly string[], index: number, options: Rea
  */
 export function escapeLeadingDashPositional(
   argv: readonly string[],
-  manifest: readonly DashPositionalManifestEntry[],
+  commands: ReadonlyMap<string, CommandOptions>,
 ): string[] {
   const result = [...argv];
-  const requiredFirstPositional = new Map<string, DashPositionalManifestEntry>();
-  for (const cmd of manifest) {
-    const first = cmd.args?.find((a) => a.positional);
-    if (first?.required) requiredFirstPositional.set(cmd.site + '/' + cmd.name, cmd);
-  }
   let i = 0;
   while (i < result.length) {
     const tok = result[i];
@@ -97,8 +89,8 @@ export function escapeLeadingDashPositional(
   const cmd = result[i + 1];
   const positionalIdx = i + 2;
   if (!site || !cmd || positionalIdx >= result.length) return result;
-  const entry = requiredFirstPositional.get(site + '/' + cmd);
-  if (!entry) return result;
+  const entry = commands.get(site + '/' + cmd);
+  if (!entry?.args.find(arg => arg.positional)?.required) return result;
   const options = knownCommandOptions(entry);
 
   const beforePositional: string[] = [];
@@ -123,6 +115,10 @@ export function escapeLeadingDashPositional(
   const trailingRest: string[] = [];
   j += 1;
   while (j < result.length) {
+    if (result[j] === '--') {
+      trailingRest.push(...result.slice(j + 1));
+      break;
+    }
     const consumed = consumeKnownOption(result, j, options);
     if (consumed) {
       trailingOptions.push(...consumed.values);

@@ -2,21 +2,24 @@ import { Command, InvalidArgumentError } from 'commander';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { getOpenCliCacheDir } from '../config-paths.js';
 import { DEFAULT_BROWSER_CONNECT_TIMEOUT } from '../browser/config.js';
 import { bindTab, BrowserCommandError, sendCommand } from '../browser/daemon-client.js';
+import { fetchDaemonStatus, type DaemonSessionActivity } from '../browser/daemon-transport.js';
 import { buildExtractHtmlJs, runExtractFromHtml } from '../browser/extract.js';
-import { buildFindJs, buildSemanticFindJs, isFindError, type FindError, type FindResult, type SemanticFindOptions } from '../browser/find.js';
+import { buildFindJs, buildSemanticFindJs, buildSemanticLocatorWaitJs, isFindError, type FindError, type FindResult, type SemanticFindOptions } from '../browser/find.js';
 import { buildHtmlTreeJs, type HtmlTreeResult } from '../browser/html-tree.js';
 import { DEFAULT_TTL_MS, findEntry, loadNetworkCache, saveNetworkCache, type CachedNetworkEntry } from '../browser/network-cache.js';
 import { NETWORK_INTERCEPTOR_JS } from '../browser/network-interceptor.js';
 import { assignKeys } from '../browser/network-key.js';
 import { sanitizeCapturedRequest, sanitizeCapturedUrl, type SafeNetworkRequest } from '../browser/network-request.js';
 import { profileRouteParams, resolveProfileSelection, type ProfileSelection } from '../browser/profile.js';
+import { validatePasteFilePaths } from '../browser/paste-files.js';
 import { parseFilter, shapeMatchesFilter } from '../browser/shape-filter.js';
 import { inferShape } from '../browser/shape.js';
 import { TargetError, type TargetErrorCode } from '../browser/target-errors.js';
 import { getAttributesResolvedJs, getTextResolvedJs, getValueResolvedJs, isAutocompleteResolvedJs, resolveTargetJs, selectResolvedJs, type ResolveOptions, type TargetMatchLevel } from '../browser/target-resolver.js';
-import { EXIT_CODES, getErrorMessage } from '../errors.js';
+import { CliError, EXIT_CODES, getErrorMessage } from '../errors.js';
 import { installCommanderNamespaceStructuredHelp } from '../help.js';
 import { log } from '../logger.js';
 import type { BrowserWindowMode } from '../runtime.js';
@@ -24,6 +27,7 @@ import type { BrowserDownloadWaitResult, IPage, ScreenshotOptions } from '../typ
 
 
 import { emitHook, type HookContext } from '../hooks.js';
+import { getSessionLeaseKey, parseSessionLeaseKey, type SessionLeaseHolder } from '../session-lease.js';
 import { captureCommandOutput, type CommandOutputCapture, emitFailure, emitResult } from '../command-output.js';
 const BROWSER_TAB_OPTION_DESCRIPTION = 'Target tab/page identity returned by "browser open", "browser tab new", or "browser tab list"';
 const FOLLOW_POLL_MS = 1_000;
@@ -63,6 +67,118 @@ function timestampFromRaw(value: unknown): number {
 function toIsoTimestamp(timestamp: unknown): string | undefined {
   if (typeof timestamp !== 'number' || !Number.isFinite(timestamp) || timestamp <= 0) return undefined;
   return new Date(timestamp).toISOString();
+}
+
+interface ExtensionSessionEntry {
+  session: string;
+  surface: string;
+  kind: string;
+  ownership: string;
+  lifecycle: string;
+  windowRole: string | null;
+  contextId: string;
+  windowId: number;
+  tabs: Array<{ page?: string; url?: string; title?: string; active: boolean }>;
+  lastActivityAt: number | null;
+  idleDeadlineAt: number | null;
+}
+
+function formatLeaseSummary(lease: SessionLeaseHolder | undefined) {
+  if (!lease) return null;
+  return {
+    runId: lease.runId,
+    command: lease.command,
+    pid: lease.pid,
+    startedAt: toIsoTimestamp(lease.startedAt) ?? null,
+    lastSeenAt: toIsoTimestamp(lease.lastSeenAt) ?? null,
+  };
+}
+
+function buildSessionList(opts: {
+  extensionSessions: ExtensionSessionEntry[];
+  sessionLeases?: Array<{ key: string } & SessionLeaseHolder>;
+  sessionActivity?: DaemonSessionActivity[];
+  fallbackContextId?: string;
+  contextFilter?: string;
+  surfaceFilter?: 'browser' | 'adapter';
+}) {
+  const leasesByKey = new Map((opts.sessionLeases ?? []).map((entry) => [entry.key, entry]));
+  const activityByKey = new Map((opts.sessionActivity ?? []).map((entry) => [entry.key, entry]));
+  const seenKeys = new Set<string>();
+
+  const lookupByKeys = <T>(map: Map<string, T>, contextId: string, surface: string, session: string): { key: string; value?: T } => {
+    const primary = getSessionLeaseKey(contextId, surface, session);
+    if (map.has(primary)) return { key: primary, value: map.get(primary) };
+    if (opts.fallbackContextId && opts.fallbackContextId !== contextId) {
+      const secondary = getSessionLeaseKey(opts.fallbackContextId, surface, session);
+      if (map.has(secondary)) return { key: secondary, value: map.get(secondary) };
+    }
+    return { key: primary, value: undefined };
+  };
+
+  const rows = opts.extensionSessions
+    .filter((entry) => !opts.surfaceFilter || entry.surface === opts.surfaceFilter)
+    .map((entry) => {
+      const ctx = entry.contextId || opts.fallbackContextId || 'default';
+      const leaseMatch = lookupByKeys(leasesByKey, ctx, entry.surface, entry.session);
+      const activityMatch = lookupByKeys(activityByKey, ctx, entry.surface, entry.session);
+      seenKeys.add(leaseMatch.key);
+      seenKeys.add(activityMatch.key);
+      const lease = leaseMatch.value;
+      const activity = activityMatch.value;
+      const latestActivityMs = Math.max(
+        entry.lastActivityAt ?? 0,
+        activity?.lastActivityAt ?? 0,
+        lease?.lastSeenAt ?? 0,
+      );
+      return {
+        session: entry.session,
+        surface: entry.surface,
+        kind: entry.kind,
+        ownership: entry.ownership,
+        lifecycle: entry.lifecycle,
+        windowRole: entry.windowRole,
+        contextId: entry.contextId,
+        windowId: entry.windowId,
+        tabs: entry.tabs,
+        pid: lease?.pid ?? activity?.pid ?? null,
+        inFlight: activity?.inFlight ?? false,
+        lastCommand: activity?.command ?? lease?.command ?? null,
+        lastActivityAt: latestActivityMs > 0 ? (toIsoTimestamp(latestActivityMs) ?? null) : null,
+        idleDeadlineAt: toIsoTimestamp(entry.idleDeadlineAt) ?? null,
+        activeLease: formatLeaseSummary(lease),
+      };
+    });
+
+  for (const lease of opts.sessionLeases ?? []) {
+    if (seenKeys.has(lease.key)) continue;
+    const parsed = parseSessionLeaseKey(lease.key);
+    if (!parsed) continue;
+    if (opts.contextFilter && parsed.contextId !== opts.contextFilter) continue;
+    if (opts.surfaceFilter && parsed.surface !== opts.surfaceFilter) continue;
+    const activity = activityByKey.get(lease.key);
+    const latestActivityMs = Math.max(activity?.lastActivityAt ?? 0, lease.lastSeenAt ?? 0);
+    rows.push({
+      session: parsed.session,
+      surface: parsed.surface,
+      kind: 'lease',
+      ownership: 'unknown',
+      lifecycle: 'daemon-lease',
+      windowRole: null,
+      contextId: parsed.contextId,
+      windowId: -1,
+      tabs: [],
+      pid: lease.pid ?? activity?.pid ?? null,
+      inFlight: activity?.inFlight ?? false,
+      lastCommand: activity?.command ?? lease.command,
+      lastActivityAt: latestActivityMs > 0 ? (toIsoTimestamp(latestActivityMs) ?? null) : null,
+      idleDeadlineAt: null,
+      activeLease: formatLeaseSummary(lease),
+    });
+  }
+
+  rows.sort((a, b) => a.surface.localeCompare(b.surface) || a.session.localeCompare(b.session));
+  return rows;
 }
 
 function filterByTimeWindow<T extends { timestamp?: number }>(items: T[], opts: { sinceMs?: number | null; untilMs?: number | null }, now: number = Date.now()): T[] {
@@ -171,7 +287,7 @@ type BrowserTabSummary = {
 };
 
 function getBrowserCacheDir(): string {
-  return process.env.OPENCLI_CACHE_DIR || path.join(os.homedir(), '.opencli', 'cache');
+  return getOpenCliCacheDir();
 }
 
 function getBrowserTargetStatePath(scope: string): string {
@@ -262,7 +378,7 @@ async function getBrowserPage(
   session: string,
   targetPage?: string,
   profileSelection?: ProfileSelection,
-  opts: { windowMode?: BrowserWindowMode } = {},
+  opts: { windowMode?: BrowserWindowMode; skipStoredTarget?: boolean } = {},
 ): Promise<import('../types.js').IPage> {
   const { BrowserBridge } = await import('../browser/index.js');
   const bridge = new BrowserBridge();
@@ -278,6 +394,7 @@ async function getBrowserPage(
     windowMode: opts.windowMode ?? getBrowserWindowMode(undefined, 'foreground'),
   });
   const targetScope = getBrowserScope(session, profileSelection?.contextId);
+  if (opts.skipStoredTarget) return page;
   const resolvedTargetPage = targetPage
     ? await resolveBrowserTargetInSession(page, targetPage, { scope: targetScope, source: 'explicit' })
     : await resolveStoredBrowserTarget(page, targetScope);
@@ -519,7 +636,17 @@ export function registerBrowserCommands(program: Command): Command {
       const output: CommandOutputCapture = {};
       await emitHook('onBeforeExecute', context);
       try {
-        await captureCommandOutput(output, () => action(...args));
+        await captureCommandOutput(output, async () => {
+          if (process.env.OPENCLI_CDP_ENDPOINT) {
+            return emitFailure(new CliError(
+              'cdp_endpoint_unsupported',
+              'The browser command group requires Browser Bridge and cannot target OPENCLI_CDP_ENDPOINT.',
+              'Use a site command for direct CDP, or unset OPENCLI_CDP_ENDPOINT to explicitly use the extension browser.',
+              EXIT_CODES.CONFIG_ERROR,
+            ));
+          }
+          return action(...args);
+        });
       } catch (error) {
         context.error = error;
         throw error;
@@ -537,11 +664,15 @@ export function registerBrowserCommands(program: Command): Command {
       let page: Awaited<ReturnType<typeof getBrowserPage>> | null = null;
       try {
         const command = args.at(-1) instanceof Command ? args.at(-1) as Command : undefined;
+        const fresh = command?.getOptionValue('fresh') === true;
+        if (fresh && getCommandOption(command, 'tab') !== undefined) {
+          return emitFailure({ code: 'invalid_args', message: 'Cannot combine --fresh with --tab.' }, EXIT_CODES.USAGE_ERROR);
+        }
         const targetPage = getBrowserTargetId(command);
         const session = getBrowserSession(command);
         const profileSelection = getBrowserProfileSelection(command);
         const windowMode = getBrowserWindowMode(command, 'foreground');
-        page = await getBrowserPage(session, targetPage, profileSelection, { windowMode });
+        page = await getBrowserPage(session, targetPage, profileSelection, { windowMode, skipStoredTarget: fresh });
         await fn(page, ...args);
       } catch (err) {
         if (isJavaScriptDialogMessage(getErrorMessage(err))) emitJavaScriptDialogError(getErrorMessage(err));
@@ -584,6 +715,81 @@ export function registerBrowserCommands(program: Command): Command {
       await sendCommand('close-window', { session, surface: 'browser', ...(contextId && { contextId }) });
       saveBrowserTargetState(undefined, getBrowserScope(session, contextId));
       emitResult({ unbound: true, session });
+    }));
+
+  const browserSession = browser
+    .command('session')
+    .description('Inspect active automation sessions, bound tabs, and process holders');
+
+  browserSession.command('list')
+    .description('List active automation sessions, bound tabs, and active daemon leases')
+    .option('--surface <surface>', 'Filter by surface: browser or adapter')
+    .action(browserLifecycle(async (opts: { surface?: string }, command: Command) => {
+      try {
+        const rawSurface = opts.surface?.trim();
+        if (rawSurface && rawSurface !== 'browser' && rawSurface !== 'adapter') {
+          emitFailure({
+            code: 'invalid_surface',
+            message: `--surface must be "browser" or "adapter", got "${rawSurface}"`,
+          }, EXIT_CODES.USAGE_ERROR);
+          return;
+        }
+        const surfaceFilter = rawSurface as ('browser' | 'adapter') | undefined;
+        const profileSelection = getBrowserProfileSelection(command);
+        const route = profileRouteParams(profileSelection);
+        const status = await fetchDaemonStatus(route);
+        if (!status) {
+          emitResult({
+            daemonRunning: false,
+            extensionConnected: false,
+            ...(profileSelection?.contextId ? { contextId: profileSelection.contextId } : {}),
+            ...(surfaceFilter ? { surface: surfaceFilter } : {}),
+            sessions: [],
+          });
+          return;
+        }
+
+        let extensionSessions: ExtensionSessionEntry[] = [];
+        let extensionSessionsSupported = true;
+        let extensionHint: string | undefined;
+        if (status.extensionConnected && !status.profileRequired && !status.profileDisconnected) {
+          try {
+            const data = await sendCommand('sessions', route) as { sessions?: ExtensionSessionEntry[] } | undefined;
+            if (Array.isArray(data?.sessions)) extensionSessions = data.sessions;
+          } catch (err) {
+            const code = err instanceof BrowserCommandError ? err.code : undefined;
+            const message = err instanceof Error ? err.message : String(err);
+            if (code === 'session_required' || /session is required|unknown action/i.test(message)) {
+              extensionSessionsSupported = false;
+              extensionHint = 'Browser Bridge extension does not support live session listing yet; showing daemon-tracked leases only. Update the extension for tab-level session details.';
+            } else {
+              throw err;
+            }
+          }
+        }
+
+        const sessions = buildSessionList({
+          extensionSessions,
+          sessionLeases: status.sessionLeases,
+          sessionActivity: status.sessionActivity,
+          fallbackContextId: status.contextId,
+          contextFilter: route.contextId ?? status.contextId,
+          surfaceFilter,
+        });
+
+        emitResult({
+          daemonRunning: true,
+          extensionConnected: status.extensionConnected,
+          ...(!extensionSessionsSupported ? { extensionSessionsSupported: false, hint: extensionHint } : {}),
+          ...(status.contextId ?? profileSelection?.contextId ? { contextId: status.contextId ?? profileSelection?.contextId } : {}),
+          ...(status.profileRequired ? { profileRequired: true } : {}),
+          ...(status.profileDisconnected ? { profileDisconnected: true } : {}),
+          ...(surfaceFilter ? { surface: surfaceFilter } : {}),
+          sessions,
+        });
+      } catch (err) {
+        emitFailure(err);
+      }
     }));
 
   const browserTab = browser
@@ -652,11 +858,29 @@ export function registerBrowserCommands(program: Command): Command {
 
   // ── Navigation ──
 
-  addBrowserTabOption(browser.command('open').argument('<url>').description('Open URL in the browser session'))
-    .action(browserAction(async (page, url) => {
+  addBrowserTabOption(
+    browser.command('open')
+      .argument('<url>')
+      .option('--fresh', 'Create a new automation tab instead of reusing an existing one')
+      .description('Open URL in the browser session'),
+  )
+    .action(browserAction(async (page, url, opts: { fresh?: boolean } = {}) => {
+      if (opts.fresh) {
+        if (!/^https?:\/\//.test(url) || !URL.canParse(url)) {
+          return emitFailure({ code: 'invalid_args', message: 'Expected an absolute HTTP or HTTPS URL for --fresh.' }, EXIT_CODES.USAGE_ERROR);
+        }
+        if (!page.newTab || !page.setActivePage) {
+          throw new CliError('unsupported_operation', 'This browser session does not support opening a fresh tab.', 'Update Browser Bridge and retry.');
+        }
+        const freshPage = await page.newTab(undefined, { fresh: true });
+        if (!freshPage) {
+          throw new CliError('missing_page_id', 'The new tab has no page identity.', 'Inspect browser tab list before opening another tab.');
+        }
+        page.setActivePage(freshPage);
+      }
       // Start session-level capture before navigation (catches initial requests)
       const hasSessionCapture = await page.startNetworkCapture?.() ?? false;
-      await page.goto(url);
+      await (opts.fresh ? page.goto(url, { allowStaleRetry: false }) : page.goto(url));
       await page.wait(2);
       // Fallback: inject JS interceptor when session capture is unavailable
       if (!hasSessionCapture) {
@@ -887,7 +1111,12 @@ export function registerBrowserCommands(program: Command): Command {
     locator: SemanticFindOptions,
     mode: 'read' | 'write',
   ): Promise<string | { target: string; total_matches?: number } | { error: { code: string; message: string; hint?: string; matches_n?: number; entries?: FindResult['entries'] } }> => {
-    const result = await page.evaluate(buildSemanticFindJs({ ...locator, limit: 6 })) as FindResult | FindError;
+    const result = await page.evaluate(buildSemanticLocatorWaitJs({
+      ...locator,
+      limit: 6,
+      timeoutMs: 8_000,
+      requireUnique: mode === 'write',
+    })) as FindResult | FindError;
     if (isFindError(result)) return result;
     if (mode === 'write' && result.matches_n !== 1) {
       return {
@@ -1163,10 +1392,11 @@ export function registerBrowserCommands(program: Command): Command {
     addSemanticLocatorOptions(get.command('text'))
       .argument('[target]', 'Numeric ref (from browser state / find), CSS selector, or omit when using --role/--name/etc.')
       .option('--nth <n>', 'Pick the nth match (0-based) when <target> is a multi-match CSS selector')
-      .description('Element text content — JSON envelope {value, matches_n}'),
+      .option('--raw', 'Read DOM textContent, including hidden text and potentially sensitive script data')
+      .description('Read rendered element text — JSON envelope {value, matches_n, match_level}'),
   )
     .action(browserAction(async (page, target, opts) =>
-      runGetCommand(page, target, opts ?? {}, getTextResolvedJs(), 'text')));
+      runGetCommand(page, target, opts ?? {}, getTextResolvedJs({ raw: Boolean(opts?.raw) }), 'text')));
 
   addBrowserTabOption(
     addSemanticLocatorOptions(get.command('value'))
@@ -1361,6 +1591,18 @@ export function registerBrowserCommands(program: Command): Command {
       .description('Click element — JSON envelope {clicked, target, matches_n}'),
   )
     .action(browserAction(async (page, target, opts) => {
+      const locator = semanticLocatorFromOptions(opts ?? {});
+      if (locator && (target == null || String(target).trim() === '') && opts?.nth == null && typeof page.locatorClick === 'function') {
+        const { matches_n, match_level, click_method } = await page.locatorClick(locator);
+        emitResult({
+          clicked: true,
+          locator,
+          matches_n,
+          match_level,
+          ...(click_method && { click_method }),
+        });
+        return;
+      }
       const resolvedTarget = await resolveExplicitOrSemanticTarget(page, target, opts ?? {}, 'write');
       if (typeof resolvedTarget !== 'string' && 'error' in resolvedTarget) {
         emitFailure(resolvedTarget.error, EXIT_CODES.USAGE_ERROR);
@@ -1542,6 +1784,54 @@ export function registerBrowserCommands(program: Command): Command {
         return;
       }
       const result = await page.uploadFiles(resolvedTarget, resolvedFiles.files, parsed.opts);
+      emitResult(result);
+    }));
+
+  addBrowserTabOption(
+    addSemanticLocatorOptions(browser.command('paste'))
+      .argument('[files...]', 'Local file path(s) to paste')
+      .option('--target <target>', 'Numeric ref or CSS selector to focus and paste into (defaults to the currently focused element)')
+      .option('--nth <n>', 'When --target is a multi-match CSS selector, pick the nth match (0-based)')
+      .description('Paste local file(s) into the focused or targeted element via a ClipboardEvent — JSON envelope {pasted, files, file_names, target, default_prevented}'),
+  )
+    .action(browserAction(async (page, files, opts) => {
+      if (typeof page.pasteFiles !== 'function') throw new Error('browser paste is not supported by this browser backend');
+      const explicitTarget = typeof opts?.target === 'string' && opts.target.trim() ? opts.target.trim() : undefined;
+      const hasSemantic = !!semanticLocatorFromOptions(opts ?? {});
+      if (explicitTarget && hasSemantic) {
+        emitFailure({
+          code: 'usage_error',
+          message: 'Pass either --target or semantic locator flags (--role/--name/--label/etc.), not both.',
+        }, EXIT_CODES.USAGE_ERROR);
+        return;
+      }
+      const parsed = nthToResolveOpts(opts?.nth);
+      if ('error' in parsed) {
+        emitFailure({ code: 'usage_error', message: parsed.error }, EXIT_CODES.USAGE_ERROR);
+        return;
+      }
+      if (!explicitTarget && !hasSemantic && parsed.opts.nth !== undefined) {
+        emitFailure({
+          code: 'usage_error',
+          message: '--nth requires --target or semantic locator flags.',
+        }, EXIT_CODES.USAGE_ERROR);
+        return;
+      }
+      const validatedFiles = validatePasteFilePaths(files);
+      if ('error' in validatedFiles) {
+        emitFailure(validatedFiles.error, EXIT_CODES.USAGE_ERROR);
+        return;
+      }
+      let resolvedTarget: string | undefined;
+      if (explicitTarget || hasSemantic) {
+        const target = await resolveWriteTargetOrPrint(page, explicitTarget, opts ?? {});
+        if (!target) return;
+        resolvedTarget = target;
+      }
+      const result = await page.pasteFiles(validatedFiles.files, {
+        ...(resolvedTarget ? { target: resolvedTarget } : {}),
+        ...parsed.opts,
+      });
       emitResult(result);
     }));
 
@@ -2158,7 +2448,7 @@ export function registerBrowserCommands(program: Command): Command {
 
 
   function addScopeOptions(command: Command, native = false): void {
-    native ||= command.name() === 'chrome';
+    native ||= command.name() === 'chrome' || command.name() === 'session';
     if (!command.commands.length) {
       if (!native) {
         command.option('--session <name>', 'Required page session');

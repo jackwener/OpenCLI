@@ -2,7 +2,6 @@ import { cli, Strategy } from '@jackwener/opencli/registry';
 import { ArgumentError, EmptyResultError } from '@jackwener/opencli/errors';
 import {
     GEMINI_DOMAIN,
-    ensureGeminiPage,
     getGeminiConversationList,
 } from './utils.js';
 
@@ -44,7 +43,6 @@ export const historyCommand = cli({
         if (!Number.isInteger(rawLimit) || rawLimit < 1 || rawLimit > 200) {
             throw new ArgumentError('limit', 'must be a positive integer ≤ 200');
         }
-        await ensureGeminiPage(page);
         const conversations = await getGeminiConversationList(page);
         if (!conversations.length) {
             throw new EmptyResultError(
