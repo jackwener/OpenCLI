@@ -16,6 +16,7 @@
 | `opencli bilibili feed` | Read the following feed, or a specific user's dynamics by uid/name |
 | `opencli bilibili feed-detail` | Read one dynamic in detail, including exclusive content |
 | `opencli bilibili subtitle` | |
+| `opencli bilibili danmaku` | Read timestamped bullet comments with optional part and time-range filters |
 | `opencli bilibili video` | Get one video's metadata (title, author, duration, stats) by BV / URL / b23.tv link |
 | `opencli bilibili summary` | Get the official AI video summary and timestamped outline by BV / URL / b23.tv link |
 | `opencli bilibili comments` | Read top-level comments; `--parent` reads replies under a comment, `--top` reads only pinned comments |
@@ -73,6 +74,7 @@ opencli bilibili feed-detail 1234567890123456789
 
 # Fetch subtitles
 opencli bilibili subtitle BV1xx411c7mD --lang zh-CN
+opencli bilibili danmaku BV1xx411c7mD --page 1 --from 30 --to 90 --limit 20
 
 # Inspect one video's metadata
 opencli bilibili video BV1xx411c7mD
@@ -111,6 +113,7 @@ opencli bilibili hot -v
 ## Notes
 
 - `subtitle` includes the selected track's `language` and `track_type` on every row. `track_type` is `ai` for an AI-marked track, `cc` for an explicitly non-AI track, and `null` when the source does not identify the track type. An unavailable `--lang` gives `EMPTY_RESULT`. Omit it to read the first track.
+- `danmaku` accepts `--page` (1-based part number), `--from`/`--to` (inclusive playback seconds), and `--limit` (`1..2000`, default `100`). Empty ranges raise `EmptyResultError`; missing or out-of-range `sent_at` timestamps emit `null`.
 
 - `opencli bilibili feed` without `uid` reads your following feed
 - `opencli bilibili feed <uid-or-name>` reads a specific user's dynamics
