@@ -11,6 +11,7 @@ import { log } from '@jackwener/opencli/logger';
 import { metricCount } from './note-helpers.js';
 import { PINIA_ACCESS_JS } from './pinia-helpers.js';
 import { unwrapEvaluateResult } from './shared.js';
+import { searchXhsUsers, XHS_USER_SEARCH_COLUMNS } from './user-search.js';
 const CONTENT_WAIT_SECONDS = 20;
 const XHS_SEARCH_SITE = {
     site: 'xiaohongshu',
@@ -1323,16 +1324,38 @@ export async function runSearch(page, kwargs, siteConfig = XHS_SEARCH_SITE) {
     }
 }
 
+function assertNoNoteOnlySearchFlags(kwargs) {
+    const optionSources = kwargs?.__opencliOptionSources && typeof kwargs.__opencliOptionSources === 'object'
+        ? kwargs.__opencliOptionSources
+        : null;
+    const incompatible = [];
+    for (const { arg, defaultValue } of SEARCH_FILTERS) {
+        const value = kwargs?.[arg];
+        const explicitCli = optionSources?.[arg] === 'cli';
+        const nonDefaultValue = value !== undefined && value !== defaultValue;
+        if (explicitCli || nonDefaultValue) {
+            incompatible.push(`--${arg}`);
+        }
+    }
+    if (incompatible.length > 0) {
+        throw new ArgumentError(
+            `${incompatible.join(', ')} cannot be used with --type user (these filters apply only to note search).`,
+            'Remove the note-only filter flags or omit --type user to search notes.',
+        );
+    }
+}
+
 export const command = cli({
     site: 'xiaohongshu',
     name: 'search',
     access: 'read',
-    description: '搜索小红书笔记',
+    description: '搜索小红书笔记（--type user 时搜索用户）',
     domain: 'www.xiaohongshu.com',
     strategy: Strategy.COOKIE,
     navigateBefore: false,
     args: [
         { name: 'query', required: true, positional: true, help: 'Search keyword' },
+        { name: 'type', type: 'string', default: 'notes', choices: ['notes', 'user'], help: 'notes (default) searches notes; user searches accounts and returns user_id/nickname/red_id/avatar/desc/fans/notes_count/url rows' },
         { name: 'limit', type: 'int', default: 20, help: 'Number of results' },
         { name: 'sort', type: 'string', default: 'comprehensive', choices: ['comprehensive', 'latest', 'most-liked', 'most-commented', 'most-collected'], help: 'Sort order' },
         { name: 'note-type', type: 'string', default: 'all', choices: ['all', 'video', 'image'], help: 'Note type' },
@@ -1340,8 +1363,27 @@ export const command = cli({
         { name: 'scope', type: 'string', default: 'all', choices: ['all', 'seen', 'unseen', 'following'], help: 'Search scope' },
         { name: 'location', type: 'string', default: 'all', choices: ['all', 'same-city', 'nearby'], help: 'Location distance' },
     ],
-    columns: ['rank', 'title', 'author', 'likes', 'collects', 'comments', 'published_at', 'url', 'author_url'],
-    func: async (page, kwargs) => runSearch(page, kwargs, XHS_SEARCH_SITE),
+    // Union of the note-row and user-row shapes: one command emits two row
+    // types (--type notes | user), and table output would otherwise drop
+    // every user-only key. Shared keys (rank/title/url) appear once.
+    columns: ['rank', 'title', 'author', 'likes', 'collects', 'comments', 'published_at', 'url', 'author_url',
+        ...XHS_USER_SEARCH_COLUMNS.filter((c) => !['rank', 'title', 'url'].includes(c))],
+    func: async (page, kwargs) => {
+        const searchType = kwargs.type ?? 'notes';
+        if (searchType === 'user') {
+            assertNoNoteOnlySearchFlags(kwargs);
+            const query = String(kwargs.query ?? '').trim();
+            if (!query) {
+                throw new ArgumentError('Xiaohongshu search requires a non-empty query.');
+            }
+            const limit = parseLimit(kwargs.limit);
+            return await searchXhsUsers(page, query, limit, XHS_SEARCH_SITE.webHost);
+        }
+        if (searchType !== 'notes') {
+            throw new ArgumentError(`--type must be one of: notes, user, got ${JSON.stringify(searchType)}`);
+        }
+        return runSearch(page, kwargs, XHS_SEARCH_SITE);
+    },
 });
 export const __test__ = {
     WAIT_FOR_CONTENT_JS,

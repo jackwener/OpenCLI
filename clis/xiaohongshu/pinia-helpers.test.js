@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { JSDOM } from 'jsdom';
 import { ArgumentError } from '@jackwener/opencli/errors';
 import { buildWaitForStoreJs, normalizeXhsAvatar, parseXhsCount, PINIA_ACCESS_JS, requireXhsUserId, xhsProfileUrl } from './pinia-helpers.js';
 
@@ -61,5 +62,40 @@ describe('xiaohongshu pinia-helpers', () => {
         // Must be a syntactically valid expression.
         expect(() => new Function(`return (${wait});`)).not.toThrow();
         expect(() => new Function(`${PINIA_ACCESS_JS}`)).not.toThrow();
+    });
+
+    describe('buildWaitForStoreJs in JSDOM', () => {
+        it('fails fast with login_wall when on /login or when user.loggedIn is false', async () => {
+            const loginDom = new JSDOM('<div id="app"></div>', { url: 'https://www.xiaohongshu.com/login', runScripts: 'outside-only' });
+            const startedAt = Date.now();
+            const loginResult = await loginDom.window.eval(buildWaitForStoreJs('search', 5000));
+            expect(loginResult).toBe('login_wall');
+            expect(Date.now() - startedAt).toBeLessThan(1500);
+            loginDom.window.close();
+
+            const loggedOutDom = new JSDOM('<div id="app"></div>', { url: 'https://www.xiaohongshu.com/search_result?keyword=ml', runScripts: 'outside-only' });
+            const stores = new Map([['user', { loggedIn: false }]]);
+            loggedOutDom.window.document.querySelector('#app').__vue_app__ = { config: { globalProperties: { $pinia: { _s: stores } } } };
+            const loggedOutResult = await loggedOutDom.window.eval(buildWaitForStoreJs('search', 5000));
+            expect(loggedOutResult).toBe('login_wall');
+            loggedOutDom.window.close();
+        });
+
+        it('rejects untrusted hosts or http protocol with wrong_host and stays host-aware for rednote', async () => {
+            const evilDom = new JSDOM('<div id="app"></div>', { url: 'https://evil.example/search_result?keyword=ml', runScripts: 'outside-only' });
+            expect(await evilDom.window.eval(buildWaitForStoreJs('search', 5000))).toBe('wrong_host');
+            evilDom.window.close();
+
+            const httpDom = new JSDOM('<div id="app"></div>', { url: 'http://www.xiaohongshu.com/search_result?keyword=ml', runScripts: 'outside-only' });
+            expect(await httpDom.window.eval(buildWaitForStoreJs('search', 5000))).toBe('wrong_host');
+            httpDom.window.close();
+
+            const rednoteDom = new JSDOM('<div id="app"></div>', { url: 'https://www.rednote.com/search_result?keyword=ml', runScripts: 'outside-only' });
+            const stores = new Map([['search', { getUserLists: () => {} }]]);
+            rednoteDom.window.document.querySelector('#app').__vue_app__ = { config: { globalProperties: { $pinia: { _s: stores } } } };
+            expect(await rednoteDom.window.eval(buildWaitForStoreJs('search', 5000, 'www.rednote.com'))).toBe('ready');
+            expect(await rednoteDom.window.eval(buildWaitForStoreJs('search', 5000, 'www.xiaohongshu.com'))).toBe('wrong_host');
+            rednoteDom.window.close();
+        });
     });
 });

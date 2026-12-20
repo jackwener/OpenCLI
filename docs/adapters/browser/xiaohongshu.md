@@ -6,7 +6,7 @@
 
 | Command | Description |
 |---------|-------------|
-| `opencli xiaohongshu search` | Search notes by keyword (returns title, author, likes, URL) |
+| `opencli xiaohongshu search` | Search notes by keyword (returns title, author, likes, URL); `--type user` searches accounts instead |
 | `opencli xiaohongshu ask` | Ask 点点 and return its answer with citation sources (`sources[]` in JSON) |
 | `opencli xiaohongshu note` | Read full note content (title, author, description, likes, collects, comments, tags) |
 | `opencli xiaohongshu comments` | Read comments from a note (`--with-replies` for nested 楼中楼 replies) |
@@ -15,6 +15,7 @@
 | `opencli xiaohongshu live-comment-send` | Post a comment into a live room (verified by input clearing + the comment appearing in the stream) |
 | `opencli xiaohongshu notifications` | User notifications (mentions, likes, connections) |
 | `opencli xiaohongshu user` | Get public notes from a user profile |
+| `opencli xiaohongshu user-info` | Profile card for one user (nickname, red_id, desc, fans, follows, likes_collects, avatar, follow status) |
 | `opencli xiaohongshu saved` | List saved/collected notes (`/user/profile/<id>?tab=fav&subTab=note`) |
 | `opencli xiaohongshu liked` | List liked notes (`/user/profile/<id>?tab=liked&subTab=note`) |
 | `opencli xiaohongshu download` | Download the ordered images and one highest-resolution video from a note without forwarding browser cookies |
@@ -25,6 +26,7 @@
 | `opencli xiaohongshu comment-delete` | Delete one of your own comments on a note (requires `--execute`) |
 | `opencli xiaohongshu follow` | Follow a user through the page's own `user` store action and verify the relation after reload |
 | `opencli xiaohongshu unfollow` | Unfollow a user from the profile UI, confirm the modal, and verify the button state flips |
+| `opencli xiaohongshu user-following` | Accounts the logged-in user follows (the web app exposes no endpoint for other users' lists) |
 | `opencli xiaohongshu creator-notes` | Creator's note list with per-note metrics (`views`, `likes`, `collects`, `comments`, `shares`, `impressions`, `followers_gained`, `avg_watch_sec`, `cover_ctr`, `cover_url`) |
 | `opencli xiaohongshu creator-note-detail` | Detailed analytics by note ID or Creator Center detail URL from `creator-notes` (core/interaction metrics, completion/retention rates, `cover_url`, `note_type`, audience, trends) |
 | `opencli xiaohongshu creator-notes-summary` | Combined note list + detail analytics summary |
@@ -38,6 +40,15 @@ Creator Center links use IDs from the analytics response or the same note card. 
 ```bash
 # Search for notes
 opencli xiaohongshu search 美食 --limit 10
+
+# Search for user accounts
+opencli xiaohongshu search 机器学习 --type user --limit 10
+
+# Read a user profile card
+opencli xiaohongshu user-info 5d8f88dc0000000001005d3a
+
+# List accounts followed by the logged-in user
+opencli xiaohongshu user-following --limit 50
 
 # Combine visible search-panel filters
 opencli xiaohongshu search 美食 --sort latest --note-type video --publish-time week
@@ -110,12 +121,15 @@ Creator Center commands observe only the requested analytics endpoints while the
 >
 > `ask` returns the answer and ordered citations. An ID alone does not establish a usable web link. When a link is unavailable or belongs to another note, `url` stays empty, `warning` reports the count, and the original note ID, title and rank remain available. Each source also carries the engagement and identity metadata 点点 returns: `like_count`, `note_type` (`normal`/`video`), `user_id`, and `published_at` (each omitted when 点点 does not provide it), so citation analysis can read likes and note format without a follow-up `search`/`note` round-trip.
 > `delete-note` operates in creator center and accepts a 24-character note ID or exact Xiaohongshu note URL; it defaults to dry-run verification and only deletes with `--execute`.
+> `user-following` only works for the logged-in account (no argument, or your own id): the web app has no endpoint for other users' following lists — the profile's "关注 N" counter is plain text — so passing another user id fails with an `ArgumentError` before anything is captured. The rows come from the IM widget's own `/api/im/web/users/following/all` request, read through extension network capture rather than replayed, and carry `user_id`, `nickname`, `avatar` and `url` only (`desc` and `fans` are `null`).
 > `comment` posts a top-level comment on a note and refuses to send anything without `--execute` (without it you get an `ArgumentError` before any navigation or request). It does not click the UI — the send button is intercepted by overlays here, and a click that quietly does nothing looks exactly like one that posted. There is no Pinia action for posting a comment either (the note store holds only comment *view* state), so the command reaches the note page's own bundled API module through webpack's runtime and calls the wrapper that posts to `/api/sns/web/v1/comment/post`, which is how the signed `X-s`/`X-t`/`X-S-Common` headers get produced. That wrapper is located by matching the endpoint in its source, not by its minified export name, which changes on every xiaohongshu build. The target should be a full signed note URL with `xsec_token`; a bare 24-character hex note ID is accepted but often fails to open. Navigation is paced by the shared risk-control helper, and the command posts **exactly once** — it never retries, because a retried comment is a duplicate comment.
 > On success the row is `status: "success"` with `comment_id`, `verified: true`, and `url` pointing at the comment (`<note url>#comment-<id>`). When xiaohongshu accepts the write but returns no comment id, the command **still reports success** (`status: "posted-unverified"`, `verified: false`, `url` = the note URL) and prints `COMMENT_UNVERIFIED` on stderr. Treat that as "sent, go check the note", never as a failure to retry.
 > `comment-delete` removes one of your own comments and takes the `comment_id` that `comment` printed (the `comments` read command does not expose ids). It goes through the same bundled API module, calling the wrapper for `/api/sns/web/v1/comment/delete` — on the web the "…" affordance only appears while the pointer is over the comment and the menu then opens on *click*, not on hover — reading it as a hover-expanded menu is the natural mistake and wastes a lot of time, and long-pressing your own comment in the mobile app opens the note share sheet rather than a delete option. Its error handling is deliberately the **opposite** of `comment`'s: posting is not idempotent, so an accepted-but-unconfirmed post is reported as success to stop callers double-posting, whereas deleting is idempotent, so an unconfirmed delete **fails loudly** — re-running it is harmless, while a false success would leave the comment up. `--execute` is required for both.
 > `follow` and `unfollow` are write commands on the public profile page. Both verify the browser stayed on the requested `/user/profile/<id>` target first. `follow` no longer clicks the button (the click was intercepted by a modal in practice); it calls the Pinia `user` store's `toFollow` action — the same code path the site's own button uses, so the signed `X-s`/`X-t`/`X-S-Common` headers are produced by the page. An account you already follow returns `{ ok: true, already_following: true }` without issuing a write. `unfollow` still drives the UI and confirms the modal.
 > `follow` reads the resulting relation from the follow API's own response. When that response carries no `fstatus`, it re-reads the profile — bouncing through `/explore` first, because `goto` to the same URL is a soft navigation here and leaves the pre-follow `userPageData` in place. If the read-back is still inconclusive the command **still reports success** (`ok: true`, `status: "followed-unverified"`, `verified: false`) and prints `FOLLOW_UNVERIFIED` on stderr: the write was accepted, and since the command is not idempotent, reporting a landed follow as a failure would make callers retry and follow twice. Check the profile in the browser when you see that marker.
 > `publish --card-text` uses creator-center 文字配图. It requires generated card images to appear in the current composer before filling title/body or submitting. If you request `--card-style`, that exact live page style must be selected; unavailable styles fail instead of silently falling back.
+> `user-info` reads the profile store (`user.userPageData`, falling back to `__INITIAL_STATE__.user.userPageData`) after `userFetchingStatus` finishes loading, so it needs no signed API call: `fans` / `follows` / `likes_collects` are numbers, `following` is a boolean derived from `follow_status` (`none|follows|fans|both`), and `notes_count` is `null` because the web profile does not expose it.
+> `search --type user` drives the search page's own `search` store (`getUserLists` / `loadMoreUsers`, the "用户" tab) instead of replaying the signed user-search request, deduplicates results by `user_id` across pages, and returns `user_id`, `nickname`, `red_id`, `avatar`, `desc`, `fans`, `notes_count`, `followed`, `url`; counts are numbers, unknown values are `null` (the user-search API carries no bio, so `desc` is usually `null`). Note-only filter flags (`--sort`, `--note-type`, `--publish-time`, `--scope`, `--location`) are rejected with `ArgumentError` when `--type user` is passed. Pass a `user_id` on to `user-info` for the full profile card.
 
 ## Prerequisites
 
