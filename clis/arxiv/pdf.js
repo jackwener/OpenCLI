@@ -4,6 +4,7 @@
 // fetch it themselves and re-derive a filename. This command resolves the ID,
 // downloads once, and verifies the payload really is a PDF rather than the HTML
 // error page arXiv serves for IDs it cannot resolve.
+import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { httpDownload } from '@jackwener/opencli/download';
@@ -37,6 +38,7 @@ async function discard(filePath) {
 
 cli({
     site: 'arxiv',
+    domain: 'arxiv.org',
     name: 'pdf',
     access: 'read',
     description: 'Download an arXiv paper PDF (arxiv.org/pdf/<id>)',
@@ -52,26 +54,32 @@ cli({
         const outputDir = String(args.output == null ? './arxiv-pdfs' : args.output);
         // Pre-2007 IDs contain a slash; flatten it so the file stays in one directory.
         const destPath = path.join(outputDir, id.replace(/\//g, '_') + '.pdf');
-        const url = 'https://arxiv.org/pdf/' + id;
+        const url = 'https://arxiv.org/pdf/' + id.split('/').map(encodeURIComponent).join('/');
         await fs.promises.mkdir(outputDir, { recursive: true });
         // Download beside the destination under a temporary name. The final name is
         // only created by the atomic rename below, so a failed download or a non-PDF
         // response leaves any existing valid file untouched.
         const tempPath = path.join(
             outputDir,
-            '.' + path.basename(destPath) + '.' + process.pid + '-' + Date.now() + '.part',
+            '.' + path.basename(destPath) + '.' + crypto.randomUUID() + '.part',
         );
         try {
             const result = await httpDownload(url, tempPath, { timeout: 120000, includeContentType: true });
             if (!result.success) {
-                throw new CommandExecutionError('Failed to download ' + url + ': ' + (result.error || 'unknown error'));
+                throw new CommandExecutionError(
+                    'Failed to download ' + url + ': ' + (result.error || 'unknown error'),
+                    'Check network connectivity and verify the arXiv ID.',
+                );
             }
             // A server can claim application/pdf and still send an HTML error page,
             // and a missing content type says nothing about the payload, so the bytes
             // themselves decide whether the download succeeded.
             if (!(await isPdfFile(tempPath))) {
                 const received = result.contentType ? ' but received ' + result.contentType : '';
-                throw new CommandExecutionError('Expected a PDF from ' + url + received + '. Verify the ID with "opencli arxiv paper ' + id + '".');
+                throw new CommandExecutionError(
+                    'Expected a PDF from ' + url + received + '. Verify the ID with "opencli arxiv paper ' + id + '".',
+                    'Verify the paper ID exists and retry.',
+                );
             }
             const { size } = await fs.promises.stat(tempPath);
             await fs.promises.rename(tempPath, destPath);

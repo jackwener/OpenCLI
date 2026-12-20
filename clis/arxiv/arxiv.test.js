@@ -1,10 +1,13 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { getRegistry } from '@jackwener/opencli/registry';
 
+import './bibtex.js';
 import './paper.js';
 import './search.js';
+import './since.js';
 
 import {
+    fetchArxivBibtex,
     normalizeArxivCategory,
     normalizeArxivId,
     normalizeArxivLimit,
@@ -207,11 +210,18 @@ describe('arxiv since / bibtex', () => {
     expect(() => resolveSubmittedRange({ days: 0 })).toThrow('positive integer');
   });
 
-  it('normalizeArxivId accepts new, versioned and legacy IDs and rejects junk', () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('normalizeArxivId accepts new, versioned, uppercase V, and legacy IDs while rejecting v0 and junk', () => {
     expect(normalizeArxivId('1706.03762')).toBe('1706.03762');
     expect(normalizeArxivId('1706.03762v7')).toBe('1706.03762v7');
+    expect(normalizeArxivId('1706.03762V1')).toBe('1706.03762v1');
     expect(normalizeArxivId('cs/0701001')).toBe('cs/0701001');
+    expect(normalizeArxivId('cs/0701001V2')).toBe('cs/0701001v2');
     expect(normalizeArxivId('hep-th/9901001')).toBe('hep-th/9901001');
+    expect(() => normalizeArxivId('1706.03762v0')).toThrow('Invalid arXiv ID');
+    expect(() => normalizeArxivId('1706.03762V0')).toThrow('Invalid arXiv ID');
+    expect(() => normalizeArxivId('cs/0701001v0')).toThrow('Invalid arXiv ID');
     expect(() => normalizeArxivId('not-an-id')).toThrow('Invalid arXiv ID');
     expect(() => normalizeArxivId('')).toThrow('Invalid arXiv ID');
   });
@@ -229,6 +239,70 @@ describe('arxiv since / bibtex', () => {
     expect(parsed.fields.primaryclass).toBe('cs.CL');
     expect(parsed.fields.author).toContain('Ashish Vaswani');
     expect(parseBibtexEntry('not bibtex at all')).toBeNull();
+  });
+
+  it('parseBibtexEntry handles nested braces across lines, escaped braces, quotes, and unbraced numbers', () => {
+    const complex = [
+      '@article{legacy2007foo,',
+      '  title={Foo {Bar}',
+      '         and {Baz \\{Qux\\}}},',
+      '  author="Jane {Doe} and John Smith",',
+      '  year=2023,',
+      '  eprint={cs/0701001},',
+      '  primaryClass={cs.AI}',
+      '}',
+    ].join('\n');
+
+    const parsed = parseBibtexEntry(complex);
+    expect(parsed).toEqual({
+      entryType: 'article',
+      citeKey: 'legacy2007foo',
+      fields: {
+        title: 'Foo {Bar} and {Baz \\{Qux\\}}',
+        author: 'Jane {Doe} and John Smith',
+        year: '2023',
+        eprint: 'cs/0701001',
+        primaryclass: 'cs.AI',
+      },
+    });
+    expect(parseBibtexEntry('@misc{unclosed, title={Foo {Bar}')).toBeNull();
+    expect(parseBibtexEntry('@misc{missing_end, title={Foo}')).toBeNull();
+  });
+
+  it('fetchArxivBibtex and bibtex command keep slash in legacy IDs and attach an AbortSignal', async () => {
+    const legacyBibtex = [
+      '@misc{doe2007legacy,',
+      '  title={Legacy {ID}\n    Paper},',
+      '  author={Jane Doe},',
+      '  year=2007,',
+      '  eprint={cs/0701001},',
+      '  primaryClass={cs.AI},',
+      '}',
+    ].join('\n');
+    const fetchMock = vi.fn(async () => new Response(legacyBibtex, { status: 200 }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const direct = await fetchArxivBibtex('cs/0701001');
+    expect(direct.url).toBe('https://arxiv.org/bibtex/cs/0701001');
+    expect(fetchMock).toHaveBeenCalledWith(
+      'https://arxiv.org/bibtex/cs/0701001',
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    );
+
+    const [row] = await getRegistry().get('arxiv/bibtex').func({ id: 'cs/0701001V1' });
+    expect(fetchMock).toHaveBeenLastCalledWith(
+      'https://arxiv.org/bibtex/cs/0701001v1',
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    );
+    expect(row).toMatchObject({
+      id: 'cs/0701001',
+      cite_key: 'doe2007legacy',
+      title: 'Legacy {ID} Paper',
+      authors: 'Jane Doe',
+      year: '2007',
+      primary_class: 'cs.AI',
+      url: 'https://arxiv.org/abs/cs/0701001',
+    });
   });
 });
 

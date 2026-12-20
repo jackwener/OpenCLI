@@ -18,6 +18,7 @@ import {
 
 cli({
     site: 'arxiv',
+    domain: 'arxiv.org',
     name: 'since',
     access: 'read',
     description: 'List arXiv submissions in a category within a date window (default: last 7 days, UTC)',
@@ -26,8 +27,8 @@ cli({
     args: [
         { name: 'category', positional: true, required: true, help: 'arXiv category (e.g. cs.CL, cs.LG, math.PR, q-bio.NC)' },
         { name: 'days', type: 'int', help: 'Look back N days including today (default 7). Cannot be combined with --from/--to.' },
-        { name: 'from', type: 'string', help: 'Window start, inclusive (YYYY-MM-DD, UTC)' },
-        { name: 'to', type: 'string', help: 'Window end, inclusive (YYYY-MM-DD, UTC; default: today)' },
+        { name: 'from', type: 'str', help: 'Window start, inclusive (YYYY-MM-DD, UTC)' },
+        { name: 'to', type: 'str', help: 'Window end, inclusive (YYYY-MM-DD, UTC; default: today)' },
         { name: 'limit', type: 'int', default: 50, help: 'Max results (max 200)' },
     ],
     columns: ['id', 'title', 'authors', 'published', 'primary_category', 'url'],

@@ -1959,6 +1959,7 @@
     "name": "bibtex",
     "description": "Get the BibTeX citation record for an arXiv paper",
     "access": "read",
+    "domain": "arxiv.org",
     "strategy": "public",
     "browser": false,
     "args": [
@@ -2023,6 +2024,7 @@
     "name": "pdf",
     "description": "Download an arXiv paper PDF (arxiv.org/pdf/<id>)",
     "access": "read",
+    "domain": "arxiv.org",
     "strategy": "public",
     "browser": false,
     "args": [
@@ -2130,6 +2132,7 @@
     "name": "since",
     "description": "List arXiv submissions in a category within a date window (default: last 7 days, UTC)",
     "access": "read",
+    "domain": "arxiv.org",
     "strategy": "public",
     "browser": false,
     "args": [
@@ -2148,13 +2151,13 @@
       },
       {
         "name": "from",
-        "type": "string",
+        "type": "str",
         "required": false,
         "help": "Window start, inclusive (YYYY-MM-DD, UTC)"
       },
       {
         "name": "to",
-        "type": "string",
+        "type": "str",
         "required": false,
         "help": "Window end, inclusive (YYYY-MM-DD, UTC; default: today)"
       },

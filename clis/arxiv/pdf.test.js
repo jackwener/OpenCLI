@@ -53,6 +53,9 @@ describe('arxiv pdf', () => {
 
     const [row] = await cmd.func({ id: '1706.03762', output: dir });
 
+    expect(path.basename(mockHttpDownload.mock.calls[0][1])).toMatch(
+      /^\.1706\.03762\.pdf\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.part$/i,
+    );
     expect(row).toMatchObject({
       id: '1706.03762',
       status: 'downloaded',

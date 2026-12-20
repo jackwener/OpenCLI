@@ -11,6 +11,7 @@ import { fetchArxivBibtex, normalizeArxivId, parseBibtexEntry } from './utils.js
 
 cli({
     site: 'arxiv',
+    domain: 'arxiv.org',
     name: 'bibtex',
     access: 'read',
     description: 'Get the BibTeX citation record for an arXiv paper',
@@ -25,7 +26,10 @@ cli({
         const record = await fetchArxivBibtex(id);
         const parsed = parseBibtexEntry(record.bibtex);
         if (!parsed) {
-            throw new CommandExecutionError('Could not parse the BibTeX record arXiv returned for ' + id + '. Re-run with --trace on to inspect the raw payload.');
+            throw new CommandExecutionError(
+                'Could not parse the BibTeX record arXiv returned for ' + id + '. Re-run with --trace on to inspect the raw payload.',
+                'Re-run with --trace on to inspect the raw BibTeX payload from arxiv.org.',
+            );
         }
         const fields = parsed.fields;
         const eprint = fields.eprint || id;
