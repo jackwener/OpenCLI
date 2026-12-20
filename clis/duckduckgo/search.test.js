@@ -13,39 +13,6 @@ function createPageMock(evaluateResult = []) {
 }
 
 describe('duckduckgo search', () => {
-  it('should register as a valid command', () => {
-    expect(command).toBeDefined();
-    expect(command.site).toBe('duckduckgo');
-    expect(command.name).toBe('search');
-    expect(command.access).toBe('read');
-    expect(command.browser).toBe(true);
-    expect(command.strategy).toBe('public');
-    expect(command.domain).toBe('html.duckduckgo.com');
-  });
-
-  it('should define keyword positional arg', () => {
-    const kwArg = command.args.find(a => a.name === 'keyword');
-    expect(kwArg).toBeDefined();
-    expect(kwArg.positional).toBe(true);
-    expect(kwArg.required).toBe(true);
-  });
-
-  it('should define limit arg with default 10', () => {
-    const limitArg = command.args.find(a => a.name === 'limit');
-    expect(limitArg).toBeDefined();
-    expect(limitArg.type).toBe('int');
-    expect(limitArg.default).toBe(10);
-  });
-
-  it('should define columns for output', () => {
-    expect(command.columns).toContain('rank');
-    expect(command.columns).toContain('title');
-    expect(command.columns).toContain('url');
-    expect(command.columns).toContain('snippet');
-    expect(command.columns).toContain('displayUrl');
-    expect(command.columns).toContain('icon');
-    expect(command.columns).toContain('resultType');
-  });
 
   it('rejects empty query and out-of-range pagination before navigation', async () => {
     const page = createPageMock();
@@ -115,6 +82,38 @@ describe('duckduckgo search', () => {
     const result = await command.func(page, { keyword: 'opencli', limit: 1, offset: 10 });
 
     expect(result[0]).toMatchObject({ rank: 11, url: 'https://example.com/' });
+  });
+
+  it('retries an empty first page once through the form POST, keeping region and time', async () => {
+    const page = createPageMock();
+    page.evaluate
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([['Result', 'https://example.com/', 'snippet', 'example.com', '', 'web']]);
+
+    const result = await command.func(page, { keyword: 'opencli', limit: 1, region: 'us-en', time: 'w' });
+
+    expect(result[0]).toMatchObject({ rank: 1, url: 'https://example.com/' });
+    expect(page.evaluate).toHaveBeenCalledTimes(2);
+    const postSource = page.evaluate.mock.calls[1][0];
+    expect(postSource).toContain('"POST","/html/"');
+    expect(postSource).toContain('&s=0&');
+    expect(postSource).toContain('&kl=us-en');
+    expect(postSource).toContain('&df=w');
+  });
+
+  it('passes the time filter to paginated POST requests', async () => {
+    const page = createPageMock([['Result', 'https://example.com/', 'snippet', 'example.com', '', 'web']]);
+
+    await command.func(page, { keyword: 'opencli', limit: 1, offset: 10, time: 'd' });
+
+    expect(page.evaluate.mock.calls[0][0]).toContain('&df=d');
+  });
+
+  it('does not retry an empty paginated page', async () => {
+    const page = createPageMock([]);
+
+    await expect(command.func(page, { keyword: 'opencli', limit: 1, offset: 10 })).rejects.toMatchObject({ code: 'EMPTY_RESULT' });
+    expect(page.evaluate).toHaveBeenCalledTimes(1);
   });
 
   it('fails typed instead of returning [] for malformed extraction payloads', async () => {

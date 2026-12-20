@@ -12,6 +12,7 @@ import { fullName, strategyLabel } from './registry.js';
 
 export type SerializedArg = {
   name: string;
+  short?: string;
   type: string;
   required: boolean;
   valueRequired: boolean;
@@ -21,10 +22,11 @@ export type SerializedArg = {
   help: string;
 };
 
-/** Stable arg schema — every field is always present (no sparse objects). */
+/** Keep legacy fields stable and include short aliases only when declared. */
 export function serializeArg(a: Arg): SerializedArg {
   return {
     name: a.name,
+    ...(a.short ? { short: a.short } : {}),
     type: a.type ?? 'string',
     required: !!a.required,
     valueRequired: !!a.valueRequired,
@@ -50,7 +52,7 @@ export function serializeCommand(cmd: CliCommand) {
     columns: cmd.columns ?? [],
     domain: cmd.domain ?? null,
     example: formatCommandExample(cmd),
-    defaultFormat: cmd.defaultFormat ?? null,
+    defaultFormat: 'json',
     siteSession: cmd.siteSession ?? null,
   };
 }
@@ -90,7 +92,6 @@ export function formatCommandExample(cmd: CliCommand): string {
     parts.push(`--${arg.name}`);
     if (arg.type !== 'bool' && arg.type !== 'boolean') parts.push(formatValuePlaceholder(arg.name));
   }
-  parts.push('-f', 'yaml');
   return parts.join(' ');
 }
 
@@ -107,7 +108,7 @@ export function formatRegistryHelpText(cmd: CliCommand): string {
   meta.push(`Access: ${cmd.access}`);
   meta.push(`Browser: ${cmd.browser ? 'yes' : 'no'}`);
   if (cmd.domain) meta.push(`Domain: ${cmd.domain}`);
-  if (cmd.defaultFormat) meta.push(`Default format: ${cmd.defaultFormat}`);
+  meta.push('Default format: json');
   if (cmd.aliases?.length) meta.push(`Aliases: ${cmd.aliases.join(', ')}`);
   lines.push(meta.join(' | '));
   lines.push(`Example: ${formatCommandExample(cmd)}`);

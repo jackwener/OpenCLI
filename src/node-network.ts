@@ -1,4 +1,10 @@
-import { Agent, EnvHttpProxyAgent, fetch as undiciFetch, type Dispatcher } from 'undici';
+import { createRequire } from 'node:module';
+import type { Dispatcher } from 'undici';
+
+// Keep proxy configuration live per request. Metadata-only commands and
+// direct requests need neither a separate HTTP client nor a connection pool.
+const requireFromHere = createRequire(import.meta.url);
+const undici = () => requireFromHere('undici') as typeof import('undici');
 
 const LOOPBACK_NO_PROXY_ENTRIES = ['127.0.0.1', 'localhost', '::1'];
 
@@ -14,16 +20,6 @@ const PROXY_ENV_BY_PROTOCOL: Record<'http:' | 'https:', ProxyEnvKey[]> = {
   'http:': ['http_proxy', 'HTTP_PROXY', 'all_proxy', 'ALL_PROXY'],
   'https:': ['https_proxy', 'HTTPS_PROXY', 'all_proxy', 'ALL_PROXY'],
 };
-const DEFAULT_PORT_BY_PROTOCOL: Record<'http:' | 'https:', string> = {
-  'http:': '80',
-  'https:': '443',
-};
-
-export interface ProxyDecision {
-  mode: 'direct' | 'proxy';
-  proxyUrl?: string;
-}
-
 interface NoProxyEntry {
   host: string;
   port?: string;
@@ -33,11 +29,10 @@ interface ProxyConfig {
   httpProxy?: string;
   httpsProxy?: string;
   noProxy?: string;
-  noProxyEntries: NoProxyEntry[];
 }
 
 let installed = false;
-const directDispatcher = new Agent();
+let directDispatcher: Dispatcher | undefined;
 const proxyDispatcherCache = new Map<string, Dispatcher>();
 const nativeFetch = globalThis.fetch.bind(globalThis);
 
@@ -114,18 +109,9 @@ function serializeNoProxyEntry(entry: NoProxyEntry): string {
 
 function effectiveNoProxyValue(entries: NoProxyEntry[]): string | undefined {
   if (entries.length === 0) return undefined;
+  if (entries.some(entry => entry.host === '*')) return '*';
 
   return entries.map(serializeNoProxyEntry).join(',');
-}
-
-function matchesNoProxyEntry(url: URL, entry: NoProxyEntry): boolean {
-  const { host, port } = entry;
-  if (host === '*') return true;
-
-  const hostname = normalizeHostname(url.hostname);
-  const urlPort = url.port || DEFAULT_PORT_BY_PROTOCOL[url.protocol as 'http:' | 'https:'] || undefined;
-  if (port && port !== urlPort) return false;
-  return hostname === host || hostname.endsWith(`.${host}`);
 }
 
 function resolveProxyConfig(env: NodeJS.ProcessEnv = process.env): ProxyConfig {
@@ -141,7 +127,6 @@ function resolveProxyConfig(env: NodeJS.ProcessEnv = process.env): ProxyConfig {
       'ALL_PROXY',
     ]),
     noProxy: effectiveNoProxyValue(noProxyEntries),
-    noProxyEntries,
   };
 }
 
@@ -153,6 +138,7 @@ function createProxyDispatcher(config: ProxyConfig): Dispatcher {
   ]);
   const cached = proxyDispatcherCache.get(cacheKey);
   if (cached) return cached;
+  const { EnvHttpProxyAgent } = undici();
   const dispatcher = new EnvHttpProxyAgent({
     httpProxy: config.httpProxy,
     httpsProxy: config.httpsProxy,
@@ -174,20 +160,12 @@ export function hasProxyEnv(env: NodeJS.ProcessEnv = process.env): boolean {
   return Boolean(config.httpProxy || config.httpsProxy);
 }
 
-export function decideProxy(url: URL, env: NodeJS.ProcessEnv = process.env): ProxyDecision {
-  const config = resolveProxyConfig(env);
-  if (config.noProxyEntries.some((entry) => matchesNoProxyEntry(url, entry))) {
-    return { mode: 'direct' };
-  }
-
-  const proxyUrl = url.protocol === 'https:' ? config.httpsProxy : config.httpProxy;
-  if (!proxyUrl) return { mode: 'direct' };
-  return { mode: 'proxy', proxyUrl };
-}
-
 export function getNetworkDispatcher(env: NodeJS.ProcessEnv = process.env): Dispatcher {
   const config = resolveProxyConfig(env);
-  if (!config.httpProxy && !config.httpsProxy) return directDispatcher;
+  if (!config.httpProxy && !config.httpsProxy) {
+    const { Agent } = undici();
+    return directDispatcher ??= new Agent();
+  }
   return createProxyDispatcher(config);
 }
 
@@ -197,6 +175,7 @@ export async function fetchWithNodeNetwork(input: RequestInfo | URL, init: Reque
     return nativeFetch(input, init);
   }
 
+  const { fetch: undiciFetch } = undici();
   return (await undiciFetch(input as Parameters<typeof undiciFetch>[0], {
     ...init,
     dispatcher: getNetworkDispatcher(),

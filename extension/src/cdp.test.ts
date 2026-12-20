@@ -16,6 +16,7 @@ function createChromeMock() {
   const debuggerApi = {
     attach: vi.fn(async () => {}),
     detach: vi.fn(async () => {}),
+    getTargets: vi.fn(async () => [] as Array<{ id: string; type: string; url: string; title?: string; tabId?: number }>),
     sendCommand: vi.fn(async (_target: unknown, method: string) => {
       if (method === 'Runtime.evaluate') return { result: { value: 'ok' } };
       return {};
@@ -49,6 +50,32 @@ describe('cdp attach recovery', () => {
 
   afterEach(() => {
     vi.unstubAllGlobals();
+  });
+
+  it.each([{ discarded: true }, { status: 'unloaded' }])('stops on a sleeping target %o without changing browser policy or reloading', async state => {
+    const { chrome, debuggerApi } = createChromeMock();
+    const update = vi.fn(), reload = vi.fn();
+    Object.assign(chrome.tabs, { update, reload });
+    const tab = await chrome.tabs.get(1);
+    chrome.tabs.get.mockResolvedValue({ ...tab, ...state });
+    vi.stubGlobal('chrome', chrome);
+    const { ensureAttached } = await import('./cdp');
+    await expect(ensureAttached(1)).rejects.toMatchObject({ code: 'tab_discarded' });
+    expect(debuggerApi.attach).not.toHaveBeenCalled();
+    expect(update).not.toHaveBeenCalled();
+    expect(reload).not.toHaveBeenCalled();
+    chrome.tabs.get.mockResolvedValue(tab);
+    await ensureAttached(1);
+    expect(debuggerApi.attach).toHaveBeenCalledTimes(1);
+  });
+
+  it('reports a restricted attachment without retrying it or guessing which extension was responsible', async () => {
+    const { chrome, debuggerApi } = createChromeMock();
+    debuggerApi.attach.mockRejectedValue(new Error('Cannot access a chrome-extension:// URL of different extension.'));
+    vi.stubGlobal('chrome', chrome);
+    const { ensureAttached } = await import('./cdp');
+    await expect(ensureAttached(1)).rejects.toMatchObject({ code: 'attach_restricted', hint: expect.stringContaining('tab') });
+    expect(debuggerApi.attach).toHaveBeenCalledTimes(1);
   });
 
   it('does not mutate the DOM before a successful attach', async () => {
@@ -95,10 +122,10 @@ describe('cdp attach recovery', () => {
 
   it('falls back to a frame target when no same-target execution context exists', async () => {
     const { chrome, debuggerApi, debuggerEventListeners } = createChromeMock();
+    debuggerApi.getTargets = vi.fn(async () => [
+      { id: 'oopif-frame', type: 'other', url: 'https://frame.test', tabId: 1 },
+    ]);
     debuggerApi.sendCommand = vi.fn(async (target: any, method: string, _params?: any) => {
-      if (method === 'Target.setDiscoverTargets') return {};
-      if (method === 'Target.setAutoAttach') return {};
-      if (method === 'Target.getTargets') return { targetInfos: [{ targetId: 'oopif-frame', type: 'iframe', url: 'https://frame.test' }] };
       if (target?.targetId === 'oopif-frame' && method === 'Runtime.enable') return {};
       if (target?.targetId === 'oopif-frame' && method === 'Runtime.evaluate') {
         return { result: { value: 'frame-ok' } };
@@ -119,6 +146,53 @@ describe('cdp attach recovery', () => {
       { targetId: 'oopif-frame' },
       'Runtime.evaluate',
       expect.any(Object),
+    );
+    // CDP Target.getTargets is forbidden for extension clients — it must not be called.
+    expect(debuggerApi.sendCommand).not.toHaveBeenCalledWith(
+      expect.objectContaining({ tabId: 1 }),
+      'Target.getTargets',
+      expect.anything(),
+    );
+  });
+
+  it('does not fall back by URL when a same-src frame has a different target id (#2223)', async () => {
+    const { chrome, debuggerApi } = createChromeMock();
+    debuggerApi.getTargets = vi.fn(async () => [
+      { id: 'other-frame', type: 'other', url: 'https://frame.test', tabId: 1 },
+    ]);
+    vi.stubGlobal('chrome', chrome);
+
+    const mod = await import('./cdp');
+    mod.registerFrameTracking();
+
+    await expect(mod.evaluateInFrame(1, 'document.title', 'wanted-frame'))
+      .rejects.toThrow(/No iframe target found for frame wanted-frame.*other-frame https:\/\/frame\.test/);
+    // tab-level attach is legitimate; no frame target may be attached
+    expect(debuggerApi.attach).not.toHaveBeenCalledWith(
+      expect.objectContaining({ targetId: expect.anything() }),
+      expect.anything(),
+    );
+  });
+
+  it('resolves a frame only inside its own tab and only for frame-like target types', async () => {
+    const { chrome, debuggerApi } = createChromeMock();
+    debuggerApi.getTargets = vi.fn(async () => [
+      // exact id match, but the target belongs to another tab — must not resolve
+      { id: 'frame-1', type: 'other', url: 'https://elsewhere.test', tabId: 2 },
+      // exact id match, but page/service_worker targets are not frames
+      { id: 'frame-1', type: 'page', url: 'https://page.test', tabId: 1 },
+      { id: 'frame-1', type: 'service_worker', url: 'chrome-extension://x/sw.js', tabId: 1 },
+    ]);
+    vi.stubGlobal('chrome', chrome);
+
+    const mod = await import('./cdp');
+    mod.registerFrameTracking();
+
+    await expect(mod.evaluateInFrame(1, 'document.title', 'frame-1'))
+      .rejects.toThrow(/No iframe target found for frame frame-1/);
+    expect(debuggerApi.attach).not.toHaveBeenCalledWith(
+      expect.objectContaining({ targetId: expect.anything() }),
+      expect.anything(),
     );
   });
 
@@ -476,11 +550,11 @@ describe('cdp network capture correctness', () => {
   });
 
   function createNetworkMock() {
-    const onEventListeners = [];
+    const onEventListeners: Array<(source: chrome.debugger.Debuggee, method: string, params: Record<string, unknown>) => void | Promise<void>> = [];
     const debuggerApi = {
       attach: vi.fn(async () => {}),
       detach: vi.fn(async () => {}),
-      sendCommand: vi.fn(async (_target, method, params) => {
+      sendCommand: vi.fn(async (_target: unknown, method: string, params?: { expression?: string }): Promise<unknown> => {
         if (method === 'Runtime.evaluate' && params?.expression === '1') return { result: { value: '1' } };
         if (method === 'Network.getRequestPostData') return {}; // no override; use inline postData
         return {};
@@ -493,7 +567,7 @@ describe('cdp network capture correctness', () => {
       onRemoved: { addListener: vi.fn() },
       onUpdated: { addListener: vi.fn() },
     };
-    const fire = async (method, params) => {
+    const fire = async (method: string, params: Record<string, unknown>) => {
       for (const fn of onEventListeners) await fn({ tabId: 1 }, method, params);
     };
     return {
@@ -528,8 +602,46 @@ describe('cdp network capture correctness', () => {
     expect(entries[0].requestBodyKind).toBe('string');
   });
 
-  it('does not create an orphan entry from a response after the request was drained', async () => {
+  it('keeps default drain behavior and does not resurrect a late response', async () => {
     const mock = createNetworkMock();
+    vi.stubGlobal('chrome', mock.chrome);
+    const mod = await import('./cdp');
+    mod.registerListeners();
+    await mod.startNetworkCapture(1, 'api.example');
+    await mock.fire('Network.requestWillBeSent', { requestId: 'drain', request: { url: 'https://api.example/x', method: 'GET' } });
+    expect(await mod.readNetworkCapture(1)).toHaveLength(1);
+    await mock.fire('Network.responseReceived', { requestId: 'drain', response: { status: 200 } });
+    await mock.fire('Network.loadingFinished', { requestId: 'drain' });
+    expect(await mod.readNetworkCapture(1, true)).toEqual([]);
+  });
+
+  it('reindexes pending requests after failed captures are drained', async () => {
+    const mock = createNetworkMock();
+    mock.chrome.debugger.sendCommand = vi.fn(async (_target: unknown, method: string) =>
+      method === 'Network.getResponseBody' ? { body: 'body' } : {});
+    vi.stubGlobal('chrome', mock.chrome);
+    const mod = await import('./cdp');
+    mod.registerListeners();
+    await mod.startNetworkCapture(1, 'api.example');
+    for (const requestId of ['done', 'pending']) {
+      await mock.fire('Network.requestWillBeSent', { requestId, request: { url: 'https://api.example/' + requestId, method: 'GET' } });
+    }
+    await mock.fire('Network.loadingFailed', { requestId: 'done' });
+    expect(await mod.readNetworkCapture(1, true)).toHaveLength(2);
+    await mock.fire('Network.responseReceived', { requestId: 'pending', response: { status: 201 } });
+    await mock.fire('Network.loadingFinished', { requestId: 'pending' });
+    expect(await mod.readNetworkCapture(1, true)).toEqual([
+      expect.objectContaining({ requestId: 'pending', responseStatus: 201, responsePreview: 'body', captureComplete: true }),
+    ]);
+    expect(await mod.readNetworkCapture(1, true)).toEqual([]);
+  });
+
+  it('retains an in-flight entry until its response body is captured', async () => {
+    const mock = createNetworkMock();
+    let releaseBody!: (value: unknown) => void;
+    const body = new Promise(resolve => { releaseBody = resolve; });
+    mock.chrome.debugger.sendCommand = vi.fn(async (_target: unknown, method: string) =>
+      method === 'Network.getResponseBody' ? body : {});
     vi.stubGlobal('chrome', mock.chrome);
     const mod = await import('./cdp');
     mod.registerListeners();
@@ -539,17 +651,59 @@ describe('cdp network capture correctness', () => {
       requestId: 'r2',
       request: { url: 'https://api.example/x', method: 'GET' },
     });
-    // Read drains entries + clears requestToIndex while the request is in flight.
-    const first = await mod.readNetworkCapture(1);
+    const first = await mod.readNetworkCapture(1, true);
     expect(first).toHaveLength(1);
+    expect(first[0].captureComplete).not.toBe(true);
 
-    // Late response for the drained request must not resurrect a half-entry.
     await mock.fire('Network.responseReceived', {
       requestId: 'r2',
       response: { url: 'https://api.example/x', status: 200, mimeType: 'text/html' },
     });
-    const second = await mod.readNetworkCapture(1);
-    expect(second).toEqual([]);
+    const finishing = mock.fire('Network.loadingFinished', { requestId: 'r2' });
+    const second = await mod.readNetworkCapture(1, true);
+    expect(second[0].responseStatus).toBe(200);
+    expect(second[0].responsePreview).toBeUndefined();
+    releaseBody({ body: '{"ok":true}', base64Encoded: false });
+    await finishing;
+    const completed = await mod.readNetworkCapture(1, true);
+    expect(completed).toHaveLength(1);
+    expect(completed[0].responsePreview).toBe('{"ok":true}');
+    expect(completed[0].captureComplete).toBe(true);
+    expect(completed[0].requestId).toBe('r2');
+    expect(await mod.readNetworkCapture(1, true)).toEqual([]);
+  });
+
+  it('does not drain a response before delayed request post data arrives', async () => {
+    const mock = createNetworkMock();
+    let releasePostData!: (value: unknown) => void;
+    const postData = new Promise(resolve => { releasePostData = resolve; });
+    mock.chrome.debugger.sendCommand = vi.fn(async (_target: unknown, method: string) => {
+      if (method === 'Network.getRequestPostData') return postData;
+      if (method === 'Network.getResponseBody') return { body: '{"clips":[]}', base64Encoded: false };
+      return {};
+    });
+    vi.stubGlobal('chrome', mock.chrome);
+    const mod = await import('./cdp');
+    mod.registerListeners();
+    await mod.startNetworkCapture(1, 'api.example');
+    const requesting = mock.fire('Network.requestWillBeSent', {
+      requestId: 'r3',
+      request: { url: 'https://api.example/generate', method: 'POST', hasPostData: true },
+    });
+    await mock.fire('Network.responseReceived', {
+      requestId: 'r3', response: { url: 'https://api.example/generate', status: 200 },
+    });
+    await mock.fire('Network.loadingFinished', { requestId: 'r3' });
+    const early = await mod.readNetworkCapture(1, true);
+    expect(early[0].responsePreview).toBe('{"clips":[]}');
+    expect(early[0].requestBodyPreview).toBe('');
+    expect(early[0].captureComplete).not.toBe(true);
+    releasePostData({ postData: '{"prompt":"test"}' });
+    await requesting;
+    const completed = await mod.readNetworkCapture(1, true);
+    expect(completed[0].requestBodyPreview).toBe('{"prompt":"test"}');
+    expect(completed[0].captureComplete).toBe(true);
+    expect(await mod.readNetworkCapture(1, true)).toEqual([]);
   });
 });
 
@@ -563,20 +717,18 @@ describe('cdp evaluateInFrame stale context fallback', () => {
   });
 
   it('falls back to the frame target when the cached context id went stale', async () => {
-    const debuggerEventListeners = [];
+    const debuggerEventListeners: Array<(source: chrome.debugger.Debuggee, method: string, params: Record<string, unknown>) => void> = [];
     const debuggerApi = {
       attach: vi.fn(async () => {}),
       detach: vi.fn(async () => {}),
+      getTargets: vi.fn(async () => [
+        { id: 'stale-frame', type: 'other', url: 'https://frame.test', tabId: 1 },
+      ]),
       sendCommand: vi.fn(async (target, method, params) => {
         if (method === 'Runtime.enable') return {};
         // The cached context id is stale after the frame navigated: CDP rejects.
         if (method === 'Runtime.evaluate' && params?.contextId === 99) {
           throw new Error('Cannot find context with specified id');
-        }
-        if (method === 'Target.setDiscoverTargets') return {};
-        if (method === 'Target.setAutoAttach') return {};
-        if (method === 'Target.getTargets') {
-          return { targetInfos: [{ targetId: 'stale-frame', type: 'iframe', url: 'https://frame.test' }] };
         }
         if (target?.targetId === 'stale-frame' && method === 'Runtime.evaluate') {
           return { result: { value: 'frame-ok' } };
@@ -652,5 +804,50 @@ describe('cdp command deadline', () => {
     const assertion = expect(pending).rejects.toThrow(/timed out after 10s/);
     await vi.advanceTimersByTimeAsync(10_000);
     await assertion;
+  });
+});
+
+describe('frame dispatch boundaries', () => {
+  beforeEach(() => vi.resetModules());
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it('does not evaluate again when a running frame context is destroyed', async () => {
+    const { chrome, debuggerApi, debuggerEventListeners } = createChromeMock();
+    const evaluations = vi.fn();
+    debuggerApi.getTargets = vi.fn(async () => [{ id: 'checkout', type: 'other', tabId: 1, url: 'https://pay.example/' }]);
+    debuggerApi.sendCommand = vi.fn(async (_target: unknown, method: string, params?: any) => {
+      if (method === 'Runtime.evaluate' && params?.expression === 'submit()') {
+        evaluations();
+        if (params.contextId) throw new Error('Execution context was destroyed.');
+      }
+      return { result: { value: 'ok' } };
+    });
+    vi.stubGlobal('chrome', chrome);
+    const mod = await import('./cdp');
+    mod.registerFrameTracking();
+    for (const listener of debuggerEventListeners) {
+      listener({ tabId: 1 }, 'Runtime.executionContextCreated',
+        { context: { id: 22, auxData: { frameId: 'checkout', isDefault: true } } });
+    }
+    await expect(mod.evaluateInFrame(1, 'submit()', 'checkout')).rejects.toMatchObject({ code: 'command_result_unknown' });
+    expect(evaluations).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not dispatch after frame resolution consumed the command budget', async () => {
+    vi.useFakeTimers();
+    const { chrome, debuggerApi } = createChromeMock();
+    debuggerApi.getTargets = vi.fn(async () => {
+      vi.setSystemTime(Date.now() + 1000);
+      return [{ id: 'checkout', type: 'other', tabId: 1, url: 'https://pay.example/' }];
+    });
+    debuggerApi.sendCommand = vi.fn(async () => ({ result: { value: 'ok' } }));
+    vi.stubGlobal('chrome', chrome);
+    const mod = await import('./cdp');
+    await expect(mod.evaluateInFrame(1, 'submit()', 'checkout', false, 500)).rejects.toMatchObject({ code: 'command_expired' });
+    expect(debuggerApi.sendCommand).not.toHaveBeenCalledWith(expect.anything(), 'Runtime.evaluate',
+      expect.objectContaining({ expression: 'submit()' }));
   });
 });

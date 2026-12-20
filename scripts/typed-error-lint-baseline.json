@@ -265,14 +265,6 @@
   },
   {
     "rule": "silent-clamp",
-    "command": "google/search",
-    "file": "clis/google/search.js",
-    "line": 27,
-    "text": "const limit = Math.max(1, Math.min(Number(args.limit), 100));",
-    "occurrence": 0
-  },
-  {
-    "rule": "silent-clamp",
     "command": "google/trends",
     "file": "clis/google/trends.js",
     "line": 21,
@@ -433,22 +425,6 @@
   },
   {
     "rule": "silent-clamp",
-    "command": "producthunt/browse",
-    "file": "clis/producthunt/browse.js",
-    "line": 29,
-    "text": "const count = Math.min(Number(args.limit) || 20, 50);",
-    "occurrence": 0
-  },
-  {
-    "rule": "silent-clamp",
-    "command": "producthunt/hot",
-    "file": "clis/producthunt/hot.js",
-    "line": 21,
-    "text": "const count = Math.min(Number(args.limit) || 20, 50);",
-    "occurrence": 0
-  },
-  {
-    "rule": "silent-clamp",
     "command": "producthunt/posts",
     "file": "clis/producthunt/posts.js",
     "line": 24,
@@ -469,14 +445,6 @@
     "file": "clis/reddit/read.js",
     "line": 531,
     "text": "for (var i = 0; i < Math.min(t1TopLevel.length, limit); i++) {",
-    "occurrence": 0
-  },
-  {
-    "rule": "silent-clamp",
-    "command": "sinablog/search",
-    "file": "clis/sinablog/search.js",
-    "line": 51,
-    "text": "func: async (args) => searchSinaBlog(args.keyword, Math.max(1, Math.min(Number(args.limit) || 20, 50))),",
     "occurrence": 0
   },
   {
@@ -585,14 +553,6 @@
   },
   {
     "rule": "silent-clamp",
-    "command": "substack/search",
-    "file": "clis/substack/search.js",
-    "line": 74,
-    "text": "const limit = Math.max(1, Math.min(Number(args.limit) || 20, 50));",
-    "occurrence": 0
-  },
-  {
-    "rule": "silent-clamp",
     "command": "tieba/posts",
     "file": "clis/tieba/posts.js",
     "line": 22,
@@ -617,30 +577,6 @@
   },
   {
     "rule": "silent-clamp",
-    "command": "twitter/list-tweets",
-    "file": "clis/twitter/list-tweets.js",
-    "line": 179,
-    "text": "const fetchCount = Math.min(100, limit - allTweets.length + 10);",
-    "occurrence": 0
-  },
-  {
-    "rule": "silent-clamp",
-    "command": "twitter/timeline",
-    "file": "clis/twitter/timeline.js",
-    "line": 185,
-    "text": "const fetchCount = Math.min(40, limit - allTweets.length + 5); // over-fetch slightly for promoted filtering",
-    "occurrence": 0
-  },
-  {
-    "rule": "silent-clamp",
-    "command": "twitter/tweets",
-    "file": "clis/twitter/tweets.js",
-    "line": 134,
-    "text": "const fetchCount = Math.min(USER_TWEETS_PAGE_SIZE, limit - all.length + 10);",
-    "occurrence": 0
-  },
-  {
-    "rule": "silent-clamp",
     "command": "weibo/comments",
     "file": "clis/weibo/comments.js",
     "line": 19,
@@ -653,14 +589,6 @@
     "file": "clis/weibo/feed.js",
     "line": 28,
     "text": "const count = Math.min(kwargs.limit || 15, 50);",
-    "occurrence": 0
-  },
-  {
-    "rule": "silent-clamp",
-    "command": "weibo/hot",
-    "file": "clis/weibo/hot.js",
-    "line": 18,
-    "text": "const count = Math.min(kwargs.limit || 30, 50);",
     "occurrence": 0
   },
   {
@@ -784,14 +712,6 @@
     "occurrence": 0
   },
   {
-    "rule": "silent-clamp",
-    "command": "zlibrary/search",
-    "file": "clis/zlibrary/search.js",
-    "line": 30,
-    "text": "const limit = Math.max(1, Math.min(Number(args.limit) || 10, 25));",
-    "occurrence": 0
-  },
-  {
     "rule": "silent-sentinel",
     "command": "bilibili/download",
     "file": "clis/bilibili/download.js",
@@ -873,42 +793,10 @@
   },
   {
     "rule": "silent-sentinel",
-    "command": "twitter/list-tweets",
-    "file": "clis/twitter/list-tweets.js",
-    "line": 63,
-    "text": "const screenName = user?.legacy?.screen_name || user?.core?.screen_name || 'unknown';",
-    "occurrence": 0
-  },
-  {
-    "rule": "silent-sentinel",
     "command": "twitter/reply-dm",
     "file": "clis/twitter/reply-dm.js",
     "line": 84,
     "text": "const user = lines[0] || 'Unknown';",
-    "occurrence": 0
-  },
-  {
-    "rule": "silent-sentinel",
-    "command": "twitter/thread",
-    "file": "clis/twitter/thread.js",
-    "line": 49,
-    "text": "const screenName = u?.legacy?.screen_name || u?.core?.screen_name || 'unknown';",
-    "occurrence": 0
-  },
-  {
-    "rule": "silent-sentinel",
-    "command": "twitter/timeline",
-    "file": "clis/twitter/timeline.js",
-    "line": 76,
-    "text": "const screenName = u?.legacy?.screen_name || u?.core?.screen_name || 'unknown';",
-    "occurrence": 0
-  },
-  {
-    "rule": "silent-sentinel",
-    "command": "twitter/tweets",
-    "file": "clis/twitter/tweets.js",
-    "line": 28,
-    "text": "const screenName = user?.legacy?.screen_name || user?.core?.screen_name || 'unknown';",
     "occurrence": 0
   },
   {
@@ -973,14 +861,6 @@
     "file": "clis/weibo/feed.js",
     "line": 45,
     "text": "if (!data.ok) return { error: 'API error: ' + (data.msg || 'unknown') };",
-    "occurrence": 0
-  },
-  {
-    "rule": "silent-sentinel",
-    "command": "xiaohongshu/download",
-    "file": "clis/xiaohongshu/download.js",
-    "line": 53,
-    "text": "result.author = authorEl?.textContent?.trim() || 'unknown';",
     "occurrence": 0
   },
   {

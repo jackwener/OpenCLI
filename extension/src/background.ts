@@ -7,11 +7,15 @@
 
 declare const __OPENCLI_COMPAT_RANGE__: string;
 
+import { callChrome, describeChrome, ChromeApiError } from './chrome-api';
 import type { Command, Result } from './protocol';
-import { DAEMON_HOST, DAEMON_PORT, DAEMON_WS_URL, DAEMON_PING_URL } from './protocol';
+import { CommandFailure, DAEMON_HOST, DAEMON_PORT, DAEMON_WS_URL, DAEMON_PING_URL } from './protocol';
+import { findIdleWindow, parkIdleTab, consumeIdlePlaceholder, type IdleWindow, type OwnedWindowRole } from './idle-container';
 import * as executor from './cdp';
+import { sendDebuggerCommand } from './cdp';
 import * as identity from './identity';
 import { executeWithJournal } from './journal';
+import { cursorOverlayExpression, locatorWaitExpression, locatorConfirmExpression } from './locator';
 
 let ws: WebSocket | null = null;
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -283,11 +287,18 @@ function scheduleReconnect(): void {
 type BrowserContextId = string;
 type LeaseOwnership = 'owned' | 'borrowed';
 type LeaseLifecycle = 'ephemeral' | 'persistent' | 'pinned';
-type WindowRole = 'interactive' | 'automation' | 'borrowed-user';
-type OwnedWindowRole = Exclude<WindowRole, 'borrowed-user'>;
+type OwnedWindow = { windowId: number; initialTabId?: number; idle?: IdleWindow };
+type WindowRole = OwnedWindowRole | 'borrowed-user';
 type WindowMode = 'foreground' | 'background';
 type BrowserSurface = 'browser' | 'adapter';
 type LeaseKind = 'owned' | 'bound';
+
+type BoundTabIdentity = {
+  tabId: number;
+  url: string;
+  title: string;
+  origin: string;
+};
 
 type TargetLease = {
   session: string;
@@ -296,8 +307,11 @@ type TargetLease = {
   windowId: number;
   idleTimer: ReturnType<typeof setTimeout> | null;
   idleDeadlineAt: number;
+  lastActivityAt?: number;
   owned: boolean;
   preferredTabId: number | null;
+  /** Fail-closed snapshot for borrowed tabs (Codex claimTab: tabId+url+title). */
+  bindIdentity?: BoundTabIdentity;
   contextId: BrowserContextId;
   ownership: LeaseOwnership;
   lifecycle: LeaseLifecycle;
@@ -310,35 +324,33 @@ const IDLE_TIMEOUT_INTERACTIVE = 600_000; // 10min — human-paced browser:* / o
 const IDLE_TIMEOUT_NONE = -1;             // borrowed bound tabs stay bound until unbound/closed
 const REGISTRY_KEY = 'opencli_target_lease_registry_v2';
 const LEASE_IDLE_ALARM_PREFIX = 'opencli:lease-idle:';
-const CONTAINER_TAB_GROUP_TITLE: Record<OwnedWindowRole, string> = {
-  interactive: 'OpenCLI Browser',
-  // Retained for registry/type compatibility. Adapter automation no longer
-  // creates or discovers a visible tab group.
-  automation: 'OpenCLI Adapter',
-};
+const BROWSER_GROUP_TITLE = 'OpenCLI Browser';
 const OWNED_TAB_GROUP_COLOR: chrome.tabGroups.ColorEnum = 'orange';
 let leaseMutationQueue: Promise<void> = Promise.resolve();
+// Opera can expose group IDs that tabGroups.update cannot use.
+// A failure is scoped to this worker. A later restart can probe support again.
+let tabGroupsAvailable = [chrome.tabs.group, chrome.tabs.ungroup, chrome.tabGroups?.get,
+  chrome.tabGroups?.update].every(method => typeof method === 'function');
 const ownedContainers: Record<OwnedWindowRole, {
   windowId: number | null;
   groupId: number | null;
-  promise: Promise<{ windowId: number; initialTabId?: number }> | null;
-  groupPromise: Promise<OwnedContainerGroup | null> | null;
 }> = {
-  interactive: { windowId: null, groupId: null, promise: null, groupPromise: null },
-  automation: { windowId: null, groupId: null, promise: null, groupPromise: null },
+  interactive: { windowId: null, groupId: null },
+  automation: { windowId: null, groupId: null },
 };
 
 // Ledger of every interactive group id we have created or adopted in the
 // CURRENT browser session, kept so an orphan group (created by
 // `chrome.tabs.group` but never titled because the worker died before the
 // `tabGroups.update`) stays discoverable even when the cached `groupId` and
-// lease/title layers can't see it. Interactive-only: adapter automation never
+// idle marker can't see it. Interactive-only: adapter automation never
 // creates a visible group. Persisted as part of the session registry (see
 // StoredRegistry) and restored by reconcileTargetLeaseRegistry().
 const interactiveGroupLedger = new Set<number>();
 
 type StoredLease = Omit<TargetLease, 'idleTimer' | 'idleDeadlineAt'> & {
   idleDeadlineAt: number;
+  lastActivityAt?: number;
   updatedAt: number;
 };
 
@@ -364,13 +376,6 @@ type StoredRegistry = {
   leases: Record<string, StoredLease>;
 };
 
-class CommandFailure extends Error {
-  constructor(readonly code: string, message: string, readonly hint?: string) {
-    super(message);
-    this.name = 'CommandFailure';
-  }
-}
-
 /**
  * Per-session overrides set via command fields (idleTimeout / windowMode /
  * siteSession). One record per lease key — a single map so create/clear
@@ -389,6 +394,8 @@ function setSessionOverride(key: string, patch: SessionOverrides): void {
 
 /** Commands currently executing per lease — idle release is deferred while > 0. */
 const activeCommandCounts = new Map<string, number>();
+const closingLeases = new Set<string>();
+const closingTabs = new Set<number>();
 const LEASE_KEY_SEPARATOR = '\u0000';
 
 function getLeaseKey(session: string, surface: BrowserSurface): string {
@@ -465,6 +472,23 @@ function leaseKeyFromAlarmName(name: string): string | null {
   } catch {
     return null;
   }
+}
+
+// Bound the actual call, not the queue. A timed-out continuation must never
+// acquire a lease or dispatch the next mutation when Chrome eventually replies.
+async function chromeMutation<T>(method: string, dispatch: () => Promise<T>, cmd?: Command): Promise<T> {
+  const cap = 30_000;
+  const timeout = Math.min(cap, (cmd && commandBudgetMs(cmd)) ?? cap);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const expired = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new CommandFailure(
+      'chrome_call_timeout',
+      `chrome.${method} did not return within ${timeout}ms. The outcome is unknown.`,
+      'Check the window or tab in Chrome before retrying. Restart Chrome if calls remain unresponsive.',
+    )), timeout);
+  });
+  try { return await Promise.race([dispatch(), expired]); }
+  finally { clearTimeout(timer); }
 }
 
 function withLeaseMutation<T>(fn: () => Promise<T>): Promise<T> {
@@ -551,11 +575,13 @@ async function persistRuntimeState(): Promise<void> {
       windowId: session.windowId,
       owned: session.owned,
       preferredTabId: session.preferredTabId,
+      ...(session.bindIdentity ? { bindIdentity: session.bindIdentity } : {}),
       contextId: session.contextId,
       ownership: session.ownership,
       lifecycle: session.lifecycle,
       windowRole: session.windowRole,
       idleDeadlineAt: session.idleDeadlineAt,
+      ...(session.lastActivityAt !== undefined ? { lastActivityAt: session.lastActivityAt } : {}),
       updatedAt: Date.now(),
     };
   }
@@ -612,6 +638,7 @@ function resetWindowIdleTimer(leaseKey: string, remainingMs?: number): void {
   const session = automationSessions.get(leaseKey);
   if (!session) return;
   if (session.idleTimer) clearTimeout(session.idleTimer);
+  if (remainingMs === undefined) session.lastActivityAt = Date.now();
   const timeout = getIdleTimeout(leaseKey);
   if (timeout <= 0) {
     scheduleIdleAlarm(leaseKey, timeout);
@@ -625,19 +652,16 @@ function resetWindowIdleTimer(leaseKey: string, remainingMs?: number): void {
     : Math.max(0, Math.min(remainingMs, timeout));
   scheduleIdleAlarm(leaseKey, interval);
   session.idleDeadlineAt = Date.now() + interval;
-  void persistRuntimeState();
+  // Recovery writes a single complete snapshot after all timers are restored.
+  if (remainingMs === undefined) void persistRuntimeState();
   session.idleTimer = setTimeout(async () => {
     if ((activeCommandCounts.get(leaseKey) ?? 0) > 0) {
       // A command is still executing on this lease — never tear the tab down
       // from under it. Its completion re-arms the timer.
       return;
     }
-    await releaseLease(leaseKey, 'idle timeout');
+    await releaseLease(leaseKey, { idle: true });
   }, interval);
-}
-
-function getOwnedContainerGroupTitles(role: OwnedWindowRole): string[] {
-  return role === 'automation' ? [] : [CONTAINER_TAB_GROUP_TITLE.interactive];
 }
 
 type OwnedContainerGroup = {
@@ -648,7 +672,6 @@ type OwnedContainerGroup = {
 
 type OwnedContainerGroupCandidate = OwnedContainerGroup & {
   focused: boolean;
-  hasReusableTab: boolean;
 };
 
 async function focusOwnedWindowIfRequested(windowId: number, mode: WindowMode): Promise<void> {
@@ -658,116 +681,67 @@ async function focusOwnedWindowIfRequested(windowId: number, mode: WindowMode): 
 }
 
 async function toOwnedContainerGroupCandidate(group: chrome.tabGroups.TabGroup): Promise<OwnedContainerGroupCandidate | null> {
+  let chromeWindow: chrome.windows.Window;
   try {
-    const chromeWindow = await chrome.windows.get(group.windowId);
-    const reusableTabId = await findReusableOwnedContainerTab(group.windowId, group.id);
-    return {
-      id: group.id,
-      windowId: group.windowId,
-      title: group.title,
-      focused: !!chromeWindow.focused,
-      hasReusableTab: reusableTabId !== undefined,
-    };
-  } catch {
-    // Ignore stale browser-session group/window state and keep looking.
-    return null;
+    chromeWindow = await chrome.windows.get(group.windowId);
+  } catch (err) {
+    if (err instanceof Error && classifyExtensionError(err.message) === 'tab_gone') return null;
+    throw err;
   }
+
+  return {
+    id: group.id,
+    windowId: group.windowId,
+    title: group.title,
+    focused: !!chromeWindow.focused,
+  };
 }
 
 function selectOwnedContainerGroupCandidate(candidates: OwnedContainerGroupCandidate[]): OwnedContainerGroupCandidate | null {
   if (candidates.length === 0) return null;
   return [...candidates].sort((a, b) => {
     if (a.focused !== b.focused) return a.focused ? -1 : 1;
-    if (a.hasReusableTab !== b.hasReusableTab) return a.hasReusableTab ? -1 : 1;
     if (a.windowId !== b.windowId) return a.windowId - b.windowId;
     return a.id - b.id;
   })[0];
 }
 
-async function collectOwnedGroupCandidates(role: OwnedWindowRole): Promise<OwnedContainerGroupCandidate[]> {
-  if (role === 'automation') return [];
+function getReservedIdleTabs(): Set<number> {
+  return new Set([...automationSessions.values()]
+    .flatMap(session => session.preferredTabId === null ? [] : [session.preferredTabId]));
+}
 
-  const container = ownedContainers[role];
-  const groupsById = new Map<number, chrome.tabGroups.TabGroup>();
+function isMissingTabGroupError(err: unknown): boolean {
+  return err instanceof Error && /No group with id|group no longer exists/i.test(err.message);
+}
 
-  if (container.groupId !== null) {
+function hasOwnedPlacement(tab: chrome.tabs.Tab, windowId: number, role: OwnedWindowRole): boolean {
+  if (tab.windowId !== windowId || tab.incognito) return false;
+  const id = tab.groupId;
+  return id === undefined || id === -1 ||
+    (role === 'interactive' && (interactiveGroupLedger.has(id) || ownedContainers.interactive.groupId === id));
+}
+
+async function collectOwnedGroupCandidates(): Promise<OwnedContainerGroupCandidate[]> {
+  // Only a previously verified marker or the session ledger can identify a
+  // group. Never infer ownership from the current group of a leased tab.
+  const container = ownedContainers.interactive;
+  const ids = new Set(interactiveGroupLedger);
+  if (container.groupId !== null) ids.add(container.groupId);
+  const candidates: OwnedContainerGroupCandidate[] = [];
+  let pruned = false;
+  for (const id of ids) {
     try {
-      const group = await chrome.tabGroups.get(container.groupId);
-      groupsById.set(group.id, group);
-    } catch {
-      container.groupId = null;
+      const candidate = await toOwnedContainerGroupCandidate(await chrome.tabGroups.get(id));
+      if (candidate) candidates.push(candidate);
+    } catch (err) {
+      if (!isMissingTabGroupError(err)) throw err;
+      if (container.groupId === id) container.groupId = null;
+      if (interactiveGroupLedger.delete(id)) pruned = true;
     }
   }
-
-  // Ledger layer: every interactive group id created/adopted this browser
-  // session (role is guaranteed 'interactive' past the early return above).
-  // Catches the untitled orphan that all title/lease/color layers miss. A
-  // missing id means the group has been closed or converged away — drop it so
-  // the ledger stays bounded and never resurrects a dead id.
-  let ledgerPruned = false;
-  for (const groupId of [...interactiveGroupLedger]) {
-    if (groupsById.has(groupId)) continue;
-    try {
-      const group = await chrome.tabGroups.get(groupId);
-      groupsById.set(group.id, group);
-    } catch {
-      interactiveGroupLedger.delete(groupId);
-      ledgerPruned = true;
-    }
-  }
-  if (ledgerPruned) await persistRuntimeState();
-
-  for (const title of getOwnedContainerGroupTitles(role)) {
-    const groups = await chrome.tabGroups.query({ title });
-    for (const group of groups) groupsById.set(group.id, group);
-  }
-
-  for (const [leaseKey, session] of automationSessions.entries()) {
-    if (!session.owned || getOwnedWindowRole(leaseKey) !== role || session.preferredTabId === null) continue;
-    try {
-      const tab = await chrome.tabs.get(session.preferredTabId);
-      const groupId = tab.groupId;
-      if (typeof groupId !== 'number' || groupId === chrome.tabGroups.TAB_GROUP_ID_NONE) continue;
-      const group = await chrome.tabGroups.get(groupId);
-      groupsById.set(group.id, group);
-    } catch {
-      // Lease tabs and browser-session groups can disappear independently.
-    }
-  }
-
-  // 4th layer: scan every window for empty-title orphan groups left behind
-  // when the worker died between `chrome.tabs.group` returning and the
-  // title/color `tabGroups.update` landing. We cannot use color as a signal
-  // (Chrome assigns a default palette color before our update lands), and we
-  // cannot scope by `container.windowId` because the canonical group can
-  // converge into the user window after cross-window moves so `windowId`
-  // would miss the multi-window orphan symptom. Hijack-protected via a
-  // per-role ownership-tab signal: the orphan must contain a tab that is the
-  // `preferredTabId` of a still-registered owned session for this role.
-  // User-built untitled groups never satisfy that condition.
-  const ownedPreferredTabIds = new Set<number>();
-  for (const [leaseKey, session] of automationSessions.entries()) {
-    if (!session.owned || getOwnedWindowRole(leaseKey) !== role || session.preferredTabId === null) continue;
-    ownedPreferredTabIds.add(session.preferredTabId);
-  }
-  if (ownedPreferredTabIds.size > 0) {
-    try {
-      const allGroups = await chrome.tabGroups.query({});
-      for (const group of allGroups) {
-        if (group.title) continue;
-        if (groupsById.has(group.id)) continue;
-        const tabsInGroup = await chrome.tabs.query({ groupId: group.id });
-        if (tabsInGroup.some((tab) => tab.id !== undefined && ownedPreferredTabIds.has(tab.id))) {
-          groupsById.set(group.id, group);
-        }
-      }
-    } catch {
-      // Transient query failure: convergence proceeds with the other layers.
-    }
-  }
-
-  const candidates = await Promise.all([...groupsById.values()].map(toOwnedContainerGroupCandidate));
-  return candidates.filter((candidate): candidate is OwnedContainerGroupCandidate => candidate !== null);
+  if (pruned) await persistRuntimeState();
+  return candidates;
 }
 
 function updateOwnedSessionWindowForTabs(role: OwnedWindowRole, tabIds: number[], windowId: number): void {
@@ -789,15 +763,15 @@ async function ensureTabsInWindow(tabIds: number[], windowId: number): Promise<n
         await chrome.tabs.move(tabId, { windowId, index: -1 });
         movedIds.push(tabId);
       }
-    } catch {
-      // The caller may be cleaning stale session state. Missing tabs are ignored here.
+    } catch (err) {
+      if (!(err instanceof Error) || classifyExtensionError(err.message) !== 'tab_gone') throw err;
     }
   }
   return movedIds;
 }
 
-async function ensureCanonicalGroupTitle(role: OwnedWindowRole, group: OwnedContainerGroup): Promise<OwnedContainerGroup> {
-  const canonicalTitle = CONTAINER_TAB_GROUP_TITLE[role];
+async function ensureCanonicalGroupTitle(group: OwnedContainerGroup): Promise<OwnedContainerGroup> {
+  const canonicalTitle = BROWSER_GROUP_TITLE;
   if (group.title === canonicalTitle) return group;
   const updated = await chrome.tabGroups.update(group.id, {
     title: canonicalTitle,
@@ -814,7 +788,14 @@ async function convergeOwnedGroupDuplicates(
   for (const duplicate of candidates) {
     if (duplicate.id === canonical.id) continue;
     const tabs = await chrome.tabs.query({ groupId: duplicate.id });
-    const tabIds = tabs.map((tab) => tab.id).filter((id): id is number => id !== undefined);
+    // Group membership is not a per-tab ownership signal. A user can drag
+    // their own pages into an OpenCLI group at any time.
+    const tabIds = tabs.flatMap(tab => {
+      if (tab.id === undefined || tab.pendingUrl || tab.incognito) return [];
+      const leases = [...automationSessions.entries()].filter(([, lease]) => lease.preferredTabId === tab.id);
+      return leases.length === 1 && leases[0][1].owned && leases[0][1].windowId === tab.windowId
+        && getOwnedWindowRole(leases[0][0]) === role ? [tab.id] : [];
+    });
     if (tabIds.length === 0) continue;
     await ensureTabsInWindow(tabIds, canonical.windowId);
     await chrome.tabs.group({ groupId: canonical.id, tabIds });
@@ -830,7 +811,14 @@ async function attachTabsToOwnedGroup(
 ): Promise<OwnedContainerGroup> {
   if (ids.length === 0) return group;
   await ensureTabsInWindow(ids, group.windowId);
-  const tabs = await Promise.all(ids.map((id) => chrome.tabs.get(id).catch(() => null)));
+  const tabs = await Promise.all(ids.map(async (id) => {
+    try {
+      return await chrome.tabs.get(id);
+    } catch (err) {
+      if (err instanceof Error && classifyExtensionError(err.message) === 'tab_gone') return null;
+      throw err;
+    }
+  }));
   const missing = tabs
     .filter((tab): tab is chrome.tabs.Tab => tab !== null && tab.id !== undefined && tab.groupId !== group.id)
     .map((tab) => tab.id!);
@@ -843,7 +831,7 @@ async function createOwnedGroup(
   role: OwnedWindowRole,
   windowId: number,
   ids: number[],
-): Promise<OwnedContainerGroup> {
+): Promise<OwnedContainerGroup | null> {
   if (ids.length === 0) throw new Error(`Cannot create ${role} tab group without tabs`);
   await ensureTabsInWindow(ids, windowId);
   const groupId = await chrome.tabs.group({ tabIds: ids, createProperties: { windowId } });
@@ -856,11 +844,23 @@ async function createOwnedGroup(
   // on failure or the recorded id dangles.
   if (role === 'interactive') interactiveGroupLedger.add(groupId);
   await persistRuntimeState();
-  const group = await chrome.tabGroups.update(groupId, {
-    color: OWNED_TAB_GROUP_COLOR,
-    title: CONTAINER_TAB_GROUP_TITLE[role],
-    collapsed: false,
-  });
+  let group: chrome.tabGroups.TabGroup;
+  try {
+    group = await chrome.tabGroups.update(groupId, {
+      color: OWNED_TAB_GROUP_COLOR,
+      title: BROWSER_GROUP_TITLE,
+      collapsed: false,
+    });
+  } catch (err) {
+    // Opera can reject the id tabs.group just returned. Missing older groups
+    // elsewhere are ordinary races and must leave browser capabilities intact.
+    if (!isMissingTabGroupError(err)) throw err;
+    tabGroupsAvailable = false;
+    ownedContainers[role].groupId = null;
+    interactiveGroupLedger.delete(groupId);
+    await persistRuntimeState();
+    return null;
+  }
   updateOwnedSessionWindowForTabs(role, ids, group.windowId);
   return { id: group.id, windowId: group.windowId, title: group.title };
 }
@@ -868,34 +868,19 @@ async function createOwnedGroup(
 async function ensureOwnedContainerGroup(
   role: OwnedWindowRole,
   fallbackWindowId: number | null,
-  tabIds: Array<number | undefined>,
-): Promise<OwnedContainerGroup | null> {
-  // Adapter automation runs in an owned background window but no longer creates
-  // a visible "OpenCLI Adapter" tab group. Its ownership anchors are the
-  // persisted container windowId and per-lease preferredTabId.
-  if (role === 'automation') return null;
-
-  const ids = [...new Set(tabIds.filter((id): id is number => id !== undefined))];
-
-  const container = ownedContainers[role];
-  const previousGroupPromise = container.groupPromise ?? Promise.resolve(null);
-  const nextGroupPromise = previousGroupPromise
-    .catch(() => null)
-    .then(() => ensureOwnedContainerGroupUnlocked(role, fallbackWindowId, ids));
-  const trackedGroupPromise = nextGroupPromise.finally(() => {
-    if (container.groupPromise === trackedGroupPromise) container.groupPromise = null;
-  });
-  container.groupPromise = trackedGroupPromise;
-  return trackedGroupPromise;
-}
-
-async function ensureOwnedContainerGroupUnlocked(
-  role: OwnedWindowRole,
-  fallbackWindowId: number | null,
   ids: number[],
+  retryMissingGroup = true,
 ): Promise<OwnedContainerGroup | null> {
+  // Called during startup recovery or inside the lease mutation queue.
+  // Only interactive windows have a visible group.
+  if (role === 'automation' || !tabGroupsAvailable) return null;
+  // Read the profile setting at the point of use. Disabling grouping never
+  // enumerates or dismantles existing groups, including identically named ones.
+  const key = 'opencli_browser_tab_groups_enabled';
+  if ((await chrome.storage.local.get(key))[key] === false) return null;
+
   try {
-    const candidates = await collectOwnedGroupCandidates(role);
+    const candidates = await collectOwnedGroupCandidates();
     const selected = selectOwnedContainerGroupCandidate(candidates);
     let canonical: OwnedContainerGroup | null = selected
       ? { id: selected.id, windowId: selected.windowId, title: selected.title }
@@ -903,7 +888,7 @@ async function ensureOwnedContainerGroupUnlocked(
 
     if (canonical) {
       canonical = await convergeOwnedGroupDuplicates(role, canonical, candidates);
-      canonical = await ensureCanonicalGroupTitle(role, canonical);
+      canonical = await ensureCanonicalGroupTitle(canonical);
       canonical = await attachTabsToOwnedGroup(role, canonical, ids);
     } else if (fallbackWindowId !== null && ids.length > 0) {
       canonical = await createOwnedGroup(role, fallbackWindowId, ids);
@@ -912,20 +897,22 @@ async function ensureOwnedContainerGroupUnlocked(
     if (canonical) {
       ownedContainers[role].windowId = canonical.windowId;
       ownedContainers[role].groupId = canonical.id;
-      // Adopt into the session ledger — covers canonicals found via the
-      // title/lease layers (e.g. a legacy group) that createOwnedGroup never
-      // recorded (role is 'interactive' whenever a canonical exists).
+      // Record groups recovered from a verified idle marker.
       if (!interactiveGroupLedger.has(canonical.id)) {
         interactiveGroupLedger.add(canonical.id);
         await persistRuntimeState();
       }
-    } else {
+    } else if (tabGroupsAvailable) {
       ownedContainers[role].groupId = null;
-      if (fallbackWindowId === null) ownedContainers[role].windowId = null;
     }
     return canonical;
   } catch (err) {
     console.warn(`[opencli] Failed to ensure ${role} tab group: ${err instanceof Error ? err.message : String(err)}`);
+    if (isMissingTabGroupError(err)) {
+      if (retryMissingGroup) return ensureOwnedContainerGroup(role, fallbackWindowId, ids, false);
+      ownedContainers[role].groupId = null;
+      return null;
+    }
     throw err;
   }
 }
@@ -941,169 +928,143 @@ async function ensureOwnedContainerGroupUnlocked(
  */
 async function ensureOwnedContainerWindow(
   role: OwnedWindowRole,
-  initialUrl?: string,
-  mode: WindowMode = 'background',
-): Promise<{ windowId: number; initialTabId?: number }> {
+  mode: WindowMode,
+  cmd?: Command,
+): Promise<OwnedWindow> {
   const container = ownedContainers[role];
-  if (container.promise) return container.promise;
-  container.promise = ensureOwnedContainerWindowUnlocked(role, initialUrl, mode)
-    .finally(() => {
-      container.promise = null;
-    });
-  return container.promise;
-}
+  const idle = await findIdleWindow(role, getReservedIdleTabs(), tabGroupsAvailable);
+  if (idle && (container.windowId === null || container.windowId === idle.windowId)) {
+    container.windowId = idle.windowId;
+    await focusOwnedWindowIfRequested(idle.windowId, mode);
+    return { windowId: idle.windowId, initialTabId: idle.tabId, idle };
+  }
 
-async function ensureOwnedContainerWindowUnlocked(
-  role: OwnedWindowRole,
-  initialUrl?: string,
-  mode: WindowMode = 'background',
-): Promise<{ windowId: number; initialTabId?: number }> {
-  const container = ownedContainers[role];
   if (container.windowId !== null) {
+    const windowId = container.windowId;
     try {
-      await chrome.windows.get(container.windowId);
-      const group = await ensureOwnedContainerGroup(role, container.windowId, []);
-      if (group) {
-        await focusOwnedWindowIfRequested(group.windowId, mode);
-        const initialTabId = await findReusableOwnedContainerTab(group.windowId, group.id);
-        return {
-          windowId: group.windowId,
-          initialTabId,
-        };
-      }
-      await focusOwnedWindowIfRequested(container.windowId, mode);
-      const initialTabId = await findReusableOwnedContainerTab(container.windowId, null);
-      const createdGroup = await ensureOwnedContainerGroup(role, container.windowId, [initialTabId]);
-      if (createdGroup) {
-        return {
-          windowId: createdGroup.windowId,
-          initialTabId,
-        };
-      }
-      return {
-        windowId: container.windowId,
-        initialTabId,
-      };
-    } catch {
+      await chrome.windows.get(windowId);
+    } catch (err) {
+      if (!(err instanceof Error) || classifyExtensionError(err.message) !== 'tab_gone') throw err;
+      console.warn(`[opencli] Owned ${role} window ${windowId} is unavailable: ${err instanceof Error ? err.message : String(err)}`);
       container.windowId = null;
       container.groupId = null;
     }
   }
 
-  const existingGroup = await ensureOwnedContainerGroup(role, null, []);
-  if (existingGroup) {
-    await focusOwnedWindowIfRequested(existingGroup.windowId, mode);
-    const initialTabId = await findReusableOwnedContainerTab(existingGroup.windowId, existingGroup.id);
-    await persistRuntimeState();
-    return {
-      windowId: existingGroup.windowId,
-      initialTabId,
-    };
+  // The group ledger may recover a window after a worker restart. Without a
+  // group, only an active browser lease anchors an interactive window.
+  const group = await ensureOwnedContainerGroup(role, container.windowId, []);
+  const windowId = group?.windowId ?? container.windowId;
+  if (windowId !== null && (group || role === 'automation' || hasBrowserAnchor(windowId))) {
+    await focusOwnedWindowIfRequested(windowId, mode);
+    return { windowId };
   }
 
-  const startUrl = (initialUrl && isSafeNavigationUrl(initialUrl)) ? initialUrl : BLANK_PAGE;
-
-  // Note: Do NOT set `state` parameter here. Chrome 146+ rejects 'normal' as an invalid
-  // state value for windows.create(). The window defaults to 'normal' state anyway.
-  const win = await chrome.windows.create({
-    url: startUrl,
-    focused: mode === 'foreground',
-    width: 1280,
-    height: 900,
+  // macOS can promote a new window into the user's fullscreen space.
+  // Chromium's focused:false path ignores an initial minimized state. Omit
+  // both focused and bounds when minimizing. Other platforms keep their size.
+  const minimize = mode === 'background'
+    && (await chrome.runtime.getPlatformInfo?.().catch(() => undefined))?.os === 'mac';
+  const win = await chromeMutation('windows.create', () => chrome.windows.create({
+    url: BLANK_PAGE,
     type: 'normal',
-  });
+    ...(minimize ? { state: 'minimized' as const } : { focused: mode === 'foreground', width: 1280, height: 900 }),
+  }), cmd);
   container.windowId = win.id!;
   // Persist windowId before any further awaits so a worker crash between
   // `windows.create` returning and the subsequent `tabs.group` call still
   // lets the next ensure cycle reuse this window instead of spawning a
   // second owned window in `chrome.windows.create`.
   await persistRuntimeState();
-  console.log(`[opencli] Created owned ${role} window ${container.windowId} (start=${startUrl})`);
+  console.log(`[opencli] Created owned ${role} window ${container.windowId}`);
 
-  // Wait for the initial tab to finish loading instead of a fixed 200ms sleep.
-  const tabs = await chrome.tabs.query({ windowId: win.id! });
-  const initialTabId = tabs[0]?.id;
-  if (initialTabId) {
+  // Prefer the tab returned by windows.create, independent of tab ordering.
+  const initial = win.tabs?.[0] ?? (await chrome.tabs.query({ windowId: win.id! }))[0];
+  const initialTabId = initial?.id;
+  if (initialTabId && initial.status !== 'complete') {
     await new Promise<void>((resolve) => {
-      const timeout = setTimeout(resolve, 500); // fallback cap
-      const listener = (tabId: number, info: chrome.tabs.TabChangeInfo) => {
-        if (tabId === initialTabId && info.status === 'complete') {
-          chrome.tabs.onUpdated.removeListener(listener);
-          clearTimeout(timeout);
-          resolve();
-        }
-      };
-      // Check if already complete before listening
-      if (tabs[0].status === 'complete') {
-        clearTimeout(timeout);
+      const finish = () => {
+        chrome.tabs.onUpdated.removeListener(listener);
+        clearTimeout(timer);
         resolve();
-      } else {
-        chrome.tabs.onUpdated.addListener(listener);
-      }
+      };
+      const listener = (tabId: number, info: chrome.tabs.TabChangeInfo) => {
+        if (tabId === initialTabId && info.status === 'complete') finish();
+      };
+      const timer = setTimeout(finish, 500);
+      chrome.tabs.onUpdated.addListener(listener);
     });
   }
-  const group = await ensureOwnedContainerGroup(role, container.windowId, [initialTabId]);
-  await persistRuntimeState();
-  return { windowId: group?.windowId ?? container.windowId, initialTabId };
+  return { windowId: container.windowId, initialTabId };
 }
 
-async function findReusableOwnedContainerTab(windowId: number, ownedGroupId?: number | null): Promise<number | undefined> {
-  try {
-    const tabs = await chrome.tabs.query({ windowId });
-    // When a canonical owned group lives in a user window (cross-window
-    // convergence can land it there), an http(s) tab outside the group is
-    // user content and must not be reused. Group members and non-http tabs
-    // (about:blank / data: / fresh container) stay eligible. A null group id
-    // means no ownership signal exists, so only non-http placeholders qualify.
-    const reusable = tabs.find(tab =>
-      tab.id !== undefined &&
-      initialTabIsAvailable(tab.id) &&
-      isDebuggableUrl(tab.url) &&
-      (
-        ownedGroupId === undefined ||
-        (ownedGroupId !== null && tab.groupId === ownedGroupId) ||
-        !isSafeNavigationUrl(tab.url ?? '')
-      ),
-    );
-    return reusable?.id;
-  } catch {
-    return undefined;
-  }
+function hasBrowserAnchor(windowId: number | null): boolean {
+  return [...automationSessions.values()].some(session =>
+    session.owned && session.surface === 'browser' && session.windowId === windowId && session.preferredTabId !== null,
+  );
 }
 
 function initialTabIsAvailable(tabId: number | undefined): tabId is number {
   if (tabId === undefined) return false;
   for (const session of automationSessions.values()) {
-    if (session.owned && session.preferredTabId === tabId) return false;
+    if (session.preferredTabId === tabId) return false;
   }
   return true;
 }
 
-async function createOwnedTabLease(leaseKey: string, initialUrl?: string): Promise<ResolvedTab> {
-  return withLeaseMutation(() => createOwnedTabLeaseUnlocked(leaseKey, initialUrl));
+async function createOwnedTabLease(leaseKey: string, initialUrl?: string, placement?: TargetLease, cmd?: Command): Promise<ResolvedTab> {
+  return withLeaseMutation(() => createOwnedTabLeaseUnlocked(leaseKey, initialUrl, placement, cmd));
 }
 
-async function createOwnedTabLeaseUnlocked(leaseKey: string, initialUrl?: string): Promise<ResolvedTab> {
+async function createOwnedTabLeaseUnlocked(leaseKey: string, initialUrl?: string, placement?: TargetLease, cmd?: Command): Promise<ResolvedTab> {
+  if (cmd) commandBudgetMs(cmd); // Recheck expiry after waiting in the lease queue.
+  const current = automationSessions.get(leaseKey);
+  if (current && !current.owned) {
+    throw new CommandFailure('bound_tab_mutation_blocked', 'This session is now bound to a user tab.', 'Unbind the session before creating a tab.');
+  }
   const targetUrl = (initialUrl && isSafeNavigationUrl(initialUrl)) ? initialUrl : BLANK_PAGE;
   const role = getOwnedWindowRole(leaseKey);
-  const { windowId, initialTabId } = await ensureOwnedContainerWindow(role, targetUrl, getWindowMode(leaseKey));
+  // A lease may supply a placement hint, never a reusable page.
+  if (placement && current === placement) ownedContainers[role].windowId ??= placement.windowId;
+  // Container creation must not start the lease's navigation as well. A slow
+  // initial load can still expose about:blank, causing a duplicate tabs.update.
+  const { windowId, initialTabId, idle } = await ensureOwnedContainerWindow(role, getWindowMode(leaseKey), cmd);
   let tab: chrome.tabs.Tab;
-
-  if (initialTabIsAvailable(initialTabId)) {
-    tab = await chrome.tabs.get(initialTabId);
+  const fresh = cmd?.op === 'new-fresh';
+  const initial = initialTabIsAvailable(initialTabId) ? await chrome.tabs.get(initialTabId) : undefined;
+  const markerUrl = idle && initial?.url;
+  if (initial && idle) {
+    await consumeIdlePlaceholder(role, initial, windowId, idle.groupId);
+    ownedContainers[role].groupId = idle.groupId;
+  }
+  // A new window's initial tab is already fresh. An idle placeholder isn't.
+  if (initial && initialTabId !== undefined && !(fresh && idle)) {
+    tab = initial;
     if (!isTargetUrl(tab.url, targetUrl)) {
-      tab = await chrome.tabs.update(initialTabId, { url: targetUrl });
+      tab = await chromeMutation('tabs.update', () => chrome.tabs.update(initialTabId, { url: targetUrl }), cmd);
       await new Promise(resolve => setTimeout(resolve, 300));
       tab = await chrome.tabs.get(initialTabId);
     }
   } else {
-    tab = await chrome.tabs.create({ windowId, url: targetUrl, active: true });
+    tab = await chromeMutation('tabs.create', () => chrome.tabs.create({ windowId, url: targetUrl, active: true }), cmd);
   }
   const tabId = tab.id;
   if (!tabId) throw new Error('Failed to create tab lease in automation container');
   const group = await ensureOwnedContainerGroup(role, windowId, [tabId]);
   const sessionWindowId = group?.windowId ?? tab.windowId;
   if (tab.windowId !== sessionWindowId) tab = await chrome.tabs.get(tabId);
+  if (fresh && idle && initial && idle.tabId !== tabId && windowId === sessionWindowId) {
+    // Creation and grouping yielded to Chrome. Never close a marker the user
+    // has since navigated, moved or regrouped, or the last tab in a window.
+    const live = await chrome.tabs.query({ windowId }).catch(() => []);
+    const old = live.find(t => t.id === idle.tabId);
+    if (old && !old.pendingUrl && !old.incognito && old.url === markerUrl
+      && (old.groupId ?? -1) === (idle.groupId ?? -1) && live.some(t => t.id === tabId)) {
+      await chromeMutation('tabs.remove', () => chrome.tabs.remove(idle.tabId), cmd).catch(() => {
+        // Tab creation succeeded. An unused marker must not turn it into a retry.
+      });
+    }
+  }
 
   setLeaseSession(leaseKey, {
     session: getSessionFromKey(leaseKey),
@@ -1115,39 +1076,6 @@ async function createOwnedTabLeaseUnlocked(leaseKey: string, initialUrl?: string
   });
   resetWindowIdleTimer(leaseKey);
   return { tabId, tab };
-}
-
-/** Get or create the dedicated automation container window.
- *  This compatibility helper returns the shared owned container. Leases
- *  lease tabs inside it instead of owning separate windows.
- */
-async function getAutomationWindow(leaseKey: string, initialUrl?: string): Promise<number> {
-  // Check if our window is still alive.
-  const existing = automationSessions.get(leaseKey);
-  if (existing) {
-    if (!existing.owned) {
-      throw new CommandFailure(
-        'bound_window_operation_blocked',
-        `Session "${existing.session}" is bound to a user tab and does not own an OpenCLI tab lease.`,
-        'Use page commands on the bound tab, or unbind the session first.',
-      );
-    }
-    try {
-      const tabId = existing.preferredTabId;
-      if (tabId !== null) {
-        const tab = await chrome.tabs.get(tabId);
-        if (isDebuggableUrl(tab.url)) return tab.windowId;
-      }
-      await chrome.windows.get(existing.windowId);
-      return existing.windowId;
-    } catch {
-      // Tab/window was closed by user
-      await removeLeaseSession(leaseKey);
-    }
-  }
-
-  const role = getOwnedWindowRole(leaseKey);
-  return (await ensureOwnedContainerWindow(role, initialUrl, getWindowMode(leaseKey))).windowId;
 }
 
 // Clean up when an owned container window is closed
@@ -1260,7 +1188,7 @@ chrome.alarms.onAlarm.addListener(async (alarm) => {
     resetWindowIdleTimer(leaseKey);
     return;
   }
-  await releaseLease(leaseKey, 'idle alarm');
+  await releaseLease(leaseKey, { idle: true });
 });
 
 // ─── Popup status API ───────────────────────────────────────────────
@@ -1308,9 +1236,33 @@ async function fetchDaemonVersion(): Promise<string | null> {
 // ─── Command dispatcher ─────────────────────────────────────────────
 
 async function handleCommand(cmd: Command): Promise<Result> {
+  if (cmd.deadlineAt != null && cmd.deadlineAt > 0 && cmd.deadlineAt <= Date.now()) {
+    return errorResult(cmd.id, new CommandFailure('command_expired', 'Command expired before dispatch.'));
+  }
+  // Native browser resources do not belong to a page session or idle timer.
+  if (cmd.action === 'chrome-describe' || cmd.action === 'chrome-call') {
+    try {
+      if (cmd.action === 'chrome-describe') return { id: cmd.id, ok: true, data: await describeChrome(cmd.chromeMethod) };
+      return await withLeaseMutation(async () => ({ id: cmd.id, ok: true, data: await callChrome(
+        cmd.chromeMethod ?? '', cmd.chromeArgs ?? [],
+        new Set([...automationSessions.values()].map(s => s.preferredTabId).filter((id): id is number => id !== null)),
+        new Set([...interactiveGroupLedger, ...Object.values(ownedContainers).map(c => c.groupId).filter((id): id is number => id !== null)]),
+      ) }));
+    } catch (error) { return errorResult(cmd.id, error); }
+  }
+  if (cmd.action === 'sessions') {
+    try {
+      return await handleListSessions(cmd);
+    } catch (error) {
+      return errorResult(cmd.id, error);
+    }
+  }
   const session = getSessionName(cmd.session);
   const surface = getCommandSurface(cmd);
   const leaseKey = getLeaseKey(session, surface);
+  if (closingLeases.has(leaseKey)) {
+    return errorResult(cmd.id, new CommandFailure('session_busy', 'This session is closing; retry after cleanup finishes.'));
+  }
   if (cmd.windowMode === 'foreground' || cmd.windowMode === 'background') {
     setSessionOverride(leaseKey, { windowMode: cmd.windowMode });
   }
@@ -1339,6 +1291,7 @@ async function handleCommand(cmd: Command): Promise<Result> {
         return await handleCookies(cmd);
       case 'screenshot':
         return await handleScreenshot(cmd, leaseKey);
+      case 'close-owned-tab':
       case 'close-window':
         return await handleCloseWindow(cmd, leaseKey);
       case 'cdp':
@@ -1357,6 +1310,8 @@ async function handleCommand(cmd: Command): Promise<Result> {
         return await handleWaitDownload(cmd);
       case 'frames':
         return await handleFrames(cmd, leaseKey);
+      case 'interact':
+        return await handleInteract(cmd, leaseKey);
       default:
         return { id: cmd.id, ok: false, error: `Unknown action: ${cmd.action}` };
     }
@@ -1415,6 +1370,31 @@ function getUrlOrigin(url: string | undefined): string | null {
   }
 }
 
+/**
+ * Codex claimTab is fail-closed: tabId + title + url snapshot. After bind we
+ * allow same-origin navigation (the agent may click around) but refuse a
+ * recycled tab id that now points at a different origin.
+ */
+function boundIdentityMatches(tab: chrome.tabs.Tab, snap: BoundTabIdentity): boolean {
+  if (typeof tab.id === 'number' && tab.id !== snap.tabId) return false;
+  const liveOrigin = getUrlOrigin(tab.url) ?? '';
+  if (!snap.origin) return true;
+  if (!liveOrigin) return true;
+  return liveOrigin === snap.origin;
+}
+
+function assertBoundTabIdentity(leaseKey: string, session: TargetLease, tab: chrome.tabs.Tab): void {
+  if (!session.owned && session.bindIdentity && !boundIdentityMatches(tab, session.bindIdentity)) {
+    automationSessions.delete(leaseKey);
+    void persistRuntimeState();
+    throw new CommandFailure(
+      'bind_identity_mismatch',
+      `Bound tab for session "${session.session}" no longer matches the snapshot taken at bind (${session.bindIdentity.origin}).`,
+      'Focus the original tab and run "opencli browser bind" again.',
+    );
+  }
+}
+
 function enumerateCrossOriginFrames(tree: any): Array<{ index: number; frameId: string; url: string; name: string }> {
   const frames: Array<{ index: number; frameId: string; url: string; name: string }> = [];
 
@@ -1451,6 +1431,9 @@ function setLeaseSession(
   leaseKey: string,
   session: Omit<TargetLease, 'idleTimer' | 'idleDeadlineAt' | 'contextId' | 'ownership' | 'lifecycle' | 'windowRole'>,
 ): void {
+  if (session.preferredTabId !== null && closingTabs.has(session.preferredTabId)) {
+    throw new CommandFailure('session_busy', 'This tab is closing; wait for cleanup to finish.');
+  }
   const existing = automationSessions.get(leaseKey);
   if (existing?.idleTimer) clearTimeout(existing.idleTimer);
   const timeout = getIdleTimeout(leaseKey);
@@ -1458,6 +1441,7 @@ function setLeaseSession(
     ...makeSession(leaseKey, session),
     idleTimer: null,
     idleDeadlineAt: timeout <= 0 ? 0 : Date.now() + timeout,
+    lastActivityAt: Date.now(),
   });
   void persistRuntimeState();
 }
@@ -1477,7 +1461,7 @@ type ResolvedTab = { tabId: number; tab: chrome.tabs.Tab | null };
  * Resolve target tab for the session lease, returning both the tabId and
  * the Tab object (when available) so callers can skip a redundant chrome.tabs.get().
  */
-async function resolveTab(tabId: number | undefined, leaseKey: string, initialUrl?: string): Promise<ResolvedTab> {
+async function resolveTab(tabId: number | undefined, leaseKey: string, initialUrl?: string, cmd?: Command): Promise<ResolvedTab> {
   const existingSession = automationSessions.get(leaseKey);
   // Even when an explicit tabId is provided, validate it is still debuggable.
   if (tabId !== undefined) {
@@ -1487,7 +1471,10 @@ async function resolveTab(tabId: number | undefined, leaseKey: string, initialUr
       const matchesSession = session
         ? (session.preferredTabId !== null ? session.preferredTabId === tabId : tab.windowId === session.windowId)
         : false;
-      if (isDebuggableUrl(tab.url) && matchesSession) return { tabId, tab };
+      if (isDebuggableUrl(tab.url) && matchesSession) {
+        if (session) assertBoundTabIdentity(leaseKey, session, tab);
+        return { tabId, tab };
+      }
       if (session && !session.owned) {
         throw new CommandFailure(
           matchesSession ? 'bound_tab_not_debuggable' : 'bound_tab_mismatch',
@@ -1532,7 +1519,10 @@ async function resolveTab(tabId: number | undefined, leaseKey: string, initialUr
     const session = existingSession;
     try {
       const preferredTab = await chrome.tabs.get(existingPreferredTabId);
-      if (isDebuggableUrl(preferredTab.url)) return { tabId: preferredTab.id!, tab: preferredTab };
+      if (isDebuggableUrl(preferredTab.url)) {
+        assertBoundTabIdentity(leaseKey, session, preferredTab);
+        return { tabId: preferredTab.id!, tab: preferredTab };
+      }
       if (!session.owned) {
         throw new CommandFailure(
           'bound_tab_not_debuggable',
@@ -1550,58 +1540,39 @@ async function resolveTab(tabId: number | undefined, leaseKey: string, initialUr
           'Run "opencli browser bind" again, then retry the command.',
         );
       }
-      return createOwnedTabLease(leaseKey, initialUrl);
+      return createOwnedTabLease(leaseKey, initialUrl, undefined, cmd);
     }
   }
 
   if (!existingSession || (existingSession.owned && existingSession.preferredTabId === null)) {
-    return createOwnedTabLease(leaseKey, initialUrl);
+    return createOwnedTabLease(leaseKey, initialUrl, undefined, cmd);
   }
 
-  // Get (or create) the dedicated automation container
-  const windowId = await getAutomationWindow(leaseKey, initialUrl);
-
-  const role = getOwnedWindowRole(leaseKey);
-  const group = existingSession?.owned ? await ensureOwnedContainerGroup(role, windowId, []) : null;
-  const scopedWindowId = group?.windowId ?? windowId;
-  const reusableTabId = await findReusableOwnedContainerTab(scopedWindowId, existingSession?.owned ? (group?.id ?? null) : undefined);
-  if (reusableTabId !== undefined) return { tabId: reusableTabId, tab: await chrome.tabs.get(reusableTabId) };
-
-  // No debuggable tab — another extension may have hijacked the tab URL.
-  // Only recycle arbitrary tabs for legacy unscoped sessions. Owned sessions
-  // without a group signal must create a fresh tab rather than overwrite user
-  // content in a window where an OpenCLI group may have disappeared.
-  const tabs = await chrome.tabs.query({ windowId: scopedWindowId });
-  const reuseTab = existingSession?.owned ? undefined : tabs.find(t => t.id);
-  if (reuseTab?.id) {
-    await chrome.tabs.update(reuseTab.id, { url: BLANK_PAGE });
-    await new Promise(resolve => setTimeout(resolve, 300));
-    try {
-      const updated = await chrome.tabs.get(reuseTab.id);
-      if (isDebuggableUrl(updated.url)) return { tabId: reuseTab.id, tab: updated };
-      console.warn(`[opencli] data: URI was intercepted (${updated.url}), creating fresh tab`);
-    } catch {
-      // Tab was closed during navigation
-    }
-  }
-
-  // Fallback: create a new tab
-  const newTab = await chrome.tabs.create({ windowId: scopedWindowId, url: BLANK_PAGE, active: true });
-  if (!newTab.id) throw new Error('Failed to create tab in automation container');
-  await ensureOwnedContainerGroup(role, scopedWindowId, [newTab.id]);
-  return { tabId: newTab.id, tab: await chrome.tabs.get(newTab.id) };
+  // A non-debuggable preferred tab cannot authorize a neighboring page.
+  // The replacement must itself become the preferred target of this lease.
+  if (!existingSession.owned) throw new CommandFailure('bound_tab_gone', 'The bound tab is unavailable. Bind the session again.');
+  return createOwnedTabLease(leaseKey, initialUrl, existingSession, cmd);
 }
 
 /** Build a page-scoped success result with targetId resolved from tabId */
 async function pageScopedResult(id: string, tabId: number, data?: unknown): Promise<Result> {
-  const page = await identity.resolveTargetId(tabId);
-  return { id, ok: true, data, page };
+  try {
+    return { id, ok: true, data, page: await identity.resolveTargetId(tabId) };
+  } catch {
+    // The handler already ran. A missing target here cannot authorize replay.
+    throw new CommandFailure('command_result_unknown', 'The page identity was lost after dispatch.',
+      'Verify the action in Chrome before retrying.');
+  }
 }
 
 /** Convenience wrapper returning just the tabId (used by most handlers) */
-async function resolveTabId(tabId: number | undefined, leaseKey: string, initialUrl?: string): Promise<number> {
-  const resolved = await resolveTab(tabId, leaseKey, initialUrl);
+async function resolveTabId(tabId: number | undefined, leaseKey: string, initialUrl?: string, cmd?: Command): Promise<number> {
+  const resolved = await resolveTab(tabId, leaseKey, initialUrl, cmd);
   return resolved.tabId;
+}
+
+async function resolvePageTabId(cmd: Command, leaseKey: string): Promise<number> {
+  return resolveTabId(await resolveCommandTabId(cmd), leaseKey, undefined, cmd);
 }
 
 async function listAutomationTabs(leaseKey: string): Promise<chrome.tabs.Tab[]> {
@@ -1636,9 +1607,12 @@ async function listAutomationWebTabs(leaseKey: string): Promise<chrome.tabs.Tab[
  * Returns undefined when the command carries neither — callers fall back to
  * the executor's default deadline.
  */
-function commandCdpTimeoutMs(cmd: Command): number | undefined {
+function commandBudgetMs(cmd: Command): number | undefined {
   if (typeof cmd.deadlineAt === 'number' && cmd.deadlineAt > 0) {
-    return Math.max(10_000, cmd.deadlineAt - Date.now() - 5_000);
+    const remaining = cmd.deadlineAt - Date.now();
+    if (remaining <= 0) throw new CommandFailure('command_expired', 'Command expired before dispatch.');
+    // Reserve reply time without extending a short absolute deadline.
+    return Math.max(1, remaining - Math.min(5_000, Math.floor(remaining / 5)));
   }
   if (typeof cmd.timeout === 'number' && cmd.timeout > 0) {
     return Math.max(10_000, cmd.timeout * 1000 - 5_000);
@@ -1667,29 +1641,82 @@ function classifyExtensionError(message: string): string | undefined {
 
 function errorResult(id: string, err: unknown): Result {
   const message = err instanceof Error ? err.message : String(err);
-  if (err instanceof CommandFailure) {
+  if (err instanceof CommandFailure || err instanceof ChromeApiError) {
     return { id, ok: false, error: message, errorCode: err.code, ...(err.hint ? { errorHint: err.hint } : {}) };
   }
   const errorCode = classifyExtensionError(message);
   return { id, ok: false, error: message, ...(errorCode ? { errorCode } : {}) };
 }
 
+// Recheck the live debugger target instead of the identity cache. Never fall
+// back to another tab or create a lease while recovering a detached setup.
+async function settleAfterNavigation(cmd: Command, leaseKey: string, tabId: number, code: string): Promise<Result> {
+  const session = automationSessions.get(leaseKey);
+  const matchesLease = (tab: chrome.tabs.Tab) => {
+    if (!session || automationSessions.get(leaseKey) !== session || tab.windowId !== session.windowId
+      || !isDebuggableUrl(tab.url) || (session.preferredTabId !== null && session.preferredTabId !== tabId)) return false;
+    assertBoundTabIdentity(leaseKey, session, tab);
+    return true;
+  };
+  const initial = await chrome.tabs.get(tabId);
+  if (!matchesLease(initial) || initial.pendingUrl) throw new CommandFailure('stale_page', 'Navigation target is no longer available.');
+  const url = initial.url;
+  const run = () => executor.evaluateAsync(tabId, code, getSurfaceFromKey(leaseKey) === 'browser', commandBudgetMs(cmd));
+  let cancellation: Result | undefined;
+  const onDetach = (source: chrome.debugger.Debuggee, reason: string) => {
+    if (reason === 'canceled_by_user' && (source.tabId === tabId || source.targetId === cmd.page)) {
+      cancellation = { id: cmd.id, ok: false, errorCode: 'detached_mid_command', error: 'Debugger cancelled by the user.' };
+    }
+  };
+  const stillCurrent = async () => {
+    const [tab, targets] = await Promise.all([chrome.tabs.get(tabId), chrome.debugger.getTargets()]);
+    if (cancellation || !url || tab.url !== url || tab.pendingUrl || !matchesLease(tab)
+      || (cmd.deadlineAt != null && Date.now() >= cmd.deadlineAt)) return false;
+    return targets.some(t => t.type === 'page' && t.tabId === tabId && t.id === cmd.page);
+  };
+  chrome.debugger.onDetach.addListener(onDetach);
+  try {
+    const data = await run();
+    return cancellation ?? pageScopedResult(cmd.id, tabId, data);
+  } catch (err) {
+    // Cancellation takes precedence even if Chrome also reports a redirect.
+    if (cancellation) return cancellation;
+    const failure = errorResult(cmd.id, err);
+    if (failure.errorCode !== 'detached_mid_command') return failure;
+    try {
+      if (!await stillCurrent()) return cancellation ?? failure;
+      const data = await run();
+      if (await stillCurrent()) return { id: cmd.id, ok: true, data, page: cmd.page };
+    } catch {
+      // Keep the original non-retryable outcome. A fresh transport or page
+      // retry here could mask a lost target or turn this into an unbounded loop.
+    }
+    return cancellation ?? failure;
+  } finally {
+    chrome.debugger.onDetach.removeListener(onDetach);
+  }
+}
+
 async function handleExec(cmd: Command, leaseKey: string): Promise<Result> {
   if (!cmd.code) return { id: cmd.id, ok: false, error: 'Missing code' };
-  const cmdTabId = await resolveCommandTabId(cmd);
-  const tabId = await resolveTabId(cmdTabId, leaseKey);
   try {
+    const cmdTabId = await resolveCommandTabId(cmd);
+    if (cmd.navigationSettle === true) {
+      if (cmdTabId === undefined || cmd.frameIndex != null) throw new CommandFailure('stale_page', 'Expected the navigation target.');
+      return await settleAfterNavigation(cmd, leaseKey, cmdTabId, cmd.code);
+    }
+    const tabId = await resolveTabId(cmdTabId, leaseKey, undefined, cmd);
     const aggressive = getSurfaceFromKey(leaseKey) === 'browser';
     if (cmd.frameIndex != null) {
       const tree = await executor.getFrameTree(tabId);
-      const frames = enumerateCrossOriginFrames(tree);
+      const frames = await withFrameTargets(tabId, tree, enumerateCrossOriginFrames(tree));
       if (cmd.frameIndex < 0 || cmd.frameIndex >= frames.length) {
         return { id: cmd.id, ok: false, error: `Frame index ${cmd.frameIndex} out of range (${frames.length} cross-origin frames available)` };
       }
-      const data = await executor.evaluateInFrame(tabId, cmd.code, frames[cmd.frameIndex].frameId, aggressive, commandCdpTimeoutMs(cmd));
+      const data = await executor.evaluateInFrame(tabId, cmd.code, frames[cmd.frameIndex].frameId, aggressive, commandBudgetMs(cmd));
       return pageScopedResult(cmd.id, tabId, data);
     }
-    const data = await executor.evaluateAsync(tabId, cmd.code, aggressive, commandCdpTimeoutMs(cmd));
+    const data = await executor.evaluateAsync(tabId, cmd.code, aggressive, commandBudgetMs(cmd));
     return pageScopedResult(cmd.id, tabId, data);
   } catch (err) {
     return errorResult(cmd.id, err);
@@ -1697,14 +1724,57 @@ async function handleExec(cmd: Command, leaseKey: string): Promise<Result> {
 }
 
 async function handleFrames(cmd: Command, leaseKey: string): Promise<Result> {
-  const cmdTabId = await resolveCommandTabId(cmd);
-  const tabId = await resolveTabId(cmdTabId, leaseKey);
+  const tabId = await resolvePageTabId(cmd, leaseKey);
   try {
     const tree = await executor.getFrameTree(tabId);
-    return { id: cmd.id, ok: true, data: enumerateCrossOriginFrames(tree) };
+    const frames = await withFrameTargets(tabId, tree, enumerateCrossOriginFrames(tree));
+    return { id: cmd.id, ok: true, data: frames };
   } catch (err) {
     return errorResult(cmd.id, err);
   }
+}
+
+const INTERNAL_NON_FRAME_URL_RE = /^(?:devtools|chrome|chrome-extension|chrome-untrusted|edge):/i;
+
+function collectFrameTreeIds(node: any, out: Set<string>): void {
+  if (!node || typeof node !== 'object') return;
+  if (typeof node.frame?.id === 'string' && node.frame.id) {
+    out.add(node.frame.id);
+  }
+  if (Array.isArray(node.childFrames)) {
+    for (const child of node.childFrames) {
+      collectFrameTreeIds(child, out);
+    }
+  }
+}
+
+/**
+ * Append out-of-process frame targets (OOPIF) that the page target's
+ * Page.getFrameTree cannot see: that tree is built from LocalFrames only, and
+ * a cross-process child frame is a RemoteFrame in the parent renderer, so it
+ * never appears as childFrames. Appending keeps every existing index stable;
+ * appended entries are sorted by target id so ordering is deterministic
+ * across calls. See issue #2223.
+ */
+async function withFrameTargets(
+  tabId: number,
+  tree: any,
+  frames: Array<{ index: number; frameId: string; url: string; name: string }>,
+): Promise<Array<{ index: number; frameId: string; url: string; name: string }>> {
+  const oopif = typeof executor.getIframeTargets === 'function'
+    ? await executor.getIframeTargets(tabId).catch(() => [])
+    : [];
+  const known = new Set(frames.map((frame) => frame.frameId));
+  collectFrameTreeIds(tree?.frameTree, known);
+  const rootUrl = typeof tree?.frameTree?.frame?.url === 'string' ? tree.frameTree.frame.url : '';
+  const merged = [...frames];
+  for (const target of [...oopif].sort((a, b) => a.targetId.localeCompare(b.targetId))) {
+    if (known.has(target.targetId)) continue;
+    if (INTERNAL_NON_FRAME_URL_RE.test(target.url)) continue;
+    if (rootUrl && target.url === rootUrl) continue;
+    merged.push({ index: merged.length, frameId: target.targetId, url: target.url, name: target.name });
+  }
+  return merged;
 }
 
 function preferOwnedTab(leaseKey: string, tabId: number): void {
@@ -1725,9 +1795,11 @@ async function handleNavigate(cmd: Command, leaseKey: string): Promise<Result> {
   if (!isSafeNavigationUrl(cmd.url)) {
     return { id: cmd.id, ok: false, error: 'Blocked URL scheme -- only http:// and https:// are allowed' };
   }
-  // Pass target URL so that first-time window creation can start on the right domain
+  // Acquire a blank lease first: this handler alone starts the navigation.
+  // Passing cmd.url into lease creation issues the same request twice while
+  // the first load is pending, which Chromium can reject (#2487).
   const cmdTabId = await resolveCommandTabId(cmd);
-  const resolved = await resolveTab(cmdTabId, leaseKey, cmd.url);
+  const resolved = await resolveTab(cmdTabId, leaseKey, undefined, cmd);
   const tabId = resolved.tabId;
 
   const beforeTab = resolved.tab ?? await chrome.tabs.get(tabId);
@@ -1751,7 +1823,7 @@ async function handleNavigate(cmd: Command, leaseKey: string): Promise<Result> {
     await executor.detach(tabId);
   }
 
-  await chrome.tabs.update(tabId, { url: targetUrl });
+  await chromeMutation('tabs.update', () => chrome.tabs.update(tabId, { url: targetUrl }), cmd);
 
   // Wait until navigation completes. Resolve when status is 'complete' AND either:
   // - the URL matches the target (handles same-URL / canonicalized navigations), OR
@@ -1817,6 +1889,16 @@ async function handleNavigate(cmd: Command, leaseKey: string): Promise<Result> {
     }
   }
 
+  if (postNavigationSession && !postNavigationSession.owned && postNavigationSession.bindIdentity && tab.id !== undefined) {
+    postNavigationSession.bindIdentity = {
+      tabId: tab.id,
+      url: tab.url ?? '',
+      title: tab.title ?? '',
+      origin: getUrlOrigin(tab.url) ?? '',
+    };
+    void persistRuntimeState();
+  }
+
   return pageScopedResult(cmd.id, tabId, { title: tab.title, url: tab.url, timedOut });
 }
 
@@ -1841,31 +1923,13 @@ async function handleTabs(cmd: Command, leaseKey: string): Promise<Result> {
       }));
       return { id: cmd.id, ok: true, data };
     }
-    case 'new': {
+    case 'new':
+    case 'new-fresh': {
       if (cmd.url && !isSafeNavigationUrl(cmd.url)) {
         return { id: cmd.id, ok: false, error: 'Blocked URL scheme -- only http:// and https:// are allowed' };
       }
-      if (!automationSessions.has(leaseKey)) {
-        const created = await createOwnedTabLease(leaseKey, cmd.url);
-        return pageScopedResult(cmd.id, created.tabId, { url: created.tab?.url });
-      }
-      const windowId = await getAutomationWindow(leaseKey);
-      let tab = await chrome.tabs.create({ windowId, url: cmd.url ?? BLANK_PAGE, active: true });
-      const tabId = tab.id;
-      if (!tabId) return { id: cmd.id, ok: false, error: 'Failed to create tab' };
-      const group = await ensureOwnedContainerGroup(getOwnedWindowRole(leaseKey), windowId, [tabId]);
-      const sessionWindowId = group?.windowId ?? tab.windowId;
-      if (tab.windowId !== sessionWindowId) tab = await chrome.tabs.get(tabId);
-      setLeaseSession(leaseKey, {
-        session: getSessionFromKey(leaseKey),
-        surface: getSurfaceFromKey(leaseKey),
-        kind: 'owned',
-        windowId: sessionWindowId,
-        owned: true,
-        preferredTabId: tabId,
-      });
-      resetWindowIdleTimer(leaseKey);
-      return pageScopedResult(cmd.id, tabId, { url: tab.url });
+      const created = await createOwnedTabLease(leaseKey, cmd.url, session, cmd);
+      return pageScopedResult(cmd.id, created.tabId, { url: created.tab?.url });
     }
     case 'close': {
       if (cmd.index !== undefined) {
@@ -1875,7 +1939,7 @@ async function handleTabs(cmd: Command, leaseKey: string): Promise<Result> {
         const closedPage = await identity.resolveTargetId(target.id).catch(() => undefined);
         const currentSession = automationSessions.get(leaseKey);
         if (currentSession?.preferredTabId === target.id) {
-          await releaseLease(leaseKey, 'tab close');
+          await releaseLease(leaseKey);
         } else {
           await safeDetach(target.id);
           await chrome.tabs.remove(target.id);
@@ -1903,19 +1967,18 @@ async function handleTabs(cmd: Command, leaseKey: string): Promise<Result> {
         }
         const closedPage = await identity.resolveTargetId(tabId).catch(() => undefined);
         if (session.preferredTabId === tabId) {
-          await releaseLease(leaseKey, 'tab close');
+          await releaseLease(leaseKey);
         } else {
           await safeDetach(tabId);
           await chrome.tabs.remove(tabId);
         }
         return { id: cmd.id, ok: true, data: { closed: closedPage } };
       }
-      const cmdTabId = await resolveCommandTabId(cmd);
-      const tabId = await resolveTabId(cmdTabId, leaseKey);
+      const tabId = await resolvePageTabId(cmd, leaseKey);
       const closedPage = await identity.resolveTargetId(tabId).catch(() => undefined);
       const currentSession = automationSessions.get(leaseKey);
       if (currentSession?.preferredTabId === tabId) {
-        await releaseLease(leaseKey, 'tab close');
+        await releaseLease(leaseKey);
       } else {
         await safeDetach(tabId);
         await chrome.tabs.remove(tabId);
@@ -1974,8 +2037,7 @@ async function handleCookies(cmd: Command): Promise<Result> {
 }
 
 async function handleScreenshot(cmd: Command, leaseKey: string): Promise<Result> {
-  const cmdTabId = await resolveCommandTabId(cmd);
-  const tabId = await resolveTabId(cmdTabId, leaseKey);
+  const tabId = await resolvePageTabId(cmd, leaseKey);
   try {
     const data = await executor.screenshot(tabId, {
       format: cmd.format,
@@ -2025,8 +2087,7 @@ async function handleCdp(cmd: Command, leaseKey: string): Promise<Result> {
   if (!CDP_ALLOWLIST.has(cmd.cdpMethod)) {
     return { id: cmd.id, ok: false, error: `CDP method not permitted: ${cmd.cdpMethod}` };
   }
-  const cmdTabId = await resolveCommandTabId(cmd);
-  const tabId = await resolveTabId(cmdTabId, leaseKey);
+  const tabId = await resolvePageTabId(cmd, leaseKey);
   try {
     const aggressive = getSurfaceFromKey(leaseKey) === 'browser';
     await executor.ensureAttached(tabId, aggressive);
@@ -2036,12 +2097,12 @@ async function handleCdp(cmd: Command, leaseKey: string): Promise<Result> {
       : undefined;
     const routeTargetUrl = typeof params.targetUrl === 'string' ? params.targetUrl : undefined;
     const data = routeFrameId
-      ? await executor.sendCommandInFrameTarget(tabId, routeFrameId, cmd.cdpMethod, stripOpenCliFrameRoutingParams(params, true), aggressive, commandCdpTimeoutMs(cmd) ?? 30_000, routeTargetUrl)
+      ? await executor.sendCommandInFrameTarget(tabId, routeFrameId, cmd.cdpMethod, stripOpenCliFrameRoutingParams(params, true), aggressive, commandBudgetMs(cmd) ?? 30_000, routeTargetUrl)
       : await executor.sendDebuggerCommand(
         { tabId },
         cmd.cdpMethod,
         stripOpenCliFrameRoutingParams(params, false),
-        commandCdpTimeoutMs(cmd),
+        commandBudgetMs(cmd),
       );
     return pageScopedResult(cmd.id, tabId, data);
   } catch (err) {
@@ -2055,9 +2116,102 @@ function stripOpenCliFrameRoutingParams(params: Record<string, unknown>, stripFr
   return rest;
 }
 
+async function handleListSessions(cmd: Command): Promise<Result> {
+  await workerReady;
+  const entries = await Promise.all([...automationSessions.values()].map(async (lease) => {
+    const rawTabs: chrome.tabs.Tab[] = [];
+    if (lease.preferredTabId !== null) {
+      try {
+        rawTabs.push(await chrome.tabs.get(lease.preferredTabId));
+      } catch {
+        // Tab no longer exists; surface empty tab list cleanly.
+      }
+    } else {
+      try {
+        const winTabs = await chrome.tabs.query({ windowId: lease.windowId });
+        rawTabs.push(...winTabs.filter((t) => isDebuggableUrl(t.url)));
+      } catch {
+        // Window gone.
+      }
+    }
+    const tabs = await Promise.all(rawTabs.map(async (tab) => {
+      let page: string | undefined;
+      if (tab.id !== undefined) {
+        try { page = await identity.resolveTargetId(tab.id); } catch { /* skip */ }
+      }
+      return {
+        ...(page ? { page } : {}),
+        ...(tab.url !== undefined ? { url: tab.url } : {}),
+        ...(tab.title !== undefined ? { title: tab.title } : {}),
+        active: !!tab.active,
+      };
+    }));
+    return {
+      session: lease.session,
+      surface: lease.surface,
+      kind: lease.kind,
+      ownership: lease.ownership,
+      lifecycle: lease.lifecycle,
+      windowRole: lease.windowRole,
+      contextId: lease.contextId,
+      windowId: lease.windowId,
+      tabs,
+      lastActivityAt: lease.lastActivityAt ?? null,
+      idleDeadlineAt: lease.idleDeadlineAt > 0 ? lease.idleDeadlineAt : null,
+    };
+  }));
+  entries.sort((a, b) => a.surface.localeCompare(b.surface) || a.session.localeCompare(b.session));
+  return { id: cmd.id, ok: true, data: { sessions: entries } };
+}
+
 async function handleCloseWindow(cmd: Command, leaseKey: string): Promise<Result> {
+  if (cmd.action === 'close-owned-tab') {
+    return withLeaseMutation(async () => {
+      if ((activeCommandCounts.get(leaseKey) ?? 0) > 1) {
+        throw new CommandFailure('session_busy', 'Cannot close a tab while another command is using this session.');
+      }
+      closingLeases.add(leaseKey);
+      let closingTabId: number | undefined;
+      try {
+        const session = automationSessions.get(leaseKey);
+        if (!session?.owned) {
+          await releaseLeaseUnlocked(leaseKey);
+          return { id: cmd.id, ok: true, data: { closed: true, session: getSessionFromKey(leaseKey), tabCleanup: 'no-owned-tab' } };
+        }
+        const tabId = session.preferredTabId;
+        if (tabId === null) {
+          throw new CommandFailure('owned_tab_identity_missing', 'Cannot close an owned lease without a tab identity.');
+        }
+        if ([...automationSessions.entries()].some(([key, lease]) => key !== leaseKey && lease.preferredTabId === tabId)) {
+          throw new CommandFailure('session_busy', 'Another session also uses this tab; release that session before closing it.');
+        }
+        closingTabId = tabId;
+        closingTabs.add(tabId);
+        // Only touch the lease's tab, even if the user added pages to its window.
+        // Ungroup first so Chrome does not save the closing automation group.
+        const tab = await chrome.tabs.get(tabId);
+        if (tab.pendingUrl || !hasOwnedPlacement(tab, session.windowId, getOwnedWindowRole(leaseKey))) {
+          throw new CommandFailure('owned_tab_identity_missing', 'The leased tab moved or is navigating. It was left open.',
+            'Check the tab in Chrome before retrying cleanup.');
+        }
+        if (tabGroupsAvailable && tab.groupId !== undefined && tab.groupId !== chrome.tabGroups.TAB_GROUP_ID_NONE) {
+          await chrome.tabs.ungroup(tabId);
+        }
+        await safeDetach(tabId);
+        // Do not evict identity or forget ownership if Chrome rejects removal:
+        // the caller must be able to retry cleanup without repeating the site action.
+        await chrome.tabs.remove(tabId);
+        identity.evictTab(tabId);
+        await removeLeaseSession(leaseKey);
+        return { id: cmd.id, ok: true, data: { closed: true, session: session.session, tabCleanup: 'closed-owned-tab' } };
+      } finally {
+        closingLeases.delete(leaseKey);
+        if (closingTabId !== undefined) closingTabs.delete(closingTabId);
+      }
+    });
+  }
   const sessionName = automationSessions.get(leaseKey)?.session ?? getSessionFromKey(leaseKey);
-  await releaseLease(leaseKey, 'explicit close');
+  await releaseLease(leaseKey);
   return { id: cmd.id, ok: true, data: { closed: true, session: sessionName } };
 }
 
@@ -2065,12 +2219,24 @@ async function handleSetFileInput(cmd: Command, leaseKey: string): Promise<Resul
   if (!cmd.files || !Array.isArray(cmd.files) || cmd.files.length === 0) {
     return { id: cmd.id, ok: false, error: 'Missing or empty files array' };
   }
-  const cmdTabId = await resolveCommandTabId(cmd);
-  const tabId = await resolveTabId(cmdTabId, leaseKey);
+  const tabId = await resolvePageTabId(cmd, leaseKey);
   try {
-    await executor.setFileInputFiles(tabId, cmd.files, cmd.selector);
+    await executor.setFileInputFiles(tabId, cmd.files, cmd.selector, commandBudgetMs(cmd));
     return pageScopedResult(cmd.id, tabId, { count: cmd.files.length });
   } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    // Some Chromium versions accept intercepted chooser uploads without file URL
+    // access. Diagnose a denial only after the actual upload failed, without replay.
+    if (message === 'Not allowed' || /"message"\s*:\s*"Not allowed"/.test(message)) {
+      const allowed = await chrome.extension?.isAllowedFileSchemeAccess?.().catch(() => undefined);
+      if (allowed === false) {
+        return errorResult(cmd.id, new CommandFailure(
+          'file_access_denied',
+          'Not allowed: Chrome denied file selection and file URL access is disabled.',
+          'If you trust this extension with local files, open chrome://extensions, choose OpenCLI → Details and enable "Allow access to file URLs".',
+        ));
+      }
+    }
     return errorResult(cmd.id, err);
   }
 }
@@ -2079,10 +2245,9 @@ async function handleInsertText(cmd: Command, leaseKey: string): Promise<Result>
   if (typeof cmd.text !== 'string') {
     return { id: cmd.id, ok: false, error: 'Missing text payload' };
   }
-  const cmdTabId = await resolveCommandTabId(cmd);
-  const tabId = await resolveTabId(cmdTabId, leaseKey);
+  const tabId = await resolvePageTabId(cmd, leaseKey);
   try {
-    await executor.insertText(tabId, cmd.text);
+    await executor.insertText(tabId, cmd.text, commandBudgetMs(cmd));
     return pageScopedResult(cmd.id, tabId, { inserted: true });
   } catch (err) {
     return errorResult(cmd.id, err);
@@ -2090,8 +2255,7 @@ async function handleInsertText(cmd: Command, leaseKey: string): Promise<Result>
 }
 
 async function handleNetworkCaptureStart(cmd: Command, leaseKey: string): Promise<Result> {
-  const cmdTabId = await resolveCommandTabId(cmd);
-  const tabId = await resolveTabId(cmdTabId, leaseKey);
+  const tabId = await resolvePageTabId(cmd, leaseKey);
   try {
     await executor.startNetworkCapture(tabId, cmd.pattern);
     return pageScopedResult(cmd.id, tabId, { started: true });
@@ -2101,10 +2265,9 @@ async function handleNetworkCaptureStart(cmd: Command, leaseKey: string): Promis
 }
 
 async function handleNetworkCaptureRead(cmd: Command, leaseKey: string): Promise<Result> {
-  const cmdTabId = await resolveCommandTabId(cmd);
-  const tabId = await resolveTabId(cmdTabId, leaseKey);
+  const tabId = await resolvePageTabId(cmd, leaseKey);
   try {
-    const data = await executor.readNetworkCapture(tabId);
+    const data = await executor.readNetworkCapture(tabId, cmd.retainIncomplete === true);
     return pageScopedResult(cmd.id, tabId, data);
   } catch (err) {
     return errorResult(cmd.id, err);
@@ -2120,55 +2283,66 @@ async function handleWaitDownload(cmd: Command): Promise<Result> {
   }
 }
 
-async function releaseLease(leaseKey: string, reason: string = 'released'): Promise<void> {
+async function releaseLease(leaseKey: string, { idle = false } = {}): Promise<void> {
+  const original = automationSessions.get(leaseKey);
+  const deadline = original?.idleDeadlineAt;
+  await withLeaseMutation(async () => {
+    // Do not let a queued idle cleanup tear down a replacement lease.
+    if (automationSessions.get(leaseKey) !== original) return;
+    const active = activeCommandCounts.get(leaseKey) ?? 0;
+    if (idle && (active > 0 || original?.idleDeadlineAt !== deadline)) return;
+    if (active > 1) throw new CommandFailure('session_busy', 'Another command is using this session.');
+    closingLeases.add(leaseKey);
+    try { await releaseLeaseUnlocked(leaseKey); }
+    finally { closingLeases.delete(leaseKey); }
+  });
+}
+
+async function releaseLeaseUnlocked(leaseKey: string): Promise<void> {
   const session = automationSessions.get(leaseKey);
-  if (!session) {
-    sessionOverrides.delete(leaseKey);
-    scheduleIdleAlarm(leaseKey, IDLE_TIMEOUT_NONE);
-    await persistRuntimeState();
-    return;
+  const tabId = session?.preferredTabId;
+  if (!session || tabId == null || [...automationSessions.entries()].some(([key, lease]) =>
+    key !== leaseKey && lease.preferredTabId === tabId)) {
+    // Another lease may still be controlling this very page. Leave its
+    // debugger, identity and navigation untouched.
+    return removeLeaseSession(leaseKey);
   }
 
-  if (session.idleTimer) clearTimeout(session.idleTimer);
-  scheduleIdleAlarm(leaseKey, IDLE_TIMEOUT_NONE);
-
-  if (session.owned) {
-    const tabId = session.preferredTabId;
-    if (tabId !== null) {
-      const hasOtherOwnedLease = [...automationSessions.entries()].some(([otherLease, otherSession]) =>
-        otherLease !== leaseKey &&
-        otherSession.owned &&
-        otherSession.windowId === session.windowId &&
-        otherSession.preferredTabId !== null,
-      );
-      await safeDetach(tabId);
-      identity.evictTab(tabId);
-      if (hasOtherOwnedLease) {
-        await chrome.tabs.remove(tabId).catch(() => {});
-        console.log(`[opencli] Released owned tab lease ${tabId} (session=${session.session}, surface=${session.surface}, ${reason})`);
-      } else {
-        try {
-          const tab = await chrome.tabs.update(tabId, { url: BLANK_PAGE, active: true });
-          const group = await ensureOwnedContainerGroup(getOwnedWindowRole(leaseKey), session.windowId, [tab.id ?? tabId]);
-          if (group) session.windowId = group.windowId;
-          console.log(`[opencli] Released owned tab lease ${tabId} as reusable placeholder (session=${session.session}, surface=${session.surface}, ${reason})`);
-        } catch {
-          await chrome.tabs.remove(tabId).catch(() => {});
-          console.log(`[opencli] Released owned tab lease ${tabId} (session=${session.session}, surface=${session.surface}, ${reason})`);
-        }
-      }
-    } else {
-      console.log(`[opencli] Released legacy owned window lease ${session.windowId} without closing container (session=${session.session}, surface=${session.surface}, ${reason})`);
+  closingTabs.add(tabId);
+  try {
+    await safeDetach(tabId);
+    if (!session.owned) return;
+    identity.evictTab(tabId);
+    const tab = await chrome.tabs.get(tabId);
+    const role = getOwnedWindowRole(leaseKey);
+    if (tab.pendingUrl || !hasOwnedPlacement(tab, session.windowId, role)) return;
+    const otherOwned = [...automationSessions.entries()].some(([key, lease]) =>
+      key !== leaseKey && lease.owned && lease.windowId === session.windowId && lease.preferredTabId !== null);
+    if (otherOwned) {
+      await chrome.tabs.remove(tabId);
+      return;
     }
-  } else if (session.preferredTabId !== null) {
-    await safeDetach(session.preferredTabId);
-    console.log(`[opencli] Detached borrowed tab lease ${session.preferredTabId} (session=${session.session}, surface=${session.surface}, ${reason})`);
+
+    const idleUrl = await parkIdleTab(role, tabId, session.windowId);
+    const current = await chrome.tabs.get(tabId);
+    if (current.pendingUrl || !hasOwnedPlacement(current, session.windowId, role) || current.url !== tab.url) return;
+    await chrome.tabs.update(tabId, { url: idleUrl ?? BLANK_PAGE });
+    if (role === 'interactive' && idleUrl) {
+      if (tabGroupsAvailable && current.groupId !== undefined && current.groupId !== chrome.tabGroups.TAB_GROUP_ID_NONE) {
+        const groupId = current.groupId;
+        await chrome.tabs.ungroup(tabId);
+        interactiveGroupLedger.delete(groupId);
+      }
+      ownedContainers.interactive.groupId = null;
+      ownedContainers.interactive.windowId = session.windowId;
+    }
+  } catch (error) {
+    // Losing the marker, group API or navigation does not authorize deletion.
+    console.warn('[opencli] Could not park released tab', tabId, error);
+  } finally {
+    closingTabs.delete(tabId);
+    await removeLeaseSession(leaseKey);
   }
-
-  automationSessions.delete(leaseKey);
-  sessionOverrides.delete(leaseKey);
-
-  await persistRuntimeState();
 }
 
 async function reconcileTargetLeaseRegistry(): Promise<void> {
@@ -2177,9 +2351,8 @@ async function reconcileTargetLeaseRegistry(): Promise<void> {
   // clean number[]).
   interactiveGroupLedger.clear();
   for (const id of registry.ownedContainers.interactive.groupIds) interactiveGroupLedger.add(id);
-  // Only windowId is restored to the container cache; the in-memory groupId
-  // stays null (a fresh worker) and repopulates via the session ledger,
-  // title, and lease layers during the convergence below.
+  // Restore container window ids; group ownership is re-established from the
+  // browser-session ledger and verified idle markers during convergence.
   for (const role of Object.keys(ownedContainers) as OwnedWindowRole[]) {
     ownedContainers[role].windowId = registry.ownedContainers[role]?.windowId ?? null;
     const windowId = ownedContainers[role].windowId;
@@ -2199,8 +2372,14 @@ async function reconcileTargetLeaseRegistry(): Promise<void> {
     try {
       const tab = await chrome.tabs.get(tabId);
       if (!isDebuggableUrl(tab.url)) continue;
+      const role = getOwnedWindowRole(leaseKey);
+      if (stored.owned && !hasOwnedPlacement(tab, stored.windowId, role)) continue;
       if (stored.lifecycle === 'ephemeral' || stored.lifecycle === 'persistent' || stored.lifecycle === 'pinned') {
         setSessionOverride(leaseKey, { lifecycle: stored.lifecycle });
+      }
+      if (stored.kind === 'bound' || stored.owned === false) {
+        const snap = stored.bindIdentity;
+        if (snap && !boundIdentityMatches(tab, snap)) continue;
       }
       const session = makeSession(leaseKey, {
         session: typeof stored.session === 'string' ? stored.session : getSessionFromKey(leaseKey),
@@ -2209,37 +2388,36 @@ async function reconcileTargetLeaseRegistry(): Promise<void> {
         windowId: tab.windowId,
         owned: stored.owned,
         preferredTabId: tabId,
+        ...(stored.bindIdentity ? { bindIdentity: stored.bindIdentity } : {}),
       });
-      const timeout = getIdleTimeout(leaseKey);
       automationSessions.set(leaseKey, {
         ...session,
         idleTimer: null,
         idleDeadlineAt: stored.idleDeadlineAt,
+        lastActivityAt: typeof stored.lastActivityAt === 'number'
+          ? stored.lastActivityAt
+          : (typeof stored.updatedAt === 'number' ? stored.updatedAt : undefined),
       });
-      if (session.owned) {
-        const role = getOwnedWindowRole(leaseKey);
-        if (ownedContainers[role].windowId === null) ownedContainers[role].windowId = tab.windowId;
-        const group = await ensureOwnedContainerGroup(role, tab.windowId, [tabId]);
-        if (group) {
-          const current = automationSessions.get(leaseKey);
-          if (current) current.windowId = group.windowId;
-        }
-      }
-      const remaining = stored.idleDeadlineAt > 0 ? stored.idleDeadlineAt - Date.now() : timeout;
-      if (timeout > 0) {
-        if (remaining <= 0) {
-          await releaseLease(leaseKey, 'reconciled idle expiry');
-        } else {
-          // Honor the persisted remaining lifetime — not a fresh full timeout —
-          // so a lease cannot dodge idle expiry by riding repeated SW restarts.
-          resetWindowIdleTimer(leaseKey, remaining);
-        }
-      }
+      // Restore identity only. A tab can be shared with a borrower that
+      // appears later in the registry. Recovery must not regroup it.
+      if (session.owned && ownedContainers[role].windowId === null) ownedContainers[role].windowId = tab.windowId;
     } catch {
       // Registry is semantic state, not truth. If Chrome no longer has the tab,
       // drop the lease record and never close unrelated user resources.
     }
   }
+
+  // Arm alarms only after every borrower has been restored. In particular, a
+  // short remaining deadline must not release a still-shared tab mid-recovery.
+  const expired: string[] = [];
+  for (const [key, session] of automationSessions) {
+    const timeout = getIdleTimeout(key);
+    if (timeout <= 0) continue;
+    const remaining = session.idleDeadlineAt > 0 ? session.idleDeadlineAt - Date.now() : timeout;
+    if (remaining <= 0) expired.push(key);
+    else resetWindowIdleTimer(key, remaining);
+  }
+  for (const key of expired) await releaseLease(key, { idle: true });
 
   // Converge the interactive owned group on startup: adopt/title an orphan the
   // ledger surfaces, or clear a dangling groupId when none survives. Runs even
@@ -2247,7 +2425,12 @@ async function reconcileTargetLeaseRegistry(): Promise<void> {
   // of accumulating as untitled "OpenCLI Browser" duplicates (#2097). Best
   // effort — reconcile must still persist restored leases if this fails.
   try {
-    await ensureOwnedContainerGroup('interactive', null, []);
+    const group = await ensureOwnedContainerGroup('interactive', null, []);
+    const container = ownedContainers.interactive;
+    if (!group && !hasBrowserAnchor(container.windowId)) {
+      const idle = await findIdleWindow('interactive', getReservedIdleTabs(), tabGroupsAvailable);
+      container.windowId = idle?.windowId ?? null;
+    }
   } catch (err) {
     console.warn(`[opencli] Startup interactive group convergence failed: ${err instanceof Error ? err.message : String(err)}`);
   }
@@ -2256,14 +2439,46 @@ async function reconcileTargetLeaseRegistry(): Promise<void> {
 }
 
 async function handleBind(cmd: Command, leaseKey: string): Promise<Result> {
-  const existing = automationSessions.get(leaseKey);
-  if (existing?.owned) {
-    await releaseLease(leaseKey, 'rebind');
+  let boundTab: chrome.tabs.Tab | undefined;
+  if (cmd.page || cmd.url) {
+    // A named tab (page targetId, or the one tab at this exact URL) is bound where it is: nothing is
+    // activated or focused, so an agent can drive a background tab while the user keeps theirs.
+    // Validate the requested tab BEFORE releasing any existing owned lease so a failed bind is non-destructive.
+    let named: chrome.tabs.Tab[] = [];
+    if (cmd.page) {
+      try {
+        const resolvedTabId = await identity.resolveTabId(cmd.page);
+        const tab = await chrome.tabs.get(resolvedTabId);
+        if (tab && (!cmd.url || isTargetUrl(tab.url, cmd.url))) {
+          named = [tab];
+        }
+      } catch {
+        named = [];
+      }
+    } else {
+      named = (await chrome.tabs.query({})).filter((tab) => isTargetUrl(tab.url, cmd.url!));
+    }
+    if (named.length !== 1 || !isDebuggableUrl(named[0].url)) {
+      const error = named.length > 1
+        ? `${named.length} tabs match ${cmd.url}`
+        : (cmd.page && cmd.url
+          ? `The named tab ${cmd.page} is missing, not debuggable, or does not match ${cmd.url}`
+          : 'The named tab is missing or not debuggable');
+      return {
+        id: cmd.id,
+        ok: false,
+        errorCode: 'bound_tab_not_found',
+        error,
+        errorHint: 'Name exactly one debuggable tab by page (targetId) or exact URL.',
+      };
+    }
+    boundTab = named[0];
+  } else {
+    const activeTabs = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+    const fallbackTabs = await chrome.tabs.query({ lastFocusedWindow: true });
+    boundTab = activeTabs.find((tab) => isDebuggableUrl(tab.url))
+      ?? fallbackTabs.find((tab) => isDebuggableUrl(tab.url));
   }
-  const activeTabs = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
-  const fallbackTabs = await chrome.tabs.query({ lastFocusedWindow: true });
-  const boundTab = activeTabs.find((tab) => isDebuggableUrl(tab.url))
-    ?? fallbackTabs.find((tab) => isDebuggableUrl(tab.url));
   if (!boundTab?.id) {
     return {
       id: cmd.id,
@@ -2274,11 +2489,22 @@ async function handleBind(cmd: Command, leaseKey: string): Promise<Result> {
     };
   }
 
+  const existing = automationSessions.get(leaseKey);
+  if (existing?.owned) {
+    await releaseLease(leaseKey);
+  }
+
   const current = automationSessions.get(leaseKey);
   if (current && !current.owned && current.preferredTabId !== null && current.preferredTabId !== boundTab.id) {
     await executor.detach(current.preferredTabId).catch(() => {});
   }
 
+  const bindIdentity: BoundTabIdentity = {
+    tabId: boundTab.id,
+    url: boundTab.url ?? '',
+    title: boundTab.title ?? '',
+    origin: getUrlOrigin(boundTab.url) ?? '',
+  };
   setLeaseSession(leaseKey, {
     session: getSessionFromKey(leaseKey),
     surface: getSurfaceFromKey(leaseKey),
@@ -2286,6 +2512,7 @@ async function handleBind(cmd: Command, leaseKey: string): Promise<Result> {
     windowId: boundTab.windowId,
     owned: false,
     preferredTabId: boundTab.id,
+    bindIdentity,
   });
   resetWindowIdleTimer(leaseKey);
   console.log(`[opencli] Session ${getSessionFromKey(leaseKey)} explicitly bound to tab ${boundTab.id} (${boundTab.url})`);
@@ -2293,6 +2520,117 @@ async function handleBind(cmd: Command, leaseKey: string): Promise<Result> {
     url: boundTab.url,
     title: boundTab.title,
     session: getSessionFromKey(leaseKey),
+    identity: bindIdentity,
+  });
+}
+
+async function handleInteract(cmd: Command, leaseKey: string): Promise<Result> {
+  const locator = cmd.locator;
+  if (!locator || (!locator.css && !locator.role && !locator.name && !locator.label && !locator.text && !locator.testid)) {
+    return { id: cmd.id, ok: false, error: 'interact requires locator.css or a semantic locator field' };
+  }
+  const op = cmd.op ?? 'click';
+  if (op !== 'click' && op !== 'dblclick' && op !== 'hover' && op !== 'resolve') {
+    throw new CommandFailure('invalid_interaction', 'Expected click, dblclick, hover or resolve.');
+  }
+  const tabId = await resolvePageTabId(cmd, leaseKey);
+  const lease = automationSessions.get(leaseKey);
+  const cdpBudgetMs = commandBudgetMs(cmd);
+  const requestedTimeoutMs = typeof cmd.timeoutMs === 'number' && cmd.timeoutMs > 0 ? cmd.timeoutMs : 8_000;
+  const timeoutMs = cdpBudgetMs !== undefined ? Math.min(requestedTimeoutMs, cdpBudgetMs) : requestedTimeoutMs;
+  const waitExpr = locatorWaitExpression(locator, timeoutMs, op === 'click' || op === 'dblclick');
+  const aggressive = getSurfaceFromKey(leaseKey) === 'browser';
+  const waitBudget = Math.min(cdpBudgetMs ?? Infinity, timeoutMs + 2_000);
+  const waited = await executor.evaluateAsync(tabId, waitExpr, aggressive, waitBudget) as {
+    error?: { code?: string; message?: string; hint?: string };
+    matches_n?: number;
+    match_level?: string;
+    rect?: { x: number; y: number; w: number; h: number };
+    tag?: string;
+    visibilityState?: string;
+  };
+  if (waited?.error) {
+    return {
+      id: cmd.id,
+      ok: false,
+      error: waited.error.message ?? 'Locator failed',
+      errorCode: waited.error.code,
+      ...(waited.error.hint ? { errorHint: waited.error.hint } : {}),
+    };
+  }
+  const rect = waited?.rect;
+  if (waited?.matches_n !== 1 || waited.match_level !== 'exact' || !rect
+    || !Number.isFinite(rect.x) || !Number.isFinite(rect.y) || !(rect.w > 0) || !(rect.h > 0)) {
+    return { id: cmd.id, ok: false, error: 'Locator resolved without a clickable rect', errorCode: 'locator_timeout' };
+  }
+  if (op === 'resolve') {
+    return pageScopedResult(cmd.id, tabId, {
+      matches_n: 1,
+      match_level: waited.match_level,
+      rect,
+      tag: waited.tag,
+    });
+  }
+  // Waiting and hover can both change the page. Never reattach or select a
+  // replacement tab between locator resolution and the actual gesture.
+  const tab = await chrome.tabs.get(tabId);
+  if (!lease || automationSessions.get(leaseKey) !== lease || tab.pendingUrl) {
+    throw new CommandFailure('target_navigated', 'The locator page changed while waiting.');
+  }
+  assertBoundTabIdentity(leaseKey, lease, tab);
+  const target = { tabId };
+  const interrupted = () => new CommandFailure('command_result_unknown',
+    'The browser did not confirm the complete gesture.', 'Inspect the page before retrying.');
+  const checkPoint = async (click: boolean) => {
+    const result = await sendDebuggerCommand<{ result?: { value?: unknown }; exceptionDetails?: unknown }>(
+      target, 'Runtime.evaluate', {
+        expression: locatorConfirmExpression(rect.x, rect.y, click),
+        returnByValue: true,
+      }, commandBudgetMs(cmd));
+    if (click && (result.exceptionDetails || typeof result.result?.value !== 'boolean')) throw interrupted();
+    return result.result?.value === true;
+  };
+  commandBudgetMs(cmd);
+  if (waited.visibilityState !== 'visible') {
+    if (!aggressive && op === 'click' && await checkPoint(true)) {
+      return pageScopedResult(cmd.id, tabId, {
+        clicked: true, matches_n: 1, match_level: waited.match_level, click_method: 'js', rect,
+      });
+    }
+    return {
+      id: cmd.id,
+      ok: false,
+      errorCode: 'native_input_hidden',
+      error: 'Native input requires a visible browser page; input was not dispatched.',
+      errorHint: 'Select the target tab and restore/uncover its browser window, then retry.',
+    };
+  }
+  if (cmd.windowMode === 'foreground') {
+    await sendDebuggerCommand(target, 'Runtime.evaluate', { expression: cursorOverlayExpression(rect.x, rect.y) },
+      Math.min(commandBudgetMs(cmd) ?? Infinity, 2_000));
+  }
+  const mouse = (type: string, clickCount?: number) => sendDebuggerCommand(target, 'Input.dispatchMouseEvent', {
+    type, x: rect.x, y: rect.y, ...(clickCount && { button: 'left', clickCount }),
+  }, commandBudgetMs(cmd));
+  await mouse('mouseMoved');
+  const clicks = op === 'hover' ? 0 : op === 'dblclick' ? 2 : 1;
+  let pressed = false;
+  try {
+    for (let n = 1; n <= clicks; n++) {
+      if (!await checkPoint(false)) throw new CommandFailure('target_navigated', 'The click target changed after hover.');
+      const press = mouse('mousePressed', n);
+      pressed = true;
+      await press;
+      await mouse('mouseReleased', n);
+    }
+  } catch (err) {
+    // After the first press even an attachment error may follow a real click.
+    if (pressed) throw interrupted();
+    throw err;
+  }
+  return pageScopedResult(cmd.id, tabId, {
+    ...(op === 'hover' ? { hovered: true } : { clicked: true }),
+    matches_n: 1, match_level: waited.match_level, click_method: 'cdp', rect,
   });
 }
 
@@ -2302,6 +2640,9 @@ export const __test__ = {
   isTargetUrl,
   handleTabs,
   handleBind,
+  handleInteract,
+  boundIdentityMatches,
+  handleListSessions,
   resolveTabId,
   resetWindowIdleTimer,
   handleCommand,
