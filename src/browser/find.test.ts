@@ -47,10 +47,10 @@ describe('buildSemanticFindJs', () => {
     expect((dom.window as any).__opencli_ref_identity['1']).toMatchObject({ tag: 'button', ariaLabel: 'Save expense' });
   });
 
-  it('matches associated labels and placeholders for form controls', () => {
+  it('matches associated labels and placeholders with strict W3C ACCNAME precedence', () => {
     const { result } = runSemanticFind(
       '<label for="category">Category</label><input id="category" placeholder="Expense category" value="Travel" />',
-      { role: 'textbox', label: 'Category', name: 'Expense category' },
+      { role: 'textbox', label: 'Category', placeholder: 'Expense category', name: 'Category', exact: true },
     );
     expect(result).toMatchObject({
       matches_n: 1,
@@ -58,6 +58,59 @@ describe('buildSemanticFindJs', () => {
         { nth: 0, ref: 1, tag: 'input', role: 'textbox' },
       ],
     });
+
+    // When no <label> or aria-label is present, placeholder serves as accessible name
+    const { result: placeholderFallback } = runSemanticFind(
+      '<input id="search" placeholder="Expense category" value="Travel" />',
+      { role: 'textbox', name: 'Expense category', exact: true },
+    );
+    expect(placeholderFallback).toMatchObject({
+      matches_n: 1,
+      entries: [{ nth: 0, ref: 1, tag: 'input', role: 'textbox' }],
+    });
+  });
+
+  it('pierces open Shadow DOM and supports visible-first disambiguation + rich ambiguity hints', async () => {
+    const dom = new JSDOM(
+      '<button style="display:none">Save</button><x-host id="host"></x-host>',
+      { runScripts: 'outside-only', pretendToBeVisual: true },
+    );
+    pages.push(dom);
+    const host = dom.window.document.getElementById('host')!;
+    const shadow = host.attachShadow({ mode: 'open' });
+    shadow.innerHTML = '<button id="s-save">Save</button><button id="s-draft">Save draft</button>';
+
+    Object.defineProperty(dom.window.HTMLElement.prototype, 'getBoundingClientRect', {
+      value(this: HTMLElement) {
+        if (this.style?.display === 'none') {
+          return { x: 0, y: 0, width: 0, height: 0, top: 0, left: 0, bottom: 0, right: 0, toJSON() { return this; } };
+        }
+        return { x: 10, y: 20, width: 80, height: 20, top: 20, left: 10, bottom: 40, right: 90, toJSON() { return this; } };
+      },
+    });
+
+    // CSS find pierces open shadowRoot
+    const cssFind = dom.window.eval(buildFindJs('#s-save')) as FindResult;
+    expect(cssFind.matches_n).toBe(1);
+
+    // Substring "Save" sees 2 visible shadow buttons (ignoring the hidden light-DOM duplicate)
+    // and reports colliding candidates + --exact / --nth hint
+    const ambig = await (dom.window as any).eval(
+      buildSemanticLocatorWaitJs({ role: 'button', name: 'Save', timeoutMs: 300 }),
+    );
+    expect(isFindError(ambig)).toBe(true);
+    expect(ambig.error.code).toBe('semantic_ambiguous');
+    expect(ambig.matches_n).toBe(2);
+    expect(ambig.error.hint).toContain('button "Save"');
+    expect(ambig.error.hint).toContain('button "Save draft"');
+    expect(ambig.error.hint).toContain('--exact');
+    expect(ambig.error.hint).toContain('--nth');
+
+    // With exact: true, hidden light-DOM duplicate is filtered out and #s-save resolves uniquely
+    const exactWait = await (dom.window as any).eval(
+      buildSemanticLocatorWaitJs({ role: 'button', name: 'Save', exact: true, timeoutMs: 300 }),
+    );
+    expect(exactWait).toMatchObject({ matches_n: 1, rect: { x: 50, y: 30 } });
   });
 
   it('locator wait returns a center rect for an already-visible unique match', async () => {
