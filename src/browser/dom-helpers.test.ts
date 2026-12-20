@@ -63,13 +63,13 @@ describe('waitForCaptureJs', () => {
     delete g.window;
   });
 
-  it('rejects when __opencli_xhr stays empty past deadline', async () => {
+  it('returns empty when __opencli_xhr stays empty past deadline', async () => {
     const g = globalThis as unknown as Record<string, unknown>;
     g.__opencli_xhr = [];
     g.window = g;
     const code = waitForCaptureJs(50); // 50ms timeout
     const promise = eval(code) as Promise<string>;
-    await expect(promise).rejects.toThrow('No network capture within 0.05s');
+    await expect(promise).resolves.toBe('empty');
     delete g.__opencli_xhr;
     delete g.window;
   });

@@ -17,31 +17,24 @@ import {
   type SiteSessionMode,
   type Arg,
   type CommandArgs,
-  getRegistry,
   fullName,
 } from './registry.js';
 import type { IPage } from './types.js';
-import { pathToFileURL } from 'node:url';
 import * as crypto from 'node:crypto';
-import * as path from 'node:path';
-import * as fs from 'node:fs';
-import * as os from 'node:os';
 import { executePipeline } from './pipeline/index.js';
-import { adapterLoadError, ArgumentError, CommandExecutionError, SessionBusyError, attachTraceReceipt, getErrorMessage } from './errors.js';
+import { ArgumentError, CommandExecutionError, SessionBusyError, TimeoutError, attachTraceReceipt, getErrorMessage } from './errors.js';
 import { shouldUseBrowserSession } from './capabilityRouting.js';
 import { getBrowserFactory, browserSession, runWithTimeout, DEFAULT_BROWSER_COMMAND_TIMEOUT, type BrowserWindowMode } from './runtime.js';
 import { profileRouteParams, resolveProfileSelection } from './browser/profile.js';
 import { SLOT_WAIT_DEFAULT_MS, MAX_SLOT_DELAY_MS, parseSlotPolicy, type SlotPolicy } from './site-slots.js';
-import { acquireSiteSlot, clearDaemonRunContext, generateRunId, isUnknownOutcomeError, releaseSiteSessionLease, setDaemonCommandTimeoutSeconds, setDaemonRunContext } from './browser/daemon-client.js';
+import { browserCommandScope, withBrowserCommand } from './browser/command-scope.js';
+import { isUnknownOutcomeError, recoverProbe, shouldPreservePage } from './browser/errors.js';
+import { acquireSiteSlot, clearDaemonRunContext, generateRunId, releaseSiteSessionLease, setDaemonCommandTimeoutSeconds, setDaemonRunContext } from './browser/daemon-client.js';
 import { emitHook, type HookContext } from './hooks.js';
 import { log } from './logger.js';
 import { ObservationSession, exportObservationSession, type ObservationExportResult, type ObservationExportStatus } from './observation/index.js';
-import { getUserClisDir } from './config-paths.js';
+import { loadLazyCommand } from './adapter-loader.js';
 import { resolveAdapterSourcePath } from './adapter-source.js';
-
-const _loadedModules = new Map<string, Promise<void>>();
-/** Track mtime of loaded user adapter files for hot-reload in daemon mode. */
-const _moduleMtimes = new Map<string, number>();
 
 type TraceMode = 'off' | 'on' | 'retain-on-failure';
 
@@ -66,12 +59,16 @@ export function coerceAndValidateArgs(cmdArgs: Arg[], kwargs: CommandArgs): Comm
 
     if (val !== undefined && val !== null) {
       if (argDef.type === 'int' || argDef.type === 'number') {
+        // Commander represents an option without its optional value as true.
+        if (typeof val !== 'number' && (typeof val !== 'string' || !val.trim())) {
+          throw new ArgumentError(`Argument "${argDef.name}" requires a numeric value.`, argDef.help ?? 'Supply a number or omit the option.');
+        }
         const num = Number(val);
         if (!Number.isFinite(num)) {
           throw new ArgumentError(`Argument "${argDef.name}" must be a valid number. Received: "${val}"`);
         }
-        if (argDef.type === 'int' && !Number.isInteger(num)) {
-          throw new ArgumentError(`Argument "${argDef.name}" must be a valid integer. Received: "${val}"`);
+        if (argDef.type === 'int' && !Number.isSafeInteger(num)) {
+          throw new ArgumentError(`Argument "${argDef.name}" must be a safe integer. Received: "${val}"`);
         }
         result[argDef.name] = num;
       } else if (argDef.type === 'boolean' || argDef.type === 'bool') {
@@ -104,48 +101,6 @@ async function runCommand(
   kwargs: CommandArgs,
   debug: boolean,
 ): Promise<unknown> {
-  const internal = cmd as InternalCliCommand;
-  if (internal._lazy && internal._modulePath) {
-    const modulePath = internal._modulePath;
-    // Hot-reload: if a user adapter's file has changed on disk, invalidate cache
-    const userClisPrefix = `${getUserClisDir()}${path.sep}`;
-    const isUserAdapter = modulePath.startsWith(userClisPrefix) || modulePath.startsWith(`${getUserClisDir()}/`);
-    if (isUserAdapter && _loadedModules.has(modulePath)) {
-      try {
-        const stat = fs.statSync(modulePath);
-        const prevMtime = _moduleMtimes.get(modulePath);
-        if (prevMtime !== undefined && stat.mtimeMs !== prevMtime) {
-          _loadedModules.delete(modulePath);
-          _moduleMtimes.delete(modulePath);
-        }
-      } catch { /* file may have been deleted; let import below handle it */ }
-    }
-    if (!_loadedModules.has(modulePath)) {
-      const url = pathToFileURL(modulePath).href;
-      const importUrl = _moduleMtimes.has(modulePath) ? `${url}?t=${Date.now()}` : url;
-      const loadPromise = import(importUrl).then(
-        () => {
-          try { _moduleMtimes.set(modulePath, fs.statSync(modulePath).mtimeMs); } catch {}
-        },
-        (err) => {
-          _loadedModules.delete(modulePath);
-          throw adapterLoadError(
-            `Failed to load adapter module ${modulePath}: ${getErrorMessage(err)}`,
-            'Check that the adapter file exists and has no syntax errors.',
-          );
-        },
-      );
-      _loadedModules.set(modulePath, loadPromise);
-    }
-    await _loadedModules.get(modulePath);
-
-    const updated = getRegistry().get(fullName(cmd));
-    if (updated?.func) {
-      return runCommandFunc(updated, page, kwargs, debug);
-    }
-    if (updated?.pipeline) return executePipeline(page, updated.pipeline, { args: kwargs, debug });
-  }
-
   if (cmd.func) return runCommandFunc(cmd, page, kwargs, debug);
   if (cmd.pipeline) return executePipeline(page, cmd.pipeline, { args: kwargs, debug });
   throw new CommandExecutionError(
@@ -194,24 +149,45 @@ function isDomainRootPreNav(preNavUrl: string, domain: string | undefined): bool
 async function shouldRunPreNav(cmd: CliCommand, page: IPage, siteSession: SiteSessionMode, preNavUrl: string): Promise<boolean> {
   if (siteSession !== 'persistent' || !cmd.domain) return true;
   if (!isDomainRootPreNav(preNavUrl, cmd.domain)) return true;
-  const currentUrl = await page.getCurrentUrl?.().catch(() => null);
+  const currentUrl = await page.getCurrentUrl?.().catch(recoverProbe);
   return !urlMatchesDomain(currentUrl, cmd.domain);
 }
 
-export async function executeCommand(
-  cmd: CliCommand,
-  rawKwargs: CommandArgs,
-  debug: boolean = false,
-  opts: {
-    prepared?: boolean;
-    profile?: string;
-    trace?: string;
-    keepTab?: string;
-    windowMode?: string;
-    siteSession?: string;
-    onTraceExport?: (trace: ObservationExportResult) => void;
-  } = {},
-): Promise<unknown> {
+async function preNavigate(page: IPage, url: string, observation: ObservationSession | null): Promise<void> {
+  observation?.record({ stream: 'action', name: 'pre_navigate', phase: 'start', data: { url } });
+  try {
+    await page.goto(url);
+    observation?.record({ stream: 'action', name: 'pre_navigate', phase: 'end', data: { url } });
+  } catch (err) {
+    if (err instanceof SessionBusyError) throw err;
+    const message = getErrorMessage(err);
+    observation?.record({ stream: 'action', name: 'pre_navigate', phase: 'error', data: { url, error: message } });
+    const wrapped = new CommandExecutionError(
+      `Pre-navigation to ${url} failed: ${message}`,
+      'Check that the site is reachable and the browser extension is running.',
+    );
+    // Page and lease retention both depend on the original transport outcome.
+    wrapped.cause = err;
+    throw wrapped;
+  }
+}
+
+interface ExecuteOptions {
+  prepared?: boolean;
+  profile?: string;
+  trace?: string;
+  keepTab?: string;
+  windowMode?: string;
+  siteSession?: string;
+  onTraceExport?: (trace: ObservationExportResult) => void;
+}
+
+export async function executeCommand(cmd: CliCommand, rawKwargs: CommandArgs, debug = false, opts: ExecuteOptions = {}): Promise<unknown> {
+  return withBrowserCommand(() => executeInScope(cmd, rawKwargs, debug, opts));
+}
+
+async function executeInScope(cmd: CliCommand, rawKwargs: CommandArgs, debug: boolean, opts: ExecuteOptions): Promise<unknown> {
+  if ((cmd as InternalCliCommand)._lazy) cmd = await loadLazyCommand(cmd);
   // Resolve browser-only configuration before argument hooks or any browser
   // lifecycle setup. Non-browser commands must not be affected by browser
   // environment defaults, even when those defaults are invalid.
@@ -239,8 +215,7 @@ export async function executeCommand(
   const userTimeoutSec = readUserTimeoutSeconds(cmd, kwargs);
   // Propagate --timeout to the daemon transport so its per-command deadline
   // (and the derived extension/HTTP deadlines) honor the user's value instead
-  // of the default. Set unconditionally so a previous command's value never
-  // leaks into this one.
+  // of the default. The value belongs only to this invocation.
   setDaemonCommandTimeoutSeconds(userTimeoutSec);
   const traceMode = normalizeTraceMode(opts.trace);
 
@@ -302,158 +277,98 @@ export async function executeCommand(
       let adapterStillRunning = false as boolean;
       let adapterRun = null as Promise<unknown> | null;
       try {
-      result = await browserSession(BrowserFactory, async (page) => {
-        const observation = traceMode === 'off'
-          ? null
-          : new ObservationSession({
-            scope: {
-              contextId,
-              session,
-              target: page.getActivePage?.(),
-              site: cmd.site,
-              command: fullName(cmd),
-              adapterSourcePath: resolveAdapterSourcePath(internal),
-            },
-          });
-        if (observation) {
-          observation.record({
-            stream: 'action',
-            name: 'command',
-            phase: 'start',
-            data: { args: kwargs },
-          });
-          await page.startNetworkCapture?.().catch(() => false);
-        }
-        if (slotPolicy) await activateSlotTab(page);
-        const preNavUrl = resolvePreNav(cmd);
-        if (preNavUrl && await shouldRunPreNav(cmd, page, siteSession, preNavUrl)) {
-          observation?.record({
-            stream: 'action',
-            name: 'pre_navigate',
-            phase: 'start',
-            data: { url: preNavUrl },
-          });
-          // Navigate directly — the extension's handleNavigate already has a fast-path
-          // that skips navigation if the tab is already at the target URL.
-          // This avoids an extra exec round-trip (getCurrentUrl) on first command.
-          try {
-            await page.goto(preNavUrl);
-            observation?.record({
-              stream: 'action',
-              name: 'pre_navigate',
-              phase: 'end',
-              data: { url: preNavUrl },
+        result = await browserSession(BrowserFactory, async (page) => {
+          const observation = traceMode === 'off'
+            ? null
+            : new ObservationSession({
+              scope: {
+                contextId,
+                session,
+                target: page.getActivePage?.(),
+                site: cmd.site,
+                command: fullName(cmd),
+                adapterSourcePath: resolveAdapterSourcePath(internal),
+              },
             });
-          } catch (err) {
-            // A busy-session rejection is the whole point of the arbitration —
-            // surface it verbatim instead of burying it in a pre-nav wrapper.
-            if (err instanceof SessionBusyError) throw err;
-            observation?.record({
-              stream: 'action',
-              name: 'pre_navigate',
-              phase: 'error',
-              data: { url: preNavUrl, error: err instanceof Error ? err.message : String(err) },
-            });
-            const wrapped = new CommandExecutionError(
-              `Pre-navigation to ${preNavUrl} failed: ${err instanceof Error ? err.message : err}`,
-              'Check that the site is reachable and the browser extension is running.',
-            );
-            // Keep the original error reachable: the lease-release decision walks
-            // the cause chain, and a pre-nav navigate/exec can itself end with an
-            // unknown outcome while still running against the persistent tab.
-            wrapped.cause = err;
-            if (observation && (traceMode === 'on' || traceMode === 'retain-on-failure')) {
-              observation.record({
-                stream: 'error',
-                message: wrapped.message,
-                stack: wrapped.stack,
-                code: wrapped.code,
-                hint: wrapped.hint,
-              });
-              await collectObservationEvidence(observation, page).catch(() => {});
-              exportTraceArtifact(observation, 'failure', wrapped, opts.onTraceExport);
-            }
-            throw wrapped;
-          }
-        }
-        const browserTimeout = userTimeoutSec !== null
-          ? Math.max(1, userTimeoutSec - slotWaitedSec) + RUNTIME_TIMEOUT_PADDING_SECONDS
-          : DEFAULT_BROWSER_COMMAND_TIMEOUT;
-        const commandRun = runCommand(cmd, page, kwargs, debug);
-        adapterRun = commandRun;
-        // runWithTimeout races but never cancels: when the CLI-layer timeout
-        // wins, the adapter promise keeps driving the tab from this process.
-        // Track settledness so the lease-release decision can tell a finished
-        // adapter apart from one still running behind a timeout.
-        let commandSettled = false;
-        commandRun.then(() => { commandSettled = true; }, () => { commandSettled = true; });
-        try {
-          const result = await runWithTimeout(commandRun, {
-            timeout: browserTimeout,
-            label: fullName(cmd),
-          });
-          observation?.record({
-            stream: 'action',
-            name: 'command',
-            phase: 'end',
-          });
-          if (observation && traceMode === 'on') {
-            await collectObservationEvidence(observation, page).catch(() => {});
-            exportTraceArtifact(observation, 'success', undefined, opts.onTraceExport);
-          }
-          // Adapter commands are one-shot — release the current tab lease immediately
-          // instead of waiting for the 30s idle timeout. The automation container
-          // window stays open for reuse.
-          if (!keepTab) await page.closeWindow?.().catch(() => {});
-          return result;
-        } catch (err) {
-          if (!commandSettled) adapterStillRunning = true;
           if (observation) {
             observation.record({
               stream: 'action',
               name: 'command',
-              phase: 'error',
-              data: { error: err instanceof Error ? err.message : String(err) },
+              phase: 'start',
+              data: { args: kwargs },
             });
-            observation.record({
-              stream: 'error',
-              message: err instanceof Error ? err.message : String(err),
-              stack: err instanceof Error ? err.stack : undefined,
-            });
-            if (traceMode === 'on' || traceMode === 'retain-on-failure') {
-              await collectObservationEvidence(observation, page).catch(() => {});
-              exportTraceArtifact(observation, 'failure', err, opts.onTraceExport);
-            }
           }
-          // Release the tab lease on failure too — without this, the lease lingers
-          // until the extension's idle timer fires (unreliable on Windows where
-          // MV3 service workers may be suspended before setTimeout triggers).
-          if (!keepTab) await page.closeWindow?.().catch(() => {});
-          throw err;
-        }
-      }, { session, ...profileRouting, windowMode, surface: 'adapter', siteSession });
+          let preservePage = false;
+          let commandSettled = true;
+          try {
+            if (observation) await page.startNetworkCapture?.().catch(recoverProbe);
+            if (slotPolicy) await activateSlotTab(page);
+            const url = resolvePreNav(cmd);
+            if (url && await shouldRunPreNav(cmd, page, siteSession, url)) {
+              await preNavigate(page, url, observation);
+            }
+
+            const browserTimeout = userTimeoutSec !== null
+              ? Math.max(1, userTimeoutSec - slotWaitedSec) + RUNTIME_TIMEOUT_PADDING_SECONDS
+              : DEFAULT_BROWSER_COMMAND_TIMEOUT;
+            const commandRun = runCommand(cmd, page, kwargs, debug);
+            adapterRun = commandRun;
+            // A CLI timeout races the adapter without cancelling it.
+            commandSettled = false;
+            commandRun.then(() => { commandSettled = true; }, () => { commandSettled = true; });
+            const result = await runWithTimeout(commandRun, {
+              timeout: browserTimeout,
+              label: fullName(cmd),
+              ...(cmd.access === 'write' && { hint: 'The action may already have taken effect. Inspect the page before retrying.' }),
+            });
+            observation?.record({
+              stream: 'action',
+              name: 'command',
+              phase: 'end',
+            });
+            if (observation && traceMode === 'on') {
+              await collectObservationEvidence(observation, page).catch(() => {});
+              exportTraceArtifact(observation, 'success', undefined, opts.onTraceExport);
+            }
+            return result;
+          } catch (err) {
+            adapterStillRunning = !commandSettled;
+            if (adapterStillRunning) {
+              browserCommandScope().expired = true;
+              if (err instanceof TimeoutError) Object.assign(err, { outcome: 'unknown' });
+            }
+            preservePage = adapterStillRunning || err instanceof SessionBusyError || shouldPreservePage(err);
+            if (err instanceof SessionBusyError) throw err;
+            if (observation) {
+              observation.record({
+                stream: 'action',
+                name: 'command',
+                phase: 'error',
+                data: { error: err instanceof Error ? err.message : String(err) },
+              });
+              observation.record({
+                stream: 'error',
+                message: err instanceof Error ? err.message : String(err),
+                stack: err instanceof Error ? err.stack : undefined,
+                ...(err instanceof CommandExecutionError && { code: err.code, hint: err.hint }),
+              });
+              if (traceMode === 'on' || traceMode === 'retain-on-failure') {
+                if (!preservePage) await collectObservationEvidence(observation, page).catch(() => {});
+                exportTraceArtifact(observation, 'failure', err, opts.onTraceExport);
+              }
+            }
+            throw err;
+          } finally {
+            if (!keepTab && !preservePage) await page.closeWindow?.().catch(() => {});
+          }
+        }, { session, ...profileRouting, windowMode, surface: 'adapter', siteSession });
       } catch (err) {
         browserRunError = err;
         throw err;
       } finally {
-        // Clear the run identity whether the command succeeded or failed, then
-        // release the lease so a retry succeeds immediately. Best-effort: TTL
-        // reclaims it if the release is lost.
-        //
-        // Exceptions — cases where the session may still be driven, so an
-        // immediate explicit release would hand the lease to a challenger that
-        // then collides with the stale work (the very collision this lease
-        // prevents):
-        // - A CLI-layer timeout does not cancel the adapter promise, and the
-        //   process only exits when the event loop drains, so the adapter may
-        //   keep driving the tab for minutes. Keep the run identity bound: its
-        //   follow-up commands heartbeat the lease (challengers stay blocked
-        //   past the TTL), and cleanup runs when the adapter finally settles.
-        //   If the process dies first, the daemon TTL reclaims the lease.
-        // - An unknown-outcome failure (result-unknown / command-lost /
-        //   result-evicted, anywhere in the cause chain) means the browser-side
-        //   command may STILL be running against the persistent tab; there is
-        //   nothing to await client-side, so the TTL is the quiet period.
+        // Expiry blocks new work, but a request already in flight may still own
+        // the page. Wait for settlement before releasing. Unknown outcomes leave
+        // the lease to the daemon TTL, including late failures after a timeout.
         if (leaseRun) {
           if (adapterStillRunning && adapterRun) {
             const runId = leaseRun.runId;

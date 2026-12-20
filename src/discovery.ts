@@ -9,19 +9,19 @@
  */
 
 import * as fs from 'node:fs';
-import * as os from 'node:os';
 import * as path from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { pathToFileURL } from 'node:url';
 import yaml from 'js-yaml';
-import { type InternalCliCommand, Strategy, registerCommand } from './registry.js';
+import { type InternalCliCommand, Strategy, registerCommands } from './registry.js';
 import { getErrorMessage } from './errors.js';
 import { filterDirectoryEntries, isDirectoryEntry, isFileEntry } from './fs-dirent.js';
 import { isSymbolicLinkPath, registerLinkedAdapterRoot } from './linked-adapter-hooks.js';
 import { log } from './logger.js';
-import type { ManifestEntry } from './manifest-types.js';
+import { parseManifestEntries } from './manifest-types.js';
 import { getOpenCliConfigDir, getPluginsDir, getUserClisDir } from './config-paths.js';
-import { findPackageRoot, getCliManifestPath } from './package-paths.js';
-import { linkHostOpencli } from './plugin-runtime.js';
+import { getCliManifestPath } from './package-paths.js';
+import { isPluginSwap } from './plugin-path.js';
+import { linkHostOpencli, linkPluginRuntime } from './plugin-runtime.js';
 
 /** User runtime directory: $OPENCLI_CONFIG_DIR or ~/.opencli */
 export const USER_OPENCLI_DIR = getOpenCliConfigDir();
@@ -41,48 +41,15 @@ function parseStrategy(rawStrategy: string | undefined, fallback: Strategy = Str
   return Strategy[key] ?? fallback;
 }
 
-const PACKAGE_ROOT = findPackageRoot(fileURLToPath(import.meta.url));
-
-/**
- * Ensure ~/.opencli/node_modules/@jackwener/opencli symlink exists so that
- * user CLIs in ~/.opencli/clis/ can `import { cli } from '@jackwener/opencli/registry'`.
- *
- * This is the sole resolution mechanism — adapters use package exports
- * (e.g. `@jackwener/opencli/registry`, `@jackwener/opencli/errors`) and
- * Node.js resolves them through this symlink.
- */
-export async function ensureUserCliCompatShims(baseDir: string = getOpenCliConfigDir()): Promise<void> {
+export async function ensureUserCliCompatShims(baseDir: string = getOpenCliConfigDir()): Promise<boolean> {
   await fs.promises.mkdir(baseDir, { recursive: true });
-
-  // package.json for ESM resolution in ~/.opencli/
-  const pkgJsonPath = path.join(baseDir, 'package.json');
-  const pkgJsonContent = `${JSON.stringify({ name: 'opencli-user-runtime', private: true, type: 'module' }, null, 2)}\n`;
+  const pkg = { name: 'opencli-user-runtime', private: true, type: 'module' };
   try {
-    const existing = await fs.promises.readFile(pkgJsonPath, 'utf-8');
-    if (existing !== pkgJsonContent) await fs.promises.writeFile(pkgJsonPath, pkgJsonContent, 'utf-8');
-  } catch {
-    await fs.promises.writeFile(pkgJsonPath, pkgJsonContent, 'utf-8');
-  }
-
-  // Create node_modules/@jackwener/opencli symlink pointing to the installed package root.
-  const opencliRoot = PACKAGE_ROOT;
-  const symlinkDir = path.join(baseDir, 'node_modules', '@jackwener');
-  const symlinkPath = path.join(symlinkDir, 'opencli');
-  try {
-    let needsUpdate = true;
-    try {
-      const existing = await fs.promises.readlink(symlinkPath);
-      if (existing === opencliRoot) needsUpdate = false;
-    } catch { /* doesn't exist */ }
-    if (needsUpdate) {
-      await fs.promises.mkdir(symlinkDir, { recursive: true });
-      try { await fs.promises.rm(symlinkPath, { recursive: true, force: true }); } catch { /* doesn't exist */ }
-      const symlinkType = process.platform === 'win32' ? 'junction' : 'dir';
-      await fs.promises.symlink(opencliRoot, symlinkPath, symlinkType);
-    }
+    await fs.promises.writeFile(path.join(baseDir, 'package.json'), JSON.stringify(pkg, null, 2) + '\n', { flag: 'wx' });
   } catch (err) {
-    log.warn(`Could not create symlink at ${symlinkPath}: ${getErrorMessage(err)}`);
+    if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
   }
+  return linkHostOpencli(baseDir);
 }
 
 /**
@@ -96,43 +63,41 @@ export async function ensureUserAdapters(): Promise<void> {
   await fs.promises.mkdir(getUserClisDir(), { recursive: true });
 }
 
-/**
- * Discover and register CLI commands.
- * Uses pre-compiled manifest when available for instant startup.
- */
+/** The per-source exclusion set never applies to user adapters or plugins. */
 export async function discoverClis(...dirs: string[]): Promise<void> {
-  // Fast path: try manifest first (production / post-build)
-  for (const dir of dirs) {
-    const manifestPath = getCliManifestPath(dir);
-    try {
-      await fs.promises.access(manifestPath);
-      const loaded = await loadFromManifest(manifestPath, dir);
-      if (loaded) {
-        await warnIgnoredYamlAdaptersInCliRoot(dir, loaded.manifestFiles);
-        continue; // Skip filesystem scan only when manifest is usable
-      }
-    } catch {
-      // Fall through to filesystem scan
+  for (const dir of dirs) await discoverCliRoot(dir);
+}
+
+export async function discoverCliRoot(dir: string, disabledSites?: ReadonlySet<string>): Promise<void> {
+  const manifestPath = getCliManifestPath(dir);
+  if (fs.existsSync(manifestPath)) {
+    const loaded = await loadFromManifest(manifestPath, dir, disabledSites);
+    if (loaded) {
+      await warnIgnoredYamlAdaptersInCliRoot(dir, loaded.manifestFiles, disabledSites);
+      return;
     }
-    await discoverClisFromFs(dir);
   }
+  await discoverClisFromFs(dir, disabledSites);
 }
 
 /**
  * Fast-path: register commands from pre-compiled manifest.
  * TS modules are deferred — loaded lazily on first execution.
  */
-async function loadFromManifest(manifestPath: string, clisDir: string): Promise<{ manifestFiles: Set<string> } | null> {
+async function loadFromManifest(
+  manifestPath: string,
+  clisDir: string,
+  disabledSites?: ReadonlySet<string>,
+): Promise<{ manifestFiles: Set<string> } | null> {
   try {
     const raw = await fs.promises.readFile(manifestPath, 'utf-8');
-    const manifest = JSON.parse(raw) as ManifestEntry[];
+    const commands: InternalCliCommand[] = [];
     const manifestFiles = new Set<string>();
-    for (const entry of manifest) {
-      if (!entry.modulePath) continue;
+    for (const entry of parseManifestEntries(raw, disabledSites)) {
       const modulePath = path.resolve(clisDir, entry.modulePath);
       manifestFiles.add(modulePath);
       if (entry.sourceFile) manifestFiles.add(path.resolve(clisDir, entry.sourceFile));
-      const cmd: InternalCliCommand = {
+      commands.push({
         site: entry.site,
         name: entry.name,
         aliases: entry.aliases,
@@ -152,10 +117,9 @@ async function loadFromManifest(manifestPath: string, clisDir: string): Promise<
         defaultWindowMode: entry.defaultWindowMode,
         _lazy: true,
         _modulePath: modulePath,
-      };
-      // normalizeCommand inside registerCommand handles strategy → browser/navigateBefore
-      registerCommand(cmd);
+      });
     }
+    registerCommands(commands);
     return { manifestFiles };
   } catch (err) {
     log.warn(`Failed to load manifest ${manifestPath}: ${getErrorMessage(err)}`);
@@ -166,12 +130,15 @@ async function loadFromManifest(manifestPath: string, clisDir: string): Promise<
 /**
  * Fallback: traditional filesystem scan (used during development with tsx).
  */
-async function discoverClisFromFs(dir: string): Promise<void> {
+async function discoverClisFromFs(
+  dir: string,
+  disabledSites?: ReadonlySet<string>,
+): Promise<void> {
   try { await fs.promises.access(dir); } catch { return; }
   const entries = await fs.promises.readdir(dir, { withFileTypes: true });
-  const siteEntries = await filterDirectoryEntries(dir, entries, (entryPath, err) => {
+  const siteEntries = (await filterDirectoryEntries(dir, entries, (entryPath, err) => {
     log.warn(`Failed to inspect adapter link ${entryPath}: ${getErrorMessage(err)}`);
-  });
+  })).filter((entry) => !disabledSites?.has(entry.name.toLowerCase()));
 
   if (await isSymbolicLinkPath(dir)) {
     await registerLinkedAdapterRoot(dir);
@@ -230,40 +197,41 @@ async function discoverClisFromFs(dir: string): Promise<void> {
   await Promise.all(sitePromises);
 }
 
-/**
- * Discover and register plugins from ~/.opencli/plugins/.
- * Each subdirectory is treated as a plugin (site = directory name).
- * Files inside are scanned flat (no nested site subdirs).
- */
+function warnPluginScanError(dir: string, err: unknown): void {
+  const code = (err as NodeJS.ErrnoException).code;
+  if (code !== 'ENOENT' && code !== 'ENOTDIR') {
+    log.warn(`Failed to scan plugin directory ${dir}: ${getErrorMessage(err)}`);
+  }
+}
+
+/** Scan each plugin once so YAML checks and command discovery share a snapshot. */
 export async function discoverPlugins(pluginRoot: string = getPluginsDir()): Promise<void> {
-  try { await fs.promises.access(pluginRoot); } catch { return; }
-  const entries = (await fs.promises.readdir(pluginRoot, { withFileTypes: true }))
-    .sort((a, b) => a.name.localeCompare(b.name));
-  const discoverable: Array<{ entry: fs.Dirent; pluginDir: string }> = [];
-  for (const entry of entries) {
+  const entries = await fs.promises.readdir(pluginRoot, { withFileTypes: true })
+    .catch(err => warnPluginScanError(pluginRoot, err));
+  if (!entries) return;
+
+  const discoverable: Array<{ site: string; pluginDir: string; files: string[] }> = [];
+  for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+    // Staging and rollback paths are never published plugins.
+    if (isPluginSwap(entry.name)) continue;
     const pluginDir = path.join(pluginRoot, entry.name);
-    if (await isDiscoverablePluginDir(entry, pluginDir)) {
-      discoverable.push({ entry, pluginDir });
-    }
+    if (!(await isDiscoverablePluginDir(entry, pluginDir))) continue;
+    const files = await fs.promises.readdir(pluginDir).catch(err => warnPluginScanError(pluginDir, err));
+    if (!files) continue;
+    await warnIgnoredYamlAdaptersInFlatDir(pluginDir, { owner: `plugin ${entry.name}`, pluginMode: true, files });
+    discoverable.push({ site: entry.name, pluginDir, files });
   }
-  for (const { entry, pluginDir } of discoverable) {
-    await warnIgnoredYamlAdaptersInFlatDir(pluginDir, { owner: `plugin ${entry.name}`, pluginMode: true });
-  }
-  await Promise.all(discoverable.map(async ({ entry, pluginDir }) => {
-    if (!linkHostOpencli(pluginDir)) {
-      log.warn(`Skipping plugin ${entry.name} because its host package could not be linked.`);
+
+  await Promise.all(discoverable.map(async ({ site, pluginDir, files }) => {
+    if (!linkPluginRuntime(pluginDir)) {
+      log.warn(`Skipping plugin ${site} because its host package could not be linked.`);
       return;
     }
-    await discoverPluginDir(pluginDir, entry.name);
+    await discoverPluginDir(pluginDir, site, files);
   }));
 }
 
-/**
- * Flat scan: read ts/js files directly in a plugin directory.
- * Unlike discoverClisFromFs, this does NOT expect nested site subdirectories.
- */
-async function discoverPluginDir(dir: string, site: string): Promise<void> {
-  const files = await fs.promises.readdir(dir);
+async function discoverPluginDir(dir: string, site: string, files: string[]): Promise<void> {
   const fileSet = new Set(files);
   await Promise.all(files.map(async (file) => {
     const filePath = path.join(dir, file);
@@ -291,7 +259,7 @@ async function discoverPluginDir(dir: string, site: string): Promise<void> {
   }));
 }
 
-async function warnIgnoredYamlAdaptersInCliRoot(dir: string, manifestFiles?: Set<string>): Promise<void> {
+async function warnIgnoredYamlAdaptersInCliRoot(dir: string, manifestFiles?: Set<string>, disabledSites?: ReadonlySet<string>): Promise<void> {
   let entries: fs.Dirent[];
   try {
     entries = await fs.promises.readdir(dir, { withFileTypes: true });
@@ -300,6 +268,7 @@ async function warnIgnoredYamlAdaptersInCliRoot(dir: string, manifestFiles?: Set
   }
 
   const siteEntries = (await filterDirectoryEntries(dir, entries))
+    .filter(entry => !disabledSites?.has(entry.name.toLowerCase()))
     .sort((a, b) => a.name.localeCompare(b.name));
   for (const entry of siteEntries) {
     const siteDir = path.join(dir, entry.name);
@@ -309,11 +278,11 @@ async function warnIgnoredYamlAdaptersInCliRoot(dir: string, manifestFiles?: Set
 
 async function warnIgnoredYamlAdaptersInFlatDir(
   dir: string,
-  options: { owner: string; manifestFiles?: Set<string>; pluginMode?: boolean },
+  options: { owner: string; manifestFiles?: Set<string>; pluginMode?: boolean; files?: string[] },
 ): Promise<void> {
   let files: string[];
   try {
-    files = await fs.promises.readdir(dir);
+    files = options.files ?? await fs.promises.readdir(dir);
   } catch (err) {
     log.warn(`Could not inspect YAML adapters for ${options.owner}: ${getErrorMessage(err)}`);
     return;

@@ -1,4 +1,10 @@
-import { Agent, EnvHttpProxyAgent, fetch as undiciFetch, type Dispatcher } from 'undici';
+import { createRequire } from 'node:module';
+import type { Dispatcher } from 'undici';
+
+// Keep proxy configuration live per request. Metadata-only commands and
+// direct requests need neither a separate HTTP client nor a connection pool.
+const requireFromHere = createRequire(import.meta.url);
+const undici = () => requireFromHere('undici') as typeof import('undici');
 
 const LOOPBACK_NO_PROXY_ENTRIES = ['127.0.0.1', 'localhost', '::1'];
 
@@ -26,7 +32,7 @@ interface ProxyConfig {
 }
 
 let installed = false;
-const directDispatcher = new Agent();
+let directDispatcher: Dispatcher | undefined;
 const proxyDispatcherCache = new Map<string, Dispatcher>();
 const nativeFetch = globalThis.fetch.bind(globalThis);
 
@@ -132,6 +138,7 @@ function createProxyDispatcher(config: ProxyConfig): Dispatcher {
   ]);
   const cached = proxyDispatcherCache.get(cacheKey);
   if (cached) return cached;
+  const { EnvHttpProxyAgent } = undici();
   const dispatcher = new EnvHttpProxyAgent({
     httpProxy: config.httpProxy,
     httpsProxy: config.httpsProxy,
@@ -155,7 +162,10 @@ export function hasProxyEnv(env: NodeJS.ProcessEnv = process.env): boolean {
 
 export function getNetworkDispatcher(env: NodeJS.ProcessEnv = process.env): Dispatcher {
   const config = resolveProxyConfig(env);
-  if (!config.httpProxy && !config.httpsProxy) return directDispatcher;
+  if (!config.httpProxy && !config.httpsProxy) {
+    const { Agent } = undici();
+    return directDispatcher ??= new Agent();
+  }
   return createProxyDispatcher(config);
 }
 
@@ -165,6 +175,7 @@ export async function fetchWithNodeNetwork(input: RequestInfo | URL, init: Reque
     return nativeFetch(input, init);
   }
 
+  const { fetch: undiciFetch } = undici();
   return (await undiciFetch(input as Parameters<typeof undiciFetch>[0], {
     ...init,
     dispatcher: getNetworkDispatcher(),

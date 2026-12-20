@@ -2,12 +2,13 @@ import { describe, expect, it } from 'vitest';
 import { escapeLeadingDashPositional } from './cli-argv-preprocess.js';
 
 describe('escapeLeadingDashPositional', () => {
-  const manifest = [
-    { site: 'boss', name: 'detail', browser: true, args: [{ name: 'security-id', positional: true, required: true }, { name: 'retry', positional: false, valueRequired: true }] },
+  const entries = [
+    { site: 'boss', name: 'detail', browser: true, args: [{ name: 'security-id', positional: true, required: true }, { name: 'retry', positional: false, valueRequired: true }, { name: 'limit', short: 'l', positional: false, valueRequired: true }, { name: 'sort', short: 's', positional: false }] },
     { site: 'boss', name: 'search', args: [{ name: 'query', positional: true, required: false }, { name: 'limit', positional: false }] },
     { site: 'twitter', name: 'follow', args: [{ name: 'username', positional: true, required: true }] },
     { site: 'twitter', name: 'lists', args: [{ name: 'limit', positional: false }] },
   ];
+  const manifest = new Map(entries.map(cmd => [`${cmd.site}/${cmd.name}`, cmd]));
 
   it('inserts -- before a required positional starting with `-`', () => {
     expect(escapeLeadingDashPositional(['boss', 'detail', '-abc123def'], manifest))
@@ -29,6 +30,26 @@ describe('escapeLeadingDashPositional', () => {
   it('handles known options before a dash-leading positional', () => {
     expect(escapeLeadingDashPositional(['boss', 'detail', '--format', 'json', '--trace=on', '-xyz'], manifest))
       .toEqual(['boss', 'detail', '--format', 'json', '--trace=on', '--', '-xyz']);
+  });
+
+  it('recognizes an adapter short alias (-l) as a known option, not part of the dash-leading positional', () => {
+    // -l is the short for --limit; without short-awareness the preprocessor would
+    // mis-escape it. Both orders must hoist `-l 10` ahead of the escaped positional.
+    expect(escapeLeadingDashPositional(['boss', 'detail', '-xyz', '-l', '10'], manifest))
+      .toEqual(['boss', 'detail', '-l', '10', '--', '-xyz']);
+    expect(escapeLeadingDashPositional(['boss', 'detail', '-l', '10', '-xyz'], manifest))
+      .toEqual(['boss', 'detail', '-l', '10', '--', '-xyz']);
+  });
+
+  it('recognizes attached short values (-l10 / -sdesc) for both required and optional shorts', () => {
+    // -l is value-required, -s is value-optional; Commander accepts `-l10` / `-sdesc`
+    // for both, so the preprocessor must consume the whole attached token, not split it.
+    expect(escapeLeadingDashPositional(['boss', 'detail', '-xyz', '-l10'], manifest))
+      .toEqual(['boss', 'detail', '-l10', '--', '-xyz']);
+    expect(escapeLeadingDashPositional(['boss', 'detail', '-sdesc', '-xyz'], manifest))
+      .toEqual(['boss', 'detail', '-sdesc', '--', '-xyz']);
+    expect(escapeLeadingDashPositional(['boss', 'detail', '-xyz', '-sdesc'], manifest))
+      .toEqual(['boss', 'detail', '-sdesc', '--', '-xyz']);
   });
 
   it('keeps adapter and browser options parseable when they follow the positional', () => {
@@ -61,6 +82,11 @@ describe('escapeLeadingDashPositional', () => {
   it('does not touch long flags (--*)', () => {
     expect(escapeLeadingDashPositional(['boss', 'detail', '--format', 'json'], manifest))
       .toEqual(['boss', 'detail', '--format', 'json']);
+  });
+
+  it('ends option processing at the explicit separator even after a dash-leading ID', () => {
+    expect(escapeLeadingDashPositional(['boss', 'detail', '-id', '-l10', '--', '-f', 'text', '--'], manifest))
+      .toEqual(['boss', 'detail', '-l10', '--', '-id', '-f', 'text', '--']);
   });
 
   it('does not touch already-escaped --', () => {

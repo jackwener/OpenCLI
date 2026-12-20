@@ -72,11 +72,9 @@ describe('stealth behavior', () => {
 
   it('keeps dynamic code working and disguises patched functions consistently', () => {
     const r = realm(); r.apply();
-    expect(r.run(`Function('debugger; return 3')()`)).toBe(3);
-    expect(r.run(`Function('debugger; return 3').toString()`)).not.toContain('debugger');
-    expect(r.run(`new Function('x', 'debugger; return x + 1')(4)`)).toBe(5);
-    expect(r.run(`eval('debugger; 6')`)).toBe(6);
-    expect(r.run(`Function('return "use debugger mode"')()`)).toBe('use debugger mode');
+    expect(r.run(`Function('return 3')()`)).toBe(3);
+    expect(r.run(`new Function('x', 'return x + 1')(4)`)).toBe(5);
+    expect(r.run(`eval('6')`)).toBe(6);
     for (const fn of ['Function', 'eval', 'console.log']) {
       expect(r.run(`${fn}.toString()`)).toMatch(/\[native code\]/);
       expect(r.run(`Function.prototype.toString.call(${fn}) === ${fn}.toString()`)).toBe(true);
@@ -89,9 +87,19 @@ describe('stealth behavior', () => {
     // eval, which runs in global scope and cannot see local bindings. Any
     // CJS/UMD loader using a local `exports` binding would break. See #2878.
     expect(r.run(`(() => { var exports = {}; eval('exports.default = 42'); return exports.default; })()`)).toBe(42);
-    // Indirect eval and debugger stripping still behave as before.
+    // Indirect eval still behaves as before.
     expect(r.run(`(0, eval)('9')`)).toBe(9);
     expect(r.run(`eval('debugger; 6')`)).toBe(6);
     expect(r.run(`eval.toString()`)).toMatch(/\[native code\]/);
+  });
+
+  it('keeps the global Function constructor identity (does not wrap window.Function)', () => {
+    const r = realm('globalThis.__fnBefore = Function;'); r.apply();
+    // Code evaluated before injection (e.g. Vue prop definitions with
+    // `type: Function`) must still see the same Function as code running
+    // after it; Vue 3 compares prop types by identity. See #3045.
+    expect(r.run(`window.Function === __fnBefore`)).toBe(true);
+    expect(r.run(`window.Function === (() => {}).constructor`)).toBe(true);
+    expect(r.run(`window.Function === Function.prototype.constructor`)).toBe(true);
   });
 });

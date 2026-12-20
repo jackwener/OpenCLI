@@ -1,5 +1,24 @@
 # Changelog
 
+## [2.1.0](https://github.com/jackwener/opencli/compare/v2.0.3...v2.1.0) (2026-12-10)
+
+Includes Chrome extension **1.0.28**. Update the extension for extension-side locator interactions (`interact`), fail-closed bound-tab identity checks, session listing, idle placeholder ungrouping, and the popup update.
+
+### Features
+
+- Add extension-side locator wait+click (`interact`, `page.locatorClick()`, and `browser click --role/--name/...`) with hidden-page native input safety, plus fail-closed origin snapshots for bound tabs (`bind_identity_mismatch`).
+- Add `opencli browser session list` to inspect active browser sessions and activity metadata.
+- Honor `OPENCLI_CONFIG_DIR` across adapter discovery and the plugin manager.
+- Add `weixin create-sticker` for multi-image sticker drafts.
+- Add non-intrusive GitHub star prompts across the extension popup, CLI doctor/postinstall, and READMEs.
+
+### Fixes
+
+- Update `ws` to `^8.23.1` to address GHSA-37g9-w4hg-h9qr.
+- Ungroup idle placeholder tabs during `releaseLease`, honor `OPENCLI_BROWSER_COMMAND_TIMEOUT` in the daemon transport deadline, preserve lexical scope in direct `browser eval`, and support Windows junctions/directory symlinks for user adapters.
+- Fix Twitter pagination cycles, single-tweet media via `TweetDetail`, and locale-independent delete/compose confirmation; fix locale-independent send/message selectors for ChatGPT and Claude.
+- Fix Instagram search via web client query, JD search rate-limit detection and empty-page retry, Reddit blocked-JSON fallback, Xiaohongshu search/profile pagination and single-line publish topics, and unify Rednote adapters onto shared Xiaohongshu runners.
+
 ## [2.0.3](https://github.com/jackwener/opencli/compare/v2.0.2...v2.0.3) (2026-11-08)
 
 Includes Chrome extension **1.0.27**. Update the extension for loopback connectivity, native keyboard input, and browser-window recovery fixes.
