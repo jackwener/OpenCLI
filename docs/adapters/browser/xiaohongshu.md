@@ -22,13 +22,13 @@
 | `opencli xiaohongshu comment-delete` | Delete one of your own comments on a note (requires `--execute`) |
 | `opencli xiaohongshu follow` | Follow a user from the profile UI and verify the button state flips |
 | `opencli xiaohongshu unfollow` | Unfollow a user from the profile UI, confirm the modal, and verify the button state flips |
-| `opencli xiaohongshu creator-notes` | Creator's note list with per-note metrics |
-| `opencli xiaohongshu creator-note-detail` | Detailed analytics by note ID or Creator Center detail URL from `creator-notes` |
+| `opencli xiaohongshu creator-notes` | Creator's note list with per-note metrics (`views`, `likes`, `collects`, `comments`, `shares`, `impressions`, `followers_gained`, `avg_watch_sec`, `cover_ctr`, `cover_url`) |
+| `opencli xiaohongshu creator-note-detail` | Detailed analytics by note ID or Creator Center detail URL from `creator-notes` (core/interaction metrics, completion/retention rates, `cover_url`, `note_type`, audience, trends) |
 | `opencli xiaohongshu creator-notes-summary` | Combined note list + detail analytics summary |
-| `opencli xiaohongshu creator-profile` | Creator account info (followers, growth level) |
-| `opencli xiaohongshu creator-stats` | Creator data overview (views, likes, collects, trends) |
+| `opencli xiaohongshu creator-profile` | Creator account info (name, `Account ID` / `red_num`, followers, following, likes & collects, growth level, bio) |
+| `opencli xiaohongshu creator-stats` | Creator 7/30-day data overview (views, impressions, cover CTR, avg watch time, completion rate, home views, likes, collects, comments, shares, danmaku, new/net/lost followers, published notes + trends) |
 
-Creator Center links use IDs from the analytics response or the same note card. Text-only rows leave `id` and `url` empty. The summary skips detail requests for those rows and keeps their list metrics. It includes `published_at`, `top_source_pct` and `top_interest_pct` when available.
+Creator Center links use IDs from the analytics response or the same note card. Text-only rows leave `id` and `url` empty. `creator-notes` exposes `shares`, `impressions`, `followers_gained`, `avg_watch_sec`, `cover_ctr`, and `cover_url` from the analyze list (leaving unavailable metrics as `null` on card/text fallbacks). The summary skips detail requests for text-only rows and keeps their list metrics, including `published_at`, `top_source_pct` and `top_interest_pct` when available. `creator-profile` includes `Account ID` (`red_num`) and reports missing fields as `null` instead of `0`. `creator-note-detail` appends `完播率`, `2秒退出率`, `5秒留存率`, `播放60秒人数`, `互动率`, `cover_url`, and `note_type` from `noteBase` and rejects responses whose `note_info.id` is missing or mismatches the requested note. `creator-stats` captures `/api/galaxy/v2/creator/datacenter/account/base` on `/new/home` for `--period seven|thirty`.
 
 ## Usage Examples
 

@@ -126,4 +126,23 @@ describe('xiaohongshu creator-stats', () => {
         await expect(command.func(pageWithCapture(undefined), { period: 'seven' }))
             .rejects.toMatchObject({ code: 'COMMAND_EXEC' });
     });
+
+    it.each([
+        { code: -100, success: false, msg: '无登录态' },
+        { code: 401, success: false, msg: 'Unauthorized' },
+    ])('classifies XHS auth error code $code as AUTH_REQUIRED', async (payload) => {
+        const command = getRegistry().get('xiaohongshu/creator-stats');
+        await expect(command.func(pageWithCapture(captureOf(payload)), { period: 'seven' }))
+            .rejects.toMatchObject({ code: 'AUTH_REQUIRED' });
+    });
+
+    it.each([
+        [{ code: 300015, success: false, msg: '浏览器运行环境异常', data: { seven: periodStats(1) } }, /浏览器运行环境异常/],
+        [{ success: false, msg: '服务暂不可用', data: { seven: periodStats(1) } }, /服务暂不可用/],
+        [{ code: 500, data: { seven: periodStats(1) } }, /500/],
+    ])('surfaces XHS API error fields (success=false / non-zero code) as COMMAND_EXEC', async (payload, expectedMessage) => {
+        const command = getRegistry().get('xiaohongshu/creator-stats');
+        await expect(command.func(pageWithCapture(captureOf(payload)), { period: 'seven' }))
+            .rejects.toMatchObject({ code: 'COMMAND_EXEC', message: expect.stringMatching(expectedMessage) });
+    });
 });

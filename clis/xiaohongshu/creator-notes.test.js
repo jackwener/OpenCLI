@@ -277,10 +277,10 @@ describe('xiaohongshu creator-notes', () => {
                 comments: 2430,
                 shares: null,
                 impressions: null,
-                followersGained: null,
-                avgWatchSec: null,
-                coverCtr: null,
-                coverUrl: null,
+                followers_gained: null,
+                avg_watch_sec: null,
+                cover_ctr: null,
+                cover_url: null,
                 url: 'https://creator.xiaohongshu.com/statistics/note-detail?noteId=6954f5e3000000001f0079f9',
             }]);
         }
@@ -335,12 +335,13 @@ describe('xiaohongshu creator-notes', () => {
             comments: 5,
             shares: 4,
             impressions: 9000,
-            followersGained: 7,
-            avgWatchSec: 12.5,
-            coverCtr: 18.2,
-            coverUrl: 'https://sns-img.example/cover.jpg',
+            followers_gained: 7,
+            avg_watch_sec: 12.5,
+            cover_ctr: 18.2,
+            cover_url: 'https://sns-img.example/cover.jpg',
             url: 'https://creator.xiaohongshu.com/statistics/note-detail?noteId=6954f5e3000000001f0079f9',
         }]);
+        expect(cmd.columns.every(col => /^[a-z][a-z0-9_]*$/.test(col))).toBe(true);
     });
 
 });

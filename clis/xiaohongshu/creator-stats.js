@@ -45,8 +45,28 @@ function parseAccountBaseCapture(capture) {
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
         throw new CommandExecutionError('xiaohongshu creator-stats: signed account API returned a malformed payload');
     }
-    if (parsed.error) {
-        throw new CommandExecutionError(`xiaohongshu creator-stats: ${parsed.error}`);
+    const apiCode = typeof parsed.code === 'number' ? parsed.code : null;
+    const apiMsg = typeof parsed.msg === 'string' ? parsed.msg.trim() : '';
+    if (apiCode === -100 || apiCode === 401) {
+        throw new AuthRequiredError(
+            'creator.xiaohongshu.com',
+            apiMsg
+                ? `Xiaohongshu Creator Center rejected the session (${apiMsg}); sign in to creator.xiaohongshu.com and retry.`
+                : undefined,
+        );
+    }
+    if (parsed.success === false || (apiCode !== null && apiCode !== 0)) {
+        const detail = apiMsg && apiCode !== null
+            ? `(code ${apiCode}): ${apiMsg}`
+            : apiMsg
+                ? apiMsg
+                : apiCode !== null
+                    ? `code ${apiCode}`
+                    : 'success=false';
+        throw new CommandExecutionError(
+            `xiaohongshu creator-stats: signed account API error ${detail}`,
+            'Reload creator.xiaohongshu.com/new/home in Chrome and retry.',
+        );
     }
     const data = parsed.data;
     if (!data || typeof data !== 'object' || Array.isArray(data)) {
