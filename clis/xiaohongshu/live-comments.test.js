@@ -6,34 +6,6 @@ import './live-comments.js';
 
 const ROOM_URL = 'https://www.xiaohongshu.com/livestream/570440812909234340?xsec_token=ABtok';
 
-function comment(id, msg, nick = '晶晶') {
-    return {
-        commentId: id,
-        msg,
-        nickName: nick,
-        userId: `u-${id}`,
-        commentType: 0,
-        avatar: 'https://a/b.jpg',
-        fansGroup: { groupName: '毛毛拖鞋', groupLevel: 2 },
-    };
-}
-
-function makeRoomDom(initialComments) {
-    const dom = new JSDOM('<div class="live-chat"><div class="virtual-list"></div></div>', {
-        url: 'https://www.xiaohongshu.com/livestream/1',
-    });
-    const win = dom.window;
-    win.__INITIAL_STATE__ = { liveStream: { comments: { _value: initialComments } } };
-    const run = (script) => Function('window', 'document', 'MutationObserver', `return (${script})`)(
-        win, win.document, win.MutationObserver,
-    );
-    const touchChat = async () => {
-        win.document.querySelector('.virtual-list').appendChild(win.document.createElement('div'));
-        await new Promise((resolve) => setTimeout(resolve, 0));
-    };
-    return { win, run, touchChat };
-}
-
 describe('live-comments in-page watcher v3 (DOM-sourced, real MutationObserver in JSDOM)', () => {
     function chatItem(doc, nickname, msg, { notice = false } = {}) {
         const item = doc.createElement('div');
@@ -56,15 +28,15 @@ describe('live-comments in-page watcher v3 (DOM-sourced, real MutationObserver i
         return item;
     }
 
-    function makeRoom(initial = []) {
+    function makeRoom(initial = [], url = 'https://www.xiaohongshu.com/livestream/1') {
         const dom = new JSDOM('<div class="live-chat"><div class="virtual-list"></div></div>', {
-            url: 'https://www.xiaohongshu.com/livestream/1',
+            url,
         });
         const win = dom.window;
         const list = win.document.querySelector('.virtual-list');
         for (const [nick, msg, opts] of initial) list.appendChild(chatItem(win.document, nick, msg, opts));
-        const run = (script) => Function('window', 'document', 'MutationObserver', `return (${script})`)(
-            win, win.document, win.MutationObserver,
+        const run = (script) => Function('window', 'document', 'location', 'getComputedStyle', 'MutationObserver', `return (${script})`)(
+            win, win.document, win.location, win.getComputedStyle.bind(win), win.MutationObserver,
         );
         const addComment = async (nick, msg, opts) => {
             list.appendChild(chatItem(win.document, nick, msg, opts));
@@ -143,6 +115,25 @@ describe('live-comments in-page watcher v3 (DOM-sourced, real MutationObserver i
         const { run } = makeRoom();
         expect(run(buildLiveWatcherDrainJs())).toEqual({ installed: false, items: [] });
     });
+
+    it('preserves lowercase letter s and normalizes whitespace in chat and notice messages', async () => {
+        const { run, addComment } = makeRoom();
+        run(buildLiveWatcherInstallJs('1'));
+        await addComment('alice', 'status   pass\tplease');
+        await addComment('', '  system   notice   status  ', { notice: true });
+        const drained = run(buildLiveWatcherDrainJs());
+        expect(drained.items).toEqual([
+            { kind: 'chat', nickname: 'alice', msg: 'status pass please' },
+            { kind: 'notice', nickname: '', msg: 'system notice status' },
+        ]);
+    });
+
+    it('detects login redirect and wrong room page before installing watcher', () => {
+        const loginRoom = makeRoom([], 'https://www.xiaohongshu.com/login?redirect=/livestream/1');
+        expect(loginRoom.run(buildLiveWatcherInstallJs('1'))).toEqual({ installed: false, authRequired: true });
+        const wrongRoom = makeRoom([], 'https://www.xiaohongshu.com/explore');
+        expect(wrongRoom.run(buildLiveWatcherInstallJs('1'))).toEqual({ installed: false, wrongPage: '/explore' });
+    });
 });
 
 describe('xiaohongshu/live-comments command', () => {
@@ -206,6 +197,26 @@ describe('xiaohongshu/live-comments command', () => {
         const page = makePage({ drains: [{ installed: true, items: [] }] });
         await expect(getCommand().func(page, { 'room-url': ROOM_URL, duration: 0 }))
             .rejects.toMatchObject({ code: 'EMPTY_RESULT' });
+    });
+
+    it('rejects invalid --limit values and non-https room URLs with ArgumentError', async () => {
+        const page = makePage();
+        await expect(getCommand().func(page, { 'room-url': ROOM_URL, duration: 0, limit: 0 }))
+            .rejects.toMatchObject({ code: 'ARGUMENT' });
+        await expect(getCommand().func(page, { 'room-url': ROOM_URL, duration: 0, limit: -5 }))
+            .rejects.toMatchObject({ code: 'ARGUMENT' });
+        await expect(getCommand().func(page, { 'room-url': 'http://www.xiaohongshu.com/livestream/570440812909234340', duration: 0 }))
+            .rejects.toMatchObject({ code: 'ARGUMENT' });
+    });
+
+    it('throws AuthRequiredError when watcher install reports authRequired', async () => {
+        const page = {
+            goto: vi.fn().mockResolvedValue(undefined),
+            wait: vi.fn().mockResolvedValue(undefined),
+            evaluate: vi.fn().mockResolvedValue({ installed: false, authRequired: true }),
+        };
+        await expect(getCommand().func(page, { 'room-url': ROOM_URL, duration: 0 }))
+            .rejects.toMatchObject({ code: 'AUTH_REQUIRED' });
     });
 });
 

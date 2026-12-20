@@ -43879,7 +43879,7 @@
         "type": "str",
         "required": true,
         "positional": true,
-        "help": "Room URL from `xiaohongshu lives` (or a bare numeric room id)"
+        "help": "Live room URL (https://www.xiaohongshu.com/livestream/<room_id>) or bare numeric room id"
       },
       {
         "name": "text",
@@ -43915,7 +43915,7 @@
         "type": "str",
         "required": true,
         "positional": true,
-        "help": "Room URL from `xiaohongshu lives` (or a bare numeric room id)"
+        "help": "Live room URL (https://www.xiaohongshu.com/livestream/<room_id>) or bare numeric room id"
       },
       {
         "name": "duration",

@@ -25,23 +25,37 @@
  * accept a fresh install on the next call.
  */
 import { cli, Strategy } from '@jackwener/opencli/registry';
-import { ArgumentError, CommandExecutionError, EmptyResultError } from '@jackwener/opencli/errors';
+import { ArgumentError, AuthRequiredError, CommandExecutionError, EmptyResultError } from '@jackwener/opencli/errors';
 import { unwrapEvaluateResult } from './shared.js';
 
 const MAX_DURATION_S = 60;
 const BUFFER_CAP = 2000;
 const WATCHER_VERSION = 3;
 
-export function buildLiveWatcherInstallJs() {
+export function buildLiveWatcherInstallJs(expectedRoomId = '') {
     return `
     (() => {
+      const expectedRoom = ${JSON.stringify(String(expectedRoomId || ''))};
+      if (/\\/login(?:[/?#]|$)/i.test(location.pathname)) {
+        return { installed: false, authRequired: true };
+      }
+      const loginModal = document.querySelector('.login-container, .login-modal, [class*="login-modal"]');
+      if (loginModal && !loginModal.hidden && loginModal.getAttribute('aria-hidden') !== 'true') {
+        const style = typeof getComputedStyle === 'function' ? getComputedStyle(loginModal) : null;
+        if ((!style || (style.display !== 'none' && style.visibility !== 'hidden')) && !document.querySelector('.virtual-list-item')) {
+          return { installed: false, authRequired: true };
+        }
+      }
+      if (expectedRoom && !new RegExp('^/livestream/' + expectedRoom + '(?:[/?#]|$)').test(location.pathname)) {
+        return { installed: false, wrongPage: location.pathname };
+      }
       const existing = window.__opencli_live_watch;
       if (existing?.installed && existing.v === ${WATCHER_VERSION}) return { installed: true, fresh: false };
       try { existing?.observer?.disconnect?.(); } catch { /* replace anyway */ }
       const state = { installed: true, v: ${WATCHER_VERSION}, buf: [], seen: new WeakSet() };
       const extract = (item) => {
         if (item.querySelector('.risk-text')) {
-          const text = (item.textContent || '').replace(/\s+/g, ' ').replace(/^通知\s*/, '').trim();
+          const text = (item.textContent || '').replace(/\\s+/g, ' ').replace(/^通知\\s*/, '').trim();
           return { kind: 'notice', nickname: '', msg: text };
         }
         const nickEl = item.querySelector('.nickname');
@@ -52,7 +66,7 @@ export function buildLiveWatcherInstallJs() {
           if (nickEl && (node === nickEl || (node.nodeType === 1 && node.contains(nickEl)))) continue;
           msg += node.textContent ?? '';
         }
-        msg = msg.replace(/\s+/g, ' ').trim();
+        msg = msg.replace(/\\s+/g, ' ').trim();
         const kind = msg === '来了' ? 'enter' : msg === '为主播点赞了' ? 'like' : 'chat';
         return { kind, nickname, msg };
       };
@@ -105,8 +119,8 @@ export function parseRoomUrl(raw) {
     catch {
         throw new ArgumentError('room-url must be a numeric room id or a full https://www.xiaohongshu.com/livestream/... URL');
     }
-    if (parsed.hostname !== 'www.xiaohongshu.com' || !/^\/livestream\/\d+/.test(parsed.pathname)) {
-        throw new ArgumentError('room-url must point at www.xiaohongshu.com/livestream/<room_id>', 'Use a room URL from `xiaohongshu lives` or the live list page.');
+    if (parsed.protocol !== 'https:' || parsed.hostname !== 'www.xiaohongshu.com' || !/^\/livestream\/\d+(?:\/|$)/.test(parsed.pathname)) {
+        throw new ArgumentError('room-url must point at https://www.xiaohongshu.com/livestream/<room_id>', 'Pass a full https://www.xiaohongshu.com/livestream/<room_id> URL or a bare numeric room ID.');
     }
     return parsed.toString();
 }
@@ -115,6 +129,14 @@ function parseDuration(raw) {
     const parsed = Number(raw ?? 15);
     if (!Number.isFinite(parsed) || !Number.isInteger(parsed) || parsed < 0 || parsed > MAX_DURATION_S) {
         throw new ArgumentError(`--duration must be an integer between 0 and ${MAX_DURATION_S} seconds, got ${JSON.stringify(raw)}`, '0 drains whatever accumulated since the previous call.');
+    }
+    return parsed;
+}
+
+function parseLimit(raw) {
+    const parsed = Number(raw ?? 200);
+    if (!Number.isFinite(parsed) || !Number.isInteger(parsed) || parsed < 1) {
+        throw new ArgumentError(`--limit must be a positive integer, got ${JSON.stringify(raw)}`);
     }
     return parsed;
 }
@@ -130,7 +152,7 @@ export const command = cli({
     navigateBefore: false,
     siteSession: 'persistent',
     args: [
-        { name: 'room-url', required: true, positional: true, help: 'Room URL from `xiaohongshu lives` (or a bare numeric room id)' },
+        { name: 'room-url', required: true, positional: true, help: 'Live room URL (https://www.xiaohongshu.com/livestream/<room_id>) or bare numeric room id' },
         { name: 'duration', type: 'int', default: 15, help: `Seconds to collect before draining (0-${MAX_DURATION_S}; 0 = drain what accumulated since the last call)` },
         { name: 'limit', type: 'int', default: 200, help: 'Maximum comments to return' },
     ],
@@ -138,13 +160,20 @@ export const command = cli({
     func: async (page, kwargs) => {
         const url = parseRoomUrl(kwargs['room-url']);
         const duration = parseDuration(kwargs.duration);
-        const limit = Math.max(1, Number(kwargs.limit ?? 200));
+        const limit = parseLimit(kwargs.limit);
+        const roomId = (/\/livestream\/(\d+)/.exec(url) ?? [])[1] ?? '';
         // Plain goto on purpose: a warm tab already in this room fast-paths
         // without reloading, which keeps the installed watcher (and its
         // dedupe state) alive across CLI invocations.
         await page.goto(url);
         await page.wait({ time: 2 });
-        const install = unwrapEvaluateResult(await page.evaluate(buildLiveWatcherInstallJs()));
+        const install = unwrapEvaluateResult(await page.evaluate(buildLiveWatcherInstallJs(roomId)));
+        if (install && typeof install === 'object' && install.authRequired === true) {
+            throw new AuthRequiredError('www.xiaohongshu.com', 'Run: opencli xiaohongshu login');
+        }
+        if (install && typeof install === 'object' && typeof install.wrongPage === 'string') {
+            throw new CommandExecutionError(`xiaohongshu live-comments: redirected away from live room ${roomId} (landed on ${install.wrongPage})`, 'Confirm the room is still live and your account is logged into www.xiaohongshu.com.');
+        }
         if (!install || typeof install !== 'object' || install.installed !== true) {
             throw new CommandExecutionError('xiaohongshu live-comments: failed to install the in-page comment watcher');
         }
