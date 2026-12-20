@@ -386,4 +386,12 @@ describe('Suno native Create fallback', () => {
         expect(createClicks(page)).toHaveLength(1);
         expect(mocks.submit).not.toHaveBeenCalled();
     });
+    it('unwraps Browser Bridge { session, data } evaluate envelopes during native Create', async () => {
+        const page = browser();
+        const rawEvaluate = page.evaluate;
+        page.evaluate = async (script) => ({ session: 'suno', data: await rawEvaluate(script) });
+        const rows = await generateCommand.func(page, options);
+        expect(rows).toHaveLength(2);
+        expect(createClicks(page)).toHaveLength(1);
+    });
 });

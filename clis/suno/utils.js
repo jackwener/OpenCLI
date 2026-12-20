@@ -206,7 +206,7 @@ export function parseSunoBillingInfo(data) {
 export async function waitForSunoSessionToken(page) {
     // Recent Suno pages expose a first-party JWT; older pages mount Clerk later.
     for (let i = 0; i < 20; i += 1) {
-        const ready = unwrapEvaluateResult(await page.evaluate(`!!(document.cookie.split(';').some(s => s.trim().startsWith('__session=')) || window.Clerk?.session)`));
+        const ready = unwrapEvaluateResult(await page.evaluate(`!!(document.cookie.split(';').some(s => { const trimmed = s.trim(); return trimmed.startsWith('__session=') && trimmed.slice('__session='.length).trim().length > 0; }) || window.Clerk?.session)`));
         if (ready) return true;
         await page.wait(0.5);
     }
@@ -488,14 +488,14 @@ function pickMediaUrl(clip, contentTypeFragment) {
  * returns a fresh signed URL; clip.audio_url is a backup.
  */
 async function resolveMp3Url(page, clip, deviceId) {
-    const fromApi = await page.evaluate(`(async () => {
+    const fromApi = unwrapEvaluateResult(await page.evaluate(`(async () => {
         try {
             const res = await fetch('${STUDIO_API}/api/download/clip/${clip.id}?format=mp3', { headers: ${sunoHeadersJs(deviceId)} });
             if (!res.ok) return null;
             const data = await res.json();
             return data?.download_url || null;
         } catch { return null; }
-    })()`);
+    })()`));
     return fromApi || clip.audio_url || `${SUNO_CDN}/${clip.id}.mp3`;
 }
 

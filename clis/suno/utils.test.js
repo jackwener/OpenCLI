@@ -438,4 +438,27 @@ describe('suno utils — pollSunoClips', () => {
         };
         await expect(pollSunoClips(page, ['clip-a'], 1, 'device-id', 0)).rejects.toThrowError(CommandExecutionError);
     });
+
+    it('ignores cleared empty __session= cookies when waiting for a session token', async () => {
+        const dom = new JSDOM('<!doctype html><html><body></body></html>', {
+            url: 'https://suno.com/me',
+            runScripts: 'outside-only',
+        });
+        dom.window.document.cookie = '__session=';
+        let polls = 0;
+        const page = {
+            evaluate: async (script) => {
+                polls += 1;
+                if (polls === 2) {
+                    dom.window.document.cookie = '__session=jwt-token-value';
+                }
+                return dom.window.eval(script);
+            },
+            wait: async () => {},
+        };
+        const ready = await waitForSunoSessionToken(page);
+        dom.window.close();
+        expect(ready).toBe(true);
+        expect(polls).toBe(2);
+    });
 });

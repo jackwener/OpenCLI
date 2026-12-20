@@ -72,12 +72,12 @@ function nativeFailure(message, cause) {
 }
 
 async function clickSunoControl(page, selector) {
-    const clicked = await page.evaluate(`(() => {
+    const clicked = unwrapEvaluateResult(await page.evaluate(`(() => {
         const controls = document.querySelectorAll(${JSON.stringify(selector)});
         if (controls.length !== 1 || controls[0].disabled) return false;
         controls[0].click();
         return true;
-    })()`);
+    })()`));
     if (!clicked) throw new CommandExecutionError('Suno form control is missing or disabled; no generation was submitted.');
 }
 
@@ -86,7 +86,7 @@ export async function dispatchSunoCreateOnce(page, invocationId) {
     // Page.evaluate may re-execute after target navigation. sessionStorage
     // survives same-tab reloads, so an invocation can dispatch at most once.
     // This is only a local duplicate-write guard, never a Suno verification token.
-    return page.evaluate(`(() => {
+    return unwrapEvaluateResult(await page.evaluate(`(() => {
         if (location.origin !== ${JSON.stringify(SUNO_URL)}) return {status: 'not_dispatched'};
         const key = ${JSON.stringify('opencli:suno:create:' + invocationId)};
         try { if (sessionStorage.getItem(key)) return {status: 'already_dispatched'}; }
@@ -108,11 +108,11 @@ export async function dispatchSunoCreateOnce(page, invocationId) {
         catch { return {status: 'storage_unavailable'}; }
         button.click();
         return {status: 'dispatched'};
-    })()`);
+    })()`));
 }
 
 async function nativeState(page) {
-    return page.evaluate(`(() => {
+    return unwrapEvaluateResult(await page.evaluate(`(() => {
         const visible = e => e.getClientRects().length && getComputedStyle(e).visibility !== 'hidden';
         return {
             simple: document.querySelector('button[role="tab"][aria-label="Simple"]')?.getAttribute('aria-selected') === 'true',
@@ -133,28 +133,28 @@ async function nativeState(page) {
                     ['challenges.cloudflare.com', 'hcaptcha.com', 'recaptcha'].some(host => e.src.includes(host));
             }),
         };
-    })()`);
+    })()`));
 }
 
 async function selectNativeModel(page, name) {
     const state = await nativeState(page);
     if (state.models.length !== 1) throw new CommandExecutionError('Suno model picker changed; no generation was submitted.');
     if (state.models[0] === name) return;
-    const opened = await page.evaluate(`(() => {
+    const opened = unwrapEvaluateResult(await page.evaluate(`(() => {
         const visible = e => e.getClientRects().length && getComputedStyle(e).visibility !== 'hidden';
         const buttons = Array.from(document.querySelectorAll('button[aria-haspopup="menu"]')).filter(e => visible(e) && /^v[0-9]/.test(e.innerText.trim()));
         if (buttons.length !== 1 || buttons[0].disabled) return false;
         buttons[0].click(); return true;
-    })()`);
+    })()`));
     if (!opened) throw new CommandExecutionError('Suno model picker is unavailable; no generation was submitted.');
     await page.wait(0.2);
-    const selected = await page.evaluate(`(() => {
+    const selected = unwrapEvaluateResult(await page.evaluate(`(() => {
         const visible = e => e.getClientRects().length && getComputedStyle(e).visibility !== 'hidden';
         const items = Array.from(document.querySelectorAll('[role="menuitemradio"]')).filter(e =>
             visible(e) && e.innerText.trim().split(String.fromCharCode(10))[0] === ${JSON.stringify(name)});
         if (items.length !== 1) return false;
         items[0].click(); return true;
-    })()`);
+    })()`));
     if (!selected) throw new CommandExecutionError(`Suno model ${name} is unavailable in the Create menu; no generation was submitted.`);
     await page.wait(0.2);
     const verified = await nativeState(page);
@@ -165,16 +165,16 @@ async function setNativeSlider(page, label, value) {
     const target = Math.round(value * 100);
     if (Math.abs(value * 100 - target) > 1e-6) throw new ArgumentError(`Suno Create sliders use 1% steps; ${label} cannot represent ${value} exactly. No generation was submitted.`);
     const selector = `[role="slider"][aria-label="${label}"]`;
-    const focused = await page.evaluate(`(() => {
+    const focused = unwrapEvaluateResult(await page.evaluate(`(() => {
         const e = document.querySelector(${JSON.stringify(selector)});
         if (!e || e.getAttribute('aria-disabled') === 'true') return false;
         e.scrollIntoView({block:'center'});
         e.focus();
         return document.activeElement === e;
-    })()`);
+    })()`));
     if (!focused) throw new CommandExecutionError(`Suno ${label} slider is unavailable; no generation was submitted.`);
     for (let i = 0; i <= 100; i++) {
-        const current = await page.evaluate(`parseInt(document.querySelector(${JSON.stringify(selector)})?.getAttribute('aria-valuenow'), 10)`);
+        const current = unwrapEvaluateResult(await page.evaluate(`parseInt(document.querySelector(${JSON.stringify(selector)})?.getAttribute('aria-valuenow'), 10)`));
         if (current === target) return;
         if (!Number.isInteger(current) || i === 100) break;
         await page.pressKey(current < target ? 'ArrowRight' : 'ArrowLeft');
@@ -218,12 +218,12 @@ export async function prepareSunoNative(page, payload) {
     if (initial.clear) {
         await clickSunoControl(page, 'button[aria-label="Clear all form inputs"]');
         await page.wait(0.2);
-        const confirmClear = await page.evaluate(`(() => {
+        const confirmClear = unwrapEvaluateResult(await page.evaluate(`(() => {
             const dialogs = Array.from(document.querySelectorAll('[role="alertdialog"]')).filter(e => e.getClientRects().length);
             const d = dialogs.length === 1 ? dialogs[0] : null;
             return d?.querySelector('h2')?.textContent === 'Clear entire form?' &&
                 d.querySelector('button.hxc-btn-variant-primary')?.textContent === 'Confirm';
-        })()`);
+        })()`));
         if (!confirmClear) throw new CommandExecutionError('Suno clear-form confirmation changed; no generation was submitted.');
         await clickSunoControl(page, '[role="alertdialog"] button.hxc-btn-variant-primary');
         await page.wait(0.3);
@@ -394,17 +394,17 @@ export async function renameSunoNativeClips(page, clips, title) {
             await clickSunoControl(page, `${row} button[aria-label="Edit title"]`);
             const filled = await page.fillText(editor, title);
             if (!filled?.verified) throw new Error('title read-back');
-            const submitted = await page.evaluate(`(() => {
+            const submitted = unwrapEvaluateResult(await page.evaluate(`(() => {
                 const inputs = document.querySelectorAll(${JSON.stringify(editor)});
                 if (inputs.length !== 1) return false;
                 inputs[0].dispatchEvent(new KeyboardEvent('keydown', {key: 'Enter', code: 'Enter', bubbles: true}));
                 return true;
-            })()`);
+            })()`));
             if (!submitted) throw new Error('title editor unavailable');
             let saved = false;
             for (let attempt = 0; attempt < 10; attempt++) {
                 await page.wait(0.5);
-                saved = await page.evaluate(`(() => document.querySelector('a[href="/song/${clip.id}"]')?.textContent === ${JSON.stringify(title)})()`);
+                saved = unwrapEvaluateResult(await page.evaluate(`(() => document.querySelector('a[href="/song/${clip.id}"]')?.textContent === ${JSON.stringify(title)})()`));
                 if (saved) break;
             }
             if (!saved) throw new Error('title save');
