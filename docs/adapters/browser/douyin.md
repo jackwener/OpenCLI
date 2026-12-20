@@ -71,6 +71,7 @@ opencli douyin profile -f json
 
 ## Notes
 
+- `publish` rejects conflicting preflight results and requires a confirmed decimal post ID. On `command_result_unknown`, inspect the scheduled posts in Creator Center before retrying.
 - `publish` requires `--schedule` to be at least 2 hours later and no more than 14 days later
 - `draft` and `publish` upload the video through Douyin/ByteDance browser-authenticated APIs, so cookies in the active browser session must be valid
 - `hashtag suggest` expects a valid `cover`/`cover_uri` value produced during the publish pipeline; for normal manual use, `hashtag search` and `hashtag hot` are usually more convenient

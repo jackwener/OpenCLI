@@ -44,6 +44,18 @@ vi.mock('ws', () => ({
 
 import { CDPBridge, CDP_REQUEST_BODY_CAPTURE_LIMIT } from './cdp.js';
 
+it('reports a direct CDP timeout as uncertain once a command was sent', async () => {
+  const bridge = new CDPBridge();
+  const init = vi.spyOn(bridge, 'send').mockResolvedValue({});
+  await bridge.connect({ cdpEndpoint: 'ws://127.0.0.1:9222/devtools/page/1' });
+  init.mockRestore();
+  try {
+    await expect(bridge.send('Runtime.evaluate', { expression: '1' }, 5)).rejects.toMatchObject({ code: 'cdp_timeout' });
+  } finally {
+    await bridge.close();
+  }
+});
+
 describe('CDPBridge cookies', () => {
   beforeEach(() => {
     vi.unstubAllEnvs();

@@ -834,8 +834,8 @@ export async function readPerformanceKillMatrix(page, mapstatsUrl) {
 
 export async function gotoAndWait(page, url, selector, label) {
   try {
-    await page.goto(url.toString(), { waitUntil: 'domcontentloaded', settleMs: 1000, timeout: 20000 });
-    await page.wait({ selector, timeout: 15000 });
+    await page.goto(url.toString(), { settleMs: 1000 });
+    await page.wait({ selector, timeout: 15 });
   } catch (error) {
     if (/timeout/i.test(String(error?.message ?? error))) {
       throw new TimeoutError(label, 15);

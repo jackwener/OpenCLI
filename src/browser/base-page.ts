@@ -38,15 +38,31 @@ import {
   type TargetMatchLevel,
 } from './target-resolver.js';
 import { TargetError, type TargetErrorCode } from './target-errors.js';
-import { ArgumentError, BrowserConnectError, CliError, CommandExecutionError, SessionBusyError } from '../errors.js';
+import { ArgumentError, BrowserConnectError, CliError, CommandExecutionError, EmptyResultError, SessionBusyError } from '../errors.js';
 import { cookiesForUrl, isCookie, matchesCookieDomain, type CookieScope } from './cookies.js';
-import { pageLifetimeCode } from './errors.js';
+import { pageLifetimeCode, recoverProbe } from './errors.js';
 import { formatSnapshot } from '../snapshotFormatter.js';
 import { RENDERED_TEXT_JS } from './rendered-text.js';
 import { installVisualRefOverlayJs, removeVisualRefOverlayJs } from './visual-refs.js';
 import { cdpKeyPressEvents, keyModifierFlags } from './key-definitions.js';
+import {
+  buildCleanupPasteStagingJs,
+  buildPasteDispatchJs,
+  buildStagePasteChunkJs,
+  PASTE_CHUNK_BYTES,
+  preparePasteFiles,
+  type PasteDispatchFileMeta,
+  type PasteFilesResult,
+} from './paste-files.js';
+
+export type { PasteFilesResult };
 
 export const NATIVE_INPUT_VISIBILITY_JS = 'document.visibilityState';
+
+export function unconfirmedInput(action: string): CliError {
+  return new CliError('command_result_unknown', `The browser did not confirm the ${action}.`,
+    'Inspect the page before retrying. If this persists, update Browser Bridge and restart the daemon.');
+}
 
 export class NativeInputVisibilityError extends CommandExecutionError {
   constructor() {
@@ -348,14 +364,19 @@ export abstract class BasePage implements IPage {
 
     // JS fallback: el.click() dispatches straight on __resolved, bypassing the
     // occluding overlay (also covers older backends / zero-rect targets).
-    await evaluateOnce(this, clickResolvedJs({ skipScroll: nativeScrolled }));
+    await this.clickResolvedElement(nativeScrolled);
     return { ...resolved, click_method: 'js', ...meta };
+  }
+
+  protected async clickResolvedElement(skipScroll: boolean): Promise<void> {
+    const receipt = await evaluateOnce(this, clickResolvedJs({ skipScroll })) as { status?: string } | null;
+    if (receipt?.status !== 'clicked') throw unconfirmedInput('DOM click');
   }
 
   protected async assertNativeInputVisible(): Promise<void> {
     let visibility: unknown;
     try { visibility = await this.evaluate(NATIVE_INPUT_VISIBILITY_JS); }
-    catch { throw new NativeInputVisibilityError(); }
+    catch (err) { recoverProbe(err); throw new NativeInputVisibilityError(); }
     if (visibility !== 'visible') throw new NativeInputVisibilityError();
   }
 
@@ -411,16 +432,16 @@ export abstract class BasePage implements IPage {
     if (typeof cdp !== 'function') return null;
 
     if (entry.backendNodeId != null) {
-      const point = await this.axBoxCenter(entry.backendNodeId, entry.frame).catch(() => null);
+      const point = await this.axBoxCenter(entry.backendNodeId, entry.frame).catch(recoverProbe);
       if (point) return { ...point, matchLevel: 'exact' };
     }
 
     await cdp.call(this, 'Accessibility.enable', axEnableParams(entry.frame));
-    const axTree = await cdp.call(this, 'Accessibility.getFullAXTree', axTreeParams(entry.frame)).catch(() => null);
+    const axTree = await cdp.call(this, 'Accessibility.getFullAXTree', axTreeParams(entry.frame)).catch(recoverProbe);
     const recovered = findAxRefReplacement(axTree, entry);
     if (!recovered?.backendNodeId) return null;
     this._axRefs.set(entry.ref, recovered);
-    const point = await this.axBoxCenter(recovered.backendNodeId, recovered.frame).catch(() => null);
+    const point = await this.axBoxCenter(recovered.backendNodeId, recovered.frame).catch(recoverProbe);
     return point ? { ...point, matchLevel: 'reidentified' } : null;
   }
 
@@ -474,7 +495,8 @@ export abstract class BasePage implements IPage {
           return !!el && (document.activeElement === el || (typeof el.matches === 'function' && el.matches(':focus')));
         })()
       `) as boolean;
-    } catch {
+    } catch (err) {
+      recoverProbe(err);
       return false;
     }
   }
@@ -486,7 +508,8 @@ export abstract class BasePage implements IPage {
     try {
       await cdp.call(this, method, { nodeId });
       return true;
-    } catch {
+    } catch (err) {
+      recoverProbe(err);
       return false;
     }
   }
@@ -511,11 +534,11 @@ export abstract class BasePage implements IPage {
           el.setAttribute(markerAttr, markerValue);
           return { ok: true };
         })()
-      `, { markerAttr, markerValue }) as { ok?: boolean } | null;
+      `, { markerAttr, markerValue }, true) as { ok?: boolean } | null;
       marked = marker?.ok === true;
       if (!marked) return null;
 
-      await cdp.call(this, 'DOM.enable', {}).catch(() => undefined);
+      await cdp.call(this, 'DOM.enable', {}).catch(recoverProbe);
       const doc = await cdp.call(this, 'DOM.getDocument', {}) as { root?: { nodeId?: unknown } } | null;
       const rootNodeId = doc?.root?.nodeId;
       if (typeof rootNodeId !== 'number') return null;
@@ -526,8 +549,8 @@ export abstract class BasePage implements IPage {
       }) as { nodeIds?: number[] } | null;
       const ids = query?.nodeIds;
       return ids?.length === 1 && Number.isInteger(ids[0]) && ids[0] > 0 ? ids[0] : null;
-    } catch {
-      return null;
+    } catch (err) {
+      return recoverProbe(err);
     } finally {
       if (marked) {
         await this.evaluateWithArgs(`
@@ -536,7 +559,7 @@ export abstract class BasePage implements IPage {
               el.removeAttribute(markerAttr);
             }
           })()
-        `, { selector, markerAttr }).catch(() => undefined);
+        `, { selector, markerAttr }, true).catch(() => undefined);
       }
     }
   }
@@ -739,7 +762,7 @@ export abstract class BasePage implements IPage {
     if (typeof cdp !== 'function') {
       throw new Error('File upload requires setFileInput or CDP support from the active browser backend.');
     }
-    await cdp.call(this, 'DOM.enable', {}).catch(() => undefined);
+    await cdp.call(this, 'DOM.enable', {}).catch(recoverProbe);
     const doc = await cdp.call(this, 'DOM.getDocument', {}) as { root?: { nodeId?: unknown } } | null;
     const rootNodeId = doc?.root?.nodeId;
     if (typeof rootNodeId !== 'number') throw new Error('DOM.getDocument returned no root node.');
@@ -779,7 +802,7 @@ export abstract class BasePage implements IPage {
             accept: el.getAttribute('accept') || '',
           };
         })()
-      `, { markerAttr, markerValue }) as { ok?: boolean; multiple?: boolean; accept?: string; reason?: string; tag?: string; type?: string } | null;
+      `, { markerAttr, markerValue }, true) as { ok?: boolean; multiple?: boolean; accept?: string; reason?: string; tag?: string; type?: string } | null;
       marked = info?.ok === true;
       if (!marked) {
         throw new TargetError({
@@ -830,7 +853,98 @@ export abstract class BasePage implements IPage {
               el.removeAttribute(markerAttr);
             }
           })()
-        `, { selector, markerAttr }).catch(() => undefined);
+        `, { selector, markerAttr }, true).catch(() => undefined);
+      }
+    }
+  }
+
+  async pasteFiles(
+    files: string[],
+    opts: { target?: string; nth?: number; firstOnMulti?: boolean } = {},
+  ): Promise<PasteFilesResult> {
+    const prepared = preparePasteFiles(files);
+    const hasExplicitTarget = typeof opts.target === 'string' && opts.target.trim().length > 0;
+    const explicitTarget = hasExplicitTarget ? opts.target!.trim() : undefined;
+    const resolved = explicitTarget
+      ? await runResolve(this, explicitTarget, { nth: opts.nth, firstOnMulti: opts.firstOnMulti })
+      : null;
+
+    const inlineAll = prepared.totalBytes <= PASTE_CHUNK_BYTES
+      && prepared.files.every((file) => file.chunks.length === 1);
+    const stagingKey = inlineAll
+      ? null
+      : `__opencli_paste_${Date.now().toString(36)}_${Math.random().toString(36).slice(2)}`;
+
+    let stagedAny = false;
+    try {
+      const dispatchMeta: PasteDispatchFileMeta[] = [];
+      for (let i = 0; i < prepared.files.length; i++) {
+        const file = prepared.files[i];
+        if (stagingKey) {
+          stagedAny = true;
+          for (const chunk of file.chunks) {
+            await evaluateOnce(this, buildStagePasteChunkJs(stagingKey, i, chunk));
+          }
+          dispatchMeta.push({
+            name: file.name,
+            mime: file.mime,
+            lastModified: file.lastModified,
+            chunkCount: file.chunks.length,
+          });
+        } else {
+          dispatchMeta.push({
+            name: file.name,
+            mime: file.mime,
+            lastModified: file.lastModified,
+            chunkCount: file.chunks.length,
+            inlineChunks: file.chunks,
+          });
+        }
+      }
+
+      const rawResult = await evaluateOnce(
+        this,
+        buildPasteDispatchJs(stagingKey, dispatchMeta, Boolean(resolved)),
+      ) as {
+        ok?: boolean;
+        error?: string;
+        files?: number;
+        file_names?: unknown;
+        target_tag?: unknown;
+        focused?: unknown;
+        default_prevented?: unknown;
+      } | null;
+
+      if (!rawResult || typeof rawResult !== 'object') {
+        throw unconfirmedInput('file paste');
+      }
+      if (rawResult.ok === false) {
+        throw new CommandExecutionError(
+          `File paste failed: ${rawResult.error ?? 'unexpected browser response'}`,
+        );
+      }
+      if (rawResult.ok !== true) {
+        throw unconfirmedInput('file paste');
+      }
+
+      const fileNames = Array.isArray(rawResult.file_names)
+        ? rawResult.file_names.map((value) => String(value))
+        : prepared.files.map((file) => file.name);
+      return {
+        ...(resolved ?? {}),
+        pasted: true,
+        files: typeof rawResult.files === 'number' ? rawResult.files : prepared.files.length,
+        file_names: fileNames,
+        mime_types: prepared.files.map((file) => file.mime),
+        total_bytes: prepared.totalBytes,
+        target: explicitTarget ?? 'activeElement',
+        target_tag: typeof rawResult.target_tag === 'string' ? rawResult.target_tag : '',
+        focused: rawResult.focused === true,
+        default_prevented: rawResult.default_prevented === true,
+      };
+    } finally {
+      if (stagingKey && stagedAny) {
+        await evaluateOnce(this, buildCleanupPasteStagingJs(stagingKey)).catch(() => undefined);
       }
     }
   }
@@ -955,7 +1069,8 @@ export abstract class BasePage implements IPage {
   async pressKey(key: string): Promise<void> {
     const parsed = parseKeyChord(key);
     if (!await this.tryNativeKeyPress(parsed.key, parsed.modifiers)) {
-      await evaluateOnce(this, pressKeyJs(parsed.key, parsed.modifiers));
+      const receipt = await evaluateOnce(this, pressKeyJs(parsed.key, parsed.modifiers));
+      if (receipt !== 'pressed') throw unconfirmedInput('DOM key press');
     }
   }
 
@@ -1013,8 +1128,8 @@ export abstract class BasePage implements IPage {
           const maxMs = options * 1000;
           await this.evaluate(waitForDomStableJs(maxMs, Math.min(500, maxMs)));
           return;
-        } catch {
-          // Fallback: fixed sleep
+        } catch (err) {
+          recoverProbe(err);
         }
       }
       await new Promise(resolve => setTimeout(resolve, options * 1000));
@@ -1071,11 +1186,12 @@ export abstract class BasePage implements IPage {
       try {
         const hashes = await this.evaluate('window.__opencli_prev_hashes') as string | null;
         this._prevSnapshotHashes = typeof hashes === 'string' ? hashes : null;
-      } catch {
-        // Non-fatal: diff is best-effort
+      } catch (err) {
+        recoverProbe(err);
       }
       return result;
     } catch (err) {
+      recoverProbe(err);
       // Log snapshot failure for debugging, then fallback to basic accessibility tree
       if (process.env.DEBUG_SNAPSHOT) {
         process.stderr.write(`[snapshot] DOM snapshot failed, falling back to accessibility tree: ${(err as Error)?.message?.slice(0, 200)}\n`);
@@ -1091,13 +1207,13 @@ export abstract class BasePage implements IPage {
     const rootTree = await cdp.call(this, 'Accessibility.getFullAXTree', {});
     const trees: AxSnapshotTree[] = [{ tree: rootTree }];
 
-    const frameTreeResult = await cdp.call(this, 'Page.getFrameTree', {}).catch(() => null);
+    const frameTreeResult = await cdp.call(this, 'Page.getFrameTree', {}).catch(recoverProbe);
     const frames = collectAxFrameRefs(frameTreeResult);
     for (const frame of frames) {
       if (frame.sessionId) {
-        await cdp.call(this, 'Accessibility.enable', axEnableParams(frame)).catch(() => null);
+        await cdp.call(this, 'Accessibility.enable', axEnableParams(frame)).catch(recoverProbe);
       }
-      const tree = await cdp.call(this, 'Accessibility.getFullAXTree', axTreeParams(frame)).catch(() => null);
+      const tree = await cdp.call(this, 'Accessibility.getFullAXTree', axTreeParams(frame)).catch(recoverProbe);
       if (tree) trees.push({ tree, frame });
     }
 
@@ -1112,15 +1228,15 @@ export abstract class BasePage implements IPage {
         this._lastUrl = current;
         return current;
       }
-    } catch {
-      // Best-effort
+    } catch (err) {
+      return recoverProbe(err);
     }
     return null;
   }
 
   async installInterceptor(pattern: string): Promise<void> {
     const { generateInterceptorJs } = await import('../interceptor.js');
-    await this.evaluate(generateInterceptorJs(JSON.stringify(pattern), {
+    await evaluateOnce(this, generateInterceptorJs(JSON.stringify(pattern), {
       arrayName: '__opencli_xhr',
       patchGuard: '__opencli_interceptor_patched',
     }));
@@ -1128,13 +1244,21 @@ export abstract class BasePage implements IPage {
 
   async getInterceptedRequests(): Promise<unknown[]> {
     const { generateReadInterceptedJs } = await import('../interceptor.js');
-    const result = await this.evaluate(generateReadInterceptedJs('__opencli_xhr'));
-    return Array.isArray(result) ? result : [];
+    const result = await evaluateOnce(this, generateReadInterceptedJs('__opencli_xhr'));
+    if (!Array.isArray(result)) {
+      throw new CommandExecutionError('Invalid response buffer.', 'Check the current document before retrying.');
+    }
+    return result;
   }
 
   async waitForCapture(timeout: number = 10): Promise<void> {
-    const maxMs = timeout * 1000;
-    await this.evaluate(waitForCaptureJs(maxMs));
+    const result = await evaluateOnce(this, waitForCaptureJs(timeout * 1000));
+    if (result === 'empty') {
+      throw new EmptyResultError('intercept', 'Check the capture pattern and trigger a new request in the current document.');
+    }
+    if (result !== 'captured') {
+      throw new CommandExecutionError('Missing capture status.', 'Check the current document before retrying.');
+    }
   }
 
   /** Fallback basic snapshot */
@@ -1218,7 +1342,7 @@ export abstract class CDPBasePage extends BasePage {
       await this.cdp(method, params);
     } catch (error) {
       if (!isUnsupportedBrowserAction(error)) throw error;
-      throw new CommandExecutionError('Native input was interrupted.', 'Inspect the page before retrying.');
+      throw unconfirmedInput('native gesture');
     }
   }
 

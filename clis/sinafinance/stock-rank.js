@@ -17,7 +17,7 @@ cli({
     func: async (page, _args) => {
         const market = _args.market || 'cn';
         await page.goto('https://finance.sina.cn/');
-        await page.wait({ selector: '#actionSearch', timeout: 10000 });
+        await page.wait({ selector: '#actionSearch', timeout: 10 });
         const payload = await page.evaluate(`
       (async () => {
         const wait = (ms) => new Promise(r => setTimeout(r, ms));
