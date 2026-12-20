@@ -1,10 +1,10 @@
 import { describe, expect, it, vi } from 'vitest';
 import { getRegistry } from '@jackwener/opencli/registry';
-import { ArgumentError, CommandExecutionError, EmptyResultError } from '@jackwener/opencli/errors';
+import { ArgumentError, CommandExecutionError, EmptyResultError, TimeoutError } from '@jackwener/opencli/errors';
 import { __test__ } from './channel-videos.js';
 import { extractSelectedRichGridContents, parseVideoItem } from './channel-helpers.js';
 
-const { normalizeChannelInput, collectVideosFromBrowse } = __test__;
+const { normalizeChannelInput, collectVideosFromBrowse, MAX_PAGES } = __test__;
 
 function lockup(id, title = `Video ${id}`) {
     return {
@@ -111,6 +111,120 @@ describe('youtube channel-videos', () => {
 
         const loopPage = makeBrowsePage([home, page1, page1]);
         await expect(command.func(loopPage, { id: 'UCHnyfMqiRRG1u-2MsSQLbXA', limit: 10 })).rejects.toThrow(/repeated a continuation cursor/);
+    });
+
+    it('stops on empty continuation pages instead of spinning until MAX_PAGES and reports page cap non-silently', async () => {
+        const command = getRegistry().get('youtube/channel-videos');
+        const makeBrowsePage = (responses) => {
+            let idx = 0;
+            const fetchMock = vi.fn(async () => {
+                const next = responses[idx++];
+                if (next.reject) throw next.reject;
+                return { ok: next.ok ?? true, status: next.status ?? 200, json: async () => next.body };
+            });
+            const mockWindow = { ytcfg: { data_: { INNERTUBE_API_KEY: 'k', INNERTUBE_CONTEXT: {} } } };
+            return {
+                goto: vi.fn().mockResolvedValue(undefined),
+                wait: vi.fn().mockResolvedValue(undefined),
+                evaluate: vi.fn(async (script) => new Function('window', 'fetch', `return (${script})`)(mockWindow, fetchMock)),
+                __fetchMock: fetchMock,
+            };
+        };
+        const home = {
+            body: {
+                contents: {
+                    twoColumnBrowseResultsRenderer: {
+                        tabs: [{ tabRenderer: { tabIdentifier: 'VIDEOS', endpoint: { browseEndpoint: { params: 'p1' } } } }],
+                    },
+                },
+            },
+        };
+        const contToken = (token) => ({ continuationItemRenderer: { continuationEndpoint: { continuationCommand: { token } } } });
+        const contPage = (items) => ({ body: { onResponseReceivedActions: [{ appendContinuationItemsAction: { continuationItems: items } }] } });
+
+        // Empty continuation page with a fresh cursor stops immediately (home + page1 + page2 = 3 fetches).
+        const emptyContPage = makeBrowsePage([
+            home,
+            { body: browsePayload([lockup('v1'), contToken('tok1')]) },
+            contPage([contToken('tok2')]),
+            contPage([lockup('v2')]),
+        ]);
+        await expect(command.func(emptyContPage, { id: 'UCHnyfMqiRRG1u-2MsSQLbXA', limit: 10 }))
+            .rejects.toThrow(/empty continuation page/);
+        expect(emptyContPage.__fetchMock).toHaveBeenCalledTimes(3);
+
+        // Hitting MAX_PAGES while a continuation token remains throws instead of silently truncating.
+        const capResponses = [
+            home,
+            { body: browsePayload([lockup('v0'), contToken('tok0')]) },
+            ...Array.from({ length: MAX_PAGES - 1 }, (_, i) => contPage([lockup(`v${i + 1}`), contToken(`tok${i + 1}`)])),
+        ];
+        const capPage = makeBrowsePage(capResponses);
+        await expect(command.func(capPage, { id: 'UCHnyfMqiRRG1u-2MsSQLbXA', limit: 50 }))
+            .rejects.toThrow(/max page limit/);
+        expect(capPage.__fetchMock).toHaveBeenCalledTimes(MAX_PAGES + 1);
+
+        // Natural end on the last page (no continuation token) succeeds cleanly.
+        const exactEndResponses = [
+            home,
+            { body: browsePayload([lockup('v0'), contToken('tok0')]) },
+            ...Array.from({ length: MAX_PAGES - 2 }, (_, i) => contPage([lockup(`v${i + 1}`), contToken(`tok${i + 1}`)])),
+            contPage([lockup('vLast')]),
+        ];
+        const exactEndPage = makeBrowsePage(exactEndResponses);
+        const rows = await command.func(exactEndPage, { id: 'UCHnyfMqiRRG1u-2MsSQLbXA', limit: 50 });
+        expect(rows).toHaveLength(MAX_PAGES);
+    });
+
+    it('encodes non-ASCII handles, validates browseId strictly, and wraps timeouts and page read errors', async () => {
+        const command = getRegistry().get('youtube/channel-videos');
+        const validId = 'UCHnyfMqiRRG1u-2MsSQLbXA';
+        const makeBrowsePage = (handler) => {
+            const fetchMock = vi.fn(handler);
+            const mockWindow = { ytcfg: { data_: { INNERTUBE_API_KEY: 'k', INNERTUBE_CONTEXT: {} } } };
+            return {
+                goto: vi.fn().mockResolvedValue(undefined),
+                wait: vi.fn().mockResolvedValue(undefined),
+                evaluate: vi.fn(async (script) => new Function('window', 'fetch', `return (${script})`)(mockWindow, fetchMock)),
+                __fetchMock: fetchMock,
+            };
+        };
+
+        // Non-ASCII handle must be percent-encoded in resolve_url request body.
+        const requests = [];
+        const unicodePage = makeBrowsePage(async (url, opts) => {
+            requests.push({ url, body: JSON.parse(opts.body) });
+            if (url.includes('resolve_url')) {
+                return { ok: true, status: 200, json: async () => ({ endpoint: { browseEndpoint: { browseId: validId } } }) };
+            }
+            if (requests.length === 2) {
+                return { ok: true, status: 200, json: async () => ({ contents: { twoColumnBrowseResultsRenderer: { tabs: [{ tabRenderer: { tabIdentifier: 'VIDEOS', endpoint: { browseEndpoint: { params: 'p1' } } } }] } } }) };
+            }
+            return { ok: true, status: 200, json: async () => browsePayload([lockup('u1')]) };
+        });
+        const rows = await command.func(unicodePage, { id: '@频道测试', limit: 1 });
+        expect(rows[0].channel_id).toBe(validId);
+        expect(requests[0].body.url).toBe('https://www.youtube.com/@' + encodeURIComponent('频道测试'));
+
+        // Non-canonical browseId like "UCshort" must be rejected.
+        const badBrowseIdPage = makeBrowsePage(async () => ({
+            ok: true, status: 200, json: async () => ({ endpoint: { browseEndpoint: { browseId: 'UCshort' } } }),
+        }));
+        await expect(command.func(badBrowseIdPage, { id: '@bad', limit: 1 })).rejects.toBeInstanceOf(CommandExecutionError);
+
+        // Fetch timeout maps to TimeoutError.
+        const timeoutErr = Object.assign(new Error('timed out'), { name: 'TimeoutError' });
+        const timeoutPage = makeBrowsePage(async () => { throw timeoutErr; });
+        await expect(command.func(timeoutPage, { id: validId, limit: 1 })).rejects.toBeInstanceOf(TimeoutError);
+
+        // page.evaluate failure wraps via pageReadError without leaking raw diagnostics.
+        const failedEvalPage = {
+            goto: vi.fn().mockResolvedValue(undefined),
+            wait: vi.fn().mockResolvedValue(undefined),
+            evaluate: vi.fn().mockRejectedValue(new Error('raw-internal-detail')),
+        };
+        await expect(command.func(failedEvalPage, { id: validId, limit: 1 }))
+            .rejects.toMatchObject({ code: 'COMMAND_EXEC', message: expect.not.stringContaining('raw-internal-detail') });
     });
 
     it('maps errors and empty channels', async () => {

@@ -205,11 +205,11 @@ cli({
             subText.startsWith('@') ? subText : '',
             vidText.startsWith('@') ? vidText : '',
           ].find(Boolean) || '';
+          const videoCountCandidate = /video|vidéo|vídeo|视频|影片/i.test(vidText) ? vidText : '';
           const subscribers = [
             !subText.startsWith('@') ? subText : '',
-            !vidText.startsWith('@') ? vidText : '',
+            !vidText.startsWith('@') && vidText !== videoCountCandidate ? vidText : '',
           ].find(Boolean) || '';
-          const videoCountCandidate = /video|视频|影片/i.test(vidText) ? vidText : '';
           return [channelId, {
             title: readText(channel?.title),
             channel: handle,

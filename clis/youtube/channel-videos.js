@@ -7,13 +7,16 @@
  * InnerTube browse and follows `continuationItemRenderer` tokens until
  * `--limit` is reached.
  */
+import { pageReadError } from '../_shared/browser-errors.js';
 import { cli, Strategy } from '@jackwener/opencli/registry';
-import { ArgumentError, CommandExecutionError, EmptyResultError } from '@jackwener/opencli/errors';
+import { ArgumentError, CommandExecutionError, EmptyResultError, TimeoutError } from '@jackwener/opencli/errors';
 import { extractSelectedRichGridContents, parseVideoItem } from './channel-helpers.js';
 import { FETCH_BROWSE_FN, parseYoutubeCount, RESOLVE_CHANNEL_HANDLE_FN } from './utils.js';
 
 const MAX_LIMIT = 200;
 const MAX_PAGES = 10;
+const REQUEST_TIMEOUT_SECONDS = 15;
+const CHANNEL_ID_RE = /^UC[A-Za-z0-9_-]{22}$/;
 
 function isYoutubeHost(hostname) {
     const host = String(hostname || '').toLowerCase();
@@ -36,11 +39,24 @@ export function normalizeChannelInput(raw) {
         if (!isYoutubeHost(parsed.hostname)) {
             throw new ArgumentError(`Expected a youtube.com channel URL, got ${JSON.stringify(parsed.hostname)}`, 'Pass a UC… channel id, an @handle, or a youtube.com channel URL.');
         }
-        const match = parsed.pathname.match(/^\/(?:channel\/(UC[\w-]+)|(@[^/]+))/);
-        if (match) return match[1] || decodeURIComponent(match[2]);
+        const match = parsed.pathname.match(/^\/(?:channel\/(UC[A-Za-z0-9_-]{22})(?:\/|$)|(@[^/]+))/);
+        if (match) {
+            if (match[1]) return match[1];
+            let decoded;
+            try {
+                decoded = decodeURIComponent(match[2]);
+            } catch {
+                throw new ArgumentError(`Invalid encoded handle in YouTube URL: ${JSON.stringify(raw)}`, 'Pass a UC… channel id, an @handle, or a youtube.com channel URL.');
+            }
+            if (/^@[^\s/@?#:\\]+$/.test(decoded)) return decoded;
+        }
         throw new ArgumentError(`Unrecognised YouTube channel URL path: ${JSON.stringify(parsed.pathname)}`, 'Pass a UC… channel id, an @handle, or a youtube.com channel URL.');
     }
-    if (/^UC[\w-]{20,}$/.test(text) || text.startsWith('@')) return text;
+    if (CHANNEL_ID_RE.test(text)) return text;
+    if (text.startsWith('@')) {
+        if (/^@[^\s/@?#:\\]+$/.test(text)) return text;
+        throw new ArgumentError(`Unrecognised channel reference: ${JSON.stringify(raw)}`, 'Pass a UC… channel id, an @handle, or a youtube.com channel URL.');
+    }
     // Bare handle without @
     if (/^[\w.-]{3,30}$/.test(text)) return `@${text}`;
     throw new ArgumentError(`Unrecognised channel reference: ${JSON.stringify(raw)}`, 'Pass a UC… channel id, an @handle, or a youtube.com channel URL.');
@@ -98,15 +114,26 @@ cli({
         const channelRef = ${JSON.stringify(channelRef)};
         const limit = ${limit};
         const maxPages = ${MAX_PAGES};
+        const requestTimeoutMs = ${REQUEST_TIMEOUT_SECONDS * 1000};
         const cfg = window.ytcfg?.data_ || {};
         const apiKey = cfg.INNERTUBE_API_KEY;
         const context = cfg.INNERTUBE_CONTEXT;
         if (!apiKey || !context) return { error: 'YouTube config not found' };
 
-        const browseId = await resolveChannelHandle(channelRef, apiKey, context);
-        if (!browseId.startsWith('UC')) return { error: 'Could not resolve channel ' + channelRef + ' to a channel id' };
+        let browseId;
+        try {
+          browseId = await resolveChannelHandle(channelRef, apiKey, context, requestTimeoutMs);
+        } catch (error) {
+          if (error?.name === 'AbortError' || error?.name === 'TimeoutError') {
+            return { error: 'InnerTube handle resolution timed out', errorType: 'timeout' };
+          }
+          return { error: 'YouTube channel handle resolution request failed' };
+        }
+        if (typeof browseId !== 'string' || !/^UC[A-Za-z0-9_-]{22}$/.test(browseId)) {
+          return { error: 'Could not resolve channel ' + channelRef + ' to a channel id' };
+        }
 
-        const home = await fetchBrowse(apiKey, { context, browseId });
+        const home = await fetchBrowse(apiKey, { context, browseId }, requestTimeoutMs);
         if (home.error) return home;
         const tabs = home.contents?.twoColumnBrowseResultsRenderer?.tabs || [];
         const videosTab = tabs.find(t => {
@@ -117,31 +144,53 @@ cli({
         const params = videosTab?.tabRenderer?.endpoint?.browseEndpoint?.params;
         if (!params) return { error: 'Channel has no Videos tab (empty channel or layout changed)', channelId: browseId };
 
-        let payload = await fetchBrowse(apiKey, { context, browseId, params });
+        let payload = await fetchBrowse(apiKey, { context, browseId, params }, requestTimeoutMs);
         if (payload.error) return payload;
         const videos = [];
+        const seenVideoIds = new Set();
         const seenCursors = new Set();
         let pages = 0;
         while (payload && pages < maxPages) {
           pages++;
           const step = collectVideosFromBrowse(payload, parseVideoItem, extractSelectedRichGridContents);
+          let added = 0;
           for (const v of step.videos) {
             if (videos.length >= limit) break;
-            if (!videos.some(x => x.video_id === v.video_id)) videos.push(v);
+            if (!seenVideoIds.has(v.video_id)) {
+              seenVideoIds.add(v.video_id);
+              videos.push(v);
+              added += 1;
+            }
           }
           if (videos.length >= limit || !step.continuation) break;
           if (seenCursors.has(step.continuation)) {
             return { error: 'YouTube channel-videos pagination repeated a continuation cursor' };
           }
+          if (pages > 1 && added === 0) {
+            return { error: 'YouTube channel-videos pagination stalled with an empty continuation page' };
+          }
+          if (pages >= maxPages) {
+            return { error: 'YouTube channel-videos pagination reached the max page limit before satisfying --limit' };
+          }
           seenCursors.add(step.continuation);
-          payload = await fetchBrowse(apiKey, { context, continuation: step.continuation });
+          payload = await fetchBrowse(apiKey, { context, continuation: step.continuation }, requestTimeoutMs);
           if (payload.error) return payload;
         }
         return { channelId: browseId, videos };
       })()
-    `);
+    `).catch((error) => {
+            throw pageReadError(error, 'Could not read YouTube channel videos.', 'Check that the YouTube page is still open.');
+        });
         if (!data || typeof data !== 'object') throw new CommandExecutionError('Failed to fetch channel videos');
-        if (data.error) throw new CommandExecutionError(String(data.error));
+        if (data.errorType === 'timeout' || data.error === 'timeout') {
+            throw new TimeoutError('YouTube channel-videos request', REQUEST_TIMEOUT_SECONDS);
+        }
+        if (data.error) {
+            const message = typeof data.error === 'string'
+                ? data.error
+                : data.error?.message || 'Failed to fetch channel videos';
+            throw new CommandExecutionError(message);
+        }
         const videos = Array.isArray(data.videos) ? data.videos : [];
         if (videos.length === 0) {
             throw new EmptyResultError('youtube channel-videos', `No videos found for ${channelRef}.`);
@@ -160,4 +209,4 @@ cli({
     },
 });
 
-export const __test__ = { normalizeChannelInput, collectVideosFromBrowse, MAX_LIMIT };
+export const __test__ = { normalizeChannelInput, collectVideosFromBrowse, MAX_LIMIT, MAX_PAGES };
