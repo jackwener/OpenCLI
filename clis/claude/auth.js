@@ -6,9 +6,23 @@ async function hasClaudeSessionCookie(page) {
   return cookies.some(c => c.name === 'sessionKey' && c.value);
 }
 
+const CLAUDE_ORIGIN = 'https://claude.ai';
+
+async function isOnClaudeOrigin(page) {
+  try {
+    return await page.evaluate('location.origin') === CLAUDE_ORIGIN;
+  } catch {
+    return false;
+  }
+}
+
 async function verifyClaudeIdentity(page) {
-  await page.goto('https://claude.ai/');
-  await page.wait(2);
+  // Fast path: an already-open https://claude.ai tab answers the probe
+  // without reloading an active chat. Anything else keeps navigate+wait.
+  if (!await isOnClaudeOrigin(page)) {
+    await page.goto('https://claude.ai/');
+    await page.wait(2);
+  }
   const result = await page.evaluate(`(async () => {
     try {
       const res = await fetch('/api/organizations', { credentials: 'include' });
@@ -22,6 +36,9 @@ async function verifyClaudeIdentity(page) {
       }
       // ajs_user_id is an analytics cookie and is often absent; read the account endpoint instead.
       const accountRes = await fetch('/api/account', { credentials: 'include' });
+      if (accountRes.status === 401 || accountRes.status === 403) {
+        return { kind: 'auth', detail: 'Claude /api/account HTTP ' + accountRes.status };
+      }
       if (!accountRes.ok) return { kind: 'http', httpStatus: accountRes.status, endpoint: '/api/account' };
       const account = await accountRes.json();
       const userId = (account && (account.uuid || account.user_id || (account.user && account.user.uuid))) || '';
