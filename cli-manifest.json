@@ -40254,6 +40254,13 @@
         "default": 0,
         "required": false,
         "help": "When set to N>0, re-rank the tweets by weighted engagement (likes×1 + retweets×3 + replies×2 + bookmarks×5 + log10(views+1)×0.5) and return the top N. Default 0 keeps the chronological ordering."
+      },
+      {
+        "name": "expand-urls",
+        "type": "bool",
+        "default": false,
+        "required": false,
+        "help": "Replace t.co short links in text (including quoted and retweeted text) with their expanded URLs."
       }
     ],
     "columns": [
@@ -40272,7 +40279,8 @@
       "media_urls",
       "media_posters",
       "media_durations",
-      "quoted_tweet"
+      "quoted_tweet",
+      "retweeted_tweet"
     ],
     "type": "js",
     "modulePath": "twitter/tweets.js",

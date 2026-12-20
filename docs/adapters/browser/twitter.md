@@ -84,6 +84,9 @@ opencli twitter followers @elonmusk --limit 100 -f json | jq '.[] | select(.veri
 # Verified Followers tab only (X Premium or legacy verification)
 opencli twitter followers @elonmusk --verified --limit 100
 
+# User timeline: resolve reposts (`retweeted_tweet`) and expand t.co links
+opencli twitter tweets @jack --limit 200 --expand-urls --page-delay 4 -f json
+
 # Download profile media with cursor pagination
 opencli twitter download @elonmusk --limit 50 --output ./twitter-media
 
@@ -139,6 +142,7 @@ Omitting `--dry-run` publishes the posts in order. The delay defaults to 3,000 m
 - `followers --verified` reads the Verified Followers tab (GraphQL `BlueVerifiedFollowers`) instead of the Followers tab: same columns, only followers with a blue check
 - On another account, X lists mutual follows first on both the Followers and Following tabs, so the first rows of `followers` and `following` often match; the lists diverge after those
 - X serves only the first page of another account's followers (about 70 rows, 20 with `--verified`) and marks the timeline as ended, as on x.com itself, so a higher `--limit` returns no more rows there
+- `tweets` surfaces the original post behind reposts as `retweeted_tweet` (`null` for non-reposts or tombstoned originals) and supports `--expand-urls` to replace `t.co` links in `text`, `quoted_tweet.text`, and `retweeted_tweet.text`
 - `list-tweets`, `thread` and `search` emit `author_avatar` (the `_400x400` profile image) and `views` (numeric string, `'0'` when X omits it)
 - `search --type people` reads X's People tab (GraphQL product `People`) and returns account rows — `user_id`, `screen_name`, `name`, `bio`, `followers`, `verified`, `url`, `avatar` — instead of tweets; tweet-only flags (`--product`, `--filter`, `--from`, `--has`, `--exclude`, `--top-by-engagement`) are rejected in that mode
 - `profile` emits `avatar` (400x400) and `user_id` alongside the existing bio / count columns
