@@ -1,110 +1,9 @@
+import { evaluateOnce } from '@jackwener/opencli/browser/utils';
 import { CommandExecutionError } from '@jackwener/opencli/errors';
 
 export const DOUBAO_DOMAIN = 'www.doubao.com';
 export const DOUBAO_CHAT_URL = 'https://www.doubao.com/chat';
 export const DOUBAO_NEW_CHAT_URL = 'https://www.doubao.com/chat/new-thread/create-by-msg';
-const DOUBAO_COMPOSER_SELECTORS = [
-    'textarea[data-testid="chat_input_input"]',
-    '[data-testid="chat_input"] textarea',
-    '.chat-input textarea',
-    '.chat-input [contenteditable="true"]',
-    '.chat-editor textarea',
-    '.chat-editor [contenteditable="true"]',
-    'textarea[placeholder*="发消息"]',
-    'textarea[placeholder*="Message"]',
-    '[contenteditable="true"][placeholder*="发消息"]',
-    '[contenteditable="true"][placeholder*="Message"]',
-    '[contenteditable="true"][aria-label*="发消息"]',
-    '[contenteditable="true"][aria-label*="Message"]',
-    'textarea',
-    '[contenteditable="true"]',
-];
-function buildDoubaoComposerLocatorScript() {
-    return `
-    const isVisible = (el) => {
-      if (!(el instanceof HTMLElement)) return false;
-      const style = window.getComputedStyle(el);
-      if (style.display === 'none' || style.visibility === 'hidden') return false;
-      const rect = el.getBoundingClientRect();
-      return rect.width > 0 && rect.height > 0;
-    };
-
-    const composerSelectors = ${JSON.stringify(DOUBAO_COMPOSER_SELECTORS)};
-    const findComposer = () => {
-      for (const selector of composerSelectors) {
-        const node = Array.from(document.querySelectorAll(selector)).find(isVisible);
-        if (node) return node;
-      }
-      return null;
-    };
-  `;
-}
-function getTranscriptLinesScript() {
-    return `
-    (() => {
-      const clean = (value) => (value || '')
-        .replace(/\\u00a0/g, ' ')
-        .replace(/\\n{3,}/g, '\\n\\n')
-        .trim();
-
-      const root = document.body.cloneNode(true);
-      const removableSelectors = [
-        '[data-testid="flow_chat_sidebar"]',
-        '[data-testid="chat_input"]',
-        '[data-testid="flow_chat_guidance_page"]',
-      ];
-
-      for (const selector of removableSelectors) {
-        root.querySelectorAll(selector).forEach((node) => node.remove());
-      }
-
-      root.querySelectorAll('script, style, noscript').forEach((node) => node.remove());
-
-      const stopLines = new Set([
-        '豆包',
-        '新对话',
-        '内容由豆包 AI 生成，请仔细甄别',
-        'AI 创作',
-        '云盘',
-        '更多',
-        '历史对话',
-        '手机版对话',
-        '快速',
-        '超能模式',
-        'Beta',
-        'PPT 生成',
-        '图像生成',
-        '帮我写作',
-        '请仔细甄别',
-        '下载电脑版',
-      ]);
-
-      const noisyPatterns = [
-        /^window\\._SSR_DATA/,
-        /^window\\._ROUTER_DATA/,
-        /^\{"namedChunks"/,
-        /^在此处拖放文件/,
-        /^文件数量：/,
-        /^文件类型：/,
-      ];
-
-      const transcriptText = clean(root.innerText || root.textContent || '')
-        .replace(/新对话/g, '\\n')
-        .replace(/内容由豆包 AI 生成，请仔细甄别/g, '\\n')
-        .replace(/在此处拖放文件/g, '\\n')
-        .replace(/文件数量：[^\\n]*/g, '')
-        .replace(/文件类型：[^\\n]*/g, '');
-
-      return clean(transcriptText)
-        .split('\\n')
-        .map((line) => clean(line))
-        .filter((line) => line
-          && line.length <= 400
-          && !stopLines.has(line)
-          && !noisyPatterns.some((pattern) => pattern.test(line)));
-    })()
-  `;
-}
 function getStateScript() {
     return `
     (() => {
@@ -297,146 +196,27 @@ function getTurnsScript() {
     })()
   `;
 }
-function prepareDoubaoComposerScript() {
+export function detectDoubaoVerificationScript() {
     return `
     (() => {
-      ${buildDoubaoComposerLocatorScript()}
-      const composer = findComposer();
-
-      if (
-        !(composer instanceof HTMLTextAreaElement)
-        && !(composer instanceof HTMLInputElement)
-        && !(composer instanceof HTMLElement)
-      ) {
-        return { ok: false, reason: 'Could not find Doubao input element' };
-      }
-
-      try {
-        composer.focus();
-
-        if (composer instanceof HTMLTextAreaElement || composer instanceof HTMLInputElement) {
-          const length = composer.value.length;
-          composer.setSelectionRange(0, length);
-        } else {
-          const selection = window.getSelection();
-          const range = document.createRange();
-          range.selectNodeContents(composer);
-          selection?.removeAllRanges();
-          selection?.addRange(range);
-        }
-      } catch (error) {
-        return {
-          ok: false,
-          reason: error instanceof Error ? error.message : String(error),
-        };
-      }
-
-      return { ok: true };
-    })()
-  `;
-}
-function composerStateScript() {
-    return `
-    (() => {
-      ${buildDoubaoComposerLocatorScript()}
-      const composer = findComposer();
-
-      if (composer instanceof HTMLTextAreaElement || composer instanceof HTMLInputElement) {
-        return { hasText: !!composer.value.trim(), text: composer.value };
-      }
-
-      if (composer instanceof HTMLElement) {
-        const text = (composer.innerText || '').trim() || (composer.textContent || '').trim();
-        return {
-          hasText: !!text,
-          text,
-        };
-      }
-
-      return { hasText: false, text: '' };
-    })()
-  `;
-}
-function syncComposerAfterNativeTypeScript() {
-    return `
-    (() => {
-      ${buildDoubaoComposerLocatorScript()}
-      const composer = findComposer();
-
-      if (composer instanceof HTMLTextAreaElement || composer instanceof HTMLInputElement) {
-        const value = composer.value;
-        composer.dispatchEvent(new InputEvent('beforeinput', { bubbles: true, data: value, inputType: 'insertText' }));
-        composer.dispatchEvent(new InputEvent('input', { bubbles: true, data: value, inputType: 'insertText' }));
-        composer.dispatchEvent(new Event('change', { bubbles: true }));
-        return { hasText: !!value.trim(), text: value };
-      }
-
-      if (composer instanceof HTMLElement) {
-        const text = (composer.innerText || '').trim() || (composer.textContent || '').trim();
-        composer.dispatchEvent(new InputEvent('beforeinput', { bubbles: true, data: text, inputType: 'insertText' }));
-        composer.dispatchEvent(new InputEvent('input', { bubbles: true, data: text, inputType: 'insertText' }));
-        composer.dispatchEvent(new Event('change', { bubbles: true }));
-        return { hasText: !!text, text };
-      }
-
-      return { hasText: false, text: '' };
-    })()
-  `;
-}
-function fillComposerScript(text) {
-    return `
-    ((inputText) => {
-      ${buildDoubaoComposerLocatorScript()}
-      const composer = findComposer();
-
-      if (!composer) throw new Error('Could not find Doubao input element');
-
-      composer.focus();
-
-      if (composer instanceof HTMLTextAreaElement || composer instanceof HTMLInputElement) {
-        const proto = composer instanceof HTMLTextAreaElement
-          ? window.HTMLTextAreaElement.prototype
-          : window.HTMLInputElement.prototype;
-        const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
-        setter?.call(composer, inputText);
-        composer.dispatchEvent(new InputEvent('beforeinput', { bubbles: true, data: inputText, inputType: 'insertText' }));
-        composer.dispatchEvent(new InputEvent('input', { bubbles: true, data: inputText, inputType: 'insertText' }));
-        composer.dispatchEvent(new Event('change', { bubbles: true }));
-        return { hasText: !!composer.value.trim(), mode: 'text-input', text: composer.value };
-      }
-
-      if (composer instanceof HTMLElement) {
-        composer.textContent = '';
-        const selection = window.getSelection();
-        const range = document.createRange();
-        range.selectNodeContents(composer);
-        range.collapse(false);
-        selection?.removeAllRanges();
-        selection?.addRange(range);
-        document.execCommand('insertText', false, inputText);
-        composer.dispatchEvent(new InputEvent('beforeinput', { bubbles: true, data: inputText, inputType: 'insertText' }));
-        composer.dispatchEvent(new InputEvent('input', { bubbles: true, data: inputText, inputType: 'insertText' }));
-        composer.dispatchEvent(new Event('change', { bubbles: true }));
-        return {
-          hasText: !!((composer.innerText || '').trim() || (composer.textContent || '').trim()),
-          mode: 'contenteditable',
-          text: (composer.innerText || '').trim() || (composer.textContent || '').trim(),
-        };
-      }
-
-      throw new Error('Unsupported Doubao input element');
-    })(${JSON.stringify(text)})
-  `;
-}
-function detectDoubaoVerificationScript() {
-    return `
-    (() => {
+      // Preloaded verification frames can have layout boxes even when hidden.
+      // Compact code inputs and dialogs do not share the iframe size threshold.
       const isVisible = (el) => {
         if (!(el instanceof HTMLElement)) return false;
-        const style = window.getComputedStyle(el);
-        if (style.display === 'none' || style.visibility === 'hidden') return false;
         const rect = el.getBoundingClientRect();
-        return rect.width > 0 && rect.height > 0;
+        if (rect.width <= 0 || rect.height <= 0) return false;
+        if (el instanceof HTMLIFrameElement && (rect.width < 20 || rect.height < 20)) return false;
+        const vw = window.innerWidth || document.documentElement.clientWidth || 0;
+        const vh = window.innerHeight || document.documentElement.clientHeight || 0;
+        if (rect.right <= 0 || rect.bottom <= 0) return false;
+        if (vw && rect.left >= vw) return false;
+        if (vh && rect.top >= vh) return false;
+        for (let cur = el; cur instanceof HTMLElement; cur = cur.parentElement) {
+          const style = window.getComputedStyle(cur);
+          if (style.display === 'none' || style.visibility === 'hidden') return false;
+          if (parseFloat(style.opacity || '1') === 0) return false;
+        }
+        return true;
       };
 
       const challengeSelectors = [
@@ -446,13 +226,13 @@ function detectDoubaoVerificationScript() {
         'input[aria-label*="验证码"]',
       ];
       const selectorMatch = challengeSelectors.find((selector) => {
-        return Array.from(document.querySelectorAll(selector)).some((node) => isVisible(node));
+        return Array.from(document.querySelectorAll(selector)).some(isVisible);
       });
       if (selectorMatch) {
         return { detected: true, reason: selectorMatch };
       }
 
-      const phrasePattern = /人机验证|完成安全验证|异常访问|滑动验证|拖动滑块/i;
+      const phrasePattern = /人[机機][验驗][证證]|完成安全[验驗][证證]|异常访问|異常訪問|滑[动動][验驗][证證]|拖[动動]滑[块塊]|human verification/i;
       const candidateRoots = Array.from(
         document.querySelectorAll('[role="dialog"], [aria-modal="true"], .semi-modal, .modal')
       );
@@ -468,100 +248,6 @@ function detectDoubaoVerificationScript() {
         detected: !!match,
         reason: match ? ((match.innerText || match.textContent || '').trim().slice(0, 80) || 'challenge-ui') : '',
       };
-    })()
-  `;
-}
-function clickSendButtonScript() {
-    return `
-    (() => {
-      ${buildDoubaoComposerLocatorScript()}
-      const directSendButton = document.querySelector('button#flow-end-msg-send');
-      if (directSendButton instanceof HTMLElement && isVisible(directSendButton)) {
-        const disabled = directSendButton.getAttribute('disabled') !== null
-          || directSendButton.getAttribute('aria-disabled') === 'true';
-        if (!disabled) {
-          directSendButton.click();
-          return true;
-        }
-      }
-
-      const composer = findComposer();
-      if (!(composer instanceof HTMLElement)) return false;
-
-      const composerRect = composer.getBoundingClientRect();
-      const rootCandidates = [
-        composer.closest('form'),
-        composer.closest('[role="form"]'),
-        composer.closest('[data-testid="chat_input"]'),
-        composer.closest('.chat-input'),
-        composer.parentElement,
-        composer.parentElement?.parentElement,
-      ].filter(Boolean);
-
-      const seen = new Set();
-      const buttons = [];
-      for (const root of rootCandidates) {
-        root.querySelectorAll('button, [role="button"]').forEach((node) => {
-          if (!(node instanceof HTMLElement)) return;
-          if (seen.has(node)) return;
-          seen.add(node);
-          buttons.push(node);
-        });
-      }
-
-      const submitPattern = /send|发送|提交|发消息/i;
-      const excludedPattern = /新对话|new chat|快速|视频生成|深入研究|图像生成|帮我写作|音乐生成|更多|上传|upload|麦克风|microphone|模式|mode|工具|tools|设置|settings|云盘|history|历史/i;
-      let bestButton = null;
-      let bestScore = -Infinity;
-
-      for (const button of buttons) {
-        if (!isVisible(button)) continue;
-        const disabled = button.getAttribute('disabled') !== null
-          || button.getAttribute('aria-disabled') === 'true';
-        if (disabled) continue;
-
-        const text = (button.innerText || button.textContent || '').trim();
-        const aria = (button.getAttribute('aria-label') || '').trim();
-        const title = (button.getAttribute('title') || '').trim();
-        const className = String(button.className || '');
-        const haystack = [text, aria, title].join(' ').trim();
-        if (excludedPattern.test(haystack)) continue;
-
-        const rect = button.getBoundingClientRect();
-        const dx = rect.left - composerRect.right;
-        const dy = Math.abs((rect.top + rect.height / 2) - (composerRect.top + composerRect.height / 2));
-        const distancePenalty = Math.abs(dx) + dy;
-        const isSubmitLike = submitPattern.test(haystack)
-          || button.getAttribute('type') === 'submit'
-          || className.includes('bg-dbx-text-highlight')
-          || className.includes('bg-dbx-fill-highlight')
-          || className.includes('text-dbx-text-static-white-primary');
-        if (!isSubmitLike) continue;
-        if (dx < -80 || dx > 280) continue;
-        if (dy > 140) continue;
-
-        let score = -distancePenalty;
-        if (submitPattern.test(haystack)) score += 5000;
-        if (button.getAttribute('type') === 'submit') score += 1200;
-        if (button.closest('.chat-input-button')) score += 1200;
-        if (className.includes('bg-dbx-text-highlight')) score += 600;
-        if (className.includes('bg-dbx-fill-highlight')) score += 600;
-        if (className.includes('text-dbx-text-static-white-primary')) score += 400;
-        if (dx >= -40 && dx <= 240) score += 120;
-        if (rect.left >= composerRect.left - 40) score += 40;
-
-        if (score > bestScore) {
-          bestScore = score;
-          bestButton = button;
-        }
-      }
-
-      if (bestButton && bestScore >= 200) {
-        bestButton.click();
-        return true;
-      }
-
-      return false;
     })()
   `;
 }
@@ -595,18 +281,27 @@ function clickNewChatScript() {
     })()
   `;
 }
+export function isDoubaoChatUrl(value) {
+    try {
+        const url = new URL(value);
+        return url.origin === 'https://www.doubao.com' && (url.pathname === '/chat' || url.pathname.startsWith('/chat/'));
+    } catch {
+        return false;
+    }
+}
 function normalizeDoubaoTabs(rawTabs) {
     return rawTabs
         .map((tab, index) => {
         const record = (tab || {});
         return {
+            page: typeof record.page === 'string' ? record.page : undefined,
             index: typeof record.index === 'number' ? record.index : index,
             url: typeof record.url === 'string' ? record.url : '',
             title: typeof record.title === 'string' ? record.title : '',
             active: record.active === true,
         };
     })
-        .filter((tab) => tab.url.includes('doubao.com/chat'));
+        .filter((tab) => isDoubaoChatUrl(tab.url));
 }
 async function selectPreferredDoubaoTab(page) {
     const rawTabs = await page.tabs().catch(() => []);
@@ -630,194 +325,37 @@ async function selectPreferredDoubaoTab(page) {
     })[0];
     if (!preferred)
         return false;
-    await page.selectTab(preferred.index);
+    await page.selectTab(preferred.page ?? preferred.index);
     await page.wait(0.8);
     return true;
 }
 export async function ensureDoubaoChatPage(page) {
     let currentUrl = await page.evaluate('window.location.href').catch(() => '');
-    if (typeof currentUrl === 'string' && currentUrl.includes('doubao.com/chat')) {
+    if (isDoubaoChatUrl(currentUrl)) {
         await page.wait(1);
         return;
     }
     const reusedTab = await selectPreferredDoubaoTab(page);
     if (reusedTab) {
         currentUrl = await page.evaluate('window.location.href').catch(() => '');
-        if (typeof currentUrl === 'string' && currentUrl.includes('doubao.com/chat')) {
+        if (isDoubaoChatUrl(currentUrl)) {
             await page.wait(1);
             return;
         }
     }
     await page.goto(DOUBAO_CHAT_URL, { waitUntil: 'load', settleMs: 2500 });
     await page.wait(1.5);
+    if (!isDoubaoChatUrl(await page.evaluate('window.location.href'))) {
+        throw new CommandExecutionError('Doubao did not open the chat page', 'Check the current tab and sign in to Doubao.');
+    }
 }
 export async function getDoubaoPageState(page) {
     await ensureDoubaoChatPage(page);
     return await page.evaluate(getStateScript());
 }
-export async function getDoubaoTurns(page) {
-    await ensureDoubaoChatPage(page);
-    const turns = await page.evaluate(getTurnsScript());
-    if (turns.length > 0)
-        return turns;
-    const lines = await page.evaluate(getTranscriptLinesScript());
-    return lines.map((line) => ({ Role: 'System', Text: line }));
-}
 export async function getDoubaoVisibleTurns(page) {
     await ensureDoubaoChatPage(page);
     return await page.evaluate(getTurnsScript());
-}
-export async function getDoubaoTranscriptLines(page) {
-    await ensureDoubaoChatPage(page);
-    return await page.evaluate(getTranscriptLinesScript());
-}
-export async function sendDoubaoMessage(page, text) {
-    await ensureDoubaoChatPage(page);
-    const normalizeComposerText = (value) => value.replace(/\r\n/g, '\n').trim();
-    const expectedText = normalizeComposerText(text);
-    const prepared = await page.evaluate(prepareDoubaoComposerScript());
-    if (!prepared?.ok) {
-        throw new CommandExecutionError(prepared?.reason || 'Could not find Doubao input element');
-    }
-    let hasText = false;
-    if (page.nativeType) {
-        try {
-            await page.nativeType(text);
-            await page.wait(0.2);
-            await page.evaluate(syncComposerAfterNativeTypeScript());
-            const nativeState = await page.evaluate(composerStateScript());
-            hasText = !!nativeState?.hasText && normalizeComposerText(nativeState?.text || '') === expectedText;
-        }
-        catch { }
-    }
-    if (!hasText) {
-        const fallbackState = await page.evaluate(fillComposerScript(text));
-        hasText = !!fallbackState?.hasText && normalizeComposerText(fallbackState?.text || '') === expectedText;
-    }
-    if (!hasText) {
-        throw new CommandExecutionError('Failed to insert text into Doubao composer');
-    }
-    let submittedBy = 'enter';
-    const clicked = await page.evaluate(clickSendButtonScript());
-    if (clicked) {
-        submittedBy = 'button';
-    }
-    else if (page.nativeKeyPress) {
-        try {
-            await page.nativeKeyPress('Enter');
-        }
-        catch {
-            await page.pressKey('Enter');
-        }
-    }
-    else {
-        await page.pressKey('Enter');
-    }
-    await page.wait(0.8);
-    const verification = await page.evaluate(detectDoubaoVerificationScript());
-    if (verification?.detected) {
-        throw new CommandExecutionError('Doubao blocked the request with a verification challenge', verification.reason
-            ? `Detected challenge signal: ${verification.reason}`
-            : 'Please complete the challenge in the browser and try again.');
-    }
-    return submittedBy;
-}
-export async function waitForDoubaoResponse(page, beforeLines, beforeTurns, promptText, timeoutSeconds) {
-    const beforeTurnSet = new Set(beforeTurns
-        .filter((turn) => turn.Role === 'Assistant')
-        .map((turn) => `${turn.Role}::${turn.Text}`));
-    const sanitizeCandidate = (value) => value
-        .replace(promptText, '')
-        .replace(/内容由豆包 AI 生成/g, '')
-        .replace(/在此处拖放文件/g, '')
-        .replace(/文件数量：.*$/g, '')
-        .replace(/\{"namedChunks".*$/g, '')
-        .replace(/window\\._SSR_DATA.*$/g, '')
-        .trim();
-    const getCandidate = async () => {
-        const verification = await page.evaluate(detectDoubaoVerificationScript());
-        if (verification?.detected) {
-            throw new CommandExecutionError('Doubao blocked the request with a verification challenge', verification.reason
-                ? `Detected challenge signal: ${verification.reason}`
-                : 'Please complete the challenge in the browser and try again.');
-        }
-        const turns = await getDoubaoVisibleTurns(page);
-        const assistantCandidate = [...turns]
-            .reverse()
-            .find((turn) => turn.Role === 'Assistant' && !beforeTurnSet.has(`${turn.Role}::${turn.Text}`));
-        const visibleCandidate = assistantCandidate ? sanitizeCandidate(assistantCandidate.Text) : '';
-        if (visibleCandidate)
-            return visibleCandidate;
-        const lines = await getDoubaoTranscriptLines(page);
-        const additions = collectDoubaoTranscriptAdditions(beforeLines, lines, promptText, sanitizeCandidate)
-            .split('\n')
-            .filter(Boolean);
-        const shortCandidate = additions.find((line) => line.length <= 120);
-        return shortCandidate || additions[additions.length - 1] || '';
-    };
-    const pollIntervalSeconds = 2;
-    const maxPolls = Math.max(1, Math.ceil(timeoutSeconds / pollIntervalSeconds));
-    let lastCandidate = '';
-    let stableCount = 0;
-    for (let index = 0; index < maxPolls; index += 1) {
-        await page.wait(index === 0 ? 1.5 : pollIntervalSeconds);
-        const candidate = await getCandidate();
-        if (!candidate)
-            continue;
-        if (candidate === lastCandidate) {
-            stableCount += 1;
-        }
-        else {
-            lastCandidate = candidate;
-            stableCount = 1;
-        }
-        if (stableCount >= 2 || index === maxPolls - 1) {
-            return candidate;
-        }
-    }
-    return lastCandidate;
-}
-export function isLikelyDoubaoUiNoise(value) {
-    const text = value.replace(/\s+/g, '');
-    if (!text)
-        return false;
-    const exactNoise = new Set([
-        '快速视频生成深入研究图像生成帮我写作音乐生成更多',
-    ]);
-    return exactNoise.has(text);
-}
-function isAlwaysTranscriptUiNoise(value) {
-    const text = value.replace(/\s+/g, '');
-    if (!text)
-        return false;
-    const exactNoise = new Set([
-        'AI创作云盘更多历史对话',
-    ]);
-    return exactNoise.has(text);
-}
-function isLikelyTranscriptUiNoise(rawValue, sanitizedValue, promptText) {
-    const normalizeWhitespace = (value) => value.replace(/\s+/g, ' ').trim();
-    const normalizedRaw = normalizeWhitespace(rawValue);
-    const normalizedPrompt = normalizeWhitespace(promptText);
-    if (!normalizedPrompt || !normalizedRaw.startsWith(normalizedPrompt))
-        return false;
-    const remainder = normalizedRaw.slice(normalizedPrompt.length).trim();
-    if (!remainder)
-        return true;
-    return isLikelyDoubaoUiNoise(remainder) || isLikelyDoubaoUiNoise(sanitizedValue);
-}
-export function collectDoubaoTranscriptAdditions(beforeLines, currentLines, promptText, sanitize = (value) => value.trim()) {
-    const normalizedBefore = new Set(beforeLines.map((line) => sanitize(line)).filter(Boolean));
-    return currentLines
-        .filter((line) => !beforeLines.includes(line))
-        .map((line) => ({ raw: line, sanitized: sanitize(line) }))
-        .filter(({ raw, sanitized }) => sanitized
-        && sanitized !== promptText
-        && !normalizedBefore.has(sanitized)
-        && !isAlwaysTranscriptUiNoise(sanitized)
-        && !isLikelyTranscriptUiNoise(raw, sanitized, promptText))
-        .map(({ sanitized }) => sanitized)
-        .join('\n');
 }
 function getConversationListScript() {
     return `
@@ -1137,15 +675,12 @@ export async function triggerTranscriptDownload(page) {
     return !btnResult.error;
 }
 export const __test__ = {
-    clickSendButtonScript,
-    composerStateScript,
     detectDoubaoVerificationScript,
     getTurnsScript,
-    getTranscriptLinesScript,
 };
 export async function startNewDoubaoChat(page) {
     await ensureDoubaoChatPage(page);
-    const clickedLabel = await page.evaluate(clickNewChatScript());
+    const clickedLabel = await evaluateOnce(page, clickNewChatScript());
     if (clickedLabel) {
         await page.wait(1.5);
         return clickedLabel;

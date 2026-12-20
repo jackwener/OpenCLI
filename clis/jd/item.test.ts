@@ -314,7 +314,7 @@ describe('jd item image helpers', () => {
     })) as typeof fetch;
 
     try {
-      await expect(__test__.extractDetailImagesFromPage(10)).resolves.toEqual([
+      await expect(__test__.extractDetailImagesFromPage(10, '100328272886')).resolves.toEqual([
         'https://img30.360buyimg.com/sku/jfs/t1/ware-a.jpg',
         'https://img30.360buyimg.com/sku/jfs/t1/ware-b.png',
       ]);

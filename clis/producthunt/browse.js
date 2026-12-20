@@ -1,10 +1,11 @@
 /**
- * Product Hunt category browse — INTERCEPT strategy.
+ * Product Hunt category browse.
  *
  * Navigates to a Product Hunt category page and scrapes the top-rated products.
  * Shows all-time best products for a category (ranked by review score, not daily votes).
  */
 import { cli, Strategy } from '@jackwener/opencli/registry';
+import { requireBoundedInteger } from '../_shared/search-adapter.js';
 import { CliError } from '@jackwener/opencli/errors';
 import { PRODUCTHUNT_CATEGORY_SLUGS } from './utils.js';
 cli({
@@ -13,7 +14,7 @@ cli({
     access: 'read',
     description: 'Best products in a Product Hunt category',
     domain: 'www.producthunt.com',
-    strategy: Strategy.INTERCEPT,
+    strategy: Strategy.UI,
     args: [
         {
             name: 'category',
@@ -26,11 +27,10 @@ cli({
     ],
     columns: ['rank', 'name', 'tagline', 'reviews', 'url'],
     func: async (page, args) => {
-        const count = Math.min(Number(args.limit) || 20, 50);
+        const count = requireBoundedInteger(args.limit, 20, 1, 50, '--limit');
         const slug = String(args.category || '').trim().toLowerCase();
-        await page.installInterceptor('producthunt.com');
         await page.goto(`https://www.producthunt.com/categories/${slug}`);
-        await page.waitForCapture(5);
+        await page.wait({ selector: 'a[href^="/products/"]:not([href*="/reviews"])', timeout: 5 });
         const domItems = await page.evaluate(`
       (() => {
         const seen = new Set();
@@ -77,7 +77,7 @@ cli({
           results.push({
             name,
             tagline: tagline.slice(0, 120),
-            reviews: reviews || '0',
+            reviews: reviews || null,
             url: 'https://www.producthunt.com' + href,
           });
         }
