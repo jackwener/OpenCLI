@@ -2,14 +2,75 @@
  * Tests for plugin management: install, uninstall, list, and lock file support.
  */
 
-import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, afterAll, vi } from 'vitest';
 import * as fs from 'node:fs';
+import fsDefault from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { PLUGINS_DIR } from './discovery.js';
+import { createDirLinkSync } from '../tests/helpers/fs-links.js';
+import { PluginError } from './errors.js';
 import type { LockEntry } from './plugin.js';
-import * as pluginModule from './plugin.js';
+
+const testIsolation = await vi.hoisted(async () => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const previousHome = process.env.HOME;
+  const previousUserProfile = process.env.USERPROFILE;
+  const previousConfigDir = process.env.OPENCLI_CONFIG_DIR;
+  const tempDirectory = os.tmpdir();
+  const isolatedRoot = fs.mkdtempSync(path.join(tempDirectory, 'opencli-plugin-test-'));
+  const fakeHome = path.join(isolatedRoot, 'home');
+  const fakeConfigDir = path.join(isolatedRoot, 'opencli-config');
+
+  fs.mkdirSync(fakeHome, { recursive: true });
+  fs.mkdirSync(fakeConfigDir, { recursive: true });
+  process.env.HOME = fakeHome;
+  process.env.USERPROFILE = fakeHome;
+  process.env.OPENCLI_CONFIG_DIR = fakeConfigDir;
+
+  return {
+    tempDirectory,
+    isolatedRoot,
+    fakeHome,
+    fakeConfigDir,
+    previousHome,
+    previousUserProfile,
+    previousConfigDir,
+  };
+});
+
+afterAll(() => {
+  try {
+    const tempDirectory = path.resolve(testIsolation.tempDirectory);
+    const isolatedRoot = path.resolve(testIsolation.isolatedRoot);
+    const relative = path.relative(tempDirectory, isolatedRoot);
+    const isOwnedChild = relative !== ''
+      && relative !== '..'
+      && !relative.startsWith(`..${path.sep}`)
+      && !path.isAbsolute(relative);
+
+    if (!isOwnedChild) {
+      throw new Error(`Refusing to remove isolation path outside ${tempDirectory}: ${isolatedRoot}`);
+    }
+
+    fs.rmSync(isolatedRoot, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+  } finally {
+    if (testIsolation.previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = testIsolation.previousHome;
+    if (testIsolation.previousUserProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = testIsolation.previousUserProfile;
+    if (testIsolation.previousConfigDir === undefined) delete process.env.OPENCLI_CONFIG_DIR;
+    else process.env.OPENCLI_CONFIG_DIR = testIsolation.previousConfigDir;
+  }
+});
+
+const [{ PLUGINS_DIR }, pluginModule] = await Promise.all([
+  import('./discovery.js'),
+  import('./plugin.js'),
+]);
 
 const { mockExecFileSync, mockExecSync } = vi.hoisted(() => ({
   mockExecFileSync: vi.fn(),
@@ -39,11 +100,49 @@ const {
   _installLocalPlugin,
   _isLocalPluginSource,
   _moveDir,
+  _beginReplaceDir,
   _resolvePluginSource,
   _resolveStoredPluginSource,
   _toStoredPluginSource,
   _toLocalPluginSource,
 } = pluginModule;
+
+function isWithin(root: string, candidate: string): boolean {
+  const relative = path.relative(path.resolve(root), path.resolve(candidate));
+  return relative === ''
+    || (relative !== '..'
+      && !relative.startsWith(`..${path.sep}`)
+      && !path.isAbsolute(relative));
+}
+
+function mockLstatErrorForPath(target: string, code: string) {
+  const originalLstatSync = fsDefault.lstatSync;
+  fsDefault.lstatSync = ((p: fs.PathLike, options?: fs.StatSyncOptions) => {
+    if (path.resolve(String(p)) === path.resolve(target)) {
+      throw Object.assign(new Error(`${code}: mocked lstat failure`), { code, syscall: 'lstat' });
+    }
+    return originalLstatSync(p, options);
+  }) as typeof fsDefault.lstatSync;
+  syncBuiltinESMExports();
+
+  let restored = false;
+  return () => {
+    if (restored) return;
+    restored = true;
+    fsDefault.lstatSync = originalLstatSync;
+    syncBuiltinESMExports();
+  };
+}
+
+const isolatedConfigDir = path.resolve(testIsolation.fakeConfigDir);
+if (path.resolve(os.homedir()) !== path.resolve(testIsolation.fakeHome)) {
+  throw new Error(`os.homedir() escaped test isolation: ${os.homedir()}`);
+}
+if (!isWithin(isolatedConfigDir, PLUGINS_DIR)
+  || !isWithin(isolatedConfigDir, getLockFilePath())
+  || !isWithin(isolatedConfigDir, _getMonoreposDir())) {
+  throw new Error('Plugin paths escaped test isolation');
+}
 
 describe('parseSource', () => {
   it('parses github:user/repo format', () => {
@@ -477,7 +576,7 @@ describe('listPlugins', () => {
     fs.writeFileSync(path.join(localTarget, 'hello.js'), 'cli({ site: "test", name: "hello", access: "read" })');
     try { fs.unlinkSync(linkPath); } catch {}
     try { fs.rmSync(linkPath, { recursive: true, force: true }); } catch {}
-    fs.symlinkSync(localTarget, linkPath, 'dir');
+    createDirLinkSync(localTarget, linkPath);
 
     const lock = _readLockFile();
     lock['__test-list-plugin__'] = {
@@ -500,9 +599,11 @@ describe('listPlugins', () => {
 
 describe('uninstallPlugin', () => {
   const testDir = path.join(PLUGINS_DIR, '__test-uninstall__');
+  let danglingRoot: string | undefined;
 
   afterEach(() => {
     try { fs.rmSync(testDir, { recursive: true }); } catch {}
+    if (danglingRoot) fs.rmSync(danglingRoot, { recursive: true, force: true });
   });
 
   it('removes plugin directory', () => {
@@ -529,6 +630,77 @@ describe('uninstallPlugin', () => {
     expect(_readLockFile()['__test-uninstall__']).toBeUndefined();
   });
 
+  it('removes a dangling link and lock entry without deleting the moved target', () => {
+    const pluginName = '__test-uninstall-dangling__';
+    const linkPath = path.join(PLUGINS_DIR, pluginName);
+    danglingRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-dangling-uninstall-'));
+    const sourceDir = path.join(danglingRoot, 'source');
+    const movedDir = path.join(danglingRoot, 'moved-source');
+    fs.mkdirSync(sourceDir);
+    fs.writeFileSync(path.join(sourceDir, 'sentinel.txt'), 'keep me');
+    fs.mkdirSync(PLUGINS_DIR, { recursive: true });
+    createDirLinkSync(sourceDir, linkPath);
+    fs.renameSync(sourceDir, movedDir);
+
+    const lock = _readLockFile();
+    lock[pluginName] = {
+      source: { kind: 'local', path: sourceDir },
+      commitHash: 'local',
+      installedAt: '2025-01-01T00:00:00.000Z',
+    };
+    _writeLockFile(lock);
+
+    expect(fs.existsSync(linkPath)).toBe(false);
+    expect(fs.lstatSync(linkPath).isSymbolicLink()).toBe(true);
+
+    uninstallPlugin(pluginName);
+
+    expect(() => fs.lstatSync(linkPath)).toThrow();
+    expect(_readLockFile()[pluginName]).toBeUndefined();
+    expect(fs.readFileSync(path.join(movedDir, 'sentinel.txt'), 'utf-8')).toBe('keep me');
+  });
+
+  it('propagates access errors without modifying the link or lock entry', () => {
+    const pluginName = '__test-uninstall-access-error__';
+    const linkPath = path.join(PLUGINS_DIR, pluginName);
+    danglingRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-uninstall-access-error-'));
+    const sourceDir = path.join(danglingRoot, 'source');
+    fs.mkdirSync(sourceDir);
+    fs.mkdirSync(PLUGINS_DIR, { recursive: true });
+    createDirLinkSync(sourceDir, linkPath);
+
+    const lockEntry: LockEntry = {
+      source: { kind: 'local', path: sourceDir },
+      commitHash: 'local',
+      installedAt: '2025-01-01T00:00:00.000Z',
+    };
+    const lock = _readLockFile();
+    lock[pluginName] = lockEntry;
+    _writeLockFile(lock);
+    const restoreLstat = mockLstatErrorForPath(linkPath, 'EACCES');
+
+    try {
+      let error: unknown;
+      try {
+        uninstallPlugin(pluginName);
+      } catch (caught) {
+        error = caught;
+      } finally {
+        restoreLstat();
+      }
+
+      expect((error as NodeJS.ErrnoException).code).toBe('EACCES');
+      expect(fs.lstatSync(linkPath).isSymbolicLink()).toBe(true);
+      expect(_readLockFile()[pluginName]).toEqual(lockEntry);
+    } finally {
+      restoreLstat();
+      try { fs.unlinkSync(linkPath); } catch {}
+      const finalLock = _readLockFile();
+      delete finalLock[pluginName];
+      _writeLockFile(finalLock);
+    }
+  });
+
   it('throws for non-existent plugin', () => {
     expect(() => uninstallPlugin('__nonexistent__')).toThrow('not installed');
   });
@@ -536,6 +708,7 @@ describe('uninstallPlugin', () => {
 
 describe('updatePlugin', () => {
   it('throws for non-existent plugin', () => {
+    expect(() => updatePlugin('__nonexistent__')).toThrow(PluginError);
     expect(() => updatePlugin('__nonexistent__')).toThrow('not installed');
   });
 
@@ -545,7 +718,7 @@ describe('updatePlugin', () => {
 
     fs.mkdirSync(PLUGINS_DIR, { recursive: true });
     fs.writeFileSync(path.join(localTarget, 'hello.js'), 'cli({ site: "test", name: "hello", access: "read" })');
-    fs.symlinkSync(localTarget, linkPath, 'dir');
+    createDirLinkSync(localTarget, linkPath);
 
     const lock = _readLockFile();
     lock['__test-local-update__'] = {
@@ -576,6 +749,93 @@ describe('updatePlugin', () => {
     const finalLock = _readLockFile();
     delete finalLock['__test-local-update__'];
     _writeLockFile(finalLock);
+  });
+
+  it('keeps a dangling local link and metadata when its source is missing', () => {
+    const pluginName = '__test-local-update-missing__';
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-local-update-missing-'));
+    const sourceDir = path.join(root, 'source');
+    const movedDir = path.join(root, 'moved-source');
+    const linkPath = path.join(PLUGINS_DIR, pluginName);
+    const lockEntry: LockEntry = {
+      source: { kind: 'local', path: sourceDir },
+      commitHash: 'local',
+      installedAt: '2025-01-01T00:00:00.000Z',
+      updatedAt: '2025-02-01T00:00:00.000Z',
+    };
+
+    fs.mkdirSync(sourceDir);
+    fs.writeFileSync(path.join(sourceDir, 'sentinel.txt'), 'keep me');
+    fs.mkdirSync(PLUGINS_DIR, { recursive: true });
+    createDirLinkSync(sourceDir, linkPath);
+    const lock = _readLockFile();
+    lock[pluginName] = lockEntry;
+    _writeLockFile(lock);
+    fs.renameSync(sourceDir, movedDir);
+
+    try {
+      let error: unknown;
+      try {
+        updatePlugin(pluginName);
+      } catch (caught) {
+        error = caught;
+      }
+
+      expect(error).toBeInstanceOf(PluginError);
+      expect((error as PluginError).message).toContain(sourceDir);
+      expect((error as PluginError).hint).toMatch(new RegExp(`uninstall ${pluginName}.*reinstall`, 'i'));
+      expect(fs.lstatSync(linkPath).isSymbolicLink()).toBe(true);
+      expect(_readLockFile()[pluginName]).toEqual(lockEntry);
+      expect(fs.readFileSync(path.join(movedDir, 'sentinel.txt'), 'utf-8')).toBe('keep me');
+    } finally {
+      try { fs.unlinkSync(linkPath); } catch {}
+      fs.rmSync(root, { recursive: true, force: true });
+      const finalLock = _readLockFile();
+      delete finalLock[pluginName];
+      _writeLockFile(finalLock);
+    }
+  });
+
+  it('propagates update access errors without modifying the link or metadata', () => {
+    const pluginName = '__test-local-update-access-error__';
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-local-update-access-error-'));
+    const sourceDir = path.join(root, 'source');
+    const linkPath = path.join(PLUGINS_DIR, pluginName);
+    const lockEntry: LockEntry = {
+      source: { kind: 'local', path: sourceDir },
+      commitHash: 'local',
+      installedAt: '2025-01-01T00:00:00.000Z',
+    };
+
+    fs.mkdirSync(sourceDir);
+    fs.mkdirSync(PLUGINS_DIR, { recursive: true });
+    createDirLinkSync(sourceDir, linkPath);
+    const lock = _readLockFile();
+    lock[pluginName] = lockEntry;
+    _writeLockFile(lock);
+    const restoreLstat = mockLstatErrorForPath(linkPath, 'EPERM');
+
+    try {
+      let error: unknown;
+      try {
+        updatePlugin(pluginName);
+      } catch (caught) {
+        error = caught;
+      } finally {
+        restoreLstat();
+      }
+
+      expect((error as NodeJS.ErrnoException).code).toBe('EPERM');
+      expect(fs.lstatSync(linkPath).isSymbolicLink()).toBe(true);
+      expect(_readLockFile()[pluginName]).toEqual(lockEntry);
+    } finally {
+      restoreLstat();
+      try { fs.unlinkSync(linkPath); } catch {}
+      fs.rmSync(root, { recursive: true, force: true });
+      const finalLock = _readLockFile();
+      delete finalLock[pluginName];
+      _writeLockFile(finalLock);
+    }
   });
 });
 
@@ -652,6 +912,28 @@ describe('postInstallMonorepoLifecycle', () => {
 
   afterEach(() => {
     fs.rmSync(repoDir, { recursive: true, force: true });
+  });
+
+  it('links the host package at the monorepo root for shared helpers', async () => {
+    const sharedDir = path.join(repoDir, 'packages', 'shared');
+    const sharedFile = path.join(sharedDir, 'errors.js');
+    fs.mkdirSync(sharedDir, { recursive: true });
+    fs.writeFileSync(
+      sharedFile,
+      "import { ArgumentError } from '@jackwener/opencli/errors';\nexport { ArgumentError };\n",
+    );
+
+    _postInstallMonorepoLifecycle(repoDir, [subDir]);
+
+    const hostLink = path.join(repoDir, 'node_modules', '@jackwener', 'opencli');
+    expect(fs.realpathSync(hostLink)).toBe(_resolveHostOpencliRoot());
+    const shared = await import(pathToFileURL(sharedFile).href);
+    expect(shared.ArgumentError.name).toBe('ArgumentError');
+  });
+
+  it('rejects an unusable shared host link before publishing the monorepo', () => {
+    fs.writeFileSync(path.join(repoDir, 'node_modules'), 'not a directory');
+    expect(() => _postInstallMonorepoLifecycle(repoDir, [subDir])).toThrow('Failed to link the host');
   });
 
   it('installs dependencies at the monorepo root and skips sub-plugins without own dependencies', () => {
@@ -821,7 +1103,7 @@ describe('isSymlinkSync', () => {
     const target = path.join(tmpDir, 'target');
     const link = path.join(tmpDir, 'link');
     fs.mkdirSync(target);
-    fs.symlinkSync(target, link, 'dir');
+    createDirLinkSync(target, link);
     expect(_isSymlinkSync(link)).toBe(true);
   });
 
@@ -845,7 +1127,7 @@ describe('monorepo uninstall with symlink', () => {
     fs.writeFileSync(path.join(subDir, 'cmd.js'), 'cli({ site: "test", name: "cmd", access: "read" })');
 
     fs.mkdirSync(PLUGINS_DIR, { recursive: true });
-    fs.symlinkSync(subDir, pluginDir, 'dir');
+    createDirLinkSync(subDir, pluginDir);
 
     const lock = _readLockFile();
     lock['__test-mono-sub__'] = {
@@ -915,7 +1197,7 @@ describe('listPlugins with monorepo metadata', () => {
 
     fs.mkdirSync(PLUGINS_DIR, { recursive: true });
     try { fs.unlinkSync(testLink); } catch {}
-    fs.symlinkSync(testSymlinkTarget, testLink, 'dir');
+    createDirLinkSync(testSymlinkTarget, testLink);
 
     const lock = _readLockFile();
     lock['__test-mono-list__'] = {
@@ -967,6 +1249,13 @@ describe('installLocalPlugin', () => {
     _writeLockFile(lock);
   });
 
+  it('does not publish a local plugin when host setup fails', () => {
+    fs.writeFileSync(path.join(tmpDir, 'node_modules'), 'busy');
+    expect(() => _installLocalPlugin(tmpDir, pluginName)).toThrow('Failed to link the host');
+    expect(fs.existsSync(path.join(PLUGINS_DIR, pluginName))).toBe(false);
+    expect(_readLockFile()[pluginName]).toBeUndefined();
+  });
+
   it('creates a symlink to the local directory', () => {
     const result = _installLocalPlugin(tmpDir, pluginName);
     expect(result).toBe(pluginName);
@@ -992,6 +1281,27 @@ describe('installLocalPlugin', () => {
 
   it('throws for non-existent path', () => {
     expect(() => _installLocalPlugin('/does/not/exist', 'x')).toThrow('does not exist');
+  });
+
+  it('reports an existing dangling entry instead of attempting to replace it', () => {
+    const linkPath = path.join(PLUGINS_DIR, pluginName);
+    const danglingTarget = path.join(tmpDir, 'dangling-target');
+    fs.mkdirSync(danglingTarget);
+    fs.mkdirSync(PLUGINS_DIR, { recursive: true });
+    createDirLinkSync(danglingTarget, linkPath);
+    fs.rmSync(danglingTarget, { recursive: true, force: true });
+
+    let error: unknown;
+    try {
+      _installLocalPlugin(tmpDir, pluginName);
+    } catch (caught) {
+      error = caught;
+    }
+
+    expect(error).toBeInstanceOf(PluginError);
+    expect((error as PluginError).message).toContain('already installed');
+    expect((error as PluginError).hint).toContain('opencli plugin uninstall');
+    expect(fs.lstatSync(linkPath).isSymbolicLink()).toBe(true);
   });
 });
 
@@ -1276,7 +1586,7 @@ describe('updatePlugin transactional staging', () => {
     fs.mkdirSync(subDir, { recursive: true });
     fs.writeFileSync(path.join(subDir, 'old.js'), 'cli({ site: "old", name: "old", access: "read" })');
     fs.mkdirSync(PLUGINS_DIR, { recursive: true });
-    fs.symlinkSync(subDir, monorepoLink, 'dir');
+    createDirLinkSync(subDir, monorepoLink);
 
     const lock = _readLockFile();
     lock[monorepoPluginName] = {
@@ -1329,7 +1639,7 @@ describe('updatePlugin transactional staging', () => {
     fs.mkdirSync(oldSubDir, { recursive: true });
     fs.writeFileSync(path.join(oldSubDir, 'old.js'), 'cli({ site: "old", name: "old", access: "read" })');
     fs.mkdirSync(PLUGINS_DIR, { recursive: true });
-    fs.symlinkSync(oldSubDir, monorepoLink, 'dir');
+    createDirLinkSync(oldSubDir, monorepoLink);
 
     const lock = _readLockFile();
     lock[monorepoPluginName] = {
@@ -1373,12 +1683,72 @@ describe('updatePlugin transactional staging', () => {
     });
   });
 
+  it('repairs a dangling monorepo link through the staged update flow', () => {
+    const oldSubDir = path.join(monorepoRepoDir, 'packages', 'old-alpha');
+    const movedRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-dangling-mono-update-'));
+    const movedSubDir = path.join(movedRoot, 'old-alpha');
+    fs.mkdirSync(oldSubDir, { recursive: true });
+    fs.writeFileSync(path.join(oldSubDir, 'sentinel.txt'), 'keep me');
+    fs.mkdirSync(PLUGINS_DIR, { recursive: true });
+    createDirLinkSync(oldSubDir, monorepoLink);
+    fs.renameSync(oldSubDir, movedSubDir);
+
+    const lock = _readLockFile();
+    lock[monorepoPluginName] = {
+      source: {
+        kind: 'monorepo',
+        url: 'https://github.com/user/opencli-plugins-__test-transactional-mono-update__.git',
+        repoName: monorepoName,
+        subPath: 'packages/old-alpha',
+      },
+      commitHash: 'oldmonooldmonooldmonooldmonooldmonoold',
+      installedAt: '2025-01-01T00:00:00.000Z',
+    };
+    _writeLockFile(lock);
+
+    mockExecFileSync.mockImplementation((cmd, args) => {
+      if (cmd === 'git' && Array.isArray(args) && args[0] === 'clone') {
+        const cloneDir = String(args[4]);
+        const movedDir = path.join(cloneDir, 'packages', 'moved-alpha');
+        fs.mkdirSync(movedDir, { recursive: true });
+        fs.writeFileSync(path.join(cloneDir, 'opencli-plugin.json'), JSON.stringify({
+          plugins: {
+            [monorepoPluginName]: { path: 'packages/moved-alpha' },
+          },
+        }));
+        fs.writeFileSync(path.join(movedDir, 'hello.js'), 'cli({ site: "test", name: "hello", access: "read" })');
+        return '';
+      }
+      if (cmd === 'git' && Array.isArray(args) && args[0] === 'rev-parse' && args[1] === 'HEAD') {
+        return '1234567890abcdef1234567890abcdef12345678\n';
+      }
+      return '';
+    });
+
+    try {
+      expect(fs.existsSync(monorepoLink)).toBe(false);
+      expect(fs.lstatSync(monorepoLink).isSymbolicLink()).toBe(true);
+
+      updatePlugin(monorepoPluginName);
+
+      const expectedTarget = path.join(monorepoRepoDir, 'packages', 'moved-alpha');
+      expect(fs.realpathSync(monorepoLink)).toBe(fs.realpathSync(expectedTarget));
+      expect(_readLockFile()[monorepoPluginName]?.source).toMatchObject({
+        kind: 'monorepo',
+        subPath: 'packages/moved-alpha',
+      });
+      expect(fs.readFileSync(path.join(movedSubDir, 'sentinel.txt'), 'utf-8')).toBe('keep me');
+    } finally {
+      fs.rmSync(movedRoot, { recursive: true, force: true });
+    }
+  });
+
   it('rejects monorepo updates whose manifest path escapes the repo root', () => {
     const oldSubDir = path.join(monorepoRepoDir, 'packages', 'old-alpha');
     fs.mkdirSync(oldSubDir, { recursive: true });
     fs.writeFileSync(path.join(oldSubDir, 'old.js'), 'cli({ site: "old", name: "old", access: "read" })');
     fs.mkdirSync(PLUGINS_DIR, { recursive: true });
-    fs.symlinkSync(oldSubDir, monorepoLink, 'dir');
+    createDirLinkSync(oldSubDir, monorepoLink);
 
     const lock = _readLockFile();
     lock[monorepoPluginName] = {
@@ -1465,5 +1835,126 @@ describe('updatePlugin transactional staging', () => {
       kind: 'monorepo',
       subPath: 'packages/old-alpha',
     });
+  });
+});
+
+describe('Windows transient rename retry (#2940)', () => {
+  const errno = (code: string, message: string): NodeJS.ErrnoException => {
+    const err = new Error(message) as NodeJS.ErrnoException;
+    err.code = code;
+    return err;
+  };
+
+  it.each(['EPERM', 'EBUSY', 'EACCES'] as const)(
+    'retries transient Windows %s errors with bounded backoff and succeeds once unlocked',
+    (code) => {
+      let calls = 0;
+      const sleeps: number[] = [];
+      const renameSync = vi.fn(() => {
+        calls += 1;
+        if (calls <= 2) throw errno(code, `${code}: transient lock`);
+      });
+
+      _moveDir('a', 'b', { ...fs, renameSync }, {
+        platform: 'win32',
+        sleepMs: (ms) => sleeps.push(ms),
+      });
+
+      expect(renameSync).toHaveBeenCalledTimes(3);
+      expect(sleeps).toEqual([50, 100]);
+    },
+  );
+
+  it('rethrows after exhausting the bounded retry schedule on Windows', () => {
+    const sleeps: number[] = [];
+    const renameSync = vi.fn(() => {
+      throw errno('EPERM', 'still locked');
+    });
+
+    expect(() => _moveDir('a', 'b', { ...fs, renameSync }, {
+      platform: 'win32',
+      sleepMs: (ms) => sleeps.push(ms),
+    })).toThrow('still locked');
+
+    expect(renameSync).toHaveBeenCalledTimes(4);
+    expect(sleeps).toEqual([50, 100, 200]);
+  });
+
+  it('never retries EPERM on POSIX platforms', () => {
+    const sleeps: number[] = [];
+    const renameSync = vi.fn(() => {
+      throw errno('EPERM', 'posix permission denied');
+    });
+
+    expect(() => _moveDir('a', 'b', { ...fs, renameSync }, {
+      platform: 'linux',
+      sleepMs: (ms) => sleeps.push(ms),
+    })).toThrow('posix permission denied');
+
+    expect(renameSync).toHaveBeenCalledTimes(1);
+    expect(sleeps).toEqual([]);
+  });
+
+  it('falls straight through to EXDEV copy+remove in moveDir without sleeping on Windows', () => {
+    const sleeps: number[] = [];
+    const renameSync = vi.fn(() => {
+      throw errno('EXDEV', 'cross-device link');
+    });
+    const cpSync = vi.fn();
+    const rmSync = vi.fn();
+
+    _moveDir('/tmp/src', '/home/dest', { renameSync, cpSync, rmSync }, {
+      platform: 'win32',
+      sleepMs: (ms) => sleeps.push(ms),
+    });
+
+    expect(renameSync).toHaveBeenCalledTimes(1);
+    expect(cpSync).toHaveBeenCalledWith('/tmp/src', '/home/dest', { recursive: true });
+    expect(rmSync).toHaveBeenCalledWith('/tmp/src', { recursive: true, force: true });
+    expect(sleeps).toEqual([]);
+  });
+
+  it('recovers transactional beginReplaceDir swaps and rollbacks from transient Windows EPERM', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-replace-retry-'));
+    try {
+      const staging = path.join(root, 'staging');
+      const dest = path.join(root, 'dest');
+      fs.mkdirSync(staging, { recursive: true });
+      fs.mkdirSync(dest, { recursive: true });
+      fs.writeFileSync(path.join(staging, 'v.txt'), 'new');
+      fs.writeFileSync(path.join(dest, 'v.txt'), 'old');
+
+      let failBackupOnce = true;
+      let failRestoreOnce = true;
+      const sleeps: number[] = [];
+      const wrappedFs = {
+        ...fs,
+        renameSync: (from: fs.PathLike, to: fs.PathLike) => {
+          const fromStr = String(from);
+          const toStr = String(to);
+          if (failBackupOnce && fromStr === dest && toStr.includes('.bak-')) {
+            failBackupOnce = false;
+            throw errno('EPERM', 'antivirus handle lock on dest');
+          }
+          if (failRestoreOnce && fromStr.includes('.bak-') && toStr === dest) {
+            failRestoreOnce = false;
+            throw errno('EBUSY', 'transient handle lock on rollback');
+          }
+          fs.renameSync(from, to);
+        },
+      };
+
+      const handle = _beginReplaceDir(staging, dest, wrappedFs, {
+        platform: 'win32',
+        sleepMs: (ms) => sleeps.push(ms),
+      });
+      expect(fs.readFileSync(path.join(dest, 'v.txt'), 'utf-8')).toBe('new');
+
+      handle.rollback();
+      expect(fs.readFileSync(path.join(dest, 'v.txt'), 'utf-8')).toBe('old');
+      expect(sleeps).toEqual([50, 50]);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
   });
 });

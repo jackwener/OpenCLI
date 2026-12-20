@@ -173,6 +173,11 @@ describe('ChatGPT file upload scope',()=>{
     await expect(uploadChatGPTFiles(f.page, [f.file])).resolves.toMatchObject({ ok: false });
     expect(f.page.setFileInput).not.toHaveBeenCalled();
   });
+  it('refuses to start a transfer on a different conversation route', async () => {
+    const f = fixture();
+    await expect(uploadChatGPTFiles(f.page, [f.file], '/c/other-chat')).resolves.toMatchObject({ ok: false });
+    expect(f.page.setFileInput).not.toHaveBeenCalled();
+  });
   it('rejects multiple files when the input accepts only one', async () => {
     const f = fixture();
     f.scope.querySelector('input').multiple = false;
@@ -198,9 +203,19 @@ describe('ChatGPT file upload scope',()=>{
   });
   it('fallback input and submission use the same visible composer despite hidden and unrelated candidates',async()=>{
     const f=fixture('<form id="unrelated"><button data-testid="send-button">Wrong</button></form><div contenteditable="true" role="textbox" style="display:none">Hidden</div>');
-    f.document.execCommand=vi.fn(()=>true);
-    const correct=vi.fn();const wrong=vi.fn();f.scope.querySelector('button').onclick=correct;f.document.querySelector('#unrelated button').onclick=wrong;
-    await expect(sendChatGPTMessage(f.page,'Synthetic prompt')).resolves.toBe(true);
+    f.document.execCommand=vi.fn((_command, _ui, text) => { f.document.activeElement.textContent = text; return true; });
+    const correct = vi.fn(event => {
+      event.preventDefault();
+      const turn = f.document.createElement('div');
+      turn.setAttribute('data-message-author-role', 'user');
+      turn.textContent = 'Synthetic prompt';
+      turn.getBoundingClientRect = () => ({ width: 120, height: 36 });
+      f.document.body.append(turn);
+    });
+    const wrong = vi.fn();
+    f.scope.querySelector('button').onclick = correct;
+    f.document.querySelector('#unrelated button').onclick = wrong;
+    await expect(sendChatGPTMessage(f.page, 'Synthetic prompt')).resolves.toMatchObject({ conversationId: 'test-conversation' });
     expect(f.document.activeElement).toBe(f.scope.querySelector('[contenteditable]'));
     expect(correct).toHaveBeenCalledTimes(1);expect(wrong).not.toHaveBeenCalled();
   });

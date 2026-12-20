@@ -1,15 +1,15 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { CommandExecutionError } from '@jackwener/opencli/errors';
+import { getRegistry } from '@jackwener/opencli/registry';
 import './salesnav-inbox.js';
 
-const {
+import {
   THREAD_DECORATION,
   encodeRestliDecoration,
-  parseLimit,
   parseSalesnavThreads,
   salesnavThreadUrl,
   threadListUrl,
-} = await import('./salesnav-inbox.js').then((m) => m.__test__);
+} from './salesnav-messaging.js';
 
 describe('linkedin salesnav-inbox command', () => {
   it('percent-encodes Rest.li decoration parentheses for Sales Navigator messaging', () => {
@@ -29,12 +29,10 @@ describe('linkedin salesnav-inbox command', () => {
     expect(url).toContain(encodeRestliDecoration(THREAD_DECORATION));
   });
 
-  it('validates limits without silent clamping', () => {
-    expect(parseLimit(undefined)).toBe(40);
-    expect(parseLimit(12)).toBe(12);
-    expect(() => parseLimit(0)).toThrow();
-    expect(() => parseLimit(501)).toThrow();
-    expect(() => parseLimit('abc')).toThrow();
+  it('rejects invalid limits before navigating', async () => {
+    const cmd = getRegistry().get('linkedin/salesnav-inbox');
+    await expect(cmd.func({}, { limit: 501 })).rejects.toThrow(/--limit/);
+    await expect(cmd.func({}, { 'max-pages': 0 })).rejects.toThrow(/--max-pages/);
   });
 
   it('parses Sales Navigator thread rows with other participant and unread state', () => {
@@ -110,4 +108,17 @@ describe('linkedin salesnav-inbox command', () => {
     expect(() => parseSalesnavThreads({})).toThrow(CommandExecutionError);
     expect(() => parseSalesnavThreads({ elements: [{}] })).toThrow(CommandExecutionError);
   });
+});
+
+it('applies the unread filter before the output limit across pages', async () => {
+  const page = {
+    goto: vi.fn(), wait: vi.fn(),
+    getCookies: vi.fn().mockResolvedValue([{ name: 'JSESSIONID', value: 'fixture' }]),
+    evaluate: vi.fn()
+      .mockResolvedValueOnce({ json: { elements: [{ id: '2-read', nextPageStartsAt: 1000 }] } })
+      .mockResolvedValueOnce({ json: { elements: [{ id: '2-unread', unreadMessageCount: 1 }] } }),
+  };
+  const cmd = getRegistry().get('linkedin/salesnav-inbox');
+  await expect(cmd.func(page, { limit: 1, 'unread-only': true })).resolves.toMatchObject([{ rank: 1, thread_id: '2-unread' }]);
+  expect(page.evaluate).toHaveBeenCalledTimes(2);
 });

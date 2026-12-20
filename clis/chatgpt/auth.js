@@ -28,19 +28,28 @@ async function probeChatgptIdentity(page) {
   return { user_id: result.user_id, name: result.name };
 }
 
+function isChatgptOrigin(origin) {
+  return origin === 'https://chatgpt.com' || origin === 'https://www.chatgpt.com';
+}
+
 registerSiteAuthCommands({
   site: 'chatgpt',
   domain: 'chatgpt.com',
   loginUrl: 'https://auth.openai.com/log-in',
   columns: ['user_id', 'name'],
   verify: async (page) => {
+    // Fast path: an already-open https://chatgpt.com (or www) page answers the
+    // session probe without another navigation. Anything else keeps navigate+wait.
+    let origin = '';
+    try { origin = await page.evaluate('location.origin'); } catch { /* navigate below */ }
+    if (isChatgptOrigin(origin)) return probeChatgptIdentity(page);
     await page.goto('https://chatgpt.com/');
     await page.wait(2);
     return probeChatgptIdentity(page);
   },
   poll: async (page) => {
-    const host = await page.evaluate('location.hostname');
-    if (host !== 'chatgpt.com') throw new AuthRequiredError('chatgpt.com', 'Waiting for ChatGPT sign-in to return');
+    const origin = await page.evaluate('location.origin');
+    if (!isChatgptOrigin(origin)) throw new AuthRequiredError('chatgpt.com', 'Waiting for ChatGPT sign-in to return');
     return probeChatgptIdentity(page);
   },
 });

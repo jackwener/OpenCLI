@@ -4,7 +4,7 @@
 import https from 'node:https';
 import { ArgumentError, AuthRequiredError, CommandExecutionError, EmptyResultError } from '@jackwener/opencli/errors';
 
-const EXACT_BVID_RE = /^BV[0-9A-Za-z]{10}$/;
+export const isBvid = value => typeof value === 'string' && /^BV[0-9A-Za-z]{10}$/.test(value);
 const VIDEO_HOSTS = new Set(['bilibili.com', 'www.bilibili.com', 'm.bilibili.com']);
 
 /**
@@ -14,7 +14,7 @@ const VIDEO_HOSTS = new Set(['bilibili.com', 'www.bilibili.com', 'm.bilibili.com
  */
 export function parseBvidOrVideoUrl(value) {
     const raw = String(value ?? '').trim();
-    if (EXACT_BVID_RE.test(raw)) return raw;
+    if (isBvid(raw)) return raw;
 
     let parsed;
     try {
@@ -97,7 +97,7 @@ export function parsePageArg(value) {
     return n;
 }
 
-function readApiPositiveInteger(value, label) {
+export function readApiPositiveInteger(value, label) {
     if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 1) {
         return value;
     }
@@ -156,25 +156,30 @@ export function stripHtml(s) {
  * 调用方按 0 = 未知处理，比抛错更贴合列表语义。
  */
 export function parseDurationText(value) {
-    if (typeof value === 'number' && Number.isFinite(value)) return Math.max(0, Math.trunc(value));
+    if (typeof value === 'number') return Number.isSafeInteger(Math.trunc(value)) && value >= 0 ? Math.trunc(value) : 0;
     const text = String(value ?? '').trim();
-    if (!/^\d{1,3}(:\d{1,2}){1,2}$/.test(text)) return 0;
+    // 第一段不限位数：search 对合集类视频给的是总分钟数，"2398:14" 这种四位很常见。
+    if (!/^\d+(:\d{1,2}){1,2}$/.test(text)) return 0;
     const parts = text.split(':').map(Number);
-    return parts.reduce((total, part) => total * 60 + part, 0);
+    if (parts.slice(1).some(part => part >= 60)) return 0;
+    const seconds = parts.reduce((total, part) => total * 60 + part, 0);
+    return Number.isSafeInteger(seconds) ? seconds : 0;
 }
 
 /**
  * 列表类接口的播放 / 弹幕数有两种形态：数字（search / user-videos）和展示文本
- * （动态流的 "1.2万" / "3.4亿"）。统一转成数字，无法解析返回 0。
+ * （动态流的 "1.2万" / "3.4亿"）。原有调用方默认缺失值为 0，搜索列用 null 区分缺失。
  * 注意万 / 亿 是 B 站自己截断过的，1.2万 只能还原成 12000，不是精确值。
  */
-export function parseCountText(value) {
-    if (typeof value === 'number' && Number.isFinite(value)) return Math.max(0, Math.trunc(value));
+export function parseCountText(value, missing = 0) {
+    if (typeof value === 'number') return Number.isSafeInteger(value) && value >= 0 ? value : missing;
+    if (typeof value !== 'string') return missing;
     const text = String(value ?? '').trim().replace(/,/g, '');
     const match = text.match(/^(\d+(?:\.\d+)?)\s*([万亿])?$/);
-    if (!match) return 0;
+    if (!match) return missing;
     const scale = match[2] === '亿' ? 1e8 : match[2] === '万' ? 1e4 : 1;
-    return Math.round(Number(match[1]) * scale);
+    const count = Math.round(Number(match[1]) * scale);
+    return Number.isSafeInteger(count) ? count : missing;
 }
 
 /**
@@ -337,4 +342,12 @@ export async function resolveUid(page, input) {
         return mid;
     }
     throw new EmptyResultError(`bilibili user search: ${input}`, 'User may not exist or username may have changed.');
+}
+
+export async function getWatchLaterVideos(page) {
+    const payload = await apiGet(page, '/x/v2/history/toview');
+    const data = requireOkPayload(payload, 'watch later');
+    if (Array.isArray(data?.list)) return data.list;
+    if (data?.count === 0 && data.list == null) return [];
+    throw new CommandExecutionError('Bilibili watch later API returned a malformed video list');
 }

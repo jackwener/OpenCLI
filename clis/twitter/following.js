@@ -189,10 +189,11 @@ cli({
 
         const allUsers = [];
         const seen = new Set();
+        const seenCursors = new Set();
         let cursor = null;
         let lastRawResponse = null;
 
-        // Runaway guard only; --limit and cursor exhaustion control normal pagination.
+        // Runaway guard only; --limit, empty pages, and cursor exhaustion control normal pagination.
         for (let i = 0; i < MAX_PAGINATION_PAGES && allUsers.length < limit; i++) {
             const fetchCount = Math.min(50, limit - allUsers.length + 10);
             const apiUrl = buildFollowingUrl(followingQueryId, userId, fetchCount, cursor);
@@ -206,6 +207,7 @@ cli({
                 throw new CommandExecutionError(describeTwitterApiError('Following', data.error));
             }
             lastRawResponse = data;
+            const beforeCount = allUsers.length;
             const { users, nextCursor } = parseFollowing(data);
             for (const u of users) {
                 if (!seen.has(u.screen_name)) {
@@ -213,8 +215,9 @@ cli({
                     allUsers.push(u);
                 }
             }
-            if (!nextCursor || nextCursor === cursor)
+            if (allUsers.length === beforeCount || !nextCursor || nextCursor === cursor || seenCursors.has(nextCursor))
                 break;
+            seenCursors.add(nextCursor);
             cursor = nextCursor;
         }
 
