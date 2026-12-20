@@ -20,9 +20,27 @@
   </tr>
   <tr>
     <td width="252" valign="middle">
+      <a href="https://everyinfra.com/app?ref=opencli&amp;sub=opencli"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/everyinfra-logo-dark.png"><source media="(prefers-color-scheme: light)" srcset="assets/everyinfra-logo-light.png"><img src="assets/everyinfra-logo-light.png" width="240" height="80" alt="EveryInfra"></picture></a>
+    </td>
+    <td valign="middle"><b>赞助商 <a href="https://everyinfra.com/app?ref=opencli&amp;sub=opencli">EveryInfra 万有引擎</a>（Sponsor）</b> — 提供小红书、X/Twitter、TikTok、YouTube、B 站、Reddit 等 126 个平台的数据 API 与托管 MCP 服务，按量计费，每千次调用 0.56 美元起。</td>
+  </tr>
+  <tr>
+    <td width="252" valign="middle">
       <a href="https://www.thordata.com/products/serp-api?op=rhea&amp;from=CLI"><img src="assets/thordata.svg" width="240" height="80" alt="Thordata"></a>
     </td>
     <td valign="middle"><b>赞助商 <a href="https://www.thordata.com/products/serp-api?op=rhea&amp;from=CLI">Thordata</a>（Sponsor）</b> — Give your AI agents live Google and Bing results with Thordata’s SERP API.</td>
+  </tr>
+  <tr>
+    <td width="252" valign="middle" align="center">
+      <a href="https://ipcrazy.com/zh?utm_source=opencli&amp;utm_medium=sponsor&amp;ref=opencli"><img src="assets/ipcrazy.png" width="80" height="80" alt="IPCrazy"></a>
+    </td>
+    <td valign="middle"><b>赞助商 <a href="https://ipcrazy.com/zh?utm_source=opencli&amp;utm_medium=sponsor&amp;ref=opencli">IPCrazy</a></b> — 覆盖 229 个国家/地区的纯净住宅与静态 ISP 代理（HTTP/SOCKS5），原生支持 @ipcrazy/mcp-server 接入 AI Agent 与浏览器自动化——$1.69/GB 起，$1 起充。</td>
+  </tr>
+  <tr>
+    <td width="252" valign="middle" align="center">
+      <a href="https://crazyrouter.com/zh?utm_source=opencli&amp;utm_medium=sponsor&amp;ref=opencli"><img src="assets/crazyrouter.png" width="80" height="80" alt="CrazyRouter"></a>
+    </td>
+    <td valign="middle"><b>赞助商 <a href="https://crazyrouter.com/zh?utm_source=opencli&amp;utm_medium=sponsor&amp;ref=opencli">CrazyRouter</a></b> — 专为 Claude Code、Cursor 与 AI Agent 打造的一站式大模型 API 网关：一个 Key 畅调 Claude、GPT、Gemini、DeepSeek 等 600+ 模型，按量计费、稳定低延迟。</td>
   </tr>
 </table>
 
@@ -361,8 +379,10 @@ Albato、Goofish 和 Taobao 需要从本地 adapter 子目录安装，见[安装
 
 | 插件 | 类型 | 描述 |
 |------|------|------|
+| [opencli-plugin-aistudio](https://github.com/a179-sanae/opencli-plugin-aistudio) | JS | Google AI Studio 文本/多模态问答、Nano Banana 3 生图、TTS 语音、Omni/Veo 视频生成与实时模型发现 |
 | [opencli-plugin-albato](https://github.com/vecyang1/opencli-plugin-albato) | JS | Albato 自动化工作流管理：方案查看、启停控制、失败诊断与重试 |
 | [opencli-plugin-amap](https://github.com/vecyang1/opencli-plugin-amap) | JS | 高德地图收藏地点与路线导出、坐标转换 (GCJ-02/WGS-84) 与 SSR 搜索 |
+| [opencli-plugin-claspo](https://github.com/vecyang1/opencli-plugin-claspo) | JS | Claspo 弹窗与小部件自动化：多步骤外观提取、精准文案修改与线上发布 |
 | [opencli-plugin-github-trending](https://github.com/ByteYue/opencli-plugin-github-trending) | JS | GitHub Trending 仓库 |
 | [opencli-plugin-goofish](https://github.com/vecyang1/opencli-plugin-goofish) | JS | 闲鱼买家订单、收藏夹、私信消息、个人资料、商品搜索与交易履约统计 |
 | [opencli-plugin-hot-digest](https://github.com/ByteYue/opencli-plugin-hot-digest) | JS | 多平台热榜聚合 |
