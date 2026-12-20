@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { ArgumentError } from '@jackwener/opencli/errors';
 import { JSDOM } from 'jsdom';
-import { __test__, getMessageBubbles, isLoggedIn, isOnGrok, normalizeBooleanFlag, parseGrokSessionId, sendMessage, waitForAnswer } from './utils.js';
+import { __test__, getMessageBubbles, isLoggedIn, isOnGrok, normalizeBooleanFlag, parseGrokSessionId, readConversationMenuLabels, sendMessage, waitForAnswer } from './utils.js';
 
 describe('grok parseGrokSessionId', () => {
     const id = '7c4197f2-10a1-4ebb-a84a-fea89f4f1d06';
@@ -309,5 +309,24 @@ describe('grok getMessageBubbles text', () => {
         expect(bubbles.map((bubble) => bubble.text)).toEqual(['hello there', 'hi back']);
         expect(bubbles[1].html).not.toMatch(/Grok|Worked for/);
         expect(bubbles[1].html).toContain('hi back');
+    });
+});
+
+describe('grok readConversationMenuLabels', () => {
+    it('dismisses the opened context menu with page.pressKey("Escape")', async () => {
+        const page = {
+            evaluate: vi.fn().mockResolvedValue({ ok: true, labels: ['Open in new tab', 'Pin', 'Delete'] }),
+            pressKey: vi.fn().mockResolvedValue(undefined),
+        };
+
+        const res = await readConversationMenuLabels(page, '7c4197f2-10a1-4ebb-a84a-fea89f4f1d06');
+
+        expect(page.pressKey).toHaveBeenCalledWith('Escape');
+        expect(res).toEqual({
+            ok: true,
+            reason: '',
+            detail: '',
+            labels: ['Open in new tab', 'Pin', 'Delete'],
+        });
     });
 });

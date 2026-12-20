@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { ArgumentError } from '@jackwener/opencli/errors';
 import { getRegistry } from '@jackwener/opencli/registry';
 import './search.js';
@@ -142,11 +142,12 @@ describe('booking helpers — hasPositiveResultCount', () => {
 });
 
 describe('booking search — typed errors (no silent fallback)', () => {
-    it('respects offset for rank numbering when paginating', async () => {
+    it('respects offset for rank numbering when paginating and waits with WaitOptions object in seconds', async () => {
         const search = getRegistry().get('booking/search');
+        const wait = vi.fn().mockResolvedValue(undefined);
         const pagedPage = {
             goto: async () => {},
-            wait: async () => {},
+            wait,
             evaluate: async () => ({
                 ok: true,
                 blocked: false,
@@ -158,6 +159,7 @@ describe('booking search — typed errors (no silent fallback)', () => {
             }),
         };
         const rows = await search.func(pagedPage, { destination: 'Tokyo', checkin: '2026-06-15', checkout: '2026-06-17', offset: 50 });
+        expect(wait).toHaveBeenCalledWith({ selector: '[data-testid=property-card]', timeout: 20 });
         expect(rows[0].rank).toBe(51);
         expect(rows[1].rank).toBe(52);
     });

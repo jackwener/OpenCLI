@@ -273,4 +273,141 @@ describe('convention audit', () => {
 
     expect(violations.map((violation) => violation.command)).toEqual(['demo/row']);
   });
+
+  it('detects ad-hoc page.evaluate + page.wait/page.sleep polling loops without flagging condition waits', () => {
+    const root = makeProject([
+      { site: 'demo', name: 'poll-for', access: 'read', columns: ['id'], sourceFile: 'demo/poll-for.js' },
+      { site: 'demo', name: 'poll-while', access: 'write', columns: ['id'], sourceFile: 'demo/poll-while.js' },
+      { site: 'demo', name: 'clean-locator', access: 'write', columns: ['id'], sourceFile: 'demo/clean-locator.js' },
+    ], {
+      'demo/poll-for.js': `
+        export async function run(page) {
+          for (let i = 0; i < 20; i++) {
+            const exists = await page.evaluate(() => !!document.querySelector('button._bell'));
+            if (exists) break;
+            await page.wait(0.5);
+          }
+          return [{ id: 1 }];
+        }
+      `,
+      'demo/poll-while.js': `
+        export async function run(page) {
+          const deadline = Date.now() + 5000;
+          while (Date.now() < deadline) {
+            const clicked = await page.evaluate('(() => { const b = document.querySelector(".ok"); if (!b) return false; b.click(); return true; })()');
+            if (clicked) break;
+            await page.sleep(0.25);
+          }
+          return [{ id: 1 }];
+        }
+      `,
+      'demo/clean-locator.js': `
+        export async function run(page) {
+          for (let step = 0; step < 3; step++) {
+            await page.wait({ selector: '.next-step', timeout: 5 });
+            await page.evaluate(() => window.scrollTo(0, 0));
+          }
+          await page.locator('button._bell').click();
+          return [{ id: 1 }];
+        }
+      `,
+    });
+
+    const report = runConventionAudit({ projectRoot: root });
+    const violations = report.categories.find((item) => item.rule === 'adhoc-poll-loop')!.violations;
+
+    expect(violations).toHaveLength(2);
+    expect(violations[0]).toMatchObject({
+      command: 'demo/poll-for',
+      file: 'clis/demo/poll-for.js',
+      line: 3,
+      details: expect.objectContaining({ wait_call: 'page.wait' }),
+    });
+    expect(violations[1]).toMatchObject({
+      command: 'demo/poll-while',
+      file: 'clis/demo/poll-while.js',
+      line: 4,
+      details: expect.objectContaining({ wait_call: 'page.sleep' }),
+    });
+    expect(violations[0].message).toContain('page.locator');
+  });
+
+  it('detects hardcoded single-locale aria-label, placeholder, and title selectors lacking structural or multi-locale fallbacks', () => {
+    const root = makeProject([
+      { site: 'demo', name: 'bad-aria', access: 'write', columns: ['id'], sourceFile: 'demo/bad-aria.js' },
+      { site: 'demo', name: 'bad-placeholder', access: 'write', columns: ['id'], sourceFile: 'demo/bad-placeholder.js' },
+      { site: 'demo', name: 'bad-title', access: 'read', columns: ['id'], sourceFile: 'demo/bad-title.js' },
+      { site: 'demo', name: 'clean-fallbacks', access: 'write', columns: ['id'], sourceFile: 'demo/clean-fallbacks.js' },
+    ], {
+      'demo/bad-aria.js': `
+        export async function run(page) {
+          await page.evaluate(\`(() => {
+            const box = document.querySelector('[aria-label="Write a caption..."]');
+            return box?.textContent || '';
+          })()\`);
+          return [{ id: 1 }];
+        }
+      `,
+      'demo/bad-placeholder.js': `
+        export async function run(page) {
+          await page.getByPlaceholder('Search messages').fill('hello');
+          return [{ id: 1 }];
+        }
+      `,
+      'demo/bad-title.js': `
+        export async function run(page) {
+          await page.click('button[title="Delete conversation"]');
+          return [{ id: 1 }];
+        }
+      `,
+      'demo/clean-fallbacks.js': `
+        export async function run(page) {
+          // Comments mentioning [aria-label="Submit"] must not trigger false positives.
+          const spaceSelectors = 'a[title="访问我的空间"], #um .vwmy h4 a, a.username';
+          const submitCandidates = [
+            'button[data-testid="chat-submit"]',
+            'button[aria-label="Submit"]',
+            'button[aria-label="提交"]',
+          ];
+          await page.evaluate(\`(() => {
+            const a = document.querySelector(\${JSON.stringify(spaceSelectors)});
+            const b = document.querySelector('[data-testid="send"]') || document.querySelector('button[aria-label="Send"]');
+            const c = document.querySelector('button[aria-label="Close"], button[aria-label="关闭"]');
+            return Boolean(a || b || c);
+          })()\`);
+          await page.getByTestId('composer').or(page.getByPlaceholder('Write something')).click();
+          await page.getByLabel(/send|发送/i).click();
+          if (!submitCandidates.length) {
+            throw new Error('Missing button[aria-label="Submit"]');
+          }
+          return [{ id: 1 }];
+        }
+      `,
+    });
+
+    const report = runConventionAudit({ projectRoot: root });
+    const violations = report.categories.find((item) => item.rule === 'single-locale-selector')!.violations;
+
+    expect(violations).toHaveLength(3);
+    expect(violations).toEqual([
+      expect.objectContaining({
+        command: 'demo/bad-aria',
+        file: 'clis/demo/bad-aria.js',
+        line: 4,
+        details: expect.objectContaining({ attribute: 'aria-label', value: 'Write a caption...' }),
+      }),
+      expect.objectContaining({
+        command: 'demo/bad-placeholder',
+        file: 'clis/demo/bad-placeholder.js',
+        line: 3,
+        details: expect.objectContaining({ attribute: 'placeholder', value: 'Search messages' }),
+      }),
+      expect.objectContaining({
+        command: 'demo/bad-title',
+        file: 'clis/demo/bad-title.js',
+        line: 3,
+        details: expect.objectContaining({ attribute: 'title', value: 'Delete conversation' }),
+      }),
+    ]);
+  });
 });
