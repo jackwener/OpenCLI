@@ -19,14 +19,14 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { cli, Strategy } from '@jackwener/opencli/registry';
 import { ArgumentError, AuthRequiredError, CommandExecutionError } from '@jackwener/opencli/errors';
-import { getSelfUid } from './utils.js';
+import { getSelfUid, unwrapEvaluateResult } from './utils.js';
 
 const MAX_IMAGES = 9;
 const UPLOAD_POLL_MS = 1500;
 const UPLOAD_TIMEOUT_MS = 30_000;
 const COMPOSE_POLL_MS = 300;
 const COMPOSE_TIMEOUT_MS = 10_000;
-const COMPOSE_MODAL_WAIT_POLLS = 5;
+const COMPOSE_MODAL_WAIT_POLLS = 10;
 const SUBMIT_POLL_MS = 500;
 const SUBMIT_TIMEOUT_MS = 20_000;
 const SUPPORTED_EXTENSIONS = new Set(['.jpg', '.jpeg', '.png', '.gif', '.webp']);
@@ -49,6 +49,7 @@ const COMPOSER_MARKER_SELECTOR = `[${COMPOSER_MARKER_ATTR}="1"]`;
 const FILE_INPUT_MARKER_ATTR = 'data-opencli-weibo-file-input';
 const FILE_INPUT_MARKER_SELECTOR = `[${FILE_INPUT_MARKER_ATTR}="1"]`;
 const EXISTING_PIC_MARKER_ATTR = 'data-opencli-weibo-existing-pic';
+const EXISTING_UPLOADING_MARKER_ATTR = 'data-opencli-weibo-existing-uploading';
 const UPLOAD_PIC_SELECTOR = 'img[class*="pic"], [class*="imgItem"], [class*="picture"] img';
 const UPLOADING_SELECTOR = '[class*="upload"], [class*="progress"], [class*="_loading_"], [class*="spinner"]';
 
@@ -194,10 +195,10 @@ cli({
         }
 
         // Step 3: Click "发微博" button to open compose modal
-        const clickResult = await page.evaluate(`
+        const clickResult = unwrapEvaluateResult(await page.evaluate(`
             (() => {
                 const visible = el => !!el && el.offsetParent !== null && !el.disabled;
-                for (const attr of ${JSON.stringify([COMPOSER_MARKER_ATTR, FILE_INPUT_MARKER_ATTR, EXISTING_PIC_MARKER_ATTR])}) {
+                for (const attr of ${JSON.stringify([COMPOSER_MARKER_ATTR, FILE_INPUT_MARKER_ATTR, EXISTING_PIC_MARKER_ATTR, EXISTING_UPLOADING_MARKER_ATTR])}) {
                     document.querySelectorAll('[' + attr + ']').forEach(el => el.removeAttribute(attr));
                 }
                 const combinedTextareaSelector = ${JSON.stringify(TEXTAREA_SELECTORS)}.join(', ');
@@ -212,7 +213,7 @@ cli({
                 }
                 return { ok: false, message: 'Could not find 发微博 button' };
             })()
-        `);
+        `));
         if (!clickResult?.ok) {
             throw new CommandExecutionError(clickResult?.message ?? 'Could not open compose editor.');
         }
@@ -223,7 +224,7 @@ cli({
         let expectedMinComposers = 0;
         for (let i = 0; i < Math.ceil(COMPOSE_TIMEOUT_MS / COMPOSE_POLL_MS); i++) {
             const waitForModal = beforeCount > 0 && i < COMPOSE_MODAL_WAIT_POLLS;
-            const result = await page.evaluate(`
+            const result = unwrapEvaluateResult(await page.evaluate(`
                 (() => {
                     ${buildComposerHelpersJs()}
                     const visibleTas = findVisibleTextareas(document);
@@ -239,7 +240,7 @@ cli({
                     }
                     return { found: true, visible: true, rectTop, count: visibleTas.length };
                 })()
-            `);
+            `));
             const modalReady = !waitForModal || typeof result?.count !== 'number' || result.count > beforeCount;
             if (result?.found && result.visible && result.rectTop >= 0 && modalReady) {
                 editorFound = true;
@@ -265,18 +266,22 @@ cli({
             // Locate and mark the file input inside the active compose container so
             // setFileInput's document.querySelector() targets the modal rather than
             // the earlier home-feed strip composer.
-            const fileInputFound = await page.evaluate(`
+            const fileInputFound = unwrapEvaluateResult(await page.evaluate(`
                 (() => {
                     ${buildComposerHelpersJs(composerScopeOpts)}
                     const FILE_INPUT_MARKER_ATTR = ${JSON.stringify(FILE_INPUT_MARKER_ATTR)};
                     const FILE_INPUT_MARKER_SELECTOR = ${JSON.stringify(FILE_INPUT_MARKER_SELECTOR)};
                     const EXISTING_PIC_MARKER_ATTR = ${JSON.stringify(EXISTING_PIC_MARKER_ATTR)};
+                    const EXISTING_UPLOADING_MARKER_ATTR = ${JSON.stringify(EXISTING_UPLOADING_MARKER_ATTR)};
                     const UPLOAD_PIC_SELECTOR = ${JSON.stringify(UPLOAD_PIC_SELECTOR)};
+                    const UPLOADING_SELECTOR = ${JSON.stringify(UPLOADING_SELECTOR)};
 
                     document.querySelectorAll(FILE_INPUT_MARKER_SELECTOR)
                         .forEach(el => el.removeAttribute(FILE_INPUT_MARKER_ATTR));
                     document.querySelectorAll('[' + EXISTING_PIC_MARKER_ATTR + ']')
                         .forEach(el => el.removeAttribute(EXISTING_PIC_MARKER_ATTR));
+                    document.querySelectorAll('[' + EXISTING_UPLOADING_MARKER_ATTR + ']')
+                        .forEach(el => el.removeAttribute(EXISTING_UPLOADING_MARKER_ATTR));
 
                     const { root } = resolveActiveComposer();
                     if (!root) return false;
@@ -289,9 +294,15 @@ cli({
                     // counts newly uploaded thumbnails.
                     root.querySelectorAll(UPLOAD_PIC_SELECTOR)
                         .forEach(el => el.setAttribute(EXISTING_PIC_MARKER_ATTR, '1'));
+                    // Snapshot pre-existing visible upload/progress/spinner elements so
+                    // static toolbar buttons or containers whose class includes "upload"
+                    // do not stall upload readiness polling until timeout.
+                    Array.from(root.querySelectorAll(UPLOADING_SELECTOR))
+                        .filter(isVisible)
+                        .forEach(el => el.setAttribute(EXISTING_UPLOADING_MARKER_ATTR, '1'));
                     return true;
                 })()
-            `);
+            `));
             if (!fileInputFound) {
                 throw new CommandExecutionError('Could not find image file input on Weibo compose page. UI may have changed.');
             }
@@ -302,12 +313,13 @@ cli({
             let uploadResult = null;
             for (let i = 0; i < Math.ceil(UPLOAD_TIMEOUT_MS / UPLOAD_POLL_MS); i++) {
                 await page.wait({ time: UPLOAD_POLL_MS / 1000 });
-                uploadResult = await page.evaluateWithArgs(`
+                uploadResult = unwrapEvaluateResult(await page.evaluateWithArgs(`
                     (() => {
                         ${buildComposerHelpersJs(composerScopeOpts)}
                         const FILE_INPUT_MARKER_ATTR = ${JSON.stringify(FILE_INPUT_MARKER_ATTR)};
                         const FILE_INPUT_MARKER_SELECTOR = ${JSON.stringify(FILE_INPUT_MARKER_SELECTOR)};
                         const EXISTING_PIC_MARKER_ATTR = ${JSON.stringify(EXISTING_PIC_MARKER_ATTR)};
+                        const EXISTING_UPLOADING_MARKER_ATTR = ${JSON.stringify(EXISTING_UPLOADING_MARKER_ATTR)};
                         const UPLOAD_PIC_SELECTOR = ${JSON.stringify(UPLOAD_PIC_SELECTOR)};
                         const UPLOADING_SELECTOR = ${JSON.stringify(UPLOADING_SELECTOR)};
                         document.querySelectorAll(FILE_INPUT_MARKER_SELECTOR)
@@ -316,14 +328,23 @@ cli({
                         const { root } = resolveActiveComposer();
                         if (!root) return null;
                         const uploading = Array.from(root.querySelectorAll(UPLOADING_SELECTOR))
-                            .find(el => el.offsetParent !== null);
+                            .find(el => isVisible(el) && !el.hasAttribute(EXISTING_UPLOADING_MARKER_ATTR));
                         if (uploading) return null;
-                        const pics = Array.from(root.querySelectorAll(UPLOAD_PIC_SELECTOR))
+                        const matchedPics = Array.from(root.querySelectorAll(UPLOAD_PIC_SELECTOR))
                             .filter(el => !el.hasAttribute(EXISTING_PIC_MARKER_ATTR) && !el.closest('[' + EXISTING_PIC_MARKER_ATTR + ']'));
+                        const matchedPicSet = new Set(matchedPics);
+                        const pics = matchedPics.filter(el => {
+                            let parent = el.parentElement;
+                            while (parent && parent !== root) {
+                                if (matchedPicSet.has(parent)) return false;
+                                parent = parent.parentElement;
+                            }
+                            return true;
+                        });
                         if (pics.length >= expectedCount) return { ok: true, count: pics.length };
                         return null;
                     })()
-                `, { expected: absPaths.length });
+                `, { expected: absPaths.length }));
                 if (uploadResult !== null) break;
             }
 
@@ -335,7 +356,7 @@ cli({
         // Step 6: Insert text using native DOM setter (preserves Weibo internal state)
         // IMPORTANT: Using nativeSetter preserves the textarea's reactive/internal state.
         // Direct ta.value= assignment bypasses Weibo's Vue reactivity and causes "undefined" content.
-        const insertResult = await page.evaluateWithArgs(`
+        const insertResult = unwrapEvaluateResult(await page.evaluateWithArgs(`
             (() => {
                 ${buildComposerHelpersJs(composerScopeOpts)}
                 const { textarea: ta } = resolveActiveComposer();
@@ -351,7 +372,7 @@ cli({
                 ta.dispatchEvent(new Event('change', { bubbles: true }));
                 return { ok: true, valueLength: ta.value.length };
             })()
-        `, { textContent: text });
+        `, { textContent: text }));
 
         if (!insertResult?.ok) {
             throw new CommandExecutionError(insertResult?.message ?? 'Could not insert text.');
@@ -360,10 +381,11 @@ cli({
         // Step 7: Click the send button inside the active compose editor
         // Try 发送 first (compose editor's submit), then 发布 (fallback)
         await page.wait({ time: 0.5 });
-        const publishResult = await page.evaluate(`
+        const publishResult = unwrapEvaluateResult(await page.evaluate(`
             (() => {
                 ${buildComposerHelpersJs(composerScopeOpts)}
                 const EXISTING_PIC_MARKER_ATTR = ${JSON.stringify(EXISTING_PIC_MARKER_ATTR)};
+                const EXISTING_UPLOADING_MARKER_ATTR = ${JSON.stringify(EXISTING_UPLOADING_MARKER_ATTR)};
                 const { root } = resolveActiveComposer();
                 if (!root) return { ok: false, message: 'Could not find active compose editor' };
                 const found = findSendButtonIn(root, true);
@@ -372,9 +394,11 @@ cli({
                 root.removeAttribute(COMPOSER_MARKER_ATTR);
                 root.querySelectorAll('[' + EXISTING_PIC_MARKER_ATTR + ']')
                     .forEach(el => el.removeAttribute(EXISTING_PIC_MARKER_ATTR));
+                root.querySelectorAll('[' + EXISTING_UPLOADING_MARKER_ATTR + ']')
+                    .forEach(el => el.removeAttribute(EXISTING_UPLOADING_MARKER_ATTR));
                 return { ok: true, label: found.label };
             })()
-        `);
+        `));
         if (!publishResult?.ok) {
             throw new CommandExecutionError(publishResult?.message ?? 'Could not click publish.');
         }
@@ -387,7 +411,7 @@ cli({
         let finalResult = null;
         for (let i = 0; i < Math.ceil(SUBMIT_TIMEOUT_MS / SUBMIT_POLL_MS); i++) {
             await page.wait({ time: SUBMIT_POLL_MS / 1000 });
-            finalResult = await page.evaluate(`
+            finalResult = unwrapEvaluateResult(await page.evaluate(`
                 (() => {
                     const successMarkers = ['发布成功', '已发布', '发送成功'];
                     const errorMarkers = ['发布失败', '发送失败', '内容违规', '请稍后再试', '频繁'];
@@ -408,7 +432,7 @@ cli({
                     }
                     return null;
                 })()
-            `);
+            `));
             if (finalResult !== null) break;
         }
 

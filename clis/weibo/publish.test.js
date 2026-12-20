@@ -192,6 +192,30 @@ describe('weibo publish command', () => {
     expect(submitScript).not.toContain('Editor closed after publish');
     expect(submitScript).toContain('发布成功');
   });
+  it('unwraps Browser Bridge { session, data } envelopes across evaluate and evaluateWithArgs steps', async () => {
+    const command = getCommand();
+    const env = (data) => ({ session: 'site:weibo:test', data });
+    const page = makePage({
+      evaluateResults: [
+        env('123456'),
+        env({ ok: true, beforeCount: 1 }),
+        env({ found: true, visible: true, rectTop: 100, count: 2 }),
+        env(true),
+        env({ ok: true, label: '发送' }),
+        env(null),
+        env({ ok: true, message: '发布成功' }),
+      ],
+      evaluateWithArgsResults: [
+        env(null),
+        env({ ok: true, count: 1 }),
+        env({ ok: true, valueLength: 14 }),
+      ],
+    });
+
+    const result = await command.func(page, { text: 'enveloped post', images: 'a.png' });
+
+    expect(result).toEqual([{ status: 'success', message: '发布成功', text: 'enveloped post' }]);
+  });
 });
 
 describe('weibo publish DOM composer scoping', () => {
@@ -210,7 +234,7 @@ describe('weibo publish DOM composer scoping', () => {
     el.getBoundingClientRect = () => ({ top: rectTop, left: 10, width: 120, height: 36 });
   }
 
-  function buildComposerHtml(id, { hasFileInput = true, initialText = '' } = {}) {
+  function buildComposerHtml(id, { hasFileInput = true, initialText = '', staticUploadControl = false } = {}) {
     return `
       <div class="_box_vkpry_2" data-test-composer="${id}">
         <div class="_box1_vkpry_6">
@@ -233,6 +257,7 @@ describe('weibo publish DOM composer scoping', () => {
         </div>
         <div class="grayTheme">
           <div class="woo-box-flex">
+            ${staticUploadControl ? '<div class="upload-trigger"><span class="upload-icon">上传图片</span></div>' : ''}
             <div class="woo-picture-main"><img alt="定时微博" src="https://h5.sinaimg.cn/upload/100/1474/2023/08/14/huiyuan.png" class="woo-picture-img"></div>
             <div class="_check_2z30i_81">
               <button class="woo-button-main _btn_2z30i_68" ${initialText ? '' : 'disabled'}>发送</button>
@@ -251,6 +276,10 @@ describe('weibo publish DOM composer scoping', () => {
     uploadDelayWaits = 0,
     uploadAddsPreview = true,
     closeModalAfterUpload = false,
+    nestedImgItemPreview = false,
+    staggerNestedUpload = false,
+    staticUploadControl = false,
+    wrapEnvelopes = false,
   } = {}) {
     const dom = new JSDOM(`
       <div id="app">
@@ -282,6 +311,7 @@ describe('weibo publish DOM composer scoping', () => {
       uploadPollsEvaluated: 0,
       pendingModalMountWaits: -1,
       pendingUploadFinish: null,
+      pendingUploadSteps: [],
     };
 
     function wireComposer(composerEl, rectTop) {
@@ -291,6 +321,9 @@ describe('weibo publish DOM composer scoping', () => {
       const fileInput = composerEl.querySelector('input[type="file"]');
       setVisible(ta, true, rectTop);
       setVisible(btn, true, rectTop + 90);
+      for (const uploadEl of composerEl.querySelectorAll('.upload-trigger, .upload-icon')) {
+        setVisible(uploadEl, true, rectTop + 80);
+      }
       if (fileInput) {
         // Real Weibo hides the picbed container (display: none) until files are selected.
         setVisible(fileInput, false, 0);
@@ -323,7 +356,7 @@ describe('weibo publish DOM composer scoping', () => {
       if (document.querySelector('[data-test-composer="modal"]')) return;
       const modalWrap = document.createElement('div');
       modalWrap.className = 'woo-modal-wrap';
-      modalWrap.innerHTML = `<div class="woo-modal-main"><div class="wbpro-layer"><div>${buildComposerHtml('modal', { hasFileInput: modalHasFileInput })}</div></div></div>`;
+      modalWrap.innerHTML = `<div class="woo-modal-main"><div class="wbpro-layer"><div>${buildComposerHtml('modal', { hasFileInput: modalHasFileInput, staticUploadControl })}</div></div></div>`;
       document.body.appendChild(modalWrap);
       wireComposer(modalWrap.querySelector('[data-test-composer="modal"]'), 432);
     }
@@ -336,6 +369,8 @@ describe('weibo publish DOM composer scoping', () => {
         state.pendingModalMountWaits = modalMountDelayWaits;
       }
     });
+
+    const maybeWrap = (value) => (wrapEnvelopes ? { session: 'site:weibo:test', data: value } : value);
 
     const page = {
       goto: vi.fn().mockResolvedValue(undefined),
@@ -352,8 +387,16 @@ describe('weibo publish DOM composer scoping', () => {
             finish();
           }
         }
+        if (state.pendingUploadSteps.length > 0) {
+          const next = state.pendingUploadSteps[0];
+          next.remainingWaits -= 1;
+          if (next.remainingWaits <= 0) {
+            state.pendingUploadSteps.shift();
+            next.run();
+          }
+        }
       }),
-      evaluate: vi.fn(async (script) => window.eval(wrapForEval(script))),
+      evaluate: vi.fn(async (script) => maybeWrap(window.eval(wrapForEval(script)))),
       evaluateWithArgs: vi.fn(async (script, args) => {
         if (typeof args?.expected === 'number') {
           state.uploadPollsEvaluated += 1;
@@ -365,7 +408,7 @@ describe('weibo publish DOM composer scoping', () => {
         if (closeModalAfterUpload && res?.ok && typeof res.count === 'number') {
           document.querySelector('.woo-modal-wrap')?.remove();
         }
-        return res;
+        return maybeWrap(res);
       }),
       setFileInput: vi.fn(async (files, selector) => {
         // Mirrors extension/src/cdp.ts: document.querySelector(selector).click()
@@ -380,6 +423,35 @@ describe('weibo publish DOM composer scoping', () => {
           return;
         }
 
+        const appendPreview = (file) => {
+          state.uploadsByComposer[id].push(file);
+          const tile = document.createElement('div');
+          if (nestedImgItemPreview) {
+            tile.className = 'imgItem';
+            tile.innerHTML = `<img class="pic" src="blob:${file}">`;
+          } else {
+            tile.className = 'woo-picture-main _pic_1syq3_2';
+            tile.innerHTML = `<img class="woo-picture-img" src="blob:${file}">`;
+          }
+          picbedWrap.appendChild(tile);
+          composerEl.querySelector('button').disabled = false;
+        };
+
+        if (staggerNestedUpload && files.length > 1) {
+          // Render the first nested <div class="imgItem"><img class="pic"></div> immediately
+          // and delay remaining files by 2 polls so double-counting would short-circuit early.
+          appendPreview(files[0]);
+          state.pendingUploadSteps.push({
+            remainingWaits: 2,
+            run: () => {
+              for (const file of files.slice(1)) {
+                appendPreview(file);
+              }
+            },
+          });
+          return;
+        }
+
         const loadingEl = document.createElement('div');
         loadingEl.className = '_loading_1syq3_25';
         loadingEl.innerHTML = '<div class="woo-spinner-main"></div>';
@@ -388,14 +460,9 @@ describe('weibo publish DOM composer scoping', () => {
 
         const finish = () => {
           loadingEl.remove();
-          state.uploadsByComposer[id].push(...files);
           for (const file of files) {
-            const tile = document.createElement('div');
-            tile.className = 'woo-picture-main _pic_1syq3_2';
-            tile.innerHTML = `<img class="woo-picture-img" src="blob:${file}">`;
-            picbedWrap.appendChild(tile);
+            appendPreview(file);
           }
-          composerEl.querySelector('button').disabled = false;
         };
 
         if (uploadDelayWaits <= 0) {
@@ -531,6 +598,67 @@ describe('weibo publish DOM composer scoping', () => {
       composer: 'home-strip',
       text: 'Inline-only layout',
       files: ['/abs/single.png'],
+    }]);
+  });
+
+  it('deduplicates nested ancestor/descendant matches in UPLOAD_PIC_SELECTOR so one thumbnail is not counted twice', async () => {
+    const command = getCommand();
+    const { page, state } = createWeiboDomFixture({
+      nestedImgItemPreview: true,
+      staggerNestedUpload: true,
+    });
+
+    const result = await command.func(page, {
+      text: 'Two nested thumbnails',
+      images: 'first.jpg,second.png',
+    });
+
+    expect(result).toEqual([{ status: 'success', message: '发布成功', text: 'Two nested thumbnails' }]);
+    expect(state.uploadPollsEvaluated).toBe(2);
+    expect(state.submissions).toEqual([{
+      composer: 'modal',
+      text: 'Two nested thumbnails',
+      files: ['/abs/first.jpg', '/abs/second.png'],
+    }]);
+  });
+
+  it('snapshots pre-existing visible UPLOADING_SELECTOR nodes so static upload controls do not stall readiness polling', async () => {
+    const command = getCommand();
+    const { document, page, state } = createWeiboDomFixture({
+      staticUploadControl: true,
+      uploadDelayWaits: 2,
+      wrapEnvelopes: true,
+    });
+
+    const result = await command.func(page, {
+      text: 'Static upload button present',
+      images: 'photo.jpg',
+    });
+
+    expect(result).toEqual([{ status: 'success', message: '发布成功', text: 'Static upload button present' }]);
+    expect(state.uploadPollsEvaluated).toBe(2);
+    expect(state.submissions).toEqual([{
+      composer: 'modal',
+      text: 'Static upload button present',
+      files: ['/abs/photo.jpg'],
+    }]);
+    expect(document.querySelector('[data-opencli-weibo-existing-uploading]')).toBeNull();
+  });
+
+  it('waits across a slower compose modal mount (within widened COMPOSE_MODAL_WAIT_POLLS)', async () => {
+    const command = getCommand();
+    const { page, state } = createWeiboDomFixture({ modalMountDelayWaits: 7 });
+
+    const result = await command.func(page, {
+      text: 'Slow modal mount',
+      images: 'slow.png',
+    });
+
+    expect(result).toEqual([{ status: 'success', message: '发布成功', text: 'Slow modal mount' }]);
+    expect(state.submissions).toEqual([{
+      composer: 'modal',
+      text: 'Slow modal mount',
+      files: ['/abs/slow.png'],
     }]);
   });
 });
