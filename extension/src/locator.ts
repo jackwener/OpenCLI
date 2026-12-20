@@ -14,7 +14,7 @@ export type LocatorSpec = {
   testid?: string;
 };
 
-export function locatorWaitExpression(locator: LocatorSpec, timeoutMs: number): string {
+export function locatorWaitExpression(locator: LocatorSpec, timeoutMs: number, forClick = true): string {
   const timeout = Math.max(200, Math.min(timeoutMs, 120_000));
   const spec = JSON.stringify({
     css: locator.css ?? '',
@@ -80,7 +80,8 @@ export function locatorWaitExpression(locator: LocatorSpec, timeoutMs: number): 
       }
       function isVisible(el) {
         const rect = el.getBoundingClientRect();
-        if (rect.width === 0 && rect.height === 0) return false;
+        if (rect.width <= 0 || rect.height <= 0) return false;
+        if (${forClick} && el.closest(':disabled, [aria-disabled="true"], [inert]')) return false;
         try {
           const style = getComputedStyle(el);
           if (style.display === 'none' || style.visibility === 'hidden') return false;
@@ -127,6 +128,13 @@ export function locatorWaitExpression(locator: LocatorSpec, timeoutMs: number): 
           const el = list[0];
           try { el.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' }); } catch (_) {}
           const r = el.getBoundingClientRect();
+          if (${forClick} && typeof document.elementFromPoint === 'function') {
+            const hit = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
+            if (!hit || !el.contains(hit)) {
+              await sleep(100);
+              continue;
+            }
+          }
           window.__resolved = el;
           return {
             matches_n: 1,
@@ -143,7 +151,7 @@ export function locatorWaitExpression(locator: LocatorSpec, timeoutMs: number): 
           code: 'locator_timeout',
           message: lastCount === 0
             ? 'Locator did not match a unique visible element within ${timeout}ms'
-            : 'Locator matched an element that stayed hidden for ${timeout}ms',
+            : 'Locator matched an element that stayed hidden, disabled or covered for ${timeout}ms',
           hint: lastCount === 0
             ? 'Try browser state, --source ax, or relax the locator.'
             : 'Scroll it into view, or wait for the UI to finish rendering.',
@@ -152,6 +160,19 @@ export function locatorWaitExpression(locator: LocatorSpec, timeoutMs: number): 
       };
     })()
   `;
+}
+
+/** Verify the resolved node at the actual point. Only a hidden adapter uses DOM dispatch. */
+export function locatorConfirmExpression(x: number, y: number, click: boolean): string {
+  return `(() => {
+    const el = window.__resolved;
+    if (!el?.isConnected || el.closest(':disabled, [aria-disabled="true"], [inert]')) return false;
+    if (!el.contains(document.elementFromPoint(${x}, ${y}))) return false;
+    if (!${click}) return document.visibilityState === 'visible';
+    if (typeof el.click !== 'function') return false;
+    el.click();
+    return true;
+  })()`;
 }
 
 export function cursorOverlayExpression(x: number, y: number): string {

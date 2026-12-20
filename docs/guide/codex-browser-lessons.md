@@ -21,7 +21,7 @@ opencli browser click --role button --name Save
 page.locatorClick({ css: 'button._btnWidgetIcon', timeoutMs: 10000 })
 ```
 
-send `action: "interact"` to the extension. The service worker waits until a unique **visible** match exists, then `Input.dispatchMouseEvent`. Foreground sessions also drop a non-interactive cursor overlay at the click point.
+send `action: "interact"` to the extension. The service worker waits until one visible, enabled match has a reachable click point, then `Input.dispatchMouseEvent`. Foreground sessions also drop a non-interactive cursor overlay at the click point.
 
 ## Bind is fail-closed identity
 
@@ -34,3 +34,5 @@ OpenCLI `bind` now stores `{ tabId, url, title, origin }`. Later commands on tha
 - Node REPL locator objects (locks the agent to one runtime)
 - Bezier-scored virtual mouse (P0 overlay is a jump-to-center ring)
 - Computer Use / `@Browser` isolated profile
+
+A click result confirms dispatch only. Check the form or destination separately for the expected outcome. If dispatch is unconfirmed, inspect the current page before any retry. Browser commands cannot use trusted native input on a hidden document.

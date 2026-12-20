@@ -1,3 +1,7 @@
+import { getRegistry } from '@jackwener/opencli/registry';
+import './hot.js';
+import './browse.js';
+
 import { afterEach, describe, it, expect, vi } from 'vitest';
 import { fetchFeed, parseFeed, pickVoteCount, PRODUCTHUNT_CATEGORY_SLUGS } from './utils.js';
 const SAMPLE_ATOM = `<?xml version="1.0" encoding="UTF-8"?>
@@ -86,4 +90,9 @@ describe('parseFeed', () => {
         expect(PRODUCTHUNT_CATEGORY_SLUGS).toContain('developer-tools');
         expect(PRODUCTHUNT_CATEGORY_SLUGS).toContain('ai-agents');
     });
+});
+
+it.each(['hot', 'browse'])('%s rejects an out-of-range count before accessing the page', async (name) => {
+    await expect(getRegistry().get('producthunt/' + name).func({}, { limit: 51, category: 'design' }))
+        .rejects.toMatchObject({ code: 'ARGUMENT' });
 });

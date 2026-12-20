@@ -32,7 +32,7 @@ export const historyCommand = cli({
         await ensureChatGPTLogin(page, 'ChatGPT history requires a logged-in ChatGPT session.');
         const conversations = await getConversationList(page);
         if (!conversations.length) {
-            throw new EmptyResultError('chatgpt history', 'No ChatGPT conversation links were visible in the sidebar.');
+            throw new EmptyResultError('chatgpt history', 'No visible sidebar links with conversation IDs. Open a chat and use opencli chatgpt read, or pass its URL to opencli chatgpt detail.');
         }
         return conversations.slice(0, limit);
     },

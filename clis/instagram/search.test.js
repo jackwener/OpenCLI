@@ -20,11 +20,10 @@ const connection = users => JSON.stringify({ data: { xdt_api__v1__fbsearch__tops
  * XHR, like the Polaris web client does. `reply(query)` returns the requests to
  * send: [{ name, query, response }].
  */
-function fixture({ reply = () => [], cookie = 'ds_user_id=1; csrftoken=t', label = 'Search input', renderInput = true, extraHtml = '' } = {}) {
+function fixture({ reply = () => [], label = 'Search input', renderInput = true, extraHtml = '' } = {}) {
     const dom = new JSDOM(`<body>${extraHtml}</body>`, { url: 'https://www.instagram.com/', runScripts: 'outside-only' });
     doms.push(dom);
     const { window } = dom;
-    Object.defineProperty(window.document, 'cookie', { get: () => cookie, configurable: true });
     const sent = [];
     class FakeXHR {
         constructor() { this.listeners = {}; this.responseText = ''; this.status = 200; }
@@ -50,7 +49,7 @@ function fixture({ reply = () => [], cookie = 'ds_user_id=1; csrftoken=t', label
                 const xhr = new window.XMLHttpRequest();
                 xhr.reply = request.response;
                 xhr.replyStatus = request.status;
-                xhr.open('POST', '/api/graphql');
+                xhr.open('POST', request.path ?? '/api/graphql');
                 xhr.send(form(request.name || 'PolarisSearchBoxRefetchableQuery', request.query ?? input.value));
             }
         });
@@ -107,14 +106,9 @@ describe('instagram search via the web client', () => {
         await expect(f.run('zz9q7zz9q7')).rejects.toMatchObject({ code: 'EMPTY_RESULT' });
     });
 
-    it('requires a logged-in session', async () => {
-        const f = fixture({ cookie: 'csrftoken=t', reply: () => [{ response: connection([{ user: nasa }]) }] });
-        await expect(f.run()).rejects.toMatchObject({ code: 'AUTH_REQUIRED' });
-        expect(f.sent).toHaveLength(0);
-    });
-
-    it('requires a non-empty ds_user_id cookie', async () => {
-        const f = fixture({ cookie: 'ds_user_id=; csrftoken=t', reply: () => [{ response: connection([{ user: nasa }]) }] });
+    it.each(['/accounts/login/', '/challenge/'])('stops on %s before issuing a search', async path => {
+        const f = fixture();
+        f.window.history.replaceState({}, '', path);
         await expect(f.run()).rejects.toMatchObject({ code: 'AUTH_REQUIRED' });
         expect(f.sent).toHaveLength(0);
     });
@@ -151,7 +145,7 @@ describe('instagram search via the web client', () => {
 
         const gqlErr = fixture({ reply: () => [{ response: JSON.stringify({ errors: [{ message: 'Query failed' }] }) }] });
         await expect(searchInstagramUsers(gqlErr.page, 'nasa', { timeoutMs: 5000 }))
-            .rejects.toMatchObject({ code: 'COMMAND_EXEC', message: expect.stringContaining('Query failed') });
+            .rejects.toMatchObject({ code: 'COMMAND_EXEC', message: expect.stringContaining('query failed') });
     });
 
     it('converts a lost browser context to a typed error', async () => {
@@ -169,4 +163,27 @@ describe('instagram search via the web client', () => {
     it('has no homepage pre-navigation', () => {
         expect(getRegistry().get('instagram/search').navigateBefore).toBe(false);
     });
+});
+
+it('only reads search results from the expected origin and rejects invalid limits before routing', async () => {
+    const f = fixture({ reply: () => [
+        { path: 'https://unrelated.test/api/graphql', response: connection([{ user: nasaEs }]) },
+        { path: '/api/graphql/fake', response: connection([{ user: nasaEs }]) },
+        { path: '/graphql/query', response: connection([{ user: nasa }]) },
+    ] });
+    await expect(f.run('nasa', 1)).resolves.toMatchObject([{ username: 'nasa' }]);
+    await expect(f.run('nasa', 0)).rejects.toMatchObject({ code: 'ARGUMENT' });
+    expect(f.sent).toHaveLength(3);
+});
+
+it('does not expose upstream error details', async () => {
+    const f = fixture({ reply: () => [{ response: JSON.stringify({ errors: [{ message: 'private detail' }] }) }] });
+    const result = f.run();
+    await expect(result).rejects.toMatchObject({ code: 'COMMAND_EXEC' });
+    await expect(result).rejects.not.toThrow('private detail');
+});
+
+it.each([22, '../other', '  '])('rejects unchainable account handles (%#)', async username => {
+    const f = fixture({ reply: () => [{ response: connection([{ user: { username } }]) }] });
+    await expect(f.run('search')).rejects.toMatchObject({ code: 'COMMAND_EXEC' });
 });

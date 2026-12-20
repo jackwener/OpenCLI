@@ -211,3 +211,18 @@ describe('boundingRectResolvedJs runtime behavior', () => {
     expect(out.x).toBe(100); expect(out.y).toBe(50);
   });
 });
+
+it.each(['disabled', 'aria-disabled="true"', 'inert'])('checks %s before native and DOM activations', async attr => {
+  const { JSDOM } = await import('jsdom');
+  const { clickResolvedJs } = await import('./target-resolver.js');
+  const dom = new JSDOM(`<button ${attr}>Save</button>`, { runScripts: 'outside-only' });
+  const button = dom.window.document.querySelector('button')!;
+  Object.assign(dom.window, { __resolved: button });
+  try {
+    for (const js of [boundingRectResolvedJs({ skipScroll: true, forClick: true }), clickResolvedJs({ skipScroll: true })]) {
+      expect(() => dom.window.eval(js)).toThrow(/disabled/);
+    }
+  } finally {
+    dom.window.close();
+  }
+});

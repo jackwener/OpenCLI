@@ -3,6 +3,7 @@ import { ArgumentError, EmptyResultError } from '@jackwener/opencli/errors';
 import { ARXIV_ID, arxivFetch, parseEntries } from './utils.js';
 cli({
     site: 'arxiv',
+    domain: 'arxiv.org',
     name: 'paper',
     access: 'read',
     description: 'Get arXiv paper details by ID',

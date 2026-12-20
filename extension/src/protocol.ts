@@ -46,10 +46,10 @@ export interface Command {
   surface?: 'browser' | 'adapter';
   /** Adapter site session lifecycle. Persistent site sessions do not idle-expire. */
   siteSession?: 'ephemeral' | 'persistent';
-  /** URL to navigate to (navigate action) */
+  /** URL to navigate to (navigate action), or of the one tab to bind (bind action) */
   url?: string;
-  /** Sub-operation for tabs or interact: list/new/close/select or click/hover/dblclick/resolve */
-  op?: 'list' | 'new' | 'close' | 'select' | 'click' | 'hover' | 'dblclick' | 'resolve';
+  /** Sub-operation for tabs or interact: list/new/new-fresh/close/select or click/hover/dblclick/resolve */
+  op?: 'list' | 'new' | 'new-fresh' | 'close' | 'select' | 'click' | 'hover' | 'dblclick' | 'resolve';
   /** Tab index for tabs select/close */
   index?: number;
   /** Cookie domain filter */

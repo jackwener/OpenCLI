@@ -291,6 +291,30 @@ describe('doctor report rendering', () => {
     }
   });
 
+  it.each(['profile-required', 'profile-disconnected'])('prioritizes %s over a successful earlier probe', async state => {
+    mockGetDaemonHealth.mockResolvedValueOnce({ state, status: { extensionConnected: false, contextId: 'work' } });
+    const report = await runBrowserDoctor();
+    expect(report.extensionFlaky).toBe(false);
+    expect(report.issues.join(' ')).toMatch(/profile/i);
+    expect(report.issues.join(' ')).not.toContain('WSL');
+  });
+
+  it.each([false, true])('shows WSL guidance only for a disconnected extension (probe success %s)', async ok => {
+    const saved = Object.getOwnPropertyDescriptor(process, 'platform')!;
+    try {
+      Object.defineProperty(process, 'platform', { value: 'linux' });
+      vi.stubEnv('WSL_DISTRO_NAME', 'Ubuntu');
+      if (!ok) mockSendCommand.mockRejectedValueOnce(new Error('Bridge disconnected'));
+      mockGetDaemonHealth.mockResolvedValueOnce({ state: 'no-extension', status: { extensionConnected: false } });
+      const report = await runBrowserDoctor();
+      expect(report.issues.join(' ')).toContain('wslinfo --networking-mode');
+      expect(report.extensionFlaky).toBe(ok);
+    } finally {
+      Object.defineProperty(process, 'platform', saved);
+      vi.unstubAllEnvs();
+    }
+  });
+
   it('reports flapping when live check succeeds but final status shows extension disconnected', async () => {
     mockGetDaemonHealth.mockResolvedValueOnce({ state: 'no-extension', status: { extensionConnected: false } });
 

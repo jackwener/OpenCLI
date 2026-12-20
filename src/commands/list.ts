@@ -1,6 +1,6 @@
 import { Command, InvalidArgumentError } from 'commander';
 import { ArgumentError } from '../errors.js';
-import { normalizeOutputFormat } from '../output-format.js';
+import { normalizeOutputFormat, OUTPUT_FORMAT_HELP } from '../output-format.js';
 import { render } from '../output.js';
 import { fullName, getRegistry, snapshotCanonicalCommands, type CliCommand } from '../registry.js';
 
@@ -34,6 +34,7 @@ export function serializeAdapterCatalog(adapters: Iterable<CliCommand>, siteFilt
       browser: cmd.browser ?? true,
       args: (cmd.args ?? []).map(arg => ({
         name: arg.name,
+        ...(arg.short ? { short: arg.short } : {}),
         type: arg.type ?? 'str',
         ...(arg.default !== undefined ? { default: arg.default } : {}),
         required: !!arg.required,
@@ -57,7 +58,7 @@ export function registerListCommand(program: Command): void {
     .option('--catalog', 'Emit full machine-readable adapter catalog including user/plugin adapters')
     .option('--limit <n>', 'Maximum results (1–100)', integer, 25)
     .option('--offset <n>', 'Start offset from the previous result', integer, 0)
-    .option('-f, --format <fmt>', 'json, table, yaml, md, csv', normalizeOutputFormat, 'json')
+    .option('-f, --format <fmt>', OUTPUT_FORMAT_HELP, normalizeOutputFormat, 'json')
     .action((query, opts, cmdObj: Command) => {
       if (opts.catalog) {
         if (cmdObj.getOptionValueSource('limit') === 'cli' || cmdObj.getOptionValueSource('offset') === 'cli') {
@@ -66,10 +67,10 @@ export function registerListCommand(program: Command): void {
             'Remove --limit/--offset, or drop --catalog for paginated list output.',
           );
         }
-        if (opts.format !== 'json' && opts.format !== 'yaml') {
+        if (opts.format !== 'json' && opts.format !== 'jsonl' && opts.format !== 'yaml') {
           throw new ArgumentError(
-            '--catalog only supports structured formats: json, yaml.',
-            'Re-run with -f json or -f yaml.',
+            '--catalog only supports structured formats: json, jsonl, yaml.',
+            'Re-run with -f json, -f jsonl, or -f yaml.',
           );
         }
         const entries = serializeAdapterCatalog(snapshotCanonicalCommands(getRegistry()).values(), opts.site, query);
