@@ -1,3 +1,4 @@
+import { testChromeFlags } from './bridge-install.js';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
@@ -123,10 +124,7 @@ async function startFakeBridge(): Promise<FakeBridge | null> {
       }
       reject(err);
     });
-    // The extension connects to "localhost", which can resolve to IPv6 first
-    // on macOS. Bind all loopback-capable interfaces so the smoke does not
-    // depend on local resolver ordering.
-    server.listen(DAEMON_PORT, () => resolve(true));
+    server.listen(DAEMON_PORT, '127.0.0.1', () => resolve(true));
   });
   if (!listening) return null;
 
@@ -296,7 +294,7 @@ function launchChrome(chromePath: string, userDataDir: string, startUrl: string)
     '--disable-sync',
     '--disable-component-update',
     '--disable-popup-blocking',
-    '--no-sandbox',
+    ...testChromeFlags,
     '--window-size=1280,720',
     startUrl,
   ], {

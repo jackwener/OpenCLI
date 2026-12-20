@@ -22,6 +22,11 @@ export interface RedactionOptions {
   maxObjectFields?: number;
 }
 
+// Request diagnostics need a route, never query values, fragments or userinfo.
+export function requestTarget(url: string): string {
+  return url.split(/[?#]/, 1)[0].replace(/^((?:https?:)?\/\/)[^/]*@/i, '$1');
+}
+
 export function redactUrl(url: string): string {
   return url.replace(SENSITIVE_URL_PARAMS, '$1$2=[REDACTED]');
 }

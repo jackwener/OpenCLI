@@ -84,8 +84,10 @@ opencli chatgpt image "a tiny watercolor fox" --sd true
 
 ## Behavior
 
+- `read` stays in the current conversation. `history` lists visible sidebar links with an ID. A title alone cannot identify a chat. If no links appear, open a conversation and run `read`, or use `detail <id-or-url>`.
 - ChatGPT web commands use persistent site sessions by default, so consecutive `ask` / `send` / `read` / `detail` commands continue in the same ChatGPT tab. Use `--site-session ephemeral` for one-shot isolated tabs.
-- `ask` waits for the first stable assistant response after sending. `send` submits only and returns immediately.
+- `send`, `ask` and `ask-file` check the destination and stop on an existing draft or active generation. If the same chat is already open, its current document is reused. Refresh it yourself first if another client has edited that chat.
+- `send` returns `conversation_id` and `conversation_url` after a new outgoing message matches the prompt in that chat. A new chat stays pinned to its first assigned conversation ID. This confirms the UI change only. `ask` also waits for a stable reply unless `--wait false` is set. If the result is `command_result_unknown`, check the intended conversation before sending again.
 - `ask-file` targets the active composer, selects a compatible document input, and waits for new, visible attachment chips with exact filenames or standard numeric deduplication suffixes. Historical filename text, existing attachments, unrelated media, pending uploads, and error chips do not confirm this upload. The prompt is not sent if readiness cannot be confirmed. Older Browser Bridge versions use the same pinned file input through a compatibility path that transfers bounded chunks before a single file assignment, limited to 25 MB per file; larger files require current native file-input support.
 - `history` reads visible `/c/<id>` links from the ChatGPT sidebar; it does not use private backend APIs.
 - `deep-research-result` opens the requested conversation and extracts completed Deep Research output from that conversation's `/backend-api/conversation/<id>` payload, especially `metadata.chatgpt_sdk.widget_state.report_message`. It does not return a success row when no completed report is present.

@@ -1,11 +1,50 @@
-import { AuthRequiredError, CommandExecutionError } from '@jackwener/opencli/errors';
+import { ArgumentError, AuthRequiredError, CommandExecutionError } from '@jackwener/opencli/errors';
 import { cli, Strategy } from '@jackwener/opencli/registry';
-import { resolveTwitterQueryId, describeTwitterApiError, unwrapBrowserResult } from './shared.js';
+import { parseTweetUrl, resolveTwitterQueryId, describeTwitterApiError, unwrapBrowserResult } from './shared.js';
 import { TWITTER_BEARER_TOKEN } from './utils.js';
 const TWEET_RESULT_BY_REST_ID_QUERY_ID = '7xflPyRiUxGVbJd4uWmbfg';
 
 function isPlainObject(value) {
     return Boolean(value && typeof value === 'object' && !Array.isArray(value));
+}
+
+function parseArticleSource(input) {
+    const value = String(input ?? '').trim();
+    if (/^\d+$/.test(value)) return { tweetId: value };
+    const url = URL.canParse(value) && new URL(value);
+    if (url && !url.username && !url.password && !url.port && url.protocol === 'https:'
+        && /^(?:(?:www|mobile)\.)?(?:x|twitter)\.com$/.test(url.hostname)) {
+        const article = url.pathname.match(/^\/i\/article\/(\d+)\/?$/);
+        if (article) return { articleId: article[1] };
+        if (/^\/[A-Za-z0-9_]{1,15}\/status\/\d+\/?$/.test(url.pathname)) {
+            return { tweetId: parseTweetUrl(value).id };
+        }
+    }
+    throw new ArgumentError('Expected a tweet ID, X status URL or https://x.com/i/article/<id>');
+}
+
+// Runs in the tab. A timestamp is weaker evidence than the canonical URL,
+// so require a matching article ID from the API when we rely on one.
+function resolveParent(articleId) {
+    if (location.origin !== 'https://x.com') return null;
+    const ids = new Set();
+    function collect(value) {
+        if (!value || !URL.canParse(value, location.href)) return;
+        const url = new URL(value, location.href);
+        if (url.origin !== 'https://x.com' && url.origin !== 'https://twitter.com') return;
+        const status = url.pathname.match(/^\/[A-Za-z0-9_]{1,15}\/status\/(\d+)\/?$/);
+        if (status) ids.add(status[1]);
+    }
+    collect(location.href);
+    if (!ids.size && location.pathname.replace(/\/$/, '') !== '/i/article/' + articleId) return null;
+    for (const tag of document.querySelectorAll('link[rel="canonical"], meta[property="og:url"]')) {
+        collect(tag.href || tag.content);
+    }
+    const requireArticleId = !ids.size;
+    if (requireArticleId) {
+        for (const time of document.querySelectorAll('main article a[href] time')) collect(time.closest('a').href);
+    }
+    return ids.size === 1 ? { tweetId: [...ids][0], requireArticleId } : null;
 }
 
 cli({
@@ -21,39 +60,18 @@ cli({
     ],
     columns: ['title', 'author', 'content', 'url'],
     func: async (page, kwargs) => {
-        // Extract tweet ID from URL if needed.
-        // Article URLs (x.com/i/article/{articleId}) use a different ID than
-        // tweet status URLs — the GraphQL endpoint needs the parent tweet ID.
-        let tweetId = kwargs['tweet-id'];
-        const isArticleUrl = /\/article\/\d+/.test(tweetId);
-        const urlMatch = tweetId.match(/\/(?:status|article)\/(\d+)/);
-        if (urlMatch)
-            tweetId = urlMatch[1];
-        if (isArticleUrl) {
-            // Navigate to the article page and resolve the parent tweet ID from DOM
-            await page.goto(`https://x.com/i/article/${tweetId}`);
+        const source = parseArticleSource(kwargs['tweet-id']);
+        const { articleId } = source;
+        let parent = source;
+        if (articleId) {
+            await page.goto(`https://x.com/i/article/${articleId}`);
             await page.wait(3);
-            const resolvedId = await page.evaluate(`
-        (function() {
-          var links = document.querySelectorAll('a[href*="/status/"]');
-          for (var i = 0; i < links.length; i++) {
-            var m = links[i].href.match(/\\/status\\/(\\d+)/);
-            if (m) return m[1];
-          }
-          var og = document.querySelector('meta[property="og:url"]');
-          if (og && og.content) {
-            var m2 = og.content.match(/\\/status\\/(\\d+)/);
-            if (m2) return m2[1];
-          }
-          return null;
-        })()
-      `);
-            const resolvedTweetId = unwrapBrowserResult(resolvedId);
-            if (!resolvedTweetId || typeof resolvedTweetId !== 'string') {
-                throw new CommandExecutionError(`Could not resolve article ${tweetId} to a tweet ID. The article page may not contain a linked tweet.`);
+            parent = unwrapBrowserResult(await page.evaluate(`(${resolveParent.toString()})(${JSON.stringify(articleId)})`));
+            if (typeof parent?.tweetId !== 'string' || !/^\d+$/.test(parent.tweetId)) {
+                throw new CommandExecutionError(`Could not resolve article ${articleId} to a unique tweet`, 'Use its parent status URL');
             }
-            tweetId = resolvedTweetId;
         }
+        const { tweetId } = parent;
         // Navigate to the tweet page for cookie context
         await page.goto(`https://x.com/i/status/${tweetId}`);
         await page.wait(3);
@@ -65,6 +83,8 @@ cli({
         const queryId = await resolveTwitterQueryId(page, 'TweetResultByRestId', TWEET_RESULT_BY_REST_ID_QUERY_ID);
         const rawResult = unwrapBrowserResult(await page.evaluate(`
       async () => {
+        if (location.origin !== 'https://x.com') return {error: 'Unexpected origin for X article request'};
+        const articleId = ${JSON.stringify(articleId ?? null)};
         const tweetId = ${JSON.stringify(tweetId)};
         const ct0 = ${JSON.stringify(ct0)};
 
@@ -103,9 +123,9 @@ cli({
 
         let resp;
         try {
-          resp = await fetch(url, {headers, credentials: 'include'});
-        } catch (error) {
-          return {error: 'Twitter article request failed: ' + String(error && error.message || error)};
+          resp = await fetch('https://x.com' + url, {headers, credentials: 'same-origin', redirect: 'error'});
+        } catch {
+          return {error: 'Twitter article request failed'};
         }
         if (!resp.ok) return {httpStatus: resp.status};
         let d;
@@ -121,7 +141,7 @@ cli({
         const result = d?.data?.tweetResult?.result;
         if (!result) {
           if (Array.isArray(d.errors) && d.errors.length > 0) {
-            return {error: 'Twitter TweetResultByRestId returned GraphQL errors: ' + JSON.stringify(d.errors).slice(0, 200)};
+            return {error: 'Twitter TweetResultByRestId returned GraphQL errors'};
           }
           return {error: 'Article not found'};
         }
@@ -147,10 +167,14 @@ cli({
 
         // Extract article content
         const articleResults = tw.article?.article_results?.result;
+        if (articleId && (${Boolean(parent.requireArticleId)} || articleResults?.rest_id != null)
+            && articleResults?.rest_id !== articleId) {
+          return {error: 'Twitter API response did not match requested article ' + articleId};
+        }
         if (!articleResults) {
           // Fallback: return note_tweet text if present
           const noteText = tw.note_tweet?.note_tweet_results?.result?.text;
-          if (noteText) {
+          if (!articleId && noteText) {
             return [{
               title: '(Note Tweet)',
               author: screenName,
@@ -160,7 +184,7 @@ cli({
           }
           return {error: 'Tweet ' + tweetId + ' has no article content'};
         }
-        if (!articleResults || typeof articleResults !== 'object' || Array.isArray(articleResults)) {
+        if (typeof articleResults !== 'object' || Array.isArray(articleResults)) {
           return {error: 'Twitter API response article result was malformed'};
         }
 
@@ -214,6 +238,11 @@ cli({
               const imgUrl = mediaId == null ? null : mediaUrlById[String(mediaId)];
               const caption = String(entity.data?.caption || 'Image').replaceAll(']', '&#93;');
               if (imgUrl) parts.push('![' + caption + '](' + imgUrl + ')');
+            } else if (entity?.type === 'MARKDOWN') {
+              // Code blocks are stored as atomic MARKDOWN entities whose
+              // data.markdown already holds the fenced block.
+              const markdown = typeof entity.data?.markdown === 'string' ? entity.data.markdown.trim() : '';
+              if (markdown) parts.push(markdown);
             }
             continue;
           }

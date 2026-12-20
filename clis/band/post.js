@@ -1,5 +1,4 @@
 import { AuthRequiredError, EmptyResultError } from '@jackwener/opencli/errors';
-import { formatCookieHeader } from '@jackwener/opencli/download';
 import { downloadMedia } from '@jackwener/opencli/download/media-download';
 import { cli, Strategy } from '@jackwener/opencli/registry';
 /**
@@ -37,7 +36,7 @@ cli({
         const outputDir = kwargs.output;
         const withComments = kwargs.comments;
         await page.goto(`https://www.band.us/band/${bandNo}/post/${postNo}`);
-        const cookies = await page.getCookies({ domain: 'band.us' });
+        const cookies = await page.getCookies({ url: 'https://www.band.us/' });
         const isLoggedIn = cookies.some(c => c.name === 'band_session');
         if (!isLoggedIn)
             throw new AuthRequiredError('band.us', 'Not logged in to Band');
@@ -120,36 +119,12 @@ cli({
             throw new EmptyResultError('band post', 'Post not found or not accessible');
         }
         const photos = data.photos ?? [];
-        // Download photos when --output is specified, using the shared downloadMedia utility
-        // which handles redirects, timeouts, and stream errors correctly.
-        // Pass browser cookies so Band's login-protected photo URLs don't fail with 401/403.
         if (outputDir && photos.length > 0) {
-            // Only send Band cookies to Band-hosted URLs; avoid leaking auth cookies to third-party CDNs.
-            // Use a global index across both batches so filenames don't collide (photo_1, photo_2, ...).
-            const cookieHeader = formatCookieHeader(await page.getCookies({ url: 'https://www.band.us' }));
-            const isBandUrl = (u) => { try {
-                const h = new URL(u).hostname;
-                return h === 'band.us' || h.endsWith('.band.us');
-            }
-            catch {
-                return false;
-            } };
-            // Derive extension from URL path so downloaded files have correct extensions (e.g. photo_1.jpg).
-            const urlExt = (u) => { try {
-                return new URL(u).pathname.match(/\.(\w+)$/)?.[1] ?? 'jpg';
-            }
-            catch {
-                return 'jpg';
-            } };
-            let globalIndex = 1;
-            const bandPhotos = photos.filter(isBandUrl);
-            const otherPhotos = photos.filter(u => !isBandUrl(u));
-            if (bandPhotos.length > 0) {
-                await downloadMedia(bandPhotos.map(url => ({ type: 'image', url, filename: `photo_${globalIndex++}.${urlExt(url)}` })), { output: outputDir, verbose: false, cookies: cookieHeader });
-            }
-            if (otherPhotos.length > 0) {
-                await downloadMedia(otherPhotos.map(url => ({ type: 'image', url, filename: `photo_${globalIndex++}.${urlExt(url)}` })), { output: outputDir, verbose: false });
-            }
+            const items = photos.map((url, index) => {
+                const ext = URL.canParse(url) && new URL(url).pathname.match(/\.(\w+)$/)?.[1];
+                return { type: 'image', url, filename: `photo_${index + 1}.${ext || 'jpg'}` };
+            });
+            await downloadMedia(items, { output: outputDir, verbose: false, browserCookies: cookies });
         }
         const rows = [];
         // Post row — append photo URLs inline when not downloading to disk.

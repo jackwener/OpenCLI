@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { Command } from 'commander';
-import type { CliCommand } from './registry.js';
+import { cli, collectRegistrations, type CliCommand } from './registry.js';
 import { attachTraceReceipt, EmptyResultError, selectorError } from './errors.js';
 
 const { mockExecuteCommand, mockRenderOutput } = vi.hoisted(() => ({
@@ -20,7 +20,9 @@ vi.mock('./output.js', () => ({
   render: mockRenderOutput,
 }));
 
-import { registerCommandToProgram } from './commanderAdapter.js';
+import { registerAllCommands, registerCommandToProgram } from './commanderAdapter.js';
+import { commandHelpData, formatCommandHelpText } from './help.js';
+import { serializeAdapterCatalog } from './commands/list.js';
 
 describe('commanderAdapter arg passing', () => {
   const cmd: CliCommand = {
@@ -116,6 +118,44 @@ describe('commanderAdapter arg passing', () => {
 
     // prepareCommandArgs validates bools before dispatch; executeCommand should not be reached
     expect(mockExecuteCommand).not.toHaveBeenCalled();
+  });
+});
+
+describe('commanderAdapter short option aliases', () => {
+  const cmd: CliCommand = {
+    site: 'demo',
+    name: 'list', access: 'read',
+    description: 'List things',
+    browser: false,
+    args: [
+      { name: 'limit', short: 'l', type: 'int', default: 20, help: 'Max items' },
+      { name: 'output', short: 'o', type: 'str', help: 'Output file' },
+    ],
+    func: vi.fn(),
+  };
+
+  beforeEach(() => {
+    mockExecuteCommand.mockReset();
+    mockExecuteCommand.mockResolvedValue([]);
+    mockRenderOutput.mockReset();
+    process.exitCode = undefined;
+  });
+
+  it.each([['-l', '-o'], ['--limit', '--output']])('maps %s and %s to canonical argument names', async (limit, output) => {
+    const program = new Command();
+    registerCommandToProgram(program.command('demo'), cmd);
+    await program.parseAsync(['node', 'opencli', 'demo', 'list', limit, '10', output, 'out.json']);
+    const kwargs = mockExecuteCommand.mock.calls[0][1];
+    expect(Number(kwargs.limit)).toBe(10);
+    expect(kwargs.output).toBe('out.json');
+    expect(kwargs).not.toHaveProperty('l');
+  });
+
+  it('advertises the same alias in text, structured help and catalog output', () => {
+    expect(formatCommandHelpText(cmd)).toContain('-l, --limit');
+    const option = expect.objectContaining({ name: 'limit', short: 'l' });
+    expect(commandHelpData(cmd).command_options).toContainEqual(option);
+    expect(serializeAdapterCatalog([cmd])[0].args).toContainEqual(option);
   });
 });
 
@@ -235,6 +275,32 @@ describe('commanderAdapter command aliases', () => {
     mockRenderOutput.mockReset();
     delete process.env.OPENCLI_VERBOSE;
     process.exitCode = undefined;
+  });
+
+  it('builds only the selected site, with the same aliases and fresh options on repeated dispatch', async () => {
+    await collectRegistrations(async () => {
+      cli({ ...cmd, browser: false, args: [{ name: 'max-items', short: 'm', type: 'int', default: 7 }] });
+      cli({ ...cmd, browser: false, site: 'other' });
+      const program = new Command().option('--profile <name>').enablePositionalOptions().exitOverride();
+      expect(registerAllCommands(program)).toEqual(['notebooklm', 'other']);
+      const [first, second] = program.commands;
+      expect(second.helpInformation()).toContain('Get notebook metadata');
+      expect(program.commands.map(site => site.commands.length)).toEqual([0, 0]);
+
+      await program.parseAsync(['--profile', 'demo', 'notebooklm', 'metadata', '-m9'], { from: 'user' });
+      expect(first.commands.map(child => child.name())).toEqual(['get']);
+      expect(second.commands).toHaveLength(0);
+      expect(mockExecuteCommand).toHaveBeenLastCalledWith(expect.objectContaining({ site: 'notebooklm' }),
+        expect.objectContaining({ 'max-items': 9 }), false, { prepared: true, profile: 'demo' });
+
+      await program.parseAsync(['notebooklm', 'get'], { from: 'user' });
+      expect(first.commands).toHaveLength(1);
+      expect(mockExecuteCommand).toHaveBeenLastCalledWith(expect.objectContaining({ site: 'notebooklm' }),
+        { 'max-items': 7 }, false, { prepared: true });
+      await program.parseAsync(['other', 'metadata'], { from: 'user' });
+      expect(mockExecuteCommand).toHaveBeenCalledTimes(3);
+      expect(second.commands).toHaveLength(1);
+    });
   });
 
   it('registers aliases with Commander so compatibility names execute the same command', async () => {
