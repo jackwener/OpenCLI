@@ -14,6 +14,8 @@
 | `opencli douyin drafts` | 获取草稿列表 |
 | `opencli douyin draft` | 上传视频并保存为草稿 |
 | `opencli douyin publish` | 定时发布视频到抖音 |
+| `opencli douyin publish-images <images>` | 多图图文：默认填写预览，显式 `--publish` 或 `--save-draft` 才提交 |
+| `opencli douyin publish-article <body-file>` | UTF-8 纯文本文章与封面：默认填写预览，不自动发布 |
 | `opencli douyin update` | 更新视频信息 |
 | `opencli douyin delete` | 删除作品 |
 | `opencli douyin stats` | 查询作品数据分析 |
@@ -71,8 +73,32 @@ opencli douyin profile -f json
 - The logged-in account must have access to Douyin Creator Center publishing features
 - [Browser Bridge extension](/guide/browser-bridge) installed
 
+## Image-text and articles
+
+```sh
+# These upload and prepare the editor, but do not click Publish or Save Draft.
+opencli douyin publish-images ./one.png,./two.jpg \
+  --title "图文标题" --caption "图文正文" --keep-tab true
+opencli douyin publish-article ./article.txt \
+  --title "文章标题" --summary "摘要" --cover ./cover.png --keep-tab true
+```
+
+Both default to **private** visibility. `--publish` authorizes one real
+submission; `--save-draft` selects “暂存离开”. They cannot be combined. Articles
+require a cover before either action. Preparation itself uploads files and may
+trigger the site's editor autosave; it is not a local-only dry run. Existing
+nonempty composers are not overwritten. Native editor input requires a visible
+tab (`--window foreground`). A `command_result_unknown` error must be checked
+manually in Creator Center, never blindly retried.
+
+Image-text supports 1–35 JPG/JPEG/PNG/WebP files, a 20-character title and
+1,000-character caption. Article bodies are UTF-8 plain-text files up to
+20,000 characters, with a 30-character title and optional 30-character summary.
+No video conversion is involved.
+
 ## Notes
 
+- `publish` rejects conflicting preflight results and requires a confirmed decimal post ID. On `command_result_unknown`, inspect the scheduled posts in Creator Center before retrying.
 - `publish` requires `--schedule` to be at least 2 hours later and no more than 14 days later
 - `draft` and `publish` upload the video through Douyin/ByteDance browser-authenticated APIs, so cookies in the active browser session must be valid
 - `hashtag suggest` expects a valid `cover`/`cover_uri` value produced during the publish pipeline; for normal manual use, `hashtag search` and `hashtag hot` are usually more convenient
@@ -108,5 +134,5 @@ opencli douyin comments 7697274002573872394 --limit 2000 --replies --min-replies
 - Douyin rate-limits the reply endpoint per account much harder than the top-level list. Measured 2026-11-23/24 on one account: with 0.5 s between reply requests a verification prompt appeared within the first thread (twice); with 5–10 s, ~680 threads went through before one; after that it came back every few threads for a while, even at 15–27 s. Top-level pages at 0.5 s ran 1,100 videos without a prompt. Budget about 8 s per commented thread with `--replies`. `--min-replies N` skips threads whose comment shows fewer than N replies: on 《持械入宋》 season 1, the 110 threads with ≥5 replies held 1,368 of the 2,682 declared replies (51%) at 12% of the 932 threads.
 - Both commands take `--timeout` (seconds for the whole crawl; `comments` 1800, `mix` 300). Raise it for `--replies` on videos with hundreds of commented threads.
 - `time` / `created` are China time (`YYYY-MM-DD HH:mm:ss`).
-- Long crawls run on your account. When Douyin shows a verification (captcha) prompt, its page holds requests open instead of failing them; a request that has not settled after ~33 s fails with `AUTH_REQUIRED` ("did not settle") rather than hanging. Solve the prompt in Chrome, wait, then rerun. Rows fetched before a failure are not returned; the error says where the crawl stopped (e.g. "at reply thread 87/242 after 1553 top-level comments and 310 replies").
-- A request whose tab detaches mid-command ("Detached while handling command", ~4 in 1,100 live runs) is retried once on the same page.
+- Long crawls run on your account. When Douyin shows a verification (captcha) prompt, its page holds requests open instead of failing them; a request that has not settled after ~33 s fails with `SECURITY_BLOCK` ("did not settle") rather than hanging. Solve the prompt in Chrome, wait, then rerun. Rows fetched before a failure are not returned; the error says where the crawl stopped (e.g. "at reply thread 87/242 after 1553 top-level comments and 310 replies").
+- Read-only `GET` requests in `mix` and `comments` whose tab detaches mid-command ("Detached while handling command", ~4 in 1,100 live runs) are retried once on the same page.

@@ -4,7 +4,7 @@
  * Focus: regression guards for the "single source of truth" link between
  * pipeline step registry (src/pipeline/registry.ts) and validate.ts step
  * allowlist. A new step registered via `registerStep()` must automatically
- * be allowlisted by `opencli validate` — no parallel hand-maintained list.
+ * be allowlisted by `opencli adapter check` — no parallel hand-maintained list.
  */
 
 import { describe, it, expect } from 'vitest';
@@ -90,5 +90,41 @@ describe('validate.ts pipeline step allowlist', () => {
       // leaving it registered is harmless because the test step name is
       // namespaced and never used outside this file.
     }
+  });
+});
+
+describe('adapter check target coverage', () => {
+  it('fails a missing site or command without counting a placeholder as a checked definition', () => {
+    const reg = getRegistry();
+    cli({ site: 'check-demo', name: 'list', aliases: ['ls'], description: 'List', access: 'read', strategy: Strategy.PUBLIC, func: async () => [] });
+    try {
+      for (const target of ['check-demo', 'check-demo/list', 'check-demo/ls']) {
+        const report = validateClisWithTarget(target);
+        expect(report).toMatchObject({ ok: true, commands: 1, results: [{ label: 'check-demo/list' }] });
+      }
+      for (const target of ['check-missing', 'check-demo/typo', '']) {
+        expect(validateClisWithTarget(target)).toMatchObject({ ok: false, commands: 0, errors: 1 });
+      }
+    } finally {
+      reg.delete('check-demo/list');
+      reg.delete('check-demo/ls');
+    }
+  });
+
+  it('does not pass an empty registry', () => {
+    const reg = getRegistry();
+    const saved = new Map(reg);
+    reg.clear();
+    try {
+      expect(validateClisWithTarget()).toMatchObject({ ok: false, commands: 0, errors: 1 });
+    } finally {
+      saved.forEach((value, key) => reg.set(key, value));
+    }
+  });
+
+  it('skips the smoke suite when no definition matched', async () => {
+    const { verifyClis } = await import('./verify.js');
+    const report = await verifyClis({ builtinClis: 'nonexistent-fixture/clis', userClis: '', target: 'absent/list', smoke: true });
+    expect(report.smoke).toMatchObject({ requested: true, executed: false, ok: false, summary: expect.stringMatching(/validation/i) });
   });
 });

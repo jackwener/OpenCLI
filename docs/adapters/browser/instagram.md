@@ -6,9 +6,10 @@
 
 | Command | Description |
 |---------|-------------|
-| `opencli instagram profile` | Get user profile info |
-| `opencli instagram search` | Search users |
-| `opencli instagram user` | Get recent posts from a user |
+| `opencli instagram profile` | Read the requested profile. Missing counts stay null. |
+| `opencli instagram search` | Search accounts using the web search box |
+| `opencli instagram user` | Read up to five pages in profile grid order, including pinned posts. Use `url` with `instagram download`. |
+| `opencli instagram download` | Download a post, reel, TV video or visible story to `--path`. |
 | `opencli instagram explore` | Discover trending posts |
 | `opencli instagram followers` | List user's followers |
 | `opencli instagram following` | List user's following |
@@ -16,13 +17,17 @@
 | `opencli instagram collection-create` | Create a new saved-posts collection |
 | `opencli instagram collection-delete` | Delete a saved-posts collection by name or id |
 
+Profile, user and search use the Instagram web page. If Instagram asks for login or verification, complete it in your browser. A rate limit stops the read. A failed web request does not establish that the username is missing. Grid rows include the media `id` and the post `url` when available. Hidden counts stay null. An ambiguous multi-part response, invalid account name or imprecise media ID stops the read. A stalled grid or page cap raises an error if the requested limit is still unmet.
+
+For stories, give `instagram download` the account link `https://www.instagram.com/stories/<username>/` or append `<story_id>/` for one item. Files use the exact story ID under `<path>/stories/<username>/`. The command reads media included in the requested page. If the page provides only an account ID, the command reports missing metadata. Highlights are unsupported.
+
 ## Usage Examples
 
 ```bash
 # View a user's profile
 opencli instagram profile nasa
 
-# Search users
+# Search accounts using the web search box
 opencli instagram search nasa --limit 5
 
 # View a user's recent posts

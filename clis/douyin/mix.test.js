@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { getRegistry } from '@jackwener/opencli/registry';
 import { ArgumentError, EmptyResultError } from '@jackwener/opencli/errors';
-import { parseMixTarget } from './mix.js';
+import { parseMixTarget, toMixRow } from './mix.js';
 
 const mixId = '7697274036942571554';
 const videoId = '7697274002573872394';
@@ -47,18 +47,62 @@ function mixSite({ detailMix = { mix_id: mixId } } = {}) {
 }
 
 describe('douyin mix', () => {
+    it('is a read-only cookie command on www.douyin.com with navigateBefore disabled', () => {
+        expect(command).toMatchObject({ access: 'read', browser: true, domain: 'www.douyin.com', navigateBefore: false });
+    });
+
     it.each([
         [mixId, { mixId }],
         [`https://www.douyin.com/collection/${mixId}`, { mixId }],
+        [`https://douyin.com/collection/${mixId}`, { mixId }],
         [`https://www.douyin.com/video/${videoId}`, { video: `https://www.douyin.com/video/${videoId}` }],
         ['https://v.douyin.com/abc/', { video: 'https://v.douyin.com/abc/' }],
     ])('parses %s', (input, expected) => {
         expect(parseMixTarget(input)).toEqual(expected);
     });
 
-    it.each(['', 'not a url', `http://www.douyin.com/collection/${mixId}`])('does not treat %j as a mix id', (input) => {
-        if (!input || input === 'not a url') expect(() => parseMixTarget(input)).toThrow(ArgumentError);
-        else expect(parseMixTarget(input)).toEqual({ video: input });
+    it.each([
+        '',
+        'not a url',
+        `http://www.douyin.com/collection/${mixId}`,
+        `http://www.douyin.com/video/${videoId}`,
+        `https://evil.example/collection/${mixId}`,
+        `https://www.douyin.com.evil.example/collection/${mixId}`,
+        `https://www.douyin.com:8443/collection/${mixId}`,
+        `https://www.douyin.com:443/collection/${mixId}`,
+        `https://www.douyin.com:444/video/${videoId}`,
+        `https://user@www.douyin.com/collection/${mixId}`,
+        `https://user:pass@www.douyin.com/collection/${mixId}`,
+        `https://:pass@www.douyin.com/video/${videoId}`,
+        `https://@www.douyin.com/collection/${mixId}`,
+    ])('rejects untrusted or malformed target %j', (input) => {
+        expect(() => parseMixTarget(input)).toThrow(ArgumentError);
+    });
+
+    it('preserves null for absent numeric counts and keeps explicit 0 as 0', () => {
+        const missing = toMixRow({ aweme_id: '7700000000000000001', desc: 'missing stats' }, 1);
+        expect(missing).toMatchObject({
+            episode: 1,
+            duration_s: null,
+            digg: null,
+            comment: null,
+            collect: null,
+            share: null,
+        });
+
+        const explicitZero = toMixRow({
+            aweme_id: '7700000000000000002',
+            video: { duration: 0 },
+            statistics: { digg_count: 0, comment_count: 0, collect_count: 0, share_count: 0 },
+        }, 2);
+        expect(explicitZero).toMatchObject({
+            episode: 2,
+            duration_s: 0,
+            digg: 0,
+            comment: 0,
+            collect: 0,
+            share: 0,
+        });
     });
 
     it('lists every episode of a mix id across pages, de-duplicated, with the documented columns', async () => {

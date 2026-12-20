@@ -20,7 +20,7 @@ import { cli, Strategy } from '@jackwener/opencli/registry';
 import { ArgumentError, EmptyResultError } from '@jackwener/opencli/errors';
 import { browserFetch } from './_shared/browser-fetch.js';
 import { resolveToId } from './_shared/video-id.js';
-import { formatChinaTime, requireCount, walkPages } from './_shared/paging.js';
+import { formatChinaTime, numericOrNull, requireCount, walkPages } from './_shared/paging.js';
 
 export const PAGE_SIZE = 50;
 export const MAX_COMMENTS = 20000;
@@ -34,8 +34,8 @@ export function toCommentRow(c, awemeId, parentCid = '') {
         parent_cid: parentCid,
         user: c.user?.nickname ?? '',
         text: c.text ?? '',
-        likes: c.digg_count ?? 0,
-        replies: parentCid ? null : (c.reply_comment_total ?? 0),
+        likes: numericOrNull(c.digg_count),
+        replies: parentCid ? null : numericOrNull(c.reply_comment_total),
         time: formatChinaTime(c.create_time),
         ip_label: c.ip_label ?? '',
         aweme_id: awemeId,
@@ -50,6 +50,7 @@ cli({
     domain: 'www.douyin.com',
     strategy: Strategy.COOKIE,
     browser: true,
+    navigateBefore: false,
     example: 'opencli douyin comments 7697274002573872394 --limit 500 --replies -f json',
     args: [
         { name: 'target', required: true, positional: true, help: '视频 ID / 视频链接 / 分享短链' },
@@ -87,6 +88,7 @@ cli({
         try {
             await walkPages(page, (cursor) => browserFetch(page, 'GET',
                 `https://www.douyin.com/aweme/v1/web/comment/list/?${new URLSearchParams({ aweme_id: id, cursor: String(cursor), count: String(PAGE_SIZE), aid: '6383' })}`,
+                { retryRead: true },
             ), 'comments', limit, (c) => {
                 const row = toCommentRow(c, id);
                 if (!keep(row)) return false;
@@ -98,7 +100,7 @@ cli({
         }
 
         if (kwargs.replies === true) {
-            const threads = top.filter((r) => r.replies >= minReplies);
+            const threads = top.filter((r) => typeof r.replies === 'number' && r.replies >= minReplies);
             for (const [i, parent] of threads.entries()) {
                 if (rows.length >= limit) break;
                 const repliesBefore = rows.length - top.length;
@@ -106,7 +108,8 @@ cli({
                     await walkPages(page, async (cursor) => {
                         await page.wait({ time: REPLY_PAUSE_S[0] + Math.random() * (REPLY_PAUSE_S[1] - REPLY_PAUSE_S[0]) });
                         return browserFetch(page, 'GET',
-                            `https://www.douyin.com/aweme/v1/web/comment/list/reply/?${new URLSearchParams({ item_id: id, comment_id: parent.cid, cursor: String(cursor), count: String(PAGE_SIZE), aid: '6383' })}`);
+                            `https://www.douyin.com/aweme/v1/web/comment/list/reply/?${new URLSearchParams({ item_id: id, comment_id: parent.cid, cursor: String(cursor), count: String(PAGE_SIZE), aid: '6383' })}`,
+                            { retryRead: true });
                     }, 'comments', limit - rows.length, (c) => keep(toCommentRow(c, id, parent.cid)), 0);
                 } catch (error) {
                     throw withProgress(error, `at reply thread ${i + 1}/${threads.length} after ${top.length} top-level comments and ${repliesBefore} replies`);

@@ -2,6 +2,57 @@ import { ArgumentError, AuthRequiredError, CommandExecutionError } from '@jackwe
 
 export const LINKEDIN_DOMAIN = 'www.linkedin.com';
 
+// This function is serialized into the browser. Validate both the live tab
+// and the destination in the same evaluation that attaches the session header.
+export function linkedInFetch(path, options) {
+  const origin = 'https://www.linkedin.com';
+  const target = new URL(path, origin);
+  if (location.origin !== origin || target.origin !== origin || target.username || target.password
+      || !(target.pathname.startsWith('/voyager/api/') || target.pathname.startsWith('/sales-api/'))) {
+    throw new Error('Expected an API request from the LinkedIn tab to LinkedIn');
+  }
+  return fetch(target.href, { ...options, mode: 'same-origin', credentials: 'same-origin', redirect: 'error' });
+}
+
+// Keep request failures separate from ordinary JSON results and never
+// include response bodies or page exception text in diagnostics.
+async function readVoyagerJson(url, csrf, request) {
+  try {
+    const res = await request(url, {
+      headers: {
+        'csrf-token': csrf,
+        accept: 'application/json',
+        'x-restli-protocol-version': '2.0.0',
+      },
+    });
+    if (res.status === 401 || res.status === 403) return { authRequired: true, error: 'HTTP ' + res.status };
+    if (!res.ok) return { error: 'HTTP ' + res.status };
+    const contentType = res.headers?.get?.('content-type') || '';
+    if (/\btext\/html\b/i.test(contentType)) {
+      return { authRequired: true, error: 'HTML auth/checkpoint response' };
+    }
+    try {
+      return { json: await res.json() };
+    } catch {
+      return { error: 'response was not valid JSON' };
+    }
+  } catch {
+    return { error: 'request failed' };
+  }
+}
+
+export async function getVoyagerJson(page, path, csrf, label) {
+  const result = unwrapEvaluateResult(await page.evaluate(
+    `(${readVoyagerJson.toString()})(${JSON.stringify(path)}, ${JSON.stringify(csrf)}, ${linkedInFetch.toString()})`,
+  ));
+  if (result?.authRequired) throw new AuthRequiredError(LINKEDIN_DOMAIN, `LinkedIn ${label} requires login (${result.error})`);
+  if (result?.error || !result?.json || typeof result.json !== 'object' || Array.isArray(result.json)) {
+    throw new CommandExecutionError(`LinkedIn ${label} failed (${result?.error || 'expected JSON object'})`,
+      'Check the page in LinkedIn. For HTTP 429, wait before retrying.');
+  }
+  return result.json;
+}
+
 export function unwrapEvaluateResult(payload) {
   if (payload && typeof payload === 'object' && 'data' in payload && 'session' in payload) return payload.data;
   return payload;
@@ -117,30 +168,37 @@ export function requireStringArg(args, key, label = key) {
   return value;
 }
 
-export function parseLimit(value, fallback, max) {
+export function parseLimit(value, fallback, max, flag = '--limit') {
   if (value === undefined || value === null || value === '') return fallback;
   const parsed = Number(value);
   if (!Number.isInteger(parsed) || parsed < 1 || parsed > max) {
-    throw new ArgumentError(`--limit must be an integer between 1 and ${max}`);
+    throw new ArgumentError(`${flag} must be an integer between 1 and ${max}`);
   }
   return parsed;
 }
 
-export async function requireLinkedInCookie(page, context) {
-  let cookies;
-  try {
-    cookies = await page.getCookies({ url: 'https://www.linkedin.com' });
-  } catch (error) {
-    throw new CommandExecutionError(`LinkedIn cookie lookup failed: ${error?.message || error}`);
-  }
-  if (!Array.isArray(cookies)) {
+async function readLinkedInCookie(page, name) {
+  const cookies = await page.getCookies({ url: 'https://www.linkedin.com' });
+  if (!Array.isArray(cookies) || cookies.some(c => typeof c?.name !== 'string' || typeof c.value !== 'string')) {
     throw new CommandExecutionError('LinkedIn cookie lookup returned malformed payload');
   }
-  const jsession = cookies.find((c) => c.name === 'JSESSIONID')?.value;
-  if (!jsession) {
+  const raw = cookies.find(c => c.name === name)?.value ?? '';
+  const value = raw.startsWith('"') && raw.endsWith('"') && raw.length >= 2 ? raw.slice(1, -1) : raw;
+  if (!value.trim()) return '';
+  if (/["\s\x00-\x1f\x7f]/.test(value)) throw new CommandExecutionError('LinkedIn returned an invalid session cookie');
+  return value;
+}
+
+export async function hasLinkedInSession(page) {
+  return Boolean(await readLinkedInCookie(page, 'li_at'));
+}
+
+export async function requireLinkedInCookie(page, context) {
+  const csrf = await readLinkedInCookie(page, 'JSESSIONID');
+  if (!csrf) {
     throw new AuthRequiredError(LINKEDIN_DOMAIN, `${context} requires an active signed-in LinkedIn browser session.`);
   }
-  return jsession.replace(/^"|"$/g, '');
+  return csrf;
 }
 
 export function buildAuthProbeScript() {

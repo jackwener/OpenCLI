@@ -3,24 +3,21 @@
  *
  * In CDP mode we capture the real creator analytics API response so the list
  * includes stable note ids and detail-page URLs. If that capture is unavailable,
- * we fall back to the older interceptor and DOM parsing paths.
+ * we fall back to direct reads and scoped note-manager cards.
  *
  * Requires: logged into creator.xiaohongshu.com in Chrome.
  */
 import { cli, Strategy } from '@jackwener/opencli/registry';
-import { CommandExecutionError, EmptyResultError } from '@jackwener/opencli/errors';
+import { ArgumentError, AuthRequiredError, CommandExecutionError, EmptyResultError } from '@jackwener/opencli/errors';
+import { captureKey, parseCaptureMapPayload, withCreatorCapture } from './creator-capture.js';
+import { metricCount, CREATOR_NOTE_URL } from './note-helpers.js';
 import { unwrapEvaluateResult } from './shared.js';
-const DATE_LINE_RE = /^发布于 (\d{4}年\d{2}月\d{2}日 \d{2}:\d{2})$/;
-const METRIC_LINE_RE = /^\d+$/;
-const VISIBILITY_LINE_RE = /可见$/;
 const NOTE_ANALYZE_API_PATH = '/api/galaxy/creator/datacenter/note/analyze/list';
 const NOTE_ANALYZE_PAGE_SIZE = 10;
 const CAPTURE_POLL_ATTEMPTS = 20;
 const CAPTURE_POLL_INTERVAL_S = 0.5;
-const NOTE_DETAIL_PAGE_URL = 'https://creator.xiaohongshu.com/statistics/note-detail';
-const NOTE_ID_HTML_RE = /&quot;noteId&quot;:&quot;([0-9a-f]{24})&quot;/g;
 function buildNoteDetailUrl(noteId) {
-    return noteId ? `${NOTE_DETAIL_PAGE_URL}?noteId=${encodeURIComponent(noteId)}` : '';
+    return noteId ? `${CREATOR_NOTE_URL}?noteId=${encodeURIComponent(noteId)}` : '';
 }
 function formatPostTime(ts) {
     if (!ts)
@@ -30,7 +27,13 @@ function formatPostTime(ts) {
     const pad = (value) => String(value).padStart(2, '0');
     return `${date.getUTCFullYear()}年${pad(date.getUTCMonth() + 1)}月${pad(date.getUTCDate())}日 ${pad(date.getUTCHours())}:${pad(date.getUTCMinutes())}`;
 }
-export function parseCreatorNotesText(bodyText) {
+function noteMetrics([views = null, comments = null, likes = null, collects = null]) {
+    return { views, likes, collects, comments };
+}
+export function parseCreatorNotesText(bodyText, metricsFrom = noteMetrics) {
+    const DATE_LINE_RE = /^发布于 (\d{4}年\d{2}月\d{2}日 \d{2}:\d{2})$/;
+    const METRIC_LINE_RE = /^\d+$/;
+    const VISIBILITY_LINE_RE = /可见$/;
     const lines = bodyText
         .split('\n')
         .map((line) => line.trim())
@@ -63,183 +66,110 @@ export function parseCreatorNotesText(bodyText) {
             id: '',
             title,
             date: dateMatch[1],
-            views: metrics[0] ?? 0,
-            likes: metrics[2] ?? 0,
-            collects: metrics[3] ?? 0,
-            comments: metrics[1] ?? 0,
+            ...metricsFrom(metrics),
             url: '',
         });
         i = cursor - 1;
     }
     return results;
 }
-export function parseCreatorNoteIdsFromHtml(bodyHtml) {
-    const ids = [];
-    const seen = new Set();
-    for (const match of bodyHtml.matchAll(NOTE_ID_HTML_RE)) {
-        const id = match[1];
-        if (!id || seen.has(id))
-            continue;
-        seen.add(id);
-        ids.push(id);
-    }
-    return ids;
-}
-function mapDomCards(cards) {
-    return cards.map((card) => ({
-        id: card.id,
-        title: card.title,
-        date: card.date,
-        views: card.metrics[0] ?? 0,
-        likes: card.metrics[2] ?? 0,
-        collects: card.metrics[3] ?? 0,
-        comments: card.metrics[1] ?? 0,
-        url: buildNoteDetailUrl(card.id),
-    }));
-}
 // Runs in the page. The note-manager currently renders BEM `.note-card`
 // cards (#2707); older sessions still render `div.note` with `.title`,
 // `.time_status` and `.icon_list .icon`. Both carry the note id in
 // data-impression, and both list metrics as views / comments / likes /
 // collects / shares.
-function extractNoteManagerCards() {
-    const noteIdRe = /"noteId":"([0-9a-f]{24})"/;
+function extractNoteManagerCards(normalize, metricsFrom) {
+    const { origin, pathname } = document.location;
+    if (origin !== 'https://creator.xiaohongshu.com' || pathname !== '/new/note-manager') return null;
     const textOf = (el) => (el?.innerText ?? el?.textContent ?? '').trim();
     const current = document.querySelectorAll('.note-card');
     const cards = current.length > 0 ? current : document.querySelectorAll('div.note');
     return Array.from(cards).map((card) => {
         const impression = card.getAttribute('data-impression') || '';
-        const id = impression.match(noteIdRe)?.[1] || '';
+        let id = '';
+        try {
+            const noteId = JSON.parse(impression || '{}')?.noteId;
+            if (typeof noteId === 'string' && /^[0-9a-f]{24}$/i.test(noteId)) id = noteId;
+        } catch { /* A malformed impression carries no trustworthy identity. */ }
         const title = textOf(card.querySelector('.note-card__title, .title, .raw'));
         const date = textOf(card.querySelector('.note-card__time, .time_status, .time')).replace(/^发布于\s*/, '');
         const metrics = Array.from(card.querySelectorAll('.note-card__stat, .icon_list .icon'))
-            .map((el) => parseInt(textOf(el), 10))
-            .filter((value) => Number.isFinite(value));
-        return { id, title, date, metrics };
+            .map(el => {
+                const count = normalize(textOf(el));
+                return /^\d+$/.test(count) ? Number(count) : count || null;
+            });
+        return { id, title, date, ...metricsFrom(metrics) };
     });
 }
-const EXTRACT_NOTE_MANAGER_CARDS_JS = `(${extractNoteManagerCards.toString()})()`;
-function mapAnalyzeItems(items) {
-    return (items ?? []).map((item) => ({
-        id: item.id ?? '',
+const EXTRACT_NOTE_MANAGER_CARDS_JS = `(${extractNoteManagerCards})(${metricCount}, ${noteMetrics})`;
+function requireNoteIds(items) {
+    if (!Array.isArray(items) || items.some(item => typeof item?.id !== 'string' || !/^[a-f0-9]{24}$/i.test(item.id))) {
+        throw new CommandExecutionError('Creator Center returned a note without a valid ID.');
+    }
+    return items;
+}
+function completeNoteList(items, total, limit) {
+    if (!isAnalyzeCaptureComplete(items, total, limit)) {
+        throw new CommandExecutionError(
+            `xiaohongshu creator-notes: received ${items.length} of ${total} notes (requested ${limit}); refusing partial results`,
+        );
+    }
+    return items.slice(0, limit).map((item) => ({
+        id: item.id,
         title: item.title ?? '',
         date: formatPostTime(item.post_time),
-        views: item.read_count ?? 0,
-        likes: item.like_count ?? 0,
-        collects: item.fav_count ?? 0,
-        comments: item.comment_count ?? 0,
+        views: item.read_count ?? null,
+        likes: item.like_count ?? null,
+        collects: item.fav_count ?? null,
+        comments: item.comment_count ?? null,
+        shares: item.share_count ?? null,
+        impressions: item.imp_count ?? null,
+        followers_gained: item.increase_fans_count ?? null,
+        avg_watch_sec: item.view_time_avg ?? null,
+        cover_ctr: item.coverClickRate ?? null,
+        cover_url: item.cover_url ?? null,
         url: buildNoteDetailUrl(item.id),
     }));
-}
-// Capture the dashboard's signed /api/galaxy/* responses on window.__xhsCapture
-// since a direct fetch() from page.evaluate bypasses the x-s signing and gets 406.
-async function installXhsFetchCaptureHook(page) {
-    await page.evaluate(`(() => {
-    window.__xhsCapture = {};
-    if (window.__xhsCaptureInstalled) return;
-    window.__xhsCaptureInstalled = true;
-    const origFetch = window.fetch;
-    window.fetch = async function(...args) {
-      const resp = await origFetch.apply(this, args);
-      try {
-        const url = typeof args[0] === 'string' ? args[0] : (args[0] && args[0].url) || '';
-        if (url.includes('/api/galaxy/')) {
-          resp.clone().text().then((body) => {
-            try { window.__xhsCapture[url] = { status: resp.status, ok: resp.ok, body }; } catch (_) {}
-          }).catch(() => {});
-        }
-      } catch (_) {}
-      return resp;
-    };
-    const OrigXHR = window.XMLHttpRequest;
-    function HookedXHR() {
-      const xhr = new OrigXHR();
-      const origOpen = xhr.open;
-      let capturedUrl = '';
-      xhr.open = function(method, url, ...rest) {
-        capturedUrl = url;
-        return origOpen.call(this, method, url, ...rest);
-      };
-      xhr.addEventListener('load', () => {
-        try {
-          if (capturedUrl.includes('/api/galaxy/')) {
-            window.__xhsCapture[capturedUrl] = { status: xhr.status, ok: xhr.status >= 200 && xhr.status < 300, body: xhr.responseText };
-          }
-        } catch (_) {}
-      });
-      return xhr;
-    }
-    HookedXHR.prototype = OrigXHR.prototype;
-    for (const key of ['UNSENT', 'OPENED', 'HEADERS_RECEIVED', 'LOADING', 'DONE']) {
-      if (key in OrigXHR) HookedXHR[key] = OrigXHR[key];
-    }
-    window.XMLHttpRequest = HookedXHR;
-  })()`);
-}
-function parseCaptureMapPayload(raw) {
-    const payload = unwrapEvaluateResult(raw);
-    if (typeof payload === 'string') {
-        try {
-            return JSON.parse(payload);
-        }
-        catch {
-            return {};
-        }
-    }
-    if (payload && typeof payload === 'object' && !Array.isArray(payload)) {
-        return payload;
-    }
-    return {};
-}
-function getAnalyzeListPageNumber(url) {
-    try {
-        const parsed = new URL(url, 'https://creator.xiaohongshu.com');
-        const pageNum = Number.parseInt(parsed.searchParams.get('page_num') || '', 10);
-        if (Number.isFinite(pageNum) && pageNum > 0)
-            return pageNum;
-    }
-    catch { }
-    const match = String(url || '').match(/[?&]page_num=(\d+)/);
-    const pageNum = Number.parseInt(match?.[1] || '', 10);
-    return Number.isFinite(pageNum) && pageNum > 0 ? pageNum : Number.MAX_SAFE_INTEGER;
 }
 function harvestAnalyzeListCaptures(captureMap) {
     const items = [];
     const seen = new Set();
     let total = 0;
     const entries = Object.entries(captureMap)
-        .filter(([url]) => url.includes('/note/analyze/list'))
-        .sort(([a], [b]) => getAnalyzeListPageNumber(a) - getAnalyzeListPageNumber(b));
-    for (const [url, capture] of entries) {
+        .map(([url, data]) => [captureKey(url, [NOTE_ANALYZE_API_PATH]), data])
+        .filter(([key]) => key)
+        .sort(([a], [b]) => a.localeCompare(b, 'en', { numeric: true }));
+    for (const [, capture] of entries) {
+        if (capture?.status === 401) throw new AuthRequiredError('creator.xiaohongshu.com');
         if (!capture?.ok) continue;
+        let data;
         try {
-            const json = JSON.parse(capture.body);
-            const data = json?.data ?? {};
-            if (typeof data.total === 'number' && data.total > total) total = data.total;
-            for (const note of data.note_infos ?? []) {
-                if (!note?.id || seen.has(note.id)) continue;
-                seen.add(note.id);
-                items.push(note);
-            }
+            data = JSON.parse(capture.body)?.data;
+        } catch { /* Reject malformed analytics instead of using partial rows. */ }
+        if (!Array.isArray(data?.note_infos)) {
+            throw new CommandExecutionError('Creator Center returned an unreadable note list.');
         }
-        catch { }
+        if (Number.isSafeInteger(data.total) && data.total > total) total = data.total;
+        for (const note of requireNoteIds(data.note_infos)) {
+            if (seen.has(note.id)) continue;
+            seen.add(note.id);
+            items.push(note);
+        }
     }
     return { items, total };
 }
 function isAnalyzeCaptureComplete(items, total, limit) {
-    if (total <= 0)
-        return true;
-    return items.length >= Math.min(total, limit);
+    return total <= 0 || items.length >= total || items.length >= limit;
 }
-async function pollCaptureMap(page) {
-    let captureMap = {};
+async function pollAnalyzePages(page, read, before = 0) {
+    let result;
     for (let i = 0; i < CAPTURE_POLL_ATTEMPTS; i++) {
         await page.wait(CAPTURE_POLL_INTERVAL_S);
-        const raw = await page.evaluate('JSON.stringify(window.__xhsCapture || {})');
-        captureMap = parseCaptureMapPayload(raw);
-        if (Object.keys(captureMap).some((url) => url.includes('/note/analyze/list'))) break;
+        const map = await read();
+        result = harvestAnalyzeListCaptures(map);
+        if (result.items.length > before || (!before && Object.keys(map).length)) break;
     }
-    return captureMap;
+    return result;
 }
 // Fresh-published notes return title: "" from /note/analyze/list. Scrape the
 // /new/note-manager card DOM (under its "全部笔记" tab, which surfaces every
@@ -288,22 +218,10 @@ async function fetchNoteManagerTitleMap(page, neededCount) {
         return map;
     }
 }
-async function fetchCreatorNotesByCapture(page, limit) {
-    // Land on dashboard root before installing the hook so the data-analysis
-    // SPA navigation fires page_num=1's signed request UNDER the hook.
-    await page.goto('https://creator.xiaohongshu.com/statistics');
-    await installXhsFetchCaptureHook(page);
-    await page.evaluate(`(() => {
-    history.pushState({}, '', '/statistics/data-analysis?source=official');
-    window.dispatchEvent(new PopStateEvent('popstate'));
-  })()`);
-    let captureMap = await pollCaptureMap(page);
-    let { items, total } = harvestAnalyzeListCaptures(captureMap);
-    if (items.length === 0) return [];
-    const totalPages = total > 0 ? Math.ceil(total / NOTE_ANALYZE_PAGE_SIZE) : 1;
-    const neededPages = Math.min(totalPages, Math.ceil(limit / NOTE_ANALYZE_PAGE_SIZE));
-    for (let pageNum = 2; pageNum <= neededPages && items.length < limit; pageNum++) {
-        const clicked = unwrapEvaluateResult(await page.evaluate(`(() => {
+async function collectCreatorNotes(page, limit, read) {
+    let { items, total } = await pollAnalyzePages(page, read);
+    for (let pageNum = 2; pageNum <= Math.ceil(total / NOTE_ANALYZE_PAGE_SIZE) && items.length < limit; pageNum++) {
+        const clicked = unwrapEvaluateResult(await (page.evaluateOnce ?? page.evaluate).call(page, `(() => {
       const target = String(${pageNum});
       // .d-pagination-page renders the page number doubled (a visible span +
       // an accessibility span), so textContent for page 2 reads "22". Match
@@ -317,28 +235,18 @@ async function fetchCreatorNotesByCapture(page, limit) {
       return false;
     })()`));
         if (!clicked) break;
-        const before = items.length;
-        let advanced = false;
-        for (let attempt = 0; attempt < CAPTURE_POLL_ATTEMPTS; attempt++) {
-            await page.wait(CAPTURE_POLL_INTERVAL_S);
-            const raw = await page.evaluate('JSON.stringify(window.__xhsCapture || {})');
-            captureMap = parseCaptureMapPayload(raw);
-            const harvested = harvestAnalyzeListCaptures(captureMap);
-            if (harvested.items.length > before) {
-                items = harvested.items;
-                total = Math.max(total, harvested.total);
-                advanced = true;
-                break;
-            }
-        }
-        if (!advanced) break;
+        const next = await pollAnalyzePages(page, read, items.length);
+        if (next.items.length <= items.length) break;
+        items = next.items;
+        total = Math.max(total, next.total);
     }
-    if (!isAnalyzeCaptureComplete(items, total, limit)) {
-        throw new CommandExecutionError(`xiaohongshu creator-notes: captured ${items.length} of ${Math.min(total, limit)} expected analyze rows; refusing partial results`);
-    }
-    const notes = mapAnalyzeItems(items).slice(0, limit);
-    const missingTitles = notes.filter((note) => !note.title).length;
-    if (missingTitles > 0) {
+    return completeNoteList(items, total, limit);
+}
+
+async function fetchCreatorNotesByCapture(page, limit) {
+    const notes = await withCreatorCapture(page, [NOTE_ANALYZE_API_PATH], null,
+        read => collectCreatorNotes(page, limit, read));
+    if (notes.some(note => !note.title)) {
         const titleMap = await fetchNoteManagerTitleMap(page, notes.length);
         for (const note of notes) {
             if (!note.title && note.id && titleMap.has(note.id)) {
@@ -349,91 +257,73 @@ async function fetchCreatorNotesByCapture(page, limit) {
     return notes;
 }
 async function fetchCreatorNotesByApi(page, limit) {
-    const pageSize = Math.min(Math.max(limit, 10), 20);
-    const maxPages = Math.max(1, Math.ceil(limit / pageSize));
-    const notes = [];
+    const pageSize = NOTE_ANALYZE_PAGE_SIZE;
+    const maxPages = Math.ceil(limit / pageSize);
+    const notes = new Map();
+    let total = 0;
     await page.goto(`https://creator.xiaohongshu.com/statistics/data-analysis?type=0&page_size=${pageSize}&page_num=1`);
-    for (let pageNum = 1; pageNum <= maxPages && notes.length < limit; pageNum++) {
+    for (let pageNum = 1; pageNum <= maxPages && notes.size < limit; pageNum++) {
         const apiPath = `${NOTE_ANALYZE_API_PATH}?type=0&page_size=${pageSize}&page_num=${pageNum}`;
-        const fetched = await page.evaluate(`
+        const fetched = unwrapEvaluateResult(await page.evaluate(`
       async () => {
         try {
-          const resp = await fetch(${JSON.stringify(apiPath)}, { credentials: 'include' });
-          if (!resp.ok) return { error: 'HTTP ' + resp.status };
+          if (location.origin !== 'https://creator.xiaohongshu.com' || location.pathname.startsWith('/login')) return { status: 401 };
+          const resp = await fetch(${JSON.stringify(apiPath)}, { credentials: 'include', redirect: 'error' });
+          if (!resp.ok) return { status: resp.status };
           return await resp.json();
         } catch (e) {
           return { error: e?.message ?? String(e) };
         }
       }
-    `);
-        let items = fetched?.data?.note_infos ?? [];
-        if (!items.length) {
-            await page.installInterceptor(NOTE_ANALYZE_API_PATH);
-            await page.evaluate(`
-        async () => {
-          try {
-            await fetch(${JSON.stringify(apiPath)}, { credentials: 'include' });
-          } catch {}
-          return true;
+    `));
+        if (fetched?.status === 401) throw new AuthRequiredError('creator.xiaohongshu.com');
+        const data = fetched?.data;
+        if (Number.isSafeInteger(data?.total) && data.total > total) total = data.total;
+        if (!Array.isArray(data?.note_infos) || !data.note_infos.length) break;
+        const before = notes.size;
+        for (const note of requireNoteIds(data.note_infos)) {
+            if (!notes.has(note.id)) notes.set(note.id, note);
         }
-      `);
-            await page.wait(1);
-            const intercepted = await page.getInterceptedRequests();
-            const data = intercepted.find((entry) => Array.isArray(entry?.data?.note_infos));
-            items = data?.data?.note_infos ?? [];
-        }
-        if (!items.length)
-            break;
-        notes.push(...mapAnalyzeItems(items));
-        if (items.length < pageSize)
-            break;
+        if (notes.size === before || data.note_infos.length < pageSize || (total && notes.size >= total)) break;
     }
-    return notes.slice(0, limit);
+    return completeNoteList([...notes.values()], total, limit);
 }
 export async function fetchCreatorNotes(page, limit) {
+    if (!Number.isSafeInteger(limit) || limit < 1) {
+        throw new ArgumentError('limit must be a positive integer.', 'Pass --limit 10 to read the first ten notes.');
+    }
+    const captured = await fetchCreatorNotesByCapture(page, limit);
+    if (captured.length) return captured;
+    const direct = await fetchCreatorNotesByApi(page, limit);
+    if (direct.length) return direct;
+
+    await page.goto('https://creator.xiaohongshu.com/new/note-manager');
+    // Text has no stable identity. Parse it in the page, never pair it by
+    // position with an unrelated impression or transfer the page markup.
+    const readText = `(() => {
+        if (location.origin !== 'https://creator.xiaohongshu.com' || location.pathname !== '/new/note-manager') return null;
+        return (${parseCreatorNotesText})(document.body.innerText, ${noteMetrics}).slice(0, ${limit});
+    })()`;
+    const maxPageDowns = Math.ceil(limit / NOTE_ANALYZE_PAGE_SIZE) + 1;
     let notes = [];
-    try {
-        notes = await fetchCreatorNotesByCapture(page, limit);
+    for (let i = 0; i <= maxPageDowns; i++) {
+        const cards = unwrapEvaluateResult(await page.evaluate(EXTRACT_NOTE_MANAGER_CARDS_JS));
+        if (cards === null) throw new AuthRequiredError('creator.xiaohongshu.com');
+        if (!Array.isArray(cards)) throw new CommandExecutionError('Creator Center returned unreadable note cards.');
+        const rows = cards.filter(card => card.title && card.date);
+        if (rows.length) return rows.slice(0, limit).map(row => ({ ...row, url: buildNoteDetailUrl(row.id) }));
+        const text = unwrapEvaluateResult(await page.evaluate(readText));
+        if (text === null) throw new AuthRequiredError('creator.xiaohongshu.com');
+        if (!Array.isArray(text)) throw new CommandExecutionError('Creator Center returned unreadable note text.');
+        if (i > 0 && text.length <= notes.length) break;
+        notes = text;
+        if (notes.length >= limit || i === maxPageDowns) break;
+        await page.pressKey('PageDown');
+        await page.wait(1);
     }
-    catch (error) {
-        if (error instanceof CommandExecutionError) throw error;
-    }
-    if (notes.length === 0) {
-        notes = await fetchCreatorNotesByApi(page, limit);
-    }
-    if (notes.length === 0) {
-        await page.goto('https://creator.xiaohongshu.com/new/note-manager');
-        const maxPageDowns = Math.max(0, Math.ceil(limit / 10) + 1);
-        for (let i = 0; i <= maxPageDowns; i++) {
-            const domCards = unwrapEvaluateResult(await page.evaluate(EXTRACT_NOTE_MANAGER_CARDS_JS));
-            const parsedDomNotes = mapDomCards(Array.isArray(domCards) ? domCards : []).filter((note) => note.title && note.date);
-            if (parsedDomNotes.length > 0) {
-                notes = parsedDomNotes;
-            }
-            if (notes.length >= limit || (notes.length > 0 && i === 0))
-                break;
-            const body = await page.evaluate('() => ({ text: document.body.innerText, html: document.body.innerHTML })');
-            const bodyText = typeof body?.text === 'string' ? body.text : '';
-            const bodyHtml = typeof body?.html === 'string' ? body.html : '';
-            const parsedNotes = parseCreatorNotesText(bodyText);
-            const noteIds = parseCreatorNoteIdsFromHtml(bodyHtml);
-            notes = parsedNotes.map((note, index) => {
-                const id = noteIds[index] ?? '';
-                return {
-                    ...note,
-                    id,
-                    url: buildNoteDetailUrl(id),
-                };
-            });
-            if (notes.length >= limit || i === maxPageDowns)
-                break;
-            await page.pressKey('PageDown');
-            await page.wait(1);
-        }
-    }
-    return notes.slice(0, limit);
+    return notes;
 }
-cli({
+export const creatorNotesCommand = cli({
     site: 'xiaohongshu',
     name: 'creator-notes',
     access: 'read',
@@ -445,25 +335,29 @@ cli({
     args: [
         { name: 'limit', type: 'int', default: 20, help: 'Number of notes to return' },
     ],
-    columns: ['rank', 'id', 'title', 'date', 'views', 'likes', 'collects', 'comments', 'url'],
+    columns: ['rank', 'id', 'title', 'date', 'views', 'likes', 'collects', 'comments', 'shares', 'impressions', 'followers_gained', 'avg_watch_sec', 'cover_ctr', 'cover_url', 'url'],
     func: async (page, kwargs) => {
-        const limit = kwargs.limit || 20;
+        const limit = kwargs.limit ?? 20;
         const notes = await fetchCreatorNotes(page, limit);
         if (!Array.isArray(notes) || notes.length === 0) {
             throw new EmptyResultError('xiaohongshu creator-notes', 'No notes found. Ensure you are logged into creator.xiaohongshu.com and the account has published notes.');
         }
-        return notes
-            .slice(0, limit)
-            .map((n, i) => ({
+        return notes.map((note, i) => ({
             rank: i + 1,
-            id: n.id,
-            title: n.title,
-            date: n.date,
-            views: n.views,
-            likes: n.likes,
-            collects: n.collects,
-            comments: n.comments,
-            url: n.url,
+            id: note.id ?? '',
+            title: note.title ?? '',
+            date: note.date ?? '',
+            views: note.views ?? null,
+            likes: note.likes ?? null,
+            collects: note.collects ?? null,
+            comments: note.comments ?? null,
+            shares: note.shares ?? null,
+            impressions: note.impressions ?? null,
+            followers_gained: note.followers_gained ?? null,
+            avg_watch_sec: note.avg_watch_sec ?? null,
+            cover_ctr: note.cover_ctr ?? null,
+            cover_url: note.cover_url ?? null,
+            url: note.url ?? '',
         }));
     },
 });

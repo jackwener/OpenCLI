@@ -15,11 +15,13 @@ import { ArgumentError, CommandExecutionError, EmptyResultError } from '@jackwen
 import { browserFetch } from './_shared/browser-fetch.js';
 import { unwrapEvaluateResult } from './_shared/evaluate-result.js';
 import { resolveToId } from './_shared/video-id.js';
-import { formatChinaTime, requireCount, walkPages } from './_shared/paging.js';
+import { formatChinaTime, numericOrNull, requireCount, walkPages } from './_shared/paging.js';
 
 export const MAX_MIX_VIDEOS = 2000;
 const MIX_PAGE_SIZE = 20;
 const ID = /^\d{16,20}$/;
+const ALLOWED_HOSTS = new Set(['douyin.com', 'www.douyin.com', 'v.douyin.com', 'www.iesdouyin.com', 'iesdouyin.com']);
+const COLLECTION_HOSTS = new Set(['douyin.com', 'www.douyin.com']);
 export const MIX_COLUMNS = ['episode', 'aweme_id', 'desc', 'duration_s', 'digg', 'comment', 'collect', 'share', 'created', 'author', 'mix_id', 'mix_name', 'url'];
 
 /** `{ mixId }` for a mix id / collection URL, `{ video }` for anything that names a video. */
@@ -30,7 +32,18 @@ export function parseMixTarget(input) {
     let url;
     try { url = new URL(text); }
     catch { throw new ArgumentError(`"${text}" is not a Douyin mix id or URL`); }
-    const mixId = url.hostname === 'www.douyin.com' && url.protocol === 'https:'
+    if (
+        url.protocol !== 'https:'
+        || !ALLOWED_HOSTS.has(url.hostname)
+        || url.port
+        || url.username
+        || url.password
+        || /^https:\/\/[^/?#]*@/.test(text)
+        || /^https:\/\/[^/?#]+:\d+/.test(text)
+    ) {
+        throw new ArgumentError('Only HTTPS Douyin collection, video, or share URLs without explicit port or credentials are supported');
+    }
+    const mixId = COLLECTION_HOSTS.has(url.hostname)
         ? url.pathname.match(/^\/collection\/(\d{16,20})\/?$/)?.[1]
         : undefined;
     return mixId ? { mixId } : { video: text };
@@ -39,15 +52,16 @@ export function parseMixTarget(input) {
 export function toMixRow(a, fallbackEpisode) {
     const st = a.statistics || {};
     const id = String(a.aweme_id ?? '');
+    const durationMs = numericOrNull(a.video?.duration);
     return {
-        episode: a.mix_info?.statis?.current_episode ?? fallbackEpisode,
+        episode: numericOrNull(a.mix_info?.statis?.current_episode) ?? fallbackEpisode,
         aweme_id: id,
         desc: a.desc ?? '',
-        duration_s: Math.round((a.video?.duration ?? 0) / 1000),
-        digg: st.digg_count ?? 0,
-        comment: st.comment_count ?? 0,
-        collect: st.collect_count ?? 0,
-        share: st.share_count ?? 0,
+        duration_s: durationMs === null ? null : Math.round(durationMs / 1000),
+        digg: numericOrNull(st.digg_count),
+        comment: numericOrNull(st.comment_count),
+        collect: numericOrNull(st.collect_count),
+        share: numericOrNull(st.share_count),
         created: formatChinaTime(a.create_time),
         author: a.author?.nickname ?? '',
         mix_id: String(a.mix_info?.mix_id ?? ''),
@@ -64,6 +78,7 @@ cli({
     domain: 'www.douyin.com',
     strategy: Strategy.COOKIE,
     browser: true,
+    navigateBefore: false,
     example: 'opencli douyin mix 7697274036942571554 --limit 200 -f json',
     args: [
         { name: 'target', required: true, positional: true, help: 'mix_id / https://www.douyin.com/collection/<mix_id> / 合集内任一视频的链接' },
@@ -90,9 +105,11 @@ cli({
             if (!id) throw new ArgumentError(`没能从输入里解析出视频 ID: ${target.video}`);
             await page.goto(`https://www.douyin.com/video/${id}`);
             await page.wait({ time: 2.5 });
-            const data = await browserFetch(page, 'GET', `https://www.douyin.com/aweme/v1/web/aweme/detail/?${new URLSearchParams({ aweme_id: id, aid: '6383' })}`);
+            const data = await browserFetch(page, 'GET', `https://www.douyin.com/aweme/v1/web/aweme/detail/?${new URLSearchParams({ aweme_id: id, aid: '6383' })}`, { retryRead: true });
             const d = data?.aweme_detail;
-            if (!d || String(d.aweme_id) !== id) throw new CommandExecutionError('Douyin detail response has an invalid or mismatched aweme_id');
+            if (!d || typeof d !== 'object' || Array.isArray(d) || d.aweme_id !== id) {
+                throw new CommandExecutionError('Douyin detail response has an invalid or mismatched aweme_id');
+            }
             mixId = String(d.mix_info?.mix_id ?? '');
             if (!ID.test(mixId)) throw new EmptyResultError('douyin mix', `视频 ${id} 不属于任何合集`);
         }
@@ -101,6 +118,7 @@ cli({
         const seen = new Set();
         await walkPages(page, (cursor) => browserFetch(page, 'GET',
             `https://www.douyin.com/aweme/v1/web/mix/aweme/?${new URLSearchParams({ mix_id: mixId, cursor: String(cursor), count: String(MIX_PAGE_SIZE), aid: '6383' })}`,
+            { retryRead: true },
         ), 'aweme_list', limit, (a) => {
             const row = toMixRow(a, rows.length + 1);
             if (!row.aweme_id || seen.has(row.aweme_id)) return false;

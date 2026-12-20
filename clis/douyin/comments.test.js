@@ -1,8 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
 import { getRegistry } from '@jackwener/opencli/registry';
 import { ArgumentError, CommandExecutionError, EmptyResultError } from '@jackwener/opencli/errors';
-import './comments.js';
-import { walkPages } from './_shared/paging.js';
+import { toCommentRow } from './comments.js';
+import { MAX_PAGES, walkPages } from './_shared/paging.js';
 
 const id = '7697274002573872394';
 const command = [...getRegistry().values()].find((c) => c.site === 'douyin' && c.name === 'comments');
@@ -44,9 +44,34 @@ function threadedSite() {
 }
 
 describe('douyin comments', () => {
-    it('is a read-only cookie command on www.douyin.com with the documented columns', () => {
-        expect(command).toMatchObject({ access: 'read', browser: true, domain: 'www.douyin.com' });
+    it('is a read-only cookie command on www.douyin.com with navigateBefore disabled and the documented columns', () => {
+        expect(command).toMatchObject({ access: 'read', browser: true, domain: 'www.douyin.com', navigateBefore: false });
         expect(command.columns).toEqual(['rank', 'cid', 'parent_cid', 'user', 'text', 'likes', 'replies', 'time', 'ip_label', 'aweme_id']);
+    });
+
+    it('preserves null for absent comment counts and keeps explicit 0 as 0', async () => {
+        expect(toCommentRow({ cid: 'c1', text: 'missing counts' }, id)).toMatchObject({
+            likes: null,
+            replies: null,
+        });
+        expect(toCommentRow({ cid: 'c2', text: 'explicit zero', digg_count: 0, reply_comment_total: 0 }, id)).toMatchObject({
+            likes: 0,
+            replies: 0,
+        });
+        expect(toCommentRow({ cid: 'r1', text: 'reply', digg_count: 0, reply_comment_total: 5 }, id, 'c1')).toMatchObject({
+            likes: 0,
+            replies: null,
+        });
+
+        const page = pageFor(() => ({
+            status_code: 0,
+            comments: [{ cid: 'c1', text: 'no counts', user: { nickname: 'u1' } }],
+            cursor: 50,
+            has_more: 0,
+        }));
+        const rows = await command.func(page, { target: id, limit: 10, replies: true });
+        expect(rows[0]).toMatchObject({ cid: 'c1', likes: null, replies: null });
+        expect(page.urls).toHaveLength(1);
     });
 
     it('pages top-level comments to the end at 50 per page, de-duplicated, in China time', async () => {
@@ -164,8 +189,56 @@ describe('douyin comments', () => {
         const page = { wait: vi.fn() };
         const pages = [{ list: [1, 2], cursor: 2, has_more: 1 }, { list: [3], cursor: 3, has_more: 0 }];
         const seen = [];
-        await walkPages(page, async (cursor) => pages[cursor === 0 ? 0 : 1], 'list', 10, (x) => seen.push(x));
+        const result = await walkPages(page, async (cursor) => pages[cursor === 0 ? 0 : 1], 'list', 10, (x) => { seen.push(x); return true; });
         expect(seen).toEqual([1, 2, 3]);
+        expect(result).toEqual({ pages: 2, kept: 3, truncated: false });
         expect(page.wait).toHaveBeenCalledTimes(1);
+    });
+
+    it('walkPages caps runaway pagination at MAX_PAGES and writes an honest stderr warning', async () => {
+        expect(MAX_PAGES).toBeGreaterThanOrEqual(400);
+        const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+        try {
+            const page = { wait: vi.fn() };
+            const seen = [];
+            let calls = 0;
+            const result = await walkPages(
+                page,
+                async (cursor) => ({ list: [++calls], cursor: cursor + 1, has_more: 1 }),
+                'list',
+                100,
+                (x) => { seen.push(x); return true; },
+                0.5,
+                3,
+            );
+            expect(calls).toBe(3);
+            expect(seen).toEqual([1, 2, 3]);
+            expect(result).toEqual({ pages: 3, kept: 3, truncated: true });
+            expect(page.wait).toHaveBeenCalledTimes(2);
+            expect(stderr).toHaveBeenCalledWith(expect.stringContaining('page cap (3 pages'));
+        } finally {
+            stderr.mockRestore();
+        }
+    });
+
+    it('walkPages does not warn when pagination ends naturally on the maxPages boundary', async () => {
+        const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+        try {
+            const page = { wait: vi.fn() };
+            let calls = 0;
+            const result = await walkPages(
+                page,
+                async (cursor) => ({ list: [++calls], cursor: cursor + 1, has_more: calls < 2 ? 1 : 0 }),
+                'list',
+                100,
+                () => true,
+                0,
+                2,
+            );
+            expect(result).toEqual({ pages: 2, kept: 2, truncated: false });
+            expect(stderr).not.toHaveBeenCalled();
+        } finally {
+            stderr.mockRestore();
+        }
     });
 });

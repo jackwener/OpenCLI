@@ -16,7 +16,7 @@ cli({
   columns: ['rank', 'symbol', 'name', 'changePercent', 'heat', 'tags'],
   func: async (page, kwargs) => {
     await page.goto(TDX_HOT_URL);
-    await page.wait({ timeout: 15000 });
+    await page.wait({ selector: 'div.top-cell[data-code]', timeout: 15 });
     const data = await page.evaluate(`
       (() => {
         const cleanText = (el) => (el?.textContent || '').replace(/\\s+/g, ' ').trim();
