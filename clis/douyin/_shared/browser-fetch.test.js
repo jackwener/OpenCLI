@@ -207,3 +207,83 @@ it.each(['network', 'timeout'])('distinguishes %s failures without depending on 
     };
     expect(await readFailure(page, endpoint, { timeoutMs: 5 })).toMatchObject({ code: 'COMMAND_EXEC', details: { reason } });
 });
+
+it('fails as SECURITY_BLOCK instead of hanging when a stalled request ignores AbortController', async () => {
+    const page = {
+        evaluate: vi.fn(script => new Function('fetch', `return (${script});`)(() => new Promise(() => {}))),
+    };
+    const error = await readFailure(page, `${endpoint}?a_bogus=secret-token`, { timeoutMs: 20 });
+    expect(error).toMatchObject({
+        code: 'SECURITY_BLOCK',
+        message: expect.stringMatching(/did not settle/),
+        hint: expect.stringMatching(/verification/i),
+        details: { reason: 'stalled' },
+    });
+    expect(JSON.stringify(error)).not.toContain('secret-token');
+});
+
+it('retries a detached GET once only when retryRead is explicitly opted in', async () => {
+    const optedIn = {
+        wait: vi.fn(),
+        evaluateOnce: vi.fn()
+            .mockRejectedValueOnce(new Error('Detached while handling command.'))
+            .mockResolvedValueOnce({ httpStatus: 200, data: { status_code: 0, ok: true } }),
+    };
+    await expect(browserFetch(optedIn, 'GET', endpoint, { retryRead: true })).resolves.toEqual({ status_code: 0, ok: true });
+    expect(optedIn.evaluateOnce).toHaveBeenCalledTimes(2);
+    expect(optedIn.wait).toHaveBeenCalledTimes(1);
+
+    const structuredDetach = {
+        wait: vi.fn(),
+        evaluateOnce: vi.fn()
+            .mockRejectedValueOnce(Object.assign(new Error('diagnostic-only'), { code: 'detached_mid_command' }))
+            .mockResolvedValueOnce({ httpStatus: 200, data: { status_code: 0, ok: true } }),
+    };
+    await expect(browserFetch(structuredDetach, 'GET', endpoint, { retryRead: true })).resolves.toEqual({ status_code: 0, ok: true });
+    expect(structuredDetach.evaluateOnce).toHaveBeenCalledTimes(2);
+
+    const secondDetach = {
+        wait: vi.fn(),
+        evaluateOnce: vi.fn().mockRejectedValue(Object.assign(new Error('Detached while handling command.'), { code: 'detached_mid_command' })),
+    };
+    await expect(browserFetch(secondDetach, 'GET', endpoint, { retryRead: true })).rejects.toMatchObject({
+        code: 'detached_mid_command',
+    });
+    expect(secondDetach.evaluateOnce).toHaveBeenCalledTimes(2);
+
+    const nonDetach = {
+        wait: vi.fn(),
+        evaluateOnce: vi.fn().mockRejectedValue(new Error('Execution context was destroyed')),
+    };
+    await expect(browserFetch(nonDetach, 'GET', endpoint, { retryRead: true })).rejects.toMatchObject({
+        code: 'COMMAND_EXEC',
+    });
+    expect(nonDetach.evaluateOnce).toHaveBeenCalledTimes(1);
+
+    const unknownOutcome = {
+        wait: vi.fn(),
+        evaluateOnce: vi.fn().mockRejectedValue(Object.assign(new Error('Detached while handling command.'), { code: 'command_result_unknown' })),
+    };
+    await expect(browserFetch(unknownOutcome, 'GET', endpoint, { retryRead: true })).rejects.toMatchObject({
+        code: 'command_result_unknown',
+    });
+    expect(unknownOutcome.evaluateOnce).toHaveBeenCalledTimes(1);
+});
+
+it('never retries detach for default GET or for POST writes even if retryRead is passed', async () => {
+    const defaultGet = {
+        wait: vi.fn(),
+        evaluateOnce: vi.fn().mockRejectedValue(new Error('Detached while handling command.')),
+    };
+    await expect(browserFetch(defaultGet, 'GET', endpoint)).rejects.toMatchObject({ code: 'COMMAND_EXEC' });
+    expect(defaultGet.evaluateOnce).toHaveBeenCalledTimes(1);
+    expect(defaultGet.wait).not.toHaveBeenCalled();
+
+    const postWrite = {
+        wait: vi.fn(),
+        evaluateOnce: vi.fn().mockRejectedValue(new Error('Detached while handling command.')),
+    };
+    await expect(browserFetch(postWrite, 'POST', endpoint, { retryRead: true })).rejects.toMatchObject({ code: 'COMMAND_EXEC' });
+    expect(postWrite.evaluateOnce).toHaveBeenCalledTimes(1);
+    expect(postWrite.wait).not.toHaveBeenCalled();
+});
