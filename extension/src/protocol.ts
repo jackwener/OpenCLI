@@ -22,7 +22,8 @@ export type Action =
   | 'network-capture-read'
   | 'wait-download'
   | 'cdp'
-  | 'frames';
+  | 'frames'
+  | 'interact';
 
 export interface Command {
   /** Unique request ID */
@@ -35,6 +36,8 @@ export interface Command {
   page?: string;
   /** JS code to evaluate in page context (exec action) */
   code?: string;
+  /** Internal idempotent setup after a confirmed navigate. Never set for user scripts. */
+  navigationSettle?: boolean;
   chromeMethod?: string;
   chromeArgs?: unknown[];
   /** Browser session name for tab/page continuity. */
@@ -43,10 +46,10 @@ export interface Command {
   surface?: 'browser' | 'adapter';
   /** Adapter site session lifecycle. Persistent site sessions do not idle-expire. */
   siteSession?: 'ephemeral' | 'persistent';
-  /** URL to navigate to (navigate action) */
+  /** URL to navigate to (navigate action), or of the one tab to bind (bind action) */
   url?: string;
-  /** Sub-operation for tabs: list, new, close, select */
-  op?: 'list' | 'new' | 'close' | 'select';
+  /** Sub-operation for tabs or interact: list/new/new-fresh/close/select or click/hover/dblclick/resolve */
+  op?: 'list' | 'new' | 'new-fresh' | 'close' | 'select' | 'click' | 'hover' | 'dblclick' | 'resolve';
   /** Tab index for tabs select/close */
   index?: number;
   /** Cookie domain filter */
@@ -81,6 +84,15 @@ export interface Command {
   idleTimeout?: number;
   /** Frame index for cross-frame operations (0-based, from 'frames' action) */
   frameIndex?: number;
+  /** Structured locator for `interact` (Codex playwright_locator_* equivalent). */
+  locator?: {
+    css?: string;
+    role?: string;
+    name?: string;
+    label?: string;
+    text?: string;
+    testid?: string;
+  };
   /** Browser profile/context REQUIRED by the CLI (--profile / env). Used by the daemon for strict routing. */
   contextId?: string;
   /**
@@ -115,6 +127,8 @@ export interface Result {
   /** Error message on failure */
   error?: string;
   /** Stable machine-readable error code on failure */
+  /** command_expired precedes dispatch. evaluation_failed denotes a page exception
+   * whose message must never be interpreted as a transport retry signal. */
   errorCode?: string;
   /** Optional recovery hint for agent-facing CLI output */
   errorHint?: string;
@@ -138,3 +152,10 @@ export const DAEMON_PING_URL = `http://${DAEMON_HOST}:${DAEMON_PORT}/ping`;
 export const WS_RECONNECT_BASE_DELAY = 2000;
 /** Max reconnect delay (ms) — kept short since daemon is long-lived */
 export const WS_RECONNECT_MAX_DELAY = 5000;
+
+export class CommandFailure extends Error {
+  constructor(readonly code: string, message: string, readonly hint?: string) {
+    super(message);
+    this.name = 'CommandFailure';
+  }
+}

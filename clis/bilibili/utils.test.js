@@ -127,12 +127,18 @@ describe('parseDurationText', () => {
         expect(parseDurationText('1:02:03')).toBe(3723);
     });
 
+    it('accepts four-digit minute totals that search returns for 合集 videos', () => {
+        expect(parseDurationText('1413:45')).toBe(84825);
+        expect(parseDurationText('2398:14')).toBe(143894);
+    });
+
     it('passes through numbers and returns 0 for anything unparseable', () => {
         expect(parseDurationText(434)).toBe(434);
         expect(parseDurationText('')).toBe(0);
         expect(parseDurationText(undefined)).toBe(0);
         expect(parseDurationText('直播中')).toBe(0);
         expect(parseDurationText('12')).toBe(0);
+        expect(parseDurationText('9'.repeat(400) + ':01')).toBe(0);
     });
 });
 
@@ -159,4 +165,8 @@ describe('httpsUrl', () => {
         expect(httpsUrl('https://i0.hdslb.com/a.jpg')).toBe('https://i0.hdslb.com/a.jpg');
         expect(httpsUrl(undefined)).toBe('');
     });
+});
+
+it.each(['1:60', '1:60:01', 9007199254740992])('keeps invalid duration %s out of elapsed seconds', value => {
+    expect(parseDurationText(value)).toBe(0);
 });

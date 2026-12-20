@@ -8,7 +8,7 @@
 |---------|-------------|
 | `opencli linux-do feed` | Browse topics (site-wide, by tag, or by category) |
 | `opencli linux-do categories` | List all categories |
-| `opencli linux-do tags` | List popular tags |
+| `opencli linux-do tags` | List popular tags with the ID, name and slug accepted by `feed --tag` |
 | `opencli linux-do search <query>` | Search topics |
 | `opencli linux-do topic <id>` | View topic posts |
 | `opencli linux-do topic-content <id>` | Read the main topic body as Markdown |

@@ -15,3 +15,8 @@ export function managedPluginPath(root: string, name: unknown): string {
   }
   return target;
 }
+
+/** Temporary siblings created by a transactional install or rollback. */
+export function isPluginSwap(name: string): boolean {
+  return /^\..+\.(?:tmp|bak)-\d+-\d+-[0-9a-f]*$/.test(name);
+}

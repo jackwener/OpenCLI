@@ -1,8 +1,9 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { cli, Strategy } from '@jackwener/opencli/registry';
-import { formatCookieHeader, httpDownload } from '@jackwener/opencli/download';
+import { httpDownload } from '@jackwener/opencli/download';
 import { ArgumentError, CommandExecutionError, EmptyResultError } from '@jackwener/opencli/errors';
+import { parsePixivImageUrl } from './image-url.js';
 import { pixivFetch } from './utils.js';
 import { fetchCurrentBookmarks, normalizeBookmarkType } from './bookmark-utils.js';
 import {
@@ -15,36 +16,10 @@ import {
   prepareNovelFile,
 } from './novel-download-utils.js';
 
-const IMAGE_CONTENT_TYPES = new Map([
-  ['.jpg', 'image/jpeg'],
-  ['.jpeg', 'image/jpeg'],
-  ['.png', 'image/png'],
-  ['.gif', 'image/gif'],
-  ['.webp', 'image/webp'],
-]);
-
 function requireExecute(value) {
   if (value !== true) {
     throw new ArgumentError('Refusing to write local Pixiv downloads: pass --execute');
   }
-}
-
-function parsePixivImageUrl(value, label) {
-  if (typeof value !== 'string' || !value) {
-    throw new CommandExecutionError(`${label} returned a missing image URL`);
-  }
-  let url;
-  try {
-    url = new URL(value);
-  } catch {
-    throw new CommandExecutionError(`${label} returned a malformed image URL`);
-  }
-  const extension = path.extname(url.pathname).toLowerCase();
-  const contentType = IMAGE_CONTENT_TYPES.get(extension);
-  if (url.protocol !== 'https:' || url.hostname !== 'i.pximg.net' || url.username || url.password || url.port || !contentType) {
-    throw new CommandExecutionError(`${label} returned an untrusted Pixiv image URL`);
-  }
-  return { url: url.href, extension, contentType };
 }
 
 async function prepareIllustPlan(page, row, outputRoot) {
@@ -89,7 +64,7 @@ function validateImageDownload(result, file) {
   }
 }
 
-async function commitIllustPlan(plan, cookies) {
+async function commitIllustPlan(plan) {
   const parent = path.dirname(plan.finalPath);
   let staging;
   try {
@@ -98,7 +73,7 @@ async function commitIllustPlan(plan, cookies) {
     for (const file of plan.files) {
       const destination = path.join(staging, file.filename);
       const result = await httpDownload(file.url, destination, {
-        cookies,
+        allowHttpUrl: url => Boolean(parsePixivImageUrl(url, 'Pixiv image download')),
         headers: { Referer: 'https://www.pixiv.net/' },
         timeout: 60000,
         includeContentType: true,
@@ -183,31 +158,13 @@ cli({
       targets.add(target);
     }
 
-    let cookies = '';
-    if (type === 'illust') {
-      let rawCookies;
-      try {
-        rawCookies = await page.getCookies({ domain: 'pixiv.net' });
-      } catch (error) {
-        throw new CommandExecutionError(`Pixiv cookie lookup failed: ${error?.message || error}`);
-      }
-      if (!Array.isArray(rawCookies)) {
-        throw new CommandExecutionError('Pixiv cookie lookup returned malformed data');
-      }
-      try {
-        cookies = formatCookieHeader(rawCookies);
-      } catch (error) {
-        throw new CommandExecutionError(`Pixiv cookie lookup returned malformed entries: ${error?.message || error}`);
-      }
-    }
-
     const committed = [];
     try {
       const results = [];
       for (const plan of plans) {
         const destination = plan.kind === 'novel'
           ? commitNovelFile(plan)
-          : await commitIllustPlan(plan, cookies);
+          : await commitIllustPlan(plan);
         committed.push(plan);
         const id = type === 'novel' ? plan.row.novel_id : plan.row.illust_id;
         results.push({
