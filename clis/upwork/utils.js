@@ -321,3 +321,49 @@ export const DETAIL_COLUMNS = [
     'clientCountry', 'clientSpent', 'clientHires', 'clientRating',
     'proposalsCount', 'publishedOn', 'url',
 ];
+
+// The page returns job records only. jobsToListRows owns the output contract.
+export const READ_SEARCH_RESULTS = String.raw`(async () => {
+    const text = el => (el?.innerText ?? el?.textContent ?? '').trim();
+    const visible = card => {
+        if (card.closest('[hidden], [inert], [aria-hidden="true"]')) return false;
+        for (let node = card; node; node = node.parentElement) {
+            const style = getComputedStyle(node);
+            if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+        }
+        return true;
+    };
+    const readCard = card => {
+        const link = card.querySelector('h2 a[href*="/jobs/"]');
+        const href = new URL(link.href, location.href);
+        const ciphertext = href.origin === 'https://www.upwork.com'
+            ? href.pathname.match(/^\/jobs\/[^/]*?(~0[12]\d+)\/?$/)?.[1] : null;
+        const info = text(card.querySelector('[data-test="JobInfo"]'));
+        const budget = info.match(/\$([\d,.]+)(?:\s*[-–]\s*\$([\d,.]+))?/);
+        const amount = budget?.[1].replace(/,/g, '');
+        const client = text(card.querySelector('[data-test="JobInfoClient"]'));
+        return {
+            ciphertext, title: text(link),
+            type: /Fixed[- ]price/i.test(info) ? 1 : /Hourly/i.test(info) ? 2 : null,
+            hourlyBudget: { min: amount, max: budget?.[2]?.replace(/,/g, '') },
+            amount: { amount },
+            tierText: info.match(/Entry Level|Intermediate|Expert/i)?.[0],
+            proposalsTier: text(card.querySelector('[data-test="proposals-tier"]')).replace(/^Proposals:\s*/i, ''),
+            skills: Array.from(card.querySelectorAll('[data-test="token"]'), el => ({ name: text(el) })),
+            client: { location: { country: client.match(/Location\s+([^\n]+)/i)?.[1] } },
+        };
+    };
+    for (let i = 0; i <= 30; i++) {
+        if (/\/(ab\/account-security\/login|nx\/login)/.test(location.pathname)) return { onLogin: true };
+        if (document.title.toLowerCase().includes('just a moment') || document.querySelector('[id^="cf-"]')) return { challenge: true };
+        if (location.origin !== 'https://www.upwork.com' || !/^\/nx\/search\/jobs\/?$/.test(location.pathname)) return { redirected: true };
+        const jobs = window.__NUXT__?.state?.jobsSearch?.jobs;
+        if (Array.isArray(jobs) && jobs.length) return { ready: true, jobs };
+        const cards = Array.from(document.querySelectorAll('article:has(h2 a[href*="/jobs/"])'))
+            .filter(visible);
+        if (cards.length) return { ready: true, jobs: cards.map(readCard) };
+        if (Array.isArray(jobs)) return { ready: true, jobs };
+        if (i < 30) await new Promise(resolve => setTimeout(resolve, 500));
+    }
+    return { ready: false };
+})()`;

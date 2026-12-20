@@ -55,19 +55,23 @@ function extractEntries(timeline) {
     if (!timeline || !Array.isArray(timeline.instructions)) return null;
     const out = [];
     for (const inst of timeline.instructions) {
-        const entries = inst?.addEntries?.entries;
-        if (Array.isArray(entries)) out.push(...entries);
+        if (!inst || typeof inst !== 'object' || Array.isArray(inst)) return null;
+        if (!('addEntries' in inst)) continue;
+        const entries = inst.addEntries?.entries;
+        if (!Array.isArray(entries)) return null;
+        out.push(...entries);
     }
     return out;
 }
 
 function joinEntryToTweet(entry, tweets, users) {
     const tweetId = entry?.content?.item?.content?.tweet?.id;
-    if (!tweetId) return null;
+    if (typeof tweetId !== 'string' || !/^\d+$/.test(tweetId)) return null;
     const tw = tweets?.[tweetId];
-    if (!tw) return null;
+    if (!tw || (tw.id_str != null && tw.id_str !== tweetId) || !tw.user_id_str) return null;
     const user = users?.[tw.user_id_str] || null;
-    if (typeof user?.screen_name !== 'string' || !user.screen_name) return null;
+    if (typeof user?.screen_name !== 'string' || !/^[A-Za-z0-9_]{1,15}$/.test(user.screen_name)) return null;
+    if (user.id_str != null && user.id_str !== tw.user_id_str) return null;
     return { tweetId, tweet: tw, user };
 }
 
@@ -90,10 +94,8 @@ function shapeRow({ tweetId, tweet, user }) {
 }
 
 function parseDeviceFollow(payload, seen) {
-    if (!payload?.globalObjects || typeof payload.globalObjects !== 'object') return null;
-    const tweets = payload?.globalObjects?.tweets || {};
-    const users = payload?.globalObjects?.users || {};
-    if (typeof tweets !== 'object' || typeof users !== 'object') return null;
+    const { tweets = {}, users = {} } = payload?.globalObjects ?? {};
+    if (![payload?.globalObjects, tweets, users].every(value => value && typeof value === 'object' && !Array.isArray(value))) return null;
     const entries = extractEntries(payload?.timeline);
     if (!entries) return null;
     const rows = [];
@@ -102,6 +104,9 @@ function parseDeviceFollow(payload, seen) {
     for (const entry of entries) {
         const hasTweetEntry = Boolean(entry?.content?.item?.content?.tweet?.id);
         if (!hasTweetEntry) {
+            // Only recognized navigation entries may omit the tweet identity.
+            const cursor = entry?.content?.operation?.cursor;
+            if (cursor?.cursorType === 'Top' || cursor?.cursorType === 'Bottom') continue;
             malformedEntries++;
             continue;
         }
@@ -144,24 +149,22 @@ cli({
             'X-Twitter-Active-User': 'yes',
         });
         const data = await page.evaluate(`async () => {
+        if (location.origin !== 'https://x.com') return { errorKind: 'origin' };
         try {
-          const r = await fetch("${apiUrl}", { method: "GET", headers: ${headers}, credentials: 'include' });
+          const r = await fetch("https://x.com${apiUrl}", { headers: ${headers}, credentials: 'same-origin', redirect: 'error' });
           if (!r.ok) return { error: r.status };
           try {
             return await r.json();
-          } catch (e) {
-            return { errorKind: 'non_json', detail: String(e && e.message || e) };
+          } catch {
+            return { errorKind: 'non_json' };
           }
-        } catch (e) {
-          return { errorKind: 'exception', detail: String(e && e.message || e) };
+        } catch {
+          return { errorKind: 'exception' };
         }
       }`);
-        if (data?.errorKind === 'non_json') {
-            throw new CommandExecutionError(`Twitter device-follow returned non-JSON response: ${data.detail || 'unknown parse error'}`);
-        }
-        if (data?.errorKind === 'exception') {
-            throw new CommandExecutionError(`Twitter device-follow fetch failed: ${data.detail || 'unknown error'}`);
-        }
+        if (data?.errorKind === 'origin') throw new CommandExecutionError('Unexpected origin for X device-follow request');
+        if (data?.errorKind === 'non_json') throw new CommandExecutionError('Twitter device-follow returned a non-JSON response');
+        if (data?.errorKind === 'exception') throw new CommandExecutionError('Twitter device-follow fetch failed');
         if (data?.error) {
             if (data.error === 401 || data.error === 403) {
                 throw new AuthRequiredError('x.com', `Twitter device-follow returned HTTP ${data.error}`);

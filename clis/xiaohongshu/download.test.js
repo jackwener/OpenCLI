@@ -1,13 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-const { mockDownloadMedia, mockFormatCookieHeader } = vi.hoisted(() => ({
-    mockDownloadMedia: vi.fn(),
-    mockFormatCookieHeader: vi.fn(() => 'a=b'),
-}));
+const mockDownloadMedia = vi.hoisted(() => vi.fn());
 vi.mock('@jackwener/opencli/download/media-download', () => ({
     downloadMedia: mockDownloadMedia,
-}));
-vi.mock('@jackwener/opencli/download', () => ({
-    formatCookieHeader: mockFormatCookieHeader,
 }));
 import { getRegistry } from '@jackwener/opencli/registry';
 import { CommandExecutionError, EmptyResultError } from '@jackwener/opencli/errors';
@@ -42,9 +36,30 @@ describe('xiaohongshu download', () => {
     const command = getRegistry().get('xiaohongshu/download');
     beforeEach(() => {
         mockDownloadMedia.mockReset();
-        mockFormatCookieHeader.mockClear();
         mockDownloadMedia.mockResolvedValue([{ index: 1, type: 'video', status: 'success', size: '1 MB' }]);
     });
+    it.each(['https://www.xiaohongshu.com/explore', 'https://other.test/explore/69bc166f000000001a02069a',
+        'https://www.xiaohongshu.com/explore/69bc166f000000001a02069a/extra'])(
+        'does not borrow media after a redirect to %s', async url => {
+            const dom = new JSDOM('<div class="swiper-slide"><img src="https://sns-img-bd.xhscdn.com/feed.jpg"></div>',
+                { url, runScripts: 'outside-only' });
+            const page = createPageMock();
+            page.evaluate.mockImplementation(js => dom.window.eval(js));
+            try {
+                await expect(command.func(page, {
+                    'note-id': 'https://www.xiaohongshu.com/explore/69bc166f000000001a02069a?xsec_token=fixture',
+                })).rejects.toMatchObject({ code: 'COMMAND_EXEC' });
+                expect(mockDownloadMedia).not.toHaveBeenCalled();
+            } finally { dom.window.close(); }
+        },
+    );
+
+    it('does not name a download after a noncanonical short link result', async () => {
+        const page = createPageMock({ noteId: 'abc123', media: [{ type: 'image', url: 'https://sns-img-bd.xhscdn.com/cover' }] });
+        await expect(command.func(page, { 'note-id': 'https://xhslink.com/o/example' })).rejects.toMatchObject({ code: 'COMMAND_EXEC' });
+        expect(mockDownloadMedia).not.toHaveBeenCalled();
+    });
+
     it('preserves short links for navigation but uses canonical note id for output naming', async () => {
         const page = createPageMock({
             noteId: '69bc166f000000001a02069a',
@@ -53,13 +68,23 @@ describe('xiaohongshu download', () => {
         const shortUrl = 'http://xhslink.com/o/4MKEjsZnhCz';
         await command.func(page, { 'note-id': shortUrl, output: './out' });
         expect(page.goto.mock.calls[0][0]).toBe(shortUrl);
+        expect(page.getCookies).not.toHaveBeenCalled();
+        expect(mockDownloadMedia.mock.calls[0][1]).not.toHaveProperty('cookies');
         expect(mockDownloadMedia).toHaveBeenCalledWith([{ type: 'video', url: 'https://sns-video-hw.xhscdn.com/example.mp4' }], expect.objectContaining({
             output: './out',
             subdir: '69bc166f000000001a02069a',
             filenamePrefix: '69bc166f000000001a02069a',
-            cookies: 'a=b',
         }));
     });
+    it.each(['https://xhscdn.com.example.net/a', 'https://example.org/xhscdn', 'file:///a', 'https://a.xhscdn.com:8443/a'])(
+        'rejects a forged page result before downloading %s', async url => {
+            const page = createPageMock({ noteId: '69bc166f000000001a02069a', media: [{ type: 'video', url }] });
+            await expect(command.func(page, { 'note-id': 'https://xhslink.com/o/example' }))
+                .rejects.toBeInstanceOf(CommandExecutionError);
+            expect(page.getCookies).not.toHaveBeenCalled();
+            expect(mockDownloadMedia).not.toHaveBeenCalled();
+        },
+    );
     it('preserves full note URL with xsec_token for navigation', async () => {
         const page = createPageMock({
             noteId: '69bc166f000000001a02069a',
@@ -75,7 +100,7 @@ describe('xiaohongshu download', () => {
     });
     it('uses canonical note id for signed user profile note URLs', async () => {
         const page = createPageMock({
-            noteId: '',
+            noteId: '69bc166f000000001a02069a',
             media: [{ type: 'image', url: 'https://ci.xiaohongshu.com/example.jpg' }],
         });
         const fullUrl = 'https://www.xiaohongshu.com/user/profile/user123/69bc166f000000001a02069a?xsec_token=abc&xsec_source=pc_user';
@@ -146,7 +171,7 @@ describe('xiaohongshu download buildDownloadExtractJs carousel ordering (JSDOM)'
             dom.window.__INITIAL_STATE__ = initialState;
         }
         const js = buildDownloadExtractJs('69f9716c000000003601f90e');
-        return dom.window.eval(js);
+        try { return dom.window.eval(js); } finally { dom.window.close(); }
     }
 
     it('preserves carousel order from __INITIAL_STATE__ imageList over DOM discovery order', () => {
@@ -335,5 +360,34 @@ describe('xiaohongshu download buildDownloadExtractJs carousel ordering (JSDOM)'
         expect(images).toEqual(['https://sns-img-bd.xhscdn.com/cover.jpg']);
         expect(videos).toEqual(['https://sns-video-bd.xhscdn.com/test.mp4']);
         expect(result.media.map((m) => m.type)).toEqual(['video', 'image']);
+    });
+
+    function videoUrls(stream, extra = {}) {
+        const video = { ...extra, media: { stream } };
+        const noteDetailMap = { '69f9716c000000003601f90e': { note: { video } } };
+        const result = runExtract({ initialState: { note: { noteDetailMap } } });
+        return result.media.filter(item => item.type === 'video').map(item => item.url);
+    }
+
+    it('chooses one usable highest-resolution master in either orientation', () => {
+        const base = 'https://sns-video-bd.xhscdn.com/';
+        expect(videoUrls({
+            h264: [{ masterUrl: base + '720', height: 1280, width: 720 }],
+            h265: [{ masterUrl: base + '1080', height: 1080, width: 1920 }],
+            h266: [{ masterUrl: 'https://xhscdn.com.example.org/v', width: 3840, height: 2160 }],
+        }, { originVideoKey: 'origin' })).toEqual([base + '1080']);
+    });
+    it('uses codec compatibility before bitrate at equal resolution', () => {
+        const base = 'https://sns-video-bd.xhscdn.com/';
+        expect(videoUrls({
+            h264: [{ masterUrl: base + 'low', height: 1080, videoBitrate: 1 },
+                { masterUrl: base + 'high', height: 1080, videoBitrate: 2 }],
+            h265: [{ masterUrl: base + 'hevc', height: 1080, videoBitrate: 3 }],
+        })).toEqual([base + 'high']);
+    });
+    it('supports single-codec and origin fallback without downloading blob URLs', () => {
+        const base = 'https://sns-video-bd.xhscdn.com/';
+        expect(videoUrls({ h264: null, av1: [{ masterUrl: base + 'av1' }] })).toEqual([base + 'av1']);
+        expect(videoUrls({}, { url: 'blob:fake', consumer: { originVideoKey: 'origin' } })).toEqual([base + 'origin']);
     });
 });

@@ -1,5 +1,8 @@
 import { describe, expect, it } from 'vitest';
+import { AuthRequiredError, CommandExecutionError } from '@jackwener/opencli/errors';
 import {
+  hasLinkedInSession,
+  requireLinkedInCookie,
   canonicalizeLinkedInThreadUrl,
   decodeLinkedInSafetyUrl,
   escapeRestliValue,
@@ -75,5 +78,29 @@ describe('linkedin shared helpers', () => {
     expect(looksLinkedInAuthWall('https://www.linkedin.com/login')).toBe(true);
     expect(looksLinkedInAuthWall('Please sign in to continue')).toBe(true);
     expect(looksLinkedInAuthWall('请登录后继续')).toBe(true);
+  });
+});
+
+describe('LinkedIn session lookup', () => {
+  const read = value => requireLinkedInCookie({
+    getCookies: async () => [{ name: 'JSESSIONID', value }],
+  }, 'test');
+
+  it('accepts a plain or quoted session without modifying its contents', async () => {
+    await expect(read('ajax:123=')).resolves.toBe('ajax:123=');
+    await expect(read('"ajax:123="')).resolves.toBe('ajax:123=');
+  });
+
+  it.each(['""', '   '])('requires login for an empty session (%j)', async value => {
+    await expect(read(value)).rejects.toBeInstanceOf(AuthRequiredError);
+  });
+
+  it.each(['"unclosed', 'line\nbreak', 42])('rejects a malformed session (%j) before building requests', async value => {
+    await expect(read(value)).rejects.toBeInstanceOf(CommandExecutionError);
+  });
+
+  it('does not use a CSRF cookie as evidence of a signed-in account', async () => {
+    const page = { getCookies: async () => [{ name: 'JSESSIONID', value: 'fixture' }] };
+    await expect(hasLinkedInSession(page)).resolves.toBe(false);
   });
 });

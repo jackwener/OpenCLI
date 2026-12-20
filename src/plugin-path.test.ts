@@ -10,7 +10,6 @@ const fixture = await vi.hoisted(async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-plugin-containment-'));
   return { root, plugins: path.join(root, '.opencli', 'plugins'), repo: path.join(root, 'repository') };
 });
-vi.mock('./discovery.js', () => ({ PLUGINS_DIR: fixture.plugins }));
 vi.mock('node:child_process', () => ({
   execSync: vi.fn(),
   execFileSync: vi.fn((command, args) => {
@@ -24,6 +23,7 @@ import { installPlugin, uninstallPlugin, updatePlugin, readLockFile, writeLockFi
 
 beforeEach(() => {
   vi.stubEnv('HOME', fixture.root);
+  vi.stubEnv('OPENCLI_CONFIG_DIR', path.join(fixture.root, '.opencli'));
   fs.rmSync(path.join(fixture.root, '.opencli'), { recursive: true, force: true });
   fs.rmSync(fixture.repo, { recursive: true, force: true });
   fs.mkdirSync(fixture.plugins, { recursive: true });
@@ -97,6 +97,28 @@ describe('plugin containment at mutation boundaries', () => {
     expect(() => updatePlugin('safe')).toThrow('Invalid plugin directory name');
     expect(fs.readFileSync(path.join(repoDir, 'keep.txt'), 'utf8')).toBe('original repository');
     expect(fs.readFileSync(file, 'utf8')).toBe('do not delete');
+  });
+  it('removes a dangling plugin link and lock entry after the source moves', () => {
+    const name = 'moved-plugin';
+    manifest({ name });
+    installPlugin(fixture.repo);
+    const moved = path.join(fixture.root, 'moved');
+    fs.renameSync(fixture.repo, moved);
+    const link = path.join(fixture.plugins, name);
+    expect(fs.lstatSync(link).isSymbolicLink()).toBe(true);
+    expect(fs.existsSync(link)).toBe(false);
+
+    uninstallPlugin(name);
+
+    expect(fs.lstatSync(link, { throwIfNoEntry: false })).toBeUndefined();
+    expect(Object.hasOwn(readLockFile(), name)).toBe(false);
+    expect(installPlugin(moved)).toBe(name);
+  });
+  it('treats a dangling install as occupied until uninstalled', () => {
+    manifest({ name: 'occupied' });
+    const link = path.join(fixture.plugins, 'occupied');
+    fs.symlinkSync(path.join(fixture.root, 'missing'), link, process.platform === 'win32' ? 'junction' : 'dir');
+    expect(() => installPlugin(fixture.repo)).toThrow('already installed');
   });
   it.each(['ordinary-name', '__proto__', 'constructor'])('keeps local symlink install/update/uninstall working for %s', name => {
     manifest({ name });

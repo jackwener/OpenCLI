@@ -1,92 +1,44 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { getRegistry } from '@jackwener/opencli/registry';
 import { log } from '@jackwener/opencli/logger';
 import { fetchPrivateApi } from './utils.js';
 import './shelf.js';
+import './ai-outline.js';
 describe('weread private API regression', () => {
-    beforeEach(() => {
+    afterEach(() => {
+        vi.unstubAllGlobals();
         vi.restoreAllMocks();
     });
-    it('uses browser cookies and Node fetch for private API requests', async () => {
-        const mockPage = {
-            getCookies: vi.fn()
-                .mockResolvedValueOnce([
-                { name: 'wr_vid', value: 'vid123', domain: 'i.weread.qq.com' },
-            ])
-                .mockResolvedValueOnce([
-                { name: 'wr_name', value: 'alice', domain: 'weread.qq.com' },
-            ]),
-            evaluate: vi.fn(),
-        };
-        const fetchMock = vi.fn().mockResolvedValue({
-            ok: true,
-            status: 200,
-            json: () => Promise.resolve({ title: 'Test Book', errcode: 0 }),
-        });
+    it.each([
+        ['/book/info', 'https://weread.qq.com/web/book/info'],
+        ['/book/bookmarklist', 'https://weread.qq.com/web/book/bookmarklist'],
+        ['/review/list', 'https://weread.qq.com/web/review/list'],
+        ['/user/notebooks', 'https://i.weread.qq.com/user/notebooks'],
+    ])('uses only the browser cookies for the actual %s URL', async (path, endpoint) => {
+        const page = { getCookies: vi.fn(async ({ url }) => url ? [{ name: 'scope', value: 'matched' }] : [{ name: 'other', value: 'unrelated' }]) };
+        const fetchMock = vi.fn(async () => Response.json({ errcode: 0 }));
         vi.stubGlobal('fetch', fetchMock);
-        const result = await fetchPrivateApi(mockPage, '/book/info', { bookId: '123' });
-        expect(result.title).toBe('Test Book');
-        expect(mockPage.getCookies).toHaveBeenCalledTimes(2);
-        expect(mockPage.getCookies).toHaveBeenCalledWith({ url: 'https://i.weread.qq.com/book/info?bookId=123' });
-        expect(mockPage.getCookies).toHaveBeenCalledWith({ domain: 'weread.qq.com' });
-        expect(mockPage.evaluate).not.toHaveBeenCalled();
-        expect(fetchMock).toHaveBeenCalledWith('https://i.weread.qq.com/book/info?bookId=123', expect.objectContaining({
-            headers: expect.objectContaining({
-                Cookie: 'wr_name=alice; wr_vid=vid123',
-            }),
+        await fetchPrivateApi(page, path, { bookId: 'a b' });
+        const url = endpoint + '?bookId=a+b';
+        expect(page.getCookies.mock.calls).toEqual([[{ url }]]);
+        expect(fetchMock).toHaveBeenCalledWith(url, expect.objectContaining({
+            headers: expect.objectContaining({ Cookie: 'scope=matched' }),
+            redirect: 'error',
         }));
     });
-    it('merges host-only main-domain cookies into private API requests', async () => {
-        // Simulates host-only cookies on weread.qq.com that don't match i.weread.qq.com by URL
-        const mockPage = {
-            getCookies: vi.fn()
-                .mockResolvedValueOnce([]) // URL lookup returns nothing for i.weread.qq.com
-                .mockResolvedValueOnce([
-                { name: 'wr_skey', value: 'skey-host', domain: 'weread.qq.com' },
-                { name: 'wr_vid', value: 'vid-host', domain: 'weread.qq.com' },
-            ]),
-            evaluate: vi.fn(),
-        };
-        const fetchMock = vi.fn().mockResolvedValue({
-            ok: true,
-            status: 200,
-            json: () => Promise.resolve({ title: 'Book', errcode: 0 }),
-        });
+    it('uses the session for chapter metadata only, keeping the public outline request anonymous', async () => {
+        const page = { getCookies: vi.fn().mockResolvedValue([{ name: 'scope', value: 'matched' }]) };
+        const fetchMock = vi.fn()
+            .mockResolvedValueOnce(Response.json({ data: [{ updated: [{ chapterUid: 2 }] }] }))
+            .mockResolvedValueOnce(Response.json({ itemsArray: [] }));
         vi.stubGlobal('fetch', fetchMock);
-        await fetchPrivateApi(mockPage, '/book/info', { bookId: '42' });
-        expect(mockPage.getCookies).toHaveBeenCalledTimes(2);
-        expect(mockPage.getCookies).toHaveBeenCalledWith({ url: 'https://i.weread.qq.com/book/info?bookId=42' });
-        expect(mockPage.getCookies).toHaveBeenCalledWith({ domain: 'weread.qq.com' });
-        expect(fetchMock).toHaveBeenCalledWith('https://i.weread.qq.com/book/info?bookId=42', expect.objectContaining({
-            headers: expect.objectContaining({
-                Cookie: 'wr_skey=skey-host; wr_vid=vid-host',
-            }),
-        }));
-    });
-    it('prefers API-subdomain cookies over main-domain cookies on name collision', async () => {
-        const mockPage = {
-            getCookies: vi.fn()
-                .mockResolvedValueOnce([
-                { name: 'wr_skey', value: 'from-api', domain: 'i.weread.qq.com' },
-            ])
-                .mockResolvedValueOnce([
-                { name: 'wr_skey', value: 'from-main', domain: 'weread.qq.com' },
-                { name: 'wr_vid', value: 'vid-main', domain: 'weread.qq.com' },
-            ]),
-            evaluate: vi.fn(),
-        };
-        const fetchMock = vi.fn().mockResolvedValue({
-            ok: true,
-            status: 200,
-            json: () => Promise.resolve({ title: 'Book', errcode: 0 }),
-        });
-        vi.stubGlobal('fetch', fetchMock);
-        await fetchPrivateApi(mockPage, '/book/info', { bookId: '99' });
-        expect(fetchMock).toHaveBeenCalledWith('https://i.weread.qq.com/book/info?bookId=99', expect.objectContaining({
-            headers: expect.objectContaining({
-                Cookie: 'wr_skey=from-api; wr_vid=vid-main',
-            }),
-        }));
+        await expect(getRegistry().get('weread/ai-outline').func(page, { 'book-id': '1' })).rejects.toMatchObject({ code: 'NOT_FOUND' });
+        expect(page.getCookies.mock.calls).toEqual([[{ url: 'https://weread.qq.com/web/book/chapterInfos' }]]);
+        const [[, chapters], [, outline]] = fetchMock.mock.calls;
+        expect(chapters.method).toBe('POST');
+        expect(chapters.headers.Cookie).toBe('scope=matched');
+        expect(outline.headers).not.toHaveProperty('Cookie');
+        expect(JSON.parse(outline.body)).toEqual({ bookId: '1', chapterUids: [2] });
     });
     it('maps unauthenticated private API responses to AUTH_REQUIRED', async () => {
         const mockPage = {
@@ -155,13 +107,7 @@ describe('weread private API regression', () => {
         const command = getRegistry().get('weread/shelf');
         expect(command?.func).toBeTypeOf('function');
         const mockPage = {
-            getCookies: vi.fn()
-                .mockResolvedValueOnce([
-                { name: 'wr_vid', value: 'vid123', domain: 'i.weread.qq.com' },
-            ])
-                .mockResolvedValueOnce([
-                { name: 'wr_name', value: 'alice', domain: 'weread.qq.com' },
-            ]),
+            getCookies: vi.fn().mockResolvedValue([{ name: 'wr_vid', value: 'vid123', domain: 'weread.qq.com' }]),
             evaluate: vi.fn(),
         };
         const fetchMock = vi.fn().mockResolvedValue({
@@ -179,12 +125,11 @@ describe('weread private API regression', () => {
         vi.stubGlobal('fetch', fetchMock);
         const result = await command.func(mockPage, { limit: 1 });
         expect(mockPage.evaluate).not.toHaveBeenCalled();
-        expect(fetchMock).toHaveBeenCalledWith('https://i.weread.qq.com/shelf/sync?synckey=0&lectureSynckey=0', expect.any(Object));
-        expect(mockPage.getCookies).toHaveBeenCalledTimes(2);
+        expect(fetchMock).toHaveBeenCalledWith('https://weread.qq.com/web/shelf/sync?synckey=0&lectureSynckey=0', expect.any(Object));
+        expect(mockPage.getCookies).toHaveBeenCalledTimes(1);
         expect(mockPage.getCookies).toHaveBeenCalledWith({
-            url: 'https://i.weread.qq.com/shelf/sync?synckey=0&lectureSynckey=0',
+            url: 'https://weread.qq.com/web/shelf/sync?synckey=0&lectureSynckey=0',
         });
-        expect(mockPage.getCookies).toHaveBeenCalledWith({ domain: 'weread.qq.com' });
         expect(result).toEqual([
             {
                 title: 'Deep Work',
@@ -200,11 +145,8 @@ describe('weread private API regression', () => {
         const warnSpy = vi.spyOn(log, 'warn').mockImplementation(() => { });
         const mockPage = {
             getCookies: vi.fn()
-                // fetchPrivateApi: URL lookup (i.weread.qq.com)
                 .mockResolvedValueOnce([{ name: 'wr_skey', value: 'skey123', domain: '.weread.qq.com' }])
-                // fetchPrivateApi: domain lookup (weread.qq.com)
-                .mockResolvedValueOnce([{ name: 'wr_skey', value: 'skey123', domain: '.weread.qq.com' }])
-                // loadWebShelfSnapshot: domain lookup for wr_vid
+                // loadWebShelfSnapshot: current browser identity
                 .mockResolvedValueOnce([{ name: 'wr_vid', value: 'vid-current', domain: '.weread.qq.com' }]),
             goto: vi.fn().mockResolvedValue(undefined),
             evaluate: vi.fn().mockImplementation(async (source) => {
@@ -242,7 +184,7 @@ describe('weread private API regression', () => {
         }));
         const result = await command.func(mockPage, { limit: 1 });
         expect(mockPage.goto).toHaveBeenCalledWith('https://weread.qq.com/web/shelf');
-        expect(mockPage.getCookies).toHaveBeenCalledWith({ domain: 'weread.qq.com' });
+        expect(mockPage.getCookies).toHaveBeenCalledWith({ url: 'https://weread.qq.com/web/shelf' });
         expect(mockPage.evaluate).toHaveBeenCalledTimes(1);
         expect(warnSpy).toHaveBeenCalledWith('WeRead private API auth expired; showing cached shelf data from localStorage. Results may be stale, and detail commands may still require re-login.');
         expect(result).toEqual([
@@ -259,11 +201,8 @@ describe('weread private API regression', () => {
         expect(command?.func).toBeTypeOf('function');
         const mockPage = {
             getCookies: vi.fn()
-                // fetchPrivateApi: URL lookup (i.weread.qq.com)
                 .mockResolvedValueOnce([{ name: 'wr_skey', value: 'skey123', domain: '.weread.qq.com' }])
-                // fetchPrivateApi: domain lookup (weread.qq.com)
-                .mockResolvedValueOnce([{ name: 'wr_skey', value: 'skey123', domain: '.weread.qq.com' }])
-                // loadWebShelfSnapshot: domain lookup for wr_vid
+                // loadWebShelfSnapshot: current browser identity
                 .mockResolvedValueOnce([{ name: 'wr_vid', value: 'vid-current', domain: '.weread.qq.com' }]),
             goto: vi.fn().mockResolvedValue(undefined),
             evaluate: vi.fn().mockResolvedValue({
@@ -283,18 +222,15 @@ describe('weread private API regression', () => {
             message: 'Not logged in to WeRead',
         });
         expect(mockPage.goto).toHaveBeenCalledWith('https://weread.qq.com/web/shelf');
-        expect(mockPage.getCookies).toHaveBeenCalledWith({ domain: 'weread.qq.com' });
+        expect(mockPage.getCookies).toHaveBeenCalledWith({ url: 'https://weread.qq.com/web/shelf' });
     });
     it('returns an empty list when the current session cache is confirmed but empty', async () => {
         const command = getRegistry().get('weread/shelf');
         expect(command?.func).toBeTypeOf('function');
         const mockPage = {
             getCookies: vi.fn()
-                // fetchPrivateApi: URL lookup (i.weread.qq.com)
                 .mockResolvedValueOnce([{ name: 'wr_skey', value: 'skey123', domain: '.weread.qq.com' }])
-                // fetchPrivateApi: domain lookup (weread.qq.com)
-                .mockResolvedValueOnce([{ name: 'wr_skey', value: 'skey123', domain: '.weread.qq.com' }])
-                // loadWebShelfSnapshot: domain lookup for wr_vid
+                // loadWebShelfSnapshot: current browser identity
                 .mockResolvedValueOnce([{ name: 'wr_vid', value: 'vid-current', domain: '.weread.qq.com' }]),
             goto: vi.fn().mockResolvedValue(undefined),
             evaluate: vi.fn().mockResolvedValue({
@@ -311,7 +247,7 @@ describe('weread private API regression', () => {
         }));
         const result = await command.func(mockPage, { limit: 20 });
         expect(mockPage.goto).toHaveBeenCalledWith('https://weread.qq.com/web/shelf');
-        expect(mockPage.getCookies).toHaveBeenCalledWith({ domain: 'weread.qq.com' });
+        expect(mockPage.getCookies).toHaveBeenCalledWith({ url: 'https://weread.qq.com/web/shelf' });
         expect(result).toEqual([]);
     });
     it('falls back to raw book cache order when shelf indexes are unavailable', async () => {
@@ -319,11 +255,8 @@ describe('weread private API regression', () => {
         expect(command?.func).toBeTypeOf('function');
         const mockPage = {
             getCookies: vi.fn()
-                // fetchPrivateApi: URL lookup (i.weread.qq.com)
                 .mockResolvedValueOnce([{ name: 'wr_skey', value: 'skey123', domain: '.weread.qq.com' }])
-                // fetchPrivateApi: domain lookup (weread.qq.com)
-                .mockResolvedValueOnce([{ name: 'wr_skey', value: 'skey123', domain: '.weread.qq.com' }])
-                // loadWebShelfSnapshot: domain lookup for wr_vid
+                // loadWebShelfSnapshot: current browser identity
                 .mockResolvedValueOnce([{ name: 'wr_vid', value: 'vid-current', domain: '.weread.qq.com' }]),
             goto: vi.fn().mockResolvedValue(undefined),
             evaluate: vi.fn().mockResolvedValue({
@@ -349,8 +282,8 @@ describe('weread private API regression', () => {
             json: () => Promise.resolve({ errcode: -2012, errmsg: '登录超时' }),
         }));
         const result = await command.func(mockPage, { limit: 2 });
-        expect(mockPage.getCookies).toHaveBeenCalledWith({ url: 'https://i.weread.qq.com/shelf/sync?synckey=0&lectureSynckey=0' });
-        expect(mockPage.getCookies).toHaveBeenCalledWith({ domain: 'weread.qq.com' });
+        expect(mockPage.getCookies).toHaveBeenCalledWith({ url: 'https://weread.qq.com/web/shelf/sync?synckey=0&lectureSynckey=0' });
+        expect(mockPage.getCookies).toHaveBeenCalledWith({ url: 'https://weread.qq.com/web/shelf' });
         expect(result).toEqual([
             {
                 title: '置身事内：中国政府与经济发展',

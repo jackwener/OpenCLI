@@ -18,7 +18,6 @@ import { ArgumentError } from '@jackwener/opencli/errors';
 import {
     classifyXueqiuCommentsResponse,
     collectCommentRows,
-    mergeUniqueCommentRows,
     normalizeCommentItem,
     normalizeSymbolInput,
 } from './comments.js';
@@ -47,55 +46,20 @@ describe('xueqiu comments', () => {
             status: 401,
             contentType: 'application/json',
             json: null,
-            textSnippet: '',
         })).toMatchObject({ kind: 'auth' });
-    });
-    it('classifies html challenge pages as anti-bot failures', () => {
-        expect(classifyXueqiuCommentsResponse({
-            status: 200,
-            contentType: 'text/html',
-            json: null,
-            textSnippet: '<textarea id="renderData">{"_waf_bd8ce2ce37":"token"}</textarea>',
-        })).toMatchObject({ kind: 'anti-bot' });
-    });
-    it('classifies 403 html challenge pages as anti-bot failures', () => {
-        expect(classifyXueqiuCommentsResponse({
-            status: 403,
-            contentType: 'text/html',
-            json: null,
-            textSnippet: '<textarea id="renderData">{"_waf_bd8ce2ce37":"token"}</textarea>',
-        })).toMatchObject({ kind: 'anti-bot' });
-    });
-    it('classifies 403 html challenge pages without waf markers as anti-bot failures', () => {
-        expect(classifyXueqiuCommentsResponse({
-            status: 403,
-            contentType: 'text/html',
-            json: null,
-            textSnippet: '<html><body>security challenge required</body></html>',
-        })).toMatchObject({ kind: 'anti-bot' });
     });
     it('does not misclassify generic html error pages as anti-bot failures', () => {
         expect(classifyXueqiuCommentsResponse({
             status: 500,
             contentType: 'text/html',
             json: null,
-            textSnippet: '<html><body>server error</body></html>',
         })).toMatchObject({ kind: 'incompatible' });
-    });
-    it('classifies html login pages as auth failures', () => {
-        expect(classifyXueqiuCommentsResponse({
-            status: 200,
-            contentType: 'text/html',
-            json: null,
-            textSnippet: '<html><body>login required</body></html>',
-        })).toMatchObject({ kind: 'auth' });
     });
     it('classifies invalid-symbol json envelopes as argument failures', () => {
         expect(classifyXueqiuCommentsResponse({
             status: 200,
             contentType: 'application/json',
             json: { success: false, error: 'invalid symbol format' },
-            textSnippet: '',
         })).toMatchObject({ kind: 'argument' });
     });
     it('does not misclassify required-field backend errors as auth failures', () => {
@@ -103,7 +67,6 @@ describe('xueqiu comments', () => {
             status: 200,
             contentType: 'application/json',
             json: { success: false, message: 'symbol is required' },
-            textSnippet: '',
         })).toMatchObject({ kind: 'incompatible' });
     });
     it('classifies json responses without a usable list as incompatible', () => {
@@ -111,7 +74,6 @@ describe('xueqiu comments', () => {
             status: 200,
             contentType: 'application/json',
             json: { success: true, data: { next_max_id: 1 } },
-            textSnippet: '',
         })).toMatchObject({ kind: 'incompatible' });
     });
     it('classifies empty discussion lists as empty results', () => {
@@ -119,7 +81,6 @@ describe('xueqiu comments', () => {
             status: 200,
             contentType: 'application/json',
             json: { list: [] },
-            textSnippet: '',
         })).toMatchObject({ kind: 'empty' });
     });
     it('classifies unclear json error envelopes as incompatible', () => {
@@ -127,18 +88,7 @@ describe('xueqiu comments', () => {
             status: 200,
             contentType: 'application/json',
             json: { success: false, message: 'unexpected backend state' },
-            textSnippet: '',
         })).toMatchObject({ kind: 'incompatible' });
-    });
-    it('deduplicates rows by stable id while preserving order', () => {
-        expect(mergeUniqueCommentRows([], [
-            { id: 'a', author: 'alice' },
-            { id: 'b', author: 'bob' },
-            { id: 'a', author: 'alice-duplicate' },
-        ])).toEqual([
-            { id: 'a', author: 'alice' },
-            { id: 'b', author: 'bob' },
-        ]);
     });
     it('normalizes one raw discussion item into a cleaned row', () => {
         expect(normalizeCommentItem({
@@ -170,9 +120,9 @@ describe('xueqiu comments', () => {
             id: '456',
             author: 'bob',
             text: 'hello',
-            likes: 0,
-            replies: 0,
-            retweets: 0,
+            likes: null,
+            replies: null,
+            retweets: null,
             created_at: null,
             url: 'https://xueqiu.com/100/456',
         });
@@ -187,14 +137,19 @@ describe('xueqiu comments', () => {
             id: '',
             author: 'eve',
             text: 'hello',
-            likes: 0,
-            replies: 0,
-            retweets: 0,
+            likes: null,
+            replies: null,
+            retweets: null,
             created_at: new Date(1700000000000).toISOString(),
             url: null,
         });
     });
-    it('normalizes invalid count fields to zero', () => {
+    it.each([-1, 1.2, Number.MAX_SAFE_INTEGER + 1, '1/other', '0'])('never constructs links from invalid IDs (%s)', id => {
+        expect(normalizeCommentItem({ id, user: { id: 1 } })).toMatchObject({ id: '', url: null });
+        expect(normalizeCommentItem({ id: 1, user: { id } })).toMatchObject({ id: '1', url: null });
+    });
+
+    it('leaves invalid count fields unset', () => {
         expect(normalizeCommentItem({
             id: 789,
             description: 'hello',
@@ -207,9 +162,9 @@ describe('xueqiu comments', () => {
             id: '789',
             author: 'carol',
             text: 'hello',
-            likes: 0,
-            replies: 0,
-            retweets: 0,
+            likes: null,
+            replies: null,
+            retweets: null,
             created_at: new Date(1700000000000).toISOString(),
             url: 'https://xueqiu.com/101/789',
         });
@@ -227,7 +182,6 @@ describe('xueqiu comments', () => {
                     { id: 2, description: 'beta', user: { screen_name: 'bob', id: 11 } },
                 ],
             },
-            textSnippet: '',
         })
             .mockResolvedValueOnce({
             status: 200,
@@ -238,7 +192,6 @@ describe('xueqiu comments', () => {
                     { id: 3, description: 'gamma', user: { screen_name: 'carol', id: 12 } },
                 ],
             },
-            textSnippet: '',
         });
         await expect(collectCommentRows({
             symbol: 'SH600519',
@@ -268,13 +221,11 @@ describe('xueqiu comments', () => {
                     { id: 2, description: 'beta', user: { screen_name: 'bob', id: 11 } },
                 ],
             },
-            textSnippet: '',
         })
             .mockResolvedValueOnce({
             status: 200,
             contentType: 'application/json',
             json: { list: [] },
-            textSnippet: '',
         });
         const result = await collectCommentRows({
             symbol: 'SH600519',
@@ -303,7 +254,6 @@ describe('xueqiu comments', () => {
                     { id: 2, description: 'beta', user: { screen_name: 'bob', id: 11 } },
                 ],
             },
-            textSnippet: '',
         })
             .mockResolvedValueOnce({
             status: 200,
@@ -314,7 +264,6 @@ describe('xueqiu comments', () => {
                     { id: 2, description: 'beta-duplicate', user: { screen_name: 'bob', id: 11 } },
                 ],
             },
-            textSnippet: '',
         });
         const result = await collectCommentRows({
             symbol: 'SH600519',
@@ -345,7 +294,6 @@ describe('xueqiu comments', () => {
                     { id: 2, description: 'beta', user: { screen_name: 'bob', id: 11 } },
                 ],
             },
-            textSnippet: '',
         })
             .mockResolvedValueOnce({
             status: 200,
@@ -356,7 +304,6 @@ describe('xueqiu comments', () => {
                     { description: 'missing-id-b', user: { screen_name: 'dave', id: 13 } },
                 ],
             },
-            textSnippet: '',
         });
         const result = await collectCommentRows({
             symbol: 'SH600519',
@@ -374,7 +321,7 @@ describe('xueqiu comments', () => {
         expect(fetchPage).toHaveBeenCalledTimes(2);
         expect(mockWarn).toHaveBeenCalledTimes(1);
         expect(mockWarn).toHaveBeenCalledWith(expect.stringContaining('2/3'));
-        expect(mockWarn).toHaveBeenCalledWith(expect.stringContaining('unknown request failure'));
+        expect(mockWarn).toHaveBeenCalledWith(expect.stringContaining('missing post IDs'));
     });
     it('continues pagination when a full page contains both valid rows and missing-id rows', async () => {
         const fetchPage = vi
@@ -388,7 +335,6 @@ describe('xueqiu comments', () => {
                     { description: 'missing-id', user: { screen_name: 'carol', id: 12 } },
                 ],
             },
-            textSnippet: '',
         })
             .mockResolvedValueOnce({
             status: 200,
@@ -399,7 +345,6 @@ describe('xueqiu comments', () => {
                     { id: 3, description: 'gamma', user: { screen_name: 'dave', id: 13 } },
                 ],
             },
-            textSnippet: '',
         });
         const result = await collectCommentRows({
             symbol: 'SH600519',
@@ -431,7 +376,6 @@ describe('xueqiu comments', () => {
                     { id: nextId++, description: 'beta', user: { screen_name: 'bob', id: 11 } },
                 ],
             },
-            textSnippet: '',
         }));
         const result = await collectCommentRows({
             symbol: 'SH600519',

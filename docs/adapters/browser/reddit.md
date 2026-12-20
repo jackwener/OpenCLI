@@ -70,6 +70,13 @@ opencli reddit hot -f json
 opencli reddit hot -v
 ```
 
+## Ranked feeds
+
+`hot` without a subreddit reads your frontpage. `hot --subreddit <name>`,
+`frontpage` (r/all) and `popular` (r/popular) select distinct feeds.
+These single-page commands accept `--limit` from 1 to 100. An empty feed
+returns `EMPTY_RESULT` (exit 66). Choose a different feed explicitly if needed.
+
 ## Auth-required commands
 
 `whoami`, `home`, `subscribed`, `saved`, `upvoted`, `subscribe`, `upvote`,
@@ -116,7 +123,18 @@ route it through another Reddit host. HTTP 429 is reported as `RATE_LIMITED`.
 and time filters are passed to web search. `--limit` accepts 1–1000; pagination
 stops after ten web pages, with a warning if that cap prevents reaching the limit.
 
+Ranked listings and search check post IDs against the returned permalinks.
+Missing counts are `null`. A zero count stays zero. Search stops on a changed
+query, sort order, time filter or unrecognized pagination response.
+
 Unsupported initial web markup falls back to legacy search ranking with a warning.
 Login/challenge responses, HTTP failures (including 429), pagination errors and
 hydration failures do not trigger that fallback. Posts omitted by hydration are
 skipped with a warning while retaining the order of available posts.
+
+If Reddit denies the optional post details request with `SECURITY_BLOCK`,
+`search` stops making requests. It can still return the ranked cards already
+received, with a warning that body and media may be absent. Each result must
+have either full details or a matching card with a title, community, permalink,
+timestamp and both counts. Otherwise the command reports the original error.
+A blocked search page or a rate limit always stops the command with an error.

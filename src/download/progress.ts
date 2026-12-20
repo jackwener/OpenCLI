@@ -16,7 +16,9 @@ export function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes < 1) return '0 B';
   const k = 1024;
   const sizes = ['B', 'KB', 'MB', 'GB', 'TB'];
-  const i = Math.min(sizes.length - 1, Math.floor(Math.log(bytes) / Math.log(k)));
+  let i = Math.min(sizes.length - 1, Math.floor(Math.log(bytes) / Math.log(k)));
+  // 1048575 bytes would print as "1024.0 KB": a value that rounds up to 1024 belongs to the next unit.
+  if (i < sizes.length - 1 && Number((bytes / Math.pow(k, i)).toFixed(1)) >= k) i++;
   return `${(bytes / Math.pow(k, i)).toFixed(1)} ${sizes[i]}`;
 }
 
