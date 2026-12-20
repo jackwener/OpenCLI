@@ -14,6 +14,8 @@
 | `opencli weread highlights` | List your highlights (underlines) in a book |
 | `opencli weread notes` | List your notes (thoughts) on a book |
 
+Authenticated book, shelf, highlight and note requests use the web session on `weread.qq.com`. The notebooks list still needs a session valid for `i.weread.qq.com`. Only cookies matching each request URL are sent.
+
 ## Usage Examples
 
 ```bash

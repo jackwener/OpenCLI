@@ -2,9 +2,11 @@
  * Visual ref overlay for annotated screenshots.
  *
  * The overlay is intentionally DOM-side and temporary. It reuses the same
- * `data-opencli-ref` attributes produced by the DOM snapshot path so the
+ * live bindings produced by the DOM snapshot path so the
  * screenshot labels map back to normal `browser click <ref>` targets.
  */
+
+import { REF_INDEX_JS } from './ref-identity.js';
 
 const OVERLAY_ID = '__opencli_visual_ref_overlay';
 
@@ -27,9 +29,9 @@ export function installVisualRefOverlayJs(opts: { maxRefs?: number } = {}): stri
         fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
       });
 
-      const refs = Array.from(document.querySelectorAll('[data-opencli-ref]'))
-        .map((el) => {
-          const rawRef = el.getAttribute('data-opencli-ref') || '';
+      ${REF_INDEX_JS}
+      const refs = Array.from(liveRefs(window.__opencli_ref_identity || {}))
+        .map(([el, rawRef]) => {
           const ref = Number(rawRef);
           const rect = el.getBoundingClientRect();
           const visible = Number.isFinite(ref)
@@ -42,10 +44,10 @@ export function installVisualRefOverlayJs(opts: { maxRefs?: number } = {}): stri
           return { el, rawRef, ref, rect, visible };
         })
         .filter((entry) => entry.visible)
-        .sort((a, b) => a.ref - b.ref)
-        .slice(0, MAX_REFS);
+        .sort((a, b) => a.ref - b.ref);
 
-      for (const entry of refs) {
+      const visible = refs.slice(0, MAX_REFS);
+      for (const entry of visible) {
         const left = Math.max(0, Math.min(window.innerWidth - 1, entry.rect.left));
         const top = Math.max(0, Math.min(window.innerHeight - 1, entry.rect.top));
         const right = Math.max(0, Math.min(window.innerWidth, entry.rect.right));
@@ -94,8 +96,8 @@ export function installVisualRefOverlayJs(opts: { maxRefs?: number } = {}): stri
 
       document.documentElement.appendChild(overlay);
       return {
-        annotated: refs.length,
-        truncated: refs.length >= MAX_REFS,
+        annotated: visible.length,
+        truncated: refs.length > MAX_REFS,
       };
     })()
   `.trim();

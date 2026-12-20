@@ -56,7 +56,7 @@ const FORBIDDEN_PATTERNS = [
   /(?:from|mock|importActual)\s*\(?['"](?:\.\.\/)+pipeline\//,
 ];
 
-describe('adapter imports use package exports', () => {
+describe('adapter use of public APIs', () => {
   const adapterFiles = collectAdapterFiles(CLIS_DIR);
   const runtimeAdapterFiles = collectAdapterFiles(CLIS_DIR, { excludeTests: true });
 
@@ -75,6 +75,30 @@ describe('adapter imports use package exports', () => {
           violations.push(`${rel}: ${match}`);
         }
       }
+    }
+    expect(violations).toEqual([]);
+  });
+
+  it('uses seconds and a real wait condition in adapter page.wait calls', () => {
+    const violations: string[] = [];
+    for (const file of runtimeAdapterFiles) {
+      const source = fs.readFileSync(file, 'utf-8');
+      if (!source.includes('.wait')) continue;
+      const module = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
+      const visit = (node: ts.Node) => {
+        if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)
+            && node.expression.name.text === 'wait' && node.expression.expression.getText(module) === 'page') {
+          const arg = node.arguments[0];
+          const suspect = (n: ts.Node) => ts.isNumericLiteral(n) && Number(n.text) >= 1000;
+          const invalid = arg && (suspect(arg) || (ts.isObjectLiteralExpression(arg) && (
+            arg.properties.every(p => ts.isPropertyAssignment(p) && p.name.getText(module) === 'timeout')
+            || arg.properties.some(p => ts.isPropertyAssignment(p) && /^(?:time|timeout)$/.test(p.name.getText(module)) && suspect(p.initializer))
+          )));
+          if (invalid) violations.push(`${path.relative(ROOT, file)}:${module.getLineAndCharacterOfPosition(node.getStart()).line + 1}`);
+        }
+        ts.forEachChild(node, visit);
+      };
+      visit(module);
     }
     expect(violations).toEqual([]);
   });

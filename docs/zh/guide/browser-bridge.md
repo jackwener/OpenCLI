@@ -6,13 +6,17 @@ OpenCLI 通过轻量级 **Browser Bridge** Chrome 扩展 + 微守护进程连接
 
 ## 扩展安装
 
-### 方法 1：下载预构建版本（推荐）
+### 方法 1：Chrome Web Store（推荐）
+
+在 [Chrome Web Store](https://chromewebstore.google.com/detail/opencli/ildkmabpimmkaediidaifkhjpohdnifk) 安装 **OpenCLI** 扩展。
+
+### 方法 2：下载预构建版本
 
 1. 前往 GitHub [Releases 页面](https://github.com/jackwener/opencli/releases) 下载最新的 `opencli-extension-v{version}.zip`。
 2. 解压后打开 `chrome://extensions`，启用**开发者模式**。
 3. 点击**加载已解压的扩展程序**，选择解压后的文件夹。
 
-### 方法 2：加载源码（开发者）
+### 方法 3：加载源码（开发者）
 
 1. 打开 `chrome://extensions`，启用**开发者模式**。
 2. 点击**加载已解压的扩展程序**，选择仓库中的 `extension/` 目录。
@@ -36,6 +40,8 @@ opencli browser --session baidu tab select <targetId>
 opencli browser --session baidu get title
 opencli browser --session baidu tab close <targetId>
 ```
+
+用 `open <url> --fresh` 新建标签页和文档。本次命令跳过已保存的选择，不能与 `--tab` 同用，也不能用于已绑定用户标签页的会话。新页仍使用同一个 Chrome 配置。后续可用返回的 `page` 指定该页。
 
 规则如下：
 
@@ -64,7 +70,9 @@ opencli browser --session my-session close
 
 如果要把 OpenCLI 绑定到你已经手动打开的 Chrome tab，请使用 `opencli browser --session <session> bind`。绑定 session 没有 owned session 的 idle close 计时器，会一直保持到 `unbind`、tab 关闭、窗口关闭或 daemon 重启。对于 OpenCLI 自己创建的 owned session，使用 `--window foreground` 可以在可见自动化窗口里观察 OpenCLI 操作；使用 `--window background` 可以让这个自动化窗口留在后台。
 
-`OpenCLI Browser` 和 `OpenCLI Adapter` tab group 是扩展管理的自动化容器；请不要把自己的长期 tab 放进去，也不要重命名。
+交互会话默认使用 `OpenCLI Browser` 标签组。在扩展弹窗里关闭 **Group browser tabs** 后，当前浏览器配置下的新标签不再自动分组，现有分组保持不变。适配器使用单独的后台窗口，不创建标签组。释放最后一个自有标签时，如果窗口里只有这一个标签，扩展会把它变成带标记的空闲页。浏览器重启或扩展更新后，两类会话各自复用自己的空闲窗口。旧空白页、标记重复、正在跳转或还有其他标签的窗口都会跳过。这一机制不会恢复进行中的会话，也不会批量关闭旧窗口。新会话会保留同组的其他页面，包括空白标签。释放会话时，扩展会保留仍由其他会话使用的页面。
+
+设置 `OPENCLI_CLOSE_OWNED_TAB=1` 后，显式关闭会话或清理一次性适配器时会关闭当前自有标签。此选项不会关闭绑定的用户标签。
 
 ## Daemon 生命周期
 

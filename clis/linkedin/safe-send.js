@@ -1,9 +1,9 @@
 import { cli, Strategy } from '@jackwener/opencli/registry';
-import { ArgumentError, AuthRequiredError, CommandExecutionError } from '@jackwener/opencli/errors';
+import { ArgumentError, AuthRequiredError, CliError, CommandExecutionError } from '@jackwener/opencli/errors';
+import { evaluateOnce } from '@jackwener/opencli/browser/utils';
 import { createHash } from 'node:crypto';
-import { canonicalizeLinkedInThreadUrl, normalizeWhitespace, unwrapEvaluateResult } from './shared.js';
-
-const LINKEDIN_DOMAIN = 'www.linkedin.com';
+import { matchesPromptExpression } from '../_shared/composer.js';
+import { LINKEDIN_DOMAIN, canonicalizeLinkedInThreadUrl, normalizeWhitespace, unwrapEvaluateResult } from './shared.js';
 
 function normalizeName(value) {
   return normalizeWhitespace(value)
@@ -12,185 +12,95 @@ function normalizeName(value) {
     .toLowerCase();
 }
 
-function hashText(value) {
-  return createHash('sha256').update(normalizeWhitespace(value)).digest('hex');
-}
-
-function textContainsNormalized(haystack, needle) {
-  const h = normalizeWhitespace(haystack).toLowerCase();
-  const n = normalizeWhitespace(needle).toLowerCase();
-  return !n || h.includes(n);
-}
-
-function selectBestHeaderName(headerNames, expectedName) {
-  const expected = normalizeName(expectedName);
-  const names = (Array.isArray(headerNames) ? headerNames : [])
-    .map(normalizeWhitespace)
-    .filter(Boolean);
-  return names.find((name) => normalizeName(name) === expected) || names[0] || '';
-}
-
-function assessThreadSafety(probe, expected) {
-  const expectedName = normalizeWhitespace(expected.expectedName);
-  const actualName = selectBestHeaderName(probe?.headerNames, expectedName);
-  const expectedThreadUrl = canonicalizeLinkedInThreadUrl(expected.threadUrl);
-  const actualThreadUrl = canonicalizeLinkedInThreadUrl(probe?.url || '');
-  const bodyText = String(probe?.bodyText || '');
-
-  if (probe?.authRequired) {
-    return { ok: false, blockReason: 'auth_required', expectedValue: expectedName, actualValue: actualName, observedUrl: actualThreadUrl };
-  }
-
-  if (probe?.searchFailure || /we didn't find anything|no results found|no results for/i.test(bodyText)) {
-    return { ok: false, blockReason: 'search_failure_visible', expectedValue: expectedName, actualValue: actualName, observedUrl: actualThreadUrl };
-  }
-
-  if (expectedThreadUrl && actualThreadUrl && expectedThreadUrl !== actualThreadUrl) {
-    return { ok: false, blockReason: 'thread_url_mismatch', expectedValue: expectedThreadUrl, actualValue: actualThreadUrl, observedUrl: actualThreadUrl };
-  }
-
-  if (!actualName || normalizeName(actualName) !== normalizeName(expectedName)) {
-    return { ok: false, blockReason: 'recipient_header_mismatch', expectedValue: expectedName, actualValue: actualName, observedUrl: actualThreadUrl };
-  }
-
-  if (!probe?.composerFound) {
-    return { ok: false, blockReason: 'composer_not_found', expectedValue: expectedName, actualValue: actualName, observedUrl: actualThreadUrl };
-  }
-
-  const expectedLastHash = normalizeWhitespace(expected.expectedLastHash);
-  if (expectedLastHash && expectedLastHash !== probe?.latestMessageHash) {
-    return { ok: false, blockReason: 'latest_message_mismatch', expectedValue: expectedLastHash, actualValue: probe?.latestMessageHash || '', observedUrl: actualThreadUrl };
-  }
-
-  const expectedLastText = normalizeWhitespace(expected.expectedLastText);
-  if (expectedLastText && !textContainsNormalized(bodyText, expectedLastText)) {
-    return { ok: false, blockReason: 'latest_message_mismatch', expectedValue: expectedLastText, actualValue: '', observedUrl: actualThreadUrl };
-  }
-
-  return { ok: true, blockReason: 'verified', expectedValue: expectedName, actualValue: actualName, observedUrl: actualThreadUrl };
-}
-
-function requireStringArg(args, key, label = key) {
-  const value = normalizeWhitespace(args[key]);
-  if (!value) throw new ArgumentError(`${label} is required`);
-  return value;
-}
-
-function requireLinkedInThreadUrl(value, label) {
-  const url = canonicalizeLinkedInThreadUrl(value);
-  if (!url) throw new ArgumentError(`${label} must be an exact https://www.linkedin.com/messaging/thread/<id>/ URL`);
-  return url;
-}
-
-function buildThreadProbeScript() {
-  return String.raw`(() => {
-    const marker = '__OPENCLI_LINKEDIN_PROBE__';
-    void marker;
-    const clean = (s) => String(s || '').replace(/[\u00a0\u202f]/g, ' ').replace(/\s+/g, ' ').trim();
-    const text = document.body ? (document.body.innerText || '') : '';
-    const lower = text.toLowerCase();
-    const authRequired = /\b(sign in|log in|join linkedin)\b/i.test(text)
-      || /linkedin\.com\/(login|checkpoint|authwall)/i.test(location.href)
-      || /captcha|verification required/i.test(text);
-    const searchFailure = /we didn't find anything|no results found|no results for/i.test(text);
-
-    const headerCandidates = [];
-    const selectors = [
-      '.msg-thread__link-to-profile',
-      '.msg-thread__link-to-profile span[aria-hidden="true"]',
-      '.msg-entity-lockup__entity-title',
-      '.msg-conversation-card__participant-names',
-      'main h1',
-      'main h2',
-      '[data-anonymize="person-name"]',
-      'a[href*="/in/"] span[aria-hidden="true"]',
-      'a[href*="/in/"]'
-    ];
-    for (const selector of selectors) {
-      for (const el of Array.from(document.querySelectorAll(selector)).slice(0, 8)) {
-        const value = clean(el.innerText || el.textContent || el.getAttribute('aria-label'));
-        if (value && value.length <= 120 && !/^(message|messaging|send|profile|view profile)$/i.test(value)) {
-          headerCandidates.push(value);
-        }
-      }
-    }
-
-    const composer = Array.from(document.querySelectorAll('[contenteditable="true"][role="textbox"], div.msg-form__contenteditable[contenteditable="true"], [aria-label*="Write a message" i]'))
-      .find((el) => !el.closest('[aria-hidden="true"]') && el.offsetParent !== null);
-
-    const messageText = Array.from(document.querySelectorAll('.msg-s-message-list__event, .msg-s-event-listitem, [data-event-urn], .msg-s-message-group__meta, .msg-s-message-list-content'))
-      .map((el) => clean(el.innerText || el.textContent))
-      .filter(Boolean)
-      .join('\n');
-    const sourceText = messageText || text;
-    const sourceLines = sourceText.split(/\n+/).map(clean).filter(Boolean);
-    const lastMeaningfulLine = [...sourceLines].reverse().find((line) => !/^(send|reply|write a message|press enter to send)$/i.test(line)) || '';
-
-    return {
-      url: location.href,
-      title: document.title || '',
-      headerNames: Array.from(new Set(headerCandidates)).slice(0, 10),
-      bodyText: text,
-      composerFound: Boolean(composer),
-      composerText: composer ? clean(composer.innerText || composer.textContent) : '',
-      authRequired,
-      searchFailure,
-      latestMessageText: lastMeaningfulLine,
-      latestMessageHash: '',
-    };
-  })()`;
-}
-
-function buildFocusComposerScript() {
-  return String.raw`(() => {
-    const marker = '__OPENCLI_LINKEDIN_FOCUS_COMPOSER__';
-    void marker;
-    const clean = (s) => String(s || '').replace(/[\u00a0\u202f]/g, ' ').replace(/\s+/g, ' ').trim();
-    const composer = Array.from(document.querySelectorAll('[contenteditable="true"][role="textbox"], div.msg-form__contenteditable[contenteditable="true"], [aria-label*="Write a message" i]'))
-      .find((el) => !el.closest('[aria-hidden="true"]') && el.offsetParent !== null);
-    if (!composer) return { ok: false, error: 'composer_not_found', composerText: '' };
-    composer.focus();
-    composer.innerHTML = '';
-    composer.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'deleteContentBackward', data: null }));
-    return { ok: true, composerText: clean(composer.innerText || composer.textContent) };
-  })()`;
-}
-
-function buildReadComposerScript() {
-  return String.raw`(() => {
-    const marker = '__OPENCLI_LINKEDIN_READ_COMPOSER__';
-    void marker;
-    const clean = (s) => String(s || '').replace(/[\u00a0\u202f]/g, ' ').replace(/\s+/g, ' ').trim();
-    const composer = Array.from(document.querySelectorAll('[contenteditable="true"][role="textbox"], div.msg-form__contenteditable[contenteditable="true"], [aria-label*="Write a message" i]'))
-      .find((el) => !el.closest('[aria-hidden="true"]') && el.offsetParent !== null);
-    return { ok: Boolean(composer), composerText: composer ? clean(composer.innerText || composer.textContent) : '' };
-  })()`;
-}
-
-function buildClickSendScript() {
-  return String.raw`(() => {
-    const marker = '__OPENCLI_LINKEDIN_CLICK_SEND__';
-    void marker;
-    const buttons = Array.from(document.querySelectorAll('button'));
-    const send = buttons.find((button) => {
-      const text = (button.innerText || button.textContent || button.getAttribute('aria-label') || '').trim().toLowerCase();
-      return text === 'send' || text === 'send message';
-    });
-    if (!send) return { ok: false, error: 'send_button_not_found', sent: false };
-    if (send.disabled || send.getAttribute('aria-disabled') === 'true') return { ok: false, error: 'send_button_disabled', sent: false };
-    send.click();
-    return { ok: true, sent: true };
-  })()`;
-}
-
-async function probeThread(page) {
-  const result = unwrapEvaluateResult(await page.evaluate(buildThreadProbeScript()));
-  const latestText = normalizeWhitespace(result?.latestMessageText || '');
-  return {
-    ...(result || {}),
-    latestMessageText: latestText,
-    latestMessageHash: latestText ? hashText(latestText) : '',
+// Runs in the page. Return nodes only inside this evaluation. A sidebar
+// participant or another conversation's Send control cannot verify this chat.
+function threadControls(threadUrl) {
+  const clean = text => String(text || '').replace(/\s+/g, ' ').trim();
+  const visible = el => el.offsetParent !== null && !el.closest('[hidden],[inert],[aria-hidden="true"]')
+    && getComputedStyle(el).visibility !== 'hidden';
+  const text = Array.from(document.querySelectorAll('[role="alert"], [role="dialog"], main h1, .authwall'))
+    .filter(el => visible(el) && !el.closest('.msg-s-message-list, .msg-form'))
+    .map(el => el.innerText || el.textContent).join(' ');
+  if (/^\/(?:login|checkpoint|authwall|uas)\b/.test(location.pathname)
+      || /\b(?:sign in|log in|join linkedin|verification required|captcha)\b/i.test(text)) return { error: 'auth_required' };
+  if (/we didn't find anything|no results found|no results for/i.test(text)) return { error: 'search_failure_visible' };
+  if (location.origin + location.pathname.replace(/\/?$/, '/') !== threadUrl) return { error: 'thread_url_mismatch' };
+  const composers = Array.from(document.querySelectorAll(
+    '[contenteditable="true"][role="textbox"], .msg-form__contenteditable[contenteditable="true"]',
+  )).filter(visible);
+  if (composers.length !== 1) return { error: composers.length ? 'composer_ambiguous' : 'composer_not_found' };
+  const composer = composers[0];
+  const thread = composer.closest('.msg-thread, .msg-convo-wrapper, .msg-overlay-conversation-bubble');
+  const form = composer.closest('form, .msg-form');
+  if (!thread || !form || !thread.contains(form)) return { error: 'thread_not_found' };
+  const names = new Set(Array.from(thread.querySelectorAll(
+    '.msg-thread__link-to-profile, .msg-thread__topcard .msg-entity-lockup__entity-title',
+  )).filter(visible).map(el => clean(el.innerText || el.textContent || el.getAttribute('aria-label'))).filter(Boolean));
+  if (names.size !== 1) return { error: 'recipient_header_mismatch' };
+  const bodies = Array.from(thread.querySelectorAll('.msg-s-event-listitem__body, [data-event-urn] [data-message-body]'));
+  const shown = bodies.filter(visible);
+  const latest = shown.at(-1);
+  const eventId = node => node?.closest('[data-event-urn]')?.getAttribute('data-event-urn');
+  const buttons = Array.from(form.querySelectorAll('button')).filter(button => {
+    const label = clean(button.getAttribute('aria-label') || button.innerText || button.textContent);
+    return visible(button) && (button.matches('.msg-form__send-button') || /^(?:send|send message|发送|傳送)$/i.test(label));
+  });
+  const empty = !clean(composer.innerText || composer.textContent)
+    && !composer.querySelector('img, video, [contenteditable="false"]');
+  const state = {
+    recipient: [...names][0], count: shown.length, total: bodies.length, latest: clean(latest?.innerText || latest?.textContent),
+    latestId: eventId(latest), ids: bodies.map(eventId).filter(Boolean),
   };
+  const enter = /press enter to send/i.test(form.innerText || form.textContent);
+  return { composer, buttons, empty, state, latest, enter };
+}
+
+function actionScript(threadUrl, phase, before, message) {
+  return `(() => {
+    const controls = (${threadControls.toString()})(${JSON.stringify(threadUrl)});
+    if (controls.error) return { error: controls.error };
+    const { state, buttons, empty, enter } = controls;
+    const before = ${JSON.stringify(before || null)};
+    const phase = ${JSON.stringify(phase)};
+    if (before && state.recipient !== before.recipient) return { error: 'recipient_header_mismatch' };
+    if (phase === 'confirm') {
+      const composer = controls.latest;
+      return { confirmed: empty && state.count === before.count + 1 && state.total === before.total + 1
+        && (!state.latestId || !before.ids.includes(state.latestId))
+        && !!composer?.closest('.msg-s-message-group--self, .msg-s-event-listitem--self')
+        && !composer.closest('.msg-s-message-group--other, .msg-s-event-listitem--other')
+        && ${phase === 'confirm' ? matchesPromptExpression(message) : 'false'} };
+    }
+    if (before && (state.latest !== before.latest || state.latestId !== before.latestId || state.count !== before.count)) return { error: 'latest_message_mismatch' };
+    if (!buttons.length) return { error: enter ? 'enter_to_send_mode' : 'send_button_not_found' };
+    if (buttons.length !== 1) return { error: 'send_button_ambiguous' };
+    const composer = controls.composer;
+    if (phase === 'submit') {
+      if (!${phase === 'submit' ? matchesPromptExpression(message) : 'false'}) return { error: 'draft_mismatch' };
+      if (buttons[0].matches(':disabled,[aria-disabled="true"]')) return { error: 'send_button_disabled' };
+      buttons[0].click();
+      return { clicked: true };
+    }
+    if (!empty) return { error: 'existing_draft' };
+    if (phase === 'focus') {
+      composer.focus();
+      if (document.activeElement !== composer) return { error: 'composer_focus_failed' };
+    }
+    return { state };
+  })()`;
+}
+
+function blocked(reason) {
+  if (reason === 'auth_required') throw new AuthRequiredError(LINKEDIN_DOMAIN);
+  const hint = reason === 'enter_to_send_mode'
+    ? 'Choose "Click Send" from the composer options before trying again.'
+    : 'Check the open thread, recipient, latest message, draft and Send button.';
+  throw new CommandExecutionError(`LinkedIn safe-send blocked: ${reason}`, hint);
+}
+
+function unknownResult() {
+  return new CliError('command_result_unknown', 'LinkedIn did not confirm a new message.',
+    'Check the intended thread before sending again. The message may already have been sent.');
 }
 
 cli({
@@ -201,6 +111,7 @@ cli({
   domain: LINKEDIN_DOMAIN,
   strategy: Strategy.UI,
   browser: true,
+  navigateBefore: false,
   args: [
     { name: 'thread-url', required: true, help: 'Exact LinkedIn messaging thread URL to open and verify' },
     { name: 'expected-name', required: true, help: 'Expected visible recipient name in the active thread header' },
@@ -214,110 +125,54 @@ cli({
   func: async (page, args) => {
     if (!page) throw new CommandExecutionError('Browser session required for linkedin safe-send');
 
-    const threadUrl = requireLinkedInThreadUrl(requireStringArg(args, 'thread-url', '--thread-url'), '--thread-url');
-    const expectedName = requireStringArg(args, 'expected-name', '--expected-name');
-    const message = requireStringArg(args, 'message', '--message');
+    const threadUrl = canonicalizeLinkedInThreadUrl(args['thread-url']);
+    const expectedName = normalizeName(args['expected-name']);
+    const message = String(args.message ?? '').replace(/\r\n?/g, '\n');
+    if (!threadUrl) throw new ArgumentError('--thread-url must identify an exact LinkedIn messaging thread.');
+    if (!expectedName || !message.trim()) throw new ArgumentError('--expected-name and --message must be non-empty.');
+    const expectedText = normalizeWhitespace(args['expected-last-text']).toLowerCase();
+    const expectedHash = normalizeWhitespace(args['expected-last-hash']);
 
-    await page.goto('https://www.linkedin.com/messaging/');
-    await page.wait(4);
     await page.goto(threadUrl);
-    // LinkedIn messaging often renders the shell first and hydrates the active
-    // thread header/messages a few seconds later. Wait long enough for the
-    // recipient header to appear so we fail closed on a real mismatch, not on
-    // a premature blank DOM snapshot.
-    await page.wait(12);
-
-    let beforeProbe = await probeThread(page);
-    const expectedLastText = normalizeWhitespace(args['expected-last-text']);
-    for (let attempt = 0; expectedLastText && attempt < 6 && !textContainsNormalized(beforeProbe.bodyText, expectedLastText); attempt += 1) {
-      await page.wait(2);
-      beforeProbe = await probeThread(page);
+    const check = async (phase, before) => {
+      const script = actionScript(threadUrl, phase, before, message);
+      const read = phase === 'probe' || phase === 'confirm';
+      return unwrapEvaluateResult(await (read ? page.evaluate(script) : evaluateOnce(page, script)));
+    };
+    let probe;
+    for (let attempt = 0; attempt < 12; attempt++) {
+      probe = await check('probe');
+      if (!['composer_not_found', 'thread_not_found', 'recipient_header_mismatch', 'send_button_not_found'].includes(probe?.error)) break;
+      await page.sleep(0.5);
+    }
+    if (!probe?.state) blocked(probe?.error || 'thread_not_found');
+    const before = probe.state;
+    if (normalizeName(before.recipient) !== expectedName) blocked('recipient_header_mismatch');
+    if ((expectedText && !before.latest.toLowerCase().includes(expectedText))
+        || (expectedHash && (!before.latest || createHash('sha256').update(before.latest).digest('hex') !== expectedHash))) {
+      blocked('latest_message_mismatch');
     }
 
-    const safety = assessThreadSafety(beforeProbe, {
-      expectedName,
-      threadUrl,
-      expectedLastText: args['expected-last-text'],
-      expectedLastHash: args['expected-last-hash'],
-    });
+    const screenshot = args.screenshot && typeof page.screenshot === 'function'
+      ? await page.screenshot({ fullPage: false }) : '';
+    const row = {
+      recipient: before.recipient, reason: 'verified', thread_url: threadUrl,
+      message_chars: message.length, screenshot: screenshot ? 'captured' : '',
+    };
+    if (args.send !== true) return [{ status: 'verified_dry_run', ...row }];
 
-    if (safety.blockReason === 'auth_required') {
-      throw new AuthRequiredError(LINKEDIN_DOMAIN, 'LinkedIn safe-send requires an active signed-in LinkedIn browser session.');
-    }
-
-    if (!safety.ok) {
-      const observed = [
-        `Expected ${safety.expectedValue}; actual ${safety.actualValue || 'not_visible'} at ${safety.observedUrl || 'url_not_available'}`,
-        `Observed headers: ${(beforeProbe.headerNames || []).join(' | ') || 'no_visible_headers'}`,
-        `Title: ${beforeProbe.title || 'title_not_available'}`,
-        `Body: ${normalizeWhitespace(beforeProbe.bodyText || '').slice(0, 500)}`,
-      ].join('\n');
-      throw new CommandExecutionError(
-        `LinkedIn safe-send blocked: ${safety.blockReason}`,
-        observed,
-      );
-    }
-
-    let screenshot = '';
-    if (args.screenshot && typeof page.screenshot === 'function') {
-      screenshot = await page.screenshot({ fullPage: false });
-    }
-
-    if (!args.send) {
-      return [{
-        status: 'verified_dry_run',
-        recipient: safety.actualValue,
-        reason: safety.blockReason,
-        thread_url: safety.observedUrl,
-        message_chars: message.length,
-        screenshot: screenshot ? 'captured' : '',
-      }];
-    }
-
-    const focus = unwrapEvaluateResult(await page.evaluate(buildFocusComposerScript()));
-    if (!focus?.ok) throw new CommandExecutionError(`LinkedIn safe-send blocked: ${focus?.error || 'composer_focus_failed'}`);
-
+    const focused = await check('focus', before);
+    if (!focused?.state) blocked(focused?.error || 'composer_focus_failed');
     await page.insertText(message);
-    await page.wait(0.6 + Math.random() * 0.8);
-
-    const composer = unwrapEvaluateResult(await page.evaluate(buildReadComposerScript()));
-    if (!composer?.ok || normalizeWhitespace(composer.composerText) !== normalizeWhitespace(message)) {
-      throw new CommandExecutionError(
-        'LinkedIn safe-send blocked: composer_text_mismatch',
-        `Composer text did not exactly match intended message for ${expectedName}.`,
-      );
+    const sent = await check('submit', before).catch(() => { throw unknownResult(); });
+    if (sent?.error) blocked(sent.error);
+    if (!sent?.clicked) throw unknownResult();
+    for (let attempt = 0; attempt < 12; attempt++) {
+      const result = await check('confirm', before).catch(() => null);
+      if (!result || result.error) break;
+      if (result.confirmed) return [{ status: 'sent', ...row }];
+      await page.sleep(0.5);
     }
-
-    const afterFillProbe = await probeThread(page);
-    const afterFillSafety = assessThreadSafety(afterFillProbe, {
-      expectedName,
-      threadUrl,
-      expectedLastText: args['expected-last-text'],
-      expectedLastHash: args['expected-last-hash'],
-    });
-    if (!afterFillSafety.ok) {
-      throw new CommandExecutionError(`LinkedIn safe-send blocked after fill: ${afterFillSafety.blockReason}`);
-    }
-
-    const sent = unwrapEvaluateResult(await page.evaluate(buildClickSendScript()));
-    if (!sent?.ok || !sent.sent) {
-      throw new CommandExecutionError(`LinkedIn safe-send blocked: ${sent?.error || 'send_click_failed'}`);
-    }
-
-    await page.wait(0.8 + Math.random() * 1.2);
-    return [{
-      status: 'sent',
-      recipient: safety.actualValue,
-      reason: safety.blockReason,
-      thread_url: safety.observedUrl,
-      message_chars: message.length,
-      screenshot: screenshot ? 'captured' : '',
-    }];
+    throw unknownResult();
   },
 });
-
-export const __test__ = {
-  normalizeName,
-  hashText,
-  assessThreadSafety,
-};
