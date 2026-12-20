@@ -1,62 +1,67 @@
 # Architecture
 
-OpenCLI is a command surface that sits on top of four major subsystems:
+OpenCLI is a local-first AI-native command surface built across five major subsystems:
 
-1. command discovery and registry
-2. execution and formatting
-3. browser / daemon / CDP connectivity
-4. adapter and plugin integration
+1. command discovery, registry, and manifest generation (`src/`)
+2. execution, pipeline runtime, and structured formatting (`src/`, `src/pipeline/`)
+3. browser / daemon / CDP connectivity (`src/browser/`, `src/daemon.ts`, `extension/`)
+4. site adapters, plugins, and agent skills (`clis/`, `skills/opencli-*`)
+5. desktop companion and managed runtime (`app/` — OpenCLIApp)
+
+Pin this map and vocabulary to prevent duplicate concepts, parallel abstractions, or contract drift across sessions.
+
+## Canonical Monorepo Map
+
+| Surface | Location | Role (Single Source of Truth) |
+|---|---|---|
+| **Core CLI & Daemon** | `src/` | Process entrypoint (`main.ts`), command tree (`cli.ts`), discovery & registry, argument validation, output envelope (`{ ok, data \| error }`), pipeline engine, Playwright-aligned `Locator` / `run-code` browser runtime (`src/browser/`), and local Browser Bridge daemon (`daemon.ts`). |
+| **Browser Bridge Extension** | `extension/` | Chrome / Chromium MV3 extension (`chrome.debugger` 1.3). Owns fail-closed tab binding (`{ tabId, origin }`), full atomic locator wait-and-interact (`extension/src/locator.ts`), dialog & console tracking, multi-tab `ownedTabIds` leases, and `finish --handoff` / idle container lifecycle (`idle-container.ts`). |
+| **Desktop Companion** | `app/` (`OpenCLIApp`) | Tauri v2 + React 19 + Tailwind v4 + shadcn/ui (`base-nova`) + `@base-ui/react` tray & settings app. Bundles a verified Node runtime + workspace `@jackwener/opencli`, supervises daemon lifecycle, and exposes multi-Chromium selection & Quiet Browser Mode. |
+| **Built-in Adapters** | `clis/<site>/<cmd>.js` | Declarative `pipeline` or `func(page, kwargs)` site commands compiled into `cli-manifest.json`. |
+| **Agent Skills & Gates** | `skills/`, `scripts/` | End-user skills (`skills/opencli-*`, shipped in npm tarball), repo maintenance skills (`skills/review`, `skills/lessons`), and offline CI/convention gates (`npm run check`). |
 
 ## Runtime Shape
 
 ```text
-opencli CLI
-  ├─ command discovery / registry
-  ├─ execution / output
-  ├─ browser runtime
-  │   ├─ Browser Bridge extension
-  │   ├─ local daemon
-  │   └─ direct CDP path
-  ├─ adapter loading
-  │   ├─ built-in site adapters
-  │   ├─ generated adapters
-  │   └─ pipeline-backed adapters
-  └─ plugin loading
+opencli CLI / OpenCLIApp (app/)
+  ├─ command discovery / registry ◄── cli-manifest.json + ~/.opencli/{clis,plugins}
+  ├─ execution / output ({ ok, data | error }, stderr logs, sysexits.h codes)
+  ├─ pipeline engine (fetch / map / limit / transform / intercept / tap / download)
+  └─ browser runtime
+       ├─ Browser Bridge mode: CLI ↔ local daemon ↔ MV3 extension ↔ logged-in Chromium
+       └─ Direct CDP mode:     CLI ↔ OPENCLI_CDP_ENDPOINT (remote / headless Chrome)
 ```
 
 ## Core Modules
 
-### CLI Surface
+### CLI Surface, Discovery & Execution
 
-- `src/main.ts` — process entrypoint
-- `src/cli.ts` — top-level command tree and built-in command groups
+- `src/main.ts` / `src/cli.ts` — process entrypoint and top-level built-in command groups (`list`, `browser`, `adapter`, `auth`, `plugin`, `skills`, `convention-audit`, `doctor`, `validate`)
 - `src/completion.ts` / `src/completion-fast.ts` — shell completion
-
-### Discovery, Registry, Execution
-
-- `src/build-manifest.ts` — each import uses the same private registration scope as local adapters. Explicit command exports identify the owning module, including when another import has already populated the ESM cache. Keep shared clients free of command registration.
-- `src/discovery.ts` — discovers built-in adapters, generated adapters, plugins, and manifests
-- `src/registry.ts` — central command registry
-- `src/registry-api.ts` — adapter-facing registration helpers
+- `src/constants.ts` / `src/config-paths.ts` / `src/browser/config.ts` — single source for loopback endpoint, `OPENCLI_CONFIG_DIR`, and `OPENCLI_BROWSER_COMMAND_TIMEOUT`
+- `src/build-manifest.ts` — regenerates committed `cli-manifest.json` during `npm run build`. Each import uses the same private registration scope as local adapters. Explicit command exports identify the owning module, including when another import has already populated the ESM cache. Keep shared clients free of command registration.
+- `src/discovery.ts` / `src/registry.ts` / `src/registry-api.ts` — discovers built-in adapters (`clis/`), user overrides (`~/.opencli/clis/`), plugins (`~/.opencli/plugins/`), and manifests into the central command registry
 - `src/adapter-loader.ts` — resolves manifest entries for CLI, direct execution and auth before validation or browser dispatch. A local user module registers into a private map per file revision. Failed imports leave the catalog untouched. The canonical name, access and browser mode must agree with the manifest.
 - `src/execution.ts` — argument validation and command execution. Numeric arguments require a nonblank value. `int` must fit the safe integer range. Use strings for opaque or 64-bit IDs.
 - `src/commanderAdapter.ts` — registers site namespaces after discovery. Commander builds the selected site's leaf parsers at `preSubcommand`. Catalogs and site help read the same metadata without loading the executor. Auth loads the executor once per batch. The registry validates named argument aliases once. Help, Commander and leading-dash positional handling share the registered definitions for built-ins, overrides and plugins. The `--` separator preserves all remaining literal arguments. Only a top-level `--get-completions` invokes shell completion.
-- `src/output.ts` — `table`, `plain`, `json`, `jsonl`, `yaml`, `md` and `csv` formatting. Explicit `jsonl` emits one value per result line with no success envelope. An empty list or absent result emits zero lines. Errors retain the standard JSON envelope and nonzero exit status. Human and CSV output encode nested values as JSON. Tables preserve explicit row projections, infer sparse columns across rows and use the keys of a single result object when it shares no fields with the declared row schema.
+- `src/errors.ts` / `src/output.ts` — typed `CliError` hierarchy and `table`, `plain`, `json`, `jsonl`, `yaml`, `md` and `csv` formatting. Explicit `jsonl` emits one value per result line with no success envelope. An empty list or absent result emits zero lines. Errors retain the standard JSON envelope and nonzero exit status. Human and CSV output encode nested values as JSON. Tables preserve explicit row projections, infer sparse columns across rows and use the keys of a single result object when it shares no fields with the declared row schema.
 - `src/serialization.ts` — registry and manifest serialization helpers
 - `src/node-network.ts` — installs routing before plugin discovery and evaluates proxy settings per request. Direct fetches use the native client. The separate HTTP library loads on demand.
 
-### Browser and Runtime
+### Browser, Daemon & Extension
 
-`IPage.wait` accepts seconds. Use a selector or text to define the condition
+`IPage.wait` and `IPage.sleep` accept seconds (`0..30`, throwing `ArgumentError` on bare strings or conditionless objects). Use a selector or text to define the condition
 bounded by `timeout`. For example, `page.wait({ selector, timeout: 15 })`
-waits up to 15 seconds. Navigation `settleMs` uses milliseconds.
+waits up to 15 seconds. Navigation `settleMs` and Playwright-named `Locator` / `IPage.waitFor*` methods (`waitForSelector`, `waitForURL`, `waitForFunction`, `waitForLoadState`) use milliseconds.
 
 - `src/runtime.ts` — shared command runtime and target resolution
-- `src/daemon.ts` — lifecycle and bridge behavior for the local daemon
+- `src/daemon.ts` / `src/browser/daemon-version.ts` / `src/browser/daemon-lifecycle.ts` — local bridge daemon and SemVer-monotonic takeover (never downgrades a newer running daemon)
 - `src/doctor.ts` — browser bridge diagnostics
-- `src/observation/` — trace artifacts, redaction, and structured runtime evidence
+- `src/session-lease.ts` / `src/site-slots.ts` — session leases and concurrent tab slot scheduling
+- `src/browser/` (`page.ts`, `base-page.ts`, `cdp.ts`, `target-syntax.ts`, `locator-engine.ts`, `locator.ts`, `run-code.ts`, `dom-snapshot.ts`, `ax-snapshot.ts`, `find.ts`, `ref-identity.ts`, `rendered-text.ts`) — Browser Bridge & Direct CDP connections, unified `[ref=e12]`/`e12`/`12` + Playwright selector parser, single-source W3C ACCNAME 1.2 + Shadow-DOM-piercing locator engine, zero-dependency lazy `Locator` / `FrameLocator` chains, multi-step `runBrowserCode` runner, and scoped/budgeted DOM & AX snapshots
 - `src/interceptor.ts` — interception helpers for browser-backed strategies
-- `src/browser/` — Browser Bridge connection and browser-side primitives
+- `src/observation/` — trace artifacts, redaction, and structured runtime evidence
+- `extension/src/background.ts` / `locator.ts` / `cdp.ts` / `idle-container.ts` / `protocol.ts` — extension service worker, full atomic wait-and-interact (`click`, `dblclick`, `hover`, `focus`, `fill`, `type`, `press`, `check`, `uncheck`, `select-option`, `wait`, `resolve`) with post-action `pageMeta`, CDP 200-entry `console` ring buffer & OOPIF-aware `dialog` (`status`/`accept`/`dismiss`), fail-closed bound tab checks (`bindTabId`/`bindUrl`), multi-tab `ownedTabIds` leases, non-destructive `finish` (`handoff` vs `close`/`keepPages`), and idle placeholder tab cleanup
 
 Browser Bridge and direct CDP evaluate the same rendered-text helper for
 `browser get text`, find previews, ambiguous target suggestions and scroll receipts.
@@ -70,7 +75,12 @@ screenshot labels use the same bindings. Only the temporary screenshot overlay
 writes labels. Older DOM annotations must be unique and cannot reclaim a detached
 binding. Actions can recover a unique matching replacement by ID, test ID or
 accessible label. Otherwise they report a stale reference. Interactive tables
-follow the same walk as other controls.
+follow the same walk as other controls. Same-origin iframe nodes record a
+`WeakRef<HTMLIFrameElement>[]` `frameChain` for top-viewport coordinate offset
+translation, open Shadow DOM roots are pierced automatically, and AX snapshots
+persist ref metadata (`__opencli_ax_refs`) in-page without DOM mutation so
+`[ref=e12]` / `e12` / `12` handles resolve across separate CLI invocations and
+all read/write actions.
 
 ### Pipeline Engine
 
@@ -86,10 +96,12 @@ follow the same walk as other controls.
   - `tap` — one timeout in seconds covers the store action and capture. A timeout restores the page hooks but cannot cancel a dispatched action. Check the page before retrying. Missing stores, actions, responses and selection paths fail the step. A captured JSON `null` is still a response.
   - `transform`
 
-### Adapter and Extension Surfaces
+### Adapter, Plugin & Desktop Surfaces
 
 - `clis/` — built-in site adapters
 - `src/plugin.ts` / `src/plugin-manifest.ts` / `src/plugin-scaffold.ts` — plugin install, metadata and ESM scaffolding. The host links its own registry. Only TypeScript commands missing a JavaScript sibling need the optional compiler.
+- `app/src/` — `SettingsApp.tsx`, `WizardApp.tsx`, and tray UI on Base UI + shadcn/ui
+- `app/src-tauri/src/` — `lib.rs` (daemon supervision, shim management, `frontend_ready` window reveal), `browsers.rs` (multi-Chromium discovery), `path_lookup.rs` (zero-subprocess `PATH`/`PATHEXT` resolution)
 
 ## Command Sources
 
@@ -112,6 +124,14 @@ leaving partially registered entries. Only the built-in catalog alone can use
 manifest-only completion. Local sources use the resolved registry so completion
 honors overrides, aliases and the same site exclusions as execution. The maintainer convention audit always sees the
 entire built-in catalog.
+
+## Single-Source Contracts & Build Invariants
+
+1. **Manifest parity**: `npm run build` compiles TypeScript (`dist/`) and regenerates `cli-manifest.json`. CI rejects any PR where `cli-manifest.json` drifts from `clis/` or `src/`.
+2. **Public package exports & adapter AST surface**: `package.json#exports` (`@jackwener/opencli`, `./registry`, `./errors`, `./types`, `./browser/*`, `./download/*`, `./pipeline`) and runtime adapter `page.<method>()` / `page.wait(seconds)` AST contracts are locked by `src/package-exports.test.ts`.
+3. **Config & transport deadlines**: Always resolve user state paths through `src/config-paths.ts` (`OPENCLI_CONFIG_DIR`) and thread `OPENCLI_BROWSER_COMMAND_TIMEOUT` through daemon client transport deadlines.
+4. **Update & daemon ownership**: A CLI or desktop app only replaces a running daemon whose SemVer is strictly older; `app/`-managed invocations suppress global npm self-upgrade prompts (`src/update-check.ts`).
+5. **Documentation sync**: Adding a new site under `clis/<site>/` requires `docs/adapters/browser/<site>.md` (enforced by `bash scripts/check-doc-coverage.sh --strict` and `npm run docs:build`). Update this page in the same PR whenever subsystem boundaries, wire protocols, or runtime paths change.
 
 ## Connectivity Modes
 
@@ -147,9 +167,9 @@ The bridge leaves Chrome's discard policy alone and never reloads a sleeping
 page on attach. Restricted targets return `attach_restricted`. Both conditions
 preserve the page for inspection and require an explicit next action.
 
-The extension observes native JavaScript dialogs per debugger attachment. A known dialog blocks new page input and evaluation with `javascript_dialog_open`. A dialog that interrupts a dispatched command returns `command_result_unknown`, so the caller must check the page before retrying. Explicit dialog commands stay available. The bridge never accepts a dialog on its own.
+The extension observes native JavaScript dialogs per debugger attachment (including attached cross-origin OOPIF frame targets, without storing or leaking `defaultPrompt`). A known dialog blocks new page input and evaluation with `javascript_dialog_open`. A dialog that interrupts a dispatched command returns `command_result_unknown`, so the caller must check the page before retrying. Explicit `dialog` commands (`status`, `accept`, `dismiss`) stay available. The bridge never accepts a dialog on its own.
 
-Interactive grouping is optional. The profile preference `opencli_browser_tab_groups_enabled` defaults to true. An active owned lease or a verified idle marker anchors an ungrouped window. The browser-session group ledger or a verified idle marker establishes group ownership. An owned tab dragged into another group cannot authorize renaming or adopting it. Recovery restores leases without regrouping individual pages. First and additional tabs share a serialized lease acquisition path. A window or group can place a new tab. Only a newly created window's initial tab or a verified, unreserved idle marker may be reused by a new lease. Marker consumption rechecks the live URL, window membership and group placement after focus. Cleanup leaves shared, moved and navigating pages untouched. Failure to park a tab never authorizes deletion.
+Interactive grouping is optional. The profile preference `opencli_browser_tab_groups_enabled` defaults to true. An active owned lease or a verified idle marker anchors an ungrouped window. The browser-session group ledger or a verified idle marker establishes group ownership. An owned tab dragged into another group cannot authorize renaming or adopting it. Recovery restores leases without regrouping individual pages. First and additional tabs share a serialized lease acquisition path, and each owned lease tracks all of its tabs in `ownedTabIds` (including `tabs/new`, `tabs/new-fresh`, and `openerTabId` popups). A window or group can place a new tab. Only a newly created window's initial tab or a verified, unreserved idle marker may be reused by a new lease. Marker consumption rechecks the live URL, window membership and group placement after focus. Cleanup checks `hasOwnedPlacement` per tab and leaves shared, moved and navigating pages untouched. `finish` in `handoff` mode detaches the debugger, ungroups managed tabs, and drops the lease and 10-minute idle timer while leaving live deliverable pages open; `finish` in `close` mode optionally hands off `keepPages` before closing remaining owned tabs. Failure to park a tab never authorizes deletion.
 
 `browser open --fresh` requests `tabs/new-fresh` and pins capture and navigation
 to the returned page. A stale fresh target never falls back to another tab.
@@ -179,14 +199,13 @@ non-GET/HEAD browser fetches use `evaluateOnce`. Interrupted actions and open
 dialogs preserve the page for verification. Native input may fall back to DOM
 events only before dispatch, when the capability is absent or an older bridge
 explicitly rejects the action. Geometry lookup and input dispatch are separate.
+`readonly` and `aria-readonly="true"` targets fail closed with `not_editable`.
 A verified empty field can be filled again, but a changed value is preserved.
-A locator click requires a positive `clicked` acknowledgement for one match,
-with a recognized match level and dispatch method. The extension rechecks the
+Atomic `interact` operations return `pageMeta` (`url`, `title`, `dialog`) alongside positive action receipts: a locator click requires a positive `clicked` acknowledgement for one match with a recognized match level and dispatch method, `focus` requires `focused: true` (`not_focusable` on detached/unfocusable nodes), text insertion requires `inserted: true`, and file selection must acknowledge the exact requested count. The extension rechecks the
 borrowed page after waiting and hit-tests after hover. It checks the remaining
 time before each mouse event, text insertion and file selection. A partial
 gesture or a missing page identity after dispatch is uncertain. An incomplete response
 means `command_result_unknown`. Never repeat the click through another path.
-Text insertion requires `inserted: true` and file selection must acknowledge the exact requested count.
 Successful key and click dispatch cannot establish an application outcome
 such as a submitted form. Verify that separately on the page.
 
@@ -199,7 +218,7 @@ one lookup of the same reply in its parent conversation.
 
 ### Direct CDP mode
 
-Site adapters use `OPENCLI_CDP_ENDPOINT` to talk directly to a Chrome debugging endpoint. Direct CDP timeouts and connection closure during a pending command also report an unknown outcome.
+Site adapters use `OPENCLI_CDP_ENDPOINT` to talk directly to a Chrome debugging endpoint. Direct CDP timeouts and connection closure during a pending command also report an unknown outcome. `CDPPage` maintains full adapter-surface parity with Browser Bridge `Page`: both inherit `CDPBasePage.clickWithQuads` and Playwright `Locator` chains backed by `locator-engine.ts`, and `CDPPage` supports `locatorClick`, `frames`, `evaluateInFrame`, OOPIF AX snapshot routing-key stripping before raw CDP `send`, pipe-separated `a|b` network capture patterns with `responseHeaders`, and `Page.javascriptDialogOpening` / `handleDialog` tracking (immediately aborting wedged evaluations on blocking JS dialogs).
 
 The `browser` group requires Browser Bridge session and tab identities. With a CDP endpoint set, it exits with `cdp_endpoint_unsupported` before connecting to the extension browser.
 
@@ -212,14 +231,12 @@ Both transports require a domain or URL for `getCookies`. Domain queries include
 
 ## Authentication / Access Strategies
 
-OpenCLI currently uses these access strategies:
-
-| Strategy | Purpose |
-|---|---|
-| `public` | direct fetch with no login |
-| `cookie` | reuse browser session cookies |
-| `intercept` | observe app responses after a same-document action |
-| `ui` | DOM / accessibility driven interaction |
+| Strategy | Runtime Path | Typical Use |
+|---|---|---|
+| `public` | Direct HTTP fetch (`browser: false`) | Public JSON/HTML/GraphQL endpoints requiring no login |
+| `cookie` | Live browser surface (reuses authenticated session cookies / in-page `fetch`) | Same-origin authenticated REST/GraphQL APIs |
+| `intercept` | Live browser surface (observes app responses after a same-document action) | Signed / encrypted endpoints where request signing lives in page JS |
+| `ui` | Live browser surface (semantic locators + extension-side atomic interaction) | Complex stateful composers, rich editors, or DOM-only flows |
 
 `installInterceptor` belongs to one document. Each installation starts an empty buffer. Late responses stay with the installation that started them. Incremental reads drain the buffer without discarding pending responses from that installation. The pipeline `intercept` step validates the trigger before installation and waits for a new match there, optionally after `click:`, `scroll` or `evaluate:`. A full navigation replaces the document, so `navigate:` is rejected before the action. For initial content, navigate first and read the rendered result. Missing responses raise `EMPTY_RESULT` and never return the previous step's data.
 
@@ -228,32 +245,28 @@ The key distinction is operational:
 - `public` favors direct network access
 - `cookie`, `intercept`, `ui` depend on a live browser surface
 
+## Canonical Vocabulary — Use vs. Avoid
+
+| Use (Canonical) | Avoid (Deprecated / Anti-Pattern) | Reason |
+|---|---|---|
+| JS/TS adapters (`clis/<site>/<cmd>.js` via `cli({ ... })`) | Legacy YAML adapter files | Single JS-first adapter contract with typed errors and shared site helpers. |
+| `CliError` subclasses (`AuthRequiredError`, `ArgumentError`, etc. in `src/errors.ts`) | Raw `throw new Error(...)`, `return []` on login/block pages, `?? 'unknown'` / `'N/A'`, or `0` for unhydrated counts | Agents rely on stable `error.code`, actionable `hint`, and `sysexits.h` exit codes (`check:typed-error-lint`). |
+| Explicit `snake_case` `columns` matching all emitted row keys | `camelCase` columns or emitting extra keys omitted from `columns` | Prevents silent data loss across `table` / `csv` / `md` and schema consumers (`check:silent-column-drop`). |
+| Positional primary target + named `--flag` options (`--limit`) without silent clamping | `--query` flags for primary target or `Math.min(limit, ...)` silent clamping | Human CLI intuition + honest `ArgumentError` when out of bounds. |
+| Playwright `Locator` chains (`page.getByRole`, `page.locator`) + full atomic `action: "interact"` & `browser run-code` | Two-step `exec` JS coordinate lookup, `page.evaluate` + `page.wait` poll loops (`adhoc-poll-loop`), untrusted raw DOM `.value =` / `el.click()`, or single-locale `aria-label` strings (`single-locale-selector`) | Eliminates React hydration races, framework value-tracker bypasses, N-process round-trip bloat, and non-English UI breakage across Bridge and Direct CDP. |
+| Millisecond Playwright `waitFor*` (`waitForSelector`, `waitForURL`) vs. seconds-only `page.wait(sec <= 30)` | Passing strings (`page.wait('networkidle')`), conditionless objects, or millisecond numbers (`page.wait(250)`) to `page.wait`, or calling non-`IPage` methods | Keeps unit semantics deterministic and passes `src/package-exports.test.ts` AST gates. |
+| Fail-closed `bind` (`{ tabId, origin }` → `bind_identity_mismatch`), multi-tab `ownedTabIds`, and `finish --handoff` | Trusting recycled numeric `tabId`s, tracking only a single `preferredTabId`, or leaving user deliverables to the 10-minute `idle.html` timer | Prevents wrong-tab mutations, orphaned popup leaks, and destruction of pages handed off to the human. |
+| Shared site runners / gate detectors (`clis/xiaohongshu/*`, `clis/jd/page-state.js`, `clis/reddit/api.js`) | Copy-pasting adapter logic across twin brands (`rednote`) or sibling commands | Fixes land once and cover every sibling command. |
+| `src/config-paths.ts` (`OPENCLI_CONFIG_DIR`) & `src/constants.ts` | Hardcoding `os.homedir() + '/.opencli'` or scattered loopback hosts/ports | Keeps multi-environment users and sandboxed offline tests isolated. |
+| `@base-ui/react` + shadcn/ui (`base-nova`) + `path_lookup.rs` in `app/` | Legacy HeroUI / OverlayScrollbars or spawning `which` / `where.exe` on status polls | Single desktop UI primitive stack and zero-subprocess hot-path polling. |
+
 ## High-Risk Change Zones
 
-Changes in these files usually affect broad command behavior:
+Changes in these files affect broad cross-command or cross-process behavior:
 
-- `src/cli.ts`
-- `src/commanderAdapter.ts`
-- `src/discovery.ts`
-- `src/execution.ts`
-- `src/runtime.ts`
-- `src/daemon.ts`
-- `src/plugin.ts`
-- `src/pipeline/**`
+- `src/cli.ts`, `src/commanderAdapter.ts`, `src/discovery.ts`, `src/execution.ts`, `src/runtime.ts`
+- `src/daemon.ts`, `src/browser/**`, `extension/src/**`
+- `src/pipeline/**`, `src/plugin.ts`, `src/errors.ts`
+- `app/src-tauri/src/**`
 
-These areas deserve targeted tests first, then broader validation when the change crosses module boundaries.
-
-## Mental Model
-
-The simplest accurate model is:
-
-1. OpenCLI discovers command definitions.
-2. It registers them into one command registry.
-3. It resolves each invocation through execution + runtime.
-4. It reaches the target through one of:
-   - network fetch
-   - Browser Bridge
-   - direct CDP
-5. It formats the result into a stable output surface.
-
-That is the architecture to preserve when refactoring.
+Run `npm run check` and targeted offline suites before merging cross-boundary changes; consult [Convention Audit](/conventions/convention-audit) for static AX gates.
