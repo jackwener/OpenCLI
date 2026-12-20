@@ -141,7 +141,7 @@ describe('openreview adapter', () => {
         const search = getRegistry().get('openreview/search');
         const rows = await search.func({ query: 'transformer', limit: 10 });
         expect(rows.map((row) => row.id)).toEqual([SAMPLE_NOTE.id, 'other2']);
-        expect(rows[0]).toMatchObject({ rank: 1, title: 'Test Paper Title with spaces' });
+        expect(rows[0]).toMatchObject({ rank: 1, title: 'Test Paper Title with spaces', pdate: '2024-09-28' });
         expect(rows[1].rank).toBe(2);
     });
 

@@ -34435,7 +34435,7 @@
         "type": "int",
         "default": 10,
         "required": false,
-        "help": "Number of games"
+        "help": "Number of games (max 100)"
       }
     ],
     "columns": [

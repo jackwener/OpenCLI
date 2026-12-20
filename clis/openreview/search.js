@@ -30,16 +30,26 @@ cli({
         if (!notes.length) {
             throw new EmptyResultError('openreview', `No papers found for "${term}". Try a different keyword.`);
         }
-        const seen = new Set();
-        const papers = notes.map((note) => note.forumContent
-            ? { ...note, id: note.forum || note.id, content: note.forumContent,
-                pdate: note.forum === note.id ? note.pdate : undefined,
-                cdate: note.forum === note.id ? note.cdate : undefined }
-            : note).filter((note) => {
-                if (seen.has(note.id)) return false;
-                seen.add(note.id);
-                return true;
-            });
+        const byId = new Map();
+        for (const raw of notes) {
+            const isCanonical = !raw.forumContent || raw.forum === raw.id;
+            const normalized = raw.forumContent
+                ? {
+                    ...raw,
+                    id: raw.forum || raw.id,
+                    content: raw.forumContent,
+                    pdate: raw.forum === raw.id ? raw.pdate : undefined,
+                    cdate: raw.forum === raw.id ? raw.cdate : undefined,
+                }
+                : raw;
+            const existing = byId.get(normalized.id);
+            if (!existing) {
+                byId.set(normalized.id, { note: normalized, isCanonical });
+            } else if (isCanonical && !existing.isCanonical) {
+                byId.set(normalized.id, { note: normalized, isCanonical: true });
+            }
+        }
+        const papers = Array.from(byId.values(), (entry) => entry.note);
         return papers.slice(0, limit).map((note, i) => {
             const row = noteToRow(note);
             return {

@@ -131,10 +131,12 @@ cli({
             }
 
             // The first matching anchor can be an image-only link on today's page,
-            // so take the first candidate that actually carries text.
-            var titleEl = ['.ipc-metadata-list-summary-item__t', 'h3', 'a']
-              .map(function (sel) { return el.querySelector(sel); })
-              .find(function (node) { return node && (node.textContent || '').trim(); })
+            // so inspect dedicated title selectors first and then all anchors for text.
+            var titleCandidates = [
+              el.querySelector('.ipc-metadata-list-summary-item__t'),
+              el.querySelector('h3')
+            ].concat(Array.prototype.slice.call(el.querySelectorAll('a')));
+            var titleEl = titleCandidates.find(function (node) { return node && (node.textContent || '').trim(); })
               || el.querySelector('img[alt]')
               || el.querySelector('a');
             var metaEls = el.querySelectorAll('.ipc-metadata-list-summary-item__li, span');

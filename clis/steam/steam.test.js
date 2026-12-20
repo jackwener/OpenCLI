@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { getRegistry } from '@jackwener/opencli/registry';
 import './top-sellers.js';
 
-import { ArgumentError } from '@jackwener/opencli/errors';
+import { ArgumentError, EmptyResultError } from '@jackwener/opencli/errors';
 import { decodeHtmlEntities, requireCountryCode } from './utils.js';
 
 describe('steam adapter helpers', () => {
@@ -32,5 +32,10 @@ describe('steam top-sellers', () => {
             { rank: 1, name: 'Game', price: 19.99, currency: 'USD', discount: 20, url: 'https://store.steampowered.com/app/10' },
             { rank: 2, name: 'Other', price: 0, currency: 'USD', discount: 0, url: 'https://store.steampowered.com/app/20' },
         ]);
+    });
+
+    it('throws EmptyResultError when top_sellers items are empty', async () => {
+        vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(JSON.stringify({ top_sellers: { items: [] } }), { status: 200 })));
+        await expect(getRegistry().get('steam/top-sellers').func({ limit: 10 })).rejects.toThrow(EmptyResultError);
     });
 });
