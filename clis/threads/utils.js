@@ -55,6 +55,7 @@ export function createStore() {
  */
 export function ingestDocument(doc, store) {
     const isPost = (n) => !!(n && typeof n === 'object' && n.pk && n.code && n.user && n.user.username && 'caption' in n);
+    const countOrNull = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
     const add = (n, kind, parent) => {
         if (!isPost(n)) return;
         const pk = String(n.pk);
@@ -68,10 +69,10 @@ export function ingestDocument(doc, store) {
             code: n.code,
             author: n.user.username,
             text: (n.caption && n.caption.text) || '',
-            likes: n.like_count ?? 0,
-            replies: info.direct_reply_count ?? 0,
-            reposts: info.repost_count ?? 0,
-            quotes: info.quote_count ?? 0,
+            likes: countOrNull(n.like_count),
+            replies: countOrNull(info.direct_reply_count),
+            reposts: countOrNull(info.repost_count),
+            quotes: countOrNull(info.quote_count),
             is_reply: !!info.is_reply,
             reply_to: (info.reply_to_author && info.reply_to_author.username) || '',
             taken_at: n.taken_at || 0,

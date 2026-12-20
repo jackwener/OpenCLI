@@ -142,6 +142,72 @@ describe('threads payload decoding', () => {
         expect([...store.posts.keys()]).toEqual(['1', '2']);
     });
 
+    it('preserves explicit zero engagement counts and emits null when absent or non-numeric', () => {
+        const store = createStore();
+        const doc = {
+            data: {
+                searchResults: {
+                    edges: [
+                        {
+                            node: {
+                                thread: {
+                                    thread_items: [
+                                        {
+                                            post: {
+                                                pk: '10',
+                                                code: 'ZERO01',
+                                                user: { username: 'alice' },
+                                                caption: { text: 'explicit zeros' },
+                                                like_count: 0,
+                                                text_post_app_info: {
+                                                    direct_reply_count: 0,
+                                                    repost_count: 0,
+                                                    quote_count: 0,
+                                                },
+                                            },
+                                        },
+                                        {
+                                            post: {
+                                                pk: '11',
+                                                code: 'MISS01',
+                                                user: { username: 'bob' },
+                                                caption: { text: 'missing counts' },
+                                            },
+                                        },
+                                        {
+                                            post: {
+                                                pk: '12',
+                                                code: 'NONNUM01',
+                                                user: { username: 'carol' },
+                                                caption: { text: 'null and non-numeric counts' },
+                                                like_count: null,
+                                                text_post_app_info: {
+                                                    direct_reply_count: '3',
+                                                    repost_count: Number.NaN,
+                                                    quote_count: undefined,
+                                                },
+                                            },
+                                        },
+                                    ],
+                                },
+                            },
+                        },
+                    ],
+                },
+            },
+        };
+        ingestDocument(doc, store);
+        const posts = [...store.posts.values()];
+        expect(posts[0]).toMatchObject({ likes: 0, replies: 0, reposts: 0, quotes: 0 });
+        expect(posts[1]).toMatchObject({ likes: null, replies: null, reposts: null, quotes: null });
+        expect(posts[2]).toMatchObject({ likes: null, replies: null, reposts: null, quotes: null });
+
+        const rows = searchRows(posts, 10);
+        expect(rows[0]).toMatchObject({ likes: 0, replies: 0, reposts: 0 });
+        expect(rows[1]).toMatchObject({ likes: null, replies: null, reposts: null });
+        expect(rows[2]).toMatchObject({ likes: null, replies: null, reposts: null });
+    });
+
     it('embeds the shared extractor in a parseable collector script', () => {
         const js = buildCollectorJs({ limit: 5, scrolls: 2, kind: 'search' });
         expect(js).toContain('const ingestDocument = function ingestDocument');
