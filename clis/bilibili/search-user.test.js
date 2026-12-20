@@ -18,6 +18,7 @@ describe('bilibili search --type user', () => {
 
     it('keeps the historical columns and adds semantic ones with numeric counts', async () => {
         mockApiGet.mockResolvedValue({
+            code: 0,
             data: {
                 result: [{
                     uname: '影视<em>飓风</em>',
@@ -49,11 +50,20 @@ describe('bilibili search --type user', () => {
         });
     });
 
-    it('falls back to 0 / null when the API omits counts or returns null/empty level', async () => {
-        mockApiGet.mockResolvedValue({ data: { result: [{ uname: 'u', mid: 1, level: null }, { uname: 'u2', mid: 2, level: '' }, { uname: 'u3', mid: 3, level: 0 }] } });
+    it('keeps missing fans/videos/score/level as null while preserving explicit zero', async () => {
+        mockApiGet.mockResolvedValue({
+            code: 0,
+            data: {
+                result: [
+                    { uname: 'u', mid: 1, level: null },
+                    { uname: 'u2', mid: 2, fans: '', videos: null, level: '' },
+                    { uname: 'u3', mid: 3, fans: 0, videos: 0, level: 0 },
+                ],
+            },
+        });
         const rows = await command.func({}, { query: 'u', type: 'user', limit: 3 });
-        expect(rows[0]).toMatchObject({ name: 'u', sign: '', fans: 0, videos: 0, level: null, score: 0 });
-        expect(rows[1]).toMatchObject({ name: 'u2', level: null });
-        expect(rows[2]).toMatchObject({ name: 'u3', level: 0 });
+        expect(rows[0]).toMatchObject({ name: 'u', sign: '', fans: null, videos: null, level: null, score: null });
+        expect(rows[1]).toMatchObject({ name: 'u2', fans: null, videos: null, level: null, score: null });
+        expect(rows[2]).toMatchObject({ name: 'u3', fans: 0, videos: 0, level: 0, score: 0 });
     });
 });
