@@ -707,6 +707,16 @@ describe('xiaohongshu publish topics', () => {
         }, {
             insertText: vi.fn().mockResolvedValue(undefined),
             ...overrides,
+            ...(overrides.evaluateOnce
+                ? {
+                    evaluateOnce: vi.fn(async (code) => {
+                        if (String(code).includes('__opencli_xhs_topic_suggestion')) {
+                            return overrides.evaluateOnce(code);
+                        }
+                        return page.evaluate(code);
+                    }),
+                }
+                : {}),
         });
         return { page, state };
     }
@@ -824,6 +834,7 @@ describe('xiaohongshu publish topics', () => {
         expect(pollCalls.every(([code]) => String(code).includes('__opencli_xhs_topic_suggestion_click = false'))).toBe(true);
         expect(fake.evaluateOnce).toHaveBeenCalledTimes(2);
         expect(fake.evaluateOnce.mock.calls.every(([code]) => String(code).includes('__opencli_xhs_topic_suggestion_click = true'))).toBe(true);
+        expect(page.evaluateOnce.mock.calls.filter(([code]) => String(code).includes('xhs-publish-btn'))).toHaveLength(1);
         // Enter starts the topic line before the first topic only; later
         // topics follow on the same line after a space.
         expect(pressKey.mock.calls).toEqual([['Enter']]);

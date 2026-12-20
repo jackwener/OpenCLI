@@ -1,7 +1,14 @@
 import { coverageArg, paginateTimeline, timelineEntries } from './pagination.js';
 import { cli, Strategy } from '@jackwener/opencli/registry';
 import { ArgumentError, EmptyResultError } from '@jackwener/opencli/errors';
-import { sanitizeQueryId, extractMedia, extractQuotedTweet } from './shared.js';
+import {
+    sanitizeQueryId,
+    extractMedia,
+    extractQuotedTweet,
+    extractRetweetedTweet,
+    collectTweetUrlMap,
+    expandTweetUrls,
+} from './shared.js';
 import {
     MAX_USER_TWEETS_PAGES,
     USER_TWEETS_PAGE_SIZE,
@@ -16,7 +23,7 @@ import {
 const MAX_TWEETS_LIMIT = MAX_USER_TWEETS_LIMIT;
 const DEFAULT_PAGE_DELAY_SECONDS = DEFAULT_USER_TWEETS_PAGE_DELAY_SECONDS;
 
-function extractTweet(result, seen) {
+function extractTweet(result, seen, { expandUrls = false } = {}) {
     if (!result) return null;
     const tw = result.__typename === 'TweetWithVisibilityResults' && result.tweet
         ? result.tweet
@@ -29,11 +36,22 @@ function extractTweet(result, seen) {
     const displayName = user?.legacy?.name || user?.core?.name || '';
     const noteText = tw.note_tweet?.note_tweet_results?.result?.text;
     const isRetweet = Boolean(legacy.retweeted_status_result || legacy.full_text?.startsWith('RT @'));
+    let text = noteText || legacy.full_text || '';
+    if (expandUrls) {
+        const urlMap = collectTweetUrlMap(tw);
+        const retweetedNode = legacy.retweeted_status_result?.result;
+        if (retweetedNode && typeof retweetedNode === 'object') {
+            for (const [short, full] of collectTweetUrlMap(retweetedNode)) {
+                if (!urlMap.has(short)) urlMap.set(short, full);
+            }
+        }
+        text = expandTweetUrls(text, urlMap);
+    }
     return {
         id: tw.rest_id,
         author: screenName,
         name: displayName,
-        text: noteText || legacy.full_text || '',
+        text,
         likes: legacy.favorite_count || 0,
         retweets: legacy.retweet_count || 0,
         replies: legacy.reply_count || 0,
@@ -42,14 +60,20 @@ function extractTweet(result, seen) {
         created_at: legacy.created_at || '',
         url: `https://x.com/${screenName || 'i'}/status/${tw.rest_id}`,
         ...extractMedia(legacy),
-        quoted_tweet: extractQuotedTweet(tw),
+        quoted_tweet: extractQuotedTweet(tw, { expandUrls }),
+        retweeted_tweet: extractRetweetedTweet(tw, { expandUrls }),
     };
 }
 
-function parseUserTweets(data, seen) {
+function parseUserTweets(data, seen, options = {}) {
     const result = data?.data?.user?.result;
     const sets = [result?.timeline_v2?.timeline?.instructions, result?.timeline?.timeline?.instructions].filter(Array.isArray);
-    return timelineEntries(sets.length ? sets.flat() : null, seen, extractTweet, { skipPinned: true });
+    return timelineEntries(
+        sets.length ? sets.flat() : null,
+        seen,
+        (node, seenIds) => extractTweet(node, seenIds, options),
+        { skipPinned: true },
+    );
 }
 
 function normalizeLimit(rawLimit) {
@@ -88,15 +112,20 @@ cli({
         { name: 'page-delay', type: 'int', default: DEFAULT_PAGE_DELAY_SECONDS, help: 'Seconds to wait between paginated timeline requests to reduce rate-limit risk. Use 0 to disable.' },
         coverageArg,
         { name: 'top-by-engagement', type: 'int', default: 0, help: 'When set to N>0, re-rank the tweets by weighted engagement (likes×1 + retweets×3 + replies×2 + bookmarks×5 + log10(views+1)×0.5) and return the top N. Default 0 keeps the chronological ordering.' },
+        { name: 'expand-urls', type: 'bool', default: false, help: 'Replace t.co short links in text (including quoted and retweeted text) with their expanded URLs.' },
     ],
-    columns: ['id', 'author', 'name', 'created_at', 'is_retweet', 'text', 'likes', 'retweets', 'replies', 'views', 'url', 'has_media', 'media_urls', 'media_posters', 'media_durations', 'quoted_tweet'],
+    columns: ['id', 'author', 'name', 'created_at', 'is_retweet', 'text', 'likes', 'retweets', 'replies', 'views', 'url', 'has_media', 'media_urls', 'media_posters', 'media_durations', 'quoted_tweet', 'retweeted_tweet'],
     func: async (page, kwargs) => {
         const limit = normalizeLimit(kwargs.limit);
         const pageDelaySeconds = normalizePageDelaySeconds(kwargs['page-delay']);
+        const expandUrls = Boolean(kwargs['expand-urls']);
         const context = await resolveUserTimelineContext(page, kwargs.username, { allowLoggedInDefault: true });
         const { username } = context;
         const result = await paginateTimeline(kwargs, {
-            operation: 'UserTweets', limit, maxPages: MAX_USER_TWEETS_PAGES, parse: parseUserTweets,
+            operation: 'UserTweets',
+            limit,
+            maxPages: MAX_USER_TWEETS_PAGES,
+            parse: (data, seen) => parseUserTweets(data, seen, { expandUrls }),
             fetchPage: async (cursor, remaining) => {
                 if (cursor && pageDelaySeconds > 0) await page.wait(pageDelaySeconds);
                 return fetchUserTimelinePage(page, context, cursor, Math.min(USER_TWEETS_PAGE_SIZE, remaining + 10));

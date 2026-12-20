@@ -5996,6 +5996,123 @@
   },
   {
     "site": "chatgpt",
+    "name": "dot-ask",
+    "description": "Send a message to your ChatGPT dot and wait for its reply",
+    "access": "write",
+    "example": "opencli chatgpt dot-ask \"What is blocked right now?\" --timeout 600",
+    "domain": "chatgpt.com",
+    "strategy": "cookie",
+    "browser": true,
+    "args": [
+      {
+        "name": "prompt",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "Message to send"
+      },
+      {
+        "name": "timeout",
+        "type": "int",
+        "default": 300,
+        "required": false,
+        "help": "Max seconds to wait for the dot reply"
+      },
+      {
+        "name": "stable",
+        "type": "int",
+        "default": 10,
+        "required": false,
+        "help": "Seconds the transcript must stay unchanged after the dot replies"
+      },
+      {
+        "name": "markdown",
+        "type": "boolean",
+        "default": false,
+        "required": false,
+        "help": "Emit the dot reply as markdown"
+      }
+    ],
+    "columns": [
+      "dot",
+      "url",
+      "response"
+    ],
+    "type": "js",
+    "modulePath": "chatgpt/dot-ask.js",
+    "sourceFile": "chatgpt/dot-ask.js",
+    "navigateBefore": false,
+    "siteSession": "persistent"
+  },
+  {
+    "site": "chatgpt",
+    "name": "dot-read",
+    "description": "Read the latest messages in your ChatGPT dot conversation",
+    "access": "read",
+    "example": "opencli chatgpt dot-read --limit 10",
+    "domain": "chatgpt.com",
+    "strategy": "cookie",
+    "browser": true,
+    "args": [
+      {
+        "name": "limit",
+        "type": "int",
+        "default": 20,
+        "required": false,
+        "help": "Max messages to return, oldest first"
+      },
+      {
+        "name": "markdown",
+        "type": "boolean",
+        "default": false,
+        "required": false,
+        "help": "Emit dot messages as markdown"
+      }
+    ],
+    "columns": [
+      "index",
+      "role",
+      "time",
+      "text"
+    ],
+    "type": "js",
+    "modulePath": "chatgpt/dot-read.js",
+    "sourceFile": "chatgpt/dot-read.js",
+    "navigateBefore": false,
+    "siteSession": "persistent"
+  },
+  {
+    "site": "chatgpt",
+    "name": "dot-send",
+    "description": "Send a message to your ChatGPT dot without waiting for the reply",
+    "access": "write",
+    "example": "opencli chatgpt dot-send \"What needs my decision today?\"",
+    "domain": "chatgpt.com",
+    "strategy": "cookie",
+    "browser": true,
+    "args": [
+      {
+        "name": "prompt",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "Message to send"
+      }
+    ],
+    "columns": [
+      "status",
+      "dot",
+      "url",
+      "injected_text"
+    ],
+    "type": "js",
+    "modulePath": "chatgpt/dot-send.js",
+    "sourceFile": "chatgpt/dot-send.js",
+    "navigateBefore": false,
+    "siteSession": "persistent"
+  },
+  {
+    "site": "chatgpt",
     "name": "history",
     "description": "List visible ChatGPT web conversation history from the sidebar",
     "access": "read",
@@ -40137,6 +40254,13 @@
         "default": 0,
         "required": false,
         "help": "When set to N>0, re-rank the tweets by weighted engagement (likes×1 + retweets×3 + replies×2 + bookmarks×5 + log10(views+1)×0.5) and return the top N. Default 0 keeps the chronological ordering."
+      },
+      {
+        "name": "expand-urls",
+        "type": "bool",
+        "default": false,
+        "required": false,
+        "help": "Replace t.co short links in text (including quoted and retweeted text) with their expanded URLs."
       }
     ],
     "columns": [
@@ -40155,7 +40279,8 @@
       "media_urls",
       "media_posters",
       "media_durations",
-      "quoted_tweet"
+      "quoted_tweet",
+      "retweeted_tweet"
     ],
     "type": "js",
     "modulePath": "twitter/tweets.js",
@@ -44582,6 +44707,69 @@
     "type": "js",
     "modulePath": "xiaohongshu/publish.js",
     "sourceFile": "xiaohongshu/publish.js",
+    "navigateBefore": false
+  },
+  {
+    "site": "xiaohongshu",
+    "name": "publish-video",
+    "description": "小红书发布视频笔记 (creator center UI automation)",
+    "access": "write",
+    "domain": "creator.xiaohongshu.com",
+    "strategy": "cookie",
+    "browser": true,
+    "args": [
+      {
+        "name": "content",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "笔记正文"
+      },
+      {
+        "name": "title",
+        "type": "str",
+        "required": true,
+        "help": "笔记标题 (最多20字)"
+      },
+      {
+        "name": "video",
+        "type": "str",
+        "required": true,
+        "help": "视频文件路径 (.mp4/.mov，视频内容以文件实际类型校验)"
+      },
+      {
+        "name": "topics",
+        "type": "str",
+        "required": false,
+        "help": "话题标签，逗号分隔，不含 # 号；无法精确匹配时整体失败"
+      },
+      {
+        "name": "cover",
+        "type": "str",
+        "required": false,
+        "help": "自定义封面图片路径 (.png/.jpg)，上传失败即中止发布"
+      },
+      {
+        "name": "declaration",
+        "type": "str",
+        "required": false,
+        "help": "内容类型声明：ai = 笔记含AI合成内容"
+      },
+      {
+        "name": "draft",
+        "type": "bool",
+        "default": false,
+        "required": false,
+        "help": "保存为草稿，不直接发布"
+      }
+    ],
+    "columns": [
+      "status",
+      "detail"
+    ],
+    "type": "js",
+    "modulePath": "xiaohongshu/publish-video.js",
+    "sourceFile": "xiaohongshu/publish-video.js",
     "navigateBefore": false
   },
   {
