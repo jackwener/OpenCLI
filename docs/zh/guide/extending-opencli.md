@@ -9,6 +9,19 @@ OpenCLI 有四类扩展路径。按源码放在哪里、命令要如何共享来
 | 本地修改官方 adapter | Adapter override | `~/.opencli/clis/<site>/` | `opencli <site> <command>` |
 | 发布或安装第三方命令 | Plugin | Git repo，安装到 `~/.opencli/plugins/` | `opencli <plugin> <command>` |
 
+## 精简内置命令
+
+`OPENCLI_CONFIG_DIR` 可显式指向可信项目目录，例如 `"$PWD/.opencli"`。默认目录为
+`~/.opencli`。在这个目录创建 `config.json` 即可隐藏指定站点的内置命令。
+
+```json
+{ "disabledSites": ["arxiv", "hackernews"] }
+```
+
+设置 `"disableBuiltins": true` 可只保留本地适配器、插件和核心命令。
+`OPENCLI_DISABLE_BUILTINS=1` 或 `0` 覆盖这个开关，`OPENCLI_DISABLED_SITES`
+用逗号分隔要追加的站点。同名本地命令仍然可用。此设置仅影响命令发现，不提供权限隔离。
+
 ## 把个人命令放在自己的 Git repo
 
 如果你希望源码留在普通项目目录里，用 Git 管理，使用本地 plugin。

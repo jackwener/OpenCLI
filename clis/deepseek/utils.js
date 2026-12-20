@@ -1,4 +1,5 @@
-import { ArgumentError } from '@jackwener/opencli/errors';
+import { evaluateOnce, pageLifetimeCode } from '@jackwener/opencli/browser/utils';
+import { ArgumentError, CommandExecutionError } from '@jackwener/opencli/errors';
 
 export const DEEPSEEK_DOMAIN = 'chat.deepseek.com';
 export const DEEPSEEK_URL = 'https://chat.deepseek.com/';
@@ -30,7 +31,7 @@ export function parseDeepSeekConversationId(input) {
 }
 
 export async function isOnDeepSeek(page) {
-    const url = await page.evaluate('window.location.href').catch(() => '');
+    const url = await page.evaluate('window.location.href');
     if (typeof url !== 'string' || !url) return false;
     try {
         const h = new URL(url).hostname;
@@ -48,10 +49,66 @@ export async function ensureOnDeepSeek(page) {
     // history) can still inspect page state.
     try {
         await page.wait({ selector: TEXTAREA_SELECTOR, timeout: 8 });
-    } catch {
+    } catch (error) {
+        if (pageLifetimeCode(error)) throw error;
         // Login or error page — downstream will see hasTextarea=false / empty results.
     }
     return true;
+}
+
+// A mounted composer also exists in restored chats. Check the route and the
+// transcript in the same DOM snapshot, including immediately before submission.
+const FRESH_COMPOSER = `(location.origin === 'https://${DEEPSEEK_DOMAIN}'
+    && location.pathname === '/' && document.querySelectorAll('${TEXTAREA_SELECTOR}').length === 1
+    && !document.querySelector('${TEXTAREA_SELECTOR}').value
+    && !document.querySelector('${MESSAGE_SELECTOR}'))`;
+
+function freshChatError() {
+    return new CommandExecutionError(
+        'Could not confirm an empty DeepSeek conversation.',
+        'Open a new chat at chat.deepseek.com and check that the composer is empty.',
+    );
+}
+
+export async function guardDeepSeekDraft(page) {
+    const occupied = await page.evaluate(`(() => {
+        if (location.origin !== 'https://${DEEPSEEK_DOMAIN}') return false;
+        return [...document.querySelectorAll('${TEXTAREA_SELECTOR}')].some(box => !!box.value)
+            || !!document.querySelector('[data-streaming="true"],[data-testid="stop-button"]')
+            || [...document.querySelectorAll('input[type="file"]')].some(input => input.files.length > 0);
+    })()`);
+    if (occupied !== false) throw new CommandExecutionError('Cannot confirm an idle DeepSeek composer.',
+        'Finish the current generation and save or clear any draft or attachment first.');
+}
+
+export async function ensureFreshConversation(page) {
+    await guardDeepSeekDraft(page);
+    await page.goto(DEEPSEEK_URL);
+    try {
+        await page.wait({ selector: TEXTAREA_SELECTOR, timeout: 8 });
+    } catch (error) {
+        if (pageLifetimeCode(error)) throw error;
+        throw new CommandExecutionError('DeepSeek composer did not mount within 8 s', 'Check your login at chat.deepseek.com.');
+    }
+    // The SPA can restore a conversation just after mounting the composer.
+    await page.wait(1);
+    if (await page.evaluate(FRESH_COMPOSER) !== true) {
+        const clicked = await evaluateOnce(page, `(() => {
+            if (location.origin !== 'https://${DEEPSEEK_DOMAIN}' || document.querySelector('${TEXTAREA_SELECTOR}')?.value
+                || !location.pathname.startsWith('/a/chat/s/')) return false;
+            for (const el of document.querySelectorAll('button, [role="button"], a[href="/"], [tabindex="0"], aside div, nav div')) {
+                if (el.closest('.ds-message, a[href*="/a/chat/s/"], [hidden], [aria-hidden="true"], [inert], [aria-disabled="true"], :disabled')) continue;
+                const label = el.getAttribute('aria-label') || el.getAttribute('title') || el.innerText || el.textContent;
+                if (!/^(?:开启新对话|開啟新對話|New chat)(?:\\s*(?:⌘|Ctrl\\s*\\+?)\\s*J)?$/i.test(label.trim())) continue;
+                el.click();
+                return true;
+            }
+            return false;
+        })()`);
+        if (clicked !== true) throw freshChatError();
+    }
+    await page.wait(1);
+    if (await page.evaluate(FRESH_COMPOSER) !== true) throw freshChatError();
 }
 
 export async function getPageState(page) {
@@ -69,75 +126,38 @@ export async function getPageState(page) {
     })()`);
 }
 
-export async function selectModel(page, modelName) {
-    return page.evaluate(`(() => {
-        var radios = document.querySelectorAll('div[role="radio"]');
-        if (radios.length === 0) return { ok: false };
-        var name = '${modelName}'.toLowerCase();
-        var index = name === 'instant' ? 0 : name === 'expert' ? 1 : name === 'vision' ? 2 : -1;
-        if (index < 0 || index >= radios.length) return { ok: false };
-        var target = radios[index];
-        var alreadySelected = target.getAttribute('aria-checked') === 'true';
-        if (!alreadySelected) target.click();
-        return { ok: true, toggled: !alreadySelected };
-    })()`);
+// Mutating a toggle twice restores its previous value. Click once at most,
+// then only read the selection from the intended conversation.
+async function selectControl(page, route, selector, index, selected) {
+    if (index < 0) return { ok: false };
+    const script = click => `(() => {
+        if (location.origin !== 'https://${DEEPSEEK_DOMAIN}' || location.pathname !== ${JSON.stringify(route)}
+            || document.querySelector('${TEXTAREA_SELECTOR}')?.value) return 'changed';
+        const control = [...document.querySelectorAll(${JSON.stringify(selector)})]
+            .filter(el => !el.closest('.ds-message,[hidden],[aria-hidden="true"],[inert]'))[${index}];
+        if (!control) return 'missing';
+        const active = control.getAttribute('aria-checked') === 'true' || control.getAttribute('aria-pressed') === 'true'
+            || control.classList.contains('ds-toggle-button--selected');
+        if (active === ${selected}) return 'ready';
+        if (control.matches(':disabled,[aria-disabled="true"]')) return 'disabled';
+        if (${click}) control.click();
+        return 'waiting';
+    })()`;
+    let state = await evaluateOnce(page, script(true));
+    if (state === 'missing' && !selected) return { ok: true };
+    for (let i = 0; state === 'waiting' && i < 8; i++) {
+        await page.wait(0.15);
+        state = await page.evaluate(script(false));
+    }
+    return { ok: state === 'ready' };
 }
 
-export async function setFeature(page, featureName, enabled) {
-    // Match by position: DeepThink is the first toggle, Search is the second
-    var index = featureName === 'DeepThink' ? 0 : 1;
-    return page.evaluate(`(() => {
-        var toggles = Array.from(document.querySelectorAll('.ds-toggle-button'));
-        var btn = toggles[${index}];
-        if (!btn) return { ok: false };
-        var isActive = btn.classList.contains('ds-toggle-button--selected');
-        if (${enabled} !== isActive) btn.click();
-        return { ok: true, toggled: ${enabled} !== isActive };
-    })()`);
+export function selectModel(page, model, route) {
+    return selectControl(page, route, 'div[role="radio"]', ['instant', 'expert', 'vision'].indexOf(model), true);
 }
 
-export const SEND_BUTTON_SELECTOR = 'button.ds-button--primary, div[role="button"]:not(.ds-toggle-button)';
-
-export async function sendMessage(page, prompt) {
-    const promptJson = JSON.stringify(prompt);
-    return page.evaluate(`(async () => {
-        const box = document.querySelector('${TEXTAREA_SELECTOR}');
-        if (!box) return { ok: false, reason: 'textarea not found' };
-
-        box.focus();
-        box.value = '';
-        document.execCommand('selectAll');
-        document.execCommand('insertText', false, ${promptJson});
-        await new Promise(r => setTimeout(r, 800));
-
-        // Find the send button: last non-toggle button in the textarea's container.
-        // The composer buttons are <button class="ds-button ds-button--primary"> on
-        // the current UI and were div[role="button"] before.
-        var SEND = ${JSON.stringify(SEND_BUTTON_SELECTOR)};
-        var container = box.parentElement;
-        while (container && !container.querySelector(SEND)) {
-            container = container.parentElement;
-        }
-        if (container) {
-            var btns = container.querySelectorAll(SEND);
-            var sendBtn = btns[btns.length - 1];
-            if (sendBtn && sendBtn.getAttribute('aria-disabled') !== 'true' && !sendBtn.disabled
-                && sendBtn.querySelectorAll('svg').length > 0) {
-                sendBtn.click();
-                return { ok: true };
-            }
-        }
-
-        box.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true }));
-        return { ok: true, method: 'enter' };
-    })()`);
-}
-
-export async function getBubbleCount(page) {
-    const count = await page.evaluate(`(() => {
-        return document.querySelectorAll('${MESSAGE_SELECTOR}').length;
-    })()`);
-    return count || 0;
+export function setFeature(page, feature, enabled, route) {
+    return selectControl(page, route, '.ds-toggle-button', ['DeepThink', 'Search'].indexOf(feature), enabled);
 }
 
 // Parse thinking response using text as a fallback when DOM-level extraction
@@ -168,103 +188,6 @@ export function parseThinkingResponse(rawText) {
     };
 }
 
-export async function waitForResponse(page, baselineCount, prompt, timeoutMs, parseThinking = false) {
-    const startTime = Date.now();
-    let lastText = '';
-    let stableCount = 0;
-
-    while (Date.now() - startTime < timeoutMs) {
-        await page.wait(3);
-
-        let result;
-        try {
-            result = await page.evaluate(`(() => {
-                const bubbles = document.querySelectorAll('${MESSAGE_SELECTOR}');
-                const texts = Array.from(bubbles).map(b => (b.innerText || '').trim()).filter(Boolean);
-                var last = texts[texts.length - 1] || '';
-
-                // DOM-level thinking/response separation.
-                // DeepSeek renders thinking in a collapsible container with a
-                // distinct class (e.g. .ds-markdown--think or similar) and the
-                // final answer in the main .ds-markdown region.  By querying
-                // these separately we avoid any text-heuristic split.
-                var thinkEl = null, answerEl = null, thinkTime = null;
-                if (${parseThinking} && bubbles.length > 0) {
-                    var lastBubble = bubbles[bubbles.length - 1];
-                    // Thinking container — DeepSeek uses various class names;
-                    // try common selectors.
-                    thinkEl = lastBubble.querySelector('.ds-markdown--think')
-                           || lastBubble.querySelector('[class*="think"]');
-                    // Final answer container — the main markdown block that is
-                    // NOT the thinking section.
-                    var markdownEls = lastBubble.querySelectorAll('.ds-markdown');
-                    for (var i = 0; i < markdownEls.length; i++) {
-                        if (markdownEls[i] !== thinkEl
-                            && !(thinkEl && thinkEl.contains(markdownEls[i]))
-                            && !markdownEls[i].classList.contains('ds-markdown--think')) {
-                            answerEl = markdownEls[i];
-                        }
-                    }
-                    // Thinking time from the toggle/header element
-                    var timeEl = lastBubble.querySelector('[class*="think"] ~ *')
-                              || lastBubble.querySelector('.ds-thinking-header');
-                    if (!timeEl) {
-                        // Fallback: parse from raw text header
-                        var m = last.match(/^(?:Thought for ([\\d.]+) seconds?|已思考（用时 ([\\d.]+) 秒）)/);
-                        if (m) thinkTime = m[1] || m[2];
-                    } else {
-                        var tm = (timeEl.textContent || '').match(/([\\d.]+)/);
-                        if (tm) thinkTime = tm[1];
-                    }
-                }
-
-                return {
-                    count: texts.length,
-                    last: last,
-                    // DOM-separated fields (null when not available)
-                    thinkText: thinkEl ? (thinkEl.innerText || '').trim() : null,
-                    answerText: answerEl ? (answerEl.innerText || '').trim() : null,
-                    thinkTime: thinkTime,
-                };
-            })()`);
-        } catch {
-            continue;
-        }
-
-        if (!result) continue;
-
-        const candidate = result.last;
-        if (candidate && result.count > baselineCount && candidate !== prompt.trim()) {
-            if (candidate === lastText) {
-                stableCount++;
-                if (stableCount >= 3) {
-                    if (parseThinking) {
-                        // Prefer DOM-level separation
-                        if (result.thinkText != null || result.answerText != null) {
-                            return {
-                                thinking: result.thinkText || '',
-                                response: result.answerText || '',
-                                thinking_time: result.thinkTime || null,
-                            };
-                        }
-                        // Fallback to text-header parsing (no \n\n split)
-                        return parseThinkingResponse(candidate);
-                    }
-                    return candidate;
-                }
-            } else {
-                stableCount = 0;
-            }
-            lastText = candidate;
-        }
-    }
-
-    if (parseThinking && lastText) {
-        return parseThinkingResponse(lastText);
-    }
-    return lastText || null;
-}
-
 export async function getVisibleMessages(page) {
     const result = await page.evaluate(`(() => {
         const msgs = document.querySelectorAll('${MESSAGE_SELECTOR}');
@@ -283,7 +206,7 @@ export async function getVisibleMessages(page) {
 export async function getConversationList(page) {
     await ensureOnDeepSeek(page);
     // Expand sidebar if collapsed
-    await page.evaluate(`(() => {
+    await evaluateOnce(page, `(() => {
         if (document.querySelectorAll('a[href*="/a/chat/s/"]').length === 0) {
             const btn = document.querySelector('div[tabindex="0"][role="button"]');
             if (btn) btn.click();
@@ -325,7 +248,7 @@ export async function getConversationList(page) {
  * because DeepSeek's CSS-module class names are randomized per build.
  */
 export async function pickResumeUrl(page) {
-    await page.evaluate(`(() => {
+    await evaluateOnce(page, `(() => {
         if (document.querySelectorAll('a[href*="/a/chat/s/"]').length === 0) {
             const btn = document.querySelector('div[tabindex="0"][role="button"]');
             if (btn) btn.click();
@@ -343,149 +266,13 @@ export async function pickResumeUrl(page) {
                 if (!header || header === link) return false;
                 return PINNED_HEADER.test((header.innerText || header.textContent || '').trim());
             };
-            const target = Array.from(links).find((l) => !isPinned(l)) || links[0];
-            const href = target.getAttribute('href') || '';
-            return href ? 'https://chat.deepseek.com' + href : null;
+            const target = Array.from(links).find(link => !isPinned(link)
+                && link.origin === 'https://chat.deepseek.com' && link.pathname.startsWith('/a/chat/s/'));
+            return target ? target.origin + target.pathname : null;
         })()`);
         if (url) return url;
     }
     return null;
-}
-
-async function waitForFilePreview(page, fileName) {
-    for (let attempt = 0; attempt < 8; attempt++) {
-        await page.wait(2);
-        const ready = await page.evaluate(`(() => {
-            var name = ${JSON.stringify(fileName)};
-            var hasFileName = Array.from(document.querySelectorAll('div'))
-                .some(function(el) { return el.children.length === 0 && (el.textContent || '').trim() === name; });
-            if (hasFileName) return true;
-            // Vision mode shows an image thumbnail, not filename text. Require
-            // a preview-like node here; send-button readiness is checked later.
-            var box = document.querySelector('${TEXTAREA_SELECTOR}');
-            if (!box) return false;
-            var c = box.parentElement;
-            var SEND = ${JSON.stringify(SEND_BUTTON_SELECTOR)};
-            while (c && !c.querySelector(SEND)) c = c.parentElement;
-            if (!c) return false;
-            return !!c.querySelector('img[src], canvas, video, [style*="background-image"], [class*="preview"], [class*="upload"]');
-        })()`);
-        if (ready) return true;
-    }
-    return false;
-}
-
-export async function sendWithFile(page, filePath, prompt) {
-    const fs = await import('node:fs');
-    const path = await import('node:path');
-    const absPath = path.default.resolve(filePath);
-
-    if (!fs.default.existsSync(absPath)) {
-        return { ok: false, reason: `File not found: ${absPath}` };
-    }
-
-    const stats = fs.default.statSync(absPath);
-    if (stats.size > 100 * 1024 * 1024) {
-        return { ok: false, reason: `File too large (${(stats.size / 1024 / 1024).toFixed(1)} MB). Max: 100 MB` };
-    }
-
-    const fileName = path.default.basename(absPath);
-
-    // Collapse sidebar to keep DOM simple for send button matching
-    await page.evaluate(`(() => {
-        if (document.querySelectorAll('a[href*="/a/chat/s/"]').length > 0) {
-            const btn = document.querySelector('div[tabindex="0"][role="button"]');
-            if (btn) btn.click();
-        }
-    })()`);
-    await page.wait(0.5);
-
-    let uploaded = false;
-    if (page.setFileInput) {
-        try {
-            await page.setFileInput([absPath], 'input[type="file"]');
-            uploaded = true;
-        } catch (err) {
-            const msg = String(err?.message || err);
-            if (!msg.includes('Unknown action') && !msg.includes('not supported') && !msg.includes('Not allowed') && !msg.includes('fileChooserOpened not received')) {
-                throw err;
-            }
-        }
-    }
-
-    if (!uploaded) {
-        const content = fs.default.readFileSync(absPath);
-        const base64 = content.toString('base64');
-        const fallbackResult = await page.evaluate(`(async () => {
-            var binary = atob('${base64}');
-            var bytes = new Uint8Array(binary.length);
-            for (var i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-
-            var file = new File([bytes], ${JSON.stringify(fileName)});
-            var dt = new DataTransfer();
-            dt.items.add(file);
-
-            var inp = document.querySelector('input[type="file"]');
-            if (!inp) return { ok: false, reason: 'file input not found' };
-
-            var propsKey = Object.keys(inp).find(function(k) { return k.startsWith('__reactProps$'); });
-            if (!propsKey || typeof inp[propsKey].onChange !== 'function') {
-                return { ok: false, reason: 'React onChange not found' };
-            }
-
-            inp.files = dt.files;
-            // Use inp.files, not dt.files; assignment transfers ownership
-            inp[propsKey].onChange({ target: { files: inp.files } });
-            return { ok: true };
-        })()`);
-        if (fallbackResult && !fallbackResult.ok) return fallbackResult;
-    }
-
-    const ready = await waitForFilePreview(page, fileName);
-    if (!ready) return { ok: false, reason: 'file preview did not appear' };
-
-    // File preview appears immediately but send button stays disabled until
-    // the server upload finishes. Wait for it.
-    let sendEnabled = false;
-    for (let tick = 0; tick < 15; tick++) {
-        const enabled = await page.evaluate(`(() => {
-            var box = document.querySelector('${TEXTAREA_SELECTOR}');
-            if (!box) return false;
-            var c = box.parentElement;
-            var SEND = ${JSON.stringify(SEND_BUTTON_SELECTOR)};
-            while (c && !c.querySelector(SEND)) c = c.parentElement;
-            if (!c) return false;
-            var btns = c.querySelectorAll(SEND);
-            var last = btns[btns.length - 1];
-            return !!(last && last.getAttribute('aria-disabled') !== 'true' && !last.disabled && last.querySelector('svg'));
-        })()`);
-        if (enabled) {
-            sendEnabled = true;
-            break;
-        }
-        await page.wait(1);
-    }
-    if (!sendEnabled) {
-        return { ok: false, reason: 'send button did not enable after upload' };
-    }
-
-    return sendMessage(page, prompt);
-}
-
-// Retries on CDP "Promise was collected" errors caused by DeepSeek's SPA router transitions.
-export async function withRetry(fn, retries = 2) {
-    for (let i = 0; i <= retries; i++) {
-        try {
-            return await fn();
-        } catch (err) {
-            const msg = String(err?.message || err);
-            if (i < retries && msg.includes('Promise was collected')) {
-                await new Promise(r => setTimeout(r, 2000));
-                continue;
-            }
-            throw err;
-        }
-    }
 }
 
 export function parseBoolFlag(value) {

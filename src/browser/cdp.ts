@@ -19,6 +19,8 @@ import { generateStealthJs } from './stealth.js';
 import { waitForDomStableJs } from './dom-helpers.js';
 import { isRecord, saveBase64ToFile } from '../utils.js';
 import type { CookieScope } from './cookies.js';
+import { assertBrowserDispatch } from './command-scope.js';
+import { CliError } from '../errors.js';
 import { CDPBasePage } from './base-page.js';
 
 export interface CDPTarget {
@@ -144,13 +146,14 @@ export class CDPBridge implements IBrowserFactory {
     }
     for (const p of this._pending.values()) {
       clearTimeout(p.timer);
-      p.reject(new Error('CDP connection closed'));
+      p.reject(new CliError('command_result_unknown', 'CDP connection closed during a request.', 'Inspect the page before retrying.'));
     }
     this._pending.clear();
     this._eventListeners.clear();
   }
 
   async send(method: string, params: Record<string, unknown> = {}, timeoutMs: number = CDP_SEND_TIMEOUT): Promise<unknown> {
+    assertBrowserDispatch();
     if (!this._ws || this._ws.readyState !== WebSocket.OPEN) {
       throw new Error('CDP connection is not open');
     }
@@ -158,7 +161,7 @@ export class CDPBridge implements IBrowserFactory {
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this._pending.delete(id);
-        reject(new Error(`CDP command '${method}' timed out after ${timeoutMs / 1000}s`));
+        reject(new CliError('cdp_timeout', `CDP command '${method}' timed out after ${timeoutMs / 1000}s`, 'Inspect the page before retrying.'));
       }, timeoutMs);
       this._pending.set(id, { resolve, reject, timer });
       this._ws!.send(JSON.stringify({ id, method, params }));

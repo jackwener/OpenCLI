@@ -558,9 +558,10 @@ async function downloadSingleTweet(page, tweetUrl, output) {
         items = unwrapBrowserResult(await page.evaluate(`
           (() => {
             ${buildTwitterArticleScopeSource(target.id)}
-            const root = findTargetArticle() || document;
+            const root = findTargetArticle();
+            if (!root) return null;
             const out = [];
-            root.querySelectorAll('img[src*="pbs.twimg.com/media"]').forEach(img => {
+            __twOwned(root, 'img[src*="pbs.twimg.com/media"]').forEach(img => {
               let src = img.src || '';
               if (/([?&])name=\\w+/.test(src)) {
                 src = src.replace(/([?&])name=\\w+/, '$1name=large');
@@ -570,14 +571,14 @@ async function downloadSingleTweet(page, tweetUrl, output) {
               if (src) out.push({ type: 'image', url: src });
             });
             let hasDirectVideo = false;
-            root.querySelectorAll('video').forEach(video => {
+            __twOwned(root, 'video').forEach(video => {
               const src = video.currentSrc || video.src || video.querySelector('source')?.src || '';
               if (src && !src.startsWith('blob:')) {
                 hasDirectVideo = true;
                 out.push({ type: 'video', url: src });
               }
             });
-            if (!hasDirectVideo && root.querySelector('[data-testid="videoPlayer"], [data-testid="videoComponent"]')) {
+            if (!hasDirectVideo && __twOwned(root, '[data-testid="videoPlayer"], [data-testid="videoComponent"]').length) {
               out.push({ type: 'video-tweet', url: ${JSON.stringify(target.url)} });
             }
             return out;
@@ -585,6 +586,9 @@ async function downloadSingleTweet(page, tweetUrl, output) {
         `));
     }
 
+    if (items === null) {
+        throw new CommandExecutionError('Could not identify the requested tweet for download.', 'Check the tweet URL and visibility.');
+    }
     if (!Array.isArray(items)) {
         throw new CommandExecutionError('Twitter tweet media extraction returned malformed payload');
     }

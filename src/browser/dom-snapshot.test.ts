@@ -13,6 +13,10 @@ import { afterEach, describe, it, expect, vi } from 'vitest';
 import { JSDOM } from 'jsdom';
 import { generateSnapshotJs, scrollToRefJs, getFormStateJs } from './dom-snapshot.js';
 
+import { buildFindJs, buildSemanticLocatorWaitJs } from './find.js';
+import { resolveTargetJs } from './target-resolver.js';
+import { installVisualRefOverlayJs, removeVisualRefOverlayJs } from './visual-refs.js';
+
 describe('generateSnapshotJs', () => {
 
   it('clamps maxDepth between 1 and 200', () => {
@@ -32,6 +36,43 @@ function page(html: string) {
 }
 
 describe('scroll and form scripts', () => {
+  it('shares live refs across snapshot, find, wait, form, scroll and overlay without annotating the page', async () => {
+    const { window } = page('<input aria-label="Title"><button>Save</button><div data-opencli-ref="9"></div>');
+    const doc = window.document;
+    window.Element.prototype.getBoundingClientRect = () => new window.DOMRect(10, 10, 100, 30);
+    window.Element.prototype.scrollIntoView = vi.fn();
+    const changes: MutationRecord[] = [];
+    const observer = new window.MutationObserver(records => changes.push(...records));
+    observer.observe(doc, { subtree: true, attributes: true });
+    const snapshot = window.eval(generateSnapshotJs({ paintOrderCheck: false }));
+    expect(snapshot).toContain('interactive: 2');
+    expect(window.eval(getFormStateJs())).toMatchObject({ orphanFields: expect.arrayContaining([expect.objectContaining({ ref: '1' })]) });
+    expect(window.eval(buildFindJs('input'))).toMatchObject({ entries: [{ ref: 1 }] });
+    const wait = await window.eval(buildSemanticLocatorWaitJs({ name: 'Save', role: 'button' }));
+    expect(wait).toMatchObject({ ref: 2, rect: { x: 60, y: 25 } });
+    expect(window.eval(scrollToRefJs('2'))).toMatchObject({ scrolled: true, tag: 'button' });
+    expect(window.eval(installVisualRefOverlayJs({ maxRefs: 2 }))).toEqual({ annotated: 2, truncated: false });
+    window.eval(removeVisualRefOverlayJs());
+    expect(doc.querySelector('[data-opencli-ref="9"]')).toBeTruthy();
+    expect(doc.querySelectorAll('[data-opencli-ref]')).toHaveLength(1);
+    expect([...changes, ...observer.takeRecords()]).toHaveLength(0);
+    observer.disconnect();
+  });
+
+  it('never lets an unrelated legacy annotation claim a detached live ref', () => {
+    const { window } = page('<button>Save</button>');
+    window.eval(generateSnapshotJs({ paintOrderCheck: false }));
+    window.document.body.innerHTML = '<button data-opencli-ref="1">Save</button>';
+    expect(window.eval(resolveTargetJs('1'))).toMatchObject({ ok: false, code: 'stale_ref' });
+    expect(window.__resolved).toBeFalsy();
+  });
+
+  it('supports explicit legacy DOM annotations', () => {
+    const { window } = page('<input>');
+    window.eval(generateSnapshotJs({ annotateRefs: true, paintOrderCheck: false }));
+    expect(window.document.querySelector('input')!.getAttribute('data-opencli-ref')).toBe('1');
+  });
+
   it.each(['data-opencli-ref', 'data-ref'])('scrolls the selected %s element and reports missing refs', (attribute) => {
     const dom = page(`<button ${attribute}="7">Target</button>`);
     const scroll = vi.fn();
@@ -87,7 +128,7 @@ describe('scroll and form scripts', () => {
     expect(snapshot).toContain('compounds (');
     expect(snapshot).toContain('YYYY-MM-DD');
     expect(snapshot).not.toContain('private_script');
-    expect(dom.window.document.querySelector('input[type="search"]')!.hasAttribute('data-opencli-ref')).toBe(true);
+    expect(dom.window.eval(getFormStateJs())).toMatchObject({ orphanFields: expect.arrayContaining([expect.objectContaining({ ref: '1' })]) });
   });
 });
 
@@ -103,16 +144,22 @@ describe('interactive tables', () => {
     const { window } = dom;
     const output = window.eval(generateSnapshotJs({ interactiveOnly, paintOrderCheck: false }));
     const identities = window.__opencli_ref_identity;
+    const targets = Object.keys(identities).map(ref => {
+      expect(window.eval(resolveTargetJs(ref))).toMatchObject({ ok: true });
+      return window.__resolved;
+    });
+    for (const disabled of window.document.querySelectorAll('fieldset input, :disabled, [aria-disabled], [hidden] button')) {
+      expect(targets.includes(disabled)).toBe(false);
+    }
     for (const node of window.document.querySelectorAll('td > :nth-child(-n+5)')) {
-      const ref = node.getAttribute('data-opencli-ref');
-      expect(ref).toBeTruthy();
+      expect(targets.includes(node)).toBe(true);
+      const ref = String(targets.indexOf(node) + 1);
       expect(output).toContain('[' + ref + ']');
-      expect(identities[ref!].tag).toBe(node.localName);
+      expect(identities[ref].tag).toBe(node.localName);
     }
     expect(output).toContain('Details');
     expect(output).toContain('YYYY-MM-DD');
     expect(output).not.toMatch(/private-id|Private action/);
-    expect(window.document.querySelector('fieldset input[data-opencli-ref], :disabled[data-opencli-ref], [aria-disabled][data-opencli-ref], [hidden] [data-opencli-ref]')).toBeNull();
   });
 
   it('preserves links and framework controls rather than flattening them into a markdown table', () => {
@@ -122,10 +169,10 @@ describe('interactive tables', () => {
     const action = window.document.getElementById('action')!;
     Object.assign(action, { _vei: { onClick() {} } });
     const output = window.eval(generateSnapshotJs({ paintOrderCheck: false }));
-    for (const el of [window.document.querySelector('a')!, action]) {
-      const ref = el.getAttribute('data-opencli-ref');
-      expect(ref).toBeTruthy();
-      expect(window.__opencli_ref_identity[ref!].tag).toBe(el.localName);
+    for (const [i, el] of [window.document.querySelector('a')!, action].entries()) {
+      const ref = String(i + 1);
+      expect(window.eval(resolveTargetJs(ref))).toMatchObject({ ok: true });
+      expect(window.__resolved).toBe(el);
       expect(output).toContain('[' + ref + ']');
     }
   });
@@ -145,17 +192,17 @@ describe('interactive tables', () => {
     snapshot();
     window.document.getElementById('old')!.hidden = true;
     snapshot();
-    const matches = window.document.querySelectorAll('[data-opencli-ref="1"]');
-    expect(Array.from(matches, node => node.id)).toEqual(['live']);
-    expect(window.__opencli_ref_identity['1'].id).toBe('live');
+    expect(window.eval(resolveTargetJs('1'))).toMatchObject({ ok: true });
+    expect(window.__resolved).toBe(window.document.getElementById('live'));
+    expect(window.eval(resolveTargetJs('2'))).toMatchObject({ ok: false });
   });
 
   it('records the same identity for a collapsed interactive SVG as other controls', () => {
     const { window } = page('<svg role="button" id="chart" aria-label="Expand chart"><title>Chart</title></svg>');
     window.eval(generateSnapshotJs({ paintOrderCheck: false }));
-    const ref = window.document.querySelector('svg')!.getAttribute('data-opencli-ref');
-    expect(ref).toBe('1');
-    expect(window.__opencli_ref_identity[ref!]).toMatchObject({ tag: 'svg', id: 'chart', ariaLabel: 'Expand chart' });
+    expect(window.eval(resolveTargetJs('1'))).toMatchObject({ ok: true });
+    expect(window.__resolved).toBe(window.document.querySelector('svg'));
+    expect(window.__opencli_ref_identity['1']).toMatchObject({ tag: 'svg', id: 'chart', ariaLabel: 'Expand chart' });
   });
 
   it('keeps static tables compact and single-row controls addressable', () => {
@@ -164,7 +211,8 @@ describe('interactive tables', () => {
     const output = dom.window.eval(generateSnapshotJs({ paintOrderCheck: false }));
     expect(output).toContain('|table|');
     expect(output).toContain('Alice');
-    expect(dom.window.document.querySelector('button')!.getAttribute('data-opencli-ref')).toBe('1');
+    expect(dom.window.eval(resolveTargetJs('1'))).toMatchObject({ ok: true });
+    expect(dom.window.__resolved).toBe(dom.window.document.querySelector('button'));
     expect(output).toContain('interactive: 1');
   });
 

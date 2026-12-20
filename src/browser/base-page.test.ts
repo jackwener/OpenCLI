@@ -22,6 +22,20 @@ class TestPage extends BasePage {
   async selectTab(): Promise<void> {}
 }
 
+it('reports an empty response window as EMPTY_RESULT without hiding transport errors', async () => {
+  const page = new TestPage();
+  const interrupted = new CliError('target_navigated', 'interrupted');
+  const execute = vi.spyOn(page, 'evaluate')
+    .mockImplementationOnce(async source => {
+      const run = new Function('window', `return (${source})`);
+      return run({ __opencli_xhr: [] });
+    })
+    .mockRejectedValueOnce(interrupted);
+  await expect(page.waitForCapture(0.001)).rejects.toMatchObject({ code: 'EMPTY_RESULT' });
+  await expect(page.waitForCapture(1)).rejects.toBe(interrupted);
+  expect(execute).toHaveBeenCalledTimes(2);
+});
+
 class ActionPage extends BasePage {
   visibility: unknown = 'visible';
   results: unknown[] = [];
@@ -150,7 +164,6 @@ describe('BasePage annotatedScreenshot', () => {
 
     expect(page.scripts[0]).toContain('const VIEWPORT_EXPAND = 0');
     expect(page.scripts[2]).toContain('__opencli_visual_ref_overlay');
-    expect(page.scripts[2]).toContain('[data-opencli-ref]');
     expect(page.scripts[3]).toContain('__opencli_visual_ref_overlay');
     expect(page.screenshotCalls).toEqual([{ path: '/tmp/opencli.png', annotate: false }]);
   });
@@ -878,6 +891,7 @@ describe('BasePage native input routing', () => {
   it('falls back to synthetic keyboard events with parsed modifiers', async () => {
     const page = new ActionPage();
 
+    page.results = ['pressed'];
     await page.pressKey('Meta+N');
 
     expect(page.scripts).toHaveLength(1);
@@ -1033,4 +1047,126 @@ it.each([null, { ok: false, actual: 'edited', mode: 'input' }])('does not overwr
   page.results = [resolveOk, { ok: true, mode: 'input' }, verification];
   await expect(page.fillText('#entry', 'first')).resolves.toMatchObject({ verified: false });
   expect(page.scripts).toHaveLength(3);
+});
+
+describe('DOM input receipts', () => {
+  it.each([null, true, { status: 'ready' }])('never infers a click from an unrelated result (%#)', async receipt => {
+    const page = new ActionPage();
+    page.results = [resolveOk, { visible: false }, receipt];
+    await expect(page.click('#submit')).rejects.toMatchObject({ code: 'command_result_unknown' });
+    expect(page.scripts.filter(script => script.includes('el.click()'))).toHaveLength(1);
+  });
+
+  it('does not infer a pressed key when the DOM fallback returns no receipt', async () => {
+    const page = new ActionPage();
+    await expect(page.pressKey('Enter')).rejects.toMatchObject({ code: 'command_result_unknown' });
+    expect(page.scripts).toHaveLength(1);
+  });
+});
+
+describe('BasePage.pasteFiles (#1843)', () => {
+  it('inlines small files in one evaluate call without staging and returns full result envelope', async () => {
+    const fs = await import('node:fs');
+    const os = await import('node:os');
+    const path = await import('node:path');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-basepage-paste-'));
+    try {
+      const f1 = path.join(dir, 'shot.png');
+      const f2 = path.join(dir, 'notes.txt');
+      fs.writeFileSync(f1, Buffer.from([1, 2, 3, 4]));
+      fs.writeFileSync(f2, 'hello');
+
+      const page = new ActionPage();
+      page.results = [{
+        ok: true,
+        files: 2,
+        file_names: ['shot.png', 'notes.txt'],
+        target_tag: 'textarea',
+        focused: true,
+        default_prevented: true,
+      }];
+
+      const res = await page.pasteFiles([f1, f2]);
+      expect(page.scripts).toHaveLength(1);
+      expect(res).toEqual({
+        pasted: true,
+        files: 2,
+        file_names: ['shot.png', 'notes.txt'],
+        mime_types: ['image/png', 'text/plain'],
+        total_bytes: 9,
+        target: 'activeElement',
+        target_tag: 'textarea',
+        focused: true,
+        default_prevented: true,
+      });
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('stages large files in chunks, resolves explicit targets, and cleans up staging on failure', async () => {
+    const fs = await import('node:fs');
+    const os = await import('node:os');
+    const path = await import('node:path');
+    const { PASTE_CHUNK_BYTES } = await import('./paste-files.js');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-basepage-paste-big-'));
+    try {
+      const big = path.join(dir, 'big.pdf');
+      fs.writeFileSync(big, Buffer.alloc(PASTE_CHUNK_BYTES + 10, 0x25));
+
+      const page = new ActionPage();
+      // 1: runResolve -> ok, 2: chunk 0, 3: chunk 1, 4: dispatch fails -> triggers 5: cleanup
+      page.results = [resolveOk, 1, 2, { ok: false, error: 'Simulated paste failure' }, true];
+
+      await expect(page.pasteFiles([big], { target: '#composer' })).rejects.toMatchObject({
+        code: 'COMMAND_EXEC',
+        message: expect.stringContaining('Simulated paste failure'),
+      });
+      // Resolve + 2 chunks + dispatch + finally cleanup = 5 evaluate calls
+      expect(page.scripts).toHaveLength(5);
+      expect(page.scripts[4]).toContain('delete window[');
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('dispatches paste via evaluateOnce so interrupted paste events are not replayed', async () => {
+    const fs = await import('node:fs');
+    const os = await import('node:os');
+    const path = await import('node:path');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-basepage-paste-once-'));
+    try {
+      const f1 = path.join(dir, 'shot.png');
+      fs.writeFileSync(f1, Buffer.from([1, 2, 3, 4]));
+
+      const page = new ActionPage();
+      const interrupted = Object.assign(new Error('interrupted'), { code: 'command_result_unknown' });
+      const once = vi.fn().mockRejectedValueOnce(interrupted);
+      Object.assign(page, { evaluateOnce: once });
+
+      await expect(page.pasteFiles([f1])).rejects.toBe(interrupted);
+      expect(once).toHaveBeenCalledTimes(1);
+      expect(page.scripts).toEqual([]);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('reports command_result_unknown when paste dispatch returns no receipt (#3031)', async () => {
+    const fs = await import('node:fs');
+    const os = await import('node:os');
+    const path = await import('node:path');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-basepage-paste-receipt-'));
+    try {
+      const f1 = path.join(dir, 'shot.png');
+      fs.writeFileSync(f1, Buffer.from([1, 2, 3, 4]));
+
+      const page = new ActionPage();
+      page.results = [null];
+      await expect(page.pasteFiles([f1])).rejects.toMatchObject({ code: 'command_result_unknown' });
+      expect(page.scripts).toHaveLength(1);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

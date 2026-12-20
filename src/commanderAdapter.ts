@@ -13,11 +13,10 @@
 import { Command } from 'commander';
 import { loadLazyCommand } from './adapter-loader.js';
 import { emitFailure } from './command-output.js';
-import { executeCommand, prepareCommandArgs } from './execution.js';
 import {
   commandHelpData,
+  formatCommandOptionTerm,
   formatCommandHelpText,
-  formatCommandListTerm,
   formatSiteCommandDescription,
   formatSiteHelpText,
   getRequestedHelpFormat,
@@ -25,7 +24,7 @@ import {
   siteHelpData,
 } from './help.js';
 import { log } from './logger.js';
-import { normalizeOutputFormat } from './output-format.js';
+import { normalizeOutputFormat, OUTPUT_FORMAT_HELP } from './output-format.js';
 import { render as renderOutput } from './output.js';
 import { type CliCommand, fullName, getRegistry } from './registry.js';
 
@@ -46,15 +45,14 @@ export function registerCommandToProgram(siteCmd: Command, cmd: CliCommand): voi
       subCmd.argument(bracket, arg.help ?? '');
       positionalArgs.push(arg);
     } else {
-      const expectsValue = arg.required || arg.valueRequired;
-      const flag = expectsValue ? `--${arg.name} <value>` : `--${arg.name} [value]`;
+      const flag = formatCommandOptionTerm(arg);
       if (arg.required) subCmd.requiredOption(flag, arg.help ?? '');
       else if (arg.default != null) subCmd.option(flag, arg.help ?? '', String(arg.default));
       else subCmd.option(flag, arg.help ?? '');
     }
   }
   subCmd
-    .option('-f, --format <fmt>', 'Output format: table, plain, json, yaml, md, csv', normalizeOutputFormat, 'json')
+    .option('-f, --format <fmt>', OUTPUT_FORMAT_HELP, normalizeOutputFormat, 'json')
     .option('--trace <mode>', 'Trace capture: off, on, retain-on-failure', 'off')
     .option('-v, --verbose', 'Debug output', false);
   if (cmd.browser) {
@@ -64,15 +62,10 @@ export function registerCommandToProgram(siteCmd: Command, cmd: CliCommand): voi
       .option('--keep-tab <bool>', 'Keep the browser tab lease after the command finishes');
   }
 
-  const originalHelpInformation = subCmd.helpInformation.bind(subCmd);
-  subCmd.helpInformation = ((contextOptions?: unknown) => {
+  subCmd.helpInformation = () => {
     const format = getRequestedHelpFormat();
-    if (format) return renderStructuredHelp(commandHelpData(cmd), format);
-    // Keep a fallback reference so future Commander upgrades still initialize
-    // internal help state before we render the cleaner grouped command help.
-    void originalHelpInformation(contextOptions as never);
-    return formatCommandHelpText(cmd);
-  }) as Command['helpInformation'];
+    return format ? renderStructuredHelp(commandHelpData(cmd), format) : formatCommandHelpText(cmd);
+  };
 
   subCmd.action(async (...actionArgs: unknown[]) => {
     const actionOpts = actionArgs[positionalArgs.length] ?? {};
@@ -87,22 +80,19 @@ export function registerCommandToProgram(siteCmd: Command, cmd: CliCommand): voi
         const v = actionArgs[i];
         if (v !== undefined) rawKwargs[positionalArgs[i].name] = v;
       }
+      const optionSources: Record<string, string> = {};
       for (const arg of cmd.args) {
         if (arg.positional) continue;
         const camelName = arg.name.replace(/-([a-z])/g, (_m, ch: string) => ch.toUpperCase());
         const v = optionsRecord[arg.name] ?? optionsRecord[camelName];
         if (v !== undefined) rawKwargs[arg.name] = v;
-      }
-      const optionSources: Record<string, string> = {};
-      for (const arg of cmd.args) {
-        if (arg.positional) continue;
-        const camelName = arg.name.replace(/-([a-z])/g, (_m, ch: string) => ch.toUpperCase());
         const source = subCmd.getOptionValueSource(camelName) ?? subCmd.getOptionValueSource(arg.name);
         if (source === 'cli') optionSources[arg.name] = source;
       }
       if (Object.keys(optionSources).length > 0) {
         rawKwargs.__opencliOptionSources = optionSources;
       }
+      const { executeCommand, prepareCommandArgs } = await import('./execution.js');
       const resolved = await loadLazyCommand(cmd);
       const kwargs = prepareCommandArgs(resolved, rawKwargs);
 
@@ -149,38 +139,27 @@ function renderError(err: unknown, verbose: boolean): void {
   if (verbose && err instanceof Error && err.stack) process.stderr.write(err.stack + '\n');
 }
 
-/**
- * Register all commands from the registry onto a Commander program.
- */
-export function registerAllCommands(
-  program: Command,
-): string[] {
-  const seen = new Set<CliCommand>();
-  const commandsBySite = new Map<string, CliCommand[]>();
-  for (const [, cmd] of getRegistry()) {
-    if (seen.has(cmd)) continue;
-    seen.add(cmd);
-    const commands = commandsBySite.get(cmd.site) ?? [];
-    commands.push(cmd);
-    commandsBySite.set(cmd.site, commands);
+// Metadata is enough for root and site help. Let Commander select the site
+// (including global options and aliases) before constructing its leaf parsers.
+export function registerAllCommands(program: Command): string[] {
+  const bySite = new Map<string, CliCommand[]>();
+  for (const cmd of new Set(getRegistry().values())) {
+    const group = bySite.get(cmd.site) ?? [];
+    group.push(cmd);
+    bySite.set(cmd.site, group);
   }
-
-  for (const [site, commands] of commandsBySite) {
-    const siteCmd = program.command(site);
-    for (const cmd of commands) {
-      registerCommandToProgram(siteCmd, cmd);
-    }
-    const commandTerms = new Map(commands.map(cmd => [cmd.name, formatCommandListTerm(cmd)]));
-    siteCmd.configureHelp({
-      subcommandTerm: command => commandTerms.get(command.name()) ?? command.name(),
-    });
-    const originalSiteHelpInformation = siteCmd.helpInformation.bind(siteCmd);
-    siteCmd.helpInformation = ((contextOptions?: unknown) => {
+  for (const [site, commands] of bySite) {
+    const group = program.command(site);
+    group.helpInformation = () => {
       const format = getRequestedHelpFormat();
-      if (format) return renderStructuredHelp(siteHelpData(site, commands), format);
-      void originalSiteHelpInformation(contextOptions as never);
-      return formatSiteHelpText(site, commands);
-    }) as Command['helpInformation'];
+      return format ? renderStructuredHelp(siteHelpData(site, commands), format) : formatSiteHelpText(site, commands);
+    };
   }
-  return [...commandsBySite.keys()].sort((a, b) => a.localeCompare(b));
+  program.hook('preSubcommand', (_, group) => {
+    const commands = bySite.get(group.name());
+    if (!commands) return;
+    for (const cmd of commands) registerCommandToProgram(group, cmd);
+    bySite.delete(group.name());
+  });
+  return [...bySite.keys()].sort((a, b) => a.localeCompare(b));
 }
