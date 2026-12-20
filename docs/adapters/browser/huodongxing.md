@@ -28,6 +28,7 @@ opencli huodongxing events --tag AI --city 北京 -f json
 
 - `--tag` maps to Huodongxing `tag`
 - `--city` maps to Huodongxing `city`
+- Relative days use China time (UTC+8). Dates without a year are matched against the requested interval, including events that span New Year.
 - `--date` maps to Huodongxing `date`
 - `--dateTo` maps to Huodongxing `dateTo`
 - `--eventType 1` filters offline events

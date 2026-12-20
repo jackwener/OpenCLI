@@ -16,7 +16,7 @@ OpenCLI is a **general-purpose browser automation CLI** and an agent-browser alt
 - **Browser Automation** — `browser` gives AI agents direct browser control: click, type/fill, extract, screenshot — fully scriptable.
 - **Website → CLI** — Turn any website into a deterministic CLI: 100+ site surfaces are already registered, or author your own with the `opencli-adapter-author` skill.
 - **Account-safe** — Reuses Chrome's logged-in state; your credentials never leave the browser.
-- **AI Agent ready** — `opencli browser *` primitives (`open` / `network` / `state` / `eval` / `init` / `verify`) drive the adapter-authoring loop.
+- **AI Agent ready** — `opencli browser *` primitives (`open` / `network` / `state` / `eval`) and `adapter init|check|test` drive the adapter-authoring loop.
 - **No built-in LLM dependency** — Commands run without LLM inference; an AI agent orchestrating actions still has its own model costs.
 - **Deterministic adapters** — Site commands provide structured output schemas. Pipeable, scriptable, CI-friendly.
 
@@ -34,10 +34,10 @@ Set up [Browser Bridge](./browser-bridge), then run:
 
 ```bash
 opencli doctor
-opencli browser work open https://example.com
-opencli browser work state
-opencli browser work extract
-opencli browser work close
+opencli browser --session work open https://example.com
+opencli browser --session work state
+opencli browser --session work extract
+opencli browser --session work close
 ```
 
 Install the `opencli-browser` skill so your AI agent can use the same browser primitives:
@@ -60,25 +60,43 @@ opencli zhihu hot -f json                 # JSON output
 All built-in commands support `--format` / `-f`:
 
 ```bash
-opencli bilibili hot -f table   # Default: rich terminal table
+opencli bilibili hot -f table   # Rich terminal table
 opencli bilibili hot -f json    # JSON (pipe to jq or LLMs)
+opencli bilibili hot -f jsonl   # one JSON record per line
 opencli bilibili hot -f yaml    # YAML (human-readable)
 opencli bilibili hot -f md      # Markdown
 opencli bilibili hot -f csv     # CSV
 opencli bilibili hot -v         # Verbose: show pipeline debug
 ```
 
+Use `-f jsonl` to process each result independently without unwrapping the JSON
+envelope. An empty list produces no lines. Failures retain the JSON error envelope on stdout and a nonzero exit code.
+
 ### Tab Completion
 
 OpenCLI supports intelligent tab completion to speed up command input:
 
+For **Zsh**, add this block to `~/.zshrc` after any shell framework setup.
+It initializes Zsh completion only if the framework hasn't already loaded it.
+
+```zsh
+if (( ! $+functions[compdef] )); then
+  autoload -Uz compinit && compinit
+fi
+eval "$(opencli completion zsh)"
+```
+
+For **Bash** or **Fish**, use the line for your shell:
+
 ```bash
 # Add shell completion to your startup config
-echo 'eval "$(opencli completion zsh)"' >> ~/.zshrc              # Zsh
 echo 'eval "$(opencli completion bash)"' >> ~/.bashrc            # Bash
 echo 'opencli completion fish | source' >> ~/.config/fish/config.fish  # Fish
+```
 
-# Restart your shell, then press Tab to complete:
+Then restart your shell and try Tab:
+
+```text
 opencli [Tab]          # Complete site names (bilibili, zhihu, twitter...)
 opencli bilibili [Tab] # Complete commands (hot, search, me, download...)
 ```

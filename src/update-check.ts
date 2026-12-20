@@ -17,11 +17,18 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
+import { getOpenCliConfigDir } from './config-paths.js';
 import { PKG_VERSION } from './version.js';
 
-const CACHE_DIR = path.join(os.homedir(), '.opencli');
-const CACHE_FILE = path.join(CACHE_DIR, 'update-check.json');
+function getCacheDir(): string {
+  return getOpenCliConfigDir(os.homedir());
+}
+
+function getCacheFile(): string {
+  return path.join(getCacheDir(), 'update-check.json');
+}
 const CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000; // 24h
+const RETRY_INTERVAL_MS = 5 * 60 * 1000; // Back off failed requests without consuming the success window.
 const EXTENSION_STALE_MS = 7 * 24 * 60 * 60 * 1000; // 7d
 const NPM_REGISTRY_URL = 'https://registry.npmjs.org/@jackwener/opencli/latest';
 const GITHUB_RELEASES_URL = 'https://api.github.com/repos/jackwener/OpenCLI/releases?per_page=20';
@@ -31,6 +38,9 @@ interface UpdateCache {
   // Optional because the daemon may write the cache first via `recordExtensionVersion`.
   lastCheck?: number;
   latestVersion?: string;
+  lastAttempt?: number;
+  extensionLastCheck?: number;
+  extensionLastAttempt?: number;
   latestExtensionVersion?: string;
   // Daemon hello fields.
   currentExtensionVersion?: string;
@@ -48,7 +58,7 @@ interface GitHubRelease {
 
 function readCacheSync(): UpdateCache | null {
   try {
-    return JSON.parse(fs.readFileSync(CACHE_FILE, 'utf-8')) as UpdateCache;
+    return JSON.parse(fs.readFileSync(getCacheFile(), 'utf-8')) as UpdateCache;
   } catch {
     return null;
   }
@@ -59,10 +69,11 @@ const _cache: UpdateCache | null = readCacheSync();
 
 function writeCacheMerge(updates: Partial<UpdateCache>): void {
   try {
-    fs.mkdirSync(CACHE_DIR, { recursive: true });
+    const cacheDir = getCacheDir();
+    fs.mkdirSync(cacheDir, { recursive: true });
     const existing = readCacheSync() ?? {};
     const merged = { ...existing, ...updates } as UpdateCache;
-    fs.writeFileSync(CACHE_FILE, JSON.stringify(merged), 'utf-8');
+    fs.writeFileSync(path.join(cacheDir, 'update-check.json'), JSON.stringify(merged), 'utf-8');
   } catch {
     // Best-effort; never fail
   }
@@ -85,10 +96,28 @@ function isCI(): boolean {
   return !!(process.env.CI || process.env.CONTINUOUS_INTEGRATION);
 }
 
+/**
+ * Detect whether the CLI is executing inside OpenCLIApp's bundled runtime.
+ * Running `npm install -g @jackwener/opencli` updates an external global install,
+ * not the runtime bundled inside OpenCLIApp, so notices must direct app users to
+ * OpenCLIApp's built-in updater instead.
+ */
+export function isAppManagedRuntime(env: NodeJS.ProcessEnv = process.env): boolean {
+  const explicit = env.OPENCLI_MANAGED_BY_APP?.trim().toLowerCase();
+  if (explicit) {
+    if (explicit === '0' || explicit === 'false' || explicit === 'no' || explicit === 'off') {
+      return false;
+    }
+    return true;
+  }
+  return Boolean(env.BROWSERBRIDGE_APP_ENDPOINT?.trim());
+}
+
 interface NoticeInputs {
   cliVersion: string;
   cache: UpdateCache | null;
   now: number;
+  appManaged?: boolean;
 }
 
 interface NoticeLines {
@@ -97,13 +126,15 @@ interface NoticeLines {
 }
 
 /** Pure function: derive notice text from cache state. Exported for tests. */
-function buildUpdateNotices({ cliVersion, cache, now }: NoticeInputs): NoticeLines {
+function buildUpdateNotices({ cliVersion, cache, now, appManaged = false }: NoticeInputs): NoticeLines {
   if (!cache) return {};
   const lines: NoticeLines = {};
   if (cache.latestVersion && isNewer(cache.latestVersion, cliVersion)) {
-    lines.cli =
-      `\n  Update available: v${cliVersion} → v${cache.latestVersion}\n` +
-      `  Run: npm install -g @jackwener/opencli\n`;
+    lines.cli = appManaged
+      ? `\n  Update available: v${cliVersion} → v${cache.latestVersion}\n` +
+        `  Update OpenCLIApp via Settings → System → Check Updates (npm install -g only updates an external CLI).\n`
+      : `\n  Update available: v${cliVersion} → v${cache.latestVersion}\n` +
+        `  Run: npm install -g @jackwener/opencli\n`;
   }
   const { currentExtensionVersion, latestExtensionVersion, extensionLastSeenAt } = cache;
   if (
@@ -136,6 +167,7 @@ export function registerUpdateNoticeOnExit(): void {
       cliVersion: PKG_VERSION,
       cache: _cache,
       now: Date.now(),
+      appManaged: isAppManagedRuntime(),
     });
     if (!cli && !extension) return;
     try {
@@ -162,16 +194,13 @@ function extractLatestExtensionVersionFromReleases(releases: GitHubRelease[]): s
 /** Fetch the latest extension version from GitHub Releases. */
 async function fetchLatestExtensionVersion(): Promise<string | undefined> {
   try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 3000);
     const res = await fetch(GITHUB_RELEASES_URL, {
-      signal: controller.signal,
+      signal: AbortSignal.timeout(3000),
       headers: { 'User-Agent': `opencli/${PKG_VERSION}`, Accept: 'application/vnd.github+json' },
     });
-    clearTimeout(timer);
     if (!res.ok) return undefined;
     const releases = await res.json() as GitHubRelease[];
-    return extractLatestExtensionVersionFromReleases(releases);
+    return Array.isArray(releases) ? extractLatestExtensionVersionFromReleases(releases) : undefined;
   } catch {
     return undefined;
   }
@@ -183,29 +212,36 @@ async function fetchLatestExtensionVersion(): Promise<string | undefined> {
  */
 export function checkForUpdateBackground(): void {
   if (isCI()) return;
-  if (_cache?.lastCheck && Date.now() - _cache.lastCheck < CHECK_INTERVAL_MS) return;
+  const cache = readCacheSync();
+  const now = Date.now();
+  const due = (success?: number, attempt?: number) =>
+    (!success || now - success >= CHECK_INTERVAL_MS) &&
+    (!attempt || now - attempt >= RETRY_INTERVAL_MS);
 
-  void (async () => {
-    try {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 3000);
-      const res = await fetch(NPM_REGISTRY_URL, {
-        signal: controller.signal,
-        headers: { 'User-Agent': `opencli/${PKG_VERSION}` },
-      });
-      clearTimeout(timer);
-      if (!res.ok) return;
-      const data = await res.json() as { version?: string };
-      if (typeof data.version === 'string') {
-        const extVersion = await fetchLatestExtensionVersion();
-        const updates: Partial<UpdateCache> = { lastCheck: Date.now(), latestVersion: data.version };
-        if (extVersion) updates.latestExtensionVersion = extVersion;
-        writeCacheMerge(updates);
-      }
-    } catch {
-      // Network error: silently skip, try again next run
-    }
-  })();
+  // Independent services must not share a success timestamp or gate one another.
+  if (due(cache?.lastCheck, cache?.lastAttempt)) {
+    writeCacheMerge({ lastAttempt: now });
+    void (async () => {
+      try {
+        const res = await fetch(NPM_REGISTRY_URL, {
+          signal: AbortSignal.timeout(3000),
+          headers: { 'User-Agent': `opencli/${PKG_VERSION}` },
+        });
+        if (!res.ok) return;
+        const data = await res.json() as { version?: string };
+        if (typeof data.version === 'string' && data.version.trim()) {
+          writeCacheMerge({ lastCheck: Date.now(), latestVersion: data.version });
+        }
+      } catch { /* Retry after the short failure backoff. */ }
+    })();
+  }
+  if (due(cache?.extensionLastCheck, cache?.extensionLastAttempt)) {
+    writeCacheMerge({ extensionLastAttempt: now });
+    void (async () => {
+      const version = await fetchLatestExtensionVersion();
+      if (version) writeCacheMerge({ extensionLastCheck: Date.now(), latestExtensionVersion: version });
+    })();
+  }
 }
 
 /**

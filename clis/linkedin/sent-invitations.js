@@ -21,29 +21,26 @@ function buildSentInvitationsScript() {
     };
     const explicitEmpty = /(?:no|don't have any|haven't sent any)\s+(?:pending\s+)?(?:sent\s+)?invitations?/i.test(text)
       || /暂无(?:已发送|待处理)?邀请/.test(text);
-    const cards = Array.from(document.querySelectorAll('[role="listitem"], li, article')).filter((el) => {
-      if (!el || el.offsetParent === null) return false;
-      const profileLink = el.querySelector('a[href*="/in/"]');
-      const actions = Array.from(el.querySelectorAll('a, button'));
-      const withdraw = actions.find((action) => {
-        const label = clean(action.getAttribute('aria-label') || action.innerText || action.textContent || '');
-        return /^withdraw(?:\s+invitation\s+sent\s+to\b|$)/i.test(label);
-      });
-      return Boolean(profileLink && withdraw);
-    });
+    // Only the row that owns the action can supply the recipient. Ancestor
+    // lists and headings can have unrelated profile links.
+    const row = '[role="listitem"], li, article';
+    const cards = new Map();
+    for (const action of document.querySelectorAll('a, button')) {
+      const label = clean(action.getAttribute('aria-label') || action.innerText || action.textContent || '');
+      if (!/^withdraw(?:\s+invitation\s+sent\s+to\b|$)/i.test(label)) continue;
+      const card = action.closest(row);
+      if (!card || card.offsetParent === null || action.offsetParent === null) continue;
+      const link = Array.from(card.querySelectorAll('a[href*="/in/"]')).find(node => node.closest(row) === card);
+      if (link) cards.set(card, { link, withdraw: action });
+    }
     const byProfile = new Map();
     let malformedCount = 0;
-    for (const card of cards) {
+    for (const [card, { link, withdraw }] of cards) {
       const raw = card.innerText || card.textContent || '';
       const lines = raw.split(/\n+/).map(clean).filter(Boolean);
-      const link = card.querySelector('a[href*="/in/"]');
-      const withdraw = Array.from(card.querySelectorAll('a, button')).find((action) => {
-        const label = clean(action.getAttribute('aria-label') || action.innerText || action.textContent || '');
-        return /^withdraw(?:\s+invitation\s+sent\s+to\b|$)/i.test(label);
-      });
-      const withdrawLabel = clean(withdraw ? (withdraw.getAttribute('aria-label') || '') : '');
+      const withdrawLabel = clean(withdraw.getAttribute('aria-label'));
       const actionName = cleanName((withdrawLabel.match(/^withdraw\s+invitation\s+sent\s+to\s+(.+)$/i) || [])[1] || '');
-      const linkName = cleanName(link ? (link.innerText || link.textContent || link.getAttribute('aria-label') || '') : '');
+      const linkName = cleanName(link.innerText || link.textContent || link.getAttribute('aria-label'));
       const name = actionName
         || linkName
         || cleanName(lines.find((line) => !/^(pending|sent|withdraw|message|view profile|invitation|invited|ago|manage|received)\b/i.test(line)) || '');
@@ -69,7 +66,7 @@ function buildSentInvitationsScript() {
       authRequired,
       warning,
       explicitEmpty,
-      candidateCount: cards.length,
+      candidateCount: cards.size,
       malformedCount,
       count: rows.length,
       rows,

@@ -1,5 +1,9 @@
-import { describe, it, expect } from 'vitest';
-import { parseFeed, pickVoteCount, PRODUCTHUNT_CATEGORY_SLUGS } from './utils.js';
+import { getRegistry } from '@jackwener/opencli/registry';
+import './hot.js';
+import './browse.js';
+
+import { afterEach, describe, it, expect, vi } from 'vitest';
+import { fetchFeed, parseFeed, pickVoteCount, PRODUCTHUNT_CATEGORY_SLUGS } from './utils.js';
 const SAMPLE_ATOM = `<?xml version="1.0" encoding="UTF-8"?>
 <feed xmlns="http://www.w3.org/2005/Atom">
   <title>Product Hunt</title>
@@ -20,6 +24,31 @@ const SAMPLE_ATOM = `<?xml version="1.0" encoding="UTF-8"?>
     <link rel="alternate" type="text/html" href="https://www.producthunt.com/products/dev-helper"/>
   </entry>
 </feed>`;
+describe('fetchFeed', () => {
+    afterEach(() => vi.unstubAllGlobals());
+    it('distinguishes truncated and incomplete posts from a valid empty feed', async () => {
+        vi.stubGlobal('fetch', vi.fn()
+            .mockResolvedValueOnce(new Response('<feed><entry><title>Item</title></feed>'))
+            .mockResolvedValueOnce(new Response('<feed><entry><id>tag:test</id></entry></feed>')));
+        await expect(fetchFeed()).rejects.toMatchObject({ code: 'COMMAND_EXEC' });
+        await expect(fetchFeed()).rejects.toMatchObject({ code: 'COMMAND_EXEC' });
+    });
+    it('bounds the request and distinguishes an empty feed from a failed fetch', async () => {
+        const fetch = vi.fn()
+            .mockResolvedValueOnce(new Response('<feed></feed>'))
+            .mockResolvedValueOnce(new Response('', { status: 503 }))
+            .mockResolvedValueOnce(new Response('<html>sign in</html>'));
+        vi.stubGlobal('fetch', fetch);
+        await expect(fetchFeed()).resolves.toEqual([]);
+        expect(fetch.mock.calls[0][1].signal).toBeInstanceOf(AbortSignal);
+        await expect(fetchFeed()).rejects.toMatchObject({ code: 'COMMAND_EXEC', message: expect.stringContaining('503') });
+        await expect(fetchFeed()).rejects.toMatchObject({ code: 'COMMAND_EXEC' });
+    });
+    it('surfaces a stalled feed as a temporary timeout', async () => {
+        vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new DOMException('Timed out', 'TimeoutError')));
+        await expect(fetchFeed()).rejects.toMatchObject({ code: 'TIMEOUT', exitCode: 75 });
+    });
+});
 describe('parseFeed', () => {
     it('parses entries into ranked posts', () => {
         const posts = parseFeed(SAMPLE_ATOM);
@@ -61,4 +90,9 @@ describe('parseFeed', () => {
         expect(PRODUCTHUNT_CATEGORY_SLUGS).toContain('developer-tools');
         expect(PRODUCTHUNT_CATEGORY_SLUGS).toContain('ai-agents');
     });
+});
+
+it.each(['hot', 'browse'])('%s rejects an out-of-range count before accessing the page', async (name) => {
+    await expect(getRegistry().get('producthunt/' + name).func({}, { limit: 51, category: 'design' }))
+        .rejects.toMatchObject({ code: 'ARGUMENT' });
 });

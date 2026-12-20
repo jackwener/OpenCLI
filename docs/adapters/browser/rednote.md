@@ -14,13 +14,14 @@ Rednote is the international mirror of Xiaohongshu. Logged-in users outside main
 | `opencli rednote user` | Get public notes from a user profile |
 | `opencli rednote feed` | Home feed (reads the hydrated Pinia store) |
 | `opencli rednote notifications` | Notifications (`--type mentions|likes|connections`) |
-| `opencli rednote download` | Download images and videos from a note |
+| `opencli rednote download` | Download the ordered images and one highest-resolution video from a note without forwarding browser cookies |
 
 ## Usage Examples
 
 ```bash
 # Search for notes
 opencli rednote search travel --limit 10
+opencli rednote search travel --sort latest
 
 # Read a note's full content (pass URL from search results to preserve xsec_token)
 opencli rednote note "https://www.rednote.com/search_result/<id>?xsec_token=..."
@@ -38,7 +39,11 @@ opencli rednote user 5b21f6564eacab3b38f05c39 --limit 10
 opencli rednote download "https://www.rednote.com/search_result/<id>?xsec_token=..."
 ```
 
+`note` preserves the original field/value rows and appends available metadata in the same page read. `images` is an ordered array. `has_video` can be true even when there is no playable `video` URL. `date` and `location` come from the detail panel.
+
 > Note: `note`, `comments`, and `download` require a full signed rednote.com note URL with `xsec_token`. Bare note IDs and xhslink.com short links are not accepted because they cannot prove the rednote host/cookie identity before navigation.
+
+Signed note links must use HTTPS on the selected site's main host or its `www` host with a single nonempty `xsec_token`. A download verifies the final 24-character note ID before naming the files. Each media redirect must remain on a supported media host.
 > With `comments --with-replies`, `reply_to` is the direct reply target displayed by the page. Replies without an explicit `回复 <name>` marker target the enclosing top-level comment.
 
 ## Prerequisites
@@ -59,3 +64,9 @@ The rednote command files are thin shims that import the DOM-extraction IIFEs an
 | Search login gate | Inline `登录后查看搜索结果` text | Full-screen login modal (plus the inline text as a fallback) |
 
 `rednote feed` reuses xiaohongshu's `runFeed` directly (it just pins the host to `www.rednote.com`): both sites hydrate a Pinia `feed` store whose entries are camelCase (`noteCard.displayTitle`, `interactInfo.likedCount`) and carry a top-level `xsecToken`, so a single `func`-mode store read serves both. `rednote notifications` stays rednote-specific because `notification.notificationMap[<type>].messageList` is filled by the in-page `getNotification()` action without firing a network request a tap could match. Creator-center commands (`publish`, `creator-*`) have no rednote counterpart and stay xiaohongshu-only.
+
+## Search order
+
+Changing the active search page or query during filtering or scrolling stops the command with `target_navigated`.
+
+`--sort latest` requests the newest notes. `--sort popular` selects the site's comprehensive order, which can include other ranking signals besides likes. Omit `--sort` to keep the order shown on the page. An explicit sort fails if the page does not expose the control or confirm the chosen option.

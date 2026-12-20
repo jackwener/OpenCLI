@@ -19,6 +19,7 @@ opencli arxiv search "transformer attention" --limit 10
 
 # Get full paper details (full abstract, all authors, primary/all categories, pdf url)
 opencli arxiv paper 1706.03762
+opencli arxiv paper 1706.03762v7
 
 # Newest papers in a category, sorted by submitted date desc
 opencli arxiv recent cs.CL --limit 10
@@ -40,6 +41,8 @@ opencli arxiv search "LLM" -f json
 | `search` | `id, title, authors, published, primary_category, url` |
 | `recent` | `id, title, authors, published, primary_category, url` |
 | `author` | `id, title, authors, published, primary_category, url` |
+
+A versioned ID pins both the abstract and PDF links. The `id` column remains unversioned for compatibility. A response for a different revision fails the lookup.
 
 `paper` returns the full abstract and full author list. `search`/`recent` are list-style outputs that omit the abstract for readability — pipe an id into `paper` for the full record.
 
