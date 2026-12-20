@@ -7,13 +7,13 @@
  * / `send` neither list it nor reach it.
  */
 
+import { evaluateOnce } from '@jackwener/opencli/browser/utils';
 import { ArgumentError, AuthRequiredError, CommandExecutionError, EmptyResultError, TimeoutError } from '@jackwener/opencli/errors';
 import {
+    CHATGPT_DOMAIN,
     CHATGPT_URL,
     currentChatGPTUrl,
     ensureChatGPTLogin,
-    ensureOnChatGPT,
-    isOnChatGPT,
     messageHtmlToMarkdown,
     requireArrayEvaluateResult,
     requireObjectEvaluateResult,
@@ -29,8 +29,11 @@ const DOT_READY_SELECTOR = `${DOT_COMPOSER_SELECTOR}, ${DOT_ROW_SELECTOR}`;
 // ChatGPT keeps the typing status mounted at the end of the thread and switches it with these attributes.
 const DOT_TYPING_SELECTOR = '.typing-indicator[data-visible="true"], .working-indicator[data-visible="true"], .typing-bubble[data-active="true"]';
 // The dots composer exposes no data-testid. Its submit control is the enabled
-// button labelled "Send" inside the composer's trailing controls.
+// button labelled "Send" inside the composer's trailing controls, with a
+// fail-closed structural fallback inside [data-composer-trailing-controls].
 const SEND_LABEL_SOURCE = '^(?:send(?: (?:message|prompt))?|发送(?:消息|提示)?|發送(?:訊息|提示)?|傳送(?:訊息|提示)?|envoyer(?: (?:le|un) (?:message|prompt))?|senden|enviar|invia|送信|전송)(?:\\s*\\(enter\\))?$';
+const NON_SEND_TESTID_PATTERN_SOURCE = 'stop|voice|speech|dictat|mic|attach|upload|file|plus|model|menu|tool|call|record';
+const NON_SEND_LABEL_PATTERN_SOURCE = '(?:\\b(?:stop\\w*|cancel\\w*|detener|interrompre|voice|vocal|speech|dictat\\w*|dicter|micro\\w*|mic|attach\\w*|upload\\w*|ajouter|joindre|arr[eê]ter|annuler|mod[eè]le|model|menu|feedback|call|record\\w*)\\b|反馈|回饋|停止|中止|중지|语音|听写|聽寫|麦克风|麥克風|通话|通話|上传|上傳|附加|添加文件|选择模型)';
 // /dots shows a short "loading your dot" screen and then redirects to the thread.
 const DOT_THREAD_LOAD_SECONDS = 30;
 // Messages can render a moment after the composer; a brand-new dot has none.
@@ -134,6 +137,19 @@ async function getDotThreadState(page) {
     );
 }
 
+function isChatGPTAuthUrl(url) {
+    try {
+        const parsed = new URL(String(url || ''));
+        const host = parsed.hostname.toLowerCase();
+        if (parsed.protocol !== 'https:' || (host !== CHATGPT_DOMAIN && !host.endsWith(`.${CHATGPT_DOMAIN}`))) {
+            return true;
+        }
+        return /^\/auth(?:\/|$)/i.test(parsed.pathname);
+    } catch {
+        return true;
+    }
+}
+
 /**
  * Wait for the dot thread to render. Polling from Node lets a logged-out
  * session fail as soon as ChatGPT shows its login gate or leaves chatgpt.com.
@@ -142,7 +158,9 @@ async function waitForDotThread(page, commandName) {
     const loginMessage = `${commandName} requires a logged-in ChatGPT session.`;
     const startTime = Date.now();
     for (;;) {
-        if (!await isOnChatGPT(page)) throw new AuthRequiredError('chatgpt.com', loginMessage);
+        if (isChatGPTAuthUrl(await currentChatGPTUrl(page))) {
+            throw new AuthRequiredError(CHATGPT_DOMAIN, loginMessage);
+        }
         await ensureChatGPTLogin(page, loginMessage);
         if (await hasRendered(page, DOT_READY_SELECTOR) || Date.now() - startTime >= DOT_THREAD_LOAD_SECONDS * 1000) return;
         await page.sleep(1);
@@ -154,7 +172,6 @@ async function waitForDotThread(page, commandName) {
  * confirm the dot composer is available.
  */
 export async function openChatGPTDot(page, commandName) {
-    await ensureOnChatGPT(page);
     if (!isDotThreadUrl(await currentChatGPTUrl(page))) {
         await page.goto(CHATGPT_DOTS_URL, { settleMs: 2000 });
         await waitForDotThread(page, commandName);
@@ -229,6 +246,11 @@ const DOT_DRAFT_JS = `
         if (location.origin !== ${JSON.stringify(CHATGPT_URL)}) return null;
         return document.querySelector(${JSON.stringify(DOT_COMPOSER_SELECTOR)});
     };
+    const dotComposerDraftText = (composer) => {
+        const clone = composer.cloneNode(true);
+        clone.querySelectorAll('[contenteditable="false"]').forEach((node) => node.remove());
+        return String(clone.textContent || '').replace(/[\\u00a0\\u200b]/g, ' ').trim();
+    };
     const dotDraftIs = (composer, expected) => String(composer.innerText || composer.textContent || '')
         .replace(/\\s+/g, ' ')
         .trim() === expected;
@@ -241,9 +263,10 @@ function cleanPromptText(str) {
 
 function buildDotComposerPrepareScript() {
     return `(() => {
-        if (location.origin !== ${JSON.stringify(CHATGPT_URL)}) return { ready: false };
-        const composer = document.querySelector(${JSON.stringify(DOT_COMPOSER_SELECTOR)});
+        ${DOT_DRAFT_JS}
+        const composer = dotComposer();
         if (!(composer instanceof HTMLElement) || composer.getAttribute('contenteditable') !== 'true') return { ready: false };
+        if (dotComposerDraftText(composer)) return { ready: false, reason: 'non_empty_draft' };
         composer.focus();
         const paragraph = document.createElement('p');
         paragraph.appendChild(document.createElement('br'));
@@ -263,9 +286,9 @@ function buildDotComposerPrepareScript() {
 
 function buildDotInsertScript(text) {
     return `(() => {
-        if (location.origin !== ${JSON.stringify(CHATGPT_URL)}) return false;
-        const composer = document.querySelector(${JSON.stringify(DOT_COMPOSER_SELECTOR)});
-        if (!(composer instanceof HTMLElement)) return false;
+        ${DOT_DRAFT_JS}
+        const composer = dotComposer();
+        if (!(composer instanceof HTMLElement) || dotComposerDraftText(composer)) return false;
         composer.focus();
         return document.execCommand('insertText', false, ${JSON.stringify(text)});
     })()`;
@@ -286,29 +309,54 @@ function buildDotSubmitScript(text) {
         const composer = dotComposer();
         // The draft no longer holds exactly the message: never submit something the caller did not ask for.
         if (!(composer instanceof HTMLElement) || !dotDraftIs(composer, ${JSON.stringify(cleanPromptText(text))})) return 'changed';
-        const root = document.querySelector('[data-dot-composer] [data-composer-trailing-controls]') || composer.closest('[data-dot-composer]');
+        const composerRoot = composer.closest('[data-dot-composer]');
+        const trailingControls = composerRoot?.querySelector('[data-composer-trailing-controls]')
+            || document.querySelector('[data-dot-composer] [data-composer-trailing-controls]');
+        const root = trailingControls || composerRoot;
         if (!root) return 'waiting';
         ${DOT_IS_VISIBLE_JS}
+        const isUsable = (button) => isDotVisible(button)
+            && !button.disabled
+            && button.getAttribute('aria-disabled') !== 'true';
+        const sendLabelRe = new RegExp(${JSON.stringify(SEND_LABEL_SOURCE)}, 'i');
+        const nonSendTestIdRe = new RegExp(${JSON.stringify(NON_SEND_TESTID_PATTERN_SOURCE)}, 'i');
+        const nonSendLabelRe = new RegExp(${JSON.stringify(NON_SEND_LABEL_PATTERN_SOURCE)}, 'i');
         const labelOf = (button) => (button.getAttribute('aria-label') || button.getAttribute('title') || button.innerText || button.textContent || '')
             .replace(/\\s+/g, ' ')
             .trim();
-        const sendable = Array.from(root.querySelectorAll('button')).filter((button) => isDotVisible(button)
-            && !button.disabled
-            && button.getAttribute('aria-disabled') !== 'true'
-            && new RegExp(${JSON.stringify(SEND_LABEL_SOURCE)}, 'i').test(labelOf(button)));
-        if (sendable.length !== 1) return 'waiting';
-        sendable[0].click();
-        return 'sent';
+        const isNonSendControl = (button) => {
+            const testid = button.getAttribute('data-testid') || '';
+            if (testid && nonSendTestIdRe.test(testid)) return true;
+            const aria = button.getAttribute('aria-label') || '';
+            const title = button.getAttribute('title') || '';
+            const text = (button.innerText || button.textContent || '').replace(/\\s+/g, ' ').trim();
+            return (aria && nonSendLabelRe.test(aria))
+                || (title && nonSendLabelRe.test(title))
+                || (text && nonSendLabelRe.test(text));
+        };
+        const visibleButtons = Array.from(root.querySelectorAll('button')).filter(isDotVisible);
+        const labeledVisible = visibleButtons.filter((button) => !isNonSendControl(button) && sendLabelRe.test(labelOf(button)));
+        if (labeledVisible.length > 0) {
+            const labeledUsable = labeledVisible.filter(isUsable);
+            if (labeledUsable.length !== 1) return 'waiting';
+            labeledUsable[0].click();
+            return 'sent';
+        }
+        if (!trailingControls) return 'waiting';
+        const trailingVisible = Array.from(trailingControls.querySelectorAll('button')).filter(isDotVisible);
+        const explicitSubmit = trailingVisible.filter((button) => button.getAttribute('type') === 'submit' && isUsable(button) && !isNonSendControl(button));
+        if (explicitSubmit.length === 1) {
+            explicitSubmit[0].click();
+            return 'sent';
+        }
+        if (explicitSubmit.length > 1) return 'waiting';
+        const structural = trailingVisible.filter((button) => isUsable(button) && !isNonSendControl(button));
+        if (structural.length === 1 && structural[0] === trailingVisible[trailingVisible.length - 1]) {
+            structural[0].click();
+            return 'sent';
+        }
+        return 'waiting';
     })()`;
-}
-
-/**
- * Scripts that type or click must not be replayed by evaluate's navigation
- * retry, so they go through evaluateOnce. Kept here rather than imported from
- * the browser utils so these files also load on runtimes that do not export it.
- */
-function evaluateWrite(page, script) {
-    return typeof page.evaluateOnce === 'function' ? page.evaluateOnce(script) : page.evaluate(script);
 }
 
 async function readDotDraft(page, text) {
@@ -318,14 +366,20 @@ async function readDotDraft(page, text) {
     );
 }
 
-/** Clear the dot composer and type `text` into it without submitting. */
+/** Verify the dot composer is empty and type `text` into it without submitting. */
 async function fillDotComposer(page, text) {
     const prepared = requireObjectEvaluateResult(
-        unwrapEvaluateResult(await evaluateWrite(page, buildDotComposerPrepareScript())),
+        unwrapEvaluateResult(await evaluateOnce(page, buildDotComposerPrepareScript())),
         'chatgpt dot composer readiness',
     );
+    if (prepared.reason === 'non_empty_draft') {
+        throw new CommandExecutionError(
+            'The ChatGPT dot composer already contains an unsent draft',
+            `Save or clear the unsent draft at ${CHATGPT_DOTS_URL} before sending a new message.`,
+        );
+    }
     if (!prepared.ready) return false;
-    const inserted = unwrapEvaluateResult(await evaluateWrite(page, buildDotInsertScript(text))) === true;
+    const inserted = unwrapEvaluateResult(await evaluateOnce(page, buildDotInsertScript(text))) === true;
     return inserted && (await readDotDraft(page, text)).matches;
 }
 
@@ -333,7 +387,7 @@ async function submitDotComposer(page, text) {
     const script = buildDotSubmitScript(text);
     for (let attempt = 0; attempt < 20; attempt += 1) {
         await page.sleep(0.5);
-        const action = unwrapEvaluateResult(await evaluateWrite(page, script));
+        const action = unwrapEvaluateResult(await evaluateOnce(page, script));
         if (action === 'sent') return true;
         if (action === 'changed') return false;
     }
@@ -349,66 +403,62 @@ async function confirmDotComposerCleared(page, text) {
 }
 
 /**
- * True once `text` shows up as a new row of the user's own. Rows that were
- * already in the thread (`baselineIds`) do not count, so resending the same
- * words is still confirmed by the new row.
+ * Confirm that `text` appeared as a new row of the user's own and return its
+ * message ID. Rows that were already in the thread (`baselineIds`) do not
+ * count, so resending the same words is still confirmed by the new row.
  */
 async function confirmDotMessagePosted(page, baselineIds, text) {
     const expected = cleanPromptText(text);
     const startTime = Date.now();
     do {
         const posted = (await getDotMessages(page, { textOnly: true }))
-            .some((message) => message.Role === 'User' && !baselineIds.has(message.Id) && cleanPromptText(message.Text) === expected);
-        if (posted) return true;
+            .findLast((message) => message.Role === 'User' && !baselineIds.has(message.Id) && cleanPromptText(message.Text) === expected);
+        if (posted) return posted.Id;
         await page.sleep(0.5);
     } while (Date.now() - startTime < DOT_POST_SECONDS * 1000);
-    return false;
+    return null;
 }
 
 /**
  * Type `text` into the dot composer and submit it once.
- * Returns true when the message has appeared as a new row in the thread.
+ * Returns the confirmed sent message ID once the message appears as a new row
+ * in the thread, or null if the composer could not be filled or submitted.
  * `baselineIds` holds the message IDs that were in the thread before sending.
  */
 export async function sendDotMessage(page, text, baselineIds) {
     if (typeof text !== 'string' || !text.trim()) throw new ArgumentError('A non-empty dot message is required');
-    if (!await fillDotComposer(page, text)) return false;
-    if (!await submitDotComposer(page, text)) return false;
+    if (!await fillDotComposer(page, text)) return null;
+    if (!await submitDotComposer(page, text)) return null;
     if (!await confirmDotComposerCleared(page, text)) {
         throw new CommandExecutionError(
             'ChatGPT dot composer still holds the message after submitting',
             'The message was not sent. Open https://chatgpt.com/dots to check the composer, then send again.',
         );
     }
-    if (!await confirmDotMessagePosted(page, baselineIds, text)) {
+    const sentMessageId = await confirmDotMessagePosted(page, baselineIds, text);
+    if (!sentMessageId) {
         throw new CommandExecutionError(
             'ChatGPT cleared the composer but the message did not appear in the dot thread',
             'Run "opencli chatgpt dot-read" to see whether your dot received it before sending again.',
         );
     }
-    return true;
+    return sentMessageId;
 }
 
 /**
- * The dot messages that answer `prompt`: everything the dot sent after the
- * user's new message. The sent bubble is normally matched by its text; when
- * ChatGPT rendered it differently, the newest user message that is not in the
- * baseline still marks where the answer starts.
+ * The dot messages that answer the user message confirmed with `sentMessageId`.
+ * Anchoring strictly on `sentMessageId` prevents stale prior replies (including
+ * unsolicited dot messages that arrived after `baselineIds`) from matching.
  */
-export function findDotReply(messages, baselineIds, prompt) {
-    const promptKey = cleanPromptText(prompt);
-    let sentIndex = -1;
-    let newestUserIndex = -1;
-    for (let index = messages.length - 1; index >= 0; index -= 1) {
-        const message = messages[index];
-        if (message.Role !== 'User' || baselineIds.has(message.Id)) continue;
-        if (newestUserIndex < 0) newestUserIndex = index;
-        if (sentIndex < 0 && cleanPromptText(message.Text) === promptKey) sentIndex = index;
-    }
-    const anchor = sentIndex >= 0 ? sentIndex : newestUserIndex;
-    return anchor >= 0
-        ? messages.slice(anchor + 1).filter((message) => message.Role === 'Dot')
-        : messages.filter((message) => message.Role === 'Dot' && !baselineIds.has(message.Id));
+export function findDotReply(messages, sentMessageId, baselineIds = new Set()) {
+    if (!sentMessageId) return [];
+    const anchor = messages.findLastIndex(
+        (message) => message.Role === 'User' && message.Id === sentMessageId,
+    );
+    if (anchor < 0) return [];
+    return messages
+        .slice(anchor + 1)
+        .filter((message) => message.Role === 'Dot' && !baselineIds.has(message.Id));
 }
 
 function transcriptKey(messages) {
@@ -417,10 +467,11 @@ function transcriptKey(messages) {
 
 /**
  * Wait for the dot's reply to the message that was just sent.
- * A reply counts as complete once at least one new dot message exists, the dot
- * is not typing, and the transcript then stays unchanged for `stableSeconds`.
+ * A reply counts as complete once at least one new dot message exists after
+ * `sentMessageId`, the dot is not typing, and the transcript then stays
+ * unchanged for `stableSeconds`.
  */
-export async function waitForDotReply(page, { baselineIds, prompt, timeoutSeconds, stableSeconds }) {
+export async function waitForDotReply(page, { baselineIds, sentMessageId, timeoutSeconds, stableSeconds }) {
     const startTime = Date.now();
     let lastKey = '';
     let stableSince = 0;
@@ -429,7 +480,7 @@ export async function waitForDotReply(page, { baselineIds, prompt, timeoutSecond
         await page.sleep(2);
         const messages = await getDotMessages(page, { textOnly: true });
         const key = transcriptKey(messages);
-        const reply = findDotReply(messages, baselineIds, prompt);
+        const reply = findDotReply(messages, sentMessageId, baselineIds);
         if (!reply.length || await isDotTyping(page)) {
             stableSince = 0;
         } else if (key === lastKey) {

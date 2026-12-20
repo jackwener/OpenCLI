@@ -5,7 +5,7 @@ import { CHATGPT_URL } from './utils.js';
 import { dotReadCommand } from './dot-read.js';
 import { dotSendCommand } from './dot-send.js';
 import { dotAskCommand } from './dot-ask.js';
-import { CHATGPT_DOTS_URL, findDotReply, isDotThreadUrl, isDotTyping } from './dot-helpers.js';
+import { CHATGPT_DOTS_URL, findDotReply, isDotThreadUrl, isDotTyping, sendDotMessage } from './dot-helpers.js';
 
 const THREAD_URL = 'https://chatgpt.com/dots/67733003-986c-4ad7-a725-45ccc55df62a~6abe868ff3a4819ca5fb29a2e9f9d047';
 
@@ -165,28 +165,28 @@ describe('chatgpt dot-read', () => {
         const page = makeDotPage();
         const rows = await dotReadCommand.func(page, {});
         expect(rows).toEqual([
-            { Index: 1, Role: 'Dot', Time: '2026-12-15T13:41:18.476166Z', Text: 'First dot reply' },
-            { Index: 2, Role: 'User', Time: '2026-12-15T13:50:00.000000Z', Text: 'status?' },
-            { Index: 3, Role: 'Dot', Time: '2026-12-15T13:50:05.000000Z', Text: 'All clear' },
-            { Index: 4, Role: 'User', Time: '2026-12-15T14:00:13.000000Z', Text: '0:13 · 通话已结束\n你和你的 dot 交流了进展' },
+            { index: 1, role: 'Dot', time: '2026-12-15T13:41:18.476166Z', text: 'First dot reply' },
+            { index: 2, role: 'User', time: '2026-12-15T13:50:00.000000Z', text: 'status?' },
+            { index: 3, role: 'Dot', time: '2026-12-15T13:50:05.000000Z', text: 'All clear' },
+            { index: 4, role: 'User', time: '2026-12-15T14:00:13.000000Z', text: '0:13 · 通话已结束\n你和你的 dot 交流了进展' },
         ]);
         expect(page.goto).not.toHaveBeenCalled();
     });
 
     it('keeps paragraph breaks of multi-paragraph dot messages', async () => {
         const page = makeDotPage({ html: threadHtml(`${dotRow('m1', '2026-12-15T13:41:18.000000Z', '<p>First paragraph</p><p>Second paragraph<br>second line</p>')}${IDLE_TYPING}`) + COMPOSER });
-        expect((await dotReadCommand.func(page, {}))[0].Text).toBe('First paragraph\n\nSecond paragraph\nsecond line');
+        expect((await dotReadCommand.func(page, {}))[0].text).toBe('First paragraph\n\nSecond paragraph\nsecond line');
     });
 
     it('returns only the latest messages, numbered from 1', async () => {
         const rows = await dotReadCommand.func(makeDotPage(), { limit: 2 });
-        expect(rows.map(row => [row.Index, row.Text])).toEqual([[1, 'All clear'], [2, '0:13 · 通话已结束\n你和你的 dot 交流了进展']]);
+        expect(rows.map(row => [row.index, row.text])).toEqual([[1, 'All clear'], [2, '0:13 · 通话已结束\n你和你的 dot 交流了进展']]);
     });
 
     it('renders dot messages as markdown on request and leaves user messages as text', async () => {
         const rows = await dotReadCommand.func(makeDotPage(), { markdown: true });
-        expect(rows[0].Text).toBe('First **dot** reply');
-        expect(rows[1].Text).toBe('status?');
+        expect(rows[0].text).toBe('First **dot** reply');
+        expect(rows[1].text).toBe('status?');
     });
 
     it('waits for messages that render after the composer', async () => {
@@ -196,11 +196,18 @@ describe('chatgpt dot-read', () => {
             polls += 1;
             if (polls === 2) appendRow(page, dotRow('m9', '2026-12-15T13:41:18.000000Z', '<p>Just rendered</p>'));
         };
-        expect((await dotReadCommand.func(page, {})).map(row => row.Text)).toEqual(['Just rendered']);
+        expect((await dotReadCommand.func(page, {})).map(row => row.text)).toEqual(['Just rendered']);
     });
 
     it('opens the dot thread when the session tab is on another ChatGPT page', async () => {
         const page = makeDotPage({ url: 'https://chatgpt.com/c/some-conversation', redirects: { [CHATGPT_DOTS_URL]: THREAD_URL } });
+        await dotReadCommand.func(page, {});
+        expect(page.goto).toHaveBeenCalledTimes(1);
+        expect(page.goto.mock.calls[0][0]).toBe(CHATGPT_DOTS_URL);
+    });
+
+    it('navigates directly to CHATGPT_DOTS_URL from a non-ChatGPT page without double-hopping', async () => {
+        const page = makeDotPage({ url: 'https://example.com/', redirects: { [CHATGPT_DOTS_URL]: THREAD_URL } });
         await dotReadCommand.func(page, {});
         expect(page.goto).toHaveBeenCalledTimes(1);
         expect(page.goto.mock.calls[0][0]).toBe(CHATGPT_DOTS_URL);
@@ -249,8 +256,18 @@ describe('chatgpt dot thread opening', () => {
 
     it('requires a logged-in session when ChatGPT bounces to the login page', async () => {
         const login = 'https://auth.openai.com/log-in';
-        const page = makeDotPage({ url: login, html: '<main><h1>Welcome back</h1></main>', redirects: { [CHATGPT_URL]: login, [CHATGPT_DOTS_URL]: login } });
+        const page = makeDotPage({ url: 'https://example.com/', html: '<main><h1>Welcome back</h1></main>', redirects: { [CHATGPT_DOTS_URL]: login } });
         await expect(send(page)).rejects.toBeInstanceOf(AuthRequiredError);
+        expect(page.goto).toHaveBeenCalledTimes(1);
+        expect(page.goto.mock.calls[0][0]).toBe(CHATGPT_DOTS_URL);
+        expect(page.sleep).not.toHaveBeenCalled();
+    });
+
+    it('requires a logged-in session when ChatGPT redirects to chatgpt.com/auth/login', async () => {
+        const login = 'https://chatgpt.com/auth/login';
+        const page = makeDotPage({ url: 'https://example.com/', html: '<main><h1>Welcome back</h1></main>', redirects: { [CHATGPT_DOTS_URL]: login } });
+        await expect(dotReadCommand.func(page, {})).rejects.toBeInstanceOf(AuthRequiredError);
+        expect(page.goto).toHaveBeenCalledTimes(1);
         expect(page.sleep).not.toHaveBeenCalled();
     });
 });
@@ -262,10 +279,95 @@ describe('chatgpt dot-send', () => {
         const clickSpy = vi.spyOn(sendButtonOf(page), 'click');
 
         await expect(dotSendCommand.func(page, { prompt: 'What needs my decision today?' }))
-            .resolves.toEqual([{ Status: 'Success', Dot: 'SOTA', Url: THREAD_URL, InjectedText: 'What needs my decision today?' }]);
+            .resolves.toEqual([{ status: 'Success', dot: 'SOTA', url: THREAD_URL, injected_text: 'What needs my decision today?' }]);
 
         expect(clickSpy).toHaveBeenCalledTimes(1);
         expect(composerOf(page).textContent).toBe('');
+    });
+
+    it('returns the confirmed sentMessageId from sendDotMessage', async () => {
+        const page = makeDotPage();
+        emulateDotComposer(page);
+        const baselineIds = new Set(['m1', 'm2', 'm3', 'm4']);
+        await expect(sendDotMessage(page, 'confirm id', baselineIds)).resolves.toBe('sent-row');
+    });
+
+    it('refuses to overwrite a non-empty unsent draft in the dot composer', async () => {
+        const page = makeDotPage();
+        emulateDotComposer(page);
+        composerOf(page).innerHTML = '<p>Existing unsent draft</p>';
+        const clickSpy = vi.spyOn(sendButtonOf(page), 'click');
+
+        await expect(dotSendCommand.func(page, { prompt: 'new message' }))
+            .rejects.toBeInstanceOf(CommandExecutionError);
+
+        expect(composerOf(page).textContent).toBe('Existing unsent draft');
+        expect(clickSpy).not.toHaveBeenCalled();
+    });
+
+    it('submits using structural fallback in trailing controls for unlisted locales or icon-only buttons', async () => {
+        const localizedComposer = COMPOSER.replace('aria-label="发送"', 'aria-label="Отправить"').replace('>send</button>', '><svg></svg></button>');
+        const page = makeDotPage({ html: `${threadHtml()}${localizedComposer}` });
+        emulateDotComposer(page);
+        const clickSpy = vi.spyOn(sendButtonOf(page), 'click');
+
+        await expect(dotSendCommand.func(page, { prompt: 'privet' }))
+            .resolves.toEqual([{ status: 'Success', dot: 'SOTA', url: THREAD_URL, injected_text: 'privet' }]);
+        expect(clickSpy).toHaveBeenCalledTimes(1);
+    });
+
+    it('submits using explicit type="submit" button inside trailing controls', async () => {
+        const submitComposer = `<div data-codex-composer-root data-dot-composer="acct"><div data-composer-body>
+            <div data-composer-input><div class="ProseMirror" role="textbox" aria-label="Message" tabindex="0" contenteditable="true"><p><br></p></div></div>
+            <div data-composer-trailing-controls="true">
+              <button type="button" aria-label="Custom tool">tool</button>
+              <button id="send" type="submit" aria-label="Wyślij" disabled aria-disabled="true"></button>
+            </div>
+          </div></div>`;
+        const page = makeDotPage({ html: `${threadHtml()}${submitComposer}` });
+        emulateDotComposer(page);
+        const clickSpy = vi.spyOn(sendButtonOf(page), 'click');
+
+        await expect(dotSendCommand.func(page, { prompt: 'czesc' }))
+            .resolves.toEqual([{ status: 'Success', dot: 'SOTA', url: THREAD_URL, injected_text: 'czesc' }]);
+        expect(clickSpy).toHaveBeenCalledTimes(1);
+    });
+
+    it('does not click non-send or ambiguous buttons in trailing controls when fallback cannot identify send uniquely', async () => {
+        const ambiguousComposer = `<div data-codex-composer-root data-dot-composer="acct"><div data-composer-body>
+            <div data-composer-input><div class="ProseMirror" role="textbox" aria-label="Message" tabindex="0" contenteditable="true"><p><br></p></div></div>
+            <div data-composer-trailing-controls="true">
+              <button id="other" type="button" aria-label="Диктовка">a</button>
+              <button id="send" type="button" aria-label="Отправить" disabled aria-disabled="true">b</button>
+            </div>
+          </div></div>`;
+        const page = makeDotPage({ html: `${threadHtml()}${ambiguousComposer}` });
+        emulateDotComposer(page);
+        const otherClick = vi.spyOn(page.dom.window.document.getElementById('other'), 'click');
+        const sendClick = vi.spyOn(sendButtonOf(page), 'click');
+
+        await expect(dotSendCommand.func(page, { prompt: 'hello' })).rejects.toBeInstanceOf(CommandExecutionError);
+        expect(otherClick).not.toHaveBeenCalled();
+        expect(sendClick).not.toHaveBeenCalled();
+    });
+
+    it('does not click an earlier enabled button in trailing controls while the trailing send button is disabled', async () => {
+        const disabledTrailingComposer = `<div data-codex-composer-root data-dot-composer="acct"><div data-composer-body>
+            <div data-composer-input><div class="ProseMirror" role="textbox" aria-label="Message" tabindex="0" contenteditable="true"><p><br></p></div></div>
+            <div data-composer-trailing-controls="true">
+              <button id="other" type="button" aria-label="Диктовка">a</button>
+              <button id="send" type="button" aria-label="Отправить" disabled aria-disabled="true">b</button>
+            </div>
+          </div></div>`;
+        const page = makeDotPage({ html: `${threadHtml()}${disabledTrailingComposer}` });
+        emulateDotComposer(page);
+        page.onSleep = () => sendButtonOf(page).setAttribute('disabled', '');
+        const otherClick = vi.spyOn(page.dom.window.document.getElementById('other'), 'click');
+        const sendClick = vi.spyOn(sendButtonOf(page), 'click');
+
+        await expect(dotSendCommand.func(page, { prompt: 'hello' })).rejects.toBeInstanceOf(CommandExecutionError);
+        expect(otherClick).not.toHaveBeenCalled();
+        expect(sendClick).not.toHaveBeenCalled();
     });
 
     it('runs the scripts that type and click through the non-retrying evaluate', async () => {
@@ -332,7 +434,7 @@ describe('chatgpt dot-ask', () => {
         };
 
         await expect(dotAskCommand.func(page, { prompt: 'status?', stable: 4 }))
-            .resolves.toEqual([{ Dot: 'SOTA', Url: THREAD_URL, Response: 'Still all clear' }]);
+            .resolves.toEqual([{ dot: 'SOTA', url: THREAD_URL, response: 'Still all clear' }]);
         // One wait to see the composer clear, one to see the message posted, one to register the transcript,
         // then two more for the transcript to count as unchanged for 4 seconds.
         expect(ticks).toBe(6);
@@ -351,7 +453,28 @@ describe('chatgpt dot-ask', () => {
         };
 
         await expect(dotAskCommand.func(page, { prompt: 'status?', stable: 2 }))
-            .resolves.toMatchObject([{ Response: 'Answer' }]);
+            .resolves.toMatchObject([{ response: 'Answer' }]);
+    });
+
+    it('ignores a stale prior dot message that arrived right before the sent message was posted', async () => {
+        const page = makeDotPage();
+        emulateDotComposer(page, { post: false });
+        // A proactive/stale dot message arrives before our sent user row is appended.
+        let sentClicked = false;
+        sendButtonOf(page).addEventListener('click', () => {
+            sentClicked = true;
+            appendRow(page, dotRow('stale-dot', '2026-12-16T03:35:08.000000Z', '<p>Stale prior update</p>'));
+            appendRow(page, userRow('sent-row', '2026-12-16T03:35:09.000000Z', 'status?'));
+        });
+        let postClickTicks = 0;
+        page.onSleep = () => {
+            if (!sentClicked) return;
+            postClickTicks += 1;
+            if (postClickTicks === 3) appendRow(page, dotRow('fresh-dot', '2026-12-16T03:35:15.000000Z', '<p>Fresh answer</p>'));
+        };
+
+        await expect(dotAskCommand.func(page, { prompt: 'status?', stable: 2 }))
+            .resolves.toEqual([{ dot: 'SOTA', url: THREAD_URL, response: 'Fresh answer' }]);
     });
 
     it('joins several dot messages and renders them as markdown when asked', async () => {
@@ -365,7 +488,7 @@ describe('chatgpt dot-ask', () => {
         };
 
         const rows = await dotAskCommand.func(page, { prompt: 'status?', stable: 4, markdown: true });
-        expect(rows[0].Response).toBe('Part **one**\n\nPart two');
+        expect(rows[0].response).toBe('Part **one**\n\nPart two');
     });
 
     it('keeps waiting while the dot is shown typing', async () => {
@@ -385,7 +508,7 @@ describe('chatgpt dot-ask', () => {
         };
 
         await expect(dotAskCommand.func(page, { prompt: 'status?', stable: 2 }))
-            .resolves.toMatchObject([{ Response: 'Part one\n\nPart two' }]);
+            .resolves.toMatchObject([{ response: 'Part one\n\nPart two' }]);
     });
 
     it('times out without inventing a reply when the dot stays silent', async () => {
@@ -395,6 +518,17 @@ describe('chatgpt dot-ask', () => {
 
         await expect(dotAskCommand.func(page, { prompt: 'status?', timeout: 10, stable: 2 }))
             .rejects.toBeInstanceOf(TimeoutError);
+    });
+
+    it('refuses to overwrite a non-empty unsent draft before asking', async () => {
+        const page = makeDotPage();
+        emulateDotComposer(page);
+        composerOf(page).innerHTML = '<p>Unsent question</p>';
+        const clickSpy = vi.spyOn(sendButtonOf(page), 'click');
+
+        await expect(dotAskCommand.func(page, { prompt: 'status?' })).rejects.toBeInstanceOf(CommandExecutionError);
+        expect(composerOf(page).textContent).toBe('Unsent question');
+        expect(clickSpy).not.toHaveBeenCalled();
     });
 
     it('rejects timeouts and stability windows that are not integers', async () => {
@@ -421,41 +555,43 @@ describe('dot reply matching', () => {
     const message = (Id, Role, Text) => ({ Id, Role, Text });
     const baseline = new Set(['old-question', 'old-answer']);
 
-    it('answers only with dot messages after the newly sent prompt', () => {
+    it('answers only with dot messages after the confirmed sentMessageId', () => {
         const messages = [
             message('old-question', 'User', 'status?'),
             message('old-answer', 'Dot', 'old reply'),
+            message('stale-proactive', 'Dot', 'unsolicited prior message'),
             message('new-question', 'User', 'status?'),
             message('new-answer', 'Dot', 'new reply'),
         ];
-        expect(findDotReply(messages, baseline, 'status?').map(item => item.Id)).toEqual(['new-answer']);
+        expect(findDotReply(messages, 'new-question', baseline).map(item => item.Id)).toEqual(['new-answer']);
     });
 
-    it('falls back to the newest user message when the sent bubble was rendered with other text', () => {
+    it('still anchors to sentMessageId when the sent bubble text is reformatted', () => {
         const messages = [
             message('old-answer', 'Dot', 'old reply'),
             message('rewritten-question', 'User', 'status (edited)'),
             message('new-answer', 'Dot', 'new reply'),
         ];
-        expect(findDotReply(messages, baseline, 'status?').map(item => item.Id)).toEqual(['new-answer']);
+        expect(findDotReply(messages, 'rewritten-question', baseline).map(item => item.Id)).toEqual(['new-answer']);
     });
 
     it('does not return older dot messages when the baseline missed part of the history', () => {
         const messages = [
-            message('old-question', 'User', 'earlier question'),
+            message('old-question', 'User', 'status?'),
             message('old-answer', 'Dot', 'old reply'),
-            message('rewritten-question', 'User', 'status (edited)'),
+            message('sent-question', 'User', 'status?'),
             message('new-answer', 'Dot', 'new reply'),
         ];
-        expect(findDotReply(messages, new Set(), 'status?').map(item => item.Id)).toEqual(['new-answer']);
+        expect(findDotReply(messages, 'sent-question', new Set()).map(item => item.Id)).toEqual(['new-answer']);
     });
 
-    it('returns the new dot messages when no new user message has rendered yet', () => {
+    it('returns empty when sentMessageId is not present, preventing stale prior replies from matching', () => {
         const messages = [
+            message('old-question', 'User', 'status?'),
             message('old-answer', 'Dot', 'old reply'),
-            message('new-answer', 'Dot', 'new reply'),
+            message('stale-unbaselined', 'Dot', 'stale prior reply'),
         ];
-        expect(findDotReply(messages, baseline, 'status?').map(item => item.Id)).toEqual(['new-answer']);
+        expect(findDotReply(messages, 'missing-sent-id', baseline)).toEqual([]);
     });
 
     it('recognizes only dot thread URLs', () => {
@@ -468,7 +604,7 @@ describe('dot reply matching', () => {
 });
 
 describe('dot command definitions', () => {
-    it('declare read/write access', async () => {
+    it('declare read/write access and snake_case columns', async () => {
         const { getRegistry } = await import('@jackwener/opencli/registry');
         await import('./dot-read.js');
         await import('./dot-send.js');
@@ -477,6 +613,9 @@ describe('dot command definitions', () => {
             const command = getRegistry().get(`chatgpt/${name}`);
             expect(command, name).toBeTruthy();
             expect(command.access, name).toBe(name === 'dot-read' ? 'read' : 'write');
+            for (const column of command.columns) {
+                expect(column, `${name} column ${column}`).toMatch(/^[a-z][a-z0-9_]*$/);
+            }
         }
     });
 });

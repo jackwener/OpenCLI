@@ -9,7 +9,6 @@ import {
 } from './utils.js';
 import {
     CHATGPT_DOTS_URL,
-    findDotReply,
     formatDotText,
     getDotMessages,
     openChatGPTDot,
@@ -34,7 +33,7 @@ export const dotAskCommand = cli({
         { name: 'stable', type: 'int', default: 10, help: 'Seconds the transcript must stay unchanged after the dot replies' },
         { name: 'markdown', type: 'boolean', default: false, help: 'Emit the dot reply as markdown' },
     ],
-    columns: ['Dot', 'Url', 'Response'],
+    columns: ['dot', 'url', 'response'],
     example: 'opencli chatgpt dot-ask "What is blocked right now?" --timeout 600',
     func: async (page, kwargs) => {
         const prompt = requireNonEmptyPrompt(kwargs.prompt, 'chatgpt dot-ask');
@@ -53,15 +52,15 @@ export const dotAskCommand = cli({
         const thread = await openChatGPTDot(page, 'chatgpt dot-ask');
         const baseline = await readDotTranscript(page, { textOnly: true });
         const baselineIds = new Set(baseline.map((message) => message.Id));
-        const sent = await sendDotMessage(page, prompt, baselineIds);
-        if (!sent) {
+        const sentMessageId = await sendDotMessage(page, prompt, baselineIds);
+        if (!sentMessageId) {
             throw new CommandExecutionError(
                 'Failed to send message to your ChatGPT dot',
                 `Open ${CHATGPT_DOTS_URL} and verify the composer is ready.`,
             );
         }
 
-        const reply = await waitForDotReply(page, { baselineIds, prompt, timeoutSeconds: timeout, stableSeconds });
+        const reply = await waitForDotReply(page, { baselineIds, sentMessageId, timeoutSeconds: timeout, stableSeconds });
         const replyIds = new Set(reply.map((message) => message.Id));
         const withHtml = wantMarkdown
             ? (await getDotMessages(page, { wantHtml: true })).filter((message) => replyIds.has(message.Id))
@@ -69,9 +68,9 @@ export const dotAskCommand = cli({
         // The reply rows can scroll out of the rendered window; the text read during the wait still covers them.
         const rendered = withHtml.length ? withHtml : reply;
         return [{
-            Dot: thread.dotName,
-            Url: thread.url,
-            Response: rendered.map((message) => formatDotText(message, wantMarkdown)).join('\n\n'),
+            dot: thread.dotName,
+            url: thread.url,
+            response: rendered.map((message) => formatDotText(message, wantMarkdown)).join('\n\n'),
         }];
     },
 });

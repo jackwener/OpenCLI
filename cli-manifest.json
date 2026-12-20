@@ -6034,9 +6034,9 @@
       }
     ],
     "columns": [
-      "Dot",
-      "Url",
-      "Response"
+      "dot",
+      "url",
+      "response"
     ],
     "type": "js",
     "modulePath": "chatgpt/dot-ask.js",
@@ -6070,10 +6070,10 @@
       }
     ],
     "columns": [
-      "Index",
-      "Role",
-      "Time",
-      "Text"
+      "index",
+      "role",
+      "time",
+      "text"
     ],
     "type": "js",
     "modulePath": "chatgpt/dot-read.js",
@@ -6100,10 +6100,10 @@
       }
     ],
     "columns": [
-      "Status",
-      "Dot",
-      "Url",
-      "InjectedText"
+      "status",
+      "dot",
+      "url",
+      "injected_text"
     ],
     "type": "js",
     "modulePath": "chatgpt/dot-send.js",

@@ -21,7 +21,7 @@ export const dotReadCommand = cli({
         { name: 'limit', type: 'int', default: 20, help: 'Max messages to return, oldest first' },
         { name: 'markdown', type: 'boolean', default: false, help: 'Emit dot messages as markdown' },
     ],
-    columns: ['Index', 'Role', 'Time', 'Text'],
+    columns: ['index', 'role', 'time', 'text'],
     example: 'opencli chatgpt dot-read --limit 10',
     func: async (page, kwargs) => {
         const limit = requirePositiveInt(
@@ -37,10 +37,10 @@ export const dotReadCommand = cli({
         }
         // Number the returned messages from 1: how many older messages ChatGPT has rendered changes between runs.
         return messages.slice(-limit).map((message, index) => ({
-            Index: index + 1,
-            Role: message.Role,
-            Time: message.Time,
-            Text: formatDotText(message, wantMarkdown),
+            index: index + 1,
+            role: message.Role,
+            time: message.Time,
+            text: formatDotText(message, wantMarkdown),
         }));
     },
 });
