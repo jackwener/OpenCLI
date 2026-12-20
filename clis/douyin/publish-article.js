@@ -14,6 +14,6 @@ cli({
         { name: 'publish', type: 'bool', default: false, help: '明确授权提交发布；结果未知时不自动重试' },
         { name: 'save-draft', type: 'bool', default: false, help: '暂存离开；不能与 --publish 同用' },
     ],
-    columns: ['status', 'kind', 'title', 'visibility', 'submitted', 'message'],
+    columns: ['status', 'kind', 'title', 'visibility', 'submitted', 'verification', 'message'],
     func: async (page, args) => runComposer(page, validateOptions('article', args)),
 });

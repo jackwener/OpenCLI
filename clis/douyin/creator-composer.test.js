@@ -65,6 +65,13 @@ function fixture(kind = 'image', { receipt = 'none', guard = '' } = {}) {
                 }</div>`;
             }
             if (receipt === 'navigation-only') dom.reconfigure({ url: 'https://creator.douyin.com/creator-micro/content/manage' });
+            if (receipt === 'auth-redirect') dom.reconfigure({ url: 'https://creator.douyin.com/passport/login' });
+            if (receipt === 'security-challenge') {
+                const dialog = document.createElement('div');
+                dialog.setAttribute('role', 'alert');
+                dialog.textContent = '请完成安全验证';
+                document.body.appendChild(dialog);
+            }
         };
         document.querySelector('#submit').onclick = submit;
         document.querySelector('#draft').onclick = submit;
@@ -164,11 +171,13 @@ describe('Douyin image/article validation', () => {
 });
 
 describe('Douyin creator production paths', () => {
-    it.each(['image', 'article'])('prepares %s without clicking submit/save', async kind => {
+    it.each(['image', 'article'])('prepares %s without clicking submit/save and matches declared columns exactly', async kind => {
         const page = fixture(kind);
         const options = validateOptions(kind, args(kind));
         const result = await runComposer(page, options);
-        expect(result[0]).toMatchObject({ status: 'prepared', submitted: false });
+        const def = getRegistry().get(kind === 'image' ? 'douyin/publish-images' : 'douyin/publish-article');
+        expect(result[0]).toMatchObject({ status: 'prepared', submitted: false, verification: 'editor_readback' });
+        expect(Object.keys(result[0]).sort()).toEqual([...def.columns].sort());
         expect(page.submits()).toBe(0);
         expect((await readState(page, kind)).body).toBe(options.body);
         page.dom.window.close();
@@ -232,6 +241,45 @@ describe('Douyin creator production paths', () => {
         await expect(runComposer(page, validateOptions('image', args('image', { caption: 'A\n\nB' })))).rejects.toThrow('--window foreground');
         expect(page.setFileInput).not.toHaveBeenCalled();
         expect(page.fillText).not.toHaveBeenCalled();
+        expect(page.submits()).toBe(0);
+        page.dom.window.close();
+    });
+    it('rejects a hidden single-line image page before uploading images when insertText will be used', async () => {
+        const page = fixture('image');
+        page.insertText = vi.fn();
+        Object.defineProperty(page.dom.window.document, 'visibilityState', { value: 'hidden', configurable: true });
+        await expect(runComposer(page, validateOptions('image', args('image', { caption: '单行正文' })))).rejects.toMatchObject({
+            code: 'COMMAND_EXEC',
+            message: expect.stringContaining('--window foreground'),
+        });
+        expect(page.setFileInput).not.toHaveBeenCalled();
+        expect(page.insertText).not.toHaveBeenCalled();
+        expect(page.fillText).not.toHaveBeenCalled();
+        expect(page.submits()).toBe(0);
+        page.dom.window.close();
+    });
+    it('rejects a hidden article page before filling or cover upload when insertText will be used', async () => {
+        const page = fixture('article');
+        page.insertText = vi.fn();
+        Object.defineProperty(page.dom.window.document, 'visibilityState', { value: 'hidden', configurable: true });
+        await expect(runComposer(page, validateOptions('article', args('article', { cover: image })))).rejects.toMatchObject({
+            code: 'COMMAND_EXEC',
+            message: expect.stringContaining('--window foreground'),
+        });
+        expect(page.insertText).not.toHaveBeenCalled();
+        expect(page.fillText).not.toHaveBeenCalled();
+        expect(page.setFileInput).not.toHaveBeenCalled();
+        expect(page.submits()).toBe(0);
+        page.dom.window.close();
+    });
+    it('skips insertText when --caption is empty and allows hidden image upload without native text input', async () => {
+        const page = fixture('image');
+        page.insertText = vi.fn();
+        Object.defineProperty(page.dom.window.document, 'visibilityState', { value: 'hidden', configurable: true });
+        const result = await runComposer(page, validateOptions('image', args('image', { caption: '' })));
+        expect(result[0]).toMatchObject({ status: 'prepared', submitted: false, verification: 'editor_readback' });
+        expect(page.insertText).not.toHaveBeenCalled();
+        expect(page.setFileInput).toHaveBeenCalledTimes(1);
         expect(page.submits()).toBe(0);
         page.dom.window.close();
     });
@@ -316,17 +364,27 @@ describe('Douyin creator production paths', () => {
     });
     it('requires a publication receipt rather than a new draft-save receipt', async () => {
         const page = fixture('image', { receipt: 'wrong-draft' });
-        const result = await runComposer(page, validateOptions('image', args('image', { publish: true })));
-        expect(result[0].status).toBe('uncertain');
+        await expect(runComposer(page, validateOptions('image', args('image', { publish: true })))).rejects.toMatchObject({
+            code: 'command_result_unknown',
+        });
         expect(page.submits()).toBe(1);
         page.dom.window.close();
     });
-    it.each([['wrong-publish', 'uncertain'], ['draft-success', 'draft_saved']])('matches explicit draft action to %s receipt', async (receipt, status) => {
-        const page = fixture('article', { receipt });
-        const result = await runComposer(page, validateOptions('article', args('article', { cover: image, 'save-draft': true })));
-        expect(result[0].status).toBe(status);
-        expect(page.submits()).toBe(1);
-        page.dom.window.close();
+    it('matches explicit draft action to draft-success receipt and rejects wrong-publish receipt with command_result_unknown', async () => {
+        const draftPage = fixture('article', { receipt: 'draft-success' });
+        const draftResult = await runComposer(draftPage, validateOptions('article', args('article', { cover: image, 'save-draft': true })));
+        const def = getRegistry().get('douyin/publish-article');
+        expect(draftResult[0]).toMatchObject({ status: 'draft_saved', submitted: false, verification: 'platform_ui' });
+        expect(Object.keys(draftResult[0]).sort()).toEqual([...def.columns].sort());
+        expect(draftPage.submits()).toBe(1);
+        draftPage.dom.window.close();
+
+        const wrongPage = fixture('article', { receipt: 'wrong-publish' });
+        await expect(runComposer(wrongPage, validateOptions('article', args('article', { cover: image, 'save-draft': true })))).rejects.toMatchObject({
+            code: 'command_result_unknown',
+        });
+        expect(wrongPage.submits()).toBe(1);
+        wrongPage.dom.window.close();
     });
     it.each(['验证码', '扫码登录'])('fails closed on %s', async guard => {
         const page = fixture('article', { guard });
@@ -350,12 +408,14 @@ describe('Douyin creator production paths', () => {
         expect(page.submits()).toBe(0);
         page.dom.window.close();
     });
-    it('explicit publish clicks once and distinguishes submission from public visibility', async () => {
+    it('explicit publish clicks once, distinguishes submission from public visibility, and matches declared columns', async () => {
         const page = fixture('image', { receipt: 'success' });
         const result = await runComposer(page, validateOptions('image', args('image', { publish: true })));
+        const def = getRegistry().get('douyin/publish-images');
         expect(page.submits()).toBe(1);
         expect(page.evaluateOnce).toHaveBeenCalledTimes(1);
-        expect(result[0]).toMatchObject({ status: 'submitted', submitted: true });
+        expect(result[0]).toMatchObject({ status: 'submitted', submitted: true, verification: 'platform_ui' });
+        expect(Object.keys(result[0]).sort()).toEqual([...def.columns].sort());
         expect(result[0]).not.toHaveProperty('aweme_id');
         page.dom.window.close();
     });
@@ -366,15 +426,45 @@ describe('Douyin creator production paths', () => {
         expect(page.submits()).toBe(0);
         page.dom.window.close();
     });
-    it.each(['none', 'navigation-only'])('returns uncertain without retry on %s', async receipt => {
-        const page = fixture('article', { receipt });
-        // Crop generates a "保存成功" toast, which must not confirm the later publication.
-        const result = await runComposer(page, validateOptions('article', args('article', { cover: image, publish: true })));
-        expect(page.submits()).toBe(1);
-        expect(result[0]).toMatchObject({ status: 'uncertain', submitted: null });
+    it('propagates pre-click missing or disabled submit button errors as COMMAND_EXEC instead of command_result_unknown', async () => {
+        const page = fixture('image', { receipt: 'success' });
+        const upload = page.setFileInput;
+        page.setFileInput = vi.fn(async (...args) => {
+            await upload(...args);
+            page.dom.window.document.querySelector('#submit').remove();
+        });
+        await expect(runComposer(page, validateOptions('image', args('image', { publish: true })))).rejects.toMatchObject({
+            code: 'COMMAND_EXEC',
+            message: expect.stringContaining('无法唯一识别抖音操作按钮'),
+        });
+        expect(page.submits()).toBe(0);
         page.dom.window.close();
     });
-    it('never retries after transport loss on the final click', async () => {
+    it('propagates AuthRequiredError and SECURITY_BLOCK during post-click verification instead of swallowing them', async () => {
+        const authPage = fixture('image', { receipt: 'auth-redirect' });
+        await expect(runComposer(authPage, validateOptions('image', args('image', { publish: true })))).rejects.toMatchObject({
+            code: 'AUTH_REQUIRED',
+        });
+        expect(authPage.submits()).toBe(1);
+        authPage.dom.window.close();
+
+        const securityPage = fixture('image', { receipt: 'security-challenge' });
+        await expect(runComposer(securityPage, validateOptions('image', args('image', { publish: true })))).rejects.toMatchObject({
+            code: 'SECURITY_BLOCK',
+        });
+        expect(securityPage.submits()).toBe(1);
+        securityPage.dom.window.close();
+    });
+    it.each(['none', 'navigation-only'])('throws command_result_unknown without retry on %s', async receipt => {
+        const page = fixture('article', { receipt });
+        // Crop generates a "保存成功" toast, which must not confirm the later publication.
+        await expect(runComposer(page, validateOptions('article', args('article', { cover: image, publish: true })))).rejects.toMatchObject({
+            code: 'command_result_unknown',
+        });
+        expect(page.submits()).toBe(1);
+        page.dom.window.close();
+    });
+    it('never retries after transport loss on the final click and throws command_result_unknown without leaking secrets', async () => {
         const page = fixture();
         const evaluate = page.evaluate;
         let attempts = 0;
@@ -384,10 +474,11 @@ describe('Douyin creator production paths', () => {
             }
             return evaluate(code);
         });
-        const result = await runComposer(page, validateOptions('image', args('image', { publish: true })));
+        await expect(runComposer(page, validateOptions('image', args('image', { publish: true })))).rejects.toMatchObject({
+            code: 'command_result_unknown',
+            message: expect.not.stringContaining('DO_NOT_LEAK'),
+        });
         expect(attempts).toBe(1);
-        expect(result[0].status).toBe('uncertain');
-        expect(JSON.stringify(result)).not.toContain('DO_NOT_LEAK');
         page.dom.window.close();
     });
 });

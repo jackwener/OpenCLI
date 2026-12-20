@@ -10711,6 +10711,7 @@
       "title",
       "visibility",
       "submitted",
+      "verification",
       "message"
     ],
     "type": "js",
@@ -10781,6 +10782,7 @@
       "title",
       "visibility",
       "submitted",
+      "verification",
       "message"
     ],
     "type": "js",

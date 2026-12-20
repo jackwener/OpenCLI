@@ -85,14 +85,14 @@ Both default to **private** visibility. `--publish` authorizes one real
 submission; `--save-draft` selects “暂存离开”. They cannot be combined. Articles
 require a cover before either action. Preparation itself uploads files and may
 trigger the site's editor autosave; it is not a local-only dry run. Existing
-nonempty composers are not overwritten. An `uncertain` result must be checked
-manually, never blindly retried.
+nonempty composers are not overwritten. Native editor input requires a visible
+tab (`--window foreground`). A `command_result_unknown` error must be checked
+manually in Creator Center, never blindly retried.
 
 Image-text supports 1–35 JPG/JPEG/PNG/WebP files, a 20-character title and
 1,000-character caption. Article bodies are UTF-8 plain-text files up to
 20,000 characters, with a 30-character title and optional 30-character summary.
-No video conversion is involved. See
-[publishing workflow and verification boundaries](../../developer/douyin-publishing.md).
+No video conversion is involved.
 
 ## Notes
 

@@ -5,7 +5,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { ArgumentError, AuthRequiredError, CliError, CommandExecutionError } from '@jackwener/opencli/errors';
-import { requireObjectEvaluateResult } from './evaluate-result.js';
+import { requireObjectEvaluateResult, unwrapEvaluateResult } from './evaluate-result.js';
 
 export const IMAGE_UPLOAD_URL = 'https://creator.douyin.com/creator-micro/content/upload?default-tab=3';
 export const ARTICLE_URL = 'https://creator.douyin.com/creator-micro/content/post/article?default-tab=3&enter_from=publish_page&media_type=article&type=new';
@@ -133,11 +133,14 @@ export async function waitState(page, kind, predicate, message, attempts = 60) {
 }
 
 async function fill(page, selector, value, kind) {
+    if (selector === BODY && value === '') {
+        return;
+    }
     if (selector === BODY && typeof page.insertText === 'function') {
         // Douyin's image editor appends a zero-width leaf. The generic fillText
         // verifier can mistake it for a mismatch and run a destructive DOM
         // fallback. Use native input once, then our normalized editor readback.
-        const selected = await page.evaluate(`(() => {
+        const selected = unwrapEvaluateResult(await page.evaluate(`(() => {
           const elements = document.querySelectorAll('[contenteditable="true"]');
           if (elements.length !== 1) return false;
           const editor = elements[0];
@@ -147,7 +150,7 @@ async function fill(page, selector, value, kind) {
           const selection = window.getSelection();
           selection.removeAllRanges(); selection.addRange(range);
           return true;
-        })()`);
+        })()`));
         if (selected !== true) throw new CommandExecutionError('抖音正文编辑器不唯一；未提交');
         if (kind === 'image' && value.includes('\n')) {
             if (typeof page.nativeKeyPress !== 'function') {
@@ -222,11 +225,15 @@ export async function clickExact(page, text, once = false) {
     const result = object(await evaluate.call(page, `(() => {
       const matches = [...document.querySelectorAll('button')].filter(e =>
         e.textContent.trim() === ${JSON.stringify(text)} && e.getClientRects().length && !e.disabled);
-      if (matches.length !== 1) return { ok: false };
+      if (matches.length !== 1) return { ok: false, clicked: false };
       matches[0].click();
-      return { ok: true };
+      return { ok: true, clicked: true };
     })()`));
-    if (!result.ok) throw new CommandExecutionError('无法唯一识别抖音操作按钮；未自动重试');
+    if (!result.ok) {
+        const error = new CommandExecutionError('无法唯一识别抖音操作按钮；未自动重试');
+        error.details = { reason: 'pre_click_button_not_unique' };
+        throw error;
+    }
 }
 
 async function setVisibility(page, visibility) {
@@ -258,6 +265,8 @@ export async function runComposer(page, options) {
         throw new CommandExecutionError('需要支持文件上传与文本回读的 Browser Bridge');
     }
     const multilineImage = options.kind === 'image' && options.body.includes('\n');
+    const willInsertText = typeof page.insertText === 'function' && options.body.length > 0;
+    const requiresVisibleTab = multilineImage || willInsertText;
     if (multilineImage && typeof page.nativeKeyPress !== 'function') {
         throw new CommandExecutionError('图文多段正文需要原生 Enter 输入；未上传');
     }
@@ -270,8 +279,8 @@ export async function runComposer(page, options) {
         throw new CommandExecutionError('当前标签有未提交编辑；请先人工处理，或为本次操作使用独立会话');
     }
     await page.goto(options.kind === 'image' ? IMAGE_UPLOAD_URL : ARTICLE_URL);
-    if (multilineImage && await page.evaluate('document.visibilityState') !== 'visible') {
-        throw new CommandExecutionError('图文多段正文需要可见编辑器；请使用 --window foreground。本次未上传或填写');
+    if (requiresVisibleTab && unwrapEvaluateResult(await page.evaluate('document.visibilityState')) !== 'visible') {
+        throw new CommandExecutionError('正文原生输入需要可见编辑器；请使用 --window foreground。本次未上传或填写');
     }
     if (options.kind === 'image') {
         await waitState(page, options.kind, s => s.uploadReady, '等待抖音图片上传入口超时');
@@ -292,29 +301,60 @@ export async function runComposer(page, options) {
     verifyComposer(await readState(page, options.kind), options);
     const base = { kind: options.kind, title: options.title, visibility: options.visibility };
     if (!options.publish && !options.saveDraft) {
-        return [{ ...base, status: 'prepared', submitted: false,
-            message: '已填写并回读，尚未发布或保存草稿；检查编辑器后人工提交，或在新会话显式指定 --publish/--save-draft' }];
+        return [{
+            ...base,
+            status: 'prepared',
+            submitted: false,
+            verification: 'editor_readback',
+            message: '已填写并回读，尚未发布或保存草稿；检查编辑器后人工提交，或在新会话显式指定 --publish/--save-draft',
+        }];
     }
     if (typeof page.evaluateOnce !== 'function') {
         throw new CommandExecutionError('当前浏览器后端缺少 evaluateOnce；已准备预览，但未提交');
     }
-    // One click only. Transport failure after this point is NEVER safely retryable.
+    // Mark preexisting alerts/toasts BEFORE clicking so stale notices are ignored.
+    // Pre-click failures propagate directly because no submit click has occurred.
+    await page.evaluate(`document.querySelectorAll('[role="alert"],[class*="message"],[class*="toast"]')
+      .forEach(e=>e.setAttribute('data-opencli-before-submit','1'))`);
+    const unknownSubmitError = () => new CliError(
+        'command_result_unknown',
+        '已尝试提交但未取得明确回执；请在创作中心人工核验，禁止直接重试',
+        '请先在抖音创作者中心核对作品与草稿状态，不要直接重复提交。',
+    );
+    // One click only. Pre-click non-unique/missing button and auth/security errors
+    // propagate with their true typed errors; transport failure during or after the
+    // click is NEVER safely retryable and throws command_result_unknown.
     try {
-        await page.evaluate(`document.querySelectorAll('[role="alert"],[class*="message"],[class*="toast"]')
-          .forEach(e=>e.setAttribute('data-opencli-before-submit','1'))`);
         await clickExact(page, options.publish ? '发布' : '暂存离开', true);
+    } catch (error) {
+        if (error instanceof AuthRequiredError
+            || (error instanceof CliError && error.code === 'SECURITY_BLOCK')
+            || (error instanceof CommandExecutionError && error.details?.reason === 'pre_click_button_not_unique')) {
+            throw error;
+        }
+        throw unknownSubmitError();
+    }
+    try {
         for (let i = 0; i < 40; i++) {
             await page.wait({ time: 0.5 });
             const state = await readState(page, options.kind);
             checkState(state);
             const receiptMatches = options.publish ? state.publishSuccess : state.draftSuccess;
             if (receiptMatches && (state.management || !state.composer)) {
-                return [{ ...base, status: options.publish ? 'submitted' : 'draft_saved',
-                    submitted: options.publish, verification: 'platform_ui',
-                    message: options.publish ? '平台确认已提交，仍需审核；不代表已公开可见' : '平台确认草稿已保存' }];
+                return [{
+                    ...base,
+                    status: options.publish ? 'submitted' : 'draft_saved',
+                    submitted: options.publish,
+                    verification: 'platform_ui',
+                    message: options.publish ? '平台确认已提交，仍需审核；不代表已公开可见' : '平台确认草稿已保存',
+                }];
             }
         }
-    } catch { /* Never expose platform bodies/credentials, never resubmit. */ }
-    return [{ ...base, status: 'uncertain', submitted: null, retryable: false,
-        message: '已尝试提交但未取得明确回执；请在创作中心人工核验，禁止直接重试' }];
+    } catch (error) {
+        if (error instanceof AuthRequiredError || (error instanceof CliError && error.code === 'SECURITY_BLOCK')) {
+            throw error;
+        }
+        throw unknownSubmitError();
+    }
+    throw unknownSubmitError();
 }
