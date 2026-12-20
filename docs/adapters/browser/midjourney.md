@@ -128,6 +128,8 @@ opencli midjourney action <returned-video-job> cancel
 
 Video resolution and batch size are account-wide website settings. The adapter requires a readable baseline, applies requested temporary values, and restores the original values even when preparation, submission, or job correlation fails.
 
+Site defaults are read from the redesigned settings popover (opened from the composer's Settings icon, with fallbacks for the classic settings drawer). The model version comes from the version menu trigger, and each segmented row (image resolution, personalization, raw, speed, video resolution, batch size) detects its selected option from ARIA/active-class state or the redesigned popover's red text indicator. Rows hidden in the current composer mode (such as video rows in image mode, or image rows in video mode when running `settings`) are reported as `null`. In image mode (`generate` and image-mode `settings`), `model`, `imageResolution`, and `speed` remain required and fail closed if unreadable so routing and cost guards never silently fall back to defaults.
+
 ## History, status, and downloads
 
 ```bash

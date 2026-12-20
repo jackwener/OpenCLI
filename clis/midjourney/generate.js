@@ -128,7 +128,7 @@ cli({
     const account = await getMidjourneyAccount(page);
     assertGenerationEntitlement(account);
     await ensureImageComposer(page);
-    const settings = await readSiteSettings(page);
+    const settings = await readSiteSettings(page, { requireImageSettings: true });
     await toggleSettingsPanel(page).catch(() => {});
     const plan = resolveGenerationPlan({
       prompt,
