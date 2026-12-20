@@ -531,21 +531,20 @@ function clearFrameTarget(targetId) {
   if (key) frameTargets.delete(key);
   frameTargetKeys.delete(targetId);
 }
+async function getIframeTargets(tabId) {
+  const targets = await chrome.debugger.getTargets();
+  return targets.filter((candidate) => candidate.tabId === tabId && (candidate.type === "iframe" || candidate.type === "other")).map((candidate) => ({
+    targetId: String(candidate.id || ""),
+    url: String(candidate.url || ""),
+    name: String(candidate.title || "")
+  })).filter((candidate) => candidate.targetId);
+}
 async function ensureFrameTarget(tabId, frameId, aggressiveRetry = false, targetUrl) {
   registerFrameTargetCleanup();
   await ensureAttached(tabId, aggressiveRetry);
   const key = frameTargetKey(tabId, frameId);
   const existing = frameTargets.get(key);
   if (existing) return existing;
-  await sendDebuggerCommand({ tabId }, "Target.setDiscoverTargets", { discover: true }).catch(() => {
-  });
-  await sendDebuggerCommand({ tabId }, "Target.setAutoAttach", {
-    autoAttach: true,
-    waitForDebuggerOnStart: false,
-    flatten: true,
-    filter: [{ type: "iframe", exclude: false }]
-  }).catch(() => {
-  });
   const targetId = await resolveFrameTargetId(tabId, frameId, targetUrl);
   try {
     await chrome.debugger.attach({ targetId }, "1.3");
@@ -558,15 +557,10 @@ async function ensureFrameTarget(tabId, frameId, aggressiveRetry = false, target
   return targetId;
 }
 async function resolveFrameTargetId(tabId, frameId, targetUrl) {
-  const result = await sendDebuggerCommand({ tabId }, "Target.getTargets").catch(() => null);
-  const targets = result?.targetInfos ?? [];
-  const frameTarget = targets.find((candidate) => {
-    const candidateId = candidate.targetId || candidate.id;
-    return candidate.type === "iframe" && (candidateId === frameId || !!targetUrl && candidate.url === targetUrl);
-  });
-  const targetId = frameTarget?.targetId || frameTarget?.id;
-  if (targetId) return targetId;
-  const candidates = targets.filter((target) => target.type === "iframe").map((target) => `${target.targetId || target.id || "?"} ${target.url || ""}`).join("; ");
+  const targets = await getIframeTargets(tabId);
+  const match = targets.find((candidate) => candidate.targetId === frameId);
+  if (match) return match.targetId;
+  const candidates = targets.map((target) => `${target.targetId} ${target.url}`).join("; ");
   throw new Error(`No iframe target found for frame ${frameId}${targetUrl ? ` (${targetUrl})` : ""}. Candidates: ${candidates || "none"}`);
 }
 async function sendCommandInFrameTarget(tabId, frameId, method, params = {}, aggressiveRetry = false, timeoutMs = CDP_COMMAND_TIMEOUT_MS, targetUrl) {
@@ -2414,7 +2408,7 @@ async function handleExec(cmd, leaseKey) {
     const aggressive = getSurfaceFromKey(leaseKey) === "browser";
     if (cmd.frameIndex != null) {
       const tree = await getFrameTree(tabId);
-      const frames = enumerateCrossOriginFrames(tree);
+      const frames = await withFrameTargets(tabId, tree, enumerateCrossOriginFrames(tree));
       if (cmd.frameIndex < 0 || cmd.frameIndex >= frames.length) {
         return { id: cmd.id, ok: false, error: `Frame index ${cmd.frameIndex} out of range (${frames.length} cross-origin frames available)` };
       }
@@ -2431,10 +2425,37 @@ async function handleFrames(cmd, leaseKey) {
   const tabId = await resolvePageTabId(cmd, leaseKey);
   try {
     const tree = await getFrameTree(tabId);
-    return { id: cmd.id, ok: true, data: enumerateCrossOriginFrames(tree) };
+    const frames = await withFrameTargets(tabId, tree, enumerateCrossOriginFrames(tree));
+    return { id: cmd.id, ok: true, data: frames };
   } catch (err) {
     return errorResult(cmd.id, err);
   }
+}
+const INTERNAL_NON_FRAME_URL_RE = /^(?:devtools|chrome|chrome-extension|chrome-untrusted|edge):/i;
+function collectFrameTreeIds(node, out) {
+  if (!node || typeof node !== "object") return;
+  if (typeof node.frame?.id === "string" && node.frame.id) {
+    out.add(node.frame.id);
+  }
+  if (Array.isArray(node.childFrames)) {
+    for (const child of node.childFrames) {
+      collectFrameTreeIds(child, out);
+    }
+  }
+}
+async function withFrameTargets(tabId, tree, frames) {
+  const oopif = typeof getIframeTargets === "function" ? await getIframeTargets(tabId).catch(() => []) : [];
+  const known = new Set(frames.map((frame) => frame.frameId));
+  collectFrameTreeIds(tree?.frameTree, known);
+  const rootUrl = typeof tree?.frameTree?.frame?.url === "string" ? tree.frameTree.frame.url : "";
+  const merged = [...frames];
+  for (const target of [...oopif].sort((a, b) => a.targetId.localeCompare(b.targetId))) {
+    if (known.has(target.targetId)) continue;
+    if (INTERNAL_NON_FRAME_URL_RE.test(target.url)) continue;
+    if (rootUrl && target.url === rootUrl) continue;
+    merged.push({ index: merged.length, frameId: target.targetId, url: target.url, name: target.name });
+  }
+  return merged;
 }
 function preferOwnedTab(leaseKey, tabId) {
   const session = automationSessions.get(leaseKey);
@@ -3017,13 +3038,38 @@ async function reconcileTargetLeaseRegistry() {
   await persistRuntimeState();
 }
 async function handleBind(cmd, leaseKey) {
-  const existing = automationSessions.get(leaseKey);
-  if (existing?.owned) {
-    await releaseLease(leaseKey);
+  let boundTab;
+  if (cmd.page || cmd.url) {
+    let named = [];
+    if (cmd.page) {
+      try {
+        const resolvedTabId = await resolveTabId$1(cmd.page);
+        const tab = await chrome.tabs.get(resolvedTabId);
+        if (tab && (!cmd.url || isTargetUrl(tab.url, cmd.url))) {
+          named = [tab];
+        }
+      } catch {
+        named = [];
+      }
+    } else {
+      named = (await chrome.tabs.query({})).filter((tab) => isTargetUrl(tab.url, cmd.url));
+    }
+    if (named.length !== 1 || !isDebuggableUrl(named[0].url)) {
+      const error = named.length > 1 ? `${named.length} tabs match ${cmd.url}` : cmd.page && cmd.url ? `The named tab ${cmd.page} is missing, not debuggable, or does not match ${cmd.url}` : "The named tab is missing or not debuggable";
+      return {
+        id: cmd.id,
+        ok: false,
+        errorCode: "bound_tab_not_found",
+        error,
+        errorHint: "Name exactly one debuggable tab by page (targetId) or exact URL."
+      };
+    }
+    boundTab = named[0];
+  } else {
+    const activeTabs = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+    const fallbackTabs = await chrome.tabs.query({ lastFocusedWindow: true });
+    boundTab = activeTabs.find((tab) => isDebuggableUrl(tab.url)) ?? fallbackTabs.find((tab) => isDebuggableUrl(tab.url));
   }
-  const activeTabs = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
-  const fallbackTabs = await chrome.tabs.query({ lastFocusedWindow: true });
-  const boundTab = activeTabs.find((tab) => isDebuggableUrl(tab.url)) ?? fallbackTabs.find((tab) => isDebuggableUrl(tab.url));
   if (!boundTab?.id) {
     return {
       id: cmd.id,
@@ -3032,6 +3078,10 @@ async function handleBind(cmd, leaseKey) {
       error: "No debuggable tab found in the current window",
       errorHint: "Focus the target Chrome tab/window, then retry bind."
     };
+  }
+  const existing = automationSessions.get(leaseKey);
+  if (existing?.owned) {
+    await releaseLease(leaseKey);
   }
   const current = automationSessions.get(leaseKey);
   if (current && !current.owned && current.preferredTabId !== null && current.preferredTabId !== boundTab.id) {

@@ -320,8 +320,10 @@ function pathExistsSync(p: string): boolean {
   try {
     fs.lstatSync(p);
     return true;
-  } catch {
-    return false;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return false;
+    throw err;
   }
 }
 
@@ -893,7 +895,20 @@ function updateLocalPlugin(
   lock: Record<string, LockEntry>,
   lockEntry?: LockEntry,
 ): void {
-  const pluginDir = fs.realpathSync(targetDir);
+  let pluginDir: string;
+  try {
+    pluginDir = fs.realpathSync(targetDir);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code !== 'ENOENT' && code !== 'ENOTDIR') {
+      throw err;
+    }
+    const sourcePath = lockEntry?.source.kind === 'local' ? lockEntry.source.path : targetDir;
+    throw new PluginError(
+      `Local plugin "${name}" source is missing: ${sourcePath}`,
+      `Restore the source directory, or run "opencli plugin uninstall ${name}" and reinstall the plugin.`,
+    );
+  }
 
   const validation = validatePluginStructure(pluginDir);
   if (!validation.valid) {
@@ -1175,8 +1190,8 @@ function isSymlinkSync(p: string): boolean {
  */
 export function updatePlugin(name: string): void {
   const targetDir = managedPluginPath(pluginsDir(), name);
-  if (!fs.existsSync(targetDir)) {
-    throw new Error(`Plugin "${name}" is not installed.`);
+  if (!pathExistsSync(targetDir)) {
+    throw new PluginError(`Plugin "${name}" is not installed.`, 'Run "opencli plugin list" to check installed names.');
   }
 
   const lock = readLockFile();
