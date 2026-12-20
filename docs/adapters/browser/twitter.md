@@ -140,3 +140,5 @@ Omitting `--dry-run` publishes the posts in order. The delay defaults to 3,000 m
 - On another account, X lists mutual follows first on both the Followers and Following tabs, so the first rows of `followers` and `following` often match; the lists diverge after those
 - X serves only the first page of another account's followers (about 70 rows, 20 with `--verified`) and marks the timeline as ended, as on x.com itself, so a higher `--limit` returns no more rows there
 - `list-tweets`, `thread` and `search` emit `author_avatar` (the `_400x400` profile image) and `views` (numeric string, `'0'` when X omits it)
+- `search --type people` reads X's People tab (GraphQL product `People`) and returns account rows — `user_id`, `screen_name`, `name`, `bio`, `followers`, `verified`, `url`, `avatar` — instead of tweets; tweet-only flags (`--product`, `--filter`, `--from`, `--has`, `--exclude`, `--top-by-engagement`) are rejected in that mode
+- `profile` emits `avatar` (400x400) and `user_id` alongside the existing bio / count columns

@@ -16,11 +16,13 @@ export function timelineLimit(value) {
 const CONTINUATION = /^(?:bottom|showmore(?:threads(?:prompt)?)?)$/i;
 
 // Walk timeline containers only. A quoted post or nested card is not a separate feed entry.
-export function timelineEntries(instructions, seen, extract, { skipPinned = false } = {}) {
+export function timelineEntries(instructions, seen, extract, { skipPinned = false, entryKind = 'tweet' } = {}) {
     const tweets = [];
     let nextCursor = null;
+    let nextCursorKind = null;
     let partial = false;
     let otherCursors = false;
+    let bottomTerminated = false;
     if (!Array.isArray(instructions)) return { tweets, nextCursor, malformed: true };
     function visit(entry) {
         const content = entry?.content ?? entry?.item ?? entry;
@@ -32,21 +34,41 @@ export function timelineEntries(instructions, seen, extract, { skipPinned = fals
                 if (typeof value !== 'string' || !value.trim()) partial = true;
                 else {
                     if (nextCursor && nextCursor !== value) otherCursors = true;
-                    if (!nextCursor || /^bottom$/i.test(kind)) nextCursor = value;
+                    if (!nextCursor || /^bottom$/i.test(kind)) {
+                        nextCursor = value;
+                        nextCursorKind = kind;
+                    }
                 }
             } else if (!/^top$/i.test(kind)) otherCursors = true;
             return;
         }
-        if (item?.promotedMetadata) return;
+        if (item?.promotedMetadata || content?.promotedMetadata) return;
         if (Array.isArray(content?.items)) {
             content.items.forEach(visit);
+            return;
+        }
+        const type = item?.itemType ?? item?.__typename;
+        if (entryKind === 'user') {
+            const result = item?.user_results?.result;
+            if (!result || (type && type !== 'TimelineUser')) {
+                partial = true;
+                return;
+            }
+            const restId = result.rest_id ?? result.id_str;
+            const screenName = result.core?.screen_name || result.legacy?.screen_name || '';
+            if (typeof restId !== 'string' || !/^\d+$/.test(restId) ||
+                (result.__typename && result.__typename !== 'User') || !screenName) {
+                partial = true;
+                return;
+            }
+            const row = extract(result, seen);
+            if (row) tweets.push(row);
             return;
         }
         const result = item?.tweet_results?.result;
         if (!result) {
             // Suggestions are legitimate non-post rows. Missing or unreadable
             // post containers do not establish that a feed has ended.
-            const type = item?.itemType ?? item?.__typename;
             if (type !== 'TimelineUser' || item?.tweet_results || /^tweet-/.test(entry?.entryId)) partial = true;
             return;
         }
@@ -61,16 +83,21 @@ export function timelineEntries(instructions, seen, extract, { skipPinned = fals
     }
     for (const instruction of instructions) {
         if (skipPinned && instruction?.type === 'TimelinePinEntry') continue;
+        if (instruction?.type === 'TimelineTerminateTimeline') {
+            if (/^bottom$/i.test(instruction.direction ?? '')) bottomTerminated = true;
+            continue;
+        }
         if (Array.isArray(instruction?.entries)) instruction.entries.forEach(visit);
         else if (Array.isArray(instruction?.moduleItems)) instruction.moduleItems.forEach(visit);
         else if (instruction?.entry) visit(instruction.entry);
-        else if (!['TimelineClearCache', 'TimelineTerminateTimeline'].includes(instruction?.type)) partial = true;
+        else if (instruction?.type !== 'TimelineClearCache') partial = true;
     }
+    if (bottomTerminated && /^bottom$/i.test(nextCursorKind ?? '')) nextCursor = null;
     return { tweets, nextCursor, partial, otherCursors };
 }
 
 export async function paginateTimeline(args, {
-    operation, limit, fetchPage, parse, maxPages = 100, emptyPages = 1, requestedPostId,
+    operation, limit, fetchPage, parse, maxPages = 100, emptyPages = 1, requestedPostId, rank = true,
 }) {
     const seen = new Set();
     const cursors = new Set();
@@ -110,7 +137,8 @@ export async function paginateTimeline(args, {
         cursor = page.nextCursor;
         cursors.add(cursor);
     }
-    const posts = applyTopByEngagement(rows.slice(0, limit), args['top-by-engagement']);
+    const sliced = rows.slice(0, limit);
+    const posts = rank ? applyTopByEngagement(sliced, args['top-by-engagement']) : sliced;
     if (!args.coverage) return posts;
     return { posts, receipt: {
         ...(requestedPostId && { requested_post_id: requestedPostId }),

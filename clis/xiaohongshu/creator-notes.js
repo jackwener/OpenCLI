@@ -122,6 +122,12 @@ function completeNoteList(items, total, limit) {
         likes: item.like_count ?? null,
         collects: item.fav_count ?? null,
         comments: item.comment_count ?? null,
+        shares: item.share_count ?? null,
+        impressions: item.imp_count ?? null,
+        followers_gained: item.increase_fans_count ?? null,
+        avg_watch_sec: item.view_time_avg ?? null,
+        cover_ctr: item.coverClickRate ?? null,
+        cover_url: item.cover_url ?? null,
         url: buildNoteDetailUrl(item.id),
     }));
 }
@@ -329,14 +335,30 @@ export const creatorNotesCommand = cli({
     args: [
         { name: 'limit', type: 'int', default: 20, help: 'Number of notes to return' },
     ],
-    columns: ['rank', 'id', 'title', 'date', 'views', 'likes', 'collects', 'comments', 'url'],
+    columns: ['rank', 'id', 'title', 'date', 'views', 'likes', 'collects', 'comments', 'shares', 'impressions', 'followers_gained', 'avg_watch_sec', 'cover_ctr', 'cover_url', 'url'],
     func: async (page, kwargs) => {
         const limit = kwargs.limit ?? 20;
         const notes = await fetchCreatorNotes(page, limit);
         if (!Array.isArray(notes) || notes.length === 0) {
             throw new EmptyResultError('xiaohongshu creator-notes', 'No notes found. Ensure you are logged into creator.xiaohongshu.com and the account has published notes.');
         }
-        return notes.map((note, i) => ({ rank: i + 1, ...note }));
+        return notes.map((note, i) => ({
+            rank: i + 1,
+            id: note.id ?? '',
+            title: note.title ?? '',
+            date: note.date ?? '',
+            views: note.views ?? null,
+            likes: note.likes ?? null,
+            collects: note.collects ?? null,
+            comments: note.comments ?? null,
+            shares: note.shares ?? null,
+            impressions: note.impressions ?? null,
+            followers_gained: note.followers_gained ?? null,
+            avg_watch_sec: note.avg_watch_sec ?? null,
+            cover_ctr: note.cover_ctr ?? null,
+            cover_url: note.cover_url ?? null,
+            url: note.url ?? '',
+        }));
     },
 });
 export const __test__ = {
