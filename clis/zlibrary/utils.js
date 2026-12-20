@@ -1,33 +1,45 @@
 /**
  * Z-Library adapter utilities.
  *
- * Z-Library rotates mirrors constantly and serves two different result markups
+ * Z-Library rotates mirrors and serves two different result markups
  * (a legacy `div.resItemBox` list and the newer `<z-bookcard>` custom elements).
- * This module keeps the mirror liste and the extraction logic in one place so
- * the `search` and `info` commands work against whichever mirror is alive.
+ * This module keeps the verified mirror allowlist, page-wall detection, and
+ * extraction logic in one place so `search` and `info` behave consistently.
  */
 
 import { ArgumentError } from '@jackwener/opencli/errors';
 
 /**
- * Mirrors are tried in order. Override with a comma-separated list:
- *   OPENCLI_ZLIBRARY_MIRROR=https://z-lib.id,https://z-library.sk
+ * Verified official Z-Library mirrors, tried in order. Override with a
+ * comma-separated list:
+ *   OPENCLI_ZLIBRARY_MIRROR=https://z-library.sk,https://1lib.sk
  * Values may be bare hosts or full http(s) origins (the latter also makes the
  * adapter testable against a local fixture server).
  */
-const DEFAULT_MIRRORS = ['z-lib.id', 'z-library.sk', '1lib.sk', 'z-library.im'];
+export const DEFAULT_MIRRORS = ['z-library.sk', '1lib.sk'];
 const DEFAULT_LIMIT = 10;
 const MAX_LIMIT = 25;
 
-/**
- * Mirrors are shaped like `z-lib.<tld>`, `z-library.<tld>`, `1lib.<tld>`,
- * `booksc.<tld>` or `b-ok.<tld>`, optionally behind one regional subdomain.
- * The anchor plus "exactly one TLD label" is what rejects hostile lookalikes
- * such as `z-lib.id.evil.com` or `z-library.attacker.tld`; the TLD itself is
- * deliberately not enumerated, because Z-Library keeps moving to new ones
- * (`z-lib.ai` and `z-lib.fm` are live today).
- */
-const BRAND_RE = /^(?:[a-z0-9-]+\.)?(?:z-?library|z-?lib|1lib|booksc|b-ok)\.[a-z]{2,24}$/;
+const CHALLENGE_PATH_RE = /\/(?:cdn-cgi\/challenge|challenge|captcha|diamwall)\b/i;
+const CHALLENGE_TITLE_RE = /\b(?:just a moment|attention required|access denied|403 forbidden|513|ddos-?guard|diamwall|security check|captcha|verify you are human)\b/i;
+const CHALLENGE_TEXT_RE = /\b(?:just a moment|checking your browser|ddos-?guard|diamwall|verify you are human|are you a robot|sorry, you have been blocked|enable javascript and cookies to continue|ray id:|cf-ray)\b/i;
+const CHALLENGE_STATUS_RE = /\b(?:403|429|503|513)\b[^\n]{0,80}\b(?:blocked|forbidden|challenge|too many requests|diamwall|service unavailable)\b/i;
+
+const LOGIN_PATH_RE = /^\/(?:login|signin|sign-in|auth|singlelogin)\b/i;
+const LOGIN_HOST_RE = /(?:^|\.)singlelogin\./i;
+const LOGIN_TEXT_RE = /\b(?:please\s+(?:log|sign)\s*in|login\s+required|sign\s+in\s+to\s+continue|daily\s+(?:download\s+)?limit|reached\s+your\s+daily\s+limit)\b/i;
+const LOGIN_FORM_TEXT_RE = /\b(?:sign\s*in|log\s*in|login|authorization|password)\b/i;
+
+function matchesAllowedHost(host, allowed) {
+  if (!allowed) return false;
+  if (host === allowed) return true;
+  // Allow subdomains (e.g. www.z-library.sk, en.z-library.sk) of domain
+  // mirrors, but never of IP literals or single-label hosts like localhost.
+  if (!allowed.includes('.') || /^\d+(?:\.\d+){3}$/.test(allowed) || allowed.includes(':')) {
+    return false;
+  }
+  return host.endsWith(`.${allowed}`);
+}
 
 export function resolveOrigin(mirror) {
   const value = String(mirror || '').trim().replace(/\/+$/, '');
@@ -44,7 +56,7 @@ export function resolveOrigin(mirror) {
   }
 }
 
-export function getMirrors() {
+function getConfiguredMirrors() {
   let raw = '';
   try {
     raw = (typeof process !== 'undefined' && process.env && process.env.OPENCLI_ZLIBRARY_MIRROR) || '';
@@ -62,7 +74,12 @@ export function getMirrors() {
   if (text) {
     throw new ArgumentError('OPENCLI_ZLIBRARY_MIRROR is set but lists no mirrors');
   }
-  return DEFAULT_MIRRORS;
+  return [];
+}
+
+export function getMirrors() {
+  const configured = getConfiguredMirrors();
+  return configured.length ? configured : [...DEFAULT_MIRRORS];
 }
 
 export function hostOf(mirror) {
@@ -86,11 +103,20 @@ export function readMirror(raw) {
   } catch {
     parsed = null;
   }
-  // A book URL pasted into --mirror builds a nonsense search URL; reject it here.
-  if (!parsed || !parsed.hostname || parsed.pathname !== '/' || parsed.search) {
+  // A book URL, query string, or fragment pasted into --mirror builds a
+  // nonsense search URL; reject it here.
+  if (
+    !parsed
+    || !['http:', 'https:'].includes(parsed.protocol)
+    || !parsed.hostname
+    || parsed.pathname !== '/'
+    || parsed.search
+    || parsed.hash
+    || value.includes('#')
+  ) {
     throw new ArgumentError(
       `zlibrary mirror must be a host or origin, got: ${value}`,
-      'Example: z-lib.id or https://z-lib.id',
+      'Example: z-library.sk or https://z-library.sk',
     );
   }
   return value;
@@ -110,28 +136,37 @@ export function readLimit(raw) {
 }
 
 /**
- * A host is a Z-Library host if it is a configured mirror, or if it looks like
- * one AND sits on a TLD Z-Library has used. A bare prefix test would accept
- * hostile hosts such as `z-lib.id.evil.com`.
+ * A host is an accepted Z-Library mirror ONLY if it matches the explicit
+ * allowlist of verified official mirrors (`DEFAULT_MIRRORS`) or a mirror
+ * explicitly provided by the user via `OPENCLI_ZLIBRARY_MIRROR` or `--mirror`.
+ * Wildcard brand matching is deliberately avoided so phishing clones and
+ * lookalike domains are never trusted by default.
  */
-export function isZlibraryHost(hostname) {
+export function isZlibraryHost(hostname, extraMirrors = []) {
   // A trailing dot is DNS-equivalent to the bare name.
   const host = String(hostname || '').toLowerCase().replace(/\.$/, '');
   if (!host) return false;
   let configured = [];
   try {
-    configured = getMirrors();
+    configured = getConfiguredMirrors();
   } catch {
     // A broken OPENCLI_ZLIBRARY_MIRROR must not break read-only URL checks.
     configured = [];
   }
-  if (configured.some(mirror => hostOf(mirror).toLowerCase().replace(/\.$/, '') === host)) return true;
-  return BRAND_RE.test(host);
+  const allowed = [
+    ...DEFAULT_MIRRORS,
+    ...configured,
+    ...(Array.isArray(extraMirrors) ? extraMirrors : []),
+  ];
+  return allowed.some((mirror) => {
+    const allowedHost = hostOf(mirror).toLowerCase().replace(/\.$/, '');
+    return matchesAllowedHost(host, allowedHost);
+  });
 }
 
 /**
- * Z-Library accepts two search URL shapes: `?q=` (canonical, used by the live
- * site) and the `/s/<query>` path (served by some mirrors; 404 on z-lib.id).
+ * Z-Library accepts two search URL shapes: `/s?q=<query>` (canonical) and
+ * `/s/<query>` (served by some mirrors).
  */
 export function buildSearchUrls(query, mirror) {
   const normalized = String(query || '').trim();
@@ -146,7 +181,7 @@ export function buildSearchUrls(query, mirror) {
   return [`${origin}/s?q=${encoded}`, `${origin}/s/${encoded}`];
 }
 
-export function normalizeZlibraryBookUrl(input) {
+export function normalizeZlibraryBookUrl(input, extraMirrors = []) {
   const raw = String(input || '').trim();
   let url;
   try {
@@ -154,31 +189,95 @@ export function normalizeZlibraryBookUrl(input) {
   } catch {
     throw new ArgumentError(
       'Z-Library book URL must be a valid http(s) URL',
-      'Example: https://z-lib.id/book/...',
+      'Example: https://z-library.sk/book/...',
     );
   }
   // Never echo credentials back into the output columns.
   url.username = '';
   url.password = '';
-  if (!['http:', 'https:'].includes(url.protocol) || !isZlibraryHost(url.hostname)) {
+  if (!['http:', 'https:'].includes(url.protocol) || !isZlibraryHost(url.hostname, extraMirrors)) {
     throw new ArgumentError(
       `Unsupported Z-Library URL host: ${url.hostname}`,
-      'Pass a book URL on a Z-Library mirror, for example https://z-lib.id/book/...',
+      'Pass a book URL on an official mirror (z-library.sk, 1lib.sk) or configure OPENCLI_ZLIBRARY_MIRROR',
     );
   }
   return url.toString();
+}
+
+export const PAGE_PROBE_SCRIPT = `
+  JSON.stringify({
+    url: location.href,
+    title: document.title || '',
+    text: ((document.body && (document.body.innerText || document.body.textContent)) || '').replace(/\\s+/g, ' ').trim().slice(0, 1200),
+    hasPasswordInput: Boolean(document.querySelector('input[type="password"]')),
+    hasChallengeWidget: Boolean(document.querySelector('#cf-challenge-running, .cf-browser-verification, #challenge-form, #challenge-running, [data-sitekey], iframe[src*="challenges.cloudflare.com"], iframe[src*="hcaptcha.com"], iframe[src*="recaptcha"]')),
+    nodes: document.querySelectorAll('z-bookcard, div.resItemBox').length
+  })
+`;
+
+export async function probePage(page) {
+  const raw = await page.evaluate(PAGE_PROBE_SCRIPT);
+  if (raw && typeof raw === 'object') return raw;
+  try {
+    const parsed = JSON.parse(raw || '{}');
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+export function classifyPageWall(probe, fallbackUrl = '') {
+  if (!probe || typeof probe !== 'object') return null;
+  const url = String(probe.url || fallbackUrl || '').trim();
+  const title = String(probe.title || '').trim();
+  const text = String(probe.text || '').trim();
+  const combined = `${title}\n${text}`;
+  const preview = (title || text).slice(0, 100);
+
+  let parsed = null;
+  try {
+    if (url) parsed = new URL(url);
+  } catch {
+    parsed = null;
+  }
+
+  const pathname = parsed ? parsed.pathname : '';
+  const hostname = parsed ? parsed.hostname.toLowerCase() : '';
+
+  if (
+    probe.hasChallengeWidget
+    || CHALLENGE_PATH_RE.test(pathname)
+    || CHALLENGE_TITLE_RE.test(title)
+    || CHALLENGE_TEXT_RE.test(combined)
+    || CHALLENGE_STATUS_RE.test(combined)
+  ) {
+    const summary = title || preview || 'WAF or bot challenge';
+    return { kind: 'challenge', url: url || fallbackUrl, summary, preview };
+  }
+
+  if (
+    LOGIN_HOST_RE.test(hostname)
+    || LOGIN_PATH_RE.test(pathname)
+    || (probe.hasPasswordInput && LOGIN_FORM_TEXT_RE.test(combined))
+    || LOGIN_TEXT_RE.test(combined)
+  ) {
+    const domain = hostname || hostOf(fallbackUrl) || DEFAULT_MIRRORS[0];
+    const summary = title || 'Login required';
+    return { kind: 'auth', domain, url: url || fallbackUrl, summary, preview };
+  }
+
+  return null;
 }
 
 /**
  * Extraction script for a search results page.
  *
  * Runs inside the page (string, not a closure) because `page.evaluate` takes a
- * string here. It understands both result markups and returns a JSON array.
- * Only fields the site actually renders are extracted: the result cards carry
- * Year / Language / File but no file size.
+ * string here. It understands both result markups and returns a JSON array of
+ * all candidate rows; host allowlist filtering and `--limit` slicing happen in
+ * `search.js` so off-host ad cards never crowd out valid book results.
  */
-export function buildSearchExtractScript(limit) {
-  const max = Number(limit) > 0 ? Number(limit) : DEFAULT_LIMIT;
+export function buildSearchExtractScript() {
   return `
     JSON.stringify((() => {
       const rows = [];
@@ -238,7 +337,6 @@ export function buildSearchExtractScript(limit) {
           format: pick(row.meta, /File:\\s*([A-Za-z0-9]{2,6})/),
         }))
         .filter((row) => row.title && row.url)
-        .slice(0, ${max})
         .map((row, index) => ({ rank: index + 1, ...row }));
     })())
   `;

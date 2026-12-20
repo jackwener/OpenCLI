@@ -1,6 +1,6 @@
 # Z-Library
 
-**Mode**: 🔐 Browser · **Domain**: `z-lib.id` (mirrors rotate; see below)
+**Mode**: 🔐 Browser · **Domain**: `z-library.sk` (official mirrors; see below)
 
 ## Commands
 
@@ -11,10 +11,10 @@
 
 ## Mirrors
 
-Z-Library moves between domains constantly, so `search` walks a mirror list and
+`search` walks an allowlist of verified official Z-Library mirrors in order and
 stops at the first one that returns results:
 
-`z-lib.id` → `z-library.sk` → `1lib.sk` → `z-library.im`
+`z-library.sk` → `1lib.sk`
 
 Override the list for a single call with `--mirror`, or globally with a
 comma-separated environment variable (bare hosts or full `http(s)` origins):
@@ -24,30 +24,33 @@ comma-separated environment variable (bare hosts or full `http(s)` origins):
 opencli zlibrary search "asimov" --mirror z-library.sk
 
 # Try several, in order
-OPENCLI_ZLIBRARY_MIRROR=https://z-lib.id,https://z-library.sk opencli zlibrary search "asimov"
+OPENCLI_ZLIBRARY_MIRROR=https://z-library.sk,https://1lib.sk opencli zlibrary search "asimov"
 ```
 
-Unreachable mirrors are skipped as soon as the browser reports a connection
-error (refused host, redirect loop, DNS failure), so a dead network reports
-every attempt in a couple of seconds instead of hanging.
+Unreachable mirrors are skipped as soon as the browser reports `chrome-error`
+or a host-level network error (DNS failure, refused connection, TLS error),
+moving straight to the next mirror without retrying alternate URL shapes on the
+same dead host. Browser transport, disconnect, and page-lifetime errors
+propagate immediately rather than being hidden as empty results, and login or
+WAF/challenge walls surface as `AuthRequiredError` / `LoginWallError`.
 
 `--mirror` and the environment variable take a host or an origin, not a book
-URL: a value with a path is rejected instead of building a broken search URL.
-Credentials in a mirror are stripped from request URLs and error hints.
+URL: values with a path, query string, or `#fragment` are rejected instead of
+building a broken search URL. Credentials in a mirror are stripped from request
+URLs and error hints.
 
-`search` only returns links on Z-Library hosts, so a result URL can be passed
-straight to `info`; a card that links elsewhere (an ad, an injected row) is
-dropped and counted in the error hint. The alternate `/s/<query>` shape is
-retried only when the canonical request fails to load, so a search that finds
-nothing costs one request per mirror instead of two.
+`search` only returns links on allowlisted Z-Library hosts and applies `--limit`
+after filtering, so off-host ad links are dropped without crowding out valid book
+results and every returned URL can be passed straight to `info`. The alternate
+`/s/<query>` shape is retried only when the canonical request fails with a
+path-level navigation error, so a search that finds nothing costs one request
+per mirror instead of two.
 
-`info` accepts a book URL on any host shaped like a Z-Library mirror
-(`z-lib.<tld>`, `z-library.<tld>`, `1lib.<tld>`, `booksc.<tld>`, `b-ok.<tld>`,
-optionally behind one regional subdomain) or on a configured mirror. The shape
-check is anchored, so lookalikes such as `z-lib.id.evil.com` or
-`z-library.attacker.tld` are rejected; the TLD itself is not enumerated because
-mirrors keep moving (`z-lib.ai`, `z-lib.fm`). Credentials in a pasted URL are
-stripped from the returned `url`.
+`info` accepts a book URL ONLY on verified official mirrors (`z-library.sk`,
+`1lib.sk`, including their subdomains such as `www.z-library.sk`) or on a mirror
+explicitly configured by the user via `OPENCLI_ZLIBRARY_MIRROR`. Unverified
+lookalike or clone domains are rejected by default. Credentials in a pasted URL
+are stripped from the returned `url`.
 
 ## Usage Examples
 
@@ -56,7 +59,7 @@ stripped from the returned `url`.
 opencli zlibrary search "machine learning" --limit 5
 
 # Get book download formats from a result URL
-opencli zlibrary info "https://z-lib.id/book/..."
+opencli zlibrary info "https://z-library.sk/book/..."
 
 # JSON output
 opencli zlibrary search "9780131103627" -f json
@@ -64,6 +67,6 @@ opencli zlibrary search "9780131103627" -f json
 
 ## Prerequisites
 
-- Chrome running and logged in to the mirror you use if the page requires
-  authentication (`info` needs a session to expose download links).
+- Chrome running and logged in to the official mirror you use if the page
+  requires authentication (`info` needs a session to expose download links).
 - [Browser Bridge extension](/guide/browser-bridge) installed.

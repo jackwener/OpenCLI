@@ -46082,7 +46082,7 @@
     "name": "info",
     "description": "Get book details and available download formats from a Z-Library book page",
     "access": "read",
-    "domain": "z-lib.id",
+    "domain": "z-library.sk",
     "strategy": "cookie",
     "browser": true,
     "args": [
@@ -46091,7 +46091,7 @@
         "type": "str",
         "required": true,
         "positional": true,
-        "help": "Z-Library book page URL (e.g. https://z-lib.id/book/...)"
+        "help": "Z-Library book page URL (e.g. https://z-library.sk/book/...)"
       }
     ],
     "columns": [
@@ -46108,9 +46108,9 @@
   {
     "site": "zlibrary",
     "name": "search",
-    "description": "Search Z-Library for books by title, author, ISBN, or keyword (tries live mirrors in order)",
+    "description": "Search Z-Library for books by title, author, ISBN, or keyword (tries official mirrors in order)",
     "access": "read",
-    "domain": "z-lib.id",
+    "domain": "z-library.sk",
     "strategy": "cookie",
     "browser": true,
     "args": [
