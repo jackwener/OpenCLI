@@ -1,13 +1,14 @@
 import { JSDOM } from 'jsdom';
 import { describe, expect, it, vi } from 'vitest';
-import { AuthRequiredError, CommandExecutionError, EmptyResultError } from '@jackwener/opencli/errors';
+import { ArgumentError, AuthRequiredError, CommandExecutionError, EmptyResultError } from '@jackwener/opencli/errors';
 import { getRegistry } from '@jackwener/opencli/registry';
 import './chatmsg-dom.js';
 
 const command = getRegistry().get('boss/chatmsg-dom');
 const target = { contact: '示例联系人', company: '示例公司', job: '示例岗位', account: '示例账号' };
-const contactRow = company => `<div class="friend-content"><div class="title-box">
+const contactRow = (company, job = '') => `<div class="friend-content"><div class="title-box">
   <span class="name-box"><span class="name-text">示例联系人</span><span>${company}</span></span>
+  ${job ? `<span class="position-name">${job}</span>` : ''}
 </div></div>`;
 const header = (company, job) => `<div class="user-info"><div class="base-info">
   <div class="name-content"><span class="name-text">示例联系人</span></div><span>${company}</span>
@@ -20,11 +21,12 @@ const conversation = `<div class="message-item item-myself" data-mid="test-001">
   <div class="message-content"><span class="text-content">好的</span></div>
 </div>`;
 
-function browserPage(companies = ['另一家公司', '示例公司']) {
+function browserPage(entries = ['另一家公司', '示例公司']) {
+    const normalized = entries.map(entry => (typeof entry === 'string' ? { company: entry, job: '' } : entry));
     const { window } = new JSDOM(`
       <div class="nav-figure">示例账号</div>
       <li class="selected"><span class="label-name">全部</span></li>
-      <div class="user-list-content">${companies.map(contactRow).join('')}</div>
+      <div class="user-list-content">${normalized.map(({ company, job }) => contactRow(company, job)).join('')}</div>
       <div class="chat-conversation"></div>`, {
         url: 'https://www.zhipin.com/web/geek/chat',
         runScripts: 'outside-only',
@@ -32,7 +34,7 @@ function browserPage(companies = ['另一家公司', '示例公司']) {
     const panel = window.document.querySelector('.chat-conversation');
     const click = vi.fn();
     for (const [i, element] of Array.from(window.document.querySelectorAll('.friend-content')).entries()) {
-        element.addEventListener('click', () => click(companies[i], panel));
+        element.addEventListener('click', () => click(normalized[i].company, panel, normalized[i].job));
     }
     return {
         panel, click,
@@ -47,7 +49,7 @@ describe('boss chatmsg-dom', () => {
         const page = browserPage();
         page.click.mockImplementation(company => { page.panel.innerHTML = header(company, target.job) + conversation; });
         const rows = await command.func(page, target);
-        expect(page.click).toHaveBeenCalledExactlyOnceWith(target.company, page.panel);
+        expect(page.click).toHaveBeenCalledExactlyOnceWith(target.company, page.panel, '');
         expect(rows).toMatchObject([
             { message_id: 'test-001', direction: 'outgoing', type: 'text', time: '18:16', status: '已读', text: '示例回复' },
             { message_id: 'test-002', direction: 'incoming', type: 'text', time: '18:22', status: '', text: '好的' },
@@ -68,8 +70,77 @@ describe('boss chatmsg-dom', () => {
 
     it('stops before opening the conversation when the account is different', async () => {
         const page = browserPage();
-        await expect(command.func(page, { ...target, account: '另一个账号' })).rejects.toThrow(AuthRequiredError);
+        const error = await command.func(page, { ...target, account: '另一个账号' }).catch(err => err);
+        expect(error).toBeInstanceOf(AuthRequiredError);
+        expect(error.hint).toContain('opencli boss login');
         expect(page.click).not.toHaveBeenCalled();
+    });
+
+    it('treats whitespace-only --account as unset instead of raising AuthRequiredError', async () => {
+        const page = browserPage();
+        page.click.mockImplementation(company => { page.panel.innerHTML = header(company, target.job) + conversation; });
+        const rows = await command.func(page, { ...target, account: '   ' });
+        expect(rows).toHaveLength(2);
+        expect(rows[0].account).toBe('示例账号');
+    });
+
+    it('matches uniquely by contact and company when --job is omitted', async () => {
+        const page = browserPage();
+        page.click.mockImplementation(company => { page.panel.innerHTML = header(company, target.job) + conversation; });
+        const { job: _omitted, ...withoutJob } = target;
+        const rows = await command.func(page, withoutJob);
+        expect(page.click).toHaveBeenCalledExactlyOnceWith(target.company, page.panel, '');
+        expect(rows).toHaveLength(2);
+        expect(rows[0].job).toBe(target.job);
+    });
+
+    it('throws ArgumentError with a --job hint when --job is omitted and multiple threads match', async () => {
+        const page = browserPage([
+            { company: target.company, job: '前端工程师' },
+            { company: target.company, job: '后端工程师' },
+        ]);
+        const { job: _omitted, ...withoutJob } = target;
+        const error = await command.func(page, withoutJob).catch(err => err);
+        expect(error).toBeInstanceOf(ArgumentError);
+        expect(error.hint).toContain('--job');
+        expect(page.click).not.toHaveBeenCalled();
+    });
+
+    it('reads card-only conversations with visible .message-item nodes that lack data-mid', async () => {
+        const page = browserPage();
+        page.click.mockImplementation(company => {
+            page.panel.innerHTML = header(company, target.job) + `
+              <div class="message-item item-system">
+                <div class="message-content"><div class="resume-card">对方已查看你的附件简历</div></div>
+              </div>`;
+        });
+        const rows = await command.func(page, target);
+        expect(page.evaluate).toHaveBeenCalledTimes(2);
+        expect(rows).toEqual([{
+            account: '示例账号',
+            company: target.company,
+            contact: target.contact,
+            job: target.job,
+            message_id: '',
+            direction: 'system',
+            type: 'system',
+            time: '',
+            text: '对方已查看你的附件简历',
+            status: '',
+        }]);
+    });
+
+    it('does not return stale card-only messages if only the header updates', async () => {
+        const cardOnly = `<div class="message-item item-system">
+            <div class="message-content"><div class="resume-card">旧对话卡片</div></div>
+        </div>`;
+        const page = browserPage();
+        page.panel.innerHTML = header('另一家公司', target.job) + cardOnly;
+        page.click.mockImplementation(company => { page.panel.innerHTML = header(company, target.job) + cardOnly; });
+        const error = await command.func(page, target).catch(err => err);
+        expect(error).toBeInstanceOf(CommandExecutionError);
+        expect(error.hint).toBeTruthy();
+        expect(page.evaluate).toHaveBeenCalledTimes(6);
     });
 
     it('rejects a different job title after opening the matching contact', async () => {

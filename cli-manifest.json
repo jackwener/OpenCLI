@@ -4817,7 +4817,7 @@
   {
     "site": "boss",
     "name": "chatmsg-dom",
-    "description": "Read the currently loaded BOSS job-seeker conversation by contact, company, and job",
+    "description": "Read the currently loaded BOSS job-seeker conversation by contact and company",
     "access": "read",
     "domain": "www.zhipin.com",
     "strategy": "ui",
@@ -4839,8 +4839,8 @@
       {
         "name": "job",
         "type": "str",
-        "required": true,
-        "help": "Exact job title shown in the conversation header"
+        "required": false,
+        "help": "Optional exact job title to disambiguate or verify the conversation header"
       },
       {
         "name": "account",

@@ -48,21 +48,29 @@ describe('boss chatlist rendered job-seeker inbox', () => {
         '/web/user/',
         '/web/passport/zp/verify.html',
         '/web/common/security/blocktip.html',
-    ])('stops with an auth error at %s', async path => {
+    ])('stops with an auth error and actionable login hint at %s', async path => {
         const page = browserPage('', new URL(path, inboxUrl).href);
-        await expect(command.func(page, { side: 'geek', source: 'dom' })).rejects.toThrow(AuthRequiredError);
+        const error = await command.func(page, { side: 'geek', source: 'dom' }).catch(err => err);
+        expect(error).toBeInstanceOf(AuthRequiredError);
+        expect(error.hint).toContain('opencli boss login');
         expect(page.goto).toHaveBeenCalledTimes(1);
         expect(page.evaluate).toHaveBeenCalledTimes(1);
     });
 
-    it('identifies an explicit empty inbox', async () => {
-        const page = browserPage(inboxHeader + '<div class="no-data"><span class="no-setting-text">30天内暂无联系人</span></div>');
+    it.each([
+        '30天内暂无联系人',
+        '近90天暂无联系人',
+        '暂无联系人',
+    ])('identifies an explicit empty inbox copy (%s)', async emptyText => {
+        const page = browserPage(inboxHeader + `<div class="no-data"><span class="no-setting-text">${emptyText}</span></div>`);
         await expect(command.func(page, { side: 'geek', source: 'dom' })).rejects.toThrow(EmptyResultError);
     });
 
     it('does not mistake a pending render for an empty inbox', async () => {
         const page = browserPage(inboxHeader);
-        await expect(command.func(page, { side: 'geek', source: 'dom' })).rejects.toThrow(CommandExecutionError);
+        const error = await command.func(page, { side: 'geek', source: 'dom' }).catch(err => err);
+        expect(error).toBeInstanceOf(CommandExecutionError);
+        expect(error.hint).toContain('https://www.zhipin.com/web/geek/chat');
         expect(page.goto).toHaveBeenCalledTimes(1);
         expect(page.evaluate).toHaveBeenCalledTimes(5);
     });
@@ -70,7 +78,9 @@ describe('boss chatlist rendered job-seeker inbox', () => {
     it.each([{ side: 'boss' }, { side: 'auto' }, { page: 2 }, { 'job-id': '123' }])(
         'rejects unsupported options before navigation (%o)', async options => {
             const page = browserPage('');
-            await expect(command.func(page, { side: 'geek', source: 'dom', ...options })).rejects.toThrow(ArgumentError);
+            const error = await command.func(page, { side: 'geek', source: 'dom', ...options }).catch(err => err);
+            expect(error).toBeInstanceOf(ArgumentError);
+            expect(error.hint).toContain('opencli boss chatlist --side geek --source dom');
             expect(page.goto).not.toHaveBeenCalled();
         },
     );

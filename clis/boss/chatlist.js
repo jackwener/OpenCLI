@@ -76,7 +76,10 @@ cli({
 
         if (kwargs.source === 'dom') {
             if (side !== 'geek' || pageNum !== 1 || String(kwargs['job-id'] ?? '0') !== '0') {
-                throw new ArgumentError('boss chatlist --source dom requires --side geek, --page 1, and no job filter');
+                throw new ArgumentError(
+                    'boss chatlist --source dom requires --side geek, --page 1, and no job filter',
+                    'Run: opencli boss chatlist --side geek --source dom',
+                );
             }
             return buildRenderedGeekRows(page, limit);
         }
@@ -120,6 +123,9 @@ cli({
             return rows;
         }
         assertOk(bossResult);
-        throw new CommandExecutionError('Boss chatlist returned an unexpected response');
+        throw new CommandExecutionError(
+            'Boss chatlist returned an unexpected response',
+            'Retry with --side boss or --side geek (or --side geek --source dom if the chat API is unavailable).',
+        );
     },
 });
