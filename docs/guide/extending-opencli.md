@@ -9,6 +9,21 @@ OpenCLI has four extension paths. Pick the path based on where you want the sour
 | Edit an official adapter locally | Adapter override | `~/.opencli/clis/<site>/` | `opencli <site> <command>` |
 | Publish or install third-party commands | Plugin | Git repo, installed into `~/.opencli/plugins/` | `opencli <plugin> <command>` |
 
+## Limit the built-in catalog
+
+Use `OPENCLI_CONFIG_DIR` to select a trusted project directory such as
+`"$PWD/.opencli"`. The default is `~/.opencli`. In that directory, create
+`config.json` to hide specific built-in sites.
+
+```json
+{ "disabledSites": ["arxiv", "hackernews"] }
+```
+
+Set `"disableBuiltins": true` to keep only local adapters, plugins and core
+commands. `OPENCLI_DISABLE_BUILTINS=1` or `0` overrides that switch.
+`OPENCLI_DISABLED_SITES` adds comma-separated sites. A local command can
+still use a disabled site's name. This controls discovery, not access rights.
+
 ## Personal commands in your own Git repo
 
 Use a local plugin when you want the code to stay in a normal project directory and be managed by Git.

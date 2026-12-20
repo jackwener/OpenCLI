@@ -95,15 +95,31 @@ export async function prepareYoutubeApiPage(page) {
  * Inject via FETCH_BROWSE_FN, then call: fetchBrowse(apiKey, body)
  */
 export const FETCH_BROWSE_FN = `
-async function fetchBrowse(apiKey, body) {
-  const resp = await fetch('/youtubei/v1/browse?key=' + apiKey + '&prettyPrint=false', {
-    method: 'POST',
-    credentials: 'include',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-  });
+async function fetchBrowse(apiKey, body, timeoutMs = 15000) {
+  let resp;
+  try {
+    const options = {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    };
+    if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function' && timeoutMs > 0) {
+      options.signal = AbortSignal.timeout(timeoutMs);
+    }
+    resp = await fetch('/youtubei/v1/browse?key=' + encodeURIComponent(apiKey) + '&prettyPrint=false', options);
+  } catch (error) {
+    if (error?.name === 'AbortError' || error?.name === 'TimeoutError') {
+      return { error: 'InnerTube browse API timed out', errorType: 'timeout' };
+    }
+    return { error: 'InnerTube browse API request failed' };
+  }
   if (!resp.ok) return { error: 'InnerTube browse API returned HTTP ' + resp.status };
-  return resp.json();
+  try {
+    return await resp.json();
+  } catch {
+    return { error: 'InnerTube browse API returned invalid JSON' };
+  }
 }
 `;
 /**
@@ -188,14 +204,18 @@ export function extractSubscriptionChannel(channelRenderer) {
  * Inject via RESOLVE_CHANNEL_HANDLE_FN, then call: resolveChannelHandle(input, apiKey, context)
  */
 export const RESOLVE_CHANNEL_HANDLE_FN = `
-async function resolveChannelHandle(input, apiKey, context) {
+async function resolveChannelHandle(input, apiKey, context, timeoutMs = 15000) {
   if (!input.startsWith('@')) return input;
-  const resp = await fetch('/youtubei/v1/navigation/resolve_url?key=' + apiKey + '&prettyPrint=false', {
+  const options = {
     method: 'POST',
     credentials: 'include',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ context, url: 'https://www.youtube.com/' + input }),
-  });
+    body: JSON.stringify({ context, url: 'https://www.youtube.com/@' + encodeURIComponent(input.slice(1)) }),
+  };
+  if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function' && timeoutMs > 0) {
+    options.signal = AbortSignal.timeout(timeoutMs);
+  }
+  const resp = await fetch('/youtubei/v1/navigation/resolve_url?key=' + encodeURIComponent(apiKey) + '&prettyPrint=false', options);
   if (!resp.ok) return input;
   const data = await resp.json().catch(() => ({}));
   return data.endpoint?.browseEndpoint?.browseId || input;
@@ -233,6 +253,37 @@ export async function readYoutubeSapisid(page) {
     || cookies.find((c) => c.name === 'SAPISID')?.value
     || null
   );
+}
+
+/**
+ * Parse YouTube display counts ("1.2M subscribers", "345 videos", "12.5K",
+ * "1,234", "1.2万位订阅者") into an integer. Returns null when no number can
+ * be read so callers emit `null` instead of a fake 0.
+ *
+ * Pure — safe to inject into page.evaluate() via `parseYoutubeCount.toString()`.
+ */
+export function parseYoutubeCount(text) {
+    if (typeof text === 'number') return Number.isFinite(text) ? Math.round(text) : null;
+    if (typeof text !== 'string') return null;
+    const trimmed = text.trim();
+    if (!trimmed || /\b(?:ago|seconds?|minutes?|hours?|days?|weeks?|months?|years?)\b|前$/i.test(trimmed)) {
+        return null;
+    }
+    const cleaned = trimmed
+        .replace(/(?<=\d),(?=\d{3}(?!\d))/g, '')
+        .replace(/(?<![\d.,])(\d+),(\d{1,2})(?=\s*(?:(?:[Mm][Ii][Ll]|[KkMmBb])(?![A-Za-z\u00C0-\u024F])|[万亿千]))/g, '$1.$2');
+    const match = cleaned.match(/(\d+(?:\.\d+)?)\s*(?:([Mm][Ii][Ll]|[KkMmBb])(?![A-Za-z\u00C0-\u024F])|(万|亿|千))?/);
+    if (!match) return null;
+    const base = Number(match[1]);
+    if (!Number.isFinite(base)) return null;
+    const unit = (match[2] || match[3] || '').toLowerCase();
+    const multiplier = unit === 'k' || unit === 'mil' || unit === '千' ? 1e3
+        : unit === 'm' ? 1e6
+            : unit === 'b' ? 1e9
+                : unit === '万' ? 1e4
+                    : unit === '亿' ? 1e8
+                        : 1;
+    return Math.round(base * multiplier);
 }
 
 /**

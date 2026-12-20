@@ -21,6 +21,38 @@ function fixture(responses) {
   return { dom, fetch, page, run };
 }
 describe('Reddit ranked web search', () => {
+  const card = (id, score = '12', href = '/r/test/comments/' + id + '/post/') => `
+    <div data-testid="sdui-post-unit">
+      <search-telemetry-tracker data-faceplate-tracking-context='{"post":{"id":"t3_${id}","title":"Title"},"subreddit":{"name":"test"},"profile":{"name":"alice"}}'>
+        <a href="${href}">Title</a>
+      </search-telemetry-tracker>
+      <time datetime="2026-11-07T09:46:23Z"></time>
+      <span><faceplate-number number="${score}"></faceplate-number> votes</span>
+      <span><faceplate-number number="0"></faceplate-number> comments</span>
+    </div>`;
+  const refused = { status: 403, body: '<p>blocked by network security</p>' };
+  it('uses the second card layout and keeps completed detail batches on a later denial', async () => {
+    const ids = Array.from({ length: 100 }, (_, i) => i.toString(36));
+    const f = fixture([{ body: ids.map(id => unit(id)).join('') + card('last') },
+      { body: listing(ids.reverse()), type: 'application/json' }, refused]);
+    const rows = await f.run({ limit: 101 });
+    expect(rows[0]).toMatchObject({ id: '0', selftext: 'body' });
+    expect(rows[100]).toMatchObject({ id: 'last', title: 'Title', comments: 0, score: 12, selftext: '' });
+    expect(f.fetch).toHaveBeenCalledTimes(3);
+  });
+  it.each([
+    card('a', ''), card('a', '0x10'), card('a', '2', '/r/other/comments/a/'),
+    card('a', '1', '/r/test/comments/b/'), card('a', '1', '/r/test/comments/a/../b/'),
+  ])('preserves the denial when card counts or identity are unreliable', async html => {
+    const f = fixture([{ body: html }, refused]);
+    await expect(f.run()).rejects.toMatchObject({ code: 'SECURITY_BLOCK' });
+    expect(f.fetch).toHaveBeenCalledTimes(2);
+  });
+  it('gives a rate limit priority over a network block message', async () => {
+    const f = fixture([{ body: card('a') }, { ...refused, status: 429 }]);
+    await expect(f.run()).rejects.toMatchObject({ code: 'RATE_LIMITED' });
+    expect(f.fetch).toHaveBeenCalledTimes(2);
+  });
   it('preserves web order across pagination and unordered hydration, deduplicating trackers and posts', async () => {
     const f = fixture([
       { body: unit('a', unit('a').match(/<search-telemetry[\s\S]*<\/search-telemetry-tracker>/)[0]) + unit('b') + partial('/svc/shreddit/search?cursor=next') },
@@ -35,6 +67,36 @@ describe('Reddit ranked web search', () => {
     expect(Object.fromEntries(first.searchParams)).toMatchObject({ q: 'Note 7 recall China', sort: 'new', t: 'week', restrict_sr: '1', type: 'posts' });
     expect(f.fetch.mock.calls[2][0]).toContain('/by_id/t3_a,t3_b,t3_c.json');
   });
+  it.each([
+    { url: 'https://www.reddit.com/search/?q=other', body: unit('a') },
+    { body: unit('a') + partial('/svc/shreddit/search?cursor=next&sort=new') },
+    { body: unit('a') + partial('/svc/shreddit/search?cursor=next&t=week') },
+  ])('rejects a changed search before reading another page or post details (%#)', async first => {
+    const f = fixture([first, { body: listing(['a']), type: 'application/json' }]);
+    await expect(f.run()).rejects.toThrow(/search/);
+    expect(f.fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects a lost filter or changed cursor on the page that actually arrived', async () => {
+    const first = { body: unit('a') + partial('/svc/shreddit/search?cursor=next') };
+    for (const pages of [
+      [{ ...first, url: 'https://www.reddit.com/search/?q=test' }],
+      [first, { url: 'https://www.reddit.com/svc/shreddit/search?cursor=other', body: unit('b') }],
+    ]) {
+      const pageCount = pages.length;
+      const f = fixture([...pages, { body: listing(['a', 'b']), type: 'application/json' }]);
+      await expect(f.run({ query: 'test', sort: 'new' })).rejects.toMatchObject({ code: 'COMMAND_EXEC' });
+      expect(f.fetch).toHaveBeenCalledTimes(pageCount);
+    }
+  });
+
+  it('does not treat unknown later markup as exhaustion', async () => {
+    const f = fixture([{ body: unit('a') + partial('/svc/shreddit/search?cursor=next') },
+      { body: '<main>Changed layout</main>' }, { body: listing(['a']), type: 'application/json' }]);
+    await expect(f.run()).rejects.toMatchObject({ code: 'COMMAND_EXEC' });
+    expect(f.fetch).toHaveBeenCalledTimes(2);
+  });
+
   it('falls back only for initial unsupported markup', async () => {
     const f = fixture([{ body: '<main>New search layout</main>' }, { body: listing(['a']), type: 'application/json' }]);
     expect((await f.run()).map(r => r.id)).toEqual(['a']);
@@ -54,8 +116,29 @@ describe('Reddit ranked web search', () => {
   ])('never falls back after a blocked web response: %j', async response => {
     const f = fixture([response]); await expect(f.run()).rejects.toThrow(); expect(f.fetch).toHaveBeenCalledTimes(1);
   });
-  it('reports Reddit\'s network-security block on /by_id hydration as SECURITY_BLOCK, not LOGIN_WALL (#2720)', async () => {
-    const f = fixture([{ body: unit('a') }, { status: 403, body: '<body class=theme-beta><p>You\'ve been blocked by network security.</p></body>' }]);
+  it('uses listing details in ranked order when post hydration is security-blocked', async () => {
+    const details = id => unit(id, `
+      <a data-testid="post-title-text" href="/r/test/comments/${id}/post/">Fish &amp; chips ${id}</a>
+      <search-telemetry-tracker data-faceplate-tracking-context='{"post":{"id":"t3_${id}"},"subreddit":{"name":"test"},"profile":{"name":"alice"}}'></search-telemetry-tracker>
+      <faceplate-timeago ts="2026-11-19T00:00:00Z"></faceplate-timeago>
+      <div data-testid="search-counter-row"><faceplate-number number="-2"></faceplate-number> votes
+      <faceplate-number number="0"></faceplate-number> comments</div>`);
+    const f = fixture([
+      { body: details('a') + partial('/svc/shreddit/search?cursor=next') },
+      { body: details('a') + details('b') },
+      { status: 403, body: '<p>You have been blocked by network security.</p>' },
+    ]);
+    const results = await f.run({ limit: 2 });
+    expect(results.map(r => r.id)).toEqual(['a', 'b']);
+    expect(results[0]).toMatchObject({
+      title: 'Fish & chips a', subreddit: 'r/test', author: 'alice', score: -2,
+      comments: 0, url: 'https://www.reddit.com/r/test/comments/a/post/',
+      created_utc: Date.parse('2026-11-19T00:00:00Z') / 1000, selftext: '', gallery_urls: [],
+    });
+    expect(f.fetch).toHaveBeenCalledTimes(3);
+  });
+  it('reports incomplete listing details when hydration is blocked', async () => {
+    const f = fixture([{ body: unit('a') }, { status: 403, body: '<p>blocked by network security</p>' }]);
     await expect(f.run()).rejects.toMatchObject({ code: 'SECURITY_BLOCK', message: expect.stringContaining('/by_id post hydration') });
     expect(f.fetch).toHaveBeenCalledTimes(2);
   });

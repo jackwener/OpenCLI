@@ -144,17 +144,18 @@ export function waitForDomStableJs(maxMs: number, quietMs: number): string {
 
 /**
  * Generate JS to wait until window.__opencli_xhr has ≥1 captured response.
- * Polls every 100ms. Resolves 'captured' on success; rejects after maxMs.
- * Used after installInterceptor() + goto() instead of a fixed sleep.
+ * Return a value on expiry so the host can distinguish it from a transport failure.
+ * Wait after a same-document trigger. Full navigation discards the hook.
  */
 export function waitForCaptureJs(maxMs: number): string {
   return `
-    new Promise((resolve, reject) => {
+    new Promise(resolve => {
       const deadline = Date.now() + ${maxMs};
       const check = () => {
         if ((window.__opencli_xhr || []).length > 0) return resolve('captured');
-        if (Date.now() > deadline) return reject(new Error('No network capture within ${maxMs / 1000}s'));
-        setTimeout(check, 100);
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) return resolve('empty');
+        setTimeout(check, Math.min(100, remaining));
       };
       check();
     })

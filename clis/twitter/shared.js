@@ -100,13 +100,14 @@ export function parseTweetUrl(rawUrl, options = {}) {
  * Declared bindings (available to the embedding IIFE):
  *   - `tweetId`                       : the requested status id (string)
  *   - `__twGetStatusIdFromHref(href)` : extract status id from a link href, or null
- *   - `__twHasLinkToTarget(root)`     : true iff `root` contains any link to tweetId
+ *   - `__twOwned(article, selector)`  : controls on this post, excluding embedded content
+ *   - `__twUsable(el)`                : connected, visible and enabled
  *   - `findTargetArticle()`           : the <article> matching tweetId, or undefined
  */
 export function buildTwitterArticleScopeSource(tweetId) {
     return `
         const tweetId = ${JSON.stringify(tweetId)};
-        const __twTweetPathRe = /^\\/(?:[^/]+|i)\\/status\\/(\\d+)\\/?$/;
+        const __twTweetPathRe = ${TWEET_PATH_PATTERN};
         const __twIsTwitterHost = (hostname) => hostname === 'x.com'
             || hostname === 'twitter.com'
             || hostname.endsWith('.x.com')
@@ -122,10 +123,33 @@ export function buildTwitterArticleScopeSource(tweetId) {
                 return null;
             }
         };
-        const __twHasLinkToTarget = (root) => Array.from(root.querySelectorAll('a[href*="/status/"]'))
-            .some((link) => __twGetStatusIdFromHref(link.href) === tweetId);
-        const findTargetArticle = () => Array.from(document.querySelectorAll('article'))
-            .find(__twHasLinkToTarget);
+        const __twUsable = el => el.isConnected && !el.closest('[hidden],[inert],[aria-hidden="true"],:disabled,[aria-disabled="true"]')
+            && (el.checkVisibility?.({ visibilityProperty: true }) ?? true);
+        // A body link, embedded quote or child article does not identify its container.
+        const __twOwned = (article, selector) => Array.from(article.querySelectorAll(selector))
+            .filter(el => {
+                const embedded = el.closest('[data-testid="tweetText"], [data-testid="card.wrapper"], [data-testid="quoteTweet"], div[role="link"]');
+                return el.closest('article') === article && !article.contains(embedded);
+            });
+        const __twMatchesArticle = (article) => {
+            if (article.parentElement?.closest('article')) return false;
+            const times = __twOwned(article, 'time');
+            if (times.length !== 1) return false;
+            const permalink = times[0].closest('a[href]');
+            const analytics = __twOwned(article, 'a[href*="/analytics"]')
+                .filter(a => /\\/analytics\\/?$/.test(a.pathname))
+                .map(a => __twGetStatusIdFromHref(a.origin + a.pathname.replace(/\\/analytics\\/?$/, '')))
+                .filter(Boolean);
+            if (analytics.some(id => id !== tweetId)) return false;
+            if (permalink) return __twGetStatusIdFromHref(permalink.href) === tweetId;
+            // The focused status can render a plain time. Require independent
+            // per-card evidence, never infer its identity from position or ownership.
+            return __twGetStatusIdFromHref(window.location.href) === tweetId && analytics.includes(tweetId);
+        };
+        const findTargetArticle = () => {
+            const matches = Array.from(document.querySelectorAll('article')).filter(__twMatchesArticle);
+            return matches.length === 1 ? matches[0] : undefined;
+        };
     `;
 }
 
