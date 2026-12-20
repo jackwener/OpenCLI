@@ -1,7 +1,7 @@
 import { JSDOM } from 'jsdom';
 import { describe, expect, it, vi } from 'vitest';
 
-import { fetchCreatorNoteDetailRows, appendAudienceRows, appendTrendRows, parseCreatorNoteDetailDomData, parseCreatorNoteDetailText } from './creator-note-detail.js';
+import { fetchCreatorNoteDetailRows, appendAudienceRows, appendTrendRows, appendBaseRows, parseCreatorNoteDetailDomData, parseCreatorNoteDetailText } from './creator-note-detail.js';
 describe('xiaohongshu creator-note-detail', () => {
     const id = '6954f5e3000000001f0079f9';
     const detail = 'https://creator.xiaohongshu.com/statistics/note-detail';
@@ -248,6 +248,74 @@ describe('xiaohongshu creator-note-detail', () => {
             { section: '趋势数据', metric: '按小时/点赞数', value: '1 points', extra: '03-18 21:00=2' },
             { section: '趋势数据', metric: '按天/观看数', value: '1 points', extra: '2026-03-18=307' },
         ]);
+    });
+    it('appends completion metrics and note info from the signed noteBase payload', () => {
+        const rows = appendBaseRows([
+            { section: '笔记信息', metric: 'note_id', value: 'old', extra: '' },
+        ], {
+            noteBase: {
+                full_view_rate: 8.2,
+                full_view_rate_with_fans: 9.5,
+                exit_view2s_rate: 27.1,
+                exit_view2s_rate_with_fans: 30.2,
+                finish5s_rate: 57.6,
+                play60s_count: 41163,
+                interaction_rate: 3.1,
+                note_info: { id, cover_url: 'https://sns-img.example/cover.jpg', type: 'video' },
+            },
+        });
+        expect(rows).toContainEqual({ section: '基础数据', metric: '完播率', value: '8.2%', extra: '粉丝 9.5%' });
+        expect(rows).toContainEqual({ section: '基础数据', metric: '2秒退出率', value: '27.1%', extra: '粉丝 30.2%' });
+        expect(rows).toContainEqual({ section: '基础数据', metric: '5秒留存率', value: '57.6%', extra: '' });
+        expect(rows).toContainEqual({ section: '基础数据', metric: '播放60秒人数', value: '41163', extra: '' });
+        expect(rows).toContainEqual({ section: '基础数据', metric: '互动率', value: '3.1%', extra: '' });
+        expect(rows).toContainEqual({ section: '笔记信息', metric: 'note_id', value: id, extra: '' });
+        expect(rows).toContainEqual({ section: '笔记信息', metric: 'cover_url', value: 'https://sns-img.example/cover.jpg', extra: '' });
+        expect(rows).toContainEqual({ section: '笔记信息', metric: 'note_type', value: 'video', extra: '' });
+    });
+    it('rejects a signed noteBase response whose note id disagrees with the request', async () => {
+        const page = {
+            goto: vi.fn(), wait: vi.fn(),
+            evaluate: async js => {
+                if (js.includes('function observeCreator')) return 'ready';
+                if (js.includes('__opencliCreatorCapture.records')) {
+                    return { '/api/galaxy/creator/datacenter/note/base': {
+                        ok: true,
+                        body: JSON.stringify({ data: { note_info: { id: 'bbbbbbbbbbbbbbbbbbbbbbbb' } } }),
+                    } };
+                }
+                return { sections: [{ title: '基础数据', metrics: [{ metric: '曝光数', value: '10' }] }] };
+            },
+        };
+        await expect(fetchCreatorNoteDetailRows(page, id)).rejects.toMatchObject({ code: 'COMMAND_EXEC' });
+    });
+    it('rejects a signed noteBase response without a note_info id', async () => {
+        const page = {
+            goto: vi.fn(), wait: vi.fn(),
+            evaluate: async js => {
+                if (js.includes('function observeCreator')) return 'ready';
+                if (js.includes('__opencliCreatorCapture.records')) {
+                    return { '/api/galaxy/creator/datacenter/note/base': {
+                        ok: true,
+                        body: JSON.stringify({ data: { note_info: {} } }),
+                    } };
+                }
+                return { sections: [{ title: '基础数据', metrics: [{ metric: '曝光数', value: '10' }] }] };
+            },
+        };
+        await expect(fetchCreatorNoteDetailRows(page, id)).rejects.toMatchObject({ code: 'COMMAND_EXEC' });
+    });
+    it('includes base hard metrics on the detail page when present', () => {
+        const rows = parseCreatorNoteDetailDomData({
+            title: '测试',
+            infoText: '',
+            sections: [{ title: '基础数据', metrics: [
+                { metric: '完播率', value: '8.2%', extra: '粉丝 9.5%' },
+                { metric: '2秒退出率', value: '27.1%', extra: '粉丝 30.2%' },
+            ] }],
+        }, id);
+        expect(rows).toContainEqual({ section: '基础数据', metric: '完播率', value: '8.2%', extra: '粉丝 9.5%' });
+        expect(rows).toContainEqual({ section: '基础数据', metric: '2秒退出率', value: '27.1%', extra: '粉丝 30.2%' });
     });
 
 });
