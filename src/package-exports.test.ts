@@ -167,6 +167,10 @@ const KNOWN_PAGE_METHODS = new Set([
   'waitForLoadState',
   'waitForResponse',
   'createLocator',
+  'clear',
+  'handleDialog',
+  'finishSession',
+  'locatorInteract',
 ]);
 
 const ALLOWED_BARE_IMPORTS = new Set([
@@ -194,7 +198,7 @@ const FORBIDDEN_PATTERNS = [
   /(?:from|mock|importActual)\s*\(?['"](?:\.\.\/)+pipeline\//,
 ];
 
-const VALID_WAIT_KEYS = new Set(['text', 'selector', 'time', 'timeout']);
+const VALID_WAIT_KEYS = new Set(['text', 'selector', 'state', 'time', 'timeout']);
 const WAIT_CONDITION_KEYS = new Set(['text', 'selector', 'time']);
 
 function findPageWaitViolations(source: string, relPath: string, fileForKind = relPath): string[] {

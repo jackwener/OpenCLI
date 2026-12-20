@@ -420,3 +420,279 @@ describe('CDPPage.evaluateOnce', () => {
     vi.unstubAllEnvs();
   });
 });
+
+describe('CDPPage Wave 2 parity: clickWithQuads, OOPIF param stripping, frames, multi-pattern network, and dialogs', () => {
+  beforeEach(() => {
+    vi.unstubAllEnvs();
+    vi.stubEnv('OPENCLI_CDP_ENDPOINT', 'ws://127.0.0.1:9222/devtools/page/1');
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it('shares clickWithQuads from CDPBasePage on direct CDP pages', async () => {
+    const bridge = new CDPBridge();
+    const send = vi.spyOn(bridge, 'send').mockImplementation(async (method: string, params?: Record<string, unknown>) => {
+      if (method === 'Runtime.evaluate') {
+        const expr = String(params?.expression ?? '');
+        if (expr.includes('document.visibilityState')) return { result: { value: 'visible' } };
+        if (expr.includes('data-opencli-cdp-target')) return { result: { value: { ok: true } } };
+        return { result: { value: { ok: true, matches_n: 1, match_level: 'exact' } } };
+      }
+      if (method === 'DOM.getDocument') return { root: { nodeId: 1 } };
+      if (method === 'DOM.querySelectorAll') return { nodeIds: [55] };
+      if (method === 'DOM.getContentQuads') return { quads: [[10, 20, 50, 20, 50, 40, 10, 40]] };
+      return {};
+    });
+
+    const page = await bridge.connect();
+    send.mockClear();
+
+    await page.clickWithQuads!('#inline-link');
+    expect(send).toHaveBeenCalledWith('DOM.getContentQuads', { nodeId: 55 });
+    expect(send).toHaveBeenCalledWith('Input.dispatchMouseEvent', {
+      type: 'mousePressed',
+      x: 30,
+      y: 30,
+      button: 'left',
+      clickCount: 1,
+    });
+    await bridge.close();
+  });
+
+  it('strips synthetic { frameId, sessionId: "target", targetUrl } routing keys in CDPPage.cdp() without -32602 errors', async () => {
+    const bridge = new CDPBridge();
+    const send = vi.spyOn(bridge, 'send').mockImplementation(async (method: string) => {
+      if (method === 'Page.getFrameTree') {
+        return {
+          frameTree: {
+            frame: { id: 'root', url: 'https://main.example/' },
+            childFrames: [
+              { frame: { id: 'oopif-1', url: 'https://checkout.other.example/pay' } },
+            ],
+          },
+        };
+      }
+      if (method === 'Accessibility.getFullAXTree') {
+        return {
+          nodes: [
+            { nodeId: '1', role: { value: 'RootWebArea' }, childIds: ['2'] },
+            { nodeId: '2', role: { value: 'button' }, name: { value: 'Pay' }, backendDOMNodeId: 88 },
+          ],
+        };
+      }
+      if (method === 'DOM.getBoxModel') {
+        return { model: { content: [100, 100, 140, 100, 140, 120, 100, 120] } };
+      }
+      if (method === 'Runtime.evaluate') {
+        return { result: { value: 'visible' } };
+      }
+      return {};
+    });
+
+    const page = await bridge.connect();
+    send.mockClear();
+
+    await page.snapshot({ source: 'ax' });
+    await page.cdp!('DOM.getBoxModel', {
+      backendNodeId: 88,
+      frameId: 'oopif-1',
+      sessionId: 'target',
+      targetUrl: 'https://checkout.other.example/pay',
+    });
+
+    for (const [, params] of send.mock.calls) {
+      expect(params).not.toHaveProperty('sessionId');
+      expect(params).not.toHaveProperty('targetUrl');
+    }
+    expect(send).toHaveBeenCalledWith('DOM.getBoxModel', { backendNodeId: 88 });
+    await bridge.close();
+  });
+
+  it('implements frames(), evaluateInFrame(fnOrJs, frameIndex, ...args), and locatorClick on CDPPage', async () => {
+    const bridge = new CDPBridge();
+    const send = vi.spyOn(bridge, 'send').mockImplementation(async (method: string, params?: Record<string, unknown>) => {
+      if (method === 'Page.getFrameTree') {
+        return {
+          frameTree: {
+            frame: { id: 'root', url: 'https://app.example/' },
+            childFrames: [
+              { frame: { id: 'same-1', url: 'https://app.example/inner' } },
+              { frame: { id: 'cross-0', url: 'https://embed.other.example/widget', name: 'widget-frame' } },
+            ],
+          },
+        };
+      }
+      if (method === 'Target.getTargets') {
+        return {
+          targetInfos: [
+            { targetId: 'cross-0', type: 'iframe', url: 'https://embed.other.example/widget' },
+          ],
+        };
+      }
+      if (method === 'Target.attachToTarget') {
+        return { sessionId: 'flat-session-1' };
+      }
+      if (method === 'Runtime.evaluate') {
+        const expr = String(params?.expression ?? '');
+        if (expr.includes('document.visibilityState')) return { result: { value: 'visible' } };
+        if (expr.includes('WAIT_STATE')) {
+          return {
+            result: {
+              value: {
+                ok: true,
+                state: 'visible',
+                matches_n: 1,
+                match_level: 'exact',
+                rect: { x: 60, y: 80, left: 30, top: 65, w: 60, h: 30 },
+                tag: 'button',
+                visible: true,
+              },
+            },
+          };
+        }
+        if (expr.includes('forClick') || expr.includes('FOR_CLICK')) {
+          return {
+            result: {
+              value: { x: 60, y: 80, w: 60, h: 30, visible: true, hit: 'target' },
+            },
+          };
+        }
+        return { result: { value: `eval:${expr}` } };
+      }
+      return {};
+    });
+
+    const page = await bridge.connect();
+    send.mockClear();
+
+    const frames = await page.frames!();
+    expect(frames).toEqual([
+      { index: 0, frameId: 'cross-0', url: 'https://embed.other.example/widget', name: 'widget-frame' },
+    ]);
+
+    const frameVal = await page.evaluateInFrame!((a: number, b: number) => a + b, 0, 10, 32);
+    expect(String(frameVal)).toContain('(...[10,32])');
+    expect(send).toHaveBeenCalledWith('Runtime.evaluate', expect.anything(), expect.any(Number), 'flat-session-1');
+
+    await expect(page.evaluateInFrame!('1 + 1', 5)).rejects.toMatchObject({ code: 'frame_out_of_range' });
+
+    const clickRes = await page.locatorClick!({ role: 'button', name: 'Submit' });
+    expect(clickRes).toEqual({ matches_n: 1, match_level: 'exact', click_method: 'cdp' });
+    await bridge.close();
+  });
+
+  it('supports pipe-separated multi-pattern a|b network capture and records responseHeaders', async () => {
+    const bridge = new CDPBridge();
+    vi.spyOn(bridge, 'send').mockResolvedValue({ body: '{"ok":true}', base64Encoded: false });
+
+    const page = await bridge.connect();
+    await page.startNetworkCapture!('/api/users | /graphql');
+
+    const fire = (method: string, params: unknown) =>
+      MockWebSocket.lastInstance?.emit('message', Buffer.from(JSON.stringify({ method, params })));
+
+    fire('Network.requestWillBeSent', {
+      requestId: 'r-users',
+      request: { method: 'GET', url: 'https://app.example/api/users?page=1' },
+    });
+    fire('Network.requestWillBeSent', {
+      requestId: 'r-ignored',
+      request: { method: 'GET', url: 'https://app.example/static/logo.png' },
+    });
+    fire('Network.requestWillBeSent', {
+      requestId: 'r-gql',
+      request: { method: 'POST', url: 'https://app.example/graphql', hasPostData: true, postData: '{}' },
+    });
+
+    fire('Network.responseReceived', {
+      requestId: 'r-users',
+      response: { status: 200, mimeType: 'application/json', headers: { 'X-Request-Id': 'req-123' } },
+    });
+    fire('Network.loadingFinished', { requestId: 'r-users' });
+
+    fire('Network.responseReceived', {
+      requestId: 'r-gql',
+      response: { status: 200, mimeType: 'application/json', headers: { 'X-Trace': 'tr-999' } },
+    });
+    fire('Network.loadingFinished', { requestId: 'r-gql' });
+
+    const captured = await page.readNetworkCapture!() as Array<Record<string, unknown>>;
+    expect(captured).toHaveLength(2);
+    expect(captured[0]).toMatchObject({
+      requestId: 'r-users',
+      responseHeaders: { 'X-Request-Id': 'req-123' },
+    });
+    expect(captured[1]).toMatchObject({
+      requestId: 'r-gql',
+      responseHeaders: { 'X-Trace': 'tr-999' },
+    });
+    await bridge.close();
+  });
+
+  it('aborts wedged evaluations immediately on Page.javascriptDialogOpening without leaking defaultPrompt and resolves via handleDialog', async () => {
+    const bridge = new CDPBridge();
+    const send = vi.spyOn(bridge, 'send').mockImplementation((method: string) => {
+      if (method === 'Runtime.evaluate') {
+        // Simulate wedged evaluation blocked by native modal alert/prompt
+        return new Promise(() => {});
+      }
+      return Promise.resolve({});
+    });
+
+    const page = await bridge.connect();
+    send.mockClear();
+
+    const wedgedEval = page.evaluate('alert("blocking")');
+    queueMicrotask(() => {
+      MockWebSocket.lastInstance?.emit('message', Buffer.from(JSON.stringify({
+        method: 'Page.javascriptDialogOpening',
+        params: {
+          type: 'prompt',
+          message: 'Enter OTP',
+          url: 'https://app.example/verify',
+          defaultPrompt: 'SECRET_DEFAULT_MUST_NOT_LEAK',
+        },
+      })));
+    });
+
+    // Must abort immediately instead of hanging 30s
+    await expect(wedgedEval).rejects.toMatchObject({
+      code: 'command_result_unknown',
+    });
+
+    // Subsequent evaluate while dialog is open fails fast with javascript_dialog_open without dispatching
+    send.mockClear();
+    await expect(page.evaluate('document.title')).rejects.toMatchObject({
+      code: 'javascript_dialog_open',
+    });
+    expect(send).not.toHaveBeenCalled();
+
+    // Status exposes type/message/url without defaultPrompt (#2725)
+    const status = await page.handleDialog!('status');
+    expect(status.open).toBe(true);
+    expect(status.dialog).toMatchObject({
+      type: 'prompt',
+      message: 'Enter OTP',
+      url: 'https://app.example/verify',
+    });
+    expect(status.dialog).not.toHaveProperty('defaultPrompt');
+
+    // Accept prompt via handleDialog
+    const handled = await page.handleDialog!('accept', '123456');
+    expect(handled).toMatchObject({
+      open: false,
+      handled: 'accept',
+    });
+    expect(send).toHaveBeenCalledWith('Page.handleJavaScriptDialog', {
+      accept: true,
+      promptText: '123456',
+    });
+
+    // Evaluation resumes immediately after dialog handling
+    send.mockResolvedValueOnce({ result: { value: 'Unlocked' } });
+    await expect(page.evaluate('document.title')).resolves.toBe('Unlocked');
+    await bridge.close();
+  });
+});

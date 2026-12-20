@@ -1063,3 +1063,229 @@ describe('DOM input receipts', () => {
     expect(page.scripts).toHaveLength(1);
   });
 });
+
+describe('BasePage.wait validation & state passthrough', () => {
+  it('rejects string, invalid primitives, negative durations, and conditionless objects with ArgumentError', async () => {
+    const page = new ActionPage();
+
+    await expect(page.wait('networkidle' as unknown as number)).rejects.toMatchObject({
+      name: 'ArgumentError',
+      code: 'ARGUMENT',
+    });
+    await expect(page.wait(null as unknown as number)).rejects.toMatchObject({ code: 'ARGUMENT' });
+    await expect(page.wait(-1)).rejects.toMatchObject({ code: 'ARGUMENT' });
+    await expect(page.wait({})).rejects.toMatchObject({ code: 'ARGUMENT' });
+    await expect(page.wait({ timeout: 20 })).rejects.toMatchObject({ code: 'ARGUMENT' });
+    await expect(page.wait({ selector: '.ready', timeout: -5 })).rejects.toMatchObject({ code: 'ARGUMENT' });
+    expect(page.scripts).toHaveLength(0);
+  });
+
+  it('passes WaitOptions.state into waitForSelectorJs', async () => {
+    const page = new ActionPage();
+    page.results = ['found'];
+
+    await page.wait({ selector: '.modal', state: 'hidden', timeout: 5 });
+
+    expect(page.scripts).toHaveLength(1);
+    expect(page.scripts[0]).toContain('const STATE = "hidden"');
+  });
+});
+
+describe('Cross-process --source ax refs (__opencli_ax_refs) & snapshot options', () => {
+  it('persists AX refs into window.__opencli_ax_refs and recovers them in a fresh BasePage instance across click and fill', async () => {
+    // Shared simulated in-page window storage across two separate CLI processes (page1 -> page2)
+    const sharedWindow: Record<string, unknown> = {};
+    const liveInput = { value: '', isConnected: true };
+
+    const makeCdpMock = (nativeClickSpy: (x: number, y: number) => Promise<void>) => {
+      const p = new ActionPage();
+      p.nativeClick = nativeClickSpy;
+      p.nativeType = vi.fn(async (txt: string) => {
+        liveInput.value = txt;
+      });
+      p.cdp = vi.fn(async (method: string, params?: Record<string, unknown>) => {
+        if (method === 'Accessibility.getFullAXTree') {
+          return {
+            nodes: [
+              { nodeId: '1', role: { value: 'RootWebArea' }, name: { value: 'App' }, childIds: ['2', '3'] },
+              { nodeId: '2', role: { value: 'button' }, name: { value: 'Publish' }, backendDOMNodeId: 11 },
+              { nodeId: '3', role: { value: 'textbox' }, name: { value: 'Title' }, backendDOMNodeId: 22 },
+            ],
+          };
+        }
+        if (method === 'Page.getFrameTree') {
+          return { frameTree: { frame: { id: 'root', url: 'https://app.example/' } } };
+        }
+        if (method === 'Runtime.evaluate') {
+          const expr = String(params?.expression ?? '');
+          const fn = new Function('window', `return (${expr});`);
+          return { result: { value: fn(sharedWindow) } };
+        }
+        if (method === 'DOM.getBoxModel' && params?.backendNodeId === 11) {
+          return { model: { content: [10, 20, 90, 20, 90, 60, 10, 60] } };
+        }
+        if (method === 'DOM.resolveNode' && params?.backendNodeId === 22) {
+          return { object: { objectId: 'obj-22' } };
+        }
+        if (method === 'Runtime.callFunctionOn' && params?.objectId === 'obj-22') {
+          sharedWindow.__resolved = liveInput;
+          return { result: { value: true } };
+        }
+        return {};
+      });
+      return p;
+    };
+
+    // Process 1: take AX snapshot via ariaSnapshot()
+    const clickSpy1 = vi.fn().mockResolvedValue(undefined);
+    const page1 = makeCdpMock(clickSpy1);
+    const axText = await page1.ariaSnapshot({ interactiveOnly: true, maxDepth: 10 });
+    expect(axText).toContain('[1]button "Publish"');
+    expect(axText).toContain('[2]textbox "Title"');
+    expect(sharedWindow.__opencli_ax_refs).toMatchObject({
+      '1': { ref: '1', backendNodeId: 11, role: 'button', name: 'Publish' },
+      '2': { ref: '2', backendNodeId: 22, role: 'textbox', name: 'Title' },
+    });
+
+    // Process 2: fresh BasePage instance with empty in-memory `_axRefs`
+    const clickSpy2 = vi.fn().mockResolvedValue(undefined);
+    const page2 = makeCdpMock(clickSpy2);
+
+    // 1) Cross-process click on `e1`
+    page2.results = [{ ok: false, code: 'not_found', message: 'not in dom', hint: '' }];
+    await expect(page2.click('e1')).resolves.toEqual({
+      matches_n: 1,
+      match_level: 'exact',
+      click_method: 'ax',
+    });
+    expect(clickSpy2).toHaveBeenCalledWith(50, 40);
+
+    // 2) Cross-process fillText on `[ref=e2]` (non-click verb!)
+    page2.results = [
+      // prepareNativeTypeResolvedJs
+      { ok: true, mode: 'input' },
+      // verifyFilledResolvedJs
+      { ok: true, actual: 'Cross-Process Title', expected: 'Cross-Process Title', length: 19, mode: 'input' },
+    ];
+    const filled = await page2.fillText('[ref=e2]', 'Cross-Process Title');
+    expect(filled).toMatchObject({
+      filled: true,
+      verified: true,
+      actual: 'Cross-Process Title',
+      matches_n: 1,
+      match_level: 'exact',
+    });
+    expect(liveInput.value).toBe('Cross-Process Title');
+  });
+
+  it('forwards target, maxDepth, maxChars, interactiveOnly through BasePage.snapshot and surfaces TargetError on missing target', async () => {
+    const page = new ActionPage();
+    page.results = [{ text: 'scoped', truncated: true, totalChars: 500 }, '[]'];
+
+    const res = await page.snapshot({
+      target: '#main',
+      maxDepth: 5,
+      maxChars: 120,
+      interactiveOnly: true,
+    });
+    expect(res).toEqual({ text: 'scoped', truncated: true, totalChars: 500 });
+    expect(page.scripts[0]).toContain('const TARGET_SCOPE = "#main"');
+    expect(page.scripts[0]).toContain('const MAX_DEPTH = 5');
+    expect(page.scripts[0]).toContain('const MAX_CHARS = 120');
+    expect(page.scripts[0]).toContain('const INTERACTIVE_ONLY = true');
+    expect(page.scripts[1]).toContain('delete window.__opencli_ax_refs');
+
+    // Missing target in DOM snapshot must surface TargetError rather than silently dumping _basicSnapshot
+    const failPage = new ActionPage();
+    vi.spyOn(failPage, 'evaluate').mockRejectedValueOnce(
+      new Error('Evaluate error: Error: selector_not_found: Target "#missing" not found'),
+    );
+    await expect(failPage.snapshot({ target: '#missing' })).rejects.toMatchObject({
+      name: 'TargetError',
+      code: 'selector_not_found',
+    });
+  });
+});
+
+describe('Playwright-canonical BasePage methods, keyboard/mouse, and waitFor* (ms)', () => {
+  it('supports title(), content(), url() vs live getCurrentUrl(), 1-arg and 2-arg press(), keyboard, and mouse', async () => {
+    const page = new ActionPage();
+    page.cdp = vi.fn().mockResolvedValue({});
+    page.nativeType = vi.fn().mockResolvedValue(undefined);
+    page.nativeKeyPress = vi.fn().mockResolvedValue(undefined);
+
+    page.results = ['My Title', '<!DOCTYPE html><html><body>Hi</body></html>', 'https://example.com/step1', 'https://example.com/step2'];
+    expect(page.url()).toBe('');
+    await expect(page.title()).resolves.toBe('My Title');
+    await expect(page.content()).resolves.toBe('<!DOCTYPE html><html><body>Hi</body></html>');
+    await expect(page.getCurrentUrl()).resolves.toBe('https://example.com/step1');
+    expect(page.url()).toBe('https://example.com/step1');
+    await expect(page.getCurrentUrl()).resolves.toBe('https://example.com/step2');
+    expect(page.url()).toBe('https://example.com/step2');
+
+    // 1-arg page.press('Enter') routes to keyboard.press
+    await page.press('Enter');
+    expect(page.nativeKeyPress).toHaveBeenCalledWith('Enter', []);
+
+    // keyboard.type with delay & keyboard.insertText
+    await page.keyboard.type('ab', { delay: 1 });
+    expect(page.nativeKeyPress).toHaveBeenCalledWith('a', []);
+    expect(page.nativeKeyPress).toHaveBeenCalledWith('b', []);
+
+    await page.keyboard.insertText('你好');
+    expect(page.nativeType).toHaveBeenCalledWith('你好');
+
+    // mouse.click, mouse.dblclick, mouse.move, mouse.wheel
+    await page.mouse.click(12, 34, { button: 'right' });
+    expect(page.cdp).toHaveBeenCalledWith('Input.dispatchMouseEvent', expect.objectContaining({
+      type: 'mousePressed',
+      x: 12,
+      y: 34,
+      button: 'right',
+      clickCount: 1,
+    }));
+    await page.mouse.wheel(0, 240);
+    expect(page.cdp).toHaveBeenCalledWith('Input.dispatchMouseEvent', {
+      type: 'mouseWheel',
+      x: 0,
+      y: 0,
+      deltaX: 0,
+      deltaY: 240,
+    });
+  });
+
+  it('supports waitForURL (exact, glob, RegExp, predicate, timeout), waitForFunction, waitForLoadState, and waitForTimeout', async () => {
+    const page = new ActionPage();
+    page.results = [
+      'https://example.com/login',
+      'https://example.com/app/dashboard?tab=1',
+    ];
+    await page.waitForURL('**/dashboard*', { timeout: 500 });
+    expect(page.url()).toBe('https://example.com/app/dashboard?tab=1');
+
+    page.results = ['https://example.com/settings'];
+    await page.waitForURL((u) => u.pathname === '/settings', { timeout: 200 });
+
+    page.results = ['https://example.com/stuck', 'https://example.com/stuck', 'https://example.com/stuck'];
+    await expect(page.waitForURL(/\/never$/, { timeout: 40 })).rejects.toMatchObject({
+      code: 'TIMEOUT',
+    });
+
+    // waitForFunction with argument & 2-arg options overload
+    page.results = [{ ok: true, value: 'ready-val' }];
+    await expect(page.waitForFunction((prefix: string) => `${prefix}-ok`, 'init', { timeout: 300 })).resolves.toBe('ready-val');
+    expect(page.scripts.at(-1)).toContain('"init"');
+
+    page.results = [{ ok: true, value: true }];
+    await expect(page.waitForFunction(() => true, { timeout: 200 })).resolves.toBe(true);
+
+    // waitForLoadState
+    page.results = [{ ok: true }];
+    await expect(page.waitForLoadState('networkidle', { timeout: 500 })).resolves.toBeUndefined();
+    await expect(page.waitForLoadState('invalid' as 'load')).rejects.toMatchObject({ code: 'ARGUMENT' });
+
+    // waitForTimeout
+    await expect(page.waitForTimeout(5)).resolves.toBeUndefined();
+    await expect(page.waitForTimeout(-1)).rejects.toMatchObject({ code: 'ARGUMENT' });
+  });
+});

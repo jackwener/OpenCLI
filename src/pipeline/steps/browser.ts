@@ -1,13 +1,26 @@
 /**
- * Pipeline step: navigate, click, type, wait, press, snapshot.
+ * Pipeline step: navigate, click, type, fill, wait, press, snapshot, evaluate.
  * Browser interaction primitives.
  */
 
+import { normalizeRefId, parseTargetInput } from '../../browser/target-syntax.js';
 import { evaluateOnce } from '../../browser/utils.js';
 import type { IPage } from '../../types.js';
+import { isRecord } from '../../utils.js';
 import { render } from '../template.js';
 
-import { isRecord } from '../../utils.js';
+export function normalizePipelineTarget(raw: unknown): string {
+  const str = String(raw ?? '').trim();
+  const norm = normalizeRefId(str);
+  if (norm) {
+    return norm.source === 'ax' ? `ax${norm.ref}` : norm.ref;
+  }
+  const parsed = parseTargetInput(str);
+  if (parsed.kind === 'locator') {
+    return str;
+  }
+  return str.replace(/^@/, '');
+}
 
 export async function stepNavigate(page: IPage | null, params: unknown, data: unknown, args: Record<string, unknown>): Promise<unknown> {
   if (isRecord(params) && 'url' in params) {
@@ -21,13 +34,13 @@ export async function stepNavigate(page: IPage | null, params: unknown, data: un
 }
 
 export async function stepClick(page: IPage | null, params: unknown, data: unknown, args: Record<string, unknown>): Promise<unknown> {
-  await page!.click(String(render(params, { args, data })).replace(/^@/, ''));
+  await page!.click(normalizePipelineTarget(render(params, { args, data })));
   return data;
 }
 
 export async function stepType(page: IPage | null, params: unknown, data: unknown, args: Record<string, unknown>): Promise<unknown> {
   if (isRecord(params)) {
-    const ref = String(render(params.ref ?? '', { args, data })).replace(/^@/, '');
+    const ref = normalizePipelineTarget(render(params.ref ?? '', { args, data }));
     const text = String(render(params.text ?? '', { args, data }));
     await page!.typeText(ref, text);
     if (params.submit) await page!.pressKey('Enter');
@@ -37,7 +50,7 @@ export async function stepType(page: IPage | null, params: unknown, data: unknow
 
 export async function stepFill(page: IPage | null, params: unknown, data: unknown, args: Record<string, unknown>): Promise<unknown> {
   if (isRecord(params)) {
-    const ref = String(render(params.ref ?? '', { args, data })).replace(/^@/, '');
+    const ref = normalizePipelineTarget(render(params.ref ?? '', { args, data }));
     const text = String(render(params.text ?? '', { args, data }));
     await page!.fillText(ref, text);
     if (params.submit) await page!.pressKey('Enter');
@@ -48,7 +61,15 @@ export async function stepFill(page: IPage | null, params: unknown, data: unknow
 export async function stepWait(page: IPage | null, params: unknown, data: unknown, args: Record<string, unknown>): Promise<unknown> {
   if (typeof params === 'number') await page!.wait(params);
   else if (isRecord(params)) {
-    if ('text' in params) {
+    if ('selector' in params && params.selector !== undefined) {
+      await page!.wait({
+        selector: normalizePipelineTarget(render(params.selector, { args, data })),
+        timeout: typeof params.timeout === 'number' ? params.timeout : undefined,
+        ...(typeof params.state === 'string'
+          ? { state: params.state as 'visible' | 'hidden' | 'attached' | 'detached' }
+          : {}),
+      });
+    } else if ('text' in params) {
       await page!.wait({
         text: String(render(params.text, { args, data })),
         timeout: typeof params.timeout === 'number' ? params.timeout : undefined,
