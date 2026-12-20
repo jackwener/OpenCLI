@@ -4,6 +4,7 @@
  * Simplified for the daemon-based architecture.
  */
 
+import { release } from 'node:os';
 import { DEFAULT_DAEMON_PORT } from './constants.js';
 import { MIN_JOURNAL_EXTENSION_VERSION, sendCommand, setDaemonCommandTimeoutSeconds, supportsCommandJournal } from './browser/daemon-client.js';
 import { getDaemonHealth } from './browser/daemon-transport.js';
@@ -59,6 +60,8 @@ export type ConnectivityResult = {
 
 
 export type DoctorReport = {
+  /** True when the diagnostics found no issues, including update and configuration warnings. */
+  ok: boolean;
   cliVersion?: string;
   daemonRunning: boolean;
   daemonFlaky?: boolean;
@@ -99,6 +102,12 @@ export async function checkConnectivity(opts?: { timeout?: number }): Promise<Co
   }
 }
 
+function isWslEnvironment(): boolean {
+  return process.platform === 'linux' && Boolean(
+    process.env.WSL_DISTRO_NAME?.trim() || process.env.WSL_INTEROP?.trim() || /microsoft/i.test(release()),
+  );
+}
+
 export async function runBrowserDoctor(opts: DoctorOptions = {}): Promise<DoctorReport> {
   // Live connectivity is the core of doctor. The command transport doubles as
   // daemon auto-start and validates end-to-end Browser Bridge health.
@@ -111,7 +120,7 @@ export async function runBrowserDoctor(opts: DoctorOptions = {}): Promise<Doctor
   const daemonRunning = health.state !== 'stopped';
   const extensionConnected = health.state === 'ready';
   const daemonFlaky = connectivity.ok && !daemonRunning;
-  const extensionFlaky = connectivity.ok && daemonRunning && !extensionConnected;
+  const extensionFlaky = connectivity.ok && health.state === 'no-extension';
   const daemonStale = isDaemonStale(health.status, opts.cliVersion);
   const profiles = health.status?.profiles;
   const extensionVersion = health.status?.extensionVersion;
@@ -156,6 +165,12 @@ export async function runBrowserDoctor(opts: DoctorOptions = {}): Promise<Doctor
         '  3. Click "Load unpacked" → select the extension folder',
       );
     }
+  }
+  if (health.state === 'no-extension' && isWslEnvironment()) {
+    issues.push(
+      'WSL detected. If Chrome runs on Windows, check the networking mode with wslinfo --networking-mode. '
+      + 'Compare opencli doctor from a native Windows shell to isolate a Windows-to-WSL connection issue.',
+    );
   }
   if (extensionConnected && !extensionVersion) {
     issues.push(
@@ -220,6 +235,7 @@ export async function runBrowserDoctor(opts: DoctorOptions = {}): Promise<Doctor
   }
 
   return {
+    ok: issues.length === 0,
     cliVersion: opts.cliVersion,
     daemonRunning,
     daemonFlaky,

@@ -40,7 +40,7 @@ function Assert-Dir($Path, $Message) {
   }
 }
 
-function Assert-WindowsGuiExecutable($Path) {
+function Assert-PeMachine($Path, [string]$ExpectedArch, [switch]$RequireGuiSubsystem) {
   $Stream = [System.IO.File]::OpenRead($Path)
   $Reader = New-Object System.IO.BinaryReader -ArgumentList $Stream
   try {
@@ -53,20 +53,46 @@ function Assert-WindowsGuiExecutable($Path) {
     if ($Reader.ReadUInt32() -ne 0x00004550) {
       throw "Not a PE executable (missing PE header): $Path"
     }
-    $OptionalHeaderOffset = $PeOffset + 24
-    $Stream.Position = $OptionalHeaderOffset
-    $Magic = $Reader.ReadUInt16()
-    if ($Magic -notin @(0x010B, 0x020B)) {
-      throw "Unsupported PE optional-header magic 0x$($Magic.ToString('X4')): $Path"
+    $Machine = $Reader.ReadUInt16()
+    if ($ExpectedArch) {
+      $ExpectedMachine = if ($ExpectedArch -eq "arm64") { 0xAA64 } else { 0x8664 }
+      if ($Machine -ne $ExpectedMachine) {
+        throw "PE architecture mismatch for ${Path}: expected 0x$($ExpectedMachine.ToString('X4')) ($ExpectedArch), got 0x$($Machine.ToString('X4'))"
+      }
     }
-    $Stream.Position = $OptionalHeaderOffset + 68
-    $Subsystem = $Reader.ReadUInt16()
-    if ($Subsystem -ne 2) {
-      throw "Windows app executable is not a GUI-subsystem binary (subsystem=$Subsystem): $Path"
+    if ($RequireGuiSubsystem) {
+      $OptionalHeaderOffset = $PeOffset + 24
+      $Stream.Position = $OptionalHeaderOffset
+      $Magic = $Reader.ReadUInt16()
+      if ($Magic -notin @(0x010B, 0x020B)) {
+        throw "Unsupported PE optional-header magic 0x$($Magic.ToString('X4')): $Path"
+      }
+      $Stream.Position = $OptionalHeaderOffset + 68
+      $Subsystem = $Reader.ReadUInt16()
+      if ($Subsystem -ne 2) {
+        throw "Windows app executable is not a GUI-subsystem binary (subsystem=$Subsystem): $Path"
+      }
     }
   } finally {
     $Reader.Dispose()
     $Stream.Dispose()
+  }
+}
+
+function Assert-AppEmbedsFrontend($Path) {
+  $Bytes = [System.IO.File]::ReadAllBytes($Path)
+  $Ascii = [System.Text.Encoding]::ASCII.GetString($Bytes)
+  $RequiredPatterns = @(
+    @{ Pattern = 'tauri://localhost'; Description = "Tauri's production app protocol" },
+    @{ Pattern = '/index\.html'; Description = 'the frontend index.html' },
+    @{ Pattern = '/assets/SettingsApp-[A-Za-z0-9._-]+\.js'; Description = 'Settings frontend assets' },
+    @{ Pattern = '/assets/WizardApp-[A-Za-z0-9._-]+\.js'; Description = 'Wizard frontend assets' },
+    @{ Pattern = '/assets/[A-Za-z0-9._-]+\.css'; Description = 'frontend CSS assets' }
+  )
+  foreach ($Check in $RequiredPatterns) {
+    if ($Ascii -notmatch $Check.Pattern) {
+      throw "Windows app binary does not appear to embed $($Check.Description) (missing pattern '$($Check.Pattern)'): $Path"
+    }
   }
 }
 
@@ -107,14 +133,53 @@ if (-not $SkipNpmCi) {
 
 Run "npm.cmd" @("run", "prepare:runtime-resources")
 
+$WinArch = if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64" -or [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq "Arm64") { "arm64" } else { "x64" }
 $RuntimeRoot = Join-Path $Root ".runtime-resources\node_modules"
 $NodeExe = Join-Path $RuntimeRoot "node\bin\node.exe"
 $OpenCliEntry = Join-Path $RuntimeRoot "@jackwener\opencli\dist\src\main.js"
+$MonorepoRoot = (Resolve-Path (Join-Path $Root "..")).Path
 
 Assert-File $NodeExe "Missing bundled Windows node.exe at $NodeExe"
+Assert-PeMachine $NodeExe $WinArch
 Assert-File $OpenCliEntry "Missing bundled OpenCLI entry at $OpenCliEntry"
 Run $NodeExe @("--version")
 Run $NodeExe @($OpenCliEntry, "--version")
+
+$ExpectedOpenCliVersion = (Get-Content -LiteralPath (Join-Path $MonorepoRoot "package.json") -Raw | ConvertFrom-Json).version
+$BundledOpenCliVersion = (Get-Content -LiteralPath (Join-Path $RuntimeRoot "@jackwener\opencli\package.json") -Raw | ConvertFrom-Json).version
+if ($ExpectedOpenCliVersion -ne $BundledOpenCliVersion) {
+  throw "Bundled OpenCLI version mismatch: monorepo=$ExpectedOpenCliVersion bundled=$BundledOpenCliVersion"
+}
+
+$SmokeConfigDir = Join-Path ([System.IO.Path]::GetTempPath()) "opencli-validate-$PID"
+New-Item -ItemType Directory -Path $SmokeConfigDir -Force | Out-Null
+$PrevConfigDir = $env:OPENCLI_CONFIG_DIR
+try {
+  $env:OPENCLI_CONFIG_DIR = $SmokeConfigDir
+  $ListJson = (& $NodeExe $OpenCliEntry list --limit 1 -f json) | Out-String
+  if ($LASTEXITCODE -ne 0) {
+    throw "Bundled OpenCLI 'list --limit 1 -f json' exited with code $LASTEXITCODE"
+  }
+  $ParsedList = $ListJson | ConvertFrom-Json
+  if (-not $ParsedList.ok -or -not $ParsedList.data -or @($ParsedList.data.commands).Count -ne 1 -or -not $ParsedList.data.commands[0].command) {
+    throw "Bundled OpenCLI 'list --limit 1 -f json' returned unexpected payload: $ListJson"
+  }
+  $CatalogJson = (& $NodeExe $OpenCliEntry list --catalog --site hackernews -f json) | Out-String
+  if ($LASTEXITCODE -ne 0) {
+    throw "Bundled OpenCLI 'list --catalog --site hackernews -f json' exited with code $LASTEXITCODE"
+  }
+  $ParsedCatalog = $CatalogJson | ConvertFrom-Json
+  if (-not $ParsedCatalog.ok -or @($ParsedCatalog.data).Count -eq 0 -or $ParsedCatalog.data[0].site -ne "hackernews" -or -not $ParsedCatalog.data[0].origin) {
+    throw "Bundled OpenCLI 'list --catalog --site hackernews -f json' returned unexpected payload: $CatalogJson"
+  }
+} finally {
+  if ($null -eq $PrevConfigDir) {
+    Remove-Item Env:OPENCLI_CONFIG_DIR -ErrorAction SilentlyContinue
+  } else {
+    $env:OPENCLI_CONFIG_DIR = $PrevConfigDir
+  }
+  Remove-Item -LiteralPath $SmokeConfigDir -Recurse -Force -ErrorAction SilentlyContinue
+}
 
 $FrontendLeaks = @(
   "@base-ui",
@@ -134,6 +199,32 @@ foreach ($Package in $FrontendLeaks) {
   }
 }
 
+$ProtectedOpenCliPrefixes = @(
+  (Join-Path $RuntimeRoot "@jackwener\opencli\clis"),
+  (Join-Path $RuntimeRoot "@jackwener\opencli\skills")
+)
+$LeakedTestDir = Get-ChildItem -LiteralPath $RuntimeRoot -Recurse -Directory -ErrorAction SilentlyContinue |
+  Where-Object {
+    if ($_.Name -in @("__tests__", "__fixtures__")) { return $true }
+    if ($_.Name -notin @("test", "tests")) { return $false }
+    foreach ($Prefix in $ProtectedOpenCliPrefixes) {
+      if ($_.FullName -eq $Prefix -or $_.FullName.StartsWith("$Prefix\", [System.StringComparison]::OrdinalIgnoreCase)) {
+        return $false
+      }
+    }
+    return $true
+  } |
+  Select-Object -First 1
+if ($LeakedTestDir) {
+  throw "Test/fixture directory leaked into runtime resources: $($LeakedTestDir.FullName)"
+}
+$LeakedTestFile = Get-ChildItem -LiteralPath $RuntimeRoot -Recurse -File -ErrorAction SilentlyContinue |
+  Where-Object { $_.Name -like "*.test.*" -or $_.Name -like "*.spec.*" } |
+  Select-Object -First 1
+if ($LeakedTestFile) {
+  throw "Test file leaked into runtime resources: $($LeakedTestFile.FullName)"
+}
+
 Run "npm.cmd" @("run", "typecheck")
 # Test in the same profile as the native bundle so Cargo can reuse the compiled
 # dependency graph instead of rebuilding it once for debug and once for release.
@@ -148,13 +239,13 @@ if (-not $SkipInstallerBuild) {
 
   $AppExe = Join-Path $Root "src-tauri\target\release\opencli-app.exe"
   Assert-File $AppExe "Missing Windows app executable at $AppExe"
-  Assert-WindowsGuiExecutable $AppExe
+  Assert-PeMachine $AppExe $WinArch -RequireGuiSubsystem
+  Assert-AppEmbedsFrontend $AppExe
 
   $NsisDir = Join-Path $Root "src-tauri\target\release\bundle\nsis"
   Assert-Dir $NsisDir "Missing NSIS bundle directory at $NsisDir"
 
   $Package = Get-Content -LiteralPath (Join-Path $Root "package.json") -Raw | ConvertFrom-Json
-  $WinArch = if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64" -or [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq "Arm64") { "arm64" } else { "x64" }
   $Installer = Get-Item -LiteralPath (Join-Path $NsisDir "OpenCLIApp_$($Package.version)_${WinArch}-setup.exe")
   if ($Installer.Length -lt 10MB) {
     throw "NSIS installer is unexpectedly small: $($Installer.FullName) ($($Installer.Length) bytes)"

@@ -3,7 +3,10 @@
  */
 
 import vm from 'node:vm';
-import { tokenizer } from 'acorn';
+import { expressionSpans, referencesRow, sourceReads, splitTopLevel } from './expression.js';
+import { isRecord } from '../utils.js';
+import { ArgumentError } from '../errors.js';
+import { log } from '../logger.js';
 
 export interface RenderContext {
   args?: Record<string, unknown>;
@@ -13,24 +16,38 @@ export interface RenderContext {
   index?: number;
 }
 
-import { isRecord } from '../utils.js';
-import { log } from '../logger.js';
+// Prepare the static structure once per map column. Keep request data and
+// evaluated values local to the current row.
+export function prepareTemplate(template: unknown, requiredFor?: string) {
+  if (typeof template !== 'string' || !template.includes('${{')) {
+    return { render: () => template, referencesRow: () => false };
+  }
+  const parts = Array.from(expressionSpans(template));
+  const single = parts.length === 1 && !template.slice(0, parts[0].start).trim() && !template.slice(parts[0].end).trim();
+  function read(expr: string, ctx: RenderContext) {
+    const value = evalExpr(expr, ctx);
+    if (requiredFor && value == null) {
+      throw new ArgumentError(`${requiredFor} contains an unresolved template value.`, 'Supply the missing field or set an explicit default.');
+    }
+    return value;
+  }
+  return {
+    referencesRow: () => parts.some(({ expr }) => referencesRow(expr)),
+    render: (ctx: RenderContext) => {
+      if (single) return read(parts[0].expr, ctx);
+      let result = '';
+      let cursor = 0;
+      for (const { start, end, expr } of parts) {
+        result += template.slice(cursor, start) + String(read(expr, ctx));
+        cursor = end;
+      }
+      return result + template.slice(cursor);
+    },
+  };
+}
 
 export function render(template: unknown, ctx: RenderContext): unknown {
-  if (typeof template !== 'string') return template;
-  const trimmed = template.trim();
-  // Full expression: entire string is a single ${{ ... }}
-  // Use [^}] to prevent matching across }} boundaries (e.g. "${{ a }}-${{ b }}")
-  const fullMatch = trimmed.match(/^\$\{\{\s*([^}]*(?:\}[^}][^}]*)*)\s*\}\}$/);
-  if (fullMatch && !trimmed.includes('}}-') && !trimmed.includes('}}${{')) return evalExpr(fullMatch[1].trim(), ctx);
-  // Check if the entire string is a single expression (no other text around it)
-  const singleExpr = trimmed.match(/^\$\{\{\s*([\s\S]*?)\s*\}\}$/);
-  if (singleExpr) {
-    // Verify it's truly a single expression (no other ${{ inside)
-    const inner = singleExpr[1];
-    if (!inner.includes('${{')) return evalExpr(inner.trim(), ctx);
-  }
-  return template.replace(/\$\{\{\s*(.*?)\s*\}\}/g, (_m, expr) => String(evalExpr(expr.trim(), ctx)));
+  return prepareTemplate(template).render(ctx);
 }
 
 export function evalExpr(expr: string, ctx: RenderContext): unknown {
@@ -42,7 +59,7 @@ export function evalExpr(expr: string, ctx: RenderContext): unknown {
 
   // ── Pipe filters: expr | filter1(arg) | filter2 ──
   // Only top-level operators separate filters; quoted/regex/nested pipes belong to JS.
-  const pipeSegments = expr.includes('|') ? splitPipeSegments(expr) : [expr];
+  const pipeSegments = expr.includes('|') ? splitTopLevel(expr, '|') : [expr];
   if (pipeSegments.length > 1) {
     let result = evalExpr(pipeSegments[0], ctx);
     for (let i = 1; i < pipeSegments.length; i++) {
@@ -69,29 +86,22 @@ export function evalExpr(expr: string, ctx: RenderContext): unknown {
   return evalJsExpr(expr, { args, item, data, root, index });
 }
 
-function splitPipeSegments(expr: string): string[] {
-  if (!/['"`()[\]{}\/]/.test(expr)) {
-    return expr.split(/(?<!\|)\|(?!\|)/).map(s => s.trim());
-  }
-  const segments: string[] = [];
-  let start = 0;
-  let depth = 0;
+// Split before decoding so an encoded slash cannot introduce a path separator.
+function getFilenamePath(value: string): string {
+  if (!/^[a-z][a-z\d+.-]*:\/\//i.test(value)) return value;
+  let segment: string;
   try {
-    for (const token of tokenizer(expr, { ecmaVersion: 'latest' })) {
-      const label = token.type.label;
-      if (label === '(' || label === '[' || label === '{' || label === '${') depth++;
-      else if (label === ')' || label === ']' || label === '}') depth--;
-      else if (label === '|' && depth === 0) {
-        segments.push(expr.slice(start, token.start).trim());
-        start = token.end;
-      }
-    }
+    const pathname = new URL(value).pathname.replace(/\/+$/, '');
+    segment = pathname.slice(pathname.lastIndexOf('/') + 1);
   } catch {
-    // Keep legacy non-JavaScript filter arguments, such as the bare slash in join(/).
-    return expr.split(/(?<!\|)\|(?!\|)/).map(s => s.trim());
+    return value;
   }
-  segments.push(expr.slice(start).trim());
-  return segments;
+  try {
+    const decoded = decodeURIComponent(segment);
+    return /[/\\\0]/.test(decoded) ? segment : decoded;
+  } catch {
+    return segment;
+  }
 }
 
 /**
@@ -116,7 +126,7 @@ function applyFilter(filterExpr: string, value: unknown): unknown {
       return value;
     }
     case 'join':
-      return Array.isArray(value) ? value.join(filterArg || ', ') : value;
+      return Array.isArray(value) ? value.join(rawArgs === undefined ? ', ' : filterArg) : value;
     case 'upper':
       return typeof value === 'string' ? value.toUpperCase() : value;
     case 'lower':
@@ -128,9 +138,9 @@ function applyFilter(filterExpr: string, value: unknown): unknown {
       return typeof value === 'string' && value.length > n ? `${value.slice(0, n)}...` : value;
     }
     case 'replace': {
-      if (typeof value !== 'string') return value;
-      const parts = rawArgs?.split(',').map(s => s.trim().replace(/^['"]|['"]$/g, '')) ?? [];
-      return parts.length >= 2 ? value.replaceAll(parts[0], parts[1]) : value;
+      if (typeof value !== 'string' || rawArgs === undefined) return value;
+      const [from, to] = splitTopLevel(rawArgs, ',').map(s => s.replace(/^['"]|['"]$/g, ''));
+      return to === undefined ? value : value.replaceAll(from, to);
     }
     case 'keys':
       return value && typeof value === 'object' ? Object.keys(value) : value;
@@ -159,15 +169,17 @@ function applyFilter(filterExpr: string, value: unknown): unknown {
     case 'ext': {
       // Extract file extension from URL or path
       if (typeof value !== 'string') return value;
-      const lastDot = value.lastIndexOf('.');
-      const lastSlash = Math.max(value.lastIndexOf('/'), value.lastIndexOf('\\'));
-      return lastDot > lastSlash ? value.slice(lastDot) : '';
+      const filenamePath = getFilenamePath(value);
+      const lastDot = filenamePath.lastIndexOf('.');
+      const lastSlash = Math.max(filenamePath.lastIndexOf('/'), filenamePath.lastIndexOf('\\'));
+      return lastDot > lastSlash ? filenamePath.slice(lastDot) : '';
     }
     case 'basename': {
       // Extract filename from URL or path
       if (typeof value !== 'string') return value;
-      const parts = value.split(/[/\\]/);
-      return parts[parts.length - 1] || value;
+      const filenamePath = getFilenamePath(value);
+      const parts = filenamePath.split(/[/\\]/);
+      return parts[parts.length - 1] || filenamePath;
     }
     case 'urlencode':
       return typeof value === 'string' ? encodeURIComponent(value) : value;
@@ -192,10 +204,10 @@ export function resolvePath(pathStr: string, ctx: RenderContext): unknown {
   else if (rootName === 'item') { obj = item; rest = parts.slice(1); }
   else if (rootName === 'data') { obj = data; rest = parts.slice(1); }
   else if (rootName === 'root') { obj = root; rest = parts.slice(1); }
-  else if (rootName === 'index') return index;
+  else if (rootName === 'index') return parts.length === 1 ? index : null;
   else { obj = item; rest = parts; }
   for (const part of rest) {
-    if (isRecord(obj)) obj = obj[part];
+    if (isRecord(obj)) obj = Object.hasOwn(obj, part) ? obj[part] : undefined;
     else if (Array.isArray(obj) && /^\d+$/.test(part)) obj = obj[parseInt(part, 10)];
     else return null;
   }
@@ -204,151 +216,66 @@ export function resolvePath(pathStr: string, ctx: RenderContext): unknown {
 
 /**
  * Evaluate arbitrary JS expressions as a last-resort fallback.
- * Runs inside a `node:vm` sandbox with dynamic code generation disabled.
+ * Runs with dynamic code generation disabled. Pipeline code still needs to be trusted.
  *
- * Compiled functions are cached by expression string to avoid re-creating
- * VM contexts on every invocation — critical for loops where the same
- * expression is evaluated hundreds of times.
+ * Reuse compiled expressions across pipeline rows.
  */
 const FORBIDDEN_EXPR_PATTERNS = /\b(constructor|__proto__|prototype|globalThis|process|require|import|eval)\b/;
 
-/**
- * Deep-copy plain data to sever prototype chains, preventing sandbox escape
- * via `args.constructor.constructor('return process')()` etc.
- *
- * Uses a WeakMap cache keyed by object reference: when the same object
- * (e.g. `args` or `data`) is passed repeatedly across loop iterations,
- * the expensive JSON round-trip is performed only once. The WeakMap
- * lets entries be GC'd when the source object is no longer referenced.
- */
-/**
- * Cache serialized JSON strings (not parsed objects) by source reference.
- * Caching the parsed object would be unsafe: the VM sandbox could mutate it,
- * and the polluted version would leak to subsequent calls. By caching the
- * string and returning a fresh JSON.parse() each time, every evaluation gets
- * its own clean deep-copy while still avoiding redundant JSON.stringify()
- * for the same unchanged source object across loop iterations.
- */
-const _sanitizeCache = new WeakMap<object, string>();
-
-function sanitizeContext(obj: unknown): unknown {
-  if (obj === null || obj === undefined) return obj;
-  if (typeof obj !== 'object' && typeof obj !== 'function') return obj;
-  const objRef = obj as object;
-  const cached = _sanitizeCache.get(objRef);
-  if (cached !== undefined) return JSON.parse(cached);
+// A source object can change between calls. Cache compiled code, never its inputs.
+function serializeInput(obj: unknown): string | undefined {
   try {
-    // BigInt is non-serializable by default but is the most common cause of
-    // sanitizeContext failures (e.g. GraphQL 64-bit IDs). Coerce to string
-    // so callers see the value instead of a silent {}.
-    const jsonStr = JSON.stringify(obj, (_key, value) =>
-      typeof value === 'bigint' ? value.toString() : value,
-    );
-    _sanitizeCache.set(objRef, jsonStr);
-    return JSON.parse(jsonStr);
+    return JSON.stringify(obj, (_key, value) => typeof value === 'bigint' ? value.toString() : value);
   } catch (err) {
-    log.warn(
-      `[pipeline/template] sanitizeContext failed: ${err instanceof Error ? err.message : String(err)}. ` +
-      `Returning {} for this branch. Likely cause: circular reference, Symbol, or other non-serializable value in pipeline context.`,
-    );
-    return {};
+    log.warn(`[pipeline/template] Cannot serialize input: ${err instanceof Error ? err.message : String(err)}`);
+    return '{}';
   }
 }
 
-/** LRU-bounded cache for compiled VM scripts — prevents unbounded memory growth. */
 const MAX_VM_CACHE_SIZE = 256;
-const _vmCache = new Map<string, vm.Script>();
+const _vmCache = new Map<string, { script: vm.Script; reads: ReturnType<typeof sourceReads> }>();
 
-function getOrCompileScript(expr: string): vm.Script {
-  let script = _vmCache.get(expr);
-  if (script) return script;
+function getOrCompileScript(expr: string) {
+  const cached = _vmCache.get(expr);
+  if (cached) return cached;
 
-  // Evict oldest entry when cache is full
+  const entry = { script: new vm.Script(`(${expr})`), reads: sourceReads(expr) };
   if (_vmCache.size >= MAX_VM_CACHE_SIZE) {
     const firstKey = _vmCache.keys().next().value;
     if (firstKey !== undefined) _vmCache.delete(firstKey);
   }
-
-  script = new vm.Script(`(${expr})`);
-  _vmCache.set(expr, script);
-  return script;
+  _vmCache.set(expr, entry);
+  return entry;
 }
 
-/**
- * Reusable VM sandbox context.
- *
- * vm.createContext() is expensive (~0.3ms per call) because it creates a new
- * V8 context with its own global object. In pipeline loops (map/filter over
- * hundreds of items), this adds up to significant overhead.
- *
- * Instead, we create the context once and mutate the sandbox properties
- * before each evaluation. This is safe because:
- *   1. Sandbox properties are sanitized (deep-copied) before assignment
- *   2. Scripts run with a 50ms timeout
- *   3. codeGeneration is disabled (no eval/Function inside the sandbox)
- */
-let _reusableSandbox: Record<string, unknown> | null = null;
-let _reusableContext: vm.Context | null = null;
-
-function getReusableContext(): { sandbox: Record<string, unknown>; context: vm.Context } {
-  if (_reusableSandbox && _reusableContext) {
-    return { sandbox: _reusableSandbox, context: _reusableContext };
-  }
-  _reusableSandbox = {
-    args: {},
-    item: {},
-    data: null,
-    root: null,
-    index: 0,
-    encodeURIComponent,
-    decodeURIComponent,
-    JSON,
-    Math,
-    Number,
-    String,
-    Boolean,
-    Array,
-    Date,
-  };
-  _reusableContext = vm.createContext(_reusableSandbox, {
-    codeGeneration: { strings: false, wasm: false },
-  });
-  return { sandbox: _reusableSandbox, context: _reusableContext };
+// Use the VM's own JSON parser and built-ins. Only serialized data crosses
+// into the realm, and expressions with explicit writes get a disposable realm.
+function createRealm() {
+  const context = vm.createContext(Object.create(null), { codeGeneration: { strings: false, wasm: false } });
+  const decode = vm.runInContext('JSON.parse', context) as (text: string) => unknown;
+  return { context, decode };
 }
-
-/** Properties that are part of the sandbox's initial shape and safe to keep. */
-const SANDBOX_WHITELIST = new Set([
-  'args', 'item', 'data', 'root', 'index',
-  'encodeURIComponent', 'decodeURIComponent',
-  'JSON', 'Math', 'Number', 'String', 'Boolean', 'Array', 'Date',
-]);
+let sharedRealm: ReturnType<typeof createRealm> | undefined;
 
 function evalJsExpr(expr: string, ctx: RenderContext): unknown {
-  // Guard against absurdly long expressions that could indicate injection.
-  if (expr.length > 2000) return undefined;
-
-  // Block obvious sandbox escape attempts.
-  if (FORBIDDEN_EXPR_PATTERNS.test(expr)) return undefined;
-
+  if (expr.length > 2000 || FORBIDDEN_EXPR_PATTERNS.test(expr)) return undefined;
   try {
-    const script = getOrCompileScript(expr);
-    const { sandbox, context } = getReusableContext();
-
-    // Clean non-whitelisted properties that a previous script may have added.
-    // Without this, `${{ x = 42 }}` would leak `x` into subsequent evaluations.
-    for (const key of Object.keys(sandbox)) {
-      if (!SANDBOX_WHITELIST.has(key)) {
-        delete sandbox[key];
-      }
+    const { script, reads } = getOrCompileScript(expr);
+    const { context, decode } = reads.writes ? createRealm() : (sharedRealm ??= createRealm());
+    const copy = (input: unknown) => {
+      const json = serializeInput(input);
+      return json === undefined ? undefined : decode(json);
+    };
+    context.args = copy(ctx.args ?? {});
+    context.item = copy(ctx.item ?? {});
+    context.data = reads.data ? copy(ctx.data) : undefined;
+    context.root = reads.root ? copy(ctx.root) : undefined;
+    context.index = ctx.index ?? 0;
+    try {
+      return script.runInContext(context, { timeout: 50 });
+    } finally {
+      context.args = context.item = context.data = context.root = undefined;
     }
-
-    // Update mutable sandbox properties — sanitizeContext severs prototype chains.
-    sandbox.args = sanitizeContext(ctx.args ?? {});
-    sandbox.item = sanitizeContext(ctx.item ?? {});
-    sandbox.data = sanitizeContext(ctx.data);
-    sandbox.root = sanitizeContext(ctx.root);
-    sandbox.index = ctx.index ?? 0;
-    return script.runInContext(context, { timeout: 50 });
   } catch {
     return undefined;
   }

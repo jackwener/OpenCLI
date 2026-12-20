@@ -147,7 +147,7 @@ macOS first install needs admin elevation. The app should show an explicit promp
 Windows default:
 
 - `%LOCALAPPDATA%\Microsoft\WindowsApps\opencli.cmd` is an app-managed command shim installed or repaired by the app.
-- The shim connects to `tcp://127.0.0.1:<port>`, where the port is discovered from `%LOCALAPPDATA%\BrowserBridge\server-port`.
+- The shim connects to `tcp://127.0.0.1:<port>` (discovered from `%LOCALAPPDATA%\BrowserBridge\server-port`) and authenticates with the per-launch 256-bit CSPRNG token in `%LOCALAPPDATA%\BrowserBridge\server-token`.
 - This is a per-user install path and should not require administrator elevation.
 
 Fallback:
@@ -196,7 +196,7 @@ If the app is not running:
 
 ### RPC
 
-Current implementation: same-user local endpoint with a small JSON request/response envelope. macOS uses `~/Library/Application Support/BrowserBridge/browserbridge.sock`; Windows uses `127.0.0.1:19826..19835` and writes the chosen port to `%LOCALAPPDATA%\BrowserBridge\server-port`. See `docs/PROTOCOL_RFC.md`.
+Current implementation: same-user local endpoint with a small JSON request/response envelope. macOS uses `~/Library/Application Support/BrowserBridge/browserbridge.sock`; Windows uses `127.0.0.1:19826..19835` with `%LOCALAPPDATA%\BrowserBridge\server-port` and per-launch `%LOCALAPPDATA%\BrowserBridge\server-token` auth. See `docs/PROTOCOL_RFC.md`.
 
 Port split:
 
@@ -424,7 +424,7 @@ Shim IPC must not be a remotely reachable unauthenticated port.
 Minimum:
 
 - Use a same-user Unix socket with filesystem permissions for macOS app/shim IPC.
-- On Windows, bind only `127.0.0.1` in the BrowserBridge reserved port range and discover the port through the per-user support directory.
+- On Windows, bind only `127.0.0.1` in the reserved port range (`19826..19835`), discover the port via `%LOCALAPPDATA%\BrowserBridge\server-port`, and require a per-launch 256-bit CSPRNG auth token (`%LOCALAPPDATA%\BrowserBridge\server-token`) on every protocol request.
 - Keep the existing OpenCLI daemon on its existing local port until app-level daemon unification is designed.
 - Extension connection uses a separate pairing token/protocol.
 - Diagnostics redact secrets.
@@ -481,8 +481,8 @@ Signing/notarization is a standard OS distribution requirement for smooth instal
 
 ### Phase 4: Command Compatibility
 
-- Phase 4A: add an exact `@jackwener/opencli` dependency, package its production dependency tree as Tauri resources, and prefer that app-owned JS entry over global npm or sibling repos.
-- Phase 4B: add an exact `node@24.16.0` dependency, package its `bin/node` as a Tauri resource, and make it the default executor.
+- Phase 4A: pack the monorepo `@jackwener/opencli` package with its isolated production dependency tree as Tauri resources, and prefer that app-owned JS entry over global npm or sibling repos.
+- Phase 4B: pin `opencliRuntime.nodeVersion` (`24.16.0`) in `app/package.json`, download & SHA-256 verify the official Node binary from `nodejs.org` into `.runtime-resources/node_modules/node/bin/`, and make it the default executor.
 - Replace dev/runtime lookup with packaged bundled runtime; keep env overrides only for debugging.
 - Add regression suite comparing app shim output vs current CLI for representative commands.
 
@@ -495,7 +495,7 @@ Signing/notarization is a standard OS distribution requirement for smooth instal
 
 ## Open Questions
 
-- App name and support directory are both `BrowserBridge`.
+- Product/app name is `OpenCLIApp` while legacy support directory/bundle ID remain `BrowserBridge` / `com.opencli.browserbridge` for seamless upgrade continuity.
 - Chrome extension distribution: Web Store only or also direct enterprise package?
 - Do we support multiple Chrome profiles in MVP UI or just show all connected profiles read-only?
 - Windows support is scaffolded in the app/runtime layer; installer signing and final Windows packaging validation remain distribution work.

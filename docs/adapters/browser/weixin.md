@@ -1,6 +1,6 @@
 # WeChat (微信公众号)
 
-**Mode**: 🌐 / 🔐 Browser · **Domains**: `weixin.sogou.com`, `mp.weixin.qq.com`
+**Mode**: 🌐 / 🔐 Browser · **Domains**: `www.sogou.com`, `weixin.sogou.com`, `mp.weixin.qq.com`
 
 ## Commands
 
@@ -45,19 +45,21 @@ opencli weixin create-sticker --images ./1.png,./2.png,./3.png --title "贴图�
 
 ## Output
 
-`search` returns one row per Sogou Weixin result:
+`search` opens `www.sogou.com/iweixin` and accepts both current and legacy Sogou Weixin result cards. Verification pages and unreadable results raise an error. Each article has the following fields.
 - `rank` — overall result rank based on the requested page
 - `page` — Sogou result page number
 - `title` — article title
-- `url` — Sogou result link for the article
+- `url` — Weixin article URL or a Sogou result link
 - `summary` — result-page snippet, when available
 - `publish_time` — time text rendered by Sogou, such as `27分钟前` or `2小时前`
 
-Use `weixin download` with the corresponding `mp.weixin.qq.com` article URL when you need Markdown content extraction.
+`weixin download` accepts a short `mp.weixin.qq.com/s/<slug>` link or a long `/s` link with `__biz`, `mid` and `idx`. It checks the loaded article before saving. Only the article link and its stable identifiers appear in the Markdown attribution. Verification and tracking parameters stay out of the file.
 
 Downloads to `<output>/<article-title>/`:
 - `<article-title>.md` — Markdown with frontmatter (title, author, publish time, source URL)
 - `images/` — Downloaded images (if `--download-images` is enabled, default: true)
+
+Untitled posts use `YYYY-MM-DD_HH-mm_<url-hash>` as the title when a full publication time is available, or `Untitled_<url-hash>` otherwise. The suffix separates posts published in the same minute. It ignores fragments and share parameters on short links. Long links retain the query that identifies the article.
 
 ## Prerequisites
 

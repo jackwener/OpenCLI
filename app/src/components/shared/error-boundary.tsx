@@ -42,10 +42,12 @@ export class RootErrorBoundary extends React.Component<
 
   componentDidCatch(error: unknown, info: React.ErrorInfo) {
     console.error('OpenCLIApp root render failed', error, info);
-    void tauri.reportFrontendError(
-      this.props.windowLabel,
-      `${formatError(error)}\n${info.componentStack ?? ''}`,
-    );
+    void tauri
+      .reportFrontendError(
+        this.props.windowLabel,
+        `${formatError(error)}\n${info.componentStack ?? ''}`,
+      )
+      .catch(() => {});
   }
 
   render() {

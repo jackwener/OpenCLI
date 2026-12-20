@@ -57,13 +57,13 @@ function makeTimelinePayload(startId, count, nextCursor = null) {
 }
 
 describe('twitter tweets helpers', () => {
-    it('keeps tweets command arguments and columns unchanged after transport extraction', () => {
+    it('exposes coverage and includes the display name in the column contract', () => {
         const cmd = getRegistry().get('twitter/tweets');
         expect(cmd?.args?.map((arg) => arg.name)).toEqual([
-            'username', 'limit', 'page-delay', 'top-by-engagement',
+            'username', 'limit', 'page-delay', 'coverage', 'top-by-engagement',
         ]);
         expect(cmd?.columns).toEqual([
-            'id', 'author', 'created_at', 'is_retweet', 'text', 'likes',
+            'id', 'author', 'name', 'created_at', 'is_retweet', 'text', 'likes',
             'retweets', 'replies', 'views', 'url', 'has_media', 'media_urls',
             'media_posters', 'media_durations', 'quoted_tweet',
         ]);

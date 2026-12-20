@@ -15,11 +15,16 @@ import { Label } from '@/components/ui/label';
 import { Textarea } from '@/components/ui/textarea';
 import { cn } from '@/lib/cn';
 import type { TranslationKey } from '@/lib/i18n';
+import { formatError, tauri } from '@/lib/tauri';
 import type { AppStatus } from '@/lib/types';
 
 type T = (key: TranslationKey) => string;
 
-const FEEDBACK_ENDPOINT_URL = 'https://opencli.info/api/feedback';
+// Optional release-build feedback API endpoint. Open-source self-builds omit
+// VITE_FEEDBACK_ENDPOINT and route feedback transparently to GitHub Issues.
+const FEEDBACK_ENDPOINT_URL: string = (import.meta.env.VITE_FEEDBACK_ENDPOINT ?? '').trim();
+const GITHUB_NEW_ISSUE_URL = 'https://github.com/jackwener/OpenCLI/issues/new';
+const GITHUB_ISSUE_URL_MAX_BYTES = 4000;
 
 function buildFeedbackEnvironment(status: AppStatus | null) {
   if (!status) return null;
@@ -92,16 +97,56 @@ export function FeedbackDialog({
 
     setSubmitting(true);
     try {
-      const response = await fetch(FEEDBACK_ENDPOINT_URL, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          title: trimmedTitle,
-          message: trimmedBody,
-          contact: trimmedContact,
-          app: buildFeedbackEnvironment(status),
-        }),
-      });
+      if (!FEEDBACK_ENDPOINT_URL) {
+        const envBlock = status
+          ? `\n\n---\n**Environment**\n- OpenCLIApp: v${status.appVersion} (${status.environment.platform})\n- Runtime: OpenCLI v${status.runtime.opencliVersion ?? 'unknown'}\n- Browser: ${status.browserBridge.activeBrowserName ?? 'none'} ${status.browserBridge.chromeVersion ?? ''}\n- Extension: ${status.browserBridge.extensionConnected ? `v${status.browserBridge.extensionVersion ?? 'connected'}` : 'not connected'}`
+          : '';
+        const issueTitle = trimmedTitle || '[OpenCLIApp] Feedback';
+        const fullIssueBody = `${trimmedBody}${trimmedContact ? `\n\nContact: ${trimmedContact}` : ''}${envBlock}`;
+        const fullParams = new URLSearchParams({
+          title: issueTitle,
+          body: fullIssueBody,
+        });
+        const fullUrl = `${GITHUB_NEW_ISSUE_URL}?${fullParams.toString()}`;
+        if (fullUrl.length <= GITHUB_ISSUE_URL_MAX_BYTES) {
+          await tauri.openExternalUrl(fullUrl);
+          toast.success(t('openGithubIssues'));
+        } else {
+          // CJK or long feedback percent-encodes past safe OS/GitHub URL limits;
+          // copy the full markdown body to clipboard and open a clean issue page.
+          await navigator.clipboard.writeText(fullIssueBody).catch(() => {});
+          const fallbackParams = new URLSearchParams({
+            title: issueTitle,
+            body: `<!-- Full feedback details were copied to your clipboard — paste here (Cmd/Ctrl+V) -->${envBlock}`,
+          });
+          await tauri.openExternalUrl(`${GITHUB_NEW_ISSUE_URL}?${fallbackParams.toString()}`);
+          toast.info(t('feedbackBodyCopiedNotice'));
+        }
+        setTitle('');
+        setContact('');
+        setBody('');
+        onOpenChange(false);
+        return;
+      }
+
+      const controller = new AbortController();
+      const timeoutId = window.setTimeout(() => controller.abort(), 15_000);
+      let response: Response;
+      try {
+        response = await fetch(FEEDBACK_ENDPOINT_URL, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          signal: controller.signal,
+          body: JSON.stringify({
+            title: trimmedTitle,
+            message: trimmedBody,
+            contact: trimmedContact,
+            app: buildFeedbackEnvironment(status),
+          }),
+        });
+      } finally {
+        window.clearTimeout(timeoutId);
+      }
       const result: { ok?: boolean; error?: string } = await response.json().catch(() => ({}));
       if (!response.ok || result.ok !== true) {
         throw new Error(result.error || `HTTP ${response.status}`);
@@ -112,6 +157,10 @@ export function FeedbackDialog({
       setBody('');
       onOpenChange(false);
     } catch (error) {
+      if (!FEEDBACK_ENDPOINT_URL) {
+        toast.error(formatError(error));
+        return;
+      }
       const code = error instanceof Error ? error.message : '';
       const labelKey: TranslationKey | null =
         code === 'message_too_short'
@@ -136,7 +185,9 @@ export function FeedbackDialog({
       <DialogContent closeDisabled={submitting}>
         <DialogHeader>
           <DialogTitle>{t('feedbackModalTitle')}</DialogTitle>
-          <DialogDescription>{t('feedbackModalBody')}</DialogDescription>
+          <DialogDescription>
+            {FEEDBACK_ENDPOINT_URL ? t('feedbackModalBody') : t('feedbackOpenGithubHint')}
+          </DialogDescription>
         </DialogHeader>
         <DialogBody className="space-y-3.5">
           <div className="space-y-1.5">

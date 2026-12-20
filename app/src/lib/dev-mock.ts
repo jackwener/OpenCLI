@@ -381,11 +381,51 @@ export async function devMockInvoke<T>(cmd: string, args?: Record<string, unknow
       return mockCatalog as T;
     case 'account_archive_list':
       return { dbPath: '/Users/dev/Library/Application Support/BrowserBridge/account-archive.sqlite3', accounts: mockAccounts } as T;
-    case 'account_archive_query':
-      return { posts: mockPosts } as T;
+    case 'account_archive_query': {
+      const req = (args?.request ?? {}) as {
+        account?: string;
+        query?: string;
+        limit?: number;
+        offset?: number;
+      };
+      const account = req.account?.trim().replace(/^@/, '').toLowerCase();
+      const q = req.query?.trim().toLowerCase();
+      const offset = Math.max(0, req.offset ?? 0);
+      const limit = Math.max(1, req.limit ?? 50);
+      const filtered = mockPosts.filter((p) => {
+        if (account && p.author.toLowerCase() !== account) return false;
+        if (q && !`${p.author} ${p.text}`.toLowerCase().includes(q)) return false;
+        return true;
+      });
+      return { posts: filtered.slice(offset, offset + limit) } as T;
+    }
+    case 'account_archive_sync_twitter': {
+      const req = (args?.request ?? {}) as { handle?: string };
+      const handle = String(req.handle ?? 'mock').replace(/^@/, '').toLowerCase();
+      return {
+        account: handle,
+        fetched: 2,
+        inserted: 0,
+        updated: 2,
+        totalPosts: mockPosts.length,
+        latestPosts: mockPosts.slice(0, 2),
+      } as T;
+    }
+    case 'account_archive_export': {
+      const req = (args?.request ?? {}) as { format?: string };
+      const format = req.format === 'jsonl' ? 'jsonl' : 'markdown';
+      const content =
+        format === 'jsonl'
+          ? mockPosts.map((p) => JSON.stringify(p)).join('\n')
+          : mockPosts.map((p) => `## @${p.author} · ${p.createdAt}\n\n${p.text}\n\n${p.url}\n`).join('\n');
+      return { format, count: mockPosts.length, content } as T;
+    }
     case 'account_archive_delete': {
+      const platform = String(args?.platform ?? '').toLowerCase();
       const handle = String(args?.handle ?? '').toLowerCase();
-      mockAccounts = mockAccounts.filter((a) => a.handle.toLowerCase() !== handle);
+      mockAccounts = mockAccounts.filter(
+        (a) => !(a.platform.toLowerCase() === platform && a.handle.toLowerCase() === handle),
+      );
       return 2 as T;
     }
     case 'account_archive_db_snapshot':
@@ -396,6 +436,7 @@ export async function devMockInvoke<T>(cmd: string, args?: Record<string, unknow
       } as T;
     case 'update_status':
     case 'check_for_updates':
+    case 'install_update':
       return {
         status: 'up_to_date',
         currentVersion: '0.1.38',
@@ -404,11 +445,24 @@ export async function devMockInvoke<T>(cmd: string, args?: Record<string, unknow
       } satisfies UpdateCheckResult as T;
     case 'install_cli_shim':
       return { kind: 'alreadyInstalled', message: 'Managed opencli shim is up to date.' } as T;
+    case 'uninstall_npm_opencli':
+      return { kind: 'notInstalled', message: 'No global npm @jackwener/opencli installation found.' } as T;
+    case 'uninstall_browserbridge':
+      return { kind: 'uninstalling', message: 'Mock uninstall invoked in browser preview.' } as T;
+    case 'dump_state_snapshot':
+      return currentMockStatus() as T;
+    case 'opencli_command_start':
+    case 'web_markdown_convert':
+      throw new Error('Command execution requires the desktop Tauri runtime.');
+    case 'opencli_command_cancel':
+    case 'web_markdown_cancel':
+      return false as T;
+    case 'open_browser_bridge_target':
+      return { status: 'opened', message: `Opened ${String(args?.target ?? 'target')}` } as T;
     case 'frontend_ready':
     case 'report_frontend_error':
     case 'show_settings_window':
     case 'open_external_url':
-    case 'open_browser_bridge_target':
       return undefined as T;
     default:
       return undefined as T;

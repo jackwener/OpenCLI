@@ -1,5 +1,5 @@
 import { cli, Strategy } from '@jackwener/opencli/registry';
-import { fetchLinuxDoJson } from './feed.js';
+import { fetchLinuxDoJson } from './client.js';
 cli({
     site: 'linux-do',
     name: 'categories',

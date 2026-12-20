@@ -181,50 +181,14 @@ export function generateStealthJs(): string {
         return fn;
       };
 
-      // 8. Anti-debugger statement trap
-      //    Sites inject debugger statements to detect DevTools/CDP.
-      //    When a CDP debugger is attached, the statement pauses execution
-      //    and the site measures the time gap to confirm automation.
-      //    We neutralize this by overriding the Function constructor and
-      //    eval to strip debugger statements from dynamically created code.
-      //    Note: this does NOT affect static debugger statements in parsed
-      //    scripts — those require CDP Debugger.setBreakpointsActive(false)
-      //    which we handle at the extension level.
-      //    Caveat: the regex targets standalone debugger statements (preceded
-      //    by a statement boundary) to minimise false positives inside string
-      //    literals, but cannot perfectly distinguish all cases without a
-      //    full parser. This is an acceptable trade-off for stealth code.
-      try {
-        const _OrigFunction = Function;
-        // Match standalone debugger statements preceded by a statement
-        // boundary (start of string, semicolon, brace, or newline).
-        // This avoids most false positives inside string literals like
-        // "use debugger mode" while still catching the anti-bot patterns.
-        const _debuggerRe = /(?:^|(?<=[;{}\\n\\r]))\\s*debugger\\s*;?/g;
-        const _cleanDebugger = (src) => typeof src === 'string' ? src.replace(_debuggerRe, '') : src;
-        // Patch Function constructor to strip debugger from dynamic code.
-        // Support both Function('code') and new Function('code') via
-        // new.target / Reflect.construct.
-        const _PatchedFunction = function(...args) {
-          if (args.length > 0) {
-            args[args.length - 1] = _cleanDebugger(args[args.length - 1]);
-          }
-          if (new.target) {
-            return Reflect.construct(_OrigFunction, args, new.target);
-          }
-          return _OrigFunction.apply(this, args);
-        };
-        _PatchedFunction.prototype = _OrigFunction.prototype;
-        Object.setPrototypeOf(_PatchedFunction, _OrigFunction);
-        _disguise(_PatchedFunction, 'Function');
-        try { window.Function = _PatchedFunction; } catch {}
-
-        // NOTE: window.eval is intentionally NOT patched. Replacing the global
-        // eval with a wrapper turns every direct eval(code) in page scripts into
-        // an indirect eval, which runs in global scope and breaks access to the
-        // caller's lexical bindings (e.g. CJS/UMD loaders using local exports).
-        // The Function patch above already strips debugger where it matters.
-      } catch {}
+      // 8. Function constructor / eval are intentionally NOT patched.
+      //    Replacing window.Function breaks constructor identity
+      //    (window.Function !== (() => {}).constructor) and leaves code
+      //    evaluated before injection holding the original Function, so
+      //    identity checks like Vue 3's opt.type !== Function fail (#3045).
+      //    Replacing window.eval turns direct eval into indirect eval (#2878).
+      //    OpenCLI never enables the CDP Debugger domain, so debugger
+      //    statements in page code do not pause execution anyway.
 
       // 9. Console method fingerprinting defense
       //    When CDP Runtime.enable is called, Chrome replaces console.log etc.

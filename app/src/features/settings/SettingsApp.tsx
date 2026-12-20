@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { WindowDragBar } from '@/components/shared/window-drag-bar';
 import { ScrollArea } from '@/components/ui/scroll-area';
@@ -39,7 +39,7 @@ export function SettingsApp({ onResetWizard }: { onResetWizard?: () => void }) {
   const [language, setLanguage] = useLanguage(environment?.systemLocale);
   const [theme, setTheme] = useTheme();
   const [palette, setPalette] = usePalette();
-  const t = makeT(language);
+  const t = useMemo(() => makeT(language), [language]);
 
   const [page, setPageState] = useState<SettingsPage>(readStoredSettingsPage);
   const [capabilitiesOpen, setCapabilitiesOpen] = useState<boolean>(readCapabilitiesExpanded);
@@ -228,9 +228,9 @@ export function SettingsApp({ onResetWizard }: { onResetWizard?: () => void }) {
       />
 
       <main className="relative flex flex-1 min-w-0 flex-col overflow-hidden bg-background">
-        <WindowDragBar />
+        <WindowDragBar inFlow />
         <ScrollArea className="flex-1 min-h-0">
-          <div className="mx-auto w-full max-w-[780px] px-6 py-6 pb-12">
+          <div className="mx-auto w-full max-w-[780px] px-6 pt-2 pb-12">
             {page === 'overview' && <OverviewPage t={t} />}
             {page === 'capabilities-login' && <KeepalivePage language={language} t={t} />}
             {page === 'capabilities-commands' && (
@@ -320,8 +320,8 @@ export function SettingsApp({ onResetWizard }: { onResetWizard?: () => void }) {
             .catch((err) => toast.error(formatError(err)));
         }}
         onToggleTheme={() => {
-          const next = theme === 'dark' ? 'light' : 'dark';
-          setTheme(next);
+          const isDarkNow = document.documentElement.classList.contains('dark');
+          setTheme(isDarkNow ? 'light' : 'dark');
         }}
         onOpenFeedback={() => {
           setPage('system');
