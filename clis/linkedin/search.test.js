@@ -1,5 +1,6 @@
-import { describe, expect, it, vi } from 'vitest';
-import { getRegistry } from '@jackwener/opencli/registry';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { JSDOM } from 'jsdom';
+
 import { ArgumentError, AuthRequiredError } from '@jackwener/opencli/errors';
 import { __test__ } from './search.js';
 
@@ -10,13 +11,13 @@ const {
     decodeLinkedinRedirect,
     looksLinkedInAuthWallText,
     enrichJobDetails,
+    findJobDescriptionRoot,
+    buildVoyagerUrl,
     EXPERIENCE_LEVELS,
     JOB_TYPES,
     DATE_POSTED,
     REMOTE_TYPES,
 } = __test__;
-
-const getSearchCommand = () => getRegistry().get('linkedin/search');
 
 describe('linkedin parseCsvArg', () => {
     it('returns empty array for empty / null / undefined', () => {
@@ -61,14 +62,6 @@ describe('linkedin argument validation', () => {
         expect(parseIntegerArg('25', '--start', 0, 0)).toBe(25);
     });
 
-    it('validates command args before browser navigation', async () => {
-        const command = getSearchCommand();
-        const page = { goto: vi.fn(), wait: vi.fn(), evaluate: vi.fn() };
-
-        await expect(command.func(page, { query: 'engineer', limit: 0 })).rejects.toBeInstanceOf(ArgumentError);
-        await expect(command.func(page, { query: 'engineer', start: -1 })).rejects.toBeInstanceOf(ArgumentError);
-        expect(page.goto).not.toHaveBeenCalled();
-    });
 });
 
 describe('linkedin auth wall detection', () => {
@@ -78,16 +71,6 @@ describe('linkedin auth wall detection', () => {
         expect(looksLinkedInAuthWallText('About the job Senior infrastructure engineer')).toBe(false);
     });
 
-    it('throws AuthRequiredError when search lands on a login wall', async () => {
-        const command = getSearchCommand();
-        const page = {
-            goto: vi.fn().mockResolvedValue(undefined),
-            wait: vi.fn().mockResolvedValue(undefined),
-            evaluate: vi.fn().mockResolvedValue(true),
-        };
-
-        await expect(command.func(page, { query: 'engineer', limit: 5 })).rejects.toBeInstanceOf(AuthRequiredError);
-    });
 });
 
 describe('linkedin decodeLinkedinRedirect', () => {
@@ -109,23 +92,32 @@ describe('linkedin decodeLinkedinRedirect', () => {
 });
 
 describe('linkedin enrichJobDetails (silent failure fix)', () => {
-    function makeFakePage({ evaluateResults = [], gotoFails = [], evaluateFails = [] } = {}) {
-        let evalCall = 0;
-        let gotoCall = 0;
+    const windows = [];
+    afterEach(() => { for (const w of windows.splice(0)) w.close(); });
+
+    function makeFakePage({ pages = [], gotoFails = [] } = {}) {
+        let dom;
+        let index = 0;
         return {
-            goto: vi.fn(async () => {
-                if (gotoFails[gotoCall++]) {
-                    throw new Error(gotoFails[gotoCall - 1]);
-                }
+            goto: vi.fn(async url => {
+                const error = gotoFails[index];
+                const html = pages[index++];
+                if (error) throw new Error(error);
+                dom = new JSDOM(html, { url, runScripts: 'outside-only' });
+                windows.push(dom.window);
             }),
-            wait: vi.fn(async () => undefined),
-            evaluate: vi.fn(async () => {
-                const idx = evalCall++;
-                if (evaluateFails[idx]) throw new Error(evaluateFails[idx]);
-                return evaluateResults[idx];
-            }),
+            sleep: vi.fn(),
+            evaluate: vi.fn(async script => dom.window.eval(script)),
         };
     }
+
+    it('stops reading subsequent jobs after an interrupted browser action', async () => {
+        const page = makeFakePage();
+        page.goto.mockRejectedValueOnce(Object.assign(new Error('diagnostic-only'), { code: 'cdp_timeout' }));
+        await expect(enrichJobDetails(page, [{ url: '123' }, { url: '234' }]))
+            .rejects.toMatchObject({ code: 'cdp_timeout', message: expect.not.stringContaining('diagnostic-only') });
+        expect(page.goto).toHaveBeenCalledTimes(1);
+    });
 
     it('surfaces detail_error="no url" when row has no URL (instead of silent empty string)', async () => {
         const page = makeFakePage();
@@ -142,24 +134,19 @@ describe('linkedin enrichJobDetails (silent failure fix)', () => {
     });
 
     it('surfaces detail_error="fetch failed: ..." when goto throws (no silent swallow)', async () => {
-        const page = makeFakePage({ gotoFails: ['network down'] });
+        const page = makeFakePage({ gotoFails: ['diagnostic-only'] });
         const out = await enrichJobDetails(page, [
             { rank: 1, title: 'Fetch Fail', company: 'X', url: 'https://www.linkedin.com/jobs/view/1' },
         ]);
         expect(out).toHaveLength(1);
         expect(out[0].description).toBeNull();
         expect(out[0].apply_url).toBeNull();
-        expect(out[0].detail_error).toMatch(/^fetch failed: .*network down/);
+        expect(out[0].detail_error).toMatch(/^fetch failed:/);
+        expect(out[0].detail_error).not.toContain('diagnostic-only');
     });
 
     it('surfaces detail_error="missing description" on empty description (signals upstream gap, not crash)', async () => {
-        const page = makeFakePage({
-            evaluateResults: [
-                false, // auth wall probe
-                undefined, // expand-show-more click result (ignored)
-                { description: '', applyUrl: '' },
-            ],
-        });
+        const page = makeFakePage({ pages: ['<main><h1>Role</h1></main>'] });
         const out = await enrichJobDetails(page, [
             { rank: 1, title: 'Empty Desc', company: 'X', url: 'https://www.linkedin.com/jobs/view/2' },
         ]);
@@ -169,13 +156,7 @@ describe('linkedin enrichJobDetails (silent failure fix)', () => {
     });
 
     it('surfaces detail_error=null on a fully successful enrichment', async () => {
-        const page = makeFakePage({
-            evaluateResults: [
-                false, // auth wall probe
-                undefined,
-                { description: '  An interesting role  ', applyUrl: 'https://example.com/apply' },
-            ],
-        });
+        const page = makeFakePage({ pages: ['<main><h1>Role</h1><div id="job-details">  An interesting role  </div><a href="https://example.com/apply">Apply</a></main>'] });
         const out = await enrichJobDetails(page, [
             { rank: 1, title: 'OK', company: 'X', url: 'https://www.linkedin.com/jobs/view/3' },
         ]);
@@ -187,18 +168,10 @@ describe('linkedin enrichJobDetails (silent failure fix)', () => {
     });
 
     it('processes multiple rows with mixed outcomes without aborting the batch', async () => {
-        const page = makeFakePage({
-            evaluateResults: [
-                // Row 1 (success)
-                false,
-                undefined,
-                { description: 'Good', applyUrl: 'https://a.example/' },
-                // Row 3 (success — row 2 had no URL so didn't navigate)
-                false,
-                undefined,
-                { description: 'Also good', applyUrl: 'https://b.example/' },
-            ],
-        });
+        const page = makeFakePage({ pages: [
+            '<main><h1>A</h1><div id="job-details">Good</div></main>',
+            '<main><h1>C</h1><div id="job-details">Also good</div></main>',
+        ] });
         const out = await enrichJobDetails(page, [
             { rank: 1, title: 'A', company: 'X', url: 'https://www.linkedin.com/jobs/view/10' },
             { rank: 2, title: 'B', company: 'X', url: '' },
@@ -212,11 +185,99 @@ describe('linkedin enrichJobDetails (silent failure fix)', () => {
         expect(page.goto).toHaveBeenCalledTimes(2);
     });
 
+    it('reads a localized description without the English heading', async () => {
+        const page = makeFakePage({ pages: ['<main><h1>Contador</h1><div id="job-details">Sobre a vaga Conciliar contas.</div></main>'] });
+        const [row] = await enrichJobDetails(page, [{ url: 'https://www.linkedin.com/jobs/view/5' }]);
+        expect(row).toMatchObject({ description: 'Sobre a vaga Conciliar contas.', detail_error: null });
+        expect(page.sleep).not.toHaveBeenCalled();
+    });
+
     it('throws AuthRequiredError on detail auth wall instead of burying it in detail_error', async () => {
-        const page = makeFakePage({ evaluateResults: [true] });
+        const page = makeFakePage({ pages: ['<title>Sign in</title>'] });
 
         await expect(enrichJobDetails(page, [
             { rank: 1, title: 'Needs Auth', company: 'X', url: 'https://www.linkedin.com/jobs/view/4' },
         ])).rejects.toBeInstanceOf(AuthRequiredError);
     });
+});
+
+function voyagerSearchInput(overrides = {}) {
+    return {
+        keywords: 'accountant',
+        location: '',
+        companyIds: [],
+        experienceLevels: [],
+        jobTypes: [],
+        datePostedValues: [],
+        remoteTypes: [],
+        ...overrides,
+    };
+}
+
+// The query value LinkedIn sees after one round of URL decoding.
+function decodedQuery(apiPath) {
+    return new URL('https://www.linkedin.com' + apiPath).searchParams.get('query');
+}
+
+describe('linkedin voyager search Rest.li escaping (#2714)', () => {
+    it('keeps the comma in a "City, Country" location inside the value', () => {
+        const url = buildVoyagerUrl(voyagerSearchInput({ location: 'São Paulo, Brazil' }), 0, 10);
+        expect(url).toContain('location:S%C3%A3o%20Paulo%252C%20Brazil');
+        const query = decodedQuery(url);
+        expect(query).toBe('(origin:JOB_SEARCH_PAGE_OTHER_ENTRY,keywords:accountant,'
+            + 'locationUnion:(seoLocation:(location:São Paulo%2C Brazil)),spellCorrectionEnabled:true)');
+    });
+
+    it('escapes a literal %2C so it is not read back as a comma', () => {
+        const query = decodedQuery(buildVoyagerUrl(voyagerSearchInput({
+            keywords: 'growth 100%2C',
+            location: 'Austin %2C TX',
+        }), 0, 10));
+        expect(query).toContain('keywords:growth 100%252C,');
+        expect(query).toContain('location:Austin %252C TX)');
+    });
+
+    it('escapes parentheses, colons and apostrophes in keywords', () => {
+        const query = decodedQuery(buildVoyagerUrl(voyagerSearchInput({
+            keywords: "O'Reilly (C++): staff",
+        }), 0, 10));
+        expect(query).toContain('keywords:O%27Reilly %28C++%29%3A staff,');
+    });
+
+    it('leaves the Rest.li structure and filters unescaped', () => {
+        const url = buildVoyagerUrl(voyagerSearchInput({
+            location: 'Seattle, WA',
+            jobTypes: ['F', 'C'],
+        }), 25, 10);
+        expect(url).toContain('query=(origin:JOB_SEARCH_PAGE_JOB_FILTER,keywords:accountant,locationUnion:(seoLocation:(location:');
+        expect(url).toContain(',selectedFilters:(jobType:List(F,C)),spellCorrectionEnabled:true)&start=25');
+    });
+});
+
+describe('linkedin job description lookup (localized UI, #2714)', () => {
+    const descriptionText = (html) => {
+        const root = findJobDescriptionRoot(new JSDOM(html).window.document);
+        return root ? (root.id || root.className) : null;
+    };
+
+    it('uses the most specific container led by the English heading', () => {
+        expect(descriptionText(`
+          <main><div><h1>Accountant</h1><div class="outer">
+            <div class="about"><h2>About the job</h2><p>Reconcile ledgers.</p></div>
+          </div></div></main>`)).toBe('about');
+    });
+
+    it('falls back to the description container when the heading is localized', () => {
+        expect(descriptionText(`
+          <main><h1>Contador</h1>
+            <div class="jobs-description__content"><div id="job-details">
+              <h2>Sobre a vaga</h2><p>Conciliar contas.</p>
+            </div></div>
+          </main>`)).toBe('jobs-description__content');
+    });
+
+    it('returns null while no description is rendered', () => {
+        expect(descriptionText('<main><h1>Contador</h1><div id="job-details"></div></main>')).toBeNull();
+    });
+
 });

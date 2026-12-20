@@ -1,16 +1,8 @@
-/**
- * WeRead shared helpers: fetch wrappers and formatting.
- *
- * Two API domains:
- * - WEB_API (weread.qq.com/web/*): public, Node.js fetch
- * - API (i.weread.qq.com/*): private, Node.js fetch with cookies from browser
- */
 import { CliError } from '@jackwener/opencli/errors';
 export const WEREAD_DOMAIN = 'weread.qq.com';
 export const WEREAD_WEB_ORIGIN = `https://${WEREAD_DOMAIN}`;
 export const WEREAD_SHELF_URL = `${WEREAD_WEB_ORIGIN}/web/shelf`;
 const WEB_API = `${WEREAD_WEB_ORIGIN}/web`;
-const API = `https://i.${WEREAD_DOMAIN}`;
 export const WEREAD_UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 const WEREAD_AUTH_ERRCODES = new Set([-2010, -2012]);
 function buildCookieHeader(cookies) {
@@ -97,87 +89,59 @@ function buildShelfSnapshotPollScript(storageKeys, requireTrustedIndexes) {
     }))
   `;
 }
-/**
- * Fetch a public WeRead web endpoint (Node.js direct fetch).
- * Used by search and ranking commands (browser: false).
- */
-export async function fetchWebApi(path, params) {
-    const url = new URL(`${WEB_API}${path}`);
-    if (params) {
-        for (const [k, v] of Object.entries(params))
-            url.searchParams.set(k, v);
+// The notebooks API is the only endpoint without a web equivalent.
+// Ask the browser for precisely the URL being requested, never a domain union.
+async function requestApi(path, { page, params, body }) {
+    const origin = path === '/user/notebooks' ? `https://i.${WEREAD_DOMAIN}` : WEB_API;
+    const url = new URL(origin + path);
+    for (const [key, value] of Object.entries(params ?? {})) url.searchParams.set(key, value);
+    const headers = { 'User-Agent': WEREAD_UA };
+    if (page) {
+        const cookies = buildCookieHeader(await page.getCookies({ url: url.href }));
+        if (cookies) headers.Cookie = cookies;
+        headers.Origin = WEREAD_WEB_ORIGIN;
+        headers.Referer = `${WEREAD_WEB_ORIGIN}/`;
     }
-    const resp = await fetch(url.toString(), {
-        headers: { 'User-Agent': WEREAD_UA },
-    });
-    if (!resp.ok) {
-        throw new CliError('FETCH_ERROR', `HTTP ${resp.status} for ${path}`, 'WeRead API may be temporarily unavailable');
+    const options = { headers, signal: AbortSignal.timeout(15000), redirect: 'error' };
+    if (body !== undefined) {
+        headers['Content-Type'] = 'application/json';
+        options.method = 'POST';
+        options.body = JSON.stringify(body);
     }
-    try {
-        return await resp.json();
-    }
-    catch {
-        throw new CliError('PARSE_ERROR', `Invalid JSON response for ${path}`, 'WeRead may have returned an HTML error page');
-    }
-}
-/**
- * Fetch a private WeRead API endpoint with cookies extracted from the browser.
- * The HTTP request itself runs in Node.js to avoid page-context CORS failures.
- *
- * Cookies are collected from both the API subdomain (i.weread.qq.com) and the
- * main domain (weread.qq.com). WeRead may set auth cookies as host-only on
- * weread.qq.com, which won't match i.weread.qq.com in a URL-based lookup.
- */
-export async function fetchPrivateApi(page, path, params) {
-    const url = new URL(`${API}${path}`);
-    if (params) {
-        for (const [k, v] of Object.entries(params))
-            url.searchParams.set(k, v);
-    }
-    const urlStr = url.toString();
-    // Merge cookies from both domains; API-domain cookies take precedence on name collision
-    const [apiCookies, domainCookies] = await Promise.all([
-        page.getCookies({ url: urlStr }),
-        page.getCookies({ domain: WEREAD_DOMAIN }),
-    ]);
-    const merged = new Map();
-    for (const c of domainCookies)
-        merged.set(c.name, c);
-    for (const c of apiCookies)
-        merged.set(c.name, c);
-    const cookieHeader = buildCookieHeader(Array.from(merged.values()));
     let resp;
     try {
-        resp = await fetch(urlStr, {
-            headers: {
-                'User-Agent': WEREAD_UA,
-                'Origin': 'https://weread.qq.com',
-                'Referer': 'https://weread.qq.com/',
-                ...(cookieHeader ? { 'Cookie': cookieHeader } : {}),
-            },
-        });
+        resp = await fetch(url.href, options);
+    } catch {
+        throw new CliError('FETCH_ERROR', `Failed to fetch ${path}`, 'Check connectivity to WeRead and retry');
     }
-    catch (error) {
-        throw new CliError('FETCH_ERROR', `Failed to fetch ${path}: ${error instanceof Error ? error.message : String(error)}`, 'WeRead API may be temporarily unavailable');
-    }
-    let data;
-    try {
-        data = await resp.json();
-    }
-    catch {
-        throw new CliError('PARSE_ERROR', `Invalid JSON response for ${path}`, 'WeRead may have returned an HTML error page');
-    }
-    if (isAuthErrorResponse(resp, data)) {
+    const data = await resp.json().catch(() => null);
+    if (page && isAuthErrorResponse(resp, data)) {
         throw new CliError('AUTH_REQUIRED', 'Not logged in to WeRead', 'Please log in to weread.qq.com in Chrome first');
     }
     if (!resp.ok) {
         throw new CliError('FETCH_ERROR', `HTTP ${resp.status} for ${path}`, 'WeRead API may be temporarily unavailable');
     }
-    if (data?.errcode != null && data.errcode !== 0) {
+    if (!data || typeof data !== 'object') {
+        throw new CliError('PARSE_ERROR', `Invalid JSON response for ${path}`, 'WeRead may have returned an HTML error page');
+    }
+    if (data.errcode != null && Number(data.errcode) !== 0) {
         throw new CliError('API_ERROR', data.errmsg ?? `WeRead API error ${data.errcode}`);
     }
     return data;
 }
+
+export function fetchWebApi(path, params) {
+    return requestApi(path, { params });
+}
+
+export function fetchPrivateApi(page, path, params) {
+    return requestApi(path, { page, params });
+}
+
+export function postWebApi(path, body, page) {
+    return requestApi(path, { page, body });
+}
+
 function getUniqueRawBookIds(snapshot) {
     return Array.from(new Set(snapshot.rawBooks
         .map((book) => String(book?.bookId || '').trim())
@@ -228,7 +192,7 @@ export function buildWebShelfEntries(snapshot, readerUrls = []) {
  */
 async function loadWebShelfSnapshotWithVid(page) {
     await page.goto(WEREAD_SHELF_URL);
-    const cookies = await page.getCookies({ domain: WEREAD_DOMAIN });
+    const cookies = await page.getCookies({ url: WEREAD_SHELF_URL });
     const currentVid = getCurrentVid(cookies);
     if (!currentVid) {
         return { snapshot: { cacheFound: false, rawBooks: [], shelfIndexes: [] }, currentVid: '' };
