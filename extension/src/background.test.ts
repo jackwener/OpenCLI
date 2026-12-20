@@ -352,9 +352,13 @@ describe('background tab isolation', () => {
       return {};
     });
     // chrome.debugger.getTargets lists OOPIFs as type "other"; the tab's own
-    // page target must not leak in, and another tab's frame must be excluded.
+    // page target, root/local frame ids, devtools targets, tab-level root-URL
+    // "other" targets, and other tabs' frames must not leak in.
     (chrome.debugger.getTargets as ReturnType<typeof vi.fn>).mockResolvedValue([
       { id: 'target-1', type: 'page', url: 'http://localhost:8000/oopif.html', tabId: 1 },
+      { id: 'root', type: 'other', url: 'https://should-be-excluded-by-tree-id.example/', tabId: 1 },
+      { id: 'tab-target-other', type: 'other', url: 'http://localhost:8000/oopif.html', tabId: 1 },
+      { id: 'devtools-target', type: 'other', url: 'devtools://devtools/bundled/inspector.html', tabId: 1 },
       { id: 'oopif-abc', type: 'other', url: 'https://example.com/', title: 'Example Domain', tabId: 1 },
       { id: 'oopif-other-tab', type: 'other', url: 'https://elsewhere.test/', tabId: 2 },
     ]);
@@ -392,7 +396,7 @@ describe('background tab isolation', () => {
     const second = await mod.__test__.handleCommand({ id: 'frames-2', action: 'frames', session: 'twitter', surface: 'adapter' });
 
     expect(first.data).toEqual(second.data);
-    expect(first.data.map((frame: { frameId: string }) => frame.frameId)).toEqual(['aaa-frame', 'zzz-frame']);
+    expect((first.data as Array<{ frameId: string }>).map((frame) => frame.frameId)).toEqual(['aaa-frame', 'zzz-frame']);
   });
 
   it('routes exec frameIndex into an out-of-process iframe target by exact id (#2223)', async () => {

@@ -817,8 +817,8 @@ describe('frame dispatch boundaries', () => {
   it('does not evaluate again when a running frame context is destroyed', async () => {
     const { chrome, debuggerApi, debuggerEventListeners } = createChromeMock();
     const evaluations = vi.fn();
+    debuggerApi.getTargets = vi.fn(async () => [{ id: 'checkout', type: 'other', tabId: 1, url: 'https://pay.example/' }]);
     debuggerApi.sendCommand = vi.fn(async (_target: unknown, method: string, params?: any) => {
-      if (method === 'Target.getTargets') return { targetInfos: [{ targetId: 'checkout', type: 'iframe' }] };
       if (method === 'Runtime.evaluate' && params?.expression === 'submit()') {
         evaluations();
         if (params.contextId) throw new Error('Execution context was destroyed.');
@@ -839,13 +839,11 @@ describe('frame dispatch boundaries', () => {
   it('does not dispatch after frame resolution consumed the command budget', async () => {
     vi.useFakeTimers();
     const { chrome, debuggerApi } = createChromeMock();
-    debuggerApi.sendCommand = vi.fn(async (_target: unknown, method: string) => {
-      if (method === 'Target.getTargets') {
-        vi.setSystemTime(Date.now() + 1000);
-        return { targetInfos: [{ targetId: 'checkout', type: 'iframe' }] };
-      }
-      return { result: { value: 'ok' } };
+    debuggerApi.getTargets = vi.fn(async () => {
+      vi.setSystemTime(Date.now() + 1000);
+      return [{ id: 'checkout', type: 'other', tabId: 1, url: 'https://pay.example/' }];
     });
+    debuggerApi.sendCommand = vi.fn(async () => ({ result: { value: 'ok' } }));
     vi.stubGlobal('chrome', chrome);
     const mod = await import('./cdp');
     await expect(mod.evaluateInFrame(1, 'submit()', 'checkout', false, 500)).rejects.toMatchObject({ code: 'command_expired' });
