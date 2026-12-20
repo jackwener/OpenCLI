@@ -3560,6 +3560,60 @@
   },
   {
     "site": "bilibili",
+    "name": "watch-later",
+    "description": "List videos in your Bilibili Watch Later queue (稍后再看)",
+    "access": "read",
+    "domain": "www.bilibili.com",
+    "strategy": "cookie",
+    "browser": true,
+    "args": [
+      {
+        "name": "limit",
+        "type": "int",
+        "default": 50,
+        "required": false,
+        "help": "Maximum number of videos to return (positive integer, default 50)"
+      }
+    ],
+    "columns": [
+      "bvid",
+      "title",
+      "author",
+      "url"
+    ],
+    "type": "js",
+    "modulePath": "bilibili/watch-later.js",
+    "sourceFile": "bilibili/watch-later.js",
+    "navigateBefore": "https://www.bilibili.com"
+  },
+  {
+    "site": "bilibili",
+    "name": "watch-later-add",
+    "description": "Save a video to your Bilibili Watch Later queue (稍后再看)",
+    "access": "write",
+    "domain": "www.bilibili.com",
+    "strategy": "cookie",
+    "browser": true,
+    "args": [
+      {
+        "name": "video",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "BVID or Bilibili video URL"
+      }
+    ],
+    "columns": [
+      "bvid",
+      "status"
+    ],
+    "type": "js",
+    "modulePath": "bilibili/watch-later-add.js",
+    "sourceFile": "bilibili/watch-later-add.js",
+    "navigateBefore": "https://www.bilibili.com"
+  },
+  {
+    "site": "bilibili",
     "name": "whoami",
     "description": "Show the current logged-in bilibili account",
     "access": "read",
@@ -13254,6 +13308,49 @@
     "sourceFile": "github/auth.js",
     "navigateBefore": false,
     "siteSession": "persistent"
+  },
+  {
+    "site": "github-trending",
+    "name": "developers",
+    "description": "GitHub Trending developers (public, no login). Filter by --language and --since.",
+    "access": "read",
+    "domain": "github.com",
+    "strategy": "public",
+    "browser": false,
+    "args": [
+      {
+        "name": "since",
+        "type": "string",
+        "default": "daily",
+        "required": false,
+        "help": "Time range: daily / weekly / monthly"
+      },
+      {
+        "name": "language",
+        "type": "string",
+        "default": "",
+        "required": false,
+        "help": "Filter by programming language slug, e.g. python, rust, \"c++\""
+      },
+      {
+        "name": "limit",
+        "type": "int",
+        "default": 25,
+        "required": false,
+        "help": "Number of developers to return (max 25)"
+      }
+    ],
+    "columns": [
+      "rank",
+      "username",
+      "name",
+      "popular_repo",
+      "popular_repo_description",
+      "url"
+    ],
+    "type": "js",
+    "modulePath": "github-trending/developers.js",
+    "sourceFile": "github-trending/developers.js"
   },
   {
     "site": "github-trending",
