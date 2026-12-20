@@ -36,7 +36,7 @@ opencli browser click 'role=button[name="Save"][exact]' --session research
 1. **Observe (`snapshot` / `state`)**:
    - Scope large SPAs instead of dumping full trees: pass positional `[target]` (`e12`,
      `role=main`, `dialog`, CSS), `-i` (`--interactive`), `--depth <n>`, and `--max-chars <n>`
-     (returns `{ truncated, totalChars }` with recovery hints).
+     (returns `{ truncated, total_chars, hint }` with recovery hints).
    - Child frames and open Shadow DOM are traversed inline. `--source ax` uses the CDP AX
      tree; `--diagnostics` adds title, URL, and SSR state globals (`__NEXT_DATA__`, etc.).
 2. **Target & act atomically** (`click`, `dblclick`, `hover`, `focus`, `fill`, `clear`,
@@ -74,7 +74,7 @@ opencli browser run-code 'async (page, arg) => {
   `getByAltText`, `getByTitle`, `getByTestId`, `getByRef`, `locator`, `frameLocator`,
   `.filter`, `.first`, `.last`, `.nth`) auto-wait (`timeout` in **ms**, default `8000`)
   and dispatch trusted atomic input.
-- Returns `{ result, truncated?, totalChars?, logs, changes }`. Reserve `eval [--frame <i>]`
+- Returns `{ result, truncated?, total_chars?, logs, changes }`. Reserve `eval [--frame <i>]`
   for read-only in-page JS inspection.
 
 ## Extraction, waits, network, and console

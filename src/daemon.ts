@@ -535,7 +535,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       ) {
         const surface = body.surface === 'adapter' ? 'adapter' : 'browser';
         activityKey = getSessionLeaseKey(route.connection!.contextId, surface, body.session.trim());
-        if (body.action === 'close-window' || body.action === 'close-owned-tab') {
+        if (body.action === 'close-window' || body.action === 'close-owned-tab' || body.action === 'finish') {
           sessionActivity.delete(activityKey);
           activityKey = undefined;
         } else {
