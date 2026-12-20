@@ -11941,7 +11941,7 @@
       "title",
       "price",
       "currency",
-      "originalPrice",
+      "original_price",
       "location",
       "badge",
       "image",

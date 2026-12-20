@@ -1,9 +1,12 @@
 import { describe, expect, it, vi } from 'vitest';
+import { JSDOM } from 'jsdom';
 import { getRegistry } from '@jackwener/opencli/registry';
 import { ArgumentError, AuthRequiredError, CommandExecutionError, EmptyResultError } from '@jackwener/opencli/errors';
 import { __test__ } from './marketplace-search.js';
 
 const {
+  buildExtractScript,
+  buildScrollScript,
   buildSearchUrl,
   normalizeRows,
   optionalDays,
@@ -19,6 +22,7 @@ function makePage(overrides = {}) {
   return {
     goto: vi.fn().mockResolvedValue(undefined),
     evaluate: vi.fn().mockResolvedValue({ status: 'no_rows', href: '', rows: [], diagnostics: {} }),
+    sleep: vi.fn().mockResolvedValue(undefined),
     ...overrides,
   };
 }
@@ -27,29 +31,37 @@ function okPayload(rows, href = 'https://www.facebook.com/marketplace/category/s
   return { status: 'ok', href, rows, diagnostics: { anchorCount: rows.length } };
 }
 
+function makeCards(n) {
+  return Array.from({ length: n }, (_, i) => ({
+    ...CARD_BIKE,
+    itemId: String(i + 1),
+    ariaLabel: `Item ${i + 1}, $${i + 1}, Holt, MI, listing ${i + 1}`,
+  }));
+}
+
 const CARD_BIKE = {
-  id: '1727594701690671',
-  label: 'Bike. 20” mongoose, $50, Holt, MI, listing 1727594701690671',
-  spans: ['$50', '$50', 'Bike. 20” mongoose', 'Bike. 20” mongoose', 'Holt, MI', 'Holt, MI'],
-  image: 'https://scontent.xx.fbcdn.net/v/t39.84726-6/bike.jpg',
+  itemId: '1727594701690671',
+  ariaLabel: 'Bike. 20” mongoose, $50, Holt, MI, listing 1727594701690671',
+  spanTexts: ['$50', '$50', 'Bike. 20” mongoose', 'Bike. 20” mongoose', 'Holt, MI', 'Holt, MI'],
+  imgSrc: 'https://scontent.xx.fbcdn.net/v/t39.84726-6/bike.jpg',
 };
 const CARD_JUST_LISTED = {
-  id: '1441153484591442',
-  label: 'Guardian Balance Bike, $100, Dewitt, MI, listing 1441153484591442',
-  spans: ['Just listed', 'Just listed', '$100', '$100', 'Guardian Balance Bike', 'Dewitt, MI'],
-  image: '',
+  itemId: '1441153484591442',
+  ariaLabel: 'Guardian Balance Bike, $100, Dewitt, MI, listing 1441153484591442',
+  spanTexts: ['Just listed', 'Just listed', '$100', '$100', 'Guardian Balance Bike', 'Dewitt, MI'],
+  imgSrc: '',
 };
 const CARD_REDUCED = {
-  id: '1567958064993284',
-  label: 'Schwinn steel bike vintage, $60, reduced from $100, Chicago, IL, listing 1567958064993284',
-  spans: ['$60', '$100', 'Schwinn steel bike vintage', 'Chicago, IL'],
-  image: '',
+  itemId: '1567958064993284',
+  ariaLabel: 'Schwinn steel bike vintage, $60, reduced from $100, Chicago, IL, listing 1567958064993284',
+  spanTexts: ['$60', '$100', 'Schwinn steel bike vintage', 'Chicago, IL'],
+  imgSrc: '',
 };
 const CARD_SHIPPED = {
-  id: '1060564333042157',
-  label: 'North Face Borealis Black Backpack, $40, , listing 1060564333042157',
-  spans: ['$40', 'North Face Borealis Black Backpack'],
-  image: '',
+  itemId: '1060564333042157',
+  ariaLabel: 'North Face Borealis Black Backpack, $40, , listing 1060564333042157',
+  spanTexts: ['$40', 'North Face Borealis Black Backpack'],
+  imgSrc: '',
 };
 
 describe('facebook marketplace-search helpers', () => {
@@ -63,13 +75,21 @@ describe('facebook marketplace-search helpers', () => {
     expect(parsePrice('')).toBeNull();
   });
 
+  it('rejects bare currency symbols and non-numeric price fragments instead of parsing as 0', () => {
+    expect(parsePrice('$')).toBeNull();
+    expect(parsePrice('CA$')).toBeNull();
+    expect(parsePrice('€.')).toBeNull();
+    expect(parsePrice('£,')).toBeNull();
+    expect(parsePrice('Free 10')).toBeNull();
+  });
+
   it('parses the standard aria-label shape', () => {
-    expect(parseListingLabel(CARD_BIKE.label)).toEqual({
+    expect(parseListingLabel(CARD_BIKE.ariaLabel)).toEqual({
       id: '1727594701690671',
       title: 'Bike. 20” mongoose',
       price: 50,
       currency: '$',
-      originalPrice: null,
+      original_price: null,
       location: 'Holt, MI',
     });
   });
@@ -80,13 +100,13 @@ describe('facebook marketplace-search helpers', () => {
       title: 'Trek, 21 speed, mint',
       price: 250,
       currency: '$',
-      originalPrice: 300,
+      original_price: 300,
       location: 'Troy, MI',
     });
   });
 
   it('returns null location for shipped-only items with an empty location segment', () => {
-    expect(parseListingLabel(CARD_SHIPPED.label)).toMatchObject({
+    expect(parseListingLabel(CARD_SHIPPED.ariaLabel)).toMatchObject({
       id: '1060564333042157',
       title: 'North Face Borealis Black Backpack',
       price: 40,
@@ -101,11 +121,11 @@ describe('facebook marketplace-search helpers', () => {
   });
 
   it('falls back to span order when the label is unusable', () => {
-    expect(parseListingSpans(CARD_JUST_LISTED.spans)).toEqual({
+    expect(parseListingSpans(CARD_JUST_LISTED.spanTexts)).toEqual({
       title: 'Guardian Balance Bike',
       price: 100,
       currency: '$',
-      originalPrice: null,
+      original_price: null,
       location: 'Dewitt, MI',
     });
     expect(parseListingSpans(['no', 'price'])).toBeNull();
@@ -120,7 +140,7 @@ describe('facebook marketplace-search helpers', () => {
       title: 'Bike. 20” mongoose',
       price: 50,
       currency: '$',
-      originalPrice: null,
+      original_price: null,
       location: 'Holt, MI',
       badge: null,
       image: 'https://scontent.xx.fbcdn.net/v/t39.84726-6/bike.jpg',
@@ -128,12 +148,12 @@ describe('facebook marketplace-search helpers', () => {
     });
     expect(rows[1].badge).toBe('Just listed');
     expect(rows[1].image).toBeNull();
-    expect(rows[2].originalPrice).toBe(100);
+    expect(rows[2].original_price).toBe(100);
     expect(rows[3].location).toBeNull();
   });
 
   it('uses the span fallback when a card has no aria-label', () => {
-    const rows = normalizeRows([{ ...CARD_BIKE, label: '' }], 10);
+    const rows = normalizeRows([{ ...CARD_BIKE, ariaLabel: '' }], 10);
     expect(rows[0]).toMatchObject({ title: 'Bike. 20” mongoose', price: 50, location: 'Holt, MI' });
   });
 
@@ -171,10 +191,55 @@ describe('facebook marketplace-search helpers', () => {
     expect(optionalLocation('')).toBeNull();
     expect(() => optionalLocation('east lansing')).toThrow(ArgumentError);
   });
+
+  it('deduplicates listing IDs inside buildScrollScript so duplicate card anchors do not inflate count', async () => {
+    expect(typeof buildScrollScript).toBe('function');
+    const dom = new JSDOM(`
+      <div>
+        <a href="/marketplace/item/101/?ref=search">Photo</a>
+        <a href="/marketplace/item/101/?ref=title">Title</a>
+        <a href="/marketplace/item/202/">Photo</a>
+        <a href="/marketplace/item/202/?ref=badge">Badge</a>
+        <a href="/marketplace/item/not-an-id/">Invalid</a>
+      </div>
+    `, { url: 'https://www.facebook.com/marketplace/category/search/?query=bike' });
+    dom.window.scrollTo = vi.fn();
+    const count = await Function('window', 'document', `return ${buildScrollScript(0)};`)(dom.window, dom.window.document);
+    expect(dom.window.scrollTo).toHaveBeenCalled();
+    expect(count).toBe(2);
+  });
+
+  it('extracts deduplicated cards from DOM via buildExtractScript', () => {
+    const dom = new JSDOM(`
+      <div role="main">
+        <a href="/marketplace/item/1727594701690671/" aria-label="Bike. 20” mongoose, $50, Holt, MI, listing 1727594701690671">
+          <img src="https://scontent.xx.fbcdn.net/v/t39.84726-6/bike.jpg" />
+          <span>$50</span><span>Bike. 20” mongoose</span><span>Holt, MI</span>
+        </a>
+        <a href="/marketplace/item/1727594701690671/?ref=dup" aria-label="Duplicate"></a>
+      </div>
+    `, { url: 'https://www.facebook.com/marketplace/chicago/search?query=bike' });
+    const payload = Function('window', 'document', 'location', `return ${buildExtractScript(10)};`)(
+      dom.window,
+      dom.window.document,
+      dom.window.location,
+    );
+    expect(payload.status).toBe('ok');
+    expect(payload.rows).toHaveLength(1);
+    const normalized = normalizeRows(payload.rows, 10);
+    expect(normalized[0]).toMatchObject({
+      id: '1727594701690671',
+      title: 'Bike. 20” mongoose',
+      price: 50,
+      currency: '$',
+      original_price: null,
+      location: 'Holt, MI',
+    });
+  });
 });
 
 describe('facebook marketplace-search command', () => {
-  it('is registered with the expected args and columns', () => {
+  it('is registered with the expected args and snake_case columns', () => {
     const command = getRegistry().get('facebook/marketplace-search');
     expect(command).toBeDefined();
     expect(command.access).toBe('read');
@@ -182,7 +247,7 @@ describe('facebook marketplace-search command', () => {
       'query', 'location', 'limit', 'min-price', 'max-price', 'sort', 'days', 'exact',
     ]);
     expect(command.columns).toEqual([
-      'index', 'id', 'title', 'price', 'currency', 'originalPrice', 'location', 'badge', 'image', 'url',
+      'index', 'id', 'title', 'price', 'currency', 'original_price', 'location', 'badge', 'image', 'url',
     ]);
   });
 
@@ -192,29 +257,76 @@ describe('facebook marketplace-search command', () => {
       evaluate: vi.fn().mockResolvedValue(okPayload([CARD_BIKE, CARD_JUST_LISTED], 'https://www.facebook.com/marketplace/chicago/search?query=bike')),
     });
 
-    const rows = await command.func(page, { query: 'bike', location: 'chicago', limit: 5, 'min-price': 10, 'max-price': 500, sort: 'newest' });
+    const rows = await command.func(page, { query: 'bike', location: 'chicago', limit: 2, 'min-price': 10, 'max-price': 500, sort: 'newest', exact: 'true' });
 
     expect(page.goto).toHaveBeenCalledWith(
-      'https://www.facebook.com/marketplace/chicago/search?query=bike&minPrice=10&maxPrice=500&sortBy=creation_time_descend',
+      'https://www.facebook.com/marketplace/chicago/search?query=bike&minPrice=10&maxPrice=500&sortBy=creation_time_descend&exact=true',
       { settleMs: 4000 },
     );
-    // limit <= page size: extract only, no scroll round
+    // limit met on first poll: extract only, no scroll round or sleep
     expect(page.evaluate).toHaveBeenCalledTimes(1);
+    expect(page.sleep).not.toHaveBeenCalled();
     expect(rows.map((r) => r.title)).toEqual(['Bike. 20” mongoose', 'Guardian Balance Bike']);
     expect(rows[1].badge).toBe('Just listed');
   });
 
-  it('scrolls for more cards when limit exceeds one batch and stops once enough are loaded', async () => {
+  it('treats exact="false" as false rather than truthy', async () => {
+    const command = getRegistry().get('facebook/marketplace-search');
+    const page = makePage({
+      evaluate: vi.fn().mockResolvedValue(okPayload([CARD_BIKE])),
+    });
+
+    await command.func(page, { query: 'bike', limit: 1, exact: 'false' });
+
+    expect(page.goto).toHaveBeenCalledWith(
+      'https://www.facebook.com/marketplace/category/search/?query=bike',
+      { settleMs: 4000 },
+    );
+  });
+
+  it('polls while Marketplace cards are still hydrating and returns once limit is visible', async () => {
     const command = getRegistry().get('facebook/marketplace-search');
     const evaluate = vi.fn()
-      .mockResolvedValueOnce(24) // scroll round 1
+      .mockResolvedValueOnce({ status: 'no_rows', href: 'https://www.facebook.com/marketplace/category/search/?query=bike', rows: [], diagnostics: { anchorCount: 0 } })
+      .mockResolvedValueOnce(okPayload([CARD_BIKE]))
+      .mockResolvedValueOnce(okPayload([CARD_BIKE, CARD_JUST_LISTED]));
+    const page = makePage({ evaluate });
+
+    const rows = await command.func(page, { query: 'bike', limit: 2 });
+
+    expect(evaluate).toHaveBeenCalledTimes(3);
+    expect(page.sleep).toHaveBeenCalledTimes(2);
+    expect(page.sleep).toHaveBeenCalledWith(2);
+    expect(rows).toHaveLength(2);
+  });
+
+  it('waits until row count stabilizes before returning a partial result', async () => {
+    const command = getRegistry().get('facebook/marketplace-search');
+    const evaluate = vi.fn()
+      .mockResolvedValueOnce(okPayload([CARD_BIKE]))
+      .mockResolvedValueOnce(okPayload([CARD_BIKE, CARD_JUST_LISTED]))
+      .mockResolvedValue(okPayload([CARD_BIKE, CARD_JUST_LISTED]));
+    const page = makePage({ evaluate });
+
+    const rows = await command.func(page, { query: 'bike', limit: 5 });
+
+    // 1 -> 2 -> 2 (stable 1) -> 2 (stable 2) => stop
+    expect(evaluate).toHaveBeenCalledTimes(4);
+    expect(rows).toHaveLength(2);
+  });
+
+  it('scrolls for more cards when limit exceeds one batch and stops once enough unique listings are loaded', async () => {
+    const command = getRegistry().get('facebook/marketplace-search');
+    const evaluate = vi.fn()
+      .mockResolvedValueOnce(okPayload(makeCards(24))) // initial hydration check (>= PAGE_SIZE)
+      .mockResolvedValueOnce(32) // scroll round 1
       .mockResolvedValueOnce(42) // scroll round 2 -> >= limit, stop
-      .mockResolvedValueOnce(okPayload(Array.from({ length: 40 }, (_, i) => ({ ...CARD_BIKE, id: String(i + 1), label: `Item ${i + 1}, $${i + 1}, Holt, MI, listing ${i + 1}` }))));
+      .mockResolvedValueOnce(okPayload(makeCards(40))); // final extract
     const page = makePage({ evaluate });
 
     const rows = await command.func(page, { query: 'bike', limit: 40 });
 
-    expect(evaluate).toHaveBeenCalledTimes(3);
+    expect(evaluate).toHaveBeenCalledTimes(4);
     expect(rows).toHaveLength(40);
     expect(rows[39].id).toBe('40');
   });
@@ -222,85 +334,66 @@ describe('facebook marketplace-search command', () => {
   it('stops scrolling after two stalled rounds', async () => {
     const command = getRegistry().get('facebook/marketplace-search');
     const evaluate = vi.fn()
-      .mockResolvedValueOnce(24)
+      .mockResolvedValueOnce(okPayload(makeCards(24))) // initial hydration check
       .mockResolvedValueOnce(24) // stalled 1
       .mockResolvedValueOnce(24) // stalled 2 -> stop
-      .mockResolvedValueOnce(okPayload([CARD_BIKE]));
+      .mockResolvedValueOnce(okPayload(makeCards(24))); // final extract
     const page = makePage({ evaluate });
 
     const rows = await command.func(page, { query: 'bike', limit: 60 });
 
     expect(evaluate).toHaveBeenCalledTimes(4);
-    expect(rows).toHaveLength(1);
+    expect(rows).toHaveLength(24);
   });
 
-  it('retries once when the bridge rejects the first navigation', async () => {
+  it('does not retry navigation at the adapter level; rejected navigation is a typed failure', async () => {
     const command = getRegistry().get('facebook/marketplace-search');
-    const goto = vi.fn()
-      .mockRejectedValueOnce(new Error('Navigation rejected.'))
-      .mockResolvedValueOnce(undefined);
-    const page = makePage({ goto, evaluate: vi.fn().mockResolvedValue(okPayload([CARD_BIKE])) });
+    const goto = vi.fn().mockRejectedValueOnce(new Error('Navigation rejected.'));
+    const newTab = vi.fn();
+    const page = makePage({ goto, newTab, evaluate: vi.fn().mockResolvedValue(okPayload([CARD_BIKE])) });
 
-    const rows = await command.func(page, { query: 'bike' });
-
-    expect(goto).toHaveBeenCalledTimes(2);
-    expect(rows).toHaveLength(1);
-  });
-
-  it('falls back to a new tab when navigation is rejected twice', async () => {
-    const command = getRegistry().get('facebook/marketplace-search');
-    const goto = vi.fn().mockRejectedValue(new Error('Navigation rejected.'));
-    const newTab = vi.fn().mockResolvedValue('tab-2');
-    const setActivePage = vi.fn();
-    const page = makePage({ goto, newTab, setActivePage, evaluate: vi.fn().mockResolvedValue(okPayload([CARD_BIKE])) });
-
-    const rows = await command.func(page, { query: 'bike' });
-
-    expect(goto).toHaveBeenCalledTimes(2);
-    expect(newTab).toHaveBeenCalledWith(expect.stringContaining('/marketplace/category/search/?query=bike'));
-    expect(setActivePage).toHaveBeenCalledWith('tab-2');
-    expect(rows).toHaveLength(1);
-  });
-
-  it('does not retry non-navigation errors', async () => {
-    const command = getRegistry().get('facebook/marketplace-search');
-    const goto = vi.fn().mockRejectedValue(new Error('Extension not connected'));
-    const page = makePage({ goto });
-
-    await expect(command.func(page, { query: 'bike' })).rejects.toThrow(CommandExecutionError);
+    await expect(command.func(page, { query: 'bike', limit: 1 })).rejects.toThrow(CommandExecutionError);
     expect(goto).toHaveBeenCalledTimes(1);
+    expect(newTab).not.toHaveBeenCalled();
+    expect(page.evaluate).not.toHaveBeenCalled();
   });
 
-  it('raises AuthRequiredError when Facebook shows a login page', async () => {
+  it('checks auth wall BEFORE scrolling when limit exceeds one batch', async () => {
     const command = getRegistry().get('facebook/marketplace-search');
-    const page = makePage({ evaluate: vi.fn().mockResolvedValue({ status: 'auth', href: 'https://www.facebook.com/login/', rows: [], diagnostics: {} }) });
+    const evaluate = vi.fn().mockResolvedValue({ status: 'auth', href: 'https://www.facebook.com/login/', rows: [], diagnostics: {} });
+    const page = makePage({ evaluate });
 
-    await expect(command.func(page, { query: 'bike' })).rejects.toThrow(AuthRequiredError);
+    await expect(command.func(page, { query: 'bike', limit: 60 })).rejects.toThrow(AuthRequiredError);
+    expect(evaluate).toHaveBeenCalledTimes(1);
+    expect(page.sleep).not.toHaveBeenCalled();
   });
 
-  it('raises ArgumentError when Facebook drops an unknown location slug', async () => {
+  it('checks --location redirect BEFORE scrolling when limit exceeds one batch', async () => {
     const command = getRegistry().get('facebook/marketplace-search');
-    const page = makePage({
-      evaluate: vi.fn().mockResolvedValue(okPayload([CARD_BIKE], 'https://www.facebook.com/marketplace/category/search/?query=bike')),
-    });
+    const evaluate = vi.fn().mockResolvedValue(okPayload(makeCards(24), 'https://www.facebook.com/marketplace/category/search/?query=bike'));
+    const page = makePage({ evaluate });
 
-    await expect(command.func(page, { query: 'bike', location: 'eastlansing' })).rejects.toThrow(/did not recognize --location/);
+    await expect(command.func(page, { query: 'bike', location: 'eastlansing', limit: 60 })).rejects.toThrow(/did not recognize --location/);
+    expect(evaluate).toHaveBeenCalledTimes(1);
+    expect(page.sleep).not.toHaveBeenCalled();
   });
 
-  it('raises EmptyResultError when no cards rendered at all', async () => {
+  it('stops polling at bounded deadline and raises EmptyResultError when no cards rendered at all', async () => {
     const command = getRegistry().get('facebook/marketplace-search');
     const page = makePage({ evaluate: vi.fn().mockResolvedValue({ status: 'no_rows', href: '', rows: [], diagnostics: { anchorCount: 0 } }) });
 
-    await expect(command.func(page, { query: 'zzzz' })).rejects.toThrow(EmptyResultError);
+    await expect(command.func(page, { query: 'zzzz', limit: 5 })).rejects.toThrow(EmptyResultError);
+    expect(page.evaluate).toHaveBeenCalledTimes(15);
+    expect(page.sleep).toHaveBeenCalledTimes(14);
   });
 
   it('raises CommandExecutionError when cards rendered but none parsed', async () => {
     const command = getRegistry().get('facebook/marketplace-search');
     const page = makePage({
-      evaluate: vi.fn().mockResolvedValue({ status: 'ok', href: '', rows: [{ id: '1', label: 'garbage', spans: ['garbage'], image: '' }], diagnostics: { anchorCount: 1 } }),
+      evaluate: vi.fn().mockResolvedValue({ status: 'ok', href: '', rows: [{ itemId: '1', ariaLabel: 'garbage', spanTexts: ['garbage'], imgSrc: '' }], diagnostics: { anchorCount: 1 } }),
     });
 
-    await expect(command.func(page, { query: 'bike' })).rejects.toThrow(CommandExecutionError);
+    await expect(command.func(page, { query: 'bike', limit: 1 })).rejects.toThrow(CommandExecutionError);
   });
 
   it('rejects bad arguments before touching the browser', async () => {

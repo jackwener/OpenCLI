@@ -19,6 +19,9 @@ import { cli, Strategy } from '@jackwener/opencli/registry';
 const MAX_LIMIT = 100;
 const PAGE_SIZE = 24; // cards Facebook renders per scroll batch
 const MAX_SCROLL_ROUNDS = 12;
+const HYDRATE_POLL_INTERVAL_S = 2;
+const HYDRATE_POLL_ATTEMPTS = 15;
+const HYDRATE_STABLE_POLLS = 2;
 const SORT_MAP = {
   best: null,
   newest: 'creation_time_descend',
@@ -35,7 +38,11 @@ function requireQuery(value) {
 }
 
 function requireLimit(value) {
-  const n = Number(value ?? 20);
+  const raw = value ?? 20;
+  if (typeof raw === 'boolean' || (typeof raw === 'string' && !raw.trim())) {
+    throw new ArgumentError(`facebook marketplace-search --limit must be an integer between 1 and ${MAX_LIMIT}`);
+  }
+  const n = Number(raw);
   if (!Number.isInteger(n) || n < 1 || n > MAX_LIMIT) {
     throw new ArgumentError(`facebook marketplace-search --limit must be an integer between 1 and ${MAX_LIMIT}`);
   }
@@ -44,6 +51,9 @@ function requireLimit(value) {
 
 function optionalPrice(value, flag) {
   if (value === undefined || value === null || value === '') return null;
+  if (typeof value === 'boolean' || (typeof value === 'string' && !value.trim())) {
+    throw new ArgumentError(`facebook marketplace-search ${flag} must be a non-negative number`);
+  }
   const n = Number(value);
   if (!Number.isFinite(n) || n < 0) {
     throw new ArgumentError(`facebook marketplace-search ${flag} must be a non-negative number`);
@@ -72,6 +82,9 @@ function requireSort(value) {
 
 function optionalDays(value) {
   if (value === undefined || value === null || value === '') return null;
+  if (typeof value === 'boolean' || (typeof value === 'string' && !value.trim())) {
+    throw new ArgumentError(`facebook marketplace-search --days must be one of: ${DAYS_CHOICES.join(', ')}`);
+  }
   const n = Number(value);
   if (!DAYS_CHOICES.includes(n)) {
     throw new ArgumentError(`facebook marketplace-search --days must be one of: ${DAYS_CHOICES.join(', ')}`);
@@ -95,15 +108,15 @@ function buildSearchUrl(opts) {
 }
 
 // "$1,234" / "CA$80" / "€50" / "£9.99" / "Free" → { price, currency }
-const PRICE_RE = /^(free|[A-Z]{0,3}[$€£¥₹])\s?([\d.,]*)$/i;
+const PRICE_RE = /^(?:(free)|([A-Z]{0,3}[$€£¥₹])\s?(\d[\d.,]*))$/i;
 
 function parsePrice(text) {
   const m = String(text ?? '').trim().match(PRICE_RE);
   if (!m) return null;
-  if (/^free$/i.test(m[1])) return { price: 0, currency: null };
-  const n = Number(m[2].replace(/,/g, ''));
+  if (m[1]) return { price: 0, currency: null };
+  const n = Number(m[3].replace(/,/g, ''));
   if (!Number.isFinite(n)) return null;
-  return { price: n, currency: m[1] };
+  return { price: n, currency: m[2] };
 }
 
 // Parse Facebook's card aria-label. Returns null when the label does not have
@@ -122,10 +135,10 @@ function parseListingLabel(label) {
   const priced = parsePrice(parts[priceIdx]);
   const title = parts.slice(0, priceIdx).join(', ');
   const rest = parts.slice(priceIdx + 1);
-  let originalPrice = null;
+  let original_price = null;
   if (rest.length && /^reduced from /i.test(rest[0])) {
     const orig = parsePrice(rest.shift().replace(/^reduced from /i, ''));
-    originalPrice = orig ? orig.price : null;
+    original_price = orig ? orig.price : null;
   }
   const location = rest.join(', ').trim();
   return {
@@ -133,7 +146,7 @@ function parseListingLabel(label) {
     title,
     price: priced.price,
     currency: priced.currency,
-    originalPrice,
+    original_price,
     location: location || null,
   };
 }
@@ -155,7 +168,7 @@ function parseListingSpans(spans) {
     title: after[0],
     price: priced.price,
     currency: priced.currency,
-    originalPrice: null,
+    original_price: null,
     location: after[1] || null,
   };
 }
@@ -165,34 +178,30 @@ function unwrapBrowserResult(value) {
   return value;
 }
 
-function isNavigationRejected(error) {
-  return /Navigation rejected/i.test(String(error?.message || error));
+function isLocationRedirected(location, href) {
+  return Boolean(
+    location
+    && typeof href === 'string'
+    && href
+    && !href.toLowerCase().includes(`/marketplace/${location}/`),
+  );
 }
 
-// The Browser Bridge occasionally rejects the very first navigation of a
-// fresh automation tab ("Navigation rejected") and succeeds immediately on
-// retry. Mirror google/images.js: retry once, then fall back to a new tab.
-async function navigateWithRetry(page, url) {
-  const opts = { settleMs: 4000 };
-  try {
-    await page.goto(url, opts);
-    return;
-  } catch (error) {
-    if (!isNavigationRejected(error)) throw error;
+function assertValidPayload(payload, location) {
+  if (!payload || typeof payload !== 'object' || !Array.isArray(payload.rows)) {
+    throw new CommandExecutionError('facebook marketplace-search returned malformed extraction payload');
   }
-  try {
-    await page.goto(url, opts);
-    return;
-  } catch (error) {
-    if (!isNavigationRejected(error)) throw error;
-    if (typeof page.newTab === 'function' && typeof page.setActivePage === 'function') {
-      const pageId = await page.newTab(url);
-      if (pageId) {
-        await page.setActivePage(pageId);
-        return;
-      }
-    }
-    throw error;
+  if (payload.status === 'auth') {
+    throw new AuthRequiredError('www.facebook.com', 'Open Chrome and log in to Facebook before retrying.');
+  }
+  // Facebook silently drops an unknown city slug and redirects to
+  // /marketplace/category/search/ (the account's saved location). Surface
+  // that instead of returning results for the wrong place.
+  if (isLocationRedirected(location, payload.href)) {
+    throw new ArgumentError(
+      `Facebook did not recognize --location "${location}" and fell back to your saved location. ` +
+      'Use the city slug or numeric city id from a Marketplace URL (e.g. chicago, nyc, 108659242498155); only major cities have a named slug. Omit --location to use your saved location.',
+    );
   }
 }
 
@@ -208,13 +217,20 @@ function isAuthPageJs() {
 }
 
 // Scroll to the bottom, give Facebook a moment to append the next batch, and
-// report how many listing cards are present.
-function buildScrollScript() {
+// report how many unique listing IDs are present so duplicate card anchors do
+// not prematurely stop scrolling.
+function buildScrollScript(delayMs = 1200) {
   return `(async () => {
     const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     window.scrollTo(0, document.body.scrollHeight);
-    await sleep(1200);
-    return document.querySelectorAll('a[href*="/marketplace/item/"]').length;
+    await sleep(${delayMs});
+    const ids = new Set();
+    for (const a of document.querySelectorAll('a[href*="/marketplace/item/"]')) {
+      const href = a.getAttribute('href') || '';
+      const idMatch = href.match(/\\/marketplace\\/item\\/(\\d+)/);
+      if (idMatch) ids.add(idMatch[1]);
+    }
+    return ids.size;
   })()`;
 }
 
@@ -238,10 +254,10 @@ function buildExtractScript(limit) {
       const spans = Array.from(a.querySelectorAll('span')).map((s) => clean(s.textContent)).filter(Boolean);
       const img = a.querySelector('img');
       rows.push({
-        id,
-        label: clean(a.getAttribute('aria-label')),
-        spans,
-        image: img ? (img.currentSrc || img.src || '') : '',
+        itemId: id,
+        ariaLabel: clean(a.getAttribute('aria-label')),
+        spanTexts: spans,
+        imgSrc: img ? (img.currentSrc || img.src || '') : '',
       });
       if (rows.length >= limit) break;
     }
@@ -258,25 +274,52 @@ function buildExtractScript(limit) {
   })()`;
 }
 
+// Marketplace SPA cards can stream in after the initial settle window. Poll
+// with a bounded deadline (matching facebook/search.js) until enough cards for
+// the first batch appear, the count holds steady, or an auth wall / location
+// redirect short-circuits immediately.
+async function extractMarketplaceRows(page, limit, location) {
+  const stopTarget = limit > PAGE_SIZE ? PAGE_SIZE : limit;
+  let payload;
+  let previousCount = -1;
+  let stablePolls = 0;
+  for (let attempt = 0; attempt < HYDRATE_POLL_ATTEMPTS; attempt += 1) {
+    if (attempt > 0) await page.sleep(HYDRATE_POLL_INTERVAL_S);
+    payload = unwrapBrowserResult(await page.evaluate(buildExtractScript(limit)));
+    if (!payload || typeof payload !== 'object' || !Array.isArray(payload.rows)) return payload;
+    if (payload.status === 'auth' || isLocationRedirected(location, payload.href)) return payload;
+    const count = payload.rows.length;
+    if (count >= stopTarget) return payload;
+    stablePolls = count === previousCount ? stablePolls + 1 : 0;
+    if (count > 0 && stablePolls >= HYDRATE_STABLE_POLLS) return payload;
+    previousCount = count;
+  }
+  return payload;
+}
+
 const BADGE_RE = /^(Just listed|Pending|Sold|Free shipping|Ships to you|Sponsored)$/i;
 
 function normalizeRows(rawRows, limit) {
   const out = [];
   for (const raw of rawRows) {
-    const parsed = parseListingLabel(raw.label) || parseListingSpans(raw.spans);
+    const itemId = raw.itemId ?? raw.id;
+    const ariaLabel = raw.ariaLabel ?? raw.label;
+    const spanTexts = raw.spanTexts ?? raw.spans;
+    const imgSrc = raw.imgSrc ?? raw.image;
+    const parsed = parseListingLabel(ariaLabel) || parseListingSpans(spanTexts);
     if (!parsed || !parsed.title) continue;
-    const badge = (raw.spans || []).find((s) => BADGE_RE.test(String(s).trim())) || null;
+    const badge = (spanTexts || []).find((s) => BADGE_RE.test(String(s).trim())) || null;
     out.push({
       index: out.length + 1,
-      id: String(raw.id),
+      id: String(itemId),
       title: parsed.title,
       price: parsed.price,
       currency: parsed.currency,
-      originalPrice: parsed.originalPrice,
+      original_price: parsed.original_price,
       location: parsed.location,
       badge: badge ? String(badge).trim() : null,
-      image: raw.image || null,
-      url: `https://www.facebook.com/marketplace/item/${raw.id}/`,
+      image: imgSrc || null,
+      url: `https://www.facebook.com/marketplace/item/${itemId}/`,
     });
     if (out.length >= limit) break;
   }
@@ -295,11 +338,11 @@ async function searchMarketplace(page, kwargs) {
   }
   const sort = requireSort(kwargs.sort);
   const days = optionalDays(kwargs.days);
-  const exact = kwargs.exact === true;
+  const exact = kwargs.exact === true || kwargs.exact === 'true';
 
   const url = buildSearchUrl({ query, location, minPrice, maxPrice, sort, days, exact });
   try {
-    await navigateWithRetry(page, url);
+    await page.goto(url, { settleMs: 4000 });
   } catch (err) {
     throw new CommandExecutionError(
       `Failed to open Facebook Marketplace search: ${err instanceof Error ? err.message : err}`,
@@ -307,9 +350,21 @@ async function searchMarketplace(page, kwargs) {
     );
   }
 
+  let payload;
+  try {
+    payload = await extractMarketplaceRows(page, limit, location);
+  } catch (err) {
+    throw new CommandExecutionError(
+      `Failed to read Facebook Marketplace results: ${err instanceof Error ? err.message : err}`,
+      'Facebook may not have rendered or the Marketplace markup may have changed.',
+    );
+  }
+  // Validate auth wall and --location redirect BEFORE scrolling.
+  assertValidPayload(payload, location);
+
   // Facebook renders ~24 cards per batch; scroll for more when asked for more.
-  if (limit > PAGE_SIZE) {
-    let prev = -1;
+  if (limit > PAGE_SIZE && payload.rows.length > 0 && payload.rows.length < limit) {
+    let prev = payload.rows.length;
     let stalled = 0;
     for (let i = 0; i < MAX_SCROLL_ROUNDS; i += 1) {
       let count = 0;
@@ -323,32 +378,16 @@ async function searchMarketplace(page, kwargs) {
       }
       prev = count;
     }
-  }
 
-  let payload;
-  try {
-    payload = unwrapBrowserResult(await page.evaluate(buildExtractScript(limit)));
-  } catch (err) {
-    throw new CommandExecutionError(
-      `Failed to read Facebook Marketplace results: ${err instanceof Error ? err.message : err}`,
-      'Facebook may not have rendered or the Marketplace markup may have changed.',
-    );
-  }
-  if (!payload || typeof payload !== 'object' || !Array.isArray(payload.rows)) {
-    throw new CommandExecutionError('facebook marketplace-search returned malformed extraction payload');
-  }
-  if (payload.status === 'auth') {
-    throw new AuthRequiredError('www.facebook.com', 'Open Chrome and log in to Facebook before retrying.');
-  }
-
-  // Facebook silently drops an unknown city slug and redirects to
-  // /marketplace/category/search/ (the account's saved location). Surface
-  // that instead of returning results for the wrong place.
-  if (location && typeof payload.href === 'string' && !payload.href.includes(`/marketplace/${location}/`)) {
-    throw new ArgumentError(
-      `Facebook did not recognize --location "${location}" and fell back to your saved location. ` +
-      'Use the city slug or numeric city id from a Marketplace URL (e.g. chicago, nyc, 108659242498155); only major cities have a named slug. Omit --location to use your saved location.',
-    );
+    try {
+      payload = unwrapBrowserResult(await page.evaluate(buildExtractScript(limit)));
+    } catch (err) {
+      throw new CommandExecutionError(
+        `Failed to read Facebook Marketplace results: ${err instanceof Error ? err.message : err}`,
+        'Facebook may not have rendered or the Marketplace markup may have changed.',
+      );
+    }
+    assertValidPayload(payload, location);
   }
 
   const rows = normalizeRows(payload.rows, limit);
@@ -377,16 +416,16 @@ const command = {
   browser: true,
   navigateBefore: false,
   args: [
-    { name: 'query', required: true, positional: true, help: 'What to search for, e.g. "road bike"' },
-    { name: 'location', help: 'City slug or numeric city id from a Marketplace URL (chicago, nyc, 108659242498155). Defaults to your saved location' },
+    { name: 'query', type: 'str', required: true, positional: true, help: 'What to search for, e.g. "road bike"' },
+    { name: 'location', type: 'str', help: 'City slug or numeric city id from a Marketplace URL (chicago, nyc, 108659242498155). Defaults to your saved location' },
     { name: 'limit', type: 'int', default: 20, help: `Number of listings (1-${MAX_LIMIT}); scrolls for more than ${PAGE_SIZE}` },
     { name: 'min-price', type: 'int', help: 'Minimum price' },
     { name: 'max-price', type: 'int', help: 'Maximum price' },
-    { name: 'sort', default: 'best', choices: Object.keys(SORT_MAP), help: 'Sort order' },
+    { name: 'sort', type: 'str', default: 'best', choices: Object.keys(SORT_MAP), help: 'Sort order' },
     { name: 'days', type: 'int', help: 'Only listings posted within the last N days (1, 7, 30)' },
     { name: 'exact', type: 'boolean', default: false, help: 'Require an exact phrase match' },
   ],
-  columns: ['index', 'id', 'title', 'price', 'currency', 'originalPrice', 'location', 'badge', 'image', 'url'],
+  columns: ['index', 'id', 'title', 'price', 'currency', 'original_price', 'location', 'badge', 'image', 'url'],
   func: searchMarketplace,
 };
 
@@ -394,6 +433,7 @@ cli(command);
 
 export const __test__ = {
   buildExtractScript,
+  buildScrollScript,
   buildSearchUrl,
   command,
   normalizeRows,

@@ -74,7 +74,7 @@ a successful auth check raises `EmptyResultError` instead of a silent
 | `title` | string | Listing title |
 | `price` | number | Asking price as a plain number; `0` for "Free" |
 | `currency` | string \| null | Currency prefix as shown (`$`, `CA$`, `€`); `null` for "Free" |
-| `originalPrice` | number \| null | Previous price when the card shows "reduced from …"; otherwise `null` |
+| `original_price` | number \| null | Previous price when the card shows "reduced from …"; otherwise `null` |
 | `location` | string \| null | `City, ST` as shown on the card; `null` for shipped-only items |
 | `badge` | string \| null | Card badge such as `Just listed`; otherwise `null` |
 | `image` | string \| null | Thumbnail URL |
