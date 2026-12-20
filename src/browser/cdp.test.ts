@@ -44,6 +44,18 @@ vi.mock('ws', () => ({
 
 import { CDPBridge, CDP_REQUEST_BODY_CAPTURE_LIMIT } from './cdp.js';
 
+it('reports a direct CDP timeout as uncertain once a command was sent', async () => {
+  const bridge = new CDPBridge();
+  const init = vi.spyOn(bridge, 'send').mockResolvedValue({});
+  await bridge.connect({ cdpEndpoint: 'ws://127.0.0.1:9222/devtools/page/1' });
+  init.mockRestore();
+  try {
+    await expect(bridge.send('Runtime.evaluate', { expression: '1' }, 5)).rejects.toMatchObject({ code: 'cdp_timeout' });
+  } finally {
+    await bridge.close();
+  }
+});
+
 describe('CDPBridge cookies', () => {
   beforeEach(() => {
     vi.unstubAllEnvs();
@@ -71,6 +83,16 @@ describe('CDPBridge cookies', () => {
       { name: 'exact', value: '2', domain: 'example.com' },
       { name: 'child', value: '4', domain: 'account.example.com' },
     ]);
+  });
+
+  it('does not query storage without a scope', async () => {
+    vi.stubEnv('OPENCLI_CDP_ENDPOINT', 'ws://127.0.0.1:9222/devtools/page/1');
+    const bridge = new CDPBridge();
+    vi.spyOn(bridge, 'send').mockResolvedValue({ cookies: [] });
+    const page = await bridge.connect();
+    await expect(page.getCookies()).rejects.toMatchObject({ code: 'ARGUMENT' });
+    expect(bridge.send).not.toHaveBeenCalledWith('Storage.getCookies', expect.anything());
+    await bridge.close();
   });
 
   it.each([{}, { cookies: null }, { cookies: [null] }])('rejects malformed cookie responses %j', async result => {
@@ -128,14 +150,33 @@ describe('CDPBridge cookies', () => {
 
     expect(send.mock.calls.filter(([method]) => method !== 'Runtime.evaluate')).toEqual([
       ['Input.insertText', { text: 'hello' }],
-      ['Input.dispatchKeyEvent', { type: 'keyDown', key: 'a', modifiers: 2 }],
-      ['Input.dispatchKeyEvent', { type: 'keyUp', key: 'a', modifiers: 2 }],
+      ['Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'a', code: 'KeyA', windowsVirtualKeyCode: 65, nativeVirtualKeyCode: 65, modifiers: 2 }],
+      ['Input.dispatchKeyEvent', { type: 'keyUp', key: 'a', code: 'KeyA', windowsVirtualKeyCode: 65, nativeVirtualKeyCode: 65, modifiers: 2 }],
       ['Input.dispatchMouseEvent', { type: 'mouseMoved', x: 10, y: 20 }],
       ['Input.dispatchMouseEvent', { type: 'mousePressed', x: 10, y: 20, button: 'left', clickCount: 1 }],
       ['Input.dispatchMouseEvent', { type: 'mouseReleased', x: 10, y: 20, button: 'left', clickCount: 1 }],
       ['Page.handleJavaScriptDialog', { accept: true, promptText: 'ok' }],
       ['Page.getLayoutMetrics', {}],
     ]);
+  });
+
+  it('dispatches native Enter with keyCode 13, code and keypress text (#2751)', async () => {
+    vi.stubEnv('OPENCLI_CDP_ENDPOINT', 'ws://127.0.0.1:9222/devtools/page/1');
+
+    const bridge = new CDPBridge();
+    const send = vi.spyOn(bridge, 'send').mockResolvedValue({ result: { value: 'visible' } });
+
+    const page = await bridge.connect();
+    send.mockClear();
+
+    await page.pressKey('Enter');
+
+    const enter = { key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13, modifiers: 0 };
+    expect(send.mock.calls.filter(([method]) => method === 'Input.dispatchKeyEvent')).toEqual([
+      ['Input.dispatchKeyEvent', { type: 'keyDown', ...enter, text: '\r', unmodifiedText: '\r' }],
+      ['Input.dispatchKeyEvent', { type: 'keyUp', ...enter }],
+    ]);
+    await bridge.close();
   });
 
   it.each(['hidden', 'prerender', undefined])('blocks native input when visibility is %s', async visibility => {

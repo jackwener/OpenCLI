@@ -8,7 +8,6 @@ const { mockHttpDownload, mockMkdirSync } = vi.hoisted(() => ({
     mockMkdirSync: vi.fn(),
 }));
 vi.mock('@jackwener/opencli/download', () => ({
-    formatCookieHeader: vi.fn().mockReturnValue('cookie=value'),
     httpDownload: mockHttpDownload,
 }));
 vi.mock('node:fs', () => ({
@@ -78,7 +77,14 @@ describe('pixiv download', () => {
         // Verify Referer header was passed
         expect(mockHttpDownload).toHaveBeenCalledTimes(2);
         const firstCallOpts = mockHttpDownload.mock.calls[0][2];
+        expect(firstCallOpts).not.toHaveProperty('cookies');
         expect(firstCallOpts.headers).toEqual({ Referer: 'https://www.pixiv.net/' });
+    });
+    it('rejects a non-Pixiv image before sending a request', async () => {
+        const page = createPageMock([{ body: [{ urls: { original: 'https://i.pximg.net.example.test/a.jpg' } }] }]);
+        const rows = await cmd.func(page, { 'illust-id': '12345', output: '/tmp/test' });
+        expect(rows[0].status).toBe('failed');
+        expect(mockHttpDownload).not.toHaveBeenCalled();
     });
     it('handles individual download failures gracefully', async () => {
         mockHttpDownload

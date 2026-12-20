@@ -6,6 +6,7 @@ import {
   _extractLatestExtensionVersionFromReleases as extractLatestExtensionVersionFromReleases,
   _buildUpdateNotices as buildUpdateNotices,
   _EXTENSION_STALE_MS as EXTENSION_STALE_MS,
+  isAppManagedRuntime,
 } from './update-check.js';
 
 describe('extractLatestExtensionVersionFromReleases', () => {
@@ -136,6 +137,32 @@ describe('buildUpdateNotices', () => {
     });
     expect(lines.cli).toContain('v1.0.0 → v1.1.0');
     expect(lines.extension).toContain('v2.0.0 → v2.1.0');
+  });
+
+  it('emits an OpenCLIApp-specific update notice when running inside the bundled App runtime', () => {
+    const lines = buildUpdateNotices({
+      cliVersion: '1.8.6',
+      cache: { lastCheck: now, latestVersion: '2.1.0' },
+      now,
+      appManaged: true,
+    });
+    expect(lines.cli).toContain('v1.8.6 → v2.1.0');
+    expect(lines.cli).toContain('Update OpenCLIApp');
+    expect(lines.cli).not.toContain('Run: npm install -g');
+  });
+
+  it('detects app-managed runtime via OPENCLI_MANAGED_BY_APP or BROWSERBRIDGE_APP_ENDPOINT', () => {
+    expect(isAppManagedRuntime({})).toBe(false);
+    expect(isAppManagedRuntime({ OPENCLI_MANAGED_BY_APP: '0' })).toBe(false);
+    expect(isAppManagedRuntime({ OPENCLI_MANAGED_BY_APP: 'FALSE' })).toBe(false);
+    expect(isAppManagedRuntime({ OPENCLI_MANAGED_BY_APP: 'no' })).toBe(false);
+    expect(isAppManagedRuntime({ OPENCLI_MANAGED_BY_APP: '   ' })).toBe(false);
+    expect(isAppManagedRuntime({ BROWSERBRIDGE_APP_ENDPOINT: '   ' })).toBe(false);
+    // Explicit opt-out overrides BROWSERBRIDGE_APP_ENDPOINT
+    expect(isAppManagedRuntime({ OPENCLI_MANAGED_BY_APP: '0', BROWSERBRIDGE_APP_ENDPOINT: 'unix:///tmp/bb.sock' })).toBe(false);
+    expect(isAppManagedRuntime({ OPENCLI_MANAGED_BY_APP: 'false', BROWSERBRIDGE_APP_ENDPOINT: 'unix:///tmp/bb.sock' })).toBe(false);
+    expect(isAppManagedRuntime({ OPENCLI_MANAGED_BY_APP: '1' })).toBe(true);
+    expect(isAppManagedRuntime({ BROWSERBRIDGE_APP_ENDPOINT: 'unix:///tmp/bb.sock' })).toBe(true);
   });
 });
 

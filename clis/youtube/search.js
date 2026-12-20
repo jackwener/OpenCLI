@@ -1,6 +1,7 @@
 /**
  * YouTube search via initial page state and authenticated InnerTube continuations.
  */
+import { pageReadError } from '../_shared/browser-errors.js';
 import { cli, Strategy } from '@jackwener/opencli/registry';
 import {
     ArgumentError,
@@ -9,11 +10,11 @@ import {
     EmptyResultError,
     TimeoutError,
 } from '@jackwener/opencli/errors';
-import { readYoutubeSapisid, SAPISID_HASH_FN } from './utils.js';
+import { parseYoutubeCount, readYoutubeSapisid, SAPISID_HASH_FN } from './utils.js';
 
 const DEFAULT_LIMIT = 20;
 const MAX_LIMIT = 50;
-const MAX_PAGES = 10;
+const MAX_CONTINUATIONS = 10;
 const REQUEST_TIMEOUT_SECONDS = 15;
 
 const TYPE_FILTERS = {
@@ -68,8 +69,9 @@ cli({
         { name: 'type', default: '', help: 'Filter type: shorts, video, channel, playlist' },
         { name: 'upload', default: '', help: 'Upload date: hour, today, week, month, year' },
         { name: 'sort', default: '', help: 'Sort by: relevance, date, views, rating' },
+        { name: 'partial', type: 'boolean', default: false, help: 'Keep available rows at the continuation cap or on a repeated cursor' },
     ],
-    columns: ['rank', 'title', 'channel', 'channel_avatar', 'video_id', 'views', 'duration', 'published', 'url'],
+    columns: ['rank', 'title', 'channel', 'channel_avatar', 'video_id', 'views', 'duration', 'published', 'url', 'channel_id', 'handle', 'subscribers', 'subscribers_count', 'video_count', 'description'],
     func: async (page, kwargs) => {
         const query = String(kwargs.query || '').trim();
         if (!query) throw new ArgumentError('youtube search query cannot be empty');
@@ -77,6 +79,7 @@ cli({
         const resultType = normalizeChoice(kwargs.type, TYPE_FILTERS, 'type');
         const upload = normalizeChoice(kwargs.upload, UPLOAD_FILTERS, 'upload');
         const sort = normalizeChoice(kwargs.sort, SORT_FILTERS, 'sort');
+        const partial = kwargs.partial === true;
 
         // YouTube accepts one sp parameter. Preserve the existing priority:
         // type > upload > sort.
@@ -92,9 +95,11 @@ cli({
         ${SAPISID_HASH_FN}
 
         const limit = ${limit};
+        const partial = ${partial ? 'true' : 'false'};
         const resultType = ${JSON.stringify(resultType)};
-        const maxPages = ${MAX_PAGES};
+        const maxContinuations = ${MAX_CONTINUATIONS};
         const requestTimeoutMs = ${REQUEST_TIMEOUT_SECONDS * 1000};
+        const parseYoutubeCount = ${parseYoutubeCount.toString()};
         const cfg = window.ytcfg?.data_ || {};
         const apiKey = cfg.INNERTUBE_API_KEY;
         const context = cfg.INNERTUBE_CONTEXT;
@@ -113,8 +118,9 @@ cli({
         }
 
         function absoluteUrl(path) {
-          if (!path) return '';
-          return path.startsWith('http') ? path : 'https://www.youtube.com' + path;
+          if (typeof path !== 'string' || !path || !URL.canParse(path, 'https://www.youtube.com')) return '';
+          const url = new URL(path, 'https://www.youtube.com');
+          return url.origin === 'https://www.youtube.com' && !url.username && !url.password ? url.href : '';
         }
 
         // Channel avatar: thumbnails/sources are smallest-first, so take the last one.
@@ -126,6 +132,14 @@ cli({
           return thumbnails[thumbnails.length - 1]?.url || '';
         }
 
+        function videoDuration(video) {
+          const duration = readText(video?.lengthText);
+          if (duration) return duration;
+          const live = video?.badges?.some(b => b?.metadataBadgeRenderer?.style === 'BADGE_STYLE_TYPE_LIVE_NOW')
+            || video?.thumbnailOverlays?.some(b => b?.thumbnailOverlayTimeStatusRenderer?.style === 'LIVE');
+          return live ? 'LIVE' : null;
+        }
+
         function fromVideo(video) {
           const path = video?.navigationEndpoint?.commandMetadata?.webCommandMetadata?.url
             || (video?.videoId ? '/watch?v=' + video.videoId : '');
@@ -135,7 +149,7 @@ cli({
             channel_avatar: readAvatar(video),
             video_id: video?.videoId || '',
             views: readText(video?.viewCountText) || readText(video?.shortViewCountText),
-            duration: readText(video?.lengthText) || 'LIVE',
+            duration: videoDuration(video),
             published: readText(video?.publishedTimeText),
             url: absoluteUrl(path),
           }];
@@ -178,16 +192,39 @@ cli({
           const path = channel?.navigationEndpoint?.commandMetadata?.webCommandMetadata?.url
             || channel?.navigationEndpoint?.browseEndpoint?.canonicalBaseUrl
             || (channel?.channelId ? '/channel/' + channel.channelId : '');
-          const handleCandidate = readText(channel?.subscriberCountText);
-          return [channel?.channelId || channel?.navigationEndpoint?.browseEndpoint?.browseId || '', {
+          const channelId = channel?.channelId || channel?.navigationEndpoint?.browseEndpoint?.browseId || '';
+          // YouTube overloads these two text fields by locale/surface: one of them
+          // is the @handle, the other the subscriber count; videoCountText may
+          // also hold the count when the handle sits in subscriberCountText.
+          const subText = readText(channel?.subscriberCountText);
+          const vidText = readText(channel?.videoCountText);
+          const canonical = channel?.navigationEndpoint?.browseEndpoint?.canonicalBaseUrl || '';
+          const handle = [
+            readText(channel?.channelHandleText),
+            canonical.startsWith('/@') ? canonical.slice(1) : '',
+            subText.startsWith('@') ? subText : '',
+            vidText.startsWith('@') ? vidText : '',
+          ].find(Boolean) || '';
+          const videoCountCandidate = /video|vidéo|vídeo|视频|影片/i.test(vidText) ? vidText : '';
+          const subscribers = [
+            !subText.startsWith('@') ? subText : '',
+            !vidText.startsWith('@') && vidText !== videoCountCandidate ? vidText : '',
+          ].find(Boolean) || '';
+          return [channelId, {
             title: readText(channel?.title),
-            channel: handleCandidate.startsWith('@') ? handleCandidate : '',
+            channel: handle,
             channel_avatar: readAvatar(channel, true),
             video_id: '',
-            views: readText(channel?.videoCountText) || (!handleCandidate.startsWith('@') ? handleCandidate : ''),
+            views: videoCountCandidate || subscribers,
             duration: 'CHANNEL',
             published: '',
             url: absoluteUrl(path),
+            channel_id: channelId || null,
+            handle: handle || null,
+            subscribers: subscribers || null,
+            subscribers_count: parseYoutubeCount(subscribers),
+            video_count: parseYoutubeCount(videoCountCandidate),
+            description: readText(channel?.descriptionSnippet) || null,
           }];
         }
 
@@ -227,14 +264,24 @@ cli({
           const entries = [];
           const pageIds = new Set();
           const cursors = [];
-          const messages = [];
-          let malformed = 0;
+          const empty = rows => Array.isArray(rows) && !rows.length;
+          let explicitEnd = empty(payload?.contents?.items);
+          let malformed = false;
 
           function push(entry) {
             const [searchId, row] = entry || [];
-            if (!searchId) return;
-            if (!row?.title || !row?.url) {
-              malformed += 1;
+            if (typeof searchId !== 'string' || !/^[a-zA-Z0-9_-]+$/.test(searchId) || !row?.title?.trim() || !row?.url) {
+              malformed = true;
+              return;
+            }
+            const url = new URL(row.url);
+            if (row.video_id) {
+              const parts = url.pathname.split('/');
+              const linked = url.pathname === '/watch' ? url.searchParams.get('v')
+                : ['shorts', 'live', 'embed'].includes(parts[1]) ? parts[2] : null;
+              if (linked !== searchId) { malformed = true; return; }
+            } else if (url.pathname.startsWith('/channel/') && url.pathname.split('/')[2] !== searchId) {
+              malformed = true;
               return;
             }
             if (pageIds.has(searchId)) return;
@@ -244,10 +291,17 @@ cli({
 
           function visit(value) {
             if (!value || typeof value !== 'object') return;
+            // A recognized empty collection is an end. An arbitrary object
+            // without a cursor is not evidence of completion.
+            if (empty(value.appendContinuationItemsAction?.continuationItems)
+                || empty(value.reloadContinuationItemsCommand?.continuationItems)
+                || empty(value.sectionListContinuation?.contents)
+                || empty(value.sectionListRenderer?.contents)
+                || readText(value.messageRenderer?.text).trim()) explicitEnd = true;
             if (!resultType || resultType === 'video') {
-              if (value.videoRenderer?.videoId) push(fromVideo(value.videoRenderer));
+              if (value.videoRenderer) push(fromVideo(value.videoRenderer));
             } else if (resultType === 'shorts') {
-              if (value.reelItemRenderer?.videoId) push(fromLegacyShort(value.reelItemRenderer));
+              if (value.reelItemRenderer) push(fromLegacyShort(value.reelItemRenderer));
               if (value.shortsLockupViewModel) push(fromShortLockup(value.shortsLockupViewModel));
             } else if (resultType === 'channel') {
               if (value.channelRenderer) push(fromChannel(value.channelRenderer));
@@ -259,9 +313,10 @@ cli({
             }
 
             const cursor = value.continuationItemRenderer?.continuationEndpoint?.continuationCommand?.token;
-            if (cursor) cursors.push(cursor);
-            const message = readText(value.messageRenderer?.text);
-            if (message) messages.push(message);
+            if (value.continuationItemRenderer) {
+              if (typeof cursor !== 'string' || !cursor.trim()) malformed = true;
+              else cursors.push(cursor);
+            }
             for (const child of Object.values(value)) visit(child);
           }
 
@@ -269,8 +324,7 @@ cli({
           return {
             entries,
             nextCursor: cursors[cursors.length - 1] || null,
-            message: messages[0] || '',
-            malformed,
+            malformed: malformed || (!explicitEnd && !entries.length && !cursors.length),
           };
         }
 
@@ -299,7 +353,7 @@ cli({
             });
           } catch (error) {
             if (error?.name === 'AbortError' || error?.name === 'TimeoutError') return { error: 'timeout' };
-            return { error: 'transport', message: String(error?.message || error) };
+            return { error: 'transport', message: 'YouTube search request failed' };
           }
 
           if (response.status === 401 || (response.status === 403 && signedIn)) {
@@ -310,16 +364,16 @@ cli({
           let payload;
           try {
             payload = await response.json();
-          } catch (error) {
-            return { error: 'json', message: String(error?.message || error) };
+          } catch {
+            return { error: 'json', message: 'YouTube search returned invalid JSON' };
           }
           const upstreamStatus = payload?.error?.status || '';
           const upstreamCode = Number(payload?.error?.code || 0);
           if (upstreamCode === 401 || upstreamStatus === 'UNAUTHENTICATED') {
-            return { error: 'auth', message: upstreamStatus || 'YouTube search authentication failed' };
+            return { error: 'auth', message: 'YouTube search authentication failed' };
           }
           if (payload?.error) {
-            return { error: 'api', message: upstreamStatus || payload.error.message || 'YouTube search API error' };
+            return { error: 'api', message: 'YouTube search API error' };
           }
           if (signedIn && payload?.responseContext?.mainAppWebResponseContext?.loggedOut === true) {
             return { error: 'auth', message: 'YouTube search continuation response is logged out' };
@@ -332,8 +386,9 @@ cli({
         const seenCursors = new Set();
         let pageData = extractPage(initialData);
 
-        for (let pageNumber = 0; pageNumber < maxPages; pageNumber += 1) {
-          if (pageData.malformed > 0) {
+        // The initial page is already loaded. Bound requests, then consume every response once.
+        for (let fetchedCount = 0; ; fetchedCount += 1) {
+          if (pageData.malformed) {
             return { error: 'malformed', message: 'YouTube search returned malformed result rows' };
           }
           for (const [searchId, row] of pageData.entries) {
@@ -346,9 +401,12 @@ cli({
           const cursor = pageData.nextCursor;
           if (!cursor) {
             if (rows.length > 0) return rows;
-            return { error: 'empty', message: pageData.message || 'No YouTube search results found' };
+            return { error: 'empty', message: 'No YouTube search results found' };
           }
-          if (seenCursors.has(cursor)) {
+          const repeated = seenCursors.has(cursor);
+          if (repeated || fetchedCount >= maxContinuations) {
+            if (partial && rows.length > 0) return rows;
+            if (!repeated) return { error: 'page-cap', message: 'YouTube search pagination reached its limit. Use --partial to keep available results.' };
             return { error: 'repeated-cursor', message: 'YouTube search repeated a continuation cursor' };
           }
           seenCursors.add(cursor);
@@ -356,10 +414,10 @@ cli({
           if (fetched.error) return fetched;
           pageData = extractPage(fetched.payload);
         }
-
-        return { error: 'page-cap', message: 'YouTube search pagination stopped before satisfying the requested limit' };
       })()
-    `);
+    `).catch(error => {
+            throw pageReadError(error, 'Could not read YouTube search results.', 'Check that the search page is still open.');
+        });
 
         if (Array.isArray(result)) return result;
         if (result?.error === 'auth') {

@@ -1,46 +1,77 @@
-import { readInstagramJsonJs, runInstagramRead } from './_shared/read-response.js';
-import { cli } from '@jackwener/opencli/registry';
+import { ArgumentError } from '@jackwener/opencli/errors';
+import { cli, Strategy } from '@jackwener/opencli/registry';
+import { normalizeInstagramUsername, readInstagramWeb } from './_shared/web-client.js';
+
+// Pinned collaborations may have a different post author. The matching grid request
+// identifies the profile, and the response order is the order displayed by Instagram.
+async function grid({ next, limit }) {
+    const types = new Map([[1, 'photo'], [2, 'video'], [8, 'carousel']]);
+    const rows = [];
+    const ids = new Set();
+    const cursors = new Set();
+    const count = value => Number.isSafeInteger(value) && value >= 0 ? value : null;
+    let after = null;
+    for (let page = 1; page <= 5; page++) {
+        const { data } = await next(after);
+        const connection = data.xdt_api__v1__feed__user_timeline_graphql_connection;
+        if (!Array.isArray(connection?.edges)) throw 'malformed';
+        const before = rows.length;
+        for (const edge of connection.edges) {
+            const node = edge?.node;
+            const raw = node?.pk ?? node?.id;
+            if (typeof raw !== 'string' || !/^[1-9]\d*(?:_\d+)?$/.test(raw)) throw 'malformed';
+            const id = raw.split('_')[0];
+            if (ids.has(id)) continue;
+            const type = types.get(node.media_type);
+            if (!type) throw 'malformed';
+            const date = new Date(node.taken_at * 1000);
+            const code = typeof node.code === 'string' && /^[\w-]+$/.test(node.code) ? node.code : '';
+            ids.add(id);
+            rows.push({
+                index: rows.length + 1,
+                caption: typeof node.caption?.text === 'string' ? node.caption.text.replace(/[\r\n]+/g, ' ').slice(0, 100) : '',
+                likes: count(node.like_count),
+                comments: count(node.comment_count),
+                type,
+                date: node.taken_at && Number.isFinite(date.getTime()) ? date.toLocaleDateString() : '',
+                id,
+                url: code ? 'https://www.instagram.com/p/' + code + '/' : '',
+            });
+            if (rows.length === limit) return rows;
+        }
+        const info = connection.page_info;
+        if (info?.has_next_page === false) {
+            if (!rows.length) throw 'empty';
+            return rows;
+        }
+        after = info?.end_cursor;
+        if (info?.has_next_page !== true || !after || typeof after !== 'string') throw 'malformed';
+        if (rows.length === before || cursors.has(after) || page === 5) throw 'incomplete';
+        cursors.add(after);
+        window.scrollTo(0, document.documentElement.scrollHeight);
+    }
+}
+
 cli({
     site: 'instagram',
     name: 'user',
     access: 'read',
-    description: 'Get recent posts from an Instagram user',
+    description: 'Get visible posts in Instagram profile grid order',
     domain: 'www.instagram.com',
-    args: [
-        { name: 'username', required: true, positional: true, help: 'Instagram username' },
-        { name: 'limit', type: 'int', default: 12, help: 'Number of posts' },
-    ],
-    columns: ['index', 'caption', 'likes', 'comments', 'type', 'date'],
+    strategy: Strategy.INTERCEPT,
     browser: true,
     navigateBefore: false,
+    args: [
+        { name: 'username', required: true, positional: true, help: 'Instagram username' },
+        { name: 'limit', type: 'int', default: 12, help: 'Maximum number of posts, across up to five grid pages' },
+    ],
+    columns: ['index', 'caption', 'likes', 'comments', 'type', 'date', 'id', 'url'],
     func: async (page, kwargs) => {
-        await page.goto(`https://www.instagram.com/${encodeURIComponent(String(kwargs.username))}/`);
-        return runInstagramRead(page, `(async () => {
-  const username = ${JSON.stringify(kwargs.username)};
-  const limit = ${JSON.stringify(kwargs.limit)};
-  const headers = { 'X-IG-App-ID': '936619743392459' };
-  ${readInstagramJsonJs()}
-  const opts = { credentials: 'include', headers };
-
-  // Fetch directly by username. web_profile_info is gated for some public
-  // accounts even with a valid session, while this feed endpoint still returns
-  // the same media item shape this command maps.
-  const r2 = await fetch(
-    'https://www.instagram.com/api/v1/feed/user/' + encodeURIComponent(username) + '/username/?count=' + limit,
-    opts
-  );
-  if (!r2.ok) throw new Error('Instagram feed-by-username failed: HTTP ' + r2.status);
-  const d2 = await readInstagramJson(r2, 'Instagram feed-by-username');
-  if (!Array.isArray(d2.items)) throw new Error('Instagram feed returned malformed items');
-  return d2.items.slice(0, limit).map((p, i) => ({
-    index: i + 1,
-    caption: (p.caption?.text || '').replace(/\\n/g, ' ').substring(0, 100),
-    likes: p.like_count ?? 0,
-    comments: p.comment_count ?? 0,
-    type: p.media_type === 1 ? 'photo' : p.media_type === 2 ? 'video' : 'carousel',
-    date: p.taken_at ? new Date(p.taken_at * 1000).toLocaleDateString() : '',
-  }));
-})()
-`);
+        const username = normalizeInstagramUsername(kwargs.username);
+        const limit = kwargs.limit ?? 12;
+        if (!Number.isSafeInteger(limit) || limit < 1) throw new ArgumentError('--limit must be a positive integer.');
+        return readInstagramWeb(page, {
+            operation: ['PolarisProfilePostsQuery', 'PolarisProfilePostsTabContentQuery'], username, limit,
+        }, grid);
     },
 });

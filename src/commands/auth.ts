@@ -1,20 +1,20 @@
-import { normalizeOutputFormat } from '../output-format.js';
+import { normalizeOutputFormat, OUTPUT_FORMAT_HELP } from '../output-format.js';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
-import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { loadLazyCommand } from '../adapter-loader.js';
 import { Command, InvalidArgumentError, Option } from 'commander';
+import { getOpenCliConfigDir } from '../config-paths.js';
 import { AuthRequiredError, CommandExecutionError, CliError, getErrorMessage } from '../errors.js';
-import { executeCommand } from '../execution.js';
 import {
   type BrowserCliCommand,
+  type BrowserCommandFunc,
   type CliCommand,
-  type CommandArgs,
-  type InternalCliCommand,
+  type SiteSessionMode,
   fullName,
   getRegistry,
 } from '../registry.js';
 import { render as renderOutput } from '../output.js';
+import type { BrowserCookie, IPage } from '../types.js';
 
 type AuthStatus = 'logged_in' | 'not_logged_in' | 'unknown' | 'error';
 type AuthStatusMode = 'quick' | 'full';
@@ -30,6 +30,8 @@ export interface AuthStatusRow {
   identity: string;
   checked: AuthStatusMode | 'skipped';
   error: string;
+  /** Command that recovers a not_logged_in row, when the site registers a login command. */
+  recovery?: string;
 }
 
 interface AuthStatusOptions {
@@ -47,7 +49,15 @@ export interface AuthRefreshRow {
   last_touched_at: string;
   next_refresh_at: string;
   error: string;
+  /** Command that recovers a not_logged_in row, when the site registers a login command. */
+  recovery?: string;
+  /** Latest session cookie expiry before the refresh, when the site declares its session cookies. */
+  cookie_expiry_before?: string;
+  /** Latest session cookie expiry after the refresh, when the site declares its session cookies. */
+  cookie_expiry_after?: string;
 }
+
+type CookieExpiryFields = Pick<AuthRefreshRow, 'cookie_expiry_before' | 'cookie_expiry_after'>;
 
 interface AuthRefreshOptions {
   sites?: string;
@@ -86,7 +96,7 @@ function parseSiteFilter(raw: string | undefined): Set<string> | null {
 }
 
 function defaultAuthRefreshStatePath(): string {
-  return join(homedir(), '.opencli', 'auth-refresh.json');
+  return join(getOpenCliConfigDir(), 'auth-refresh.json');
 }
 
 function emptyAuthRefreshState(): AuthRefreshState {
@@ -135,13 +145,6 @@ function authWhoamiCommands(): CliCommand[] {
       return cmd.name === 'whoami' && cmd.browser === true && cmd.access === 'read';
     })
     .sort((a, b) => a.site.localeCompare(b.site));
-}
-
-async function loadLazyCommand(cmd: CliCommand): Promise<CliCommand> {
-  const internal = cmd as InternalCliCommand;
-  if (!internal._lazy || !internal._modulePath) return cmd;
-  await import(pathToFileURL(internal._modulePath).href);
-  return getRegistry().get(fullName(cmd)) ?? cmd;
 }
 
 function withTimeoutArg(cmd: CliCommand, timeoutSeconds: number): CliCommand {
@@ -197,9 +200,25 @@ function identitySummary(result: unknown): string {
   return '';
 }
 
-function rowForError(site: string, checked: AuthStatusMode, error: unknown): AuthStatusRow {
+function shellArg(value: string): string {
+  return /^[A-Za-z0-9._@%+=:,/-]+$/.test(value) ? value : `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
+/**
+ * Suggest the site's own login command for a not_logged_in row. Only emitted
+ * when `<site> login` is registered, and scoped to the same --profile the
+ * check ran against so the hint targets the same browser session.
+ */
+function loginRecovery(site: string, profile?: string): { recovery?: string } {
+  const login = getRegistry().get(fullName({ site, name: 'login' }));
+  if (!login || login.browser !== true) return {};
+  const profileArg = profile ? `--profile ${shellArg(profile)} ` : '';
+  return { recovery: `opencli ${profileArg}${site} login` };
+}
+
+function rowForError(site: string, checked: AuthStatusMode, error: unknown, profile?: string): AuthStatusRow {
   if (error instanceof AuthRequiredError) {
-    return { site, status: 'not_logged_in', logged_in: false, identity: '', checked, error: '' };
+    return { site, status: 'not_logged_in', logged_in: false, identity: '', checked, error: '', ...loginRecovery(site, profile) };
   }
   const code = error instanceof CliError ? error.code : '';
   const message = getErrorMessage(error);
@@ -213,15 +232,96 @@ function rowForError(site: string, checked: AuthStatusMode, error: unknown): Aut
   };
 }
 
+function siteUrl(domain: string): string {
+  return domain.startsWith('http://') || domain.startsWith('https://') ? domain : `https://${domain}`;
+}
+
+function declaredSessionCookies(cmd: CliCommand): Set<string> | null {
+  const names = cmd.authStatus?.sessionCookies;
+  if (!Array.isArray(names)) return null;
+  const valid = names.filter((name): name is string => typeof name === 'string' && name.length > 0);
+  return valid.length > 0 ? new Set(valid) : null;
+}
+
+/** Latest positive expiry (epoch seconds) per named session cookie. */
+async function sessionCookieExpiry(page: IPage, url: string, names: Set<string>): Promise<Map<string, number>> {
+  let cookies: unknown;
+  try {
+    cookies = await page.getCookies({ url });
+  } catch {
+    // Expiry is a diagnostic. Not being able to read it must not turn a
+    // successful touch into an error; the row stays `touched` without fields.
+    return new Map();
+  }
+  if (!Array.isArray(cookies)) return new Map();
+  const expiries = new Map<string, number>();
+  for (const cookie of cookies as BrowserCookie[]) {
+    if (!cookie || typeof cookie !== 'object' || !names.has(cookie.name)) continue;
+    const expiry = cookie.expirationDate;
+    // CDP reports -1 for session-only cookies; ignore non-positive or unrepresentable values.
+    if (typeof expiry !== 'number' || !Number.isFinite(expiry) || expiry <= 0) continue;
+    if (Number.isNaN(new Date(expiry * 1000).getTime())) continue;
+    const current = expiries.get(cookie.name);
+    if (current === undefined || expiry > current) expiries.set(cookie.name, expiry);
+  }
+  return expiries;
+}
+
+function latestExpiry(expiries: ReadonlyMap<string, number>): number | null {
+  let latest: number | null = null;
+  for (const expiry of expiries.values()) {
+    if (latest === null || expiry > latest) latest = expiry;
+  }
+  return latest;
+}
+
+function hasExtendedCookieExpiry(
+  before: ReadonlyMap<string, number>,
+  after: ReadonlyMap<string, number>,
+): boolean {
+  for (const [name, afterExpiry] of after) {
+    const beforeExpiry = before.get(name);
+    if (beforeExpiry !== undefined && afterExpiry > beforeExpiry) return true;
+  }
+  return false;
+}
+
+function expiryIso(epochSeconds: number | null): string | undefined {
+  if (epochSeconds === null) return undefined;
+  const date = new Date(epochSeconds * 1000);
+  return Number.isNaN(date.getTime()) ? undefined : date.toISOString();
+}
+
+/**
+ * Reads the declared session cookies' expiry around the refresh so the result
+ * can show whether the session was actually extended. Only cookie names and
+ * expiry timestamps are read; values never leave the browser.
+ */
+function withSessionCookieExpiry(refreshFunc: BrowserCommandFunc, url: string, names: Set<string>): BrowserCommandFunc {
+  return async (page, kwargs, debug) => {
+    const beforeExpiries = await sessionCookieExpiry(page, url, names);
+    const result = await refreshFunc(page, kwargs, debug);
+    const afterExpiries = await sessionCookieExpiry(page, url, names);
+    const before = expiryIso(latestExpiry(beforeExpiries));
+    const after = expiryIso(latestExpiry(afterExpiries));
+    if (before === undefined && after === undefined) return result;
+    const base = result && typeof result === 'object' && !Array.isArray(result) ? result as Record<string, unknown> : {};
+    return {
+      ...base,
+      cookie_expiry_extended: hasExtendedCookieExpiry(beforeExpiries, afterExpiries),
+      ...(before !== undefined ? { cookie_expiry_before: before } : {}),
+      ...(after !== undefined ? { cookie_expiry_after: after } : {}),
+    };
+  };
+}
+
 function refreshCommand(cmd: CliCommand, timeoutSeconds: number): BrowserCliCommand | null {
   if (cmd.browser !== true) return null;
   let refreshFunc = cmd.authStatus?.refresh;
   if (typeof refreshFunc !== 'function') {
     const quickCheck = cmd.authStatus?.quickCheck;
     if (typeof quickCheck !== 'function' || !cmd.domain) return null;
-    const refreshUrl = cmd.domain.startsWith('http://') || cmd.domain.startsWith('https://')
-      ? cmd.domain
-      : `https://${cmd.domain}`;
+    const refreshUrl = siteUrl(cmd.domain);
     refreshFunc = async (page, kwargs, debug) => {
       await page.goto(refreshUrl);
       await page.wait(1);
@@ -233,6 +333,10 @@ function refreshCommand(cmd: CliCommand, timeoutSeconds: number): BrowserCliComm
       return { status: 'touched' };
     };
   }
+  const sessionCookies = declaredSessionCookies(cmd);
+  if (sessionCookies && cmd.domain) {
+    refreshFunc = withSessionCookieExpiry(refreshFunc, siteUrl(cmd.domain), sessionCookies);
+  }
   return withTimeoutArg({
     ...cmd,
     func: refreshFunc,
@@ -242,15 +346,42 @@ function refreshCommand(cmd: CliCommand, timeoutSeconds: number): BrowserCliComm
   }, timeoutSeconds) as BrowserCliCommand;
 }
 
-function normalizeRefreshStatus(result: unknown): 'refreshed' | 'touched' {
+function cookieExpiryFields(result: unknown): CookieExpiryFields {
+  if (!result || typeof result !== 'object' || Array.isArray(result)) return {};
+  const row = result as Record<string, unknown>;
+  const fields: CookieExpiryFields = {};
+  // Re-serialize so only well-formed timestamps reach the output.
+  for (const key of ['cookie_expiry_before', 'cookie_expiry_after'] as const) {
+    const value = row[key];
+    const parsed = typeof value === 'string' ? Date.parse(value) : Number.NaN;
+    if (Number.isFinite(parsed)) fields[key] = new Date(parsed).toISOString();
+  }
+  return fields;
+}
+
+function normalizeRefreshStatus(result: unknown, expiry: CookieExpiryFields): 'refreshed' | 'touched' {
   if (result && typeof result === 'object' && !Array.isArray(result)) {
     const row = result as Record<string, unknown>;
     if (row.status === 'refreshed' || row.refreshed === true) return 'refreshed';
+    if (typeof row.cookie_expiry_extended === 'boolean') {
+      return row.cookie_expiry_extended ? 'refreshed' : 'touched';
+    }
+  }
+  // A later session expiry after the touch is visible evidence of a refresh.
+  // Unknown or unchanged expiry stays the best-effort `touched`.
+  if (expiry.cookie_expiry_before && expiry.cookie_expiry_after
+    && Date.parse(expiry.cookie_expiry_after) > Date.parse(expiry.cookie_expiry_before)) {
+    return 'refreshed';
   }
   return 'touched';
 }
 
-function refreshRowForError(site: string, entry: AuthRefreshSiteState | undefined, error: unknown): AuthRefreshRow {
+function refreshRowForError(
+  site: string,
+  entry: AuthRefreshSiteState | undefined,
+  error: unknown,
+  profile?: string,
+): AuthRefreshRow {
   if (error instanceof AuthRequiredError) {
     return {
       site,
@@ -258,6 +389,7 @@ function refreshRowForError(site: string, entry: AuthRefreshSiteState | undefine
       last_touched_at: entry?.last_touched_at ?? '',
       next_refresh_at: nextRefreshAt(entry),
       error: '',
+      ...loginRecovery(site, profile),
     };
   }
   const code = error instanceof CliError ? error.code : '';
@@ -271,7 +403,24 @@ function refreshRowForError(site: string, entry: AuthRefreshSiteState | undefine
   };
 }
 
-async function runQuick(cmd: CliCommand, opts: { timeoutSeconds: number; profile?: string }): Promise<AuthStatusRow> {
+// Resolve the executor once for each batch, before starting concurrent probes.
+async function createProbe(timeoutSeconds: number, profile: string | undefined, siteSession: SiteSessionMode) {
+  const { executeCommand } = await import('../execution.js');
+  return {
+    timeoutSeconds,
+    profile,
+    execute: (cmd: CliCommand) => executeCommand(cmd, { timeout: timeoutSeconds }, false, {
+      siteSession,
+      keepTab: String(siteSession === 'persistent'),
+      windowMode: 'background',
+      ...(profile ? { profile } : {}),
+    }),
+  };
+}
+
+type ProbeOptions = Awaited<ReturnType<typeof createProbe>>;
+
+async function runQuick(cmd: CliCommand, opts: ProbeOptions): Promise<AuthStatusRow> {
   try {
     const loaded = await loadLazyCommand(cmd);
     const quickCmd = quickCheckCommand(loaded, opts.timeoutSeconds);
@@ -286,18 +435,21 @@ async function runQuick(cmd: CliCommand, opts: { timeoutSeconds: number; profile
       };
     }
 
-    const result = await executeCommand(quickCmd, { timeout: opts.timeoutSeconds } as CommandArgs, false, {
-      siteSession: 'ephemeral',
-      keepTab: 'false',
-      windowMode: 'background',
-      ...(opts.profile ? { profile: opts.profile } : {}),
-    });
+    const result = await opts.execute(quickCmd);
     const loggedIn = normalizeQuickResult(result);
     if (loggedIn === true) {
       return { site: cmd.site, status: 'logged_in', logged_in: true, identity: '', checked: 'quick', error: '' };
     }
     if (loggedIn === false) {
-      return { site: cmd.site, status: 'not_logged_in', logged_in: false, identity: '', checked: 'quick', error: '' };
+      return {
+        site: cmd.site,
+        status: 'not_logged_in',
+        logged_in: false,
+        identity: '',
+        checked: 'quick',
+        error: '',
+        ...loginRecovery(cmd.site, opts.profile),
+      };
     }
     return {
       site: cmd.site,
@@ -308,20 +460,15 @@ async function runQuick(cmd: CliCommand, opts: { timeoutSeconds: number; profile
       error: 'quickCheck returned no boolean logged_in signal',
     };
   } catch (error) {
-    return rowForError(cmd.site, 'quick', error);
+    return rowForError(cmd.site, 'quick', error, opts.profile);
   }
 }
 
-async function runFull(cmd: CliCommand, opts: { timeoutSeconds: number; profile?: string }): Promise<AuthStatusRow> {
+async function runFull(cmd: CliCommand, opts: ProbeOptions): Promise<AuthStatusRow> {
   try {
     const loaded = await loadLazyCommand(cmd);
     const fullCmd = withTimeoutArg(loaded, opts.timeoutSeconds);
-    const result = await executeCommand(fullCmd, { timeout: opts.timeoutSeconds } as CommandArgs, false, {
-      siteSession: 'ephemeral',
-      keepTab: 'false',
-      windowMode: 'background',
-      ...(opts.profile ? { profile: opts.profile } : {}),
-    });
+    const result = await opts.execute(fullCmd);
     const signal = normalizeQuickResult(result);
     if (signal === false) throw new AuthRequiredError(cmd.domain ?? cmd.site);
     const rows = Array.isArray(result) ? result : [result];
@@ -339,13 +486,11 @@ async function runFull(cmd: CliCommand, opts: { timeoutSeconds: number; profile?
       error: '',
     };
   } catch (error) {
-    return rowForError(cmd.site, 'full', error);
+    return rowForError(cmd.site, 'full', error, opts.profile);
   }
 }
 
-async function runRefresh(cmd: CliCommand, opts: {
-  timeoutSeconds: number;
-  profile?: string;
+async function runRefresh(cmd: CliCommand, opts: ProbeOptions & {
   now: Date;
   state: AuthRefreshState;
   force: boolean;
@@ -378,13 +523,9 @@ async function runRefresh(cmd: CliCommand, opts: {
       };
     }
 
-    const result = await executeCommand(refreshCmd, { timeout: opts.timeoutSeconds } as CommandArgs, false, {
-      siteSession: 'persistent',
-      keepTab: 'true',
-      windowMode: 'background',
-      ...(opts.profile ? { profile: opts.profile } : {}),
-    });
-    const status = normalizeRefreshStatus(result);
+    const result = await opts.execute(refreshCmd);
+    const expiry = cookieExpiryFields(result);
+    const status = normalizeRefreshStatus(result, expiry);
     opts.state.sites[stateKey] = {
       ...existing,
       last_attempt_at: attemptAt,
@@ -397,11 +538,12 @@ async function runRefresh(cmd: CliCommand, opts: {
       last_touched_at: attemptAt,
       next_refresh_at: new Date(opts.now.getTime() + AUTH_REFRESH_INTERVAL_MS).toISOString(),
       error: '',
+      ...expiry,
     };
   } catch (error) {
     const status: AuthRefreshStatus = error instanceof AuthRequiredError ? 'not_logged_in' : 'error';
     opts.state.sites[stateKey] = { ...existing, last_attempt_at: attemptAt, last_status: status };
-    return refreshRowForError(cmd.site, existing, error);
+    return refreshRowForError(cmd.site, existing, error, opts.profile);
   }
 }
 
@@ -433,11 +575,9 @@ export async function collectAuthStatus(options: AuthStatusOptions): Promise<Aut
   }
 
   const commands = authWhoamiCommands().filter(cmd => !selectedSites || selectedSites.has(cmd.site));
-  const rows = await mapConcurrent(commands, concurrency, cmd => (
-    mode === 'full'
-      ? runFull(cmd, { timeoutSeconds, profile: options.profile })
-      : runQuick(cmd, { timeoutSeconds, profile: options.profile })
-  ));
+  const probe = await createProbe(timeoutSeconds, options.profile, 'ephemeral');
+  const run = mode === 'full' ? runFull : runQuick;
+  const rows = await mapConcurrent(commands, concurrency, cmd => run(cmd, probe));
 
   const normalizedOnly = only.replace(/-/g, '_');
   return normalizedOnly === 'all'
@@ -454,13 +594,9 @@ export async function collectAuthRefresh(options: AuthRefreshOptions): Promise<A
   const state = await loadAuthRefreshState(statePath);
 
   const commands = authWhoamiCommands().filter(cmd => !selectedSites || selectedSites.has(cmd.site));
-  const rows = await mapConcurrent(commands, concurrency, cmd => runRefresh(cmd, {
-    timeoutSeconds,
-    profile: options.profile,
-    now,
-    state,
-    force: options.all === true,
-  }));
+  const probe = await createProbe(timeoutSeconds, options.profile, 'persistent');
+  const opts = { ...probe, now, state, force: options.all === true };
+  const rows = await mapConcurrent(commands, concurrency, cmd => runRefresh(cmd, opts));
   await saveAuthRefreshState(statePath, state);
   return rows;
 }
@@ -478,7 +614,7 @@ export function registerAuthCommands(program: Command): Command {
     .option('--concurrency <n>', 'Maximum sites to check at once')
     .option('--timeout <seconds>', 'Per-site timeout in seconds')
     .addOption(new Option('--only <status>', 'Filter rows by status').choices(['all', 'logged-in', 'not-logged-in', 'unknown', 'error']).default('all'))
-    .option('-f, --format <fmt>', 'Output format: table, plain, json, yaml, md, csv', normalizeOutputFormat, 'json')
+    .option('-f, --format <fmt>', OUTPUT_FORMAT_HELP, normalizeOutputFormat, 'json')
     .action(async (opts) => {
       const globals = typeof status.optsWithGlobals === 'function' ? status.optsWithGlobals() as Record<string, unknown> : {};
       const rows = await collectAuthStatus({
@@ -506,7 +642,7 @@ export function registerAuthCommands(program: Command): Command {
     .option('--all', 'Ignore the 24h refresh throttle and force every selected site', false)
     .option('--concurrency <n>', 'Maximum sites to refresh at once')
     .option('--timeout <seconds>', 'Per-site timeout in seconds')
-    .option('-f, --format <fmt>', 'Output format: table, plain, json, yaml, md, csv', normalizeOutputFormat, 'json')
+    .option('-f, --format <fmt>', OUTPUT_FORMAT_HELP, normalizeOutputFormat, 'json')
     .action(async (opts) => {
       const globals = typeof refresh.optsWithGlobals === 'function' ? refresh.optsWithGlobals() as Record<string, unknown> : {};
       const rows = await collectAuthRefresh({

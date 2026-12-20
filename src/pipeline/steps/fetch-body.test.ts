@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { BasePage } from '../../browser/base-page.js';
 import { ArgumentError } from '../../errors.js';
 import type { BrowserEvaluateFunction } from '../../types.js';
+import { log } from '../../logger.js';
 import { executePipeline } from '../executor.js';
 import { stepFetch } from './fetch.js';
 
@@ -163,6 +164,36 @@ describe.each(['node', 'browser'] as const)('fetch JSON bodies (%s)', (transport
     }, [{ id: 1 }, { id: 2 }, { id: 3 }], {});
     expect(result).toEqual([{ id: 1 }, { error: 'HTTP 503 Unavailable from https://example.com/api' }, { id: 3 }]);
     expect(fetch).toHaveBeenCalledTimes(3);
+  });
+
+  it('distinguishes a successful JSON error property from a failed request', async () => {
+    const warn = vi.spyOn(log, 'warn').mockImplementation(() => {});
+    const fetch = mockFetch();
+    fetch.mockResolvedValueOnce(Response.json({ error: null })).mockResolvedValueOnce(new Response(null, { status: 204 }));
+    await expect(stepFetch(page(), { url: 'https://example.com/${{ item }}' }, ['a', 'b'], {}))
+      .resolves.toEqual([{ error: null }, null]);
+    expect(warn).not.toHaveBeenCalled();
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it('omits query and fragment values from HTTP failure diagnostics', async () => {
+    const warn = vi.spyOn(log, 'warn').mockImplementation(() => {});
+    mockFetch().mockResolvedValue(new Response(null, { status: 503, statusText: 'Unavailable' }));
+    const params = { url: 'https://example.com/api?key=private-query#private-fragment' };
+    await expect(stepFetch(page(), params, null, {})).rejects.toMatchObject({
+      code: 'FETCH_ERROR', message: 'HTTP 503 Unavailable from https://example.com/api',
+    });
+    await expect(stepFetch(page(), { ...params, forEach: true }, [1], {}))
+      .resolves.toEqual([{ error: 'HTTP 503 Unavailable from https://example.com/api' }]);
+    expect(JSON.stringify(warn.mock.calls)).not.toContain('private-');
+  });
+
+  it('rejects missing nested JSON fields before sending any row', async () => {
+    const fetch = mockFetch();
+    await expect(stepFetch(page(), {
+      url: 'https://example.com/api', method: 'POST', forEach: true, body: { variables: { id: '${{ item.id }}' } },
+    }, [{ id: 1 }, {}], {})).rejects.toBeInstanceOf(ArgumentError);
+    expect(fetch).not.toHaveBeenCalled();
   });
 
   it('does not issue requests for an empty explicit batch', async () => {

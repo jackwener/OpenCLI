@@ -18,18 +18,19 @@ export async function loadSubstackFeed(page, url, limit) {
       const limit = ${Math.max(1, Math.min(limit, 50))};
       const normalize = (value) => (value || '').replace(/\\s+/g, ' ').trim();
       const posts = [];
-      const seen = new Set();
+      const byUrl = new Map();
 
       const allLinks = Array.from(document.querySelectorAll('a')).filter((link) => {
         const href = link.getAttribute('href') || '';
-        return href.includes('/home/post/') || href.includes('/p/');
+        if (!href.includes('/home/post/') && !href.includes('/p/')) return false;
+        if (/\\/(?:comments|likes|restacks)(?:[/?#]|$)/i.test(href)) return false;
+        return true;
       });
 
       for (const linkEl of allLinks) {
         let postUrl = linkEl.getAttribute('href') || '';
         if (!postUrl) continue;
         if (!postUrl.startsWith('http')) postUrl = 'https://substack.com' + postUrl;
-        if (seen.has(postUrl)) continue;
 
         const lines = (linkEl.innerText || '')
           .split('\\n')
@@ -37,7 +38,6 @@ export async function loadSubstackFeed(page, url, limit) {
           .filter(Boolean);
 
         const readMeta = lines.find((line) => /\\b(read|watch|listen)\\b/i.test(line)) || '';
-        if (!readMeta) continue;
 
         const date = lines.find((line) => /^[A-Z]{3}\\s+\\d{1,2}$/i.test(line)) || '';
         const contentLines = lines.filter((line) =>
@@ -46,27 +46,40 @@ export async function loadSubstackFeed(page, url, limit) {
           line !== readMeta &&
           line.toLowerCase() !== 'save' &&
           line.toLowerCase() !== 'more' &&
-          !/^(sign in|create account|get app)$/i.test(line),
+          !/^(sign in|create account|get app|subscribe|comments?)$/i.test(line),
         );
 
         const metaParts = readMeta.split('∙').map((part) => normalize(part));
         const author = metaParts[0] || '';
         const readTime = metaParts.slice(1).join(' ∙ ') || readMeta;
-        const title = contentLines.length >= 2 ? contentLines[1] : (contentLines[0] || '');
+        const textTitle = contentLines.length >= 2 ? contentLines[1] : (contentLines[0] || '');
+        const imgAlt = normalize(linkEl.querySelector('img')?.alt || '');
+        const title = textTitle || imgAlt;
         const description = contentLines.length >= 3 ? contentLines.slice(2).join(' ') : '';
         if (!title) continue;
 
-        seen.add(postUrl);
+        const quality = (readMeta ? 4 : 0) + (textTitle ? 2 : 1);
+        const existing = byUrl.get(postUrl);
+        if (!existing || quality > existing.quality) {
+          byUrl.set(postUrl, {
+            quality,
+            row: {
+              title,
+              author,
+              date,
+              readTime,
+              description: description.slice(0, 150),
+              url: postUrl,
+            },
+          });
+        }
+      }
+
+      for (const entry of byUrl.values()) {
         posts.push({
           rank: posts.length + 1,
-          title,
-          author,
-          date,
-          readTime,
-          description: description.slice(0, 150),
-          url: postUrl,
+          ...entry.row,
         });
-
         if (posts.length >= limit) break;
       }
 

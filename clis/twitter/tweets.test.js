@@ -57,19 +57,18 @@ function makeTimelinePayload(startId, count, nextCursor = null) {
 }
 
 describe('twitter tweets helpers', () => {
-    it('keeps tweets command arguments and columns unchanged after transport extraction', () => {
+    it('exposes coverage, expand-urls, display name, and retweeted_tweet in the command contract', () => {
         const cmd = getRegistry().get('twitter/tweets');
         expect(cmd?.args?.map((arg) => arg.name)).toEqual([
-            'username', 'limit', 'page-delay', 'top-by-engagement',
+            'username', 'limit', 'page-delay', 'coverage', 'top-by-engagement', 'expand-urls',
         ]);
         expect(cmd?.columns).toEqual([
-            'id', 'author', 'created_at', 'is_retweet', 'text', 'likes',
+            'id', 'author', 'name', 'created_at', 'is_retweet', 'text', 'likes',
             'retweets', 'replies', 'views', 'url', 'has_media', 'media_urls',
-            'media_posters', 'media_durations', 'quoted_tweet',
+            'media_posters', 'media_durations', 'quoted_tweet', 'retweeted_tweet',
         ]);
         expect(buildUserTweetsUrl('query', '42', 20, 'cursor')).toContain('/UserTweets');
     });
-
     it('fetches limits above 200 across cursor pages with a delay between pages', async () => {
         const cmd = getRegistry().get('twitter/tweets');
         const userTweetsRequests = [];
@@ -177,6 +176,150 @@ describe('twitter tweets helpers', () => {
             core: { user_results: { result: { legacy: { screen_name: 'u', name: 'U' } } } },
         }, new Set());
         expect(b.is_retweet).toBe(true);
+    });
+
+    it('expands t.co links in text, quoted text and note_tweet entity sets when --expand-urls is set', () => {
+        const node = {
+            rest_id: '7',
+            legacy: {
+                full_text: 'see https://t.co/abc and https://t.co/keep',
+                favorite_count: 0, retweet_count: 0, reply_count: 0, created_at: 'now',
+                entities: { urls: [{ url: 'https://t.co/abc', expanded_url: 'https://example.com/a' }] },
+                is_quote_status: true,
+            },
+            note_tweet: { note_tweet_results: { result: {
+                text: 'long https://t.co/abc plus https://t.co/def',
+                entity_set: { urls: [{ url: 'https://t.co/def', expanded_url: 'https://example.com/d' }] },
+            } } },
+            quoted_status_result: { result: {
+                rest_id: '8',
+                legacy: { full_text: 'quoted https://t.co/q', created_at: 'then', entities: { urls: [{ url: 'https://t.co/q', expanded_url: 'https://example.com/q' }] } },
+                core: { user_results: { result: { legacy: { screen_name: 'quoter', name: 'Q' } } } },
+            } },
+            core: { user_results: { result: { legacy: { screen_name: 'bob', name: 'Bob' } } } },
+        };
+        const plain = __test__.extractTweet(node, new Set());
+        expect(plain.text).toBe('long https://t.co/abc plus https://t.co/def');
+        expect(plain.quoted_tweet.text).toBe('quoted https://t.co/q');
+
+        const expanded = __test__.extractTweet(node, new Set(), { expandUrls: true });
+        expect(expanded.text).toBe('long https://example.com/a plus https://example.com/d');
+        expect(expanded.quoted_tweet.text).toBe('quoted https://example.com/q');
+    });
+
+    it('surfaces the original post behind a repost as retweeted_tweet', () => {
+        const tweet = __test__.extractTweet({
+            rest_id: '1',
+            legacy: {
+                full_text: 'RT @alice: truncated https://t.co/x…',
+                favorite_count: 0, retweet_count: 0, reply_count: 0, created_at: 'now',
+                retweeted_status_result: { result: {
+                    __typename: 'TweetWithVisibilityResults',
+                    tweet: {
+                        rest_id: '900',
+                        legacy: {
+                            full_text: 'the whole original text https://t.co/x https://t.co/pic',
+                            favorite_count: 12, retweet_count: 3, reply_count: 1, created_at: 'earlier',
+                            entities: { urls: [{ url: 'https://t.co/x', expanded_url: 'https://example.com/x' }] },
+                            extended_entities: { media: [{ type: 'photo', url: 'https://t.co/pic', expanded_url: 'https://x.com/alice/status/900/photo/1', media_url_https: 'https://pbs.twimg.com/p.jpg' }] },
+                        },
+                        views: { count: '456' },
+                        core: { user_results: { result: { legacy: { screen_name: 'alice', name: 'Alice' } } } },
+                    },
+                } },
+            },
+            core: { user_results: { result: { legacy: { screen_name: 'reposter', name: 'R' } } } },
+        }, new Set(), { expandUrls: true });
+        expect(tweet.is_retweet).toBe(true);
+        expect(tweet.author).toBe('reposter');
+        expect(tweet.text).toBe('RT @alice: truncated https://example.com/x…');
+        expect(tweet.has_media).toBe(false);
+        expect(tweet.retweeted_tweet).toMatchObject({
+            id: '900',
+            author: 'alice',
+            name: 'Alice',
+            text: 'the whole original text https://example.com/x https://x.com/alice/status/900/photo/1',
+            likes: 12,
+            views: 456,
+            url: 'https://x.com/alice/status/900',
+            has_media: true,
+            media_urls: ['https://pbs.twimg.com/p.jpg'],
+            media_durations: [0],
+        });
+    });
+
+    it('returns retweeted_tweet null for own posts and for tombstoned originals', () => {
+        const own = __test__.extractTweet({
+            rest_id: '1',
+            legacy: { full_text: 'mine', favorite_count: 0, retweet_count: 0, reply_count: 0, created_at: '' },
+            core: { user_results: { result: { legacy: { screen_name: 'u', name: 'U' } } } },
+        }, new Set());
+        expect(own.retweeted_tweet).toBeNull();
+
+        const tombstone = __test__.extractTweet({
+            rest_id: '2',
+            legacy: { full_text: 'RT @gone: …', favorite_count: 0, retweet_count: 0, reply_count: 0, created_at: '', retweeted_status_result: { result: { __typename: 'TweetTombstone' } } },
+            core: { user_results: { result: { legacy: { screen_name: 'u', name: 'U' } } } },
+        }, new Set());
+        expect(tombstone.is_retweet).toBe(true);
+        expect(tombstone.retweeted_tweet).toBeNull();
+    });
+
+    it('passes --expand-urls through paginated cmd.func execution', async () => {
+        const cmd = getRegistry().get('twitter/tweets');
+        const payload = {
+            data: {
+                user: {
+                    result: {
+                        timeline_v2: {
+                            timeline: {
+                                instructions: [{
+                                    entries: [{
+                                        entryId: 'tweet-10',
+                                        content: {
+                                            itemContent: {
+                                                tweet_results: {
+                                                    result: {
+                                                        rest_id: '10',
+                                                        legacy: {
+                                                            full_text: 'read https://t.co/abc',
+                                                            favorite_count: 1,
+                                                            retweet_count: 0,
+                                                            reply_count: 0,
+                                                            created_at: 'now',
+                                                            entities: {
+                                                                urls: [{ url: 'https://t.co/abc', expanded_url: 'https://example.com/post' }],
+                                                            },
+                                                        },
+                                                        core: { user_results: { result: { legacy: { screen_name: 'jakevin7', name: 'Jake' } } } },
+                                                    },
+                                                },
+                                            },
+                                        },
+                                    }],
+                                }],
+                            },
+                        },
+                    },
+                },
+            },
+        };
+        const page = {
+            goto: vi.fn().mockResolvedValue(undefined),
+            wait: vi.fn().mockResolvedValue(undefined),
+            getCookies: vi.fn(async () => [{ name: 'ct0', value: 'token' }]),
+            evaluate: vi.fn(async (script) => {
+                const text = typeof script === 'function' ? script.toString() : String(script);
+                if (text.includes('operationName')) return null;
+                if (text.includes('/UserByScreenName')) return '42';
+                if (text.includes('/UserTweets')) return payload;
+                return null;
+            }),
+        };
+
+        const rows = await cmd.func(page, { username: 'jakevin7', limit: 20, 'expand-urls': true });
+        expect(rows).toHaveLength(1);
+        expect(rows[0].text).toBe('read https://example.com/post');
     });
 
     it('unwraps TweetWithVisibilityResults', () => {

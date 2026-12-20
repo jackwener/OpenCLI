@@ -1,6 +1,21 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { getRegistry } from '@jackwener/opencli/registry';
 
-import { normalizeArxivCategory, normalizeArxivLimit, parseEntries } from './utils.js';
+import './bibtex.js';
+import './paper.js';
+import './search.js';
+import './since.js';
+
+import {
+    fetchArxivBibtex,
+    normalizeArxivCategory,
+    normalizeArxivId,
+    normalizeArxivLimit,
+    parseBibtexEntry,
+    parseEntries,
+    parseTotalResults,
+    resolveSubmittedRange,
+} from './utils.js';
 
 const SAMPLE_ENTRY_XML = `<?xml version='1.0' encoding='UTF-8'?>
 <feed xmlns:opensearch="http://a9.com/-/spec/opensearch/1.1/"
@@ -30,6 +45,71 @@ const SAMPLE_ENTRY_XML = `<?xml version='1.0' encoding='UTF-8'?>
 </feed>`;
 
 describe('arxiv adapter', () => {
+
+  afterEach(() => vi.unstubAllGlobals());
+
+  it.each(['v1', 'v7'])('paper keeps the abstract link on explicit revision %s', async (version) => {
+    const entryId = `1706.03762${version}`;
+    const response = SAMPLE_ENTRY_XML.replaceAll('1706.03762v7', entryId);
+    const fetch = vi.fn(async () => new Response(response));
+    vi.stubGlobal('fetch', fetch);
+
+    const [entry] = await getRegistry().get('arxiv/paper').func({ id: entryId });
+
+    expect(fetch).toHaveBeenCalledWith(`https://export.arxiv.org/api/query?id_list=${entryId}`, expect.objectContaining({ signal: expect.any(AbortSignal) }));
+    expect(entry).toMatchObject({
+      id: '1706.03762',
+      url: `https://arxiv.org/abs/${entryId}`,
+      pdf: `https://arxiv.org/pdf/${entryId}`,
+    });
+  });
+
+  it.each(['1706.03762v1', '2001.00001'])('rejects a different item or revision for %s', async id => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(SAMPLE_ENTRY_XML)));
+    await expect(getRegistry().get('arxiv/paper').func({ id })).rejects.toMatchObject({ code: 'COMMAND_EXEC' });
+  });
+
+  it('does not use a related link for an unrelated paper', () => {
+    const xml = SAMPLE_ENTRY_XML.replace('https://arxiv.org/pdf/1706.03762v7', 'https://example.org/unrelated');
+    expect(parseEntries(xml)[0].pdf).toBe('https://arxiv.org/pdf/1706.03762v7');
+  });
+
+  it.each(['<html>Service unavailable</html>', '<feed><entry><id>error</id></entry></feed>', '<feed><entry></feed>'])('rejects malformed Atom: %s', xml => {
+    expect(() => parseEntries(xml)).toThrow(/arXiv/);
+  });
+
+  it('paper uses the explicit revision for a legacy ID even without a PDF link', async () => {
+    const response = SAMPLE_ENTRY_XML
+      .replaceAll('1706.03762v7', 'hep-th/9901001v2')
+      .replace(/    <link [^\n]+\n/g, '');
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(response)));
+
+    const [entry] = await getRegistry().get('arxiv/paper').func({ id: 'hep-th/9901001v2' });
+
+    expect(entry).toMatchObject({
+      id: 'hep-th/9901001',
+      url: 'https://arxiv.org/abs/hep-th/9901001v2',
+      pdf: 'https://arxiv.org/pdf/hep-th/9901001v2',
+    });
+  });
+
+  it('keeps a pinned PDF when the feed supplies an unversioned related link', async () => {
+    const response = SAMPLE_ENTRY_XML.replace('pdf/1706.03762v7', 'pdf/1706.03762');
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(response)));
+
+    const [paper] = await getRegistry().get('arxiv/paper').func({ id: '1706.03762v7' });
+    expect(paper.pdf).toBe('https://arxiv.org/pdf/1706.03762v7');
+  });
+
+  it('unversioned paper lookups and search retain unversioned abstract URLs', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(SAMPLE_ENTRY_XML)));
+    const [paper] = await getRegistry().get('arxiv/paper').func({ id: '1706.03762' });
+    const [search] = await getRegistry().get('arxiv/search').func({ query: 'attention' });
+
+    for (const entry of [paper, search]) {
+      expect(entry).toMatchObject({ id: '1706.03762', url: 'https://arxiv.org/abs/1706.03762' });
+    }
+  });
 
   it('parseEntries returns full abstract, all authors, pdf, primary category and comment', () => {
     const [entry] = parseEntries(SAMPLE_ENTRY_XML);
@@ -77,3 +157,152 @@ describe('arxiv adapter', () => {
     expect(() => normalizeArxivLimit(26, 5, 25)).toThrow('<= 25');
   });
 });
+
+const BIBTEX_SAMPLE = [
+  '@misc{vaswani2023attentionneed,',
+  '      title={Attention Is All You Need}, ',
+  '      author={Ashish Vaswani and Noam Shazeer},',
+  '      year={2023},',
+  '      eprint={1706.03762},',
+  '      archivePrefix={arXiv},',
+  '      primaryClass={cs.CL},',
+  '      url={https://arxiv.org/abs/1706.03762}, ',
+  '}',
+].join('\n');
+
+describe('arxiv since / bibtex', () => {
+  it('resolveSubmittedRange defaults to the last 7 calendar days including today', () => {
+    const range = resolveSubmittedRange({ now: Date.parse('2026-09-28T13:00:00Z') });
+    expect(range.from).toBe('202609220000');
+    expect(range.to).toBe('202609282359');
+    expect(range.fromDate).toBe('2026-09-22');
+    expect(range.toDate).toBe('2026-09-28');
+    expect(range.range).toBe('submittedDate:[202609220000 TO 202609282359]');
+  });
+
+  it('resolveSubmittedRange counts --days 1 as today only', () => {
+    const range = resolveSubmittedRange({ days: 1, now: Date.parse('2026-09-28T00:30:00Z') });
+    expect(range.from).toBe('202609280000');
+    expect(range.to).toBe('202609282359');
+  });
+
+  it('resolveSubmittedRange honours an explicit --from/--to window', () => {
+    const range = resolveSubmittedRange({
+      from: '2026-09-20',
+      to: '2026-09-27',
+      now: Date.parse('2026-09-28T00:00:00Z'),
+    });
+    expect(range.from).toBe('202609200000');
+    expect(range.to).toBe('202609272359');
+  });
+
+  it('resolveSubmittedRange treats a lone --to as that single day', () => {
+    const range = resolveSubmittedRange({ to: '2026-09-25', now: Date.parse('2026-09-28T00:00:00Z') });
+    expect(range.from).toBe('202609250000');
+    expect(range.to).toBe('202609252359');
+  });
+
+  it('resolveSubmittedRange rejects conflicting or impossible windows', () => {
+    expect(() => resolveSubmittedRange({ days: 3, from: '2026-09-01' })).toThrow('not both');
+    expect(() => resolveSubmittedRange({ from: '2026-09-27', to: '2026-09-20' })).toThrow('must not be after');
+    expect(() => resolveSubmittedRange({ from: '2026/09/20' })).toThrow('YYYY-MM-DD');
+    expect(() => resolveSubmittedRange({ from: '2026-02-31' })).toThrow('not a real calendar date');
+    expect(() => resolveSubmittedRange({ days: 0 })).toThrow('positive integer');
+  });
+
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('normalizeArxivId accepts new, versioned, uppercase V, and legacy IDs while rejecting v0 and junk', () => {
+    expect(normalizeArxivId('1706.03762')).toBe('1706.03762');
+    expect(normalizeArxivId('1706.03762v7')).toBe('1706.03762v7');
+    expect(normalizeArxivId('1706.03762V1')).toBe('1706.03762v1');
+    expect(normalizeArxivId('cs/0701001')).toBe('cs/0701001');
+    expect(normalizeArxivId('cs/0701001V2')).toBe('cs/0701001v2');
+    expect(normalizeArxivId('hep-th/9901001')).toBe('hep-th/9901001');
+    expect(() => normalizeArxivId('1706.03762v0')).toThrow('Invalid arXiv ID');
+    expect(() => normalizeArxivId('1706.03762V0')).toThrow('Invalid arXiv ID');
+    expect(() => normalizeArxivId('cs/0701001v0')).toThrow('Invalid arXiv ID');
+    expect(() => normalizeArxivId('not-an-id')).toThrow('Invalid arXiv ID');
+    expect(() => normalizeArxivId('')).toThrow('Invalid arXiv ID');
+  });
+
+  it('parseTotalResults reads the opensearch match count', () => {
+    expect(parseTotalResults('<feed><opensearch:totalResults>1980</opensearch:totalResults></feed>')).toBe(1980);
+    expect(parseTotalResults('<feed></feed>')).toBe(0);
+  });
+
+  it('parseBibtexEntry returns the cite key and normalised fields', () => {
+    const parsed = parseBibtexEntry(BIBTEX_SAMPLE);
+    expect(parsed.entryType).toBe('misc');
+    expect(parsed.citeKey).toBe('vaswani2023attentionneed');
+    expect(parsed.fields.eprint).toBe('1706.03762');
+    expect(parsed.fields.primaryclass).toBe('cs.CL');
+    expect(parsed.fields.author).toContain('Ashish Vaswani');
+    expect(parseBibtexEntry('not bibtex at all')).toBeNull();
+  });
+
+  it('parseBibtexEntry handles nested braces across lines, escaped braces, quotes, and unbraced numbers', () => {
+    const complex = [
+      '@article{legacy2007foo,',
+      '  title={Foo {Bar}',
+      '         and {Baz \\{Qux\\}}},',
+      '  author="Jane {Doe} and John Smith",',
+      '  year=2023,',
+      '  eprint={cs/0701001},',
+      '  primaryClass={cs.AI}',
+      '}',
+    ].join('\n');
+
+    const parsed = parseBibtexEntry(complex);
+    expect(parsed).toEqual({
+      entryType: 'article',
+      citeKey: 'legacy2007foo',
+      fields: {
+        title: 'Foo {Bar} and {Baz \\{Qux\\}}',
+        author: 'Jane {Doe} and John Smith',
+        year: '2023',
+        eprint: 'cs/0701001',
+        primaryclass: 'cs.AI',
+      },
+    });
+    expect(parseBibtexEntry('@misc{unclosed, title={Foo {Bar}')).toBeNull();
+    expect(parseBibtexEntry('@misc{missing_end, title={Foo}')).toBeNull();
+  });
+
+  it('fetchArxivBibtex and bibtex command keep slash in legacy IDs and attach an AbortSignal', async () => {
+    const legacyBibtex = [
+      '@misc{doe2007legacy,',
+      '  title={Legacy {ID}\n    Paper},',
+      '  author={Jane Doe},',
+      '  year=2007,',
+      '  eprint={cs/0701001},',
+      '  primaryClass={cs.AI},',
+      '}',
+    ].join('\n');
+    const fetchMock = vi.fn(async () => new Response(legacyBibtex, { status: 200 }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const direct = await fetchArxivBibtex('cs/0701001');
+    expect(direct.url).toBe('https://arxiv.org/bibtex/cs/0701001');
+    expect(fetchMock).toHaveBeenCalledWith(
+      'https://arxiv.org/bibtex/cs/0701001',
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    );
+
+    const [row] = await getRegistry().get('arxiv/bibtex').func({ id: 'cs/0701001V1' });
+    expect(fetchMock).toHaveBeenLastCalledWith(
+      'https://arxiv.org/bibtex/cs/0701001v1',
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    );
+    expect(row).toMatchObject({
+      id: 'cs/0701001',
+      cite_key: 'doe2007legacy',
+      title: 'Legacy {ID} Paper',
+      authors: 'Jane Doe',
+      year: '2007',
+      primary_class: 'cs.AI',
+      url: 'https://arxiv.org/abs/cs/0701001',
+    });
+  });
+});
+

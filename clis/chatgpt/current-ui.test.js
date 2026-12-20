@@ -29,6 +29,48 @@ const conversation = `
 </div>`;
 
 describe('ChatGPT current conversation DOM', () => {
+    it('reads localized section turns, excluding controls but preserving quoted headings', async () => {
+        const page = makePage(`<div id="prompt-textarea"></div><main>
+          <section data-testid="conversation-turn-1"><h4>你說：</h4>
+            <div data-testid="collapsible-user-message-content">Question</div></section>
+          <section data-testid="conversation-turn-2"><h4>ChatGPT 說：</h4>
+            <div><p>Answer</p><h4>You said:</h4><button>Copy</button></div></section>
+          <section data-testid="conversation-turn-3" hidden><h4>You said:</h4>Hidden</section>
+          <section data-testid="conversation-turn-4"><div><h4>You said:</h4>Unattributed</div></section>
+        </main>`);
+        for (const section of page.dom.window.document.querySelectorAll('section')) {
+            section.getBoundingClientRect = () => ({ width: 0, height: 0 });
+        }
+        const rows = await getVisibleMessages(page);
+        expect(rows.map(({ Role, Text }) => [Role, Text])).toEqual([
+            ['User', 'Question'], ['Assistant', 'AnswerYou said:'],
+        ]);
+        expect(rows[1].Html).toContain('<h4>You said:</h4>');
+        expect(rows[1].Html).not.toContain('Copy');
+        expect(getChatGPTResponsePairCounts(rows, 'Question').size).toBe(1);
+    });
+
+    it('accepts a visible child of a sidebar link and excludes links inside messages or to other sites', async () => {
+        const page = makePage(`<div id="prompt-textarea"></div><nav>
+          <a href="/g/g-p-12345678-test/c/12345678?from=test" aria-label="Visible title"><span>Short</span></a>
+          <a href="https://example.org/c/87654321">External</a><a href="https://[invalid/c/11111111">Invalid</a>
+          <a href="/c/bad">Malformed</a><div aria-hidden="true"><a href="/c/33333333">Hidden</a></div></nav>
+          <main><a href="/c/99999999">Quoted</a></main>`);
+        page.dom.window.document.querySelector('a').getBoundingClientRect = () => ({ width: 0, height: 0 });
+        await expect(historyCommand.func(page, {})).resolves.toEqual([{
+            Index: 1, Id: '12345678', Title: 'Visible title', Url: 'https://chatgpt.com/g/g-p-12345678-test/c/12345678',
+        }]);
+        expect(page.goto).not.toHaveBeenCalled();
+    });
+
+    it('does not leave the current chat or guess an ID from a title-only button', async () => {
+        const page = makePage('<div id="prompt-textarea"></div><nav><button>Some title</button></nav>');
+        page.dom.reconfigure({ url: 'https://chatgpt.com/c/12345678' });
+        await expect(historyCommand.func(page, {})).rejects.toMatchObject({ code: 'EMPTY_RESULT' });
+        await expect(readCommand.func(page, {})).rejects.toMatchObject({ code: 'EMPTY_RESULT' });
+        expect(page.goto).not.toHaveBeenCalled();
+    });
+
     it('reads new search-unit containers through both detail and read commands', async () => {
         const page = makePage(conversation);
         const rows = await detailCommand.func(page, { id: '12345678' });
@@ -59,7 +101,7 @@ describe('ChatGPT current conversation DOM', () => {
         expect(rows[0].Html).toContain('<h4>You said:</h4>');
     });
 
-    it.each(['Show sidebar', 'Open sidebar', '展开侧边栏'])('opens %s before extracting history', async label => {
+    it.each(['Show sidebar', 'Open sidebar', '展开侧边栏', '開啟側邊欄'])('opens %s before extracting history', async label => {
         const page = makePage(`<div id="prompt-textarea"></div><button aria-label="${label}"></button><nav style="display:none"><a href="/c/12345678">Synthetic chat</a></nav>`);
         page.dom.window.document.querySelector('button').onclick = () => {
             page.dom.window.document.querySelector('nav').style.display = 'block';
