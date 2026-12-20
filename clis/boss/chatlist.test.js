@@ -1,211 +1,102 @@
+import { JSDOM } from 'jsdom';
 import { describe, expect, it, vi } from 'vitest';
-import { getRegistry } from '@jackwener/opencli/registry';
 import { ArgumentError, AuthRequiredError, CommandExecutionError, EmptyResultError } from '@jackwener/opencli/errors';
+import { getRegistry } from '@jackwener/opencli/registry';
 import './chatlist.js';
 
-const BOSS_FRIEND = {
-    name: '张三',
-    jobName: '后端工程师',
-    lastMessageInfo: { text: '你好' },
-    lastTime: '2024-01-01 10:00',
-    encryptUid: 'enc-boss-uid',
-    securityId: 'boss-sec-id',
-};
+const command = getRegistry().get('boss/chatlist');
+const inboxUrl = 'https://www.zhipin.com/web/geek/chat';
+const inboxHeader = '<div class="nav-figure">示例用户</div><li class="selected"><span class="label-name">全部</span></li>';
+const contacts = `<div class="user-list-content">
+  <div class="friend-content">
+    <div class="title-box"><span class="name-box"><span class="name-text">示例招聘者</span><span>示例公司</span><i class="vline"></i><span>招聘经理</span></span></div>
+    <span class="last-msg-text">示例消息</span><span class="time">10:30</span>
+  </div>
+  <div class="friend-content">
+    <div class="title-box"><span class="name-text">另一个示例招聘者</span></div>
+    <span class="last-msg-text">另一条示例消息</span><span class="time">09:00</span>
+  </div>
+</div>`;
 
-const GEEK_LABEL_FRIEND = {
-    friendId: 12345,
-    name: '李四',
-    brandName: '字节跳动',
-    jobName: '产品经理',
-    bossTitle: 'HR',
-    lastMsg: '感谢投递',
-    updateTime: 1704067200000,
-    encryptFriendId: 'enc-geek-uid',
-};
-
-const GEEK_ENRICHED = {
-    friendId: 12345,
-    uid: 99999,
-    name: '李四',
-    brandName: '字节跳动',
-    jobName: '产品经理',
-    bossTitle: 'HR总监',
-    encryptUid: 'enc-geek-uid',
-    securityId: 'geek-sec-id',
-    lastMessageInfo: { showText: '感谢投递', msgTime: 1704067200000 },
-    lastTime: '2024-01-01',
-};
-
-function createPageMock(evaluateImpl) {
+function browserPage(html, url = inboxUrl) {
+    const { window } = new JSDOM(html, { url, runScripts: 'outside-only' });
     return {
-        goto: vi.fn().mockResolvedValue(undefined),
-        wait: vi.fn().mockResolvedValue(undefined),
-        evaluate: vi.fn().mockImplementation(evaluateImpl),
+        goto: vi.fn(),
+        wait: vi.fn(),
+        // Execute the real browser extractor. The mock only accepts DOM functions,
+        // so sending an API script through the browser would fail the test.
+        evaluate: vi.fn((fn, ...args) => {
+            expect(typeof fn).toBe('function');
+            return window.eval(`(${fn.toString()})(...${JSON.stringify(args)})`);
+        }),
     };
 }
 
-describe('boss chatlist', () => {
-    const command = getRegistry().get('boss/chatlist');
-
-    it('--side boss preserves existing behavior with 8-column output', async () => {
-        const page = createPageMock(async (script) => {
-            if (script.includes('getBossFriendListV2')) {
-                return { code: 0, zpData: { friendList: [BOSS_FRIEND] } };
-            }
-            return {};
-        });
-        const rows = await command.func(page, { page: 1, limit: 20, 'job-id': '0', side: 'boss' });
-        expect(page.goto).toHaveBeenCalledWith(expect.stringContaining('/web/chat/index'));
-        expect(rows).toHaveLength(1);
-        expect(rows[0]).toMatchObject({
-            name: '张三',
-            company: '',
-            job: '后端工程师',
-            title: '',
-            last_msg: '你好',
-            uid: 'enc-boss-uid',
-            security_id: 'boss-sec-id',
-        });
+describe('boss chatlist rendered job-seeker inbox', () => {
+    it('reads the rendered rows and limits results without inventing API IDs', async () => {
+        const page = browserPage(inboxHeader + contacts);
+        const rows = await command.func(page, { side: 'geek', source: 'dom', limit: 1 });
+        expect(rows).toEqual([{
+            name: '示例招聘者', company: '示例公司', job: '', title: '招聘经理', last_msg: '示例消息',
+            last_time: '10:30', uid: '', security_id: '',
+        }]);
+        expect(page.goto).toHaveBeenCalledExactlyOnceWith(inboxUrl);
+        expect(page.evaluate).toHaveBeenCalledTimes(1);
     });
 
-    it('--side geek maps enriched getGeekFriendList data into 8 columns', async () => {
-        const page = createPageMock(async (script) => {
-            if (script.includes('document.cookie')) return 'test-enc-sys-id';
-            if (script.includes('geekFilterByLabel')) {
-                return { code: 0, zpData: { friendList: [GEEK_LABEL_FRIEND] } };
-            }
-            if (script.includes('getGeekFriendList.json')) {
-                return { code: 0, zpData: { result: [GEEK_ENRICHED] } };
-            }
-            return {};
-        });
-        const rows = await command.func(page, { page: 1, limit: 20, 'job-id': '0', side: 'geek' });
-        expect(page.goto).toHaveBeenCalledWith(expect.stringContaining('/web/geek/chat'));
-        expect(rows).toHaveLength(1);
-        expect(rows[0]).toMatchObject({
-            name: '李四',
-            company: '字节跳动',
-            job: '产品经理',
-            title: 'HR总监',
-            uid: 'enc-geek-uid',
-            security_id: 'geek-sec-id',
-        });
+    it.each([
+        '/web/user/',
+        '/web/passport/zp/verify.html',
+        '/web/common/security/blocktip.html',
+    ])('stops with an auth error and actionable login hint at %s', async path => {
+        const page = browserPage('', new URL(path, inboxUrl).href);
+        const error = await command.func(page, { side: 'geek', source: 'dom' }).catch(err => err);
+        expect(error).toBeInstanceOf(AuthRequiredError);
+        expect(error.hint).toContain('opencli boss login');
+        expect(page.goto).toHaveBeenCalledTimes(1);
+        expect(page.evaluate).toHaveBeenCalledTimes(1);
     });
 
-    it('--side geek falls back to label fields when enrichment has no match', async () => {
-        const page = createPageMock(async (script) => {
-            if (script.includes('document.cookie')) return 'test-enc-sys-id';
-            if (script.includes('geekFilterByLabel')) {
-                return { code: 0, zpData: { friendList: [GEEK_LABEL_FRIEND] } };
-            }
-            if (script.includes('getGeekFriendList.json')) {
-                return { code: 0, zpData: { result: [] } };
-            }
-            return {};
-        });
-        const rows = await command.func(page, { page: 1, limit: 20, 'job-id': '0', side: 'geek' });
-        expect(rows).toHaveLength(1);
-        expect(rows[0].name).toBe('李四');
-        expect(rows[0].company).toBe('字节跳动');
-        expect(rows[0].security_id).toBe('');
+    it.each([
+        '30天内暂无联系人',
+        '近90天暂无联系人',
+        '暂无联系人',
+    ])('identifies an explicit empty inbox copy (%s)', async emptyText => {
+        const page = browserPage(inboxHeader + `<div class="no-data"><span class="no-setting-text">${emptyText}</span></div>`);
+        await expect(command.func(page, { side: 'geek', source: 'dom' })).rejects.toThrow(EmptyResultError);
     });
 
-    it('rejects invalid --limit before navigating', async () => {
-        const page = createPageMock(async () => ({}));
-        await expect(
-            command.func(page, { page: 1, limit: 0, 'job-id': '0', side: 'geek' })
-        ).rejects.toBeInstanceOf(ArgumentError);
-        expect(page.goto).not.toHaveBeenCalled();
+    it('does not mistake a pending render for an empty inbox', async () => {
+        const page = browserPage(inboxHeader);
+        const error = await command.func(page, { side: 'geek', source: 'dom' }).catch(err => err);
+        expect(error).toBeInstanceOf(CommandExecutionError);
+        expect(error.hint).toContain('https://www.zhipin.com/web/geek/chat');
+        expect(page.goto).toHaveBeenCalledTimes(1);
+        expect(page.evaluate).toHaveBeenCalledTimes(5);
     });
 
-    it('--side geek reports a true empty chat list as EmptyResultError', async () => {
-        const page = createPageMock(async (script) => {
-            if (script.includes('document.cookie')) return 'test-enc-sys-id';
-            if (script.includes('geekFilterByLabel')) {
-                return { code: 0, zpData: { friendList: [] } };
-            }
-            return {};
-        });
-        await expect(
-            command.func(page, { page: 1, limit: 20, 'job-id': '0', side: 'geek' })
-        ).rejects.toBeInstanceOf(EmptyResultError);
-    });
+    it.each([{ side: 'boss' }, { side: 'auto' }, { page: 2 }, { 'job-id': '123' }])(
+        'rejects unsupported options before navigation (%o)', async options => {
+            const page = browserPage('');
+            const error = await command.func(page, { side: 'geek', source: 'dom', ...options }).catch(err => err);
+            expect(error).toBeInstanceOf(ArgumentError);
+            expect(error.hint).toContain('opencli boss chatlist --side geek --source dom');
+            expect(page.goto).not.toHaveBeenCalled();
+        },
+    );
 
-    it('treats malformed geek enrichment payload as CommandExecutionError', async () => {
-        const page = createPageMock(async (script) => {
-            if (script.includes('document.cookie')) return 'test-enc-sys-id';
-            if (script.includes('geekFilterByLabel')) {
-                return { code: 0, zpData: { friendList: [GEEK_LABEL_FRIEND] } };
-            }
-            if (script.includes('getGeekFriendList.json')) {
-                return { code: 0, zpData: {} };
-            }
-            return {};
-        });
-        await expect(
-            command.func(page, { page: 1, limit: 20, 'job-id': '0', side: 'geek' })
-        ).rejects.toBeInstanceOf(CommandExecutionError);
-    });
-
-    it('treats null Boss API payload as CommandExecutionError', async () => {
-        const page = createPageMock(async (script) => {
-            if (script.includes('getBossFriendListV2')) return null;
-            return {};
-        });
-        await expect(
-            command.func(page, { page: 1, limit: 20, 'job-id': '0', side: 'boss' })
-        ).rejects.toBeInstanceOf(CommandExecutionError);
-    });
-
-    it('maps expired Boss cookies to AuthRequiredError', async () => {
-        const page = createPageMock(async (script) => {
-            if (script.includes('getBossFriendListV2')) {
-                return { code: 7, message: 'Cookie 已过期' };
-            }
-            return {};
-        });
-        await expect(
-            command.func(page, { page: 1, limit: 20, 'job-id': '0', side: 'boss' })
-        ).rejects.toBeInstanceOf(AuthRequiredError);
-    });
-
-    it('--side auto falls back to geek when recruiter returns code 24', async () => {
-        const page = createPageMock(async (script) => {
-            if (script.includes('getBossFriendListV2')) {
-                return { code: 24, message: '请切换身份后再试' };
-            }
-            if (script.includes('document.cookie')) return 'test-enc-sys-id';
-            if (script.includes('geekFilterByLabel')) {
-                return { code: 0, zpData: { friendList: [GEEK_LABEL_FRIEND] } };
-            }
-            if (script.includes('getGeekFriendList.json')) {
-                return { code: 0, zpData: { result: [GEEK_ENRICHED] } };
-            }
-            return {};
-        });
-        const rows = await command.func(page, { page: 1, limit: 20, 'job-id': '0', side: 'auto' });
-        expect(rows).toHaveLength(1);
-        expect(rows[0].company).toBe('字节跳动');
-        expect(page.goto).toHaveBeenCalledWith(expect.stringContaining('/web/geek/chat'));
-    });
-
-    it('--side auto uses recruiter results when code 0 and does not call geek API', async () => {
-        const page = createPageMock(async (script) => {
-            if (script.includes('getBossFriendListV2')) {
-                return { code: 0, zpData: { friendList: [BOSS_FRIEND] } };
-            }
-            return {};
-        });
-        const rows = await command.func(page, { page: 1, limit: 20, 'job-id': '0', side: 'auto' });
-        expect(rows).toHaveLength(1);
-        expect(rows[0].name).toBe('张三');
-        const evaluateCalls = page.evaluate.mock.calls.map((c) => c[0]);
-        expect(evaluateCalls.some((s) => s.includes('geekFilterByLabel'))).toBe(false);
-    });
-
-    it('registers --side as a choices-constrained arg defaulting to auto', () => {
-        const sideArg = command.args.find((a) => a.name === 'side');
-        expect(sideArg?.choices).toEqual(['auto', 'boss', 'geek']);
-        expect(sideArg?.default).toBe('auto');
+    it('preserves the default API source and its IDs', async () => {
+        const page = {
+            goto: vi.fn(),
+            wait: vi.fn(),
+            evaluate: vi.fn().mockResolvedValue({
+                code: 0,
+                zpData: { friendList: [{ name: 'Example', encryptUid: 'example-uid', securityId: 'example-id' }] },
+            }),
+        };
+        await expect(command.func(page, { side: 'boss' })).resolves.toMatchObject([
+            { name: 'Example', uid: 'example-uid', security_id: 'example-id' },
+        ]);
+        expect(page.goto).toHaveBeenCalledExactlyOnceWith('https://www.zhipin.com/web/chat/index');
     });
 });

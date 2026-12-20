@@ -71,8 +71,10 @@ export function generateInterceptorJs(
       ${DEFINE_HIDDEN}
       ${DISGUISE_FN}
 
-      if (!window.${arr}) __defHidden(window, '${arr}', []);
-      if (!window.${arr}_errors) __defHidden(window, '${arr}_errors', []);
+      // Each install owns its buffers. A late response from a previous
+      // step can only append to the old buffers, even for the same pattern.
+      __defHidden(window, '${arr}', []);
+      __defHidden(window, '${arr}_errors', []);
       __defHidden(window, '${patternVar}', ${patternExpr});
       const __checkMatch = (url) => window.${patternVar} && url.includes(window.${patternVar});
 
@@ -82,13 +84,15 @@ export function generateInterceptorJs(
         window.fetch = __disguise(async function(...args) {
           const reqUrl = typeof args[0] === 'string' ? args[0]
             : (args[0] && args[0].url) || '';
+          const rows = window.${arr};
+          const errors = window.${arr}_errors;
           const response = await __origFetch.apply(this, args);
-          if (__checkMatch(reqUrl)) {
+          if (rows === window.${arr} && __checkMatch(reqUrl)) {
             try {
               const clone = response.clone();
               const json = await clone.json();
-              window.${arr}.push(json);
-            } catch(e) { window.${arr}_errors.push({ url: reqUrl, error: String(e) }); }
+              rows.push(json);
+            } catch(e) { errors.push({ url: reqUrl, error: String(e) }); }
           }
           return response;
         }, 'fetch');
@@ -103,11 +107,14 @@ export function generateInterceptorJs(
         }, 'open');
         __XHR.send = __disguise(function() {
           if (__checkMatch(this.__iurl)) {
+            const rows = window.${arr};
+            const errors = window.${arr}_errors;
             this.addEventListener('load', function() {
+              if (rows !== window.${arr}) return;
               try {
-                window.${arr}.push(JSON.parse(this.responseText));
-              } catch(e) { window.${arr}_errors.push({ url: this.__iurl, error: String(e) }); }
-            });
+                rows.push(JSON.parse(this.responseText));
+              } catch(e) { errors.push({ url: this.__iurl, error: String(e) }); }
+            }, { once: true });
           }
           return __origSend.apply(this, arguments);
         }, 'send');
@@ -124,9 +131,8 @@ export function generateInterceptorJs(
 export function generateReadInterceptedJs(arrayName: string = '__opencli_intercepted'): string {
   return `
     () => {
-      const data = window.${arrayName} || [];
-      window.${arrayName} = [];
-      return data;
+      // Drain in place so in-flight responses still reach this step.
+      return (window.${arrayName} || []).splice(0);
     }
   `;
 }
@@ -151,9 +157,14 @@ export function generateTapInterceptorJs(patternExpr: string): {
 } {
   return {
     setupVar: `
-      let captured = null;
+      let captured;
       let captureResolve;
       const capturePromise = new Promise(r => { captureResolve = r; });
+      function capture(value) {
+        if (captured !== undefined) return;
+        captured = value;
+        captureResolve();
+      }
       const capturePattern = ${patternExpr};
       ${DISGUISE_FN}
     `,
@@ -162,13 +173,13 @@ export function generateTapInterceptorJs(patternExpr: string): {
     resolveVar: 'captureResolve',
     fetchPatch: `
       const origFetch = window.fetch;
-      window.fetch = __disguise(async function(...fetchArgs) {
+      const tapFetch = window.fetch = __disguise(async function(...fetchArgs) {
         const resp = await origFetch.apply(this, fetchArgs);
         try {
           const url = typeof fetchArgs[0] === 'string' ? fetchArgs[0]
             : fetchArgs[0] instanceof Request ? fetchArgs[0].url : String(fetchArgs[0]);
-          if (capturePattern && url.includes(capturePattern) && !captured) {
-            try { captured = await resp.clone().json(); captureResolve(); } catch {}
+          if (capturePattern && url.includes(capturePattern) && captured === undefined) {
+            capture(await resp.clone().json());
           }
         } catch {}
         return resp;
@@ -177,15 +188,15 @@ export function generateTapInterceptorJs(patternExpr: string): {
     xhrPatch: `
       const origXhrOpen = XMLHttpRequest.prototype.open;
       const origXhrSend = XMLHttpRequest.prototype.send;
-      XMLHttpRequest.prototype.open = __disguise(function(method, url) {
+      const tapOpen = XMLHttpRequest.prototype.open = __disguise(function(method, url) {
         Object.defineProperty(this, '__iurl', { value: String(url), writable: true, enumerable: false, configurable: true });
         return origXhrOpen.apply(this, arguments);
       }, 'open');
-      XMLHttpRequest.prototype.send = __disguise(function(body) {
+      const tapSend = XMLHttpRequest.prototype.send = __disguise(function(body) {
         if (capturePattern && this.__iurl?.includes(capturePattern)) {
           this.addEventListener('load', function() {
-            if (!captured) {
-              try { captured = JSON.parse(this.responseText); captureResolve(); } catch {}
+            if (captured === undefined) {
+              try { capture(this.responseType === 'json' ? this.response : JSON.parse(this.responseText)); } catch {}
             }
           });
         }
@@ -193,9 +204,9 @@ export function generateTapInterceptorJs(patternExpr: string): {
       }, 'send');
     `,
     restorePatch: `
-      window.fetch = origFetch;
-      XMLHttpRequest.prototype.open = origXhrOpen;
-      XMLHttpRequest.prototype.send = origXhrSend;
+      if (window.fetch === tapFetch) window.fetch = origFetch;
+      if (XMLHttpRequest.prototype.open === tapOpen) XMLHttpRequest.prototype.open = origXhrOpen;
+      if (XMLHttpRequest.prototype.send === tapSend) XMLHttpRequest.prototype.send = origXhrSend;
     `,
   };
 }

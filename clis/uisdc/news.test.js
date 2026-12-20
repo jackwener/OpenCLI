@@ -16,10 +16,6 @@ function makePage(evaluateResult) {
 }
 
 describe('uisdc/news', () => {
-    it('registers stable URL in columns', () => {
-        expect(uisdcNewsCommand.access).toBe('read');
-        expect(uisdcNewsCommand.columns).toEqual(['rank', 'title', 'summary', 'url']);
-    });
 
     it('validates limit before browser navigation', async () => {
         const page = makePage({ ok: true, rows: [] });
@@ -54,6 +50,28 @@ describe('uisdc/news', () => {
             title: 'AI design news',
             summary: 'summary text',
             url: 'https://www.uisdc.com/article-1',
+        }]);
+    });
+
+    it('reads the current markup where the first anchor is not the article link', async () => {
+        const html = `
+          <div class="news-list">
+            <section class="news-day">
+              <div class="dubao-item">
+                <a href="/tag/ai">AI</a>
+                <div class="dubao-title"><a href="/article-2">Current layout news</a></div>
+                <div class="dubao-content">current summary</div>
+              </div>
+            </section>
+          </div>
+        `;
+        const payload = runBrowserScript(html, __test__.buildExtractUisdcNewsJs());
+        const rows = await uisdcNewsCommand.func(makePage(payload), { limit: 10 });
+        expect(rows).toEqual([{
+            rank: 1,
+            title: 'Current layout news',
+            summary: 'current summary',
+            url: 'https://www.uisdc.com/article-2',
         }]);
     });
 

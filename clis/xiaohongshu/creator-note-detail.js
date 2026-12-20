@@ -9,21 +9,14 @@
  * Requires: logged into creator.xiaohongshu.com in Chrome.
  */
 import { cli, Strategy } from '@jackwener/opencli/registry';
-import { CommandExecutionError, EmptyResultError } from '@jackwener/opencli/errors';
+import { AuthRequiredError, CommandExecutionError, EmptyResultError } from '@jackwener/opencli/errors';
+import { withCreatorCapture } from './creator-capture.js';
+import { creatorNoteId } from './note-helpers.js';
 const NOTE_DETAIL_DATETIME_RE = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/;
-const NOTE_DETAIL_METRICS = [
-    { label: '曝光数', section: '基础数据' },
-    { label: '观看数', section: '基础数据' },
-    { label: '封面点击率', section: '基础数据' },
-    { label: '平均观看时长', section: '基础数据' },
-    { label: '涨粉数', section: '基础数据' },
-    { label: '点赞数', section: '互动数据' },
-    { label: '评论数', section: '互动数据' },
-    { label: '收藏数', section: '互动数据' },
-    { label: '分享数', section: '互动数据' },
-];
-const NOTE_DETAIL_METRIC_LABELS = new Set(NOTE_DETAIL_METRICS.map((metric) => metric.label));
-const NOTE_DETAIL_SECTIONS = new Set(NOTE_DETAIL_METRICS.map((metric) => metric.section));
+const NOTE_DETAIL_METRICS = new Map([
+    ...['曝光数', '观看数', '封面点击率', '平均观看时长', '完播率', '2秒退出率', '涨粉数'].map(metric => [metric, '基础数据']),
+    ...['点赞数', '评论数', '收藏数', '分享数'].map(metric => [metric, '互动数据']),
+]);
 const NOTE_DETAIL_NOISE_LINES = new Set([
     '切换笔记',
     '笔记诊断',
@@ -59,7 +52,7 @@ function findMetricValue(lines, startIndex) {
         const line = lines[i];
         if (!line)
             continue;
-        if (NOTE_DETAIL_METRIC_LABELS.has(line))
+        if (NOTE_DETAIL_METRICS.has(line))
             break;
         if (NOTE_DETAIL_NOISE_LINES.has(line) || line.startsWith('数据更新至') || line.startsWith('部分数据统计中'))
             continue;
@@ -93,17 +86,9 @@ export function parseCreatorNoteDetailText(bodyText, noteId) {
         { section: '笔记信息', metric: 'title', value: title, extra: '' },
         { section: '笔记信息', metric: 'published_at', value: publishedAt, extra: '' },
     ];
-    for (const metric of NOTE_DETAIL_METRICS) {
-        const index = lines.indexOf(metric.label);
-        if (index < 0)
-            continue;
-        const { value, extra } = findMetricValue(lines, index);
-        rows.push({
-            section: metric.section,
-            metric: metric.label,
-            value,
-            extra,
-        });
+    for (const [metric, section] of NOTE_DETAIL_METRICS) {
+        const index = lines.indexOf(metric);
+        if (index >= 0) rows.push({ section, metric, ...findMetricValue(lines, index) });
     }
     return rows;
 }
@@ -119,17 +104,10 @@ export function parseCreatorNoteDetailDomData(dom, noteId) {
         { section: '笔记信息', metric: 'published_at', value: findPublishedAt(infoText), extra: '' },
     ];
     for (const section of sections) {
-        if (!NOTE_DETAIL_SECTIONS.has(section.title))
-            continue;
-        for (const metric of section.metrics) {
-            if (!NOTE_DETAIL_METRIC_LABELS.has(metric.label))
-                continue;
-            rows.push({
-                section: section.title,
-                metric: metric.label,
-                value: metric.value,
-                extra: metric.extra,
-            });
+        for (const { metric, value, extra } of section.metrics ?? []) {
+            if (section.title && NOTE_DETAIL_METRICS.get(metric) === section.title) {
+                rows.push({ section: section.title, metric, value, extra });
+            }
         }
     }
     const hasMetric = rows.some((row) => row.section !== '笔记信息' && row.value);
@@ -178,6 +156,65 @@ export function appendAudienceRows(rows, payload) {
     appendAudiencePortraitGroup(rows, '年龄', payload?.audienceSourceDetail?.age);
     appendAudiencePortraitGroup(rows, '城市', payload?.audienceSourceDetail?.city);
     appendAudiencePortraitGroup(rows, '兴趣', payload?.audienceSourceDetail?.interest);
+    return rows;
+}
+export function readNoteInfoId(payload) {
+    const id = payload?.noteBase?.note_info?.id;
+    if (typeof id === 'number' && Number.isFinite(id))
+        return String(id);
+    if (typeof id === 'string' && id.trim())
+        return id.trim();
+    return null;
+}
+export function appendBaseRows(rows, payload) {
+    const base = payload?.noteBase;
+    if (!base || typeof base !== 'object')
+        return rows;
+    const hasBaseMetric = (metric) => rows.some((row) => row.section === '基础数据' && row.metric === metric);
+    const addPercent = (metric, value, withFans) => {
+        if (value == null || hasBaseMetric(metric))
+            return;
+        const extra = withFans == null ? '' : `粉丝 ${withFans}%`;
+        rows.push({ section: '基础数据', metric, value: `${value}%`, extra });
+    };
+    addPercent('完播率', base.full_view_rate, base.full_view_rate_with_fans);
+    addPercent('2秒退出率', base.exit_view2s_rate, base.exit_view2s_rate_with_fans);
+    addPercent('5秒留存率', base.finish5s_rate, base.finish5s_rate_with_fans);
+    if (base.play60s_count != null && !hasBaseMetric('播放60秒人数')) {
+        rows.push({
+            section: '基础数据',
+            metric: '播放60秒人数',
+            value: String(base.play60s_count),
+            extra: '',
+        });
+    }
+    if (base.interaction_rate != null && !hasBaseMetric('互动率')) {
+        const extra = base.interaction_rate_with_fans == null ? '' : `粉丝 ${base.interaction_rate_with_fans}%`;
+        rows.push({
+            section: '基础数据',
+            metric: '互动率',
+            value: `${base.interaction_rate}%`,
+            extra,
+        });
+    }
+    const info = base.note_info;
+    if (info && typeof info === 'object') {
+        const hasInfo = (metric) => rows.some((row) => row.section === '笔记信息' && row.metric === metric);
+        const responseId = readNoteInfoId(payload);
+        if (responseId) {
+            const noteIdRow = rows.find((row) => row.section === '笔记信息' && row.metric === 'note_id');
+            if (noteIdRow)
+                noteIdRow.value = responseId;
+            else
+                rows.unshift({ section: '笔记信息', metric: 'note_id', value: responseId, extra: '' });
+        }
+        if (typeof info.cover_url === 'string' && info.cover_url && !hasInfo('cover_url')) {
+            rows.push({ section: '笔记信息', metric: 'cover_url', value: info.cover_url, extra: '' });
+        }
+        if (info.type != null && String(info.type) && !hasInfo('note_type')) {
+            rows.push({ section: '笔记信息', metric: 'note_type', value: String(info.type), extra: '' });
+        }
+    }
     return rows;
 }
 function formatTrendTimestamp(ts, granularity) {
@@ -251,20 +288,6 @@ const DETAIL_API_ENDPOINTS = [
 ];
 const CAPTURE_POLL_ATTEMPTS = 20;
 const CAPTURE_POLL_INTERVAL_S = 0.5;
-function detailApiEndpointForUrl(url) {
-    if (!url)
-        return null;
-    try {
-        const parsed = new URL(String(url), 'https://creator.xiaohongshu.com');
-        return DETAIL_API_ENDPOINTS.find((endpoint) => parsed.pathname === endpoint.suffix) ?? null;
-    }
-    catch {
-        return null;
-    }
-}
-function findCapturedUrl(captureMap, suffix) {
-    return Object.keys(captureMap).find((url) => detailApiEndpointForUrl(url)?.suffix === suffix);
-}
 function isPlainObject(value) {
     return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
@@ -302,6 +325,7 @@ function parseCapturedJson(capture, endpoint) {
     if (!capture || typeof capture !== 'object') {
         throw new CommandExecutionError(`xiaohongshu creator-note-detail: malformed capture for ${suffix}`);
     }
+    if (capture.status === 401) throw new AuthRequiredError('creator.xiaohongshu.com');
     if (capture.ok !== true) {
         throw new CommandExecutionError(`xiaohongshu creator-note-detail: signed API ${suffix} returned HTTP ${capture.status ?? 'non-2xx'}`);
     }
@@ -317,103 +341,28 @@ function parseCapturedJson(capture, endpoint) {
         throw new CommandExecutionError(`xiaohongshu creator-note-detail: signed API ${suffix} returned invalid JSON or payload shape`);
     }
 }
-// Capture the dashboard's signed datacenter/note responses on window.__xhsCapture
-// since a direct fetch() from page.evaluate bypasses the x-s signing and gets 406.
-async function installXhsFetchCaptureHook(page) {
-    await page.evaluate(`(() => {
-    const targetPaths = ${JSON.stringify(DETAIL_API_ENDPOINTS.map((endpoint) => endpoint.suffix))};
-    const shouldCapture = (url) => {
-      try {
-        return targetPaths.includes(new URL(String(url), window.location.origin).pathname);
-      } catch (_) {
-        return false;
-      }
-    };
-    // Reset the buffer every call so stale captures from a previous run on
-    // the same tab cannot leak into the current navigation's harvest.
-    window.__xhsCapture = {};
-    if (window.__xhsCaptureInstalled) return;
-    window.__xhsCaptureInstalled = true;
-    const origFetch = window.fetch;
-    window.fetch = async function(...args) {
-      const resp = await origFetch.apply(this, args);
-      try {
-        const url = typeof args[0] === 'string' ? args[0] : (args[0] && args[0].url) || '';
-        if (shouldCapture(url)) {
-          resp.clone().text().then((body) => {
-            try { window.__xhsCapture[url] = { status: resp.status, ok: resp.ok, body }; } catch (_) {}
-          }).catch(() => {});
-        }
-      } catch (_) {}
-      return resp;
-    };
-    const OrigXHR = window.XMLHttpRequest;
-    function HookedXHR() {
-      const xhr = new OrigXHR();
-      const origOpen = xhr.open;
-      let capturedUrl = '';
-      xhr.open = function(method, url, ...rest) {
-        capturedUrl = url;
-        return origOpen.call(this, method, url, ...rest);
-      };
-      xhr.addEventListener('load', () => {
-        try {
-          if (shouldCapture(capturedUrl)) {
-            window.__xhsCapture[capturedUrl] = { status: xhr.status, ok: xhr.status >= 200 && xhr.status < 300, body: xhr.responseText };
-          }
-        } catch (_) {}
-      });
-      return xhr;
-    }
-    HookedXHR.prototype = OrigXHR.prototype;
-    // Preserve readyState constants (UNSENT / OPENED / HEADERS_RECEIVED / LOADING / DONE)
-    // since dashboard code may read XMLHttpRequest.DONE etc against the constructor.
-    for (const key of ['UNSENT', 'OPENED', 'HEADERS_RECEIVED', 'LOADING', 'DONE']) {
-      if (key in OrigXHR) HookedXHR[key] = OrigXHR[key];
-    }
-    window.XMLHttpRequest = HookedXHR;
-  })()`);
-}
 async function captureNoteDetailPayload(page, noteId) {
-    await installXhsFetchCaptureHook(page);
-    // SPA-navigate inside the dashboard so the React router re-fires the
-    // signed datacenter/note/* requests under our hook. A second page.goto
-    // would wipe the hook before the first auto-fetch can land.
-    await page.evaluate(`(() => {
-    const target = '/statistics/note-detail?noteId=' + ${JSON.stringify(noteId)};
-    history.pushState({}, '', target);
-    window.dispatchEvent(new PopStateEvent('popstate'));
-  })()`);
-    const wantedSuffixes = DETAIL_API_ENDPOINTS.map((endpoint) => endpoint.suffix);
-    let captureMap = {};
-    for (let i = 0; i < CAPTURE_POLL_ATTEMPTS; i++) {
-        await page.wait(CAPTURE_POLL_INTERVAL_S);
-        let raw;
-        try {
-            raw = await page.evaluate('JSON.stringify(window.__xhsCapture || {})');
-            captureMap = typeof raw === 'string' ? JSON.parse(raw) : {};
+    const paths = DETAIL_API_ENDPOINTS.map(endpoint => endpoint.suffix);
+    return withCreatorCapture(page, paths, noteId, async read => {
+        let map;
+        for (let i = 0; i < CAPTURE_POLL_ATTEMPTS; i++) {
+            await page.wait(CAPTURE_POLL_INTERVAL_S);
+            map = await read();
+            if (paths.every(path => Object.hasOwn(map, path))) break;
         }
-        catch {
-            throw new CommandExecutionError('xiaohongshu creator-note-detail: failed to read signed datacenter/note capture buffer');
+        const payload = {};
+        for (const endpoint of DETAIL_API_ENDPOINTS) {
+            if (Object.hasOwn(map, endpoint.suffix)) {
+                payload[endpoint.key] = parseCapturedJson(map[endpoint.suffix], endpoint);
+            }
         }
-        if (!captureMap || typeof captureMap !== 'object' || Array.isArray(captureMap)) {
-            throw new CommandExecutionError('xiaohongshu creator-note-detail: malformed signed datacenter/note capture buffer');
-        }
-        const captured = wantedSuffixes.filter((suffix) => findCapturedUrl(captureMap, suffix));
-        if (captured.length === wantedSuffixes.length)
-            break;
-    }
-    const payload = {};
-    for (const endpoint of DETAIL_API_ENDPOINTS) {
-        const matchUrl = findCapturedUrl(captureMap, endpoint.suffix);
-        if (!matchUrl)
-            continue;
-        payload[endpoint.key] = parseCapturedJson(captureMap[matchUrl], endpoint);
-    }
-    return Object.keys(payload).length > 0 ? payload : null;
+        return payload;
+    });
 }
-async function captureNoteDetailDomData(page) {
+async function captureNoteDetailDomData(page, noteId) {
     const result = await page.evaluate(`() => {
+    if (location.origin !== 'https://creator.xiaohongshu.com' || location.pathname !== '/statistics/note-detail'
+        || new URLSearchParams(location.search).getAll('noteId').join() !== ${JSON.stringify(noteId)}) return null;
     const norm = (value) => (value || '').trim();
     const sections = Array.from(document.querySelectorAll('.shell-container')).map((container) => {
       const containerText = norm(container.innerText);
@@ -423,10 +372,10 @@ async function captureNoteDetailDomData(page) {
           ? '基础数据'
           : '';
       const metrics = Array.from(container.querySelectorAll('.block-container.block')).map((block) => ({
-        label: norm(block.querySelector('.des')?.innerText),
+        metric: norm(block.querySelector('.des')?.innerText),
         value: norm(block.querySelector('.content')?.innerText),
         extra: norm(block.querySelector('.text-with-fans')?.innerText),
-      })).filter((metric) => metric.label && metric.value);
+      })).filter(row => row.metric && row.value);
       return { title, metrics };
     }).filter((section) => section.title && section.metrics.length > 0);
 
@@ -434,30 +383,34 @@ async function captureNoteDetailDomData(page) {
       title: norm(document.querySelector('.note-title')?.innerText),
       infoText: norm(document.querySelector('.note-info-content')?.innerText),
       sections,
+      text: sections.length ? '' : document.body.innerText,
     };
   }`);
     if (!result || typeof result !== 'object')
-        return null;
+        throw new CommandExecutionError('Creator Center changed pages while reading the note.');
     return result;
 }
-export async function fetchCreatorNoteDetailRows(page, noteId) {
-    // Land on the dashboard root first so the React app boots before the
-    // note-specific signed APIs fire. captureNoteDetailPayload then installs
-    // the fetch+XHR hook and SPA-navigates to /statistics/note-detail under
-    // it, which is what surfaces the audience / trend rows.
-    await page.goto('https://creator.xiaohongshu.com/statistics');
+export async function fetchCreatorNoteDetailRows(page, input) {
+    const noteId = creatorNoteId(input);
     const apiPayload = await captureNoteDetailPayload(page, noteId);
-    const domData = await captureNoteDetailDomData(page).catch(() => null);
+    const responseId = readNoteInfoId(apiPayload);
+    if (apiPayload?.noteBase && !responseId) {
+        throw new CommandExecutionError('xiaohongshu creator-note-detail: signed API noteBase.note_info.id is missing');
+    }
+    if (responseId && responseId !== noteId) {
+        throw new CommandExecutionError(`xiaohongshu creator-note-detail: response note id ${responseId} does not match requested ${noteId}`);
+    }
+    const domData = await captureNoteDetailDomData(page, noteId);
     let rows = parseCreatorNoteDetailDomData(domData, noteId);
     if (rows.length === 0) {
-        const bodyText = await page.evaluate('() => document.body.innerText');
-        rows = parseCreatorNoteDetailText(typeof bodyText === 'string' ? bodyText : '', noteId);
+        rows = parseCreatorNoteDetailText(domData.text || '', noteId);
     }
+    appendBaseRows(rows, apiPayload ?? undefined);
     appendTrendRows(rows, apiPayload ?? undefined);
     appendAudienceRows(rows, apiPayload ?? undefined);
     return rows;
 }
-cli({
+export const creatorNoteDetailCommand = cli({
     site: 'xiaohongshu',
     name: 'creator-note-detail',
     access: 'read',
@@ -471,8 +424,7 @@ cli({
     ],
     columns: ['section', 'metric', 'value', 'extra'],
     func: async (page, kwargs) => {
-        const noteId = kwargs['note-id'];
-        const rows = await fetchCreatorNoteDetailRows(page, noteId);
+        const rows = await fetchCreatorNoteDetailRows(page, kwargs['note-id']);
         const hasCoreMetric = rows.some((row) => row.section !== '笔记信息' && row.value);
         if (!hasCoreMetric) {
             throw new EmptyResultError('xiaohongshu creator-note-detail', 'No note detail data found. Check note_id and login status for creator.xiaohongshu.com.');

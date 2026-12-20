@@ -82,3 +82,46 @@ describe('youtube utils', () => {
         });
     });
 });
+
+describe('parseYoutubeCount', () => {
+    it('parses subscriber / video display text into integers', async () => {
+        const { parseYoutubeCount } = await import('./utils.js');
+        expect(parseYoutubeCount('1.2M subscribers')).toBe(1200000);
+        expect(parseYoutubeCount('12K views')).toBe(12000);
+        expect(parseYoutubeCount('1.5M subscribers')).toBe(1500000);
+        expect(parseYoutubeCount('2.3B')).toBe(2300000000);
+        expect(parseYoutubeCount('345 videos')).toBe(345);
+        expect(parseYoutubeCount('12.5K')).toBe(12500);
+        expect(parseYoutubeCount('1,234 subscribers')).toBe(1234);
+        expect(parseYoutubeCount('1,234,567 views')).toBe(1234567);
+        expect(parseYoutubeCount('1.2万位订阅者')).toBe(12000);
+        expect(parseYoutubeCount(7)).toBe(7);
+    });
+
+    it('parses European decimal commas and Portuguese/Spanish mil suffix', async () => {
+        const { parseYoutubeCount } = await import('./utils.js');
+        expect(parseYoutubeCount('1,2 M')).toBe(1200000);
+        expect(parseYoutubeCount('1,25 M')).toBe(1250000);
+        expect(parseYoutubeCount('1,5万')).toBe(15000);
+        expect(parseYoutubeCount('200 mil')).toBe(200000);
+        expect(parseYoutubeCount('200 mil visualizações')).toBe(200000);
+        expect(parseYoutubeCount('1,5 mil inscritos')).toBe(1500);
+    });
+
+    it('does not treat word prefixes (members / miles / Beiträge) as unit multipliers', async () => {
+        const { parseYoutubeCount } = await import('./utils.js');
+        expect(parseYoutubeCount('50 members')).toBe(50);
+        expect(parseYoutubeCount('500 Beiträge')).toBe(500);
+        expect(parseYoutubeCount('200 miles')).toBe(200);
+    });
+
+    it('returns null when no number is present or text is a relative timestamp', async () => {
+        const { parseYoutubeCount } = await import('./utils.js');
+        expect(parseYoutubeCount('')).toBeNull();
+        expect(parseYoutubeCount('No videos')).toBeNull();
+        expect(parseYoutubeCount(undefined)).toBeNull();
+        expect(parseYoutubeCount('2 months ago')).toBeNull();
+        expect(parseYoutubeCount('10 minutes ago')).toBeNull();
+        expect(parseYoutubeCount('3天前')).toBeNull();
+    });
+});

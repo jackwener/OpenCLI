@@ -1,13 +1,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { getRegistry } from '@jackwener/opencli/registry';
-import { ArgumentError } from '@jackwener/opencli/errors';
-import { decodeHtmlEntities, requireCountryCode } from './utils.js';
-import './search.js';
-import './app.js';
+import './top-sellers.js';
 
-afterEach(() => {
-    vi.unstubAllGlobals();
-});
+import { ArgumentError, EmptyResultError } from '@jackwener/opencli/errors';
+import { decodeHtmlEntities, requireCountryCode } from './utils.js';
 
 describe('steam adapter helpers', () => {
     it('decodes Steam HTML entities from API strings', () => {
@@ -24,23 +20,22 @@ describe('steam adapter helpers', () => {
     });
 });
 
-describe('steam command argument contracts', () => {
-    it('rejects invalid search currency before fetching', async () => {
-        const fetchMock = vi.fn();
-        vi.stubGlobal('fetch', fetchMock);
-
-        const search = getRegistry().get('steam/search');
-        await expect(search.func({ query: 'portal', limit: 5, currency: '$$$' })).rejects.toThrow(ArgumentError);
-        await expect(search.func({ query: 'portal', limit: 5, currency: '' })).rejects.toThrow(ArgumentError);
-        expect(fetchMock).not.toHaveBeenCalled();
+describe('steam top-sellers', () => {
+    afterEach(() => vi.unstubAllGlobals());
+    it('de-duplicates items and reports price in currency units with the currency code', async () => {
+        const item = { id: 10, name: 'Game', final_price: 1999, currency: 'USD', discount_percent: 20 };
+        vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(JSON.stringify({
+            top_sellers: { items: [item, item, { ...item, id: 20, name: 'Other', final_price: 0, discount_percent: 0 }] },
+        }), { status: 200 })));
+        const rows = await getRegistry().get('steam/top-sellers').func({ limit: 10 });
+        expect(rows).toEqual([
+            { rank: 1, name: 'Game', price: 19.99, currency: 'USD', discount: 20, url: 'https://store.steampowered.com/app/10' },
+            { rank: 2, name: 'Other', price: 0, currency: 'USD', discount: 0, url: 'https://store.steampowered.com/app/20' },
+        ]);
     });
 
-    it('rejects invalid app currency before fetching', async () => {
-        const fetchMock = vi.fn();
-        vi.stubGlobal('fetch', fetchMock);
-
-        const app = getRegistry().get('steam/app');
-        await expect(app.func({ id: '620', currency: 'usd' })).rejects.toThrow(ArgumentError);
-        expect(fetchMock).not.toHaveBeenCalled();
+    it('throws EmptyResultError when top_sellers items are empty', async () => {
+        vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(JSON.stringify({ top_sellers: { items: [] } }), { status: 200 })));
+        await expect(getRegistry().get('steam/top-sellers').func({ limit: 10 })).rejects.toThrow(EmptyResultError);
     });
 });

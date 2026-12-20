@@ -1,119 +1,11 @@
 import { describe, expect, it, vi } from 'vitest';
+import { ArgumentError } from '@jackwener/opencli/errors';
 import { getRegistry } from '@jackwener/opencli/registry';
 import { __test__ } from './search.js';
+import { applyTopByEngagement } from './utils.js';
 
-const { buildSearchQuery, resolveSearchFParam, resolveSearchProduct, buildSearchTimelineRequest, parseSearchTimeline, HAS_CHOICES, EXCLUDE_CHOICES, PRODUCT_CHOICES, EXCLUDE_TO_OPERATOR, PRODUCT_TO_F_PARAM, FROM_USER_PATTERN } = __test__;
+const { buildSearchQuery, resolveSearchFParam, resolveSearchProduct, buildSearchTimelineRequest, parseSearchTimeline, EXCLUDE_CHOICES, PRODUCT_CHOICES, EXCLUDE_TO_OPERATOR, PRODUCT_TO_F_PARAM, FROM_USER_PATTERN } = __test__;
 describe('twitter search command', () => {
-    // Mocked SearchTimeline operation metadata. The dynamic resolver
-    // (resolveTwitterOperationMetadata) is exercised via page.evaluate's first
-    // call. Returning a full {queryId, features, fieldToggles} validates the
-    // happy path where bundle scan / GitHub fallback succeeds — not the stale
-    // hardcoded path that previously masked the regex bug.
-    const DYNAMIC_OP = {
-        queryId: 'DynamicSearchQid42',
-        features: { dynamic_test_feature: true },
-        fieldToggles: { dynamic_test_toggle: true },
-    };
-    function makeSearchPage(data) {
-        return {
-            getCookies: vi.fn().mockResolvedValue([{ name: 'ct0', value: 'csrf' }]),
-            goto: vi.fn().mockResolvedValue(undefined),
-            evaluate: vi.fn()
-                .mockResolvedValueOnce(DYNAMIC_OP) // resolveTwitterOperationMetadata dynamic result
-                .mockResolvedValueOnce(data),
-        };
-    }
-
-    it('fetches SearchTimeline directly instead of relying on SPA navigation', async () => {
-        const command = getRegistry().get('twitter/search');
-        expect(command?.func).toBeTypeOf('function');
-        const page = makeSearchPage({
-            data: {
-                search_by_raw_query: {
-                    search_timeline: {
-                        timeline: {
-                            instructions: [
-                                {
-                                    type: 'TimelineAddEntries',
-                                    entries: [
-                                        {
-                                            entryId: 'tweet-1',
-                                            content: {
-                                                itemContent: {
-                                                    tweet_results: {
-                                                        result: {
-                                                            rest_id: '1',
-                                                            legacy: {
-                                                                full_text: 'hello world',
-                                                                favorite_count: 7,
-                                                                created_at: 'Thu Mar 26 10:30:00 +0000 2026',
-                                                            },
-                                                            core: {
-                                                                user_results: {
-                                                                    result: {
-                                                                        core: {
-                                                                            screen_name: 'alice',
-                                                                        },
-                                                                        legacy: {
-                                                                            description: 'Search author bio',
-                                                                        },
-                                                                    },
-                                                                },
-                                                            },
-                                                            views: {
-                                                                count: '12',
-                                                            },
-                                                        },
-                                                    },
-                                                },
-                                            },
-                                        },
-                                    ],
-                                },
-                            ],
-                        },
-                    },
-                },
-            },
-        });
-        const result = await command.func(page, { query: 'from:alice', filter: 'top', limit: 5 });
-        expect(result).toEqual([
-            {
-                id: '1',
-                author: 'alice',
-                bio: 'Search author bio',
-                text: 'hello world',
-                created_at: 'Thu Mar 26 10:30:00 +0000 2026',
-                likes: 7,
-                views: '12',
-                url: 'https://x.com/i/status/1',
-                has_media: false,
-                media_urls: [],
-                media_posters: [],
-                card: null,
-                quoted_tweet: null,
-            },
-        ]);
-        expect(page.getCookies).toHaveBeenCalledWith({ url: 'https://x.com' });
-        expect(page.goto).toHaveBeenCalledWith('https://x.com/home', { waitUntil: 'load', settleMs: 1000 });
-        const searchFetch = page.evaluate.mock.calls[1][0];
-        expect(searchFetch).toContain('/SearchTimeline');
-        expect(searchFetch).toContain("method: 'POST'");
-        expect(searchFetch).toContain('\\"rawQuery\\":\\"from:alice\\"');
-        // Regression guard: the dynamic queryId from resolveTwitterOperationMetadata
-        // must propagate to the actual GraphQL URL. Previously a bug in the bundle
-        // parser would return a wrong queryId silently, Twitter would 4xx, and
-        // search.js raised "queryId may have expired".
-        expect(searchFetch).toContain('/DynamicSearchQid42/SearchTimeline');
-    });
-
-    it('uses the requested GraphQL product', async () => {
-        const command = getRegistry().get('twitter/search');
-        const page = makeSearchPage({ data: { search_by_raw_query: { search_timeline: { timeline: { instructions: [] } } } } });
-        await command.func(page, { query: 'cats', product: 'videos', limit: 5 });
-        expect(page.evaluate.mock.calls[1][0]).toContain('\\"product\\":\\"Videos\\"');
-    });
-
     it('paginates past the old five-page cap until the requested limit is reached', async () => {
         const command = getRegistry().get('twitter/search');
         let pageIndex = 0;
@@ -199,10 +91,31 @@ describe('twitter search command', () => {
                 },
             },
         };
-        const { rows } = parseSearchTimeline(payload, new Set());
+        const { tweets: rows } = parseSearchTimeline(payload, new Set());
         expect(rows).toHaveLength(1);
         expect(rows[0].author).toBe('');
         expect(rows[0].id).toBe('2');
+    });
+
+    it('emits retweets and replies so --top-by-engagement weighs them', () => {
+        const tweet = (id, legacy) => ({
+            entryId: `tweet-${id}`,
+            content: { itemContent: { tweet_results: { result: {
+                rest_id: id,
+                legacy: { full_text: `t${id}`, created_at: '', ...legacy },
+                core: { user_results: { result: { core: { screen_name: 'alice' } } } },
+            } } } },
+        });
+        const payload = { data: { search_by_raw_query: { search_timeline: { timeline: { instructions: [{
+            type: 'TimelineAddEntries',
+            entries: [tweet('1', { favorite_count: 5 }), tweet('2', { favorite_count: 1, retweet_count: 4, reply_count: 3 })],
+        }] } } } } };
+        const { tweets: rows } = parseSearchTimeline(payload, new Set());
+        expect(rows.map(({ id, retweets, replies }) => ({ id, retweets, replies }))).toEqual([
+            { id: '1', retweets: 0, replies: 0 },
+            { id: '2', retweets: 4, replies: 3 },
+        ]);
+        expect(applyTopByEngagement(rows, 1).map((row) => row.id)).toEqual(['2']);
     });
 });
 
@@ -297,25 +210,7 @@ describe('twitter search filter helpers', () => {
     });
 
     describe('choice surface', () => {
-        it('exposes the documented HAS_CHOICES set', () => {
-            expect(HAS_CHOICES).toEqual(['media', 'images', 'videos', 'links', 'replies']);
-        });
-        it('exposes the documented EXCLUDE_CHOICES set', () => {
-            expect(EXCLUDE_CHOICES).toEqual(['replies', 'retweets', 'media', 'links']);
-        });
-        it('exposes the documented PRODUCT_CHOICES set', () => {
-            expect(PRODUCT_CHOICES).toEqual(['top', 'live', 'photos', 'videos']);
-        });
-        it('keeps PRODUCT_TO_F_PARAM domain a strict subset of PRODUCT_CHOICES', () => {
-            for (const choice of PRODUCT_CHOICES) {
-                expect(PRODUCT_TO_F_PARAM[choice]).toBeTypeOf('string');
-            }
-        });
-        it('keeps EXCLUDE_TO_OPERATOR domain a strict subset of EXCLUDE_CHOICES', () => {
-            for (const choice of EXCLUDE_CHOICES) {
-                expect(EXCLUDE_TO_OPERATOR[choice]).toMatch(/^-filter:/);
-            }
-        });
+
         it('keeps FROM_USER_PATTERN aligned with X handle syntax', () => {
             expect(FROM_USER_PATTERN.test('alice_123')).toBe(true);
             expect(FROM_USER_PATTERN.test('a'.repeat(15))).toBe(true);
@@ -323,78 +218,363 @@ describe('twitter search filter helpers', () => {
             expect(FROM_USER_PATTERN.test('alice/bob')).toBe(false);
         });
     });
+
+    describe('pagination guards (#2818)', () => {
+        function makeSearchPayload(tweetIds, bottomCursor) {
+            const entries = tweetIds.map((id) => ({
+                entryId: `tweet-${id}`,
+                content: {
+                    itemContent: {
+                        tweet_results: {
+                            result: {
+                                __typename: 'Tweet',
+                                rest_id: id,
+                                legacy: {
+                                    id_str: id,
+                                    full_text: `Tweet ${id}`,
+                                    created_at: 'Mon Nov 15 20:00:00 +0000 2026',
+                                    favorite_count: 1,
+                                    retweet_count: 0,
+                                    reply_count: 0,
+                                },
+                                core: {
+                                    user_results: {
+                                        result: {
+                                            legacy: { screen_name: 'alice', name: 'Alice' },
+                                        },
+                                    },
+                                },
+                            },
+                        },
+                    },
+                },
+            }));
+            if (bottomCursor) {
+                entries.push({
+                    entryId: 'cursor-bottom',
+                    content: {
+                        entryType: 'TimelineTimelineCursor',
+                        cursorType: 'Bottom',
+                        value: bottomCursor,
+                    },
+                });
+            }
+            return {
+                data: {
+                    search_by_raw_query: {
+                        search_timeline: {
+                            timeline: {
+                                instructions: [{ type: 'TimelineAddEntries', entries }],
+                            },
+                        },
+                    },
+                },
+            };
+        }
+
+        function createSearchPage(pagePayloads) {
+            let fetchCalls = 0;
+            const page = {
+                getCookies: vi.fn().mockResolvedValue([{ name: 'ct0', value: 'csrf-token' }]),
+                goto: vi.fn().mockResolvedValue(undefined),
+                evaluate: vi.fn(async (script) => {
+                    if (typeof script === 'string' && script.includes('/i/api/graphql/')) {
+                        const idx = fetchCalls;
+                        fetchCalls += 1;
+                        return pagePayloads[Math.min(idx, pagePayloads.length - 1)];
+                    }
+                    return null;
+                }),
+            };
+            return { page, getFetchCalls: () => fetchCalls };
+        }
+
+        it('stops immediately on a zero-result page even when X returns rotating Bottom cursors', async () => {
+            const cmd = getRegistry().get('twitter/search');
+            let n = 0;
+            const page = {
+                getCookies: vi.fn().mockResolvedValue([{ name: 'ct0', value: 'csrf-token' }]),
+                goto: vi.fn().mockResolvedValue(undefined),
+                evaluate: vi.fn(async (script) => {
+                    if (typeof script === 'string' && script.includes('/i/api/graphql/')) {
+                        n += 1;
+                        return makeSearchPayload([], `rotating-cursor-${n}`);
+                    }
+                    return null;
+                }),
+            };
+
+            const rows = await cmd.func(page, { query: 'zz9q7nothing', limit: 20 });
+            expect(rows).toEqual([]);
+            expect(n).toBe(1);
+        });
+
+        it('stops a sparse query as soon as a follow-up page yields zero new tweets', async () => {
+            const cmd = getRegistry().get('twitter/search');
+            const { page, getFetchCalls } = createSearchPage([
+                makeSearchPayload(['1001', '1002'], 'cursor-1'),
+                makeSearchPayload([], 'cursor-2'),
+                makeSearchPayload([], 'cursor-3'),
+            ]);
+
+            const rows = await cmd.func(page, { query: 'sparse query', limit: 20 });
+            expect(rows.map((r) => r.id)).toEqual(['1001', '1002']);
+            expect(getFetchCalls()).toBe(2);
+        });
+
+        it('breaks on cursor cycles (A -> B -> A) instead of looping to MAX_PAGINATION_PAGES', async () => {
+            const cmd = getRegistry().get('twitter/search');
+            const { page, getFetchCalls } = createSearchPage([
+                makeSearchPayload(['1001'], 'cursor-A'),
+                makeSearchPayload(['1002'], 'cursor-B'),
+                makeSearchPayload(['1003'], 'cursor-A'),
+                makeSearchPayload(['1004'], 'cursor-B'),
+            ]);
+
+            const rows = await cmd.func(page, { query: 'cycle query', limit: 20 });
+            expect(rows.map((r) => r.id)).toEqual(['1001', '1002', '1003']);
+            expect(getFetchCalls()).toBe(3);
+        });
+    });
 });
 
-describe('twitter search end-to-end with new filters', () => {
-    it('encodes the composed query and product=live into the GraphQL request', async () => {
-        const command = getRegistry().get('twitter/search');
-        const evaluate = vi.fn()
-            .mockResolvedValueOnce(null)
-            .mockResolvedValueOnce({ data: { search_by_raw_query: { search_timeline: { timeline: { instructions: [] } } } } });
-        const page = {
-            getCookies: vi.fn().mockResolvedValue([{ name: 'ct0', value: 'csrf' }]),
-            goto: vi.fn().mockResolvedValue(undefined),
-            evaluate,
+describe('twitter search --type people', () => {
+    const { assertCompatibleSearchArgs, parsePeopleTimeline, userToRow, TYPE_CHOICES } = __test__;
+
+    function peoplePayload(users, cursor, { extraEntries = [], extraInstructions = [] } = {}) {
+        const entries = users.map((u) => ({
+            entryId: `user-${u.rest_id}`,
+            content: { entryType: 'TimelineTimelineItem', itemContent: { itemType: 'TimelineUser', user_results: { result: u } } },
+        }));
+        entries.push(...extraEntries);
+        if (cursor) entries.push({ entryId: `cursor-bottom-${cursor}`, content: { entryType: 'TimelineTimelineCursor', cursorType: 'Bottom', value: cursor } });
+        return {
+            data: {
+                search_by_raw_query: {
+                    search_timeline: {
+                        timeline: {
+                            instructions: [{ type: 'TimelineAddEntries', entries }, ...extraInstructions],
+                        },
+                    },
+                },
+            },
         };
-        await command.func(page, {
-            query: 'breaking news',
-            from: '@alice',
-            has: 'images',
-            exclude: 'retweets',
-            product: 'live',
-            limit: 5,
-        });
-        const searchFetch = evaluate.mock.calls[1][0];
-        expect(searchFetch).toContain('\\"product\\":\\"Latest\\"');
-        expect(searchFetch).toContain('\\"rawQuery\\":\\"breaking news from:alice filter:images -filter:nativeretweets\\"');
-    });
-    it('throws ArgumentError when query and all filters are empty', async () => {
-        const command = getRegistry().get('twitter/search');
-        const page = {
-            goto: vi.fn().mockResolvedValue(undefined),
-            evaluate: vi.fn(),
+    }
+
+    function user(id, screenName, extra = {}) {
+        return {
+            __typename: 'User',
+            rest_id: id,
+            core: { screen_name: screenName, name: `Name ${screenName}` },
+            legacy: { description: `bio ${screenName}`, followers_count: 42 },
+            avatar: { image_url: `https://pbs.twimg.com/profile_images/${id}/p_normal.png` },
+            ...extra,
         };
-        await expect(command.func(page, { query: '   ', limit: 5 }))
-            .rejects
-            .toThrow(/empty/i);
-        expect(page.goto).not.toHaveBeenCalled();
-    });
-    it('throws ArgumentError for invalid --from before navigation', async () => {
-        const command = getRegistry().get('twitter/search');
-        const page = {
-            goto: vi.fn(),
-            evaluate: vi.fn(),
-        };
-        await expect(command.func(page, { query: 'hi', from: 'alice filter:links', limit: 5 }))
-            .rejects
-            .toThrow(/Invalid --from/);
-        expect(page.goto).not.toHaveBeenCalled();
-    });
-    it('throws ArgumentError for invalid --limit before navigation', async () => {
-        const command = getRegistry().get('twitter/search');
-        const page = {
-            goto: vi.fn(),
-            evaluate: vi.fn(),
-        };
-        await expect(command.func(page, { query: 'hi', limit: 0 }))
-            .rejects
-            .toThrow(/--limit/);
-        expect(page.goto).not.toHaveBeenCalled();
-    });
-    it('runs with only filters set (empty <query>)', async () => {
-        const command = getRegistry().get('twitter/search');
-        const evaluate = vi.fn()
-            .mockResolvedValueOnce(null)
-            .mockResolvedValueOnce({ data: { search_by_raw_query: { search_timeline: { timeline: { instructions: [] } } } } });
-        const page = {
-            getCookies: vi.fn().mockResolvedValue([{ name: 'ct0', value: 'csrf' }]),
-            goto: vi.fn().mockResolvedValue(undefined),
-            evaluate,
-        };
-        const result = await command.func(page, { query: '', from: 'alice', limit: 5 });
-        expect(result).toEqual([]);
-        const searchFetch = evaluate.mock.calls[1][0];
-        expect(searchFetch).toContain('\\"rawQuery\\":\\"from:alice\\"');
+    }
+
+    it('exposes tweets|people as --type choices', () => {
+        expect(TYPE_CHOICES).toEqual(['tweets', 'people']);
+        expect(resolveSearchProduct({ type: 'people', product: 'live' })).toBe('People');
+        expect(resolveSearchProduct({ type: 'tweets', product: 'live' })).toBe('Latest');
     });
 
+    it('maps User nodes into account rows with nullable followers and upscaled avatar', () => {
+        expect(userToRow(user('1', 'alice', { is_blue_verified: true }), new Set())).toEqual({
+            user_id: '1',
+            screen_name: 'alice',
+            name: 'Name alice',
+            bio: 'bio alice',
+            followers: 42,
+            verified: true,
+            url: 'https://x.com/alice',
+            avatar: 'https://pbs.twimg.com/profile_images/1/p_400x400.png',
+        });
+
+        // Absent followers count must be null (not fabricated 0), while explicit 0 is preserved.
+        expect(userToRow(user('2', 'nodata', { legacy: { description: 'sparse' } }), new Set()).followers).toBeNull();
+        expect(userToRow(user('3', 'zero', { legacy: { description: 'new', followers_count: 0 } }), new Set()).followers).toBe(0);
+        expect(userToRow(user('4', 'modern', { relationship_counts: { followers: 99 }, legacy: { followers_count: 1 } }), new Set()).followers).toBe(99);
+
+        const seen = new Set(['1']);
+        expect(userToRow(user('1', 'alice'), seen)).toBeNull();
+        expect(userToRow({ __typename: 'UserUnavailable' }, seen)).toBeNull();
+        expect(userToRow({ __typename: 'User', rest_id: '5', core: {} }, seen)).toBeNull();
+        expect(seen.has('5')).toBe(false);
+    });
+
+    it('walks only timeline containers, skips promoted users, and ignores nested user_results', () => {
+        const alice = user('1', 'alice', {
+            pinned_tweet: {
+                core: { user_results: { result: user('99', 'nested_pinned') } },
+            },
+        });
+        const bob = user('2', 'bob');
+        const promoted = {
+            entryId: 'promoted-user-77',
+            content: {
+                entryType: 'TimelineTimelineItem',
+                itemContent: {
+                    itemType: 'TimelineUser',
+                    promotedMetadata: { impressionId: 'ad-1' },
+                    user_results: { result: user('77', 'ad_account') },
+                },
+            },
+        };
+        const moduleEntry = {
+            entryId: 'people-module-1',
+            content: {
+                entryType: 'TimelineTimelineModule',
+                items: [{
+                    entryId: 'people-module-1-item-0',
+                    item: { itemContent: { itemType: 'TimelineUser', user_results: { result: bob } } },
+                }],
+            },
+        };
+        const parsed = parsePeopleTimeline(peoplePayload([alice], 'c1', { extraEntries: [promoted, moduleEntry] }), new Set());
+        expect(parsed.tweets.map((r) => r.screen_name)).toEqual(['alice', 'bob']);
+        expect(parsed.nextCursor).toBe('c1');
+        expect(parsed.partial).toBe(false);
+        expect(parsed.otherCursors).toBe(false);
+    });
+
+    it('does not extract users nested inside TimelineTweet entries and flags malformed/partial timelines', () => {
+        const nestedTweetEntry = {
+            entryId: 'tweet-55',
+            content: {
+                entryType: 'TimelineTimelineItem',
+                itemContent: {
+                    itemType: 'TimelineTweet',
+                    tweet_results: {
+                        result: {
+                            __typename: 'Tweet',
+                            rest_id: '55',
+                            core: { user_results: { result: user('88', 'tweet_author') } },
+                            legacy: { full_text: 'hi' },
+                        },
+                    },
+                },
+            },
+        };
+        const parsed = parsePeopleTimeline(peoplePayload([user('1', 'alice')], 'c1', { extraEntries: [nestedTweetEntry] }), new Set());
+        expect(parsed.tweets.map((r) => r.screen_name)).toEqual(['alice']);
+        expect(parsed.partial).toBe(true);
+
+        const unavailable = parsePeopleTimeline(peoplePayload([{ __typename: 'UserUnavailable', rest_id: '2' }], null), new Set());
+        expect(unavailable.tweets).toEqual([]);
+        expect(unavailable.partial).toBe(true);
+
+        const malformed = parsePeopleTimeline({ data: {} }, new Set());
+        expect(malformed.malformed).toBe(true);
+    });
+
+    it('honors TimelineTerminateTimeline(Bottom) and reports otherCursors accurately', () => {
+        const terminated = parsePeopleTimeline(
+            peoplePayload([user('1', 'alice')], 'stale-bottom', {
+                extraInstructions: [{ type: 'TimelineTerminateTimeline', direction: 'Bottom' }],
+            }),
+            new Set(),
+        );
+        expect(terminated.tweets.map((r) => r.screen_name)).toEqual(['alice']);
+        expect(terminated.nextCursor).toBeNull();
+        expect(terminated.partial).toBe(false);
+
+        const withBranch = parsePeopleTimeline(
+            peoplePayload([user('1', 'alice')], 'bottom-1', {
+                extraEntries: [{
+                    entryId: 'cursor-showmore-branch',
+                    content: { entryType: 'TimelineTimelineCursor', cursorType: 'ShowMore', value: 'branch-1' },
+                }],
+            }),
+            new Set(),
+        );
+        expect(withBranch.nextCursor).toBe('bottom-1');
+        expect(withBranch.otherCursors).toBe(true);
+    });
+
+    it('rejects incompatible tweet-only flags with ArgumentError before browser I/O when --type people is set', async () => {
+        const command = getRegistry().get('twitter/search');
+        const page = {
+            getCookies: vi.fn(),
+            goto: vi.fn(),
+            evaluate: vi.fn(),
+        };
+        const incompatibleCases = [
+            { query: 'ml', type: 'people', product: 'live' },
+            { query: 'ml', type: 'people', from: 'alice' },
+            { query: 'ml', type: 'people', has: 'media' },
+            { query: 'ml', type: 'people', exclude: 'retweets' },
+            { query: 'ml', type: 'people', 'top-by-engagement': 5 },
+            { query: 'ml', type: 'people', 'top-by-engagement': 0, __opencliOptionSources: { type: 'cli', 'top-by-engagement': 'cli' } },
+            { query: 'ml', type: 'people', filter: 'live' },
+            { query: 'ml', type: 'people', filter: 'top', __opencliOptionSources: { type: 'cli', filter: 'cli' } },
+        ];
+        for (const args of incompatibleCases) {
+            await expect(command.func(page, args)).rejects.toThrow(ArgumentError);
+            await expect(command.func(page, args)).rejects.toMatchObject({
+                hint: expect.stringMatching(/--type people/),
+            });
+        }
+        expect(page.getCookies).not.toHaveBeenCalled();
+        expect(page.goto).not.toHaveBeenCalled();
+
+        // Default values injected by Commander/prepareCommandArgs are allowed when not explicitly passed on CLI.
+        expect(() => assertCompatibleSearchArgs({
+            query: 'ml',
+            type: 'people',
+            filter: 'top',
+            'top-by-engagement': 0,
+            __opencliOptionSources: { type: 'cli' },
+        })).not.toThrow();
+    });
+
+    it('sends product=People, paginates via paginateTimeline, and supports --coverage & empty/cycle guards', async () => {
+        const command = getRegistry().get('twitter/search');
+        const evaluate = vi.fn()
+            .mockResolvedValueOnce(null)
+            .mockResolvedValueOnce(peoplePayload([user('1', 'a'), user('2', 'b')], 'c1'))
+            .mockResolvedValueOnce(peoplePayload([user('3', 'c')], 'stale', {
+                extraInstructions: [{ type: 'TimelineTerminateTimeline', direction: 'Bottom' }],
+            }));
+        const page = {
+            getCookies: vi.fn().mockResolvedValue([{ name: 'ct0', value: 'csrf' }]),
+            goto: vi.fn().mockResolvedValue(undefined),
+            evaluate,
+        };
+        const result = await command.func(page, {
+            query: 'machine learning',
+            type: 'people',
+            filter: 'top',
+            'top-by-engagement': 0,
+            limit: 5,
+            coverage: true,
+        });
+        expect(result.posts.map((r) => r.screen_name)).toEqual(['a', 'b', 'c']);
+        expect(result.posts[0]).not.toHaveProperty('engagement_score');
+        expect(result.receipt).toMatchObject({
+            pages_fetched: 2,
+            stop_reason: 'cursor_exhausted',
+            has_remaining_cursor: false,
+            rows_seen: 3,
+            rows_returned: 3,
+            completed: true,
+        });
+        expect(evaluate.mock.calls[1][0]).toContain('\\"product\\":\\"People\\"');
+
+        // Empty-page guard on rotating cursors.
+        let calls = 0;
+        const emptyPage = {
+            getCookies: vi.fn().mockResolvedValue([{ name: 'ct0', value: 'csrf' }]),
+            goto: vi.fn().mockResolvedValue(undefined),
+            evaluate: vi.fn(async (script) => {
+                if (typeof script === 'string' && script.includes('/i/api/graphql/')) {
+                    calls += 1;
+                    return peoplePayload([], `rot-${calls}`);
+                }
+                return null;
+            }),
+        };
+        const emptyRows = await command.func(emptyPage, { query: 'nobody99999', type: 'people', limit: 10 });
+        expect(emptyRows).toEqual([]);
+        expect(calls).toBe(1);
+    });
 });

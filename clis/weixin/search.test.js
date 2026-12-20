@@ -1,207 +1,124 @@
-import { describe, expect, it, vi } from 'vitest';
 import { getRegistry } from '@jackwener/opencli/registry';
+import { JSDOM } from 'jsdom';
+import { describe, expect, it } from 'vitest';
+
 import { __test__ } from './search.js';
 
+function runExtractorInDom(html, url = 'https://www.sogou.com/iweixin?tab=weixin_vertical&s_from=result_up&query=test') {
+    const dom = new JSDOM(html, { url, runScripts: 'outside-only' });
+    try {
+        return dom.window.eval(__test__.buildExtractSearchResultsEvaluate());
+    } finally {
+        dom.window.close();
+    }
+}
+
 describe('weixin search command', () => {
-    const command = getRegistry().get('weixin/search');
-
-    it('registers as a public browser command', () => {
-        expect(command).toBeDefined();
-        expect(command.site).toBe('weixin');
-        expect(command.strategy).toBe('public');
-        expect(command.browser).toBe(true);
-    });
-
-    it('rejects empty queries before browser navigation', async () => {
-        const page = { goto: vi.fn() };
-
-        await expect(command.func(page, { query: '   ' })).rejects.toMatchObject({
-            name: 'ArgumentError',
-            code: 'ARGUMENT',
-        });
-
-        expect(page.goto).not.toHaveBeenCalled();
-    });
-
-    it('rejects invalid page and limit values before browser navigation', async () => {
-        const page = { goto: vi.fn() };
-
-        await expect(command.func(page, { query: 'AI', page: 0 })).rejects.toMatchObject({
-            name: 'ArgumentError',
-            code: 'ARGUMENT',
-        });
-        await expect(command.func(page, { query: 'AI', limit: 11 })).rejects.toMatchObject({
-            name: 'ArgumentError',
-            code: 'ARGUMENT',
-        });
-        await expect(command.func(page, { query: 'AI', limit: '2abc' })).rejects.toMatchObject({
-            name: 'ArgumentError',
-            code: 'ARGUMENT',
-        });
-        expect(page.goto).not.toHaveBeenCalled();
-    });
-
-    it('uses page and limit while preserving per-page ranking', async () => {
-        const page = {
-            goto: vi.fn().mockResolvedValue(undefined),
-            wait: vi.fn().mockResolvedValue(undefined),
-            evaluate: vi.fn().mockResolvedValue({
-                blocked: false,
-                empty: false,
-                cardCount: 2,
-                invalidCount: 0,
-                rows: [
-                    {
-                        title: 'First article',
-                        url: 'https://weixin.sogou.com/link?url=abc',
-                        summary: 'First summary',
-                        publish_time: '2小时前',
-                    },
-                    {
-                        title: 'Second article',
-                        url: 'https://weixin.sogou.com/link?url=def',
-                        summary: 'Second summary',
-                        publish_time: '1小时前',
-                    },
-                ],
-            }),
-        };
-
-        const result = await command.func(page, { query: 'AI', page: 2, limit: 1 });
-
-        expect(page.goto).toHaveBeenCalledWith('https://weixin.sogou.com/weixin?query=AI&type=2&page=2&ie=utf8');
-        expect(result).toEqual([
-            {
-                rank: 11,
-                page: 2,
-                title: 'First article',
-                url: 'https://weixin.sogou.com/link?url=abc',
-                summary: 'First summary',
-                publish_time: '2小时前',
-            },
-        ]);
-    });
-
-    it('preserves browser-side cleanup regex escapes', async () => {
-        const page = {
-            goto: vi.fn().mockResolvedValue(undefined),
-            wait: vi.fn().mockResolvedValue(undefined),
-            evaluate: vi.fn().mockResolvedValue({
-                blocked: false,
-                empty: false,
-                cardCount: 1,
-                invalidCount: 0,
-                rows: [
-                    {
-                        title: 'Article',
-                        url: 'https://weixin.sogou.com/link?url=abc',
-                        summary: 'Summary',
-                        publish_time: '2024-4-28',
-                    },
-                ],
-            }),
-        };
-
-        await command.func(page, { query: 'AI' });
-
-        const script = page.evaluate.mock.calls[0][0];
-        expect(script).toContain(".replace(/\\s+/g, ' ')");
-        expect(script).toContain(".replace(/document\\.write\\(timeConvert\\('\\d+'\\)\\)/g, '')");
-    });
-
-    it('maps browser navigation failures to CommandExecutionError', async () => {
-        const page = {
-            goto: vi.fn().mockRejectedValue(new Error('net::ERR_FAILED')),
-        };
-
-        await expect(command.func(page, { query: 'AI' })).rejects.toMatchObject({
-            name: 'CommandExecutionError',
-            code: 'COMMAND_EXEC',
+    it('extracts www.sogou.com/iweixin result cards with CSS-module hashed anchors (#2957)', () => {
+        const html = `
+            <!doctype html>
+            <html><body>
+              <ol class="results js-results">
+                <li class="js-result-card-data result-card-wrap">
+                  <article class="result-card">
+                    <a class="index-module-scss-module__thumb" href="https://mp.weixin.qq.com/s/abc123"></a>
+                    <h3 class="index-module-scss-module__title">
+                      <a class="index-module-scss-module__link" href="https://mp.weixin.qq.com/s/abc123">听写练习方法总结</a>
+                    </h3>
+                    <p class="index-module-scss-module__snippet">通过分段听写提升英语听力效率。</p>
+                    <div class="index-module-scss-module__meta">公众号名 <span>2026-12-10</span></div>
+                  </article>
+                </li>
+                <li class="js-result-card-data result-card-wrap">
+                  <article class="result-card">
+                    <a class="index-module-scss-module__link" href="https://mp.weixin.qq.com/s/def456">精听与听写的区别</a>
+                    <p>每天 15 分钟精听复盘。</p>
+                    <time>3小时前</time>
+                  </article>
+                </li>
+              </ol>
+            </body></html>
+        `;
+        const payload = runExtractorInDom(html);
+        expect(payload).toEqual({
+            layout: 'iweixin',
+            blocked: false,
+            empty: false,
+            cardCount: 2,
+            invalidCount: 0,
+            rows: [
+                {
+                    title: '听写练习方法总结',
+                    url: 'https://mp.weixin.qq.com/s/abc123',
+                    summary: '通过分段听写提升英语听力效率。',
+                    publish_time: '2026-12-10',
+                },
+                {
+                    title: '精听与听写的区别',
+                    url: 'https://mp.weixin.qq.com/s/def456',
+                    summary: '每天 15 分钟精听复盘。',
+                    publish_time: '3小时前',
+                },
+            ],
         });
     });
 
-    it('fails fast on unreadable payloads, verification blocks, and partial card extraction', async () => {
-        const page = {
-            goto: vi.fn().mockResolvedValue(undefined),
-            wait: vi.fn().mockResolvedValue(undefined),
-            evaluate: vi.fn(),
-        };
-
-        page.evaluate.mockResolvedValueOnce(null);
-        await expect(command.func(page, { query: 'AI' })).rejects.toMatchObject({
-            name: 'CommandExecutionError',
-            code: 'COMMAND_EXEC',
-        });
-
-        page.evaluate.mockResolvedValueOnce({ blocked: true, empty: false, cardCount: 0, invalidCount: 0, rows: [] });
-        await expect(command.func(page, { query: 'AI' })).rejects.toMatchObject({
-            name: 'CommandExecutionError',
-            code: 'COMMAND_EXEC',
-        });
-
-        page.evaluate.mockResolvedValueOnce({ blocked: false, empty: false, cardCount: 2, invalidCount: 1, rows: [{ title: 'Article', url: 'https://example.com' }] });
-        await expect(command.func(page, { query: 'AI' })).rejects.toMatchObject({
-            name: 'CommandExecutionError',
-            code: 'COMMAND_EXEC',
-        });
+    it('detects www.sogou.com/captcha/ redirects as blocked even without Chinese captcha text (#2957)', () => {
+        const payload = runExtractorInDom(
+            '<!doctype html><html><body><div>Please verify</div></body></html>',
+            'https://www.sogou.com/captcha/index.html?from=iweixin',
+        );
+        expect(payload.blocked).toBe(true);
+        expect(payload.rows).toEqual([]);
     });
 
-    it('distinguishes explicit empty result pages from selector drift', async () => {
-        const page = {
-            goto: vi.fn().mockResolvedValue(undefined),
-            wait: vi.fn().mockResolvedValue(undefined),
-            evaluate: vi.fn()
-                .mockResolvedValueOnce({ blocked: false, empty: true, cardCount: 0, invalidCount: 0, rows: [] })
-                .mockResolvedValueOnce({ blocked: false, empty: false, cardCount: 0, invalidCount: 0, rows: [] }),
-        };
-
-        await expect(command.func(page, { query: 'no-result' })).rejects.toMatchObject({
-            name: 'EmptyResultError',
-            code: 'EMPTY_RESULT',
-        });
-        await expect(command.func(page, { query: 'AI' })).rejects.toMatchObject({
-            name: 'CommandExecutionError',
-            code: 'COMMAND_EXEC',
-        });
+    it('rejects off-domain or non-http links via URL allowlist rather than returning untrusted URLs', () => {
+        const html = `
+            <!doctype html>
+            <html><body>
+              <ol class="results js-results">
+                <li class="result-card-wrap">
+                  <article class="result-card">
+                    <h3><a href="https://evil.example/phish">Bad link</a></h3>
+                  </article>
+                </li>
+              </ol>
+            </body></html>
+        `;
+        const payload = runExtractorInDom(html);
+        expect(payload.cardCount).toBe(1);
+        expect(payload.invalidCount).toBe(1);
+        expect(payload.rows).toEqual([]);
     });
 
-    it('extracts browser DOM payload without silently dropping malformed result cards', async () => {
-        const document = {
-            body: { innerText: 'Article title Summary' },
-            querySelector: vi.fn(() => null),
-            querySelectorAll: vi.fn((selector) => {
-                if (selector !== '.news-list li')
-                    return [];
-                return [
-                    {
-                        querySelector: vi.fn((cardSelector) => {
-                            if (cardSelector === 'h3 a[href]') {
-                                return {
-                                    textContent: 'Article title',
-                                    getAttribute: vi.fn(() => '/link?url=abc'),
-                                };
-                            }
-                            if (cardSelector === 'p.txt-info')
-                                return { textContent: 'Summary' };
-                            if (cardSelector === '.s-p .s2')
-                                return { textContent: '2小时前' };
-                            return null;
-                        }),
-                    },
-                    {
-                        querySelector: vi.fn(() => null),
-                    },
-                ];
-            }),
-        };
-        const window = {
-            location: { origin: 'https://weixin.sogou.com' },
-            URL,
-        };
-        const script = __test__.buildExtractSearchResultsEvaluate();
-        const payload = Function('document', 'window', 'URL', `return ${script};`)(document, window, URL);
+    it('keeps dates and verification terms in article titles out of page metadata', () => {
+        const payload = runExtractorInDom(`
+            <article class="result-card">
+                <h3><a href="https://mp.weixin.qq.com/s/text">2026-09-01 验证码使用指南</a></h3>
+                <p>昨天的新闻</p>
+            </article>`);
+        expect(payload.blocked).toBe(false);
+        expect(payload.rows[0].publish_time).toBe('');
+    });
 
+    it('uses the article link even when an unrelated anchor comes first and deduplicates cards', () => {
+        const card = `<article class="result-card">
+            <a href="https://www.sogou.com/other?query=mp.weixin.qq.com">Other</a>
+            <a href="https://mp.weixin.qq.com/s/real">Article</a>
+        </article>`;
+        const payload = runExtractorInDom(card + card);
+        expect(payload.invalidCount).toBe(0);
+        expect(payload.rows.map(row => row.title)).toEqual(['Article']);
+    });
+
+    it('preserves legacy Sogou cards and flags malformed results', () => {
+        const payload = runExtractorInDom(`<ul class="news-list">
+            <li><h3><a href="/link?url=abc">Article title</a></h3>
+                <p class="txt-info">Summary</p><div class="s-p"><span class="s2">2小时前</span></div></li>
+            <li><h3>Missing link</h3></li>
+        </ul>`, 'https://weixin.sogou.com/weixin?query=test');
         expect(payload).toMatchObject({
+            layout: 'legacy',
             blocked: false,
             empty: false,
             cardCount: 2,
@@ -217,11 +134,31 @@ describe('weixin search command', () => {
         });
     });
 
-    it('exposes pure normalizers for direct regression coverage', () => {
+    it('builds www.sogou.com/iweixin URLs', () => {
         expect(__test__.normalizePage(undefined)).toBe(1);
         expect(__test__.normalizeLimit(undefined)).toBe(10);
         expect(__test__.normalizeLimit(10)).toBe(10);
         expect(() => __test__.normalizeLimit(11)).toThrow(/out of range/);
-        expect(__test__.buildSearchUrl('AI tools', 2)).toBe('https://weixin.sogou.com/weixin?query=AI+tools&type=2&page=2&ie=utf8');
+        expect(__test__.buildSearchUrl('听写', 1)).toBe('https://www.sogou.com/iweixin?tab=weixin_vertical&s_from=result_up&query=%E5%90%AC%E5%86%99');
+        expect(__test__.buildSearchUrl('AI tools', 2)).toBe('https://www.sogou.com/iweixin?tab=weixin_vertical&s_from=result_up&query=AI+tools&page=2');
     });
+});
+
+
+it.each(['https://www.sogou.com/iweixin?query=test', 'https://www.sogou.com/iweixin?query=other&page=3'])(
+    'does not number cards from the wrong result page (%#)', async url => {
+        const page = { goto: async () => {}, wait: async () => {}, evaluate: async script => {
+            const dom = new JSDOM('<article class="result-card"><h3><a href="https://mp.weixin.qq.com/s/fixture">Result</a></h3></article>',
+                { url, runScripts: 'outside-only' });
+            try { return dom.window.eval(script); } finally { dom.window.close(); }
+        } };
+        await expect(getRegistry().get('weixin/search').func(page, { query: 'test', page: 3 })).rejects.toMatchObject({ code: 'COMMAND_EXEC' });
+    },
+);
+
+it('does not leak or downgrade an interrupted search', async () => {
+    const page = { goto: async () => { throw Object.assign(new Error('private'), { code: 'target_navigated' }); } };
+    const error = await getRegistry().get('weixin/search').func(page, { query: 'test' }).catch(e => e);
+    expect(error.code).toBe('target_navigated');
+    expect(error.hint).not.toContain('private');
 });

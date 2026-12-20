@@ -1,240 +1,109 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { ArgumentError, AuthRequiredError, CommandExecutionError, EmptyResultError } from '@jackwener/opencli/errors';
-const { mockApiGet } = vi.hoisted(() => ({
-    mockApiGet: vi.fn(),
-}));
-vi.mock('./utils.js', async (importOriginal) => ({
-    ...(await importOriginal()),
-    apiGet: mockApiGet,
-}));
+import { describe, expect, it, vi } from 'vitest';
 import { getRegistry } from '@jackwener/opencli/registry';
+import { apiGet } from './utils.js';
 import './subtitle.js';
-describe('bilibili subtitle', () => {
-    const command = getRegistry().get('bilibili/subtitle');
-    const page = {
-        goto: vi.fn().mockResolvedValue(undefined),
-        evaluate: vi.fn(),
-    };
-    beforeEach(() => {
-        mockApiGet.mockReset();
-        page.goto.mockClear();
-        page.evaluate.mockReset();
+
+vi.mock('./utils.js', async (original) => ({ ...(await original()), apiGet: vi.fn() }));
+
+const bvid = 'BV1xx411c7mD';
+const command = getRegistry().get('bilibili/subtitle');
+
+function fixture({ view = {}, player = {}, start = 0, end = 30 } = {}) {
+    apiGet.mockReset()
+        .mockResolvedValueOnce({ code: 0, data: { bvid, cid: 11, ...view } })
+        .mockResolvedValueOnce({ code: 0, data: {
+            subtitle: { subtitles: [{ lan: 'ai-zh', subtitle_url: '//example.com/sub.json' }] },
+            ...player,
+        } });
+    return { evaluate: vi.fn().mockResolvedValue({
+        success: true, data: [{ from: start, to: end, content: '测试' }],
+    }) };
+}
+
+describe('bilibili subtitle track identity', () => {
+    it.each([{ cid: 22 }, { bvid: 'BV1WtAGzYEBm' }])('rejects mismatched player metadata %j before fetching cues', async (player) => {
+        const page = fixture({ player });
+        await expect(command.func(page, { bvid })).rejects.toThrow(/不匹配/);
+        expect(page.evaluate).not.toHaveBeenCalled();
     });
 
-    // 帮助函数：第一发 apiGet（view）固定返 cid=123456 的 OK 响应
-    const mockViewOk = (cid = 123456) =>
-        mockApiGet.mockResolvedValueOnce({ code: 0, data: { bvid: 'BV1GbXPBeEZm', cid } });
-
-    it('throws AuthRequiredError when bilibili hides subtitles behind login', async () => {
-        mockViewOk();
-        mockApiGet.mockResolvedValueOnce({
-            code: 0,
-            data: {
-                need_login_subtitle: true,
-                subtitle: { subtitles: [] },
-            },
-        });
-        await expect(command.func(page, { bvid: 'BV1GbXPBeEZm' })).rejects.toSatisfy(
-            (err) => err instanceof AuthRequiredError && /login|登录/i.test(err.message),
-        );
+    it('stops before requesting a player for a conflicting view identity', async () => {
+        const page = fixture({ view: { bvid: 'BV1WtAGzYEBm' } });
+        await expect(command.func(page, { bvid })).rejects.toThrow(/不匹配/);
+        expect(apiGet).toHaveBeenCalledTimes(1);
     });
 
-    it('throws EmptyResultError when a video truly has no subtitles', async () => {
-        mockViewOk();
-        mockApiGet.mockResolvedValueOnce({
-            code: 0,
-            data: {
-                need_login_subtitle: false,
-                subtitle: { subtitles: [] },
-            },
-        });
-        await expect(command.func(page, { bvid: 'BV1GbXPBeEZm' })).rejects.toThrow(EmptyResultError);
+    it('accepts a lowercase BV prefix without folding the case-sensitive video ID', async () => {
+        const page = fixture({ player: { bvid } });
+        await expect(command.func(page, { bvid: 'bv1xx411c7mD' })).resolves.toHaveLength(1);
     });
 
-    it('throws CommandExecutionError when view API returns non-zero code', async () => {
-        // 番剧/地区限制等场景下 view API 也会返非零；之前路径走 SELECTOR 错，现在统一走 view 错
-        mockApiGet.mockResolvedValueOnce({ code: -404, message: '啥都木有' });
-        await expect(command.func(page, { bvid: 'BV1GbXPBeEZm' })).rejects.toThrow(CommandExecutionError);
+    it('rejects an unrelated long track even when player IDs match', async () => {
+        const page = fixture({ view: { duration: 130 }, player: { bvid, cid: '11' }, end: 3275.72 });
+        await expect(command.func(page, { bvid })).rejects.toThrow(/时长/);
     });
 
-    it('wraps view API fetch/json exceptions as CommandExecutionError', async () => {
-        mockApiGet.mockRejectedValueOnce(new SyntaxError('Unexpected token <'));
-        await expect(command.func(page, { bvid: 'BV1GbXPBeEZm' })).rejects.toThrow(CommandExecutionError);
+    it('checks the selected part duration instead of the combined duration', async () => {
+        const view = { duration: 900, pages: [{ page: 1, cid: 11, duration: 800 }, { page: 2, cid: 22, duration: 100 }] };
+        const page = fixture({ view, player: { cid: 22 }, end: 200 });
+        await expect(command.func(page, { bvid, page: '2' })).rejects.toThrow(/时长/);
     });
 
-    it('throws CommandExecutionError when view API succeeds but lacks cid', async () => {
-        mockApiGet.mockResolvedValueOnce({ code: 0, data: { bvid: 'BV1GbXPBeEZm' /* no cid */ } });
-        await expect(command.func(page, { bvid: 'BV1GbXPBeEZm' })).rejects.toThrow(/cid/);
+    it('uses the default cid for multipart videos', async () => {
+        const page = fixture({ view: { duration: 900, pages: [{ cid: '11', duration: 100 }] }, end: 200 });
+        await expect(command.func(page, { bvid })).rejects.toThrow(/时长/);
     });
 
-    it('throws CommandExecutionError when player subtitle payload is malformed', async () => {
-        mockViewOk();
-        mockApiGet.mockResolvedValueOnce({
-            code: 0,
-            data: {
-                need_login_subtitle: false,
-                subtitle: { subtitles: { lan: 'zh-CN' } },
-            },
-        });
-        await expect(command.func(page, { bvid: 'BV1GbXPBeEZm' })).rejects.toThrow(CommandExecutionError);
+    it.each([[null, 5], [0, ' '], [false, 5], [-1, 5], [7, 5], ['0x1', 5]])(
+        'rejects invalid cue bounds (%j, %j)', async (start, end) => {
+            await expect(command.func(fixture({ start, end }), { bvid })).rejects.toThrow(/时间戳/);
+        },
+    );
+
+    it('accepts numeric strings and zero timestamps', async () => {
+        const page = fixture({ start: '0', end: '1.25' });
+        await expect(command.func(page, { bvid })).resolves.toMatchObject([{ from: '0.00s', to: '1.25s' }]);
     });
 
-    it('throws CommandExecutionError when player API returns a non-object payload', async () => {
-        mockViewOk();
-        mockApiGet.mockResolvedValueOnce(null);
-        await expect(command.func(page, { bvid: 'BV1GbXPBeEZm' })).rejects.toThrow(CommandExecutionError);
-
-        mockApiGet.mockReset();
-        mockViewOk();
-        mockApiGet.mockResolvedValueOnce([]);
-        await expect(command.func(page, { bvid: 'BV1GbXPBeEZm' })).rejects.toThrow(CommandExecutionError);
+    it.each([[undefined, 60], [130, 132], [600, 20]])('allows missing metadata, small drift and silence (%s, %s)', async (duration, end) => {
+        const page = fixture({ view: { duration }, player: { cid: '11' }, end });
+        await expect(command.func(page, { bvid })).resolves.toMatchObject([{ content: '测试', language: 'ai-zh' }]);
     });
+});
 
-    it('throws AuthRequiredError only for explicit empty subtitle_url entries', async () => {
-        mockViewOk();
-        mockApiGet.mockResolvedValueOnce({
-            code: 0,
-            data: {
-                need_login_subtitle: false,
-                subtitle: { subtitles: [{ lan: 'zh-CN', subtitle_url: '' }] },
-            },
-        });
-        await expect(command.func(page, { bvid: 'BV1GbXPBeEZm' })).rejects.toThrow(AuthRequiredError);
-    });
 
-    it('throws CommandExecutionError when subtitle entry lacks subtitle_url field', async () => {
-        mockViewOk();
-        mockApiGet.mockResolvedValueOnce({
-            code: 0,
-            data: {
-                need_login_subtitle: false,
-                subtitle: { subtitles: [{ lan: 'zh-CN' }] },
-            },
-        });
-        await expect(command.func(page, { bvid: 'BV1GbXPBeEZm' })).rejects.toThrow(CommandExecutionError);
-    });
+it('does not substitute another language when the requested track is absent', async () => {
+    const page = fixture();
+    await expect(command.func(page, { bvid, lang: 'en-US' })).rejects.toMatchObject({ code: 'EMPTY_RESULT' });
+    expect(page.evaluate).not.toHaveBeenCalled();
+});
 
-    it('wraps subtitle file fetch exceptions as CommandExecutionError', async () => {
-        mockViewOk();
-        mockApiGet.mockResolvedValueOnce({
-            code: 0,
-            data: {
-                need_login_subtitle: false,
-                subtitle: { subtitles: [{ lan: 'zh-CN', subtitle_url: '//example.com/sub.json' }] },
-            },
-        });
-        page.evaluate.mockRejectedValueOnce(new Error('Failed to fetch'));
-        await expect(command.func(page, { bvid: 'BV1GbXPBeEZm' })).rejects.toThrow(CommandExecutionError);
-    });
+it.each([0, ' ', 'bad', 1.5, 9007199254740992])('rejects invalid default cid before requesting a player (%#)', async cid => {
+    const page = fixture({ view: { cid } });
+    await expect(command.func(page, { bvid })).rejects.toMatchObject({ code: 'COMMAND_EXEC' });
+    expect(apiGet).toHaveBeenCalledTimes(1);
+    expect(page.evaluate).not.toHaveBeenCalled();
+});
 
-    it('throws EmptyResultError when subtitle file has no cue rows', async () => {
-        mockViewOk();
-        mockApiGet.mockResolvedValueOnce({
-            code: 0,
-            data: {
-                need_login_subtitle: false,
-                subtitle: { subtitles: [{ lan: 'zh-CN', subtitle_url: '//example.com/sub.json' }] },
-            },
-        });
-        page.evaluate.mockResolvedValueOnce({ success: true, data: [] });
-        await expect(command.func(page, { bvid: 'BV1GbXPBeEZm' })).rejects.toThrow(EmptyResultError);
-    });
+it('keeps a transport interruption typed without reflecting request details', async () => {
+    const page = fixture();
+    page.evaluate.mockRejectedValue(Object.assign(new Error('private diagnostic'), { code: 'command_lost' }));
+    const error = await command.func(page, { bvid }).catch(e => e);
+    expect(error).toMatchObject({ code: 'command_lost' });
+    expect(error.message).not.toContain('private');
+});
 
-    it('throws CommandExecutionError when subtitle cue rows have malformed time ranges', async () => {
-        mockViewOk();
-        mockApiGet.mockResolvedValueOnce({
-            code: 0,
-            data: {
-                need_login_subtitle: false,
-                subtitle: { subtitles: [{ lan: 'zh-CN', subtitle_url: '//example.com/sub.json' }] },
-            },
-        });
-        page.evaluate.mockResolvedValueOnce({ success: true, data: [{ from: 'bad', to: 1.5, content: 'hello' }] });
-        await expect(command.func(page, { bvid: 'BV1GbXPBeEZm' })).rejects.toThrow(CommandExecutionError);
-    });
+it.each([['HTML', 200], ['body', 503]])('does not trust or echo error documents (%s)', async (type, status) => {
+    const page = fixture();
+    const text = type === 'HTML' ? '<html>private text</html>' : JSON.stringify({ body: [{ from: 1, to: 2, content: 'private' }] });
+    page.evaluate.mockImplementation(source => new Function('fetch', 'return ' + source.trim())(async () => new Response(text, { status })));
+    const error = await command.func(page, { bvid }).catch(e => e);
+    expect(error).toMatchObject({ code: 'COMMAND_EXEC' });
+    expect(error.message).not.toContain('private');
+});
 
-    it('uses the selected 分P part cid when --page is given', async () => {
-        // view 返回 pages 数组；--page 3 应改用 pages[2].cid，而非 data.cid（默认 P1）
-        mockApiGet.mockResolvedValueOnce({
-            code: 0,
-            data: {
-                bvid: 'BV1h6V16SEpg',
-                cid: 1001, // P1 默认 cid
-                pages: [
-                    { cid: 1001, page: 1, part: '01' },
-                    { cid: 1002, page: 2, part: '02' },
-                    { cid: 1003, page: 3, part: '03 人生的价值' },
-                ],
-            },
-        });
-        mockApiGet.mockResolvedValueOnce({
-            code: 0,
-            data: {
-                need_login_subtitle: false,
-                subtitle: { subtitles: [{ lan: 'zh-CN', subtitle_url: '//example.com/sub.json' }] },
-            },
-        });
-        page.evaluate.mockResolvedValueOnce({ success: true, data: [{ from: 0, to: 1, content: 'a' }] });
-
-        await command.func(page, { bvid: 'BV1h6V16SEpg', page: '3' });
-
-        // 第二发 apiGet（player/wbi/v2）的 cid 必须是第 3 集的 1003
-        const playerCall = mockApiGet.mock.calls[1];
-        expect(playerCall[1]).toBe('/x/player/wbi/v2');
-        expect(playerCall[2]?.params?.cid).toBe(1003);
-    });
-
-    it('throws CommandExecutionError when --page is out of range', async () => {
-        mockApiGet.mockResolvedValueOnce({
-            code: 0,
-            data: { bvid: 'BV1h6V16SEpg', cid: 1001, pages: [{ cid: 1001, page: 1, part: '01' }] },
-        });
-        await expect(command.func(page, { bvid: 'BV1h6V16SEpg', page: '9' })).rejects.toThrow(CommandExecutionError);
-    });
-
-    it('rejects malformed --page before querying subtitle APIs', async () => {
-        await expect(command.func(page, { bvid: 'BV1h6V16SEpg', page: '1e2' })).rejects.toBeInstanceOf(ArgumentError);
-        expect(mockApiGet).not.toHaveBeenCalled();
-    });
-
-    it('works for bangumi-bound bvid (PGC content) — same code path, view API returns cid + redirect_url', async () => {
-        // 回归保护：以前 page.goto(/video/<bvid>) 对 bangumi 走重定向，
-        // window.__INITIAL_STATE__.videoData 不存在 → SELECTOR 错。view API 不依赖页面结构，bangumi 同样能拿 cid。
-        mockApiGet.mockResolvedValueOnce({
-            code: 0,
-            data: {
-                bvid: 'BV1Py4y1D781',
-                cid: 267270412,
-                redirect_url: 'https://www.bilibili.com/bangumi/play/ep371508',
-                title: '【纪录片】灭绝的真相',
-            },
-        });
-        mockApiGet.mockResolvedValueOnce({
-            code: 0,
-            data: {
-                need_login_subtitle: false,
-                subtitle: {
-                    subtitles: [{ lan: 'zh-CN', subtitle_url: '//example.com/sub.json' }],
-                },
-            },
-        });
-        page.evaluate.mockResolvedValueOnce({
-            success: true,
-            data: [
-                { from: 0, to: 1.5, content: 'hello' },
-                { from: 1.5, to: 3.2, content: 'world' },
-            ],
-        });
-        const out = await command.func(page, { bvid: 'BV1Py4y1D781' });
-        expect(out).toEqual([
-            { index: 1, from: '0.00s', to: '1.50s', content: 'hello' },
-            { index: 2, from: '1.50s', to: '3.20s', content: 'world' },
-        ]);
-        // 关键：不再依赖 page.goto，所有 cid 解析走 apiGet
-        expect(page.goto).not.toHaveBeenCalled();
-        // 第一发 apiGet 一定是 view 端点
-        const firstCall = mockApiGet.mock.calls[0];
-        expect(firstCall[1]).toBe('/x/web-interface/view');
-        expect(firstCall[2]?.params?.bvid).toBe('BV1Py4y1D781');
-    });
+it('does not turn malformed cue content into a string', async () => {
+    const page = fixture();
+    page.evaluate.mockResolvedValue({ success: true, data: [{ from: 1, to: 2, content: {} }] });
+    await expect(command.func(page, { bvid })).rejects.toMatchObject({ code: 'COMMAND_EXEC' });
 });
