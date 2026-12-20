@@ -187,6 +187,7 @@ function main() {
   console.log('  2. In Chrome or Chromium, open chrome://extensions → enable Developer Mode → Load unpacked');
   console.log('');
   console.log('  Then run \x1b[36mopencli doctor\x1b[0m to verify.');
+  console.log('  ★ Enjoying OpenCLI? Star us on GitHub: https://github.com/jackwener/OpenCLI');
   console.log('');
 
 }

@@ -12,6 +12,7 @@ import { fullName, strategyLabel } from './registry.js';
 
 export type SerializedArg = {
   name: string;
+  short?: string;
   type: string;
   required: boolean;
   valueRequired: boolean;
@@ -21,10 +22,11 @@ export type SerializedArg = {
   help: string;
 };
 
-/** Stable arg schema — every field is always present (no sparse objects). */
+/** Keep legacy fields stable and include short aliases only when declared. */
 export function serializeArg(a: Arg): SerializedArg {
   return {
     name: a.name,
+    ...(a.short ? { short: a.short } : {}),
     type: a.type ?? 'string',
     required: !!a.required,
     valueRequired: !!a.valueRequired,

@@ -36,7 +36,7 @@ opencli steam app 620 -f json
 
 | Command | Columns |
 |---------|---------|
-| `top-sellers` | (see existing top-sellers row schema) |
+| `top-sellers` | `rank, name, price, currency, discount, url` |
 | `search` | `rank, id, name, price, currency, metascore, platforms, url` |
 | `app` | `id, name, type, isFree, releaseDate, developers, publishers, price, currency, metacritic, recommendations, genres, categories, shortDescription, website, url` |
 

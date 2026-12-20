@@ -1,3 +1,4 @@
+import { JSDOM } from 'jsdom';
 import { describe, expect, it, vi } from 'vitest';
 import { ArgumentError, CommandExecutionError } from '@jackwener/opencli/errors';
 import { getRegistry } from '@jackwener/opencli/registry';
@@ -230,6 +231,52 @@ describe('upwork adapter — jobToListRow', () => {
 
 describe('upwork search — func behavior', () => {
     const cmd = () => getRegistry().get('upwork/search');
+
+    it('normalizes rendered cards like state rows, including IDs, budgets and ranks', async () => {
+        const id = '~022054964136512093518';
+        const { window } = new JSDOM(`<article>
+            <h2><a href="/jobs/Builder_${id}/?tracking=1">Site builder</a></h2>
+            <div data-test="JobInfo">Hourly $30 - $50 • Entry Level</div>
+            <div data-test="token">HTML</div><div data-test="token">HTML</div>
+            <div data-test="proposals-tier">Proposals: 10 to 15</div></article>`,
+            { url: 'https://www.upwork.com/nx/search/jobs/', runScripts: 'outside-only' });
+        try {
+            window.__NUXT__ = { state: { jobsSearch: {} } };
+            const page = { goto: vi.fn(), wait: vi.fn(), evaluate: async script => window.eval(script) };
+            const run = () => cmd().func(page, { query: 'html', page: 2 });
+            const [row] = await run();
+            expect(row).toMatchObject({ id, rank: 11, title: 'Site builder', type: 'hourly', budget: '$30-$50/hr',
+                experienceLevel: 'entry', skills: 'HTML', proposalsTier: '10-15', publishedOn: '', clientRating: null });
+            expect(requireCiphertext(row.url)).toBe(id);
+            window.document.querySelector('a').href = 'https://unrelated.invalid/jobs/' + id;
+            await expect(run()).rejects.toMatchObject({ code: 'COMMAND_EXEC' });
+            window.__NUXT__.state.jobsSearch.jobs = [{ ciphertext: id, title: 'From state' }];
+            expect(await run()).toMatchObject([{ id, title: 'From state' }]);
+        } finally {
+            window.close();
+        }
+    });
+
+    it('uses visible results when hydration has only an empty placeholder', async () => {
+        const id = '~022054964136512093518';
+        const { window } = new JSDOM(`<div style="display:none"><article><h2><a href="/jobs/old_~01000">Old</a></h2></article></div>
+            <article><h2><a href="/jobs/Builder_${id}/">New job</a></h2></article>`,
+            { url: 'https://www.upwork.com/nx/search/jobs/', runScripts: 'outside-only' });
+        try {
+            window.__NUXT__ = { state: { jobsSearch: { jobs: [] } } };
+            const page = { goto: vi.fn(), wait: vi.fn(), evaluate: async script => window.eval(script) };
+            expect(await cmd().func(page, { query: 'builder' })).toMatchObject([{ id, title: 'New job' }]);
+        } finally { window.close(); }
+    });
+
+    it('does not accept state from a redirected page as search results', async () => {
+        const { window } = new JSDOM('', { url: 'https://www.upwork.com/nx/find-work/', runScripts: 'outside-only' });
+        try {
+            window.__NUXT__ = { state: { jobsSearch: { jobs: [{ ciphertext: '~022054964136512093518', title: 'Old' }] } } };
+            const page = { goto: vi.fn(), wait: vi.fn(), evaluate: async script => window.eval(script) };
+            await expect(cmd().func(page, { query: 'builder' })).rejects.toMatchObject({ code: 'COMMAND_EXEC' });
+        } finally { window.close(); }
+    });
 
     it('fails closed when any search result lacks a round-trippable job id', async () => {
         const page = createPageMock({

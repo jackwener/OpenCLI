@@ -1,8 +1,9 @@
+import { coverageArg, paginateTimeline, timelineEntries, timelineLimit } from './pagination.js';
 import { cli, Strategy } from '@jackwener/opencli/registry';
-import { AuthRequiredError, CommandExecutionError } from '@jackwener/opencli/errors';
-import { BROWSER_JSON_SNIFF_FN, throwIfLoginWall } from '@jackwener/opencli/utils';
-import { extractAuthorAvatar, extractMedia, extractCard, extractQuotedTweet, describeTwitterApiError } from './shared.js';
-import { TWITTER_BEARER_TOKEN, applyTopByEngagement } from './utils.js';
+import { AuthRequiredError } from '@jackwener/opencli/errors';
+import { BROWSER_JSON_SNIFF_FN } from '@jackwener/opencli/utils';
+import { extractAuthorAvatar, extractMedia, extractCard, extractQuotedTweet, parseTweetUrl } from './shared.js';
+import { TWITTER_BEARER_TOKEN } from './utils.js';
 // ── Twitter GraphQL constants ──────────────────────────────────────────
 const TWEET_DETAIL_QUERY_ID = 'nBS-WpgA6ZG0CyNHD517JQ';
 const FEATURES = {
@@ -19,13 +20,14 @@ const FEATURES = {
     freedom_of_speech_not_reach_fetch_enabled: true,
 };
 const FIELD_TOGGLES = { withArticleRichContentState: true, withArticlePlainText: false };
-function buildTweetDetailUrl(tweetId, cursor) {
+const RANKING_MODES = { relevance: 'Relevance', recency: 'Recency' };
+function buildTweetDetailUrl(tweetId, cursor, rankingMode) {
     const vars = {
         focalTweetId: tweetId,
         referrer: 'tweet',
         with_rux_injections: false,
         includePromotedContent: false,
-        rankingMode: 'Recency',
+        rankingMode,
         withCommunity: true,
         withQuickPromoteEligibilityTweetFields: true,
         withBirdwatchNotes: true,
@@ -48,7 +50,7 @@ function extractTweet(r, seen) {
     seen.add(tw.rest_id);
     const u = tw.core?.user_results?.result;
     const noteText = tw.note_tweet?.note_tweet_results?.result?.text;
-    const screenName = u?.legacy?.screen_name || u?.core?.screen_name || 'unknown';
+    const screenName = u?.legacy?.screen_name || u?.core?.screen_name || '';
     const bio = u?.legacy?.description || '';
     return {
         id: tw.rest_id,
@@ -62,46 +64,20 @@ function extractTweet(r, seen) {
         // Same shape `twitter search` emits: a numeric string, '0' when X omits it.
         // Also feeds the log10(views) term of --top-by-engagement, which scored 0 before.
         views: tw.views?.count || '0',
+        replies: l.reply_count,
+        bookmarks: l.bookmark_count,
         in_reply_to: l.in_reply_to_status_id_str || undefined,
         created_at: l.created_at,
-        url: `https://x.com/${screenName}/status/${tw.rest_id}`,
+        url: `https://x.com/${screenName || 'i'}/status/${tw.rest_id}`,
         ...extractMedia(l),
         card: extractCard(tw),
         quoted_tweet: extractQuotedTweet(tw),
     };
 }
 function parseTweetDetail(data, seen) {
-    const tweets = [];
-    let nextCursor = null;
     const instructions = data?.data?.threaded_conversation_with_injections_v2?.instructions
-        || data?.data?.tweetResult?.result?.timeline?.instructions
-        || [];
-    for (const inst of instructions) {
-        for (const entry of inst.entries || []) {
-            // Cursor entries
-            const c = entry.content;
-            if (c?.entryType === 'TimelineTimelineCursor' || c?.__typename === 'TimelineTimelineCursor') {
-                if (c.cursorType === 'Bottom' || c.cursorType === 'ShowMore')
-                    nextCursor = c.value;
-                continue;
-            }
-            if (entry.entryId?.startsWith('cursor-bottom-') || entry.entryId?.startsWith('cursor-showMore-')) {
-                nextCursor = c?.itemContent?.value || c?.value || nextCursor;
-                continue;
-            }
-            // Direct tweet entry
-            const tw = extractTweet(c?.itemContent?.tweet_results?.result, seen);
-            if (tw)
-                tweets.push(tw);
-            // Conversation module (nested replies)
-            for (const item of c?.items || []) {
-                const nested = extractTweet(item.item?.itemContent?.tweet_results?.result, seen);
-                if (nested)
-                    tweets.push(nested);
-            }
-        }
-    }
-    return { tweets, nextCursor };
+        ?? data?.data?.tweetResult?.result?.timeline?.instructions;
+    return timelineEntries(instructions, seen, extractTweet);
 }
 
 export const __test__ = {
@@ -112,21 +88,23 @@ cli({
     site: 'twitter',
     name: 'thread',
     access: 'read',
-    description: 'Get a tweet thread (original + all replies)',
+    description: 'Read a conversation as served by X, up to a bounded page limit',
     domain: 'x.com',
     strategy: Strategy.COOKIE,
     browser: true,
     args: [
         { name: 'tweet-id', positional: true, type: 'string', required: true, help: 'Tweet numeric ID (e.g. 1234567890) or full status URL' },
         { name: 'limit', type: 'int', default: 50 },
+        { name: 'sort', type: 'string', default: 'recency', choices: Object.keys(RANKING_MODES), help: 'Reply ranking served by X. Relevance may expose additional reply pages.' },
+        coverageArg,
         { name: 'top-by-engagement', type: 'int', default: 0, help: 'When set to N>0, re-rank the thread by weighted engagement (likes×1 + retweets×3 + replies×2 + bookmarks×5 + log10(views+1)×0.5) and return the top N. Default 0 keeps the conversation\'s structural ordering.' },
     ],
-    columns: ['id', 'author', 'author_avatar', 'bio', 'text', 'likes', 'retweets', 'views', 'url', 'has_media', 'media_urls', 'media_posters', 'media_durations', 'card', 'quoted_tweet', 'author_verified'],
+    columns: ['id', 'author', 'author_avatar', 'bio', 'text', 'likes', 'retweets', 'views', 'url', 'has_media', 'media_urls', 'media_posters', 'media_durations', 'card', 'quoted_tweet', 'author_verified', 'created_at', 'in_reply_to', 'replies', 'bookmarks'],
     func: async (page, kwargs) => {
-        let tweetId = kwargs['tweet-id'];
-        const urlMatch = tweetId.match(/\/status\/(\d+)/);
-        if (urlMatch)
-            tweetId = urlMatch[1];
+        const target = String(kwargs['tweet-id'] ?? '').trim();
+        const tweetId = /^\d+$/.test(target) ? target : parseTweetUrl(target).id;
+        const limit = timelineLimit(kwargs.limit ?? 50);
+        const rankingMode = RANKING_MODES[kwargs.sort ?? 'recency'];
         // Cookie context auto-established by framework pre-nav (Strategy.COOKIE + domain).
         // Read CSRF token directly from the cookie store via CDP — zero page.evaluate round-trip.
         const cookies = await page.getCookies({ url: 'https://x.com' });
@@ -140,32 +118,16 @@ cli({
             'X-Twitter-Auth-Type': 'OAuth2Session',
             'X-Twitter-Active-User': 'yes',
         });
-        // Paginate — fetch in browser, parse in TypeScript
-        const allTweets = [];
-        const seen = new Set();
-        let cursor = null;
-        for (let i = 0; i < 5; i++) {
-            const apiUrl = buildTweetDetailUrl(tweetId, cursor);
-            // Browser-side: fetch + JSON parse with HTML-as-JSON sniffer so a
-            // login wall / WAF page surfaces as a structured LoginWallError
-            // instead of `SyntaxError: Unexpected token '<'`.
-            const data = throwIfLoginWall(await page.evaluate(`async () => {
-        ${BROWSER_JSON_SNIFF_FN}
-        return await fetchJsonOrLoginWall("${apiUrl}", { headers: ${headers}, credentials: 'include' });
-      }`), { url: apiUrl });
-            if (data?.error) {
-                if (allTweets.length === 0)
-                    throw new CommandExecutionError(describeTwitterApiError('TweetDetail', data.error));
-                break;
-            }
-            // TypeScript-side: type-safe parsing + cursor extraction
-            const { tweets, nextCursor } = parseTweetDetail(data, seen);
-            allTweets.push(...tweets);
-            if (!nextCursor || nextCursor === cursor)
-                break;
-            cursor = nextCursor;
-        }
-        const trimmed = allTweets.slice(0, kwargs.limit);
-        return applyTopByEngagement(trimmed, kwargs['top-by-engagement']);
+        return paginateTimeline(kwargs, {
+            operation: 'TweetDetail', limit, maxPages: 50, emptyPages: 2,
+            requestedPostId: tweetId, parse: parseTweetDetail,
+            fetchPage: async (cursor) => {
+                const apiUrl = buildTweetDetailUrl(tweetId, cursor, rankingMode);
+                return page.evaluate(`async () => {
+                    ${BROWSER_JSON_SNIFF_FN}
+                    return await fetchJsonOrLoginWall("${apiUrl}", { headers: ${headers}, credentials: 'include' });
+                }`);
+            },
+        });
     },
 });

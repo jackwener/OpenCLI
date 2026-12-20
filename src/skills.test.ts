@@ -75,4 +75,24 @@ describe('opencli skills content', () => {
     expect(() => readOpenCliSkill('opencli-browser/../smart-search/SKILL.md', '', root)).toThrow(ArgumentError);
     expect(() => readOpenCliSkill('opencli-browser', '../../package.json', root)).toThrow(ArgumentError);
   });
+
+  it('keeps agent plugin marketplace manifests in sync with published opencli-* skills', () => {
+    const repoRoot = path.resolve(import.meta.dirname, '..');
+    const published = listOpenCliSkills(repoRoot).map((skill) => `./${skill.name}`);
+    expect(published.length).toBeGreaterThan(0);
+
+    for (const rel of ['.agents/plugins/marketplace.json', '.claude-plugin/marketplace.json']) {
+      const manifest = JSON.parse(fs.readFileSync(path.join(repoRoot, rel), 'utf8'));
+      expect(Array.isArray(manifest.plugins)).toBe(true);
+      expect(manifest.plugins.length).toBeGreaterThan(0);
+    }
+
+    for (const rel of ['skills/.claude-plugin/plugin.json', 'skills/.codex-plugin/plugin.json']) {
+      const pluginManifest = JSON.parse(fs.readFileSync(path.join(repoRoot, rel), 'utf8'));
+      expect(pluginManifest.skills).toEqual(published);
+      for (const skillPath of pluginManifest.skills) {
+        expect(fs.existsSync(path.join(repoRoot, 'skills', skillPath, 'SKILL.md'))).toBe(true);
+      }
+    }
+  });
 });

@@ -200,3 +200,81 @@ describe('executePipeline', () => {
     expect(page.goto).toHaveBeenCalledWith('https://example.com');
   });
 });
+
+describe('pipeline action outcomes', () => {
+  it.each(['command_result_unknown', 'detached_mid_command', 'cdp_timeout', 'javascript_dialog_open'])(
+    'keeps the target available after %s', async code => {
+      const error = Object.assign(new Error('interrupted'), { code });
+      const page = createMockPage({ click: vi.fn().mockRejectedValue(error), closeWindow: vi.fn() });
+      await expect(executePipeline(page, [{ click: '1' }])).rejects.toBe(error);
+      expect(page.click).toHaveBeenCalledTimes(1);
+      expect(page.closeWindow).not.toHaveBeenCalled();
+    },
+  );
+
+  it('does not replay a click after a document change even with step retries', async () => {
+    const error = Object.assign(new Error('Inspected target navigated or closed'), { code: 'target_navigated' });
+    const page = createMockPage({ click: vi.fn().mockRejectedValueOnce(error).mockResolvedValue(undefined) });
+    await expect(executePipeline(page, [{ click: '1' }], { stepRetries: 1 })).rejects.toBe(error);
+    expect(page.click).toHaveBeenCalledTimes(1);
+  });
+
+  it('retains retry for a read-only snapshot', async () => {
+    const page = createMockPage({ snapshot: vi.fn().mockRejectedValueOnce(new Error('Extension disconnected')).mockResolvedValue('ok') });
+    vi.useFakeTimers();
+    try {
+      const result = executePipeline(page, [{ snapshot: {} }]);
+      await vi.advanceTimersByTimeAsync(1000);
+      await expect(result).resolves.toBe('ok');
+      expect(page.snapshot).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe('document-scoped intercept', () => {
+  it('rejects navigation before installing a hook or changing pages', async () => {
+    const page = createMockPage();
+    await expect(executePipeline(page, [
+      { intercept: { capture: '/items', trigger: 'navigate:https://example.org' } },
+    ])).rejects.toThrow(ConfigError);
+    expect(page.goto).not.toHaveBeenCalled();
+    expect(page.installInterceptor).not.toHaveBeenCalled();
+  });
+
+  it('cannot mistake upstream data for a matching response', async () => {
+    const page = createMockPage({ evaluate: vi.fn().mockResolvedValue({ id: 'old' }) });
+    await expect(executePipeline(page, [
+      { evaluate: 'source' }, { intercept: { capture: '/items', trigger: 'scroll' } },
+    ])).rejects.toMatchObject({ code: 'EMPTY_RESULT' });
+  });
+
+  it('normalizes whitespace around a click reference before dispatch', async () => {
+    const page = createMockPage({ getInterceptedRequests: vi.fn().mockResolvedValue([null]) });
+    await expect(executePipeline(page, [
+      { intercept: { capture: '/items', trigger: 'click: @more ' } },
+    ])).resolves.toBeNull();
+    expect(page.click).toHaveBeenCalledWith('more');
+  });
+
+  it.each(['click:@', 'click: ${{ args.ref }}', 'evaluate: ${{ args.script }}'])(
+    'rejects empty resolved triggers before installation (%s)', async trigger => {
+      const page = createMockPage();
+      await expect(executePipeline(page, [
+        { intercept: { capture: '/items', trigger } },
+      ], { args: { ref: ' ', script: ' ' } })).rejects.toThrow(ConfigError);
+      expect(page.installInterceptor).not.toHaveBeenCalled();
+      expect(page.click).not.toHaveBeenCalled();
+      expect(page.evaluate).not.toHaveBeenCalled();
+    },
+  );
+
+  it('selects indexed data from same-document actions with the normal select semantics', async () => {
+    const page = createMockPage({ getInterceptedRequests: vi.fn().mockResolvedValue([{ items: [0] }]) });
+    await expect(executePipeline(page, [
+      { intercept: { capture: '/items', trigger: 'click:@more', select: 'items.0' } },
+    ])).resolves.toBe(0);
+    expect(page.installInterceptor).toHaveBeenCalledBefore(vi.mocked(page.click));
+  });
+});
