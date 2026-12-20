@@ -20,6 +20,12 @@
   </tr>
   <tr>
     <td width="252" valign="middle">
+      <a href="https://everyinfra.com/app?ref=opencli&amp;sub=opencli"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/everyinfra-logo-dark.png"><source media="(prefers-color-scheme: light)" srcset="assets/everyinfra-logo-light.png"><img src="assets/everyinfra-logo-light.png" width="240" height="80" alt="EveryInfra"></picture></a>
+    </td>
+    <td valign="middle"><b>Sponsored by <a href="https://everyinfra.com/app?ref=opencli&amp;sub=opencli">EveryInfra</a></b> — Pay-as-you-go REST API and hosted MCP server for 126 platforms, including X/Twitter, Xiaohongshu, TikTok, YouTube, Bilibili and Reddit. From $0.56 per 1,000 calls.</td>
+  </tr>
+  <tr>
+    <td width="252" valign="middle">
       <a href="https://www.thordata.com/products/serp-api?op=rhea&amp;from=CLI"><img src="assets/thordata.svg" width="240" height="80" alt="Thordata"></a>
     </td>
     <td valign="middle"><b>Sponsored by <a href="https://www.thordata.com/products/serp-api?op=rhea&amp;from=CLI">Thordata</a></b> — Give your AI agents live Google and Bing results with Thordata’s SERP API.</td>

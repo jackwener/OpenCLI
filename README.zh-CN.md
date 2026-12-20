@@ -20,6 +20,12 @@
   </tr>
   <tr>
     <td width="252" valign="middle">
+      <a href="https://everyinfra.com/app?ref=opencli&amp;sub=opencli"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/everyinfra-logo-dark.png"><source media="(prefers-color-scheme: light)" srcset="assets/everyinfra-logo-light.png"><img src="assets/everyinfra-logo-light.png" width="240" height="80" alt="EveryInfra"></picture></a>
+    </td>
+    <td valign="middle"><b>赞助商 <a href="https://everyinfra.com/app?ref=opencli&amp;sub=opencli">EveryInfra 万有引擎</a>（Sponsor）</b> — 提供小红书、X/Twitter、TikTok、YouTube、B 站、Reddit 等 126 个平台的数据 API 与托管 MCP 服务，按量计费，每千次调用 0.56 美元起。</td>
+  </tr>
+  <tr>
+    <td width="252" valign="middle">
       <a href="https://www.thordata.com/products/serp-api?op=rhea&amp;from=CLI"><img src="assets/thordata.svg" width="240" height="80" alt="Thordata"></a>
     </td>
     <td valign="middle"><b>赞助商 <a href="https://www.thordata.com/products/serp-api?op=rhea&amp;from=CLI">Thordata</a>（Sponsor）</b> — Give your AI agents live Google and Bing results with Thordata’s SERP API.</td>
