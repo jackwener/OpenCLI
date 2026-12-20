@@ -9,17 +9,34 @@
  * beyond the in-site search that `search` already performs.
  */
 import { cli, Strategy } from '@jackwener/opencli/registry';
-import { CliError, CommandExecutionError, EmptyResultError } from '@jackwener/opencli/errors';
-import { unwrapEvaluateResult } from './shared.js';
-import { openSearchResults, parseLimit, waitForSearchContent } from './search.js';
+import { ArgumentError, CliError, CommandExecutionError, EmptyResultError } from '@jackwener/opencli/errors';
+import { pageReadError } from '../_shared/browser-errors.js';
+import { matchesSearch, openSearchResults, parseLimit, searchResult, waitForSearchContent } from './search.js';
 
-export function buildSuggestExtractJs() {
+const XHS_WEB_HOST = 'www.xiaohongshu.com';
+const VALID_SUGGEST_TYPES = new Set(['refinement', 'trending']);
+
+export function buildSuggestExtractJs(query, webHost = XHS_WEB_HOST) {
+    const trimmedQuery = String(query ?? '').trim();
+    if (!trimmedQuery) {
+        throw new ArgumentError('Xiaohongshu suggest requires a non-empty query.');
+    }
     return `
       (() => {
+        const current = () => (${matchesSearch.toString()})(window.location, ${JSON.stringify(webHost)}, ${JSON.stringify(trimmedQuery)});
+        if (!current()) return { status: 'changed' };
         const text = (element) => (element?.textContent || '').replace(/\\s+/g, ' ').trim();
         const visible = (element) => {
+          if (!element || element.closest('[aria-hidden="true"], [hidden], [inert]')) return false;
           const rect = element.getBoundingClientRect();
-          return rect.width > 0 && rect.height > 0;
+          if (rect.width <= 0 || rect.height <= 0) return false;
+          const view = element.ownerDocument?.defaultView || window;
+          for (let node = element; node; node = node.parentElement) {
+            const style = view.getComputedStyle(node);
+            if (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse' ||
+                (style.opacity !== '' && Number(style.opacity) < 0.01)) return false;
+          }
+          return true;
         };
         const rows = [];
         const seen = new Set();
@@ -33,8 +50,12 @@ export function buildSuggestExtractJs() {
           if (tab.classList.contains('active') || !visible(tab)) continue;
           push(text(tab), 'refinement');
         }
-        for (const item of document.querySelectorAll('.query-note-wrapper .query-note-item .item-text')) {
-          push(text(item), 'trending');
+        for (const item of document.querySelectorAll('.query-note-wrapper .query-note-item')) {
+          if (!visible(item)) continue;
+          for (const label of item.querySelectorAll('.item-text')) {
+            if (!visible(label)) continue;
+            push(text(label), 'trending');
+          }
         }
         return rows;
       })()
@@ -42,24 +63,24 @@ export function buildSuggestExtractJs() {
 }
 
 function requireSuggestRows(payload) {
-    const rows = unwrapEvaluateResult(payload);
+    const rows = searchResult(payload);
     if (!Array.isArray(rows)) {
         throw new CommandExecutionError('Unexpected Xiaohongshu suggest payload shape.');
     }
     for (const row of rows) {
-        if (!row || typeof row !== 'object' || typeof row.suggestion !== 'string' || typeof row.type !== 'string') {
+        if (!row || typeof row !== 'object' || typeof row.suggestion !== 'string' || !row.suggestion.trim() || !VALID_SUGGEST_TYPES.has(row.type)) {
             throw new CommandExecutionError('Unexpected Xiaohongshu suggest row shape.');
         }
     }
     return rows;
 }
 
-cli({
+export const command = cli({
     site: 'xiaohongshu',
     name: 'suggest',
     access: 'read',
     description: '搜索联想：结果页的细分标签与“大家都在搜”',
-    domain: 'www.xiaohongshu.com',
+    domain: XHS_WEB_HOST,
     strategy: Strategy.COOKIE,
     navigateBefore: false,
     args: [
@@ -68,11 +89,15 @@ cli({
     ],
     columns: ['rank', 'suggestion', 'type'],
     func: async (page, kwargs) => {
+        const query = String(kwargs.query ?? '').trim();
+        if (!query) {
+            throw new ArgumentError('Xiaohongshu suggest requires a non-empty query.');
+        }
+        const limit = parseLimit(kwargs.limit);
         try {
-            const limit = parseLimit(kwargs.limit);
-            await openSearchResults(page, kwargs.query);
+            await openSearchResults(page, query);
             await waitForSearchContent(page);
-            const rows = requireSuggestRows(await page.evaluate(buildSuggestExtractJs()));
+            const rows = requireSuggestRows(await page.evaluate(buildSuggestExtractJs(query)));
             if (rows.length === 0) {
                 throw new EmptyResultError('xiaohongshu suggest', 'The result page rendered neither refinement tags nor trending queries for this keyword.');
             }
@@ -85,7 +110,7 @@ cli({
         catch (err) {
             if (err instanceof CliError)
                 throw err;
-            throw new CommandExecutionError(`Xiaohongshu suggest failed: ${err?.message ?? String(err)}`);
+            throw pageReadError(err, 'Xiaohongshu suggest failed.', 'Check the active search page and browser connection.');
         }
     },
 });
