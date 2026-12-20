@@ -22,13 +22,22 @@ cli({
         const articlePage = parseArticlesPage(kwargs.page, 1);
         let text;
         try {
-            await page.goto(`https://mp.toutiao.com/profile_v4/manage/content/all?page=${articlePage}`);
-            await page.wait('networkidle');
+            await page.goto(`https://mp.toutiao.com/profile_v4/manage/content/all?page=${articlePage}`, {
+                waitUntil: 'load',
+                settleMs: 3000,
+            });
             await page.wait(3);
             text = await page.evaluate(`
 (async () => {
-    await new Promise(r => setTimeout(r, 2000));
-    return document.body.innerText || '';
+    const deadline = Date.now() + 5000;
+    while (Date.now() < deadline) {
+        const bodyText = document.body?.innerText || '';
+        const hasArticleWithStats = /\\d{2}-\\d{2}\\s+\\d{2}:\\d{2}/.test(bodyText) && bodyText.includes('展现');
+        const hasTerminalState = /登录|扫码|安全验证|验证码|captcha|暂无内容|暂无文章|暂无数据/i.test(bodyText);
+        if (hasArticleWithStats || hasTerminalState) return bodyText;
+        await new Promise((r) => setTimeout(r, 200));
+    }
+    return document.body?.innerText || '';
 })()
 `);
         } catch (error) {

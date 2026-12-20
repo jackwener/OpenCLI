@@ -216,6 +216,7 @@ async function listCreatorVideos(page, args) {
     const maxPages = Math.ceil(limit / pageSize);
 
     await page.goto(STUDIO_CONTENT_URL, { waitUntil: 'load', settleMs: 6000 });
+    const seenCursors = new Set([nextCursor]);
 
     for (let pageIndex = 0; pageIndex < maxPages && rows.length < limit; pageIndex += 1) {
         const data = await fetchCreatorVideosPage(page, nextCursor, pageSize);
@@ -230,8 +231,11 @@ async function listCreatorVideos(page, args) {
             if (rows.length >= limit) break;
         }
         if (!data.has_more || items.length === 0) break;
-        nextCursor = requireCursor(data.cursor);
-        await page.wait(250);
+        const candidateCursor = requireCursor(data.cursor);
+        if (seenCursors.has(candidateCursor)) break;
+        seenCursors.add(candidateCursor);
+        nextCursor = candidateCursor;
+        await page.sleep(0.25);
     }
 
     if (rows.length === 0 && skippedMissingId > 0) {

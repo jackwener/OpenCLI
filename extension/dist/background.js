@@ -151,17 +151,76 @@ async function inspectIdleWindow(url, role, reservedTabs, allowGroups) {
 }
 
 const attached = /* @__PURE__ */ new Map();
+const CONSOLE_BUFFER_LIMIT = 200;
+const openDialogs = /* @__PURE__ */ new Map();
+const consoleBuffers = /* @__PURE__ */ new Map();
 const tabFrameContexts = /* @__PURE__ */ new Map();
 const frameTargets = /* @__PURE__ */ new Map();
 const frameTargetKeys = /* @__PURE__ */ new Map();
 let frameTargetCleanupRegistered = false;
+function resolveTabIdFromDebuggee(source) {
+  if (typeof source.tabId === "number") return source.tabId;
+  const targetId = source.targetId;
+  if (typeof targetId === "string" && targetId) {
+    const key = frameTargetKeys.get(targetId);
+    if (key) {
+      const colon = key.indexOf(":");
+      const parsed = Number(colon >= 0 ? key.slice(0, colon) : key);
+      if (Number.isFinite(parsed) && parsed > 0) return parsed;
+    }
+  }
+  return void 0;
+}
+function normalizeCdpTimestamp(raw) {
+  if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) {
+    return raw < 1e12 ? Math.round(raw * 1e3) : Math.round(raw);
+  }
+  return Date.now();
+}
+function formatRemoteObject(arg) {
+  if (!arg || typeof arg !== "object") return "";
+  if (typeof arg.value === "string") return arg.value;
+  if (arg.value !== void 0) {
+    if (arg.value === null) return "null";
+    if (typeof arg.value === "object") {
+      try {
+        return JSON.stringify(arg.value);
+      } catch {
+        return String(arg.value);
+      }
+    }
+    return String(arg.value);
+  }
+  if (typeof arg.unserializableValue === "string") return arg.unserializableValue;
+  const preview = arg.preview;
+  if (preview && Array.isArray(preview.properties) && preview.properties.length > 0) {
+    if (preview.subtype === "array") {
+      return `[${preview.properties.map((p) => p.value ?? "").join(", ")}]`;
+    }
+    return `{${preview.properties.map((p) => `${p.name ?? ""}: ${p.value ?? ""}`).join(", ")}}`;
+  }
+  if (typeof arg.description === "string") return arg.description;
+  if (arg.type === "undefined") return "undefined";
+  return "";
+}
+function pushConsoleMessage(tabId, entry) {
+  let buf = consoleBuffers.get(tabId);
+  if (!buf) {
+    buf = [];
+    consoleBuffers.set(tabId, buf);
+  }
+  buf.push(entry);
+  if (buf.length > CONSOLE_BUFFER_LIMIT) {
+    buf.splice(0, buf.length - CONSOLE_BUFFER_LIMIT);
+  }
+}
 const CDP_RESPONSE_BODY_CAPTURE_LIMIT = 8 * 1024 * 1024;
 const CDP_REQUEST_BODY_CAPTURE_LIMIT = 1 * 1024 * 1024;
 const networkCaptures = /* @__PURE__ */ new Map();
 const CDP_COMMAND_TIMEOUT_MS = 6e4;
 const CDP_PROBE_TIMEOUT_MS = 2e3;
 async function sendDebuggerCommand(target, method, params, timeoutMs = CDP_COMMAND_TIMEOUT_MS) {
-  const tabId = target.tabId;
+  const tabId = resolveTabIdFromDebuggee(target);
   const needsPage = method === "Runtime.evaluate" || method === "Runtime.callFunctionOn" || method === "DOM.setFileInputFiles" || method === "Page.captureScreenshot" || method.startsWith("Input.");
   const signal = tabId && needsPage ? attached.get(tabId)?.signal : void 0;
   if (signal?.aborted) throw new CommandFailure(
@@ -249,6 +308,7 @@ async function ensureAttached(tabId, aggressiveRetry = false) {
   const RETRY_DELAY_MS = aggressiveRetry ? 1500 : 500;
   let lastError = "";
   const preservedNetworkCapture = networkCaptures.get(tabId);
+  const preservedConsoleBuffer = consoleBuffers.get(tabId);
   for (let attempt = 1; attempt <= MAX_ATTACH_RETRIES; attempt++) {
     try {
       try {
@@ -280,6 +340,14 @@ async function ensureAttached(tabId, aggressiveRetry = false) {
   try {
     await sendDebuggerCommand({ tabId }, "Runtime.enable");
   } catch {
+  }
+  if (preservedConsoleBuffer) {
+    const fresh = consoleBuffers.get(tabId) ?? [];
+    const combined = [...preservedConsoleBuffer, ...fresh];
+    consoleBuffers.set(
+      tabId,
+      combined.length > CONSOLE_BUFFER_LIMIT ? combined.slice(combined.length - CONSOLE_BUFFER_LIMIT) : combined
+    );
   }
   if (preservedNetworkCapture) {
     try {
@@ -528,7 +596,15 @@ function registerFrameTargetCleanup() {
 function clearFrameTarget(targetId) {
   if (!targetId) return;
   const key = frameTargetKeys.get(targetId);
-  if (key) frameTargets.delete(key);
+  if (key) {
+    frameTargets.delete(key);
+    const colon = key.indexOf(":");
+    const parentTabId = Number(colon >= 0 ? key.slice(0, colon) : key);
+    if (Number.isFinite(parentTabId) && openDialogs.get(parentTabId)?.targetId === targetId) {
+      openDialogs.delete(parentTabId);
+      if (attached.get(parentTabId)?.signal.aborted) attached.set(parentTabId, new AbortController());
+    }
+  }
   frameTargetKeys.delete(targetId);
 }
 async function ensureFrameTarget(tabId, frameId, aggressiveRetry = false, targetUrl) {
@@ -555,6 +631,8 @@ async function ensureFrameTarget(tabId, frameId, aggressiveRetry = false, target
   }
   frameTargets.set(key, targetId);
   frameTargetKeys.set(targetId, key);
+  await sendDebuggerCommand({ targetId }, "Page.enable", void 0, CDP_PROBE_TIMEOUT_MS).catch(() => {
+  });
   return targetId;
 }
 async function resolveFrameTargetId(tabId, frameId, targetUrl) {
@@ -739,8 +817,73 @@ function clearFrameTargetsForTab(tabId) {
     });
   }
 }
+function getDialogState(tabId) {
+  const state = openDialogs.get(tabId);
+  if (!state) return null;
+  return {
+    type: state.type,
+    message: state.message,
+    url: state.url,
+    openedAt: state.openedAt
+  };
+}
+async function handleJavaScriptDialog(tabId, dialogAction = "status", promptText, aggressiveRetry = false, timeoutMs = CDP_COMMAND_TIMEOUT_MS) {
+  await ensureAttached(tabId, aggressiveRetry);
+  const current = openDialogs.get(tabId);
+  const snapshot = current ? { type: current.type, message: current.message, url: current.url, openedAt: current.openedAt } : null;
+  if (dialogAction === "status") {
+    return { open: snapshot !== null, dialog: snapshot };
+  }
+  if (dialogAction !== "accept" && dialogAction !== "dismiss") {
+    throw new CommandFailure("invalid_dialog_action", 'Expected dialogAction "status", "accept", or "dismiss".');
+  }
+  const accept = dialogAction === "accept";
+  const params = {
+    accept,
+    ...accept && promptText !== void 0 ? { promptText } : {}
+  };
+  const target = current?.targetId ? { targetId: current.targetId } : { tabId };
+  try {
+    await sendDebuggerCommand(target, "Page.handleJavaScriptDialog", params, timeoutMs);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (/No dialog is showing/i.test(msg)) {
+      openDialogs.delete(tabId);
+      if (attached.get(tabId)?.signal.aborted) attached.set(tabId, new AbortController());
+      throw new CommandFailure(
+        "no_dialog_open",
+        `No JavaScript dialog is open on tab ${tabId}.`,
+        "Check dialog status with browser dialog status before accepting or dismissing."
+      );
+    }
+    throw err;
+  }
+  openDialogs.delete(tabId);
+  if (attached.get(tabId)?.signal.aborted) attached.set(tabId, new AbortController());
+  return {
+    open: false,
+    handled: dialogAction,
+    dialog: snapshot
+  };
+}
+function readConsoleMessages(tabId, opts = {}) {
+  const entries = consoleBuffers.get(tabId) ?? [];
+  const level = opts.level?.trim().toLowerCase();
+  const filtered = !level ? entries.map((e) => ({ ...e })) : entries.filter((e) => {
+    const t = e.type.toLowerCase();
+    if (level === "error") return t === "error" || t === "exception" || t === "assert";
+    if (level === "warn" || level === "warning") return t === "warn" || t === "warning";
+    return t === level;
+  }).map((e) => ({ ...e }));
+  if (opts.clear) {
+    consoleBuffers.delete(tabId);
+  }
+  return filtered;
+}
 async function detach(tabId) {
   clearFrameTargetsForTab(tabId);
+  openDialogs.delete(tabId);
+  consoleBuffers.delete(tabId);
   if (!attached.has(tabId)) return;
   attached.delete(tabId);
   networkCaptures.delete(tabId);
@@ -753,6 +896,8 @@ async function detach(tabId) {
 function registerListeners() {
   chrome.tabs.onRemoved.addListener((tabId) => {
     attached.delete(tabId);
+    openDialogs.delete(tabId);
+    consoleBuffers.delete(tabId);
     networkCaptures.delete(tabId);
     tabFrameContexts.delete(tabId);
     clearFrameTargetsForTab(tabId);
@@ -760,6 +905,8 @@ function registerListeners() {
   chrome.debugger.onDetach.addListener((source) => {
     if (source.tabId) {
       attached.delete(source.tabId);
+      openDialogs.delete(source.tabId);
+      consoleBuffers.delete(source.tabId);
       networkCaptures.delete(source.tabId);
       tabFrameContexts.delete(source.tabId);
       clearFrameTargetsForTab(source.tabId);
@@ -773,19 +920,56 @@ function registerListeners() {
     }
   });
   chrome.debugger.onEvent.addListener(async (source, method, params) => {
-    const tabId = source.tabId;
+    const tabId = resolveTabIdFromDebuggee(source);
     if (!tabId) return;
+    const eventParams = params;
     if (method === "Page.javascriptDialogOpening") {
+      openDialogs.set(tabId, {
+        type: typeof eventParams?.type === "string" && eventParams.type ? eventParams.type : "alert",
+        message: typeof eventParams?.message === "string" ? eventParams.message : "",
+        url: typeof eventParams?.url === "string" ? eventParams.url : "",
+        openedAt: Date.now(),
+        ...typeof source.targetId === "string" ? { targetId: source.targetId } : {}
+      });
       attached.get(tabId)?.abort();
       return;
     }
     if (method === "Page.javascriptDialogClosed") {
+      openDialogs.delete(tabId);
       if (attached.get(tabId)?.signal.aborted) attached.set(tabId, new AbortController());
+      return;
+    }
+    if (method === "Runtime.consoleAPICalled") {
+      const type = typeof eventParams?.type === "string" && eventParams.type ? eventParams.type : "log";
+      const args = Array.isArray(eventParams?.args) ? eventParams.args : [];
+      const text = args.map((arg) => formatRemoteObject(arg)).join(" ");
+      const topFrame = eventParams?.stackTrace?.callFrames?.[0];
+      pushConsoleMessage(tabId, {
+        type,
+        text,
+        timestamp: normalizeCdpTimestamp(eventParams?.timestamp),
+        ...typeof topFrame?.url === "string" && topFrame.url ? { url: topFrame.url } : {},
+        ...typeof topFrame?.lineNumber === "number" ? { lineNumber: topFrame.lineNumber } : {}
+      });
+      return;
+    }
+    if (method === "Runtime.exceptionThrown") {
+      const details = eventParams?.exceptionDetails;
+      const topFrame = details?.stackTrace?.callFrames?.[0];
+      const text = typeof details?.exception?.description === "string" && details.exception.description || (details?.exception?.value !== void 0 ? String(details.exception.value) : "") || typeof details?.text === "string" && details.text || "Uncaught exception";
+      const url = typeof details?.url === "string" && details.url || typeof topFrame?.url === "string" && topFrame.url || void 0;
+      const lineNumber = typeof details?.lineNumber === "number" ? details.lineNumber : typeof topFrame?.lineNumber === "number" ? topFrame.lineNumber : void 0;
+      pushConsoleMessage(tabId, {
+        type: "exception",
+        text,
+        timestamp: normalizeCdpTimestamp(eventParams?.timestamp),
+        ...url ? { url } : {},
+        ...lineNumber !== void 0 ? { lineNumber } : {}
+      });
       return;
     }
     const state = networkCaptures.get(tabId);
     if (!state) return;
-    const eventParams = params;
     if (method === "Network.requestWillBeSent") {
       const requestId = String(eventParams?.requestId || "");
       const request = eventParams?.request;
@@ -996,147 +1180,968 @@ async function executeWithJournal(cmd, execute) {
   }
 }
 
-function locatorWaitExpression(locator, timeoutMs, forClick = true) {
+function hasLocatorCriteria(locator) {
+  if (!locator) return false;
+  if (Array.isArray(locator.chain) && locator.chain.length > 0) return true;
+  return Boolean(
+    locator.css || locator.role || locator.name || locator.nameRegex || locator.label || locator.text || locator.textRegex || locator.testid || locator.placeholder || locator.alt || locator.title || locator.ref || locator.hasText || locator.hasNotText
+  );
+}
+function locatorWaitExpression(locator, timeoutMs, forClickOrOpts = true) {
   const timeout = Math.max(200, Math.min(timeoutMs, 12e4));
+  const opts = typeof forClickOrOpts === "boolean" ? { forClick: forClickOrOpts, state: "visible", checkStability: forClickOrOpts, hitTest: forClickOrOpts } : forClickOrOpts;
+  const waitState = opts.state ?? "visible";
+  const forClick = opts.forClick === true;
+  const hitTest = opts.hitTest ?? forClick;
+  const checkStability = opts.checkStability ?? forClick;
   const spec = JSON.stringify({
     css: locator.css ?? "",
     role: locator.role ?? "",
     name: locator.name ?? "",
     label: locator.label ?? "",
     text: locator.text ?? "",
-    testid: locator.testid ?? ""
+    testid: locator.testid ?? "",
+    placeholder: locator.placeholder ?? "",
+    alt: locator.alt ?? "",
+    title: locator.title ?? "",
+    exact: typeof locator.exact === "boolean" ? locator.exact : null,
+    nth: typeof locator.nth === "number" && Number.isFinite(locator.nth) ? Math.trunc(locator.nth) : null,
+    ref: locator.ref ?? "",
+    hasText: locator.hasText ?? "",
+    hasNotText: locator.hasNotText ?? "",
+    nameRegex: locator.nameRegex ?? null,
+    textRegex: locator.textRegex ?? null,
+    chain: Array.isArray(locator.chain) ? locator.chain : []
   });
   return `
     (async () => {
       const SPEC = ${spec};
+      const WAIT_STATE = ${JSON.stringify(waitState)};
+      const FOR_CLICK = ${forClick};
+      const HIT_TEST = ${hitTest};
+      const CHECK_STABILITY = ${checkStability};
       const deadline = Date.now() + ${timeout};
       const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+      const nextFrame = () => new Promise((resolve) => {
+        if (typeof requestAnimationFrame === 'function') {
+          requestAnimationFrame(() => resolve());
+        } else {
+          setTimeout(resolve, 16);
+        }
+      });
 
+      function collapseWs(value) {
+        return String(value || '').replace(/\\s+/g, ' ').trim();
+      }
       function normalize(value) {
-        return String(value || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+        return collapseWs(value).toLowerCase();
       }
-      function includesNeedle(value, needle) {
-        const n = normalize(needle);
-        if (!n) return true;
-        return normalize(value).includes(n);
+      function matchValue(actual, expected, exact, regexSpec) {
+        const raw = String(actual || '');
+        const collapsed = collapseWs(raw);
+        if (regexSpec && typeof regexSpec.source === 'string') {
+          try {
+            const re = new RegExp(regexSpec.source, typeof regexSpec.flags === 'string' ? regexSpec.flags : '');
+            return re.test(collapsed) || re.test(raw);
+          } catch (e) {
+            return false;
+          }
+        }
+        const needle = collapseWs(expected);
+        if (!needle) return true;
+        if (exact) return collapsed === needle;
+        return collapsed.toLowerCase().includes(needle.toLowerCase());
       }
+
+      function getParentOrHost(node) {
+        if (!node) return null;
+        if (node.parentElement) return node.parentElement;
+        const root = typeof node.getRootNode === 'function' ? node.getRootNode() : null;
+        return root && root.host ? root.host : null;
+      }
+
+      function deepContains(container, target) {
+        if (!container || !target) return false;
+        if (container === target) return true;
+        if (typeof container.contains === 'function' && container.contains(target)) return true;
+        let cur = target;
+        const seen = new Set();
+        while (cur && !seen.has(cur)) {
+          seen.add(cur);
+          if (cur === container) return true;
+          cur = cur.parentNode || (cur.host ? cur.host : null);
+        }
+        return false;
+      }
+
+      function deepElementFromPoint(doc, x, y) {
+        if (!doc || typeof doc.elementFromPoint !== 'function') return null;
+        let hit = doc.elementFromPoint(x, y);
+        const seen = new Set();
+        while (hit && hit.shadowRoot && typeof hit.shadowRoot.elementFromPoint === 'function' && !seen.has(hit)) {
+          seen.add(hit);
+          const inner = hit.shadowRoot.elementFromPoint(x, y);
+          if (!inner || inner === hit) break;
+          hit = inner;
+        }
+        return hit;
+      }
+
+      function isHitOnTarget(el, hit) {
+        if (!hit || !el) return false;
+        if (deepContains(el, hit)) return true;
+        if (hit.tagName && hit.tagName.toLowerCase() === 'label' && (hit.control === el || deepContains(hit, el))) {
+          return true;
+        }
+        return false;
+      }
+
+      function walkElementsDeep(root, includeRoot = false) {
+        const out = [];
+        const seen = new Set();
+        function visit(node) {
+          if (!node || seen.has(node)) return;
+          seen.add(node);
+          if (node.nodeType === 1) {
+            if (includeRoot || node !== root) out.push(node);
+            if (node.shadowRoot) visit(node.shadowRoot);
+          }
+          const children = node.children || node.childNodes;
+          if (children) {
+            for (let i = 0; i < children.length; i++) {
+              const child = children[i];
+              if (child && (child.nodeType === 1 || child.nodeType === 11)) visit(child);
+            }
+          }
+        }
+        visit(root);
+        return out;
+      }
+
+      function queryCssDeep(root, selector) {
+        const results = [];
+        const seen = new Set();
+        function search(scope) {
+          if (!scope) return;
+          if (typeof scope.querySelectorAll === 'function') {
+            const matched = scope.querySelectorAll(selector);
+            for (let i = 0; i < matched.length; i++) {
+              const node = matched[i];
+              if (!seen.has(node)) {
+                seen.add(node);
+                results.push(node);
+              }
+            }
+          }
+          const nodes = scope.children ? Array.from(scope.children) : [];
+          const stack = nodes.slice();
+          while (stack.length > 0) {
+            const cur = stack.shift();
+            if (!cur) continue;
+            if (cur.shadowRoot) search(cur.shadowRoot);
+            if (cur.children && cur.children.length > 0) {
+              for (let i = 0; i < cur.children.length; i++) stack.push(cur.children[i]);
+            }
+          }
+        }
+        if (root && root.nodeType === 1 && root.shadowRoot) {
+          search(root.shadowRoot);
+        }
+        search(root);
+        return results;
+      }
+
+      function isHiddenByStyleOrAttr(el) {
+        let cur = el;
+        const seen = new Set();
+        while (cur && cur.nodeType === 1 && !seen.has(cur)) {
+          seen.add(cur);
+          if (cur.hasAttribute && cur.hasAttribute('hidden')) return true;
+          try {
+            const win = (cur.ownerDocument && cur.ownerDocument.defaultView) || window;
+            const style = win.getComputedStyle(cur);
+            if (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse') {
+              return true;
+            }
+          } catch (_) {}
+          cur = getParentOrHost(cur);
+        }
+        return false;
+      }
+
+      function isInertOrModalBlocked(el) {
+        let cur = el;
+        const seen = new Set();
+        while (cur && cur.nodeType === 1 && !seen.has(cur)) {
+          seen.add(cur);
+          if (cur.hasAttribute && cur.hasAttribute('inert')) return true;
+          cur = getParentOrHost(cur);
+        }
+        try {
+          const doc = el.ownerDocument || document;
+          const modals = doc.querySelectorAll('dialog:modal');
+          if (modals.length > 0) {
+            const topModal = modals[modals.length - 1];
+            if (!deepContains(topModal, el)) return true;
+          }
+        } catch (_) {}
+        return false;
+      }
+
+      function isDisabledOrInert(el) {
+        if (isInertOrModalBlocked(el)) return true;
+        let cur = el;
+        const seen = new Set();
+        while (cur && cur.nodeType === 1 && !seen.has(cur)) {
+          seen.add(cur);
+          if (typeof cur.matches === 'function') {
+            try { if (cur.matches(':disabled')) return true; } catch (_) {}
+          }
+          if (cur.getAttribute && cur.getAttribute('aria-disabled') === 'true') return true;
+          cur = getParentOrHost(cur);
+        }
+        return false;
+      }
+
+      function isVisibleBox(el) {
+        if (!el || !el.isConnected) return false;
+        const tag = el.tagName ? el.tagName.toLowerCase() : '';
+        if (tag === 'option') {
+          const select = el.closest && el.closest('select');
+          return select ? isVisibleBox(select) : false;
+        }
+        const rect = el.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) return false;
+        if (isHiddenByStyleOrAttr(el)) return false;
+        if (isInertOrModalBlocked(el)) return false;
+        return true;
+      }
+
+      function visibleTextContent(root, includeHidden, skipNode) {
+        const chunks = [];
+        const skippedTags = new Set(['script', 'style', 'noscript', 'template']);
+        function walk(node) {
+          if (!node || node === skipNode) return;
+          if (node.nodeType === 3) {
+            chunks.push(node.nodeValue || '');
+            return;
+          }
+          if (node.nodeType !== 1 && node.nodeType !== 11) return;
+          if (node.nodeType === 1) {
+            const tag = node.tagName.toLowerCase();
+            if (skippedTags.has(tag)) return;
+            if (!includeHidden) {
+              if (node.getAttribute('aria-hidden') === 'true' || node.hasAttribute('hidden')) return;
+              try {
+                const win = (node.ownerDocument && node.ownerDocument.defaultView) || window;
+                const style = win.getComputedStyle(node);
+                if (style.display === 'none' || style.visibility === 'hidden') return;
+              } catch (_) {}
+            }
+            if (tag === 'img' || tag === 'area') {
+              const alt = node.getAttribute('alt');
+              if (alt) chunks.push(' ' + alt + ' ');
+              return;
+            }
+            if (tag === 'slot' && typeof node.assignedNodes === 'function') {
+              const assigned = node.assignedNodes({ flatten: true });
+              if (assigned.length > 0) {
+                for (let i = 0; i < assigned.length; i++) walk(assigned[i]);
+                return;
+              }
+            }
+            if (node.shadowRoot) {
+              walk(node.shadowRoot);
+              return;
+            }
+          }
+          const kids = node.childNodes;
+          for (let i = 0; i < kids.length; i++) walk(kids[i]);
+        }
+        walk(root);
+        return collapseWs(chunks.join(''));
+      }
+
       function nativeRole(el) {
-        const explicit = el.getAttribute('role');
-        if (explicit) return explicit;
+        if (!el || el.nodeType !== 1) return '';
+        const explicitRaw = (el.getAttribute('role') || '').trim();
+        if (explicitRaw) return explicitRaw.split(/\\s+/)[0].toLowerCase();
         const tag = el.tagName.toLowerCase();
         const type = (el.getAttribute('type') || '').toLowerCase();
         if (tag === 'button') return 'button';
-        if (tag === 'a' && el.getAttribute('href')) return 'link';
+        if ((tag === 'a' || tag === 'area') && el.hasAttribute('href')) return 'link';
         if (tag === 'textarea') return 'textbox';
-        if (tag === 'select') return 'combobox';
+        if (tag === 'select') {
+          const size = Number(el.getAttribute('size') || 0);
+          return el.hasAttribute('multiple') || size > 1 ? 'listbox' : 'combobox';
+        }
         if (tag === 'option') return 'option';
         if (tag === 'input') {
-          if (type === 'button' || type === 'submit' || type === 'reset') return 'button';
+          if (type === 'button' || type === 'submit' || type === 'reset' || type === 'image') return 'button';
           if (type === 'checkbox') return 'checkbox';
           if (type === 'radio') return 'radio';
-          if (type === 'search') return 'searchbox';
-          return 'textbox';
+          if (type === 'search') return el.hasAttribute('list') ? 'combobox' : 'searchbox';
+          if (type === 'range') return 'slider';
+          if (type === 'number') return 'spinbutton';
+          if (type === 'hidden') return '';
+          return el.hasAttribute('list') ? 'combobox' : 'textbox';
         }
+        if (/^h[1-6]$/.test(tag)) return 'heading';
+        if (tag === 'img') {
+          return el.getAttribute('alt') === '' && !el.getAttribute('aria-label') && !el.getAttribute('aria-labelledby')
+            ? 'presentation'
+            : 'img';
+        }
+        if (tag === 'nav') return 'navigation';
+        if (tag === 'main') return 'main';
+        if (tag === 'header') {
+          return el.closest && el.closest('article, aside, main, nav, section') ? '' : 'banner';
+        }
+        if (tag === 'footer') {
+          return el.closest && el.closest('article, aside, main, nav, section') ? '' : 'contentinfo';
+        }
+        if (tag === 'aside') return 'complementary';
+        if (tag === 'dialog') return 'dialog';
+        if (tag === 'summary') return 'button';
+        if (tag === 'details') return 'group';
+        if (tag === 'ul' || tag === 'ol' || tag === 'menu') return 'list';
+        if (tag === 'li') return 'listitem';
+        if (tag === 'table') return 'table';
+        if (tag === 'tr') return 'row';
+        if (tag === 'th') return el.getAttribute('scope') === 'row' ? 'rowheader' : 'columnheader';
+        if (tag === 'td') return 'cell';
+        if (tag === 'progress') return 'progressbar';
+        if (tag === 'meter') return 'meter';
+        if (tag === 'article') return 'article';
+        if (tag === 'section') {
+          return (el.getAttribute('aria-label') || el.getAttribute('aria-labelledby')) ? 'region' : '';
+        }
+        if (tag === 'form') {
+          return (el.getAttribute('aria-label') || el.getAttribute('aria-labelledby') || el.getAttribute('name')) ? 'form' : '';
+        }
+        const ce = el.getAttribute('contenteditable');
+        if (el.isContentEditable || (ce !== null && ce.toLowerCase() !== 'false')) return 'textbox';
         return '';
       }
-      function labelText(el) {
+
+      function findByIdInScope(el, id) {
+        if (!id) return null;
+        const root = typeof el.getRootNode === 'function' ? el.getRootNode() : null;
+        if (root && typeof root.getElementById === 'function') {
+          const found = root.getElementById(id);
+          if (found) return found;
+        }
+        if (root && typeof root.querySelector === 'function') {
+          try {
+            const esc = typeof CSS !== 'undefined' && CSS.escape ? CSS.escape(id) : id.replace(/([ #;?%&,.+*~':"!^$[\\]()=>|/@])/g, '\\\\$1');
+            const found = root.querySelector('#' + esc);
+            if (found) return found;
+          } catch (_) {}
+        }
+        const doc = el.ownerDocument || document;
+        return doc.getElementById ? doc.getElementById(id) : null;
+      }
+
+      function associatedLabelText(el) {
         const parts = [];
+        const seenLabels = new Set();
+        if (el.labels && el.labels.length > 0) {
+          for (let i = 0; i < el.labels.length; i++) {
+            const lbl = el.labels[i];
+            if (lbl && !seenLabels.has(lbl)) {
+              seenLabels.add(lbl);
+              const t = visibleTextContent(lbl, false, el);
+              if (t) parts.push(t);
+            }
+          }
+        }
         if (el.id) {
           try {
-            const label = document.querySelector('label[for="' + CSS.escape(el.id) + '"]');
-            if (label) parts.push(label.textContent || '');
+            const root = (typeof el.getRootNode === 'function' ? el.getRootNode() : null) || el.ownerDocument || document;
+            const esc = typeof CSS !== 'undefined' && CSS.escape ? CSS.escape(el.id) : el.id;
+            if (typeof root.querySelectorAll === 'function') {
+              const labels = root.querySelectorAll('label[for="' + esc + '"]');
+              for (let i = 0; i < labels.length; i++) {
+                if (!seenLabels.has(labels[i])) {
+                  seenLabels.add(labels[i]);
+                  const t = visibleTextContent(labels[i], false, el);
+                  if (t) parts.push(t);
+                }
+              }
+            }
           } catch (_) {}
         }
         const parentLabel = el.closest && el.closest('label');
-        if (parentLabel) parts.push(parentLabel.textContent || '');
-        return parts.join(' ');
+        if (parentLabel && !seenLabels.has(parentLabel)) {
+          seenLabels.add(parentLabel);
+          const t = visibleTextContent(parentLabel, false, el);
+          if (t) parts.push(t);
+        }
+        return collapseWs(parts.join(' '));
       }
-      function accessibleName(el) {
-        return [
-          el.getAttribute('aria-label') || '',
-          labelText(el),
-          el.getAttribute('title') || '',
-          el.getAttribute('placeholder') || '',
-          el.textContent || '',
-        ].join(' ');
+
+      function labelQueryText(el) {
+        const assoc = associatedLabelText(el);
+        if (assoc) return assoc;
+        const labelledBy = el.getAttribute('aria-labelledby');
+        if (labelledBy) {
+          const ids = labelledBy.trim().split(/\\s+/);
+          const chunks = [];
+          for (let i = 0; i < ids.length; i++) {
+            const refEl = findByIdInScope(el, ids[i]);
+            if (refEl) {
+              const t = collapseWs(refEl.getAttribute('aria-label') || visibleTextContent(refEl, true));
+              if (t) chunks.push(t);
+            }
+          }
+          const joined = collapseWs(chunks.join(' '));
+          if (joined) return joined;
+        }
+        const tag = el.tagName ? el.tagName.toLowerCase() : '';
+        const role = nativeRole(el);
+        if (tag === 'input' || tag === 'textarea' || tag === 'select' || role === 'textbox' || role === 'searchbox' || role === 'combobox' || role === 'listbox' || role === 'checkbox' || role === 'radio' || role === 'switch' || role === 'spinbutton' || role === 'slider') {
+          const aria = collapseWs(el.getAttribute('aria-label'));
+          if (aria) return aria;
+        }
+        return '';
       }
-      function isVisible(el) {
-        const rect = el.getBoundingClientRect();
-        if (rect.width <= 0 || rect.height <= 0) return false;
-        if (${forClick} && el.closest(':disabled, [aria-disabled="true"], [inert]')) return false;
-        try {
-          const style = getComputedStyle(el);
-          if (style.display === 'none' || style.visibility === 'hidden') return false;
-        } catch (_) {}
-        return true;
-      }
-      function collect() {
-        if (SPEC.css) {
-          try { return Array.from(document.querySelectorAll(SPEC.css)); }
-          catch (e) {
-            return { error: { code: 'invalid_selector', message: String(e && e.message || e) } };
+
+      // W3C ACCNAME 1.2 strict precedence:
+      // 1. aria-labelledby -> 2. aria-label -> 3. <label> -> 4. alt ->
+      // 5. button value / placeholder / caption / legend -> 6. visible textContent -> 7. title
+      function accessibleName(el, visited = new Set()) {
+        if (!el || el.nodeType !== 1 || visited.has(el)) return '';
+        visited.add(el);
+
+        const labelledBy = el.getAttribute('aria-labelledby');
+        if (labelledBy) {
+          const ids = labelledBy.trim().split(/\\s+/);
+          const parts = [];
+          for (let i = 0; i < ids.length; i++) {
+            const refEl = findByIdInScope(el, ids[i]);
+            if (refEl && !visited.has(refEl)) {
+              const aria = collapseWs(refEl.getAttribute('aria-label'));
+              const txt = aria || visibleTextContent(refEl, true);
+              if (txt) parts.push(txt);
+            }
+          }
+          const joined = collapseWs(parts.join(' '));
+          if (joined) return joined;
+        }
+
+        const ariaLabel = collapseWs(el.getAttribute('aria-label'));
+        if (ariaLabel) return ariaLabel;
+
+        const tag = el.tagName.toLowerCase();
+        const type = (el.getAttribute('type') || '').toLowerCase();
+
+        const isLabelableControl =
+          (tag === 'input' && type !== 'hidden' && type !== 'button' && type !== 'submit' && type !== 'reset' && type !== 'image')
+          || tag === 'textarea'
+          || tag === 'select'
+          || tag === 'progress'
+          || tag === 'meter'
+          || tag === 'output';
+        if (isLabelableControl) {
+          const lbl = associatedLabelText(el);
+          if (lbl) return lbl;
+        }
+
+        if (tag === 'img' || tag === 'area' || (tag === 'input' && type === 'image')) {
+          const alt = collapseWs(el.getAttribute('alt'));
+          if (alt) return alt;
+          if (tag === 'input' && type === 'image') {
+            const v = collapseWs(el.getAttribute('value'));
+            if (v) return v;
+            return 'Submit';
           }
         }
-        const candidates = Array.from(document.querySelectorAll('a[href],button,input,textarea,select,option,[role],[aria-label],[data-testid],[data-test],[test-id],label,[contenteditable="true"]'));
-        return candidates.filter((el) => {
-          if (SPEC.role && normalize(nativeRole(el)) !== normalize(SPEC.role)) return false;
-          if (SPEC.name && !includesNeedle(accessibleName(el), SPEC.name)) return false;
-          if (SPEC.label && !includesNeedle(labelText(el), SPEC.label)) return false;
-          if (SPEC.text && !includesNeedle(el.textContent || '', SPEC.text)) return false;
-          if (SPEC.testid) {
-            const id = el.getAttribute('data-testid') || el.getAttribute('data-test') || el.getAttribute('test-id') || '';
-            if (!includesNeedle(id, SPEC.testid)) return false;
+
+        if (tag === 'input' && (type === 'button' || type === 'submit' || type === 'reset')) {
+          const val = collapseWs(el.getAttribute('value'));
+          if (val) return val;
+          if (type === 'submit') return 'Submit';
+          if (type === 'reset') return 'Reset';
+        }
+
+        if (tag === 'input' || tag === 'textarea') {
+          const ph = collapseWs(el.getAttribute('placeholder') || el.getAttribute('aria-placeholder'));
+          if (ph) return ph;
+        }
+
+        if (tag === 'table') {
+          const cap = el.querySelector && el.querySelector(':scope > caption');
+          if (cap) {
+            const ct = visibleTextContent(cap, false);
+            if (ct) return ct;
+          }
+        }
+        if (tag === 'fieldset') {
+          const leg = el.querySelector && el.querySelector(':scope > legend');
+          if (leg) {
+            const lt = visibleTextContent(leg, false);
+            if (lt) return lt;
+          }
+        }
+
+        const noNameFromContentTags = new Set(['input', 'textarea', 'select', 'datalist', 'progress', 'meter']);
+        if (!noNameFromContentTags.has(tag)) {
+          const content = visibleTextContent(el, false);
+          if (content) return content;
+        }
+
+        const title = collapseWs(el.getAttribute('title'));
+        if (title) return title;
+
+        if (tag === 'button') {
+          const lbl = associatedLabelText(el);
+          if (lbl) return lbl;
+        }
+
+        return '';
+      }
+
+      function normalizeRefKey(raw) {
+        const s = String(raw || '').trim();
+        if (!s) return '';
+        const m = s.match(/^(?:\\[(?:ref=|aria-ref=|@)?|(?:ref=|aria-ref=|@))?(?:e|ax)?(\\d+)\\]?$/i);
+        return m ? m[1] : s;
+      }
+
+      function resolveRefCandidates(refRaw, roots) {
+        const identity = window.__opencli_ref_identity || {};
+        const normKey = normalizeRefKey(refRaw);
+        const record = identity[refRaw] || identity[normKey] || identity['e' + normKey] || identity['ax' + normKey];
+        let el = record && record.element && typeof record.element.deref === 'function' ? record.element.deref() : null;
+        let matchLevel = 'exact';
+        if (el && !el.isConnected) el = null;
+
+        if (el && record) {
+          const tag = el.tagName.toLowerCase();
+          const testId = el.getAttribute('data-testid') || el.getAttribute('data-test') || '';
+          if (record.tag && record.tag !== tag) el = null;
+          else if (record.id && el.id !== record.id) el = null;
+          else if (record.testId && testId !== record.testId) el = null;
+          else if ((record.role && (el.getAttribute('role') || '') !== record.role)
+            || (record.ariaLabel && (el.getAttribute('aria-label') || '') !== record.ariaLabel)) {
+            matchLevel = (record.id || record.testId) ? 'stable' : 'exact';
+          }
+        }
+
+        if (!el && record && (record.id || record.testId || record.ariaLabel)) {
+          const all = walkElementsDeep(document, false);
+          let recovered = null;
+          for (let i = 0; i < all.length; i++) {
+            const node = all[i];
+            if (record.tag && node.tagName.toLowerCase() !== record.tag) continue;
+            if (record.id && node.id !== record.id) continue;
+            if (record.testId && (node.getAttribute('data-testid') || node.getAttribute('data-test') || '') !== record.testId) continue;
+            if (!record.id && !record.testId && (node.getAttribute('aria-label') || '') !== record.ariaLabel) continue;
+            if (recovered) { recovered = null; break; }
+            recovered = node;
+          }
+          if (recovered) {
+            el = recovered;
+            matchLevel = 'reidentified';
+            if (typeof WeakRef === 'function') {
+              record.element = new WeakRef(recovered);
+            }
+          }
+        }
+
+        if (!el) {
+          return {
+            error: {
+              code: record ? 'stale_ref' : 'not_found',
+              message: record
+                ? 'ref=' + refRaw + ' no longer identifies the original <' + (record.tag || 'element') + '> element.'
+                : 'ref=' + refRaw + ' not found in DOM.',
+              hint: 'Re-run opencli browser state to refresh page references.',
+            },
+          };
+        }
+        const inRoots = roots.some((r) => r === document || deepContains(r, el));
+        return { elements: inRoots ? [el] : [], matchLevel };
+      }
+
+      function hasStepQuery(step) {
+        return Boolean(
+          step.css || step.role || step.name || step.nameRegex || step.label
+          || step.text || step.textRegex || step.testid || step.placeholder
+          || step.alt || step.title || step.ref
+        );
+      }
+
+      function buildSteps() {
+        const topHasCriteria = hasStepQuery(SPEC) || Boolean(SPEC.hasText || SPEC.hasNotText);
+        const chainSteps = Array.isArray(SPEC.chain) ? SPEC.chain : [];
+        if (chainSteps.length === 0) {
+          return [SPEC];
+        }
+        if (topHasCriteria) {
+          const first = { ...SPEC, chain: [] };
+          return [first, ...chainSteps];
+        }
+        const steps = chainSteps.map((s) => ({ ...s }));
+        if (SPEC.nth !== null && SPEC.nth !== undefined && steps.length > 0 && steps[steps.length - 1].nth === undefined) {
+          steps[steps.length - 1].nth = SPEC.nth;
+        }
+        return steps;
+      }
+
+      function evaluateStep(step, currentRoots, isFirstStep) {
+        const exact = step.exact === true;
+        if (step.ref) {
+          const refRes = resolveRefCandidates(step.ref, currentRoots);
+          if (refRes.error) return refRes;
+          let list = refRes.elements;
+          if (step.hasText) list = list.filter((el) => matchValue(visibleTextContent(el, true) || el.textContent, step.hasText, false, null));
+          if (step.hasNotText) list = list.filter((el) => !matchValue(visibleTextContent(el, true) || el.textContent, step.hasNotText, false, null));
+          return { elements: list, matchLevel: refRes.matchLevel };
+        }
+
+        // Filter-only step in a chain (.filter({ hasText, hasNotText }) or .nth(n))
+        if (!isFirstStep && !hasStepQuery(step)) {
+          let list = currentRoots.filter((r) => r && r.nodeType === 1);
+          if (step.hasText) list = list.filter((el) => matchValue(visibleTextContent(el, true) || el.textContent, step.hasText, false, null));
+          if (step.hasNotText) list = list.filter((el) => !matchValue(visibleTextContent(el, true) || el.textContent, step.hasNotText, false, null));
+          return { elements: list, matchLevel: 'exact' };
+        }
+
+        let pool = [];
+        const seen = new Set();
+        if (step.css) {
+          try {
+            for (let i = 0; i < currentRoots.length; i++) {
+              const found = queryCssDeep(currentRoots[i], step.css);
+              for (let j = 0; j < found.length; j++) {
+                if (!seen.has(found[j])) {
+                  seen.add(found[j]);
+                  pool.push(found[j]);
+                }
+              }
+            }
+          } catch (e) {
+            return { error: { code: 'invalid_selector', message: String((e && e.message) || e) } };
+          }
+        } else {
+          for (let i = 0; i < currentRoots.length; i++) {
+            const found = walkElementsDeep(currentRoots[i], false);
+            for (let j = 0; j < found.length; j++) {
+              if (!seen.has(found[j])) {
+                seen.add(found[j]);
+                pool.push(found[j]);
+              }
+            }
+          }
+        }
+
+        let matched = pool.filter((el) => {
+          if (step.role && normalize(nativeRole(el)) !== normalize(step.role)) return false;
+          if ((step.name || step.nameRegex) && !matchValue(accessibleName(el), step.name || '', exact, step.nameRegex)) return false;
+          if (step.label && !matchValue(labelQueryText(el), step.label, exact, null)) return false;
+          if (step.placeholder) {
+            const ph = el.getAttribute('placeholder') || el.getAttribute('aria-placeholder') || '';
+            if (!matchValue(ph, step.placeholder, exact, null)) return false;
+          }
+          if (step.alt) {
+            const tag = el.tagName.toLowerCase();
+            if (tag !== 'img' && tag !== 'area' && !(tag === 'input' && (el.getAttribute('type') || '').toLowerCase() === 'image')) {
+              return false;
+            }
+            const alt = el.getAttribute('alt') || '';
+            if (!matchValue(alt, step.alt, exact, null)) return false;
+          }
+          if (step.title) {
+            const t = el.getAttribute('title') || '';
+            if (!matchValue(t, step.title, exact, null)) return false;
+          }
+          if (step.testid) {
+            const id = (el.getAttribute('data-testid') || el.getAttribute('data-test') || el.getAttribute('test-id') || '').trim();
+            if (!id) return false;
+            if (step.exact === false ? !matchValue(id, step.testid, false, null) : id !== String(step.testid).trim()) return false;
+          }
+          if (step.text || step.textRegex) {
+            const txt = visibleTextContent(el, false) || collapseWs(el.textContent);
+            if (!matchValue(txt, step.text || '', exact, step.textRegex)) return false;
+          }
+          if (step.hasText) {
+            const fullTxt = visibleTextContent(el, false) || collapseWs(el.textContent);
+            if (!matchValue(fullTxt, step.hasText, false, null)) return false;
+          }
+          if (step.hasNotText) {
+            const fullTxt = visibleTextContent(el, false) || collapseWs(el.textContent);
+            if (matchValue(fullTxt, step.hasNotText, false, null)) return false;
           }
           return true;
         });
-      }
-      let lastCount = 0;
-      while (Date.now() < deadline) {
-        const found = collect();
-        if (found && found.error) return found;
-        const list = Array.isArray(found) ? found : [];
-        lastCount = list.length;
-        if (list.length > 1) {
-          return {
-            error: {
-              code: 'semantic_ambiguous',
-              message: 'Locator matched ' + list.length + ' elements',
-              hint: 'Add --name/--label/--text/--testid or use a narrower selector.',
-            },
-            matches_n: list.length,
-          };
+
+        // Prefer innermost matching element when querying text without role/css
+        if ((step.text || step.textRegex) && !step.role && !step.css && !step.testid && !step.label && !step.placeholder && !step.alt && !step.title) {
+          matched = matched.filter((el) => !matched.some((other) => other !== el && deepContains(el, other)));
         }
-        if (list.length === 1 && isVisible(list[0])) {
-          const el = list[0];
+
+        return { elements: matched, matchLevel: 'exact' };
+      }
+
+      function applyStepNth(elements, nthVal) {
+        if (nthVal === null || nthVal === undefined) return { elements, outOfRange: false };
+        const n = Number(nthVal);
+        if (!Number.isFinite(n)) return { elements, outOfRange: false };
+        const idx = n < 0 ? elements.length + Math.trunc(n) : Math.trunc(n);
+        if (idx < 0 || idx >= elements.length) return { elements: [], outOfRange: true };
+        return { elements: [elements[idx]], outOfRange: false };
+      }
+
+      function formatCandidateSummary(el, indexInAll) {
+        const role = nativeRole(el) || el.tagName.toLowerCase();
+        const name = accessibleName(el).slice(0, 50);
+        const prefix = typeof indexInAll === 'number' ? '--nth ' + indexInAll + ': ' : '';
+        return prefix + role + (name ? ' "' + name + '"' : '');
+      }
+
+      function computeTopViewportRect(el) {
+        const r = el.getBoundingClientRect();
+        let offsetX = 0;
+        let offsetY = 0;
+        // Add cumulative same-origin iframe offsets if el lives inside a nested document
+        let doc = el.ownerDocument;
+        const guard = new Set();
+        while (doc && doc !== document && doc.defaultView && doc.defaultView.frameElement && !guard.has(doc)) {
+          guard.add(doc);
+          const frameEl = doc.defaultView.frameElement;
+          const fr = frameEl.getBoundingClientRect();
+          offsetX += fr.left + (frameEl.clientLeft || 0);
+          offsetY += fr.top + (frameEl.clientTop || 0);
+          doc = frameEl.ownerDocument;
+        }
+        return {
+          left: r.left + offsetX,
+          top: r.top + offsetY,
+          width: r.width,
+          height: r.height,
+          localLeft: r.left,
+          localTop: r.top,
+        };
+      }
+
+      const steps = buildSteps();
+      let lastCount = 0;
+      let lastOutOfRange = false;
+
+      while (Date.now() < deadline) {
+        let current = [document];
+        let matchLevel = 'exact';
+        let stepError = null;
+        let finalStepNth = null;
+        let rawFinalMatches = [];
+        lastOutOfRange = false;
+
+        for (let i = 0; i < steps.length; i++) {
+          const step = steps[i];
+          const isLast = i === steps.length - 1;
+          const res = evaluateStep(step, current, i === 0);
+          if (res.error) {
+            stepError = res.error;
+            break;
+          }
+          if (res.matchLevel && res.matchLevel !== 'exact') matchLevel = res.matchLevel;
+          if (isLast) {
+            rawFinalMatches = res.elements;
+            finalStepNth = (step.nth !== null && step.nth !== undefined) ? step.nth : null;
+          } else {
+            const sliced = applyStepNth(res.elements, step.nth);
+            if (sliced.outOfRange) {
+              lastOutOfRange = true;
+              current = [];
+              break;
+            }
+            current = sliced.elements;
+            if (current.length === 0) break;
+          }
+        }
+
+        if (stepError) return { error: stepError };
+
+        lastCount = rawFinalMatches.length;
+
+        if (WAIT_STATE === 'detached') {
+          const targetSet = finalStepNth !== null ? applyStepNth(rawFinalMatches, finalStepNth).elements : rawFinalMatches;
+          if (targetSet.length === 0) {
+            return {
+              matches_n: 0,
+              match_level: matchLevel,
+              state: 'detached',
+              visibilityState: typeof document.visibilityState === 'string' ? document.visibilityState : 'unknown',
+            };
+          }
+          await sleep(80);
+          continue;
+        }
+
+        if (WAIT_STATE === 'hidden') {
+          const targetSet = finalStepNth !== null ? applyStepNth(rawFinalMatches, finalStepNth).elements : rawFinalMatches;
+          if (targetSet.length === 0 || targetSet.every((el) => !isVisibleBox(el))) {
+            return {
+              matches_n: targetSet.length,
+              match_level: matchLevel,
+              state: 'hidden',
+              visibilityState: typeof document.visibilityState === 'string' ? document.visibilityState : 'unknown',
+            };
+          }
+          await sleep(80);
+          continue;
+        }
+
+        if (WAIT_STATE === 'attached') {
+          let candidates = rawFinalMatches;
+          if (finalStepNth !== null) {
+            const sliced = applyStepNth(rawFinalMatches, finalStepNth);
+            lastOutOfRange = sliced.outOfRange;
+            candidates = sliced.elements;
+          } else if (candidates.length > 1) {
+            const previews = candidates.slice(0, 5).map((el, idx) => formatCandidateSummary(el, idx)).join('; ');
+            return {
+              error: {
+                code: 'semantic_ambiguous',
+                message: 'Locator matched ' + candidates.length + ' attached elements',
+                hint: 'Colliding matches: ' + previews + '. Use --exact / { exact: true } or --nth <n> to disambiguate.',
+              },
+              matches_n: candidates.length,
+            };
+          }
+          if (candidates.length === 1 && candidates[0].isConnected) {
+            const el = candidates[0];
+            const box = computeTopViewportRect(el);
+            window.__resolved = el;
+            return {
+              matches_n: 1,
+              match_level: matchLevel,
+              state: 'attached',
+              rect: { x: box.left + box.width / 2, y: box.top + box.height / 2, w: Math.max(box.width, 0), h: Math.max(box.height, 0) },
+              tag: el.tagName.toLowerCase(),
+              visibilityState: typeof document.visibilityState === 'string' ? document.visibilityState : 'unknown',
+            };
+          }
+          await sleep(80);
+          continue;
+        }
+
+        // WAIT_STATE === 'visible' (default actionable / visible path):
+        // Filter to visible elements FIRST when nth is omitted so hidden responsive
+        // mobile duplicates do not trigger false semantic_ambiguous errors.
+        let actionablePool;
+        if (finalStepNth !== null) {
+          const sliced = applyStepNth(rawFinalMatches, finalStepNth);
+          lastOutOfRange = sliced.outOfRange;
+          actionablePool = sliced.elements.filter((el) => isVisibleBox(el));
+        } else {
+          actionablePool = rawFinalMatches.filter((el) => isVisibleBox(el));
+          if (actionablePool.length > 1) {
+            const previews = actionablePool.slice(0, 5).map((el) => {
+              const rawIdx = rawFinalMatches.indexOf(el);
+              return formatCandidateSummary(el, rawIdx >= 0 ? rawIdx : undefined);
+            }).join('; ');
+            return {
+              error: {
+                code: 'semantic_ambiguous',
+                message: 'Locator matched ' + actionablePool.length + ' visible elements',
+                hint: 'Colliding matches: ' + previews + '. Use --exact / { exact: true } or --nth <n> to disambiguate.',
+              },
+              matches_n: actionablePool.length,
+            };
+          }
+        }
+
+        if (actionablePool.length === 1) {
+          const el = actionablePool[0];
+          if (FOR_CLICK && isDisabledOrInert(el)) {
+            await sleep(80);
+            continue;
+          }
+
           try { el.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' }); } catch (_) {}
-          const r = el.getBoundingClientRect();
-          if (${forClick} && typeof document.elementFromPoint === 'function') {
-            const hit = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
-            if (!hit || !el.contains(hit)) {
-              await sleep(100);
+          let box = computeTopViewportRect(el);
+          if (box.width <= 0 || box.height <= 0) {
+            await sleep(80);
+            continue;
+          }
+
+          if (CHECK_STABILITY && Date.now() + 40 < deadline) {
+            await nextFrame();
+            await nextFrame();
+            if (!el.isConnected || !isVisibleBox(el) || (FOR_CLICK && isDisabledOrInert(el))) {
+              continue;
+            }
+            const box2 = computeTopViewportRect(el);
+            if (
+              Math.abs(box.left - box2.left) > 1
+              || Math.abs(box.top - box2.top) > 1
+              || Math.abs(box.width - box2.width) > 1
+              || Math.abs(box.height - box2.height) > 1
+            ) {
+              continue;
+            }
+            box = box2;
+          }
+
+          let clickX = box.left + box.width / 2;
+          let clickY = box.top + box.height / 2;
+          const ownerDoc = el.ownerDocument || document;
+          if (HIT_TEST && typeof ownerDoc.elementFromPoint === 'function') {
+            const probeOffsets = [
+              [0.5, 0.5],
+              [0.5, 0.25],
+              [0.25, 0.5],
+              [0.75, 0.5],
+              [0.5, 0.75],
+            ];
+            let hitOk = false;
+            for (let p = 0; p < probeOffsets.length; p++) {
+              const localX = box.localLeft + box.width * probeOffsets[p][0];
+              const localY = box.localTop + box.height * probeOffsets[p][1];
+              const hit = deepElementFromPoint(ownerDoc, localX, localY);
+              if (isHitOnTarget(el, hit)) {
+                clickX = box.left + box.width * probeOffsets[p][0];
+                clickY = box.top + box.height * probeOffsets[p][1];
+                hitOk = true;
+                break;
+              }
+            }
+            if (!hitOk) {
+              await sleep(80);
               continue;
             }
           }
+
           window.__resolved = el;
           return {
             matches_n: 1,
-            match_level: 'exact',
-            rect: { x: r.x + r.width / 2, y: r.y + r.height / 2, w: r.width, h: r.height },
+            match_level: matchLevel,
+            state: 'visible',
+            rect: { x: clickX, y: clickY, w: box.width, h: box.height },
             tag: el.tagName.toLowerCase(),
             visibilityState: typeof document.visibilityState === 'string' ? document.visibilityState : 'unknown',
           };
         }
-        await sleep(100);
+
+        await sleep(80);
       }
+
+      const nthNote = lastOutOfRange && SPEC.nth !== null
+        ? ' (nth=' + SPEC.nth + ' out of range for ' + lastCount + ' matched elements)'
+        : '';
       return {
         error: {
           code: 'locator_timeout',
-          message: lastCount === 0
-            ? 'Locator did not match a unique visible element within ${timeout}ms'
-            : 'Locator matched an element that stayed hidden, disabled or covered for ${timeout}ms',
+          message: WAIT_STATE !== 'visible'
+            ? 'Locator did not reach state "' + WAIT_STATE + '" within ${timeout}ms' + nthNote
+            : (lastCount === 0
+              ? 'Locator did not match a unique visible element within ${timeout}ms'
+              : 'Locator matched an element that stayed hidden, disabled or covered for ${timeout}ms' + nthNote),
           hint: lastCount === 0
             ? 'Try browser state, --source ax, or relax the locator.'
-            : 'Scroll it into view, or wait for the UI to finish rendering.',
+            : 'Scroll it into view, wait for animations/overlays to settle, or adjust --nth.',
         },
         matches_n: lastCount,
       };
@@ -1146,12 +2151,403 @@ function locatorWaitExpression(locator, timeoutMs, forClick = true) {
 function locatorConfirmExpression(x, y, click) {
   return `(() => {
     const el = window.__resolved;
-    if (!el?.isConnected || el.closest(':disabled, [aria-disabled="true"], [inert]')) return false;
-    if (!el.contains(document.elementFromPoint(${x}, ${y}))) return false;
+    if (!el || !el.isConnected) return false;
+    function getParentOrHost(node) {
+      if (!node) return null;
+      if (node.parentElement) return node.parentElement;
+      const root = typeof node.getRootNode === 'function' ? node.getRootNode() : null;
+      return root && root.host ? root.host : null;
+    }
+    function deepContains(container, target) {
+      if (!container || !target) return false;
+      if (container === target) return true;
+      if (typeof container.contains === 'function' && container.contains(target)) return true;
+      let cur = target;
+      const seen = new Set();
+      while (cur && !seen.has(cur)) {
+        seen.add(cur);
+        if (cur === container) return true;
+        cur = cur.parentNode || (cur.host ? cur.host : null);
+      }
+      return false;
+    }
+    let cur = el;
+    const seen = new Set();
+    while (cur && cur.nodeType === 1 && !seen.has(cur)) {
+      seen.add(cur);
+      if (typeof cur.matches === 'function') {
+        try { if (cur.matches(':disabled')) return false; } catch (_) {}
+      }
+      if (cur.getAttribute && (cur.getAttribute('aria-disabled') === 'true' || cur.hasAttribute('inert'))) return false;
+      cur = getParentOrHost(cur);
+    }
+    const ownerDoc = el.ownerDocument || document;
+    if (typeof ownerDoc.elementFromPoint === 'function') {
+      let localX = ${x};
+      let localY = ${y};
+      let d = ownerDoc;
+      const guard = new Set();
+      while (d && d !== document && d.defaultView && d.defaultView.frameElement && !guard.has(d)) {
+        guard.add(d);
+        const fe = d.defaultView.frameElement;
+        const fr = fe.getBoundingClientRect();
+        localX -= fr.left + (fe.clientLeft || 0);
+        localY -= fr.top + (fe.clientTop || 0);
+        d = fe.ownerDocument;
+      }
+      let hit = ownerDoc.elementFromPoint(localX, localY);
+      const seenRoots = new Set();
+      while (hit && hit.shadowRoot && typeof hit.shadowRoot.elementFromPoint === 'function' && !seenRoots.has(hit)) {
+        seenRoots.add(hit);
+        const inner = hit.shadowRoot.elementFromPoint(localX, localY);
+        if (!inner || inner === hit) break;
+        hit = inner;
+      }
+      const hitMatches = hit && (
+        deepContains(el, hit)
+        || (hit.tagName && hit.tagName.toLowerCase() === 'label' && (hit.control === el || deepContains(hit, el)))
+      );
+      if (!hitMatches) return false;
+    }
     if (!${click}) return document.visibilityState === 'visible';
     if (typeof el.click !== 'function') return false;
     el.click();
     return true;
+  })()`;
+}
+function locatorFocusExpression() {
+  return `(() => {
+    const el = window.__resolved;
+    if (!el || !el.isConnected || typeof el.focus !== 'function') return { ok: false };
+    try {
+      if (el.ownerDocument && el.ownerDocument.defaultView && typeof el.ownerDocument.defaultView.focus === 'function') {
+        el.ownerDocument.defaultView.focus();
+      }
+    } catch (_) {}
+    try { el.focus({ preventScroll: true }); } catch (_) { try { el.focus(); } catch (_) {} }
+    let active = (el.ownerDocument || document).activeElement;
+    while (active && active.shadowRoot && active.shadowRoot.activeElement) {
+      active = active.shadowRoot.activeElement;
+    }
+    const isActive = active === el || (typeof el.matches === 'function' && el.matches(':focus'));
+    return { ok: true, active: Boolean(isActive) };
+  })()`;
+}
+function locatorPrepareFillExpression(value) {
+  const safeValue = JSON.stringify(value);
+  return `(() => {
+    const original = window.__resolved;
+    if (!original || !original.isConnected) return { ok: false, reason: 'no_resolved_element' };
+
+    function nearestContentEditableHost(el) {
+      let cur = el;
+      while (cur && cur.nodeType === 1) {
+        const attr = cur.getAttribute && cur.getAttribute('contenteditable');
+        if (attr !== null && attr.toLowerCase() !== 'false') return cur;
+        cur = cur.parentElement;
+      }
+      return el.isContentEditable ? el : null;
+    }
+
+    const doc = original.ownerDocument || document;
+    const win = doc.defaultView || window;
+    const editableHost = original.isContentEditable
+      || (original.getAttribute && original.getAttribute('contenteditable') !== null && original.getAttribute('contenteditable').toLowerCase() !== 'false')
+      ? nearestContentEditableHost(original)
+      : null;
+    const tag = original.tagName ? original.tagName.toLowerCase() : '';
+    const rawType = (original.getAttribute && original.getAttribute('type') || original.type || '').toLowerCase();
+    const nonEditableInputTypes = new Set(['button', 'submit', 'reset', 'checkbox', 'radio', 'file', 'image', 'hidden']);
+    const structuredDateTypes = new Set(['date', 'time', 'datetime-local', 'month', 'week', 'color', 'range']);
+    const isInput = tag === 'input' && !nonEditableInputTypes.has(rawType);
+    const isTextarea = tag === 'textarea';
+    const isReadOnlyControl = (isInput || isTextarea) && (
+      original.readOnly === true
+      || (original.hasAttribute && original.hasAttribute('readonly'))
+      || (original.getAttribute && original.getAttribute('aria-readonly') === 'true')
+    );
+    if (isReadOnlyControl || (!editableHost && original.getAttribute && original.getAttribute('aria-readonly') === 'true')) {
+      return { ok: false, reason: 'not_editable', tag, type: rawType, readonly: true };
+    }
+    const el = editableHost || ((isInput || isTextarea) ? original : null);
+
+    if (!el) {
+      return { ok: false, reason: 'not_editable', tag, type: rawType };
+    }
+
+    window.__resolved = el;
+    try { el.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'nearest' }); } catch (_) {}
+    try { if (win && typeof win.focus === 'function') win.focus(); } catch (_) {}
+    try { el.focus({ preventScroll: true }); } catch (_) { try { el.focus(); } catch (_) {} }
+
+    if (editableHost) {
+      const currentText = (el.innerText ?? el.textContent ?? '').replace(/\\r\\n/g, '\\n').replace(/\\n$/, '');
+      const sel = win.getSelection ? win.getSelection() : null;
+      if (sel) {
+        const range = doc.createRange();
+        range.selectNodeContents(el);
+        sel.removeAllRanges();
+        sel.addRange(range);
+      }
+      return {
+        ok: true,
+        mode: 'contenteditable',
+        inputType: 'contenteditable',
+        hadContent: currentText.length > 0,
+        filledInPage: false,
+      };
+    }
+
+    if (isInput && structuredDateTypes.has(rawType)) {
+      const proto = win.HTMLInputElement ? win.HTMLInputElement.prototype : HTMLInputElement.prototype;
+      const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+      if (setter) setter.call(el, ${safeValue});
+      else el.value = ${safeValue};
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+      return {
+        ok: true,
+        mode: 'input',
+        inputType: rawType,
+        hadContent: false,
+        filledInPage: true,
+      };
+    }
+
+    const currentVal = String(el.value ?? '');
+    let selected = false;
+    try {
+      if (typeof el.setSelectionRange === 'function') {
+        el.setSelectionRange(0, currentVal.length);
+        selected = true;
+      }
+    } catch (_) {}
+    try {
+      if (!selected && typeof el.select === 'function') {
+        el.select();
+        selected = true;
+      }
+    } catch (_) {}
+
+    // For input[type="number"] or controls where setSelectionRange is unsupported and
+    // select() may not replace via insertText, clear existing value via native setter
+    // before inserting new text (or directly when clearing to "").
+    if (currentVal.length > 0 && (!selected || rawType === 'number' || ${safeValue} === '')) {
+      const proto = isTextarea
+        ? (win.HTMLTextAreaElement ? win.HTMLTextAreaElement.prototype : HTMLTextAreaElement.prototype)
+        : (win.HTMLInputElement ? win.HTMLInputElement.prototype : HTMLInputElement.prototype);
+      const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+      if (setter) setter.call(el, '');
+      else el.value = '';
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      if (${safeValue} === '') {
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+        return {
+          ok: true,
+          mode: isTextarea ? 'textarea' : 'input',
+          inputType: rawType || (isTextarea ? 'textarea' : 'text'),
+          hadContent: false,
+          filledInPage: true,
+        };
+      }
+    }
+
+    return {
+      ok: true,
+      mode: isTextarea ? 'textarea' : 'input',
+      inputType: rawType || (isTextarea ? 'textarea' : 'text'),
+      hadContent: currentVal.length > 0,
+      filledInPage: false,
+    };
+  })()`;
+}
+function locatorDomFillFallbackExpression(value) {
+  const safeValue = JSON.stringify(value);
+  return `(() => {
+    const el = window.__resolved;
+    if (!el || !el.isConnected) return false;
+    const doc = el.ownerDocument || document;
+    const win = doc.defaultView || window;
+    try { el.focus({ preventScroll: true }); } catch (_) { try { el.focus(); } catch (_) {} }
+    const ce = el.getAttribute && el.getAttribute('contenteditable');
+    if (el.isContentEditable || (ce !== null && ce.toLowerCase() !== 'false')) {
+      const sel = win.getSelection ? win.getSelection() : null;
+      if (sel) {
+        const range = doc.createRange();
+        range.selectNodeContents(el);
+        sel.removeAllRanges();
+        sel.addRange(range);
+      }
+      let ok = false;
+      try {
+        if (${safeValue} === '') {
+          ok = doc.execCommand('delete', false);
+        } else {
+          doc.execCommand('delete', false);
+          ok = doc.execCommand('insertText', false, ${safeValue});
+        }
+      } catch (_) {}
+      if (!ok) {
+        el.textContent = ${safeValue};
+      }
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      return true;
+    }
+    const tag = el.tagName ? el.tagName.toLowerCase() : '';
+    if (el.readOnly === true || (el.hasAttribute && el.hasAttribute('readonly')) || (el.getAttribute && el.getAttribute('aria-readonly') === 'true')) {
+      return false;
+    }
+    const proto = tag === 'textarea'
+      ? (win.HTMLTextAreaElement ? win.HTMLTextAreaElement.prototype : HTMLTextAreaElement.prototype)
+      : (win.HTMLInputElement ? win.HTMLInputElement.prototype : HTMLInputElement.prototype);
+    const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+    if (setter) setter.call(el, ${safeValue});
+    else el.value = ${safeValue};
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+    return true;
+  })()`;
+}
+function locatorVerifyFillExpression(expected) {
+  const safeExpected = JSON.stringify(expected);
+  return `(() => {
+    const el = window.__resolved;
+    if (!el || !el.isConnected) return { ok: false, reason: 'no_resolved_element' };
+    const tag = el.tagName ? el.tagName.toLowerCase() : '';
+    const ce = el.getAttribute && el.getAttribute('contenteditable');
+    const isCE = el.isContentEditable || (ce !== null && ce.toLowerCase() !== 'false');
+    const mode = isCE ? 'contenteditable' : tag === 'textarea' ? 'textarea' : tag === 'input' ? 'input' : '';
+    if (!mode) return { ok: false, reason: 'not_editable', tag };
+    const rawActual = mode === 'contenteditable'
+      ? String(el.innerText ?? el.textContent ?? '')
+      : String(el.value ?? '');
+    const normalizedActual = mode === 'contenteditable'
+      ? rawActual.replace(/\\r\\n/g, '\\n').replace(/\\n$/, '')
+      : rawActual;
+    const matched = rawActual === ${safeExpected} || normalizedActual === ${safeExpected};
+    const actual = matched ? ${safeExpected} : normalizedActual;
+    return {
+      ok: matched,
+      actual,
+      expected: ${safeExpected},
+      length: actual.length,
+      mode,
+    };
+  })()`;
+}
+function locatorReadCheckableExpression() {
+  return `(() => {
+    let el = window.__resolved;
+    if (!el || !el.isConnected || el.nodeType !== 1) return { ok: false, reason: 'not_checkable' };
+    let tag = el.tagName.toLowerCase();
+    if (tag === 'label') {
+      const ctrl = el.control || el.querySelector('input[type="checkbox"], input[type="radio"], [role="checkbox"], [role="switch"], [role="radio"]');
+      if (ctrl) el = ctrl;
+      tag = el.tagName.toLowerCase();
+    }
+    const role = (el.getAttribute('role') || '').toLowerCase();
+    const type = (el.getAttribute('type') || '').toLowerCase();
+    if (tag === 'input' && (type === 'checkbox' || type === 'radio')) {
+      return {
+        ok: true,
+        checked: !!el.checked,
+        disabled: !!el.disabled || !!el.closest(':disabled, [aria-disabled="true"], [inert]'),
+        kind: type,
+      };
+    }
+    if (role === 'checkbox' || role === 'switch' || role === 'menuitemcheckbox' || role === 'radio' || role === 'menuitemradio') {
+      const aria = (el.getAttribute('aria-checked') || '').toLowerCase();
+      return {
+        ok: true,
+        checked: aria === 'true' || aria === 'mixed',
+        disabled: el.getAttribute('aria-disabled') === 'true' || el.hasAttribute('disabled') || !!el.closest(':disabled, [aria-disabled="true"], [inert]'),
+        kind: role,
+      };
+    }
+    return { ok: false, reason: 'not_checkable', tag, role };
+  })()`;
+}
+function locatorSelectOptionExpression(values) {
+  const safeValues = JSON.stringify(values);
+  return `(() => {
+    const el = window.__resolved;
+    if (!el || !el.isConnected) return { ok: false, code: 'locator_timeout', message: 'Select element is no longer connected.' };
+    if (el.tagName.toLowerCase() !== 'select') {
+      return {
+        ok: false,
+        code: 'not_selectable',
+        message: 'Target <' + el.tagName.toLowerCase() + '> is not a <select> element.',
+        hint: 'For custom ARIA combobox/listbox controls, click the trigger then click the option by role="option".',
+      };
+    }
+    if (el.disabled || el.closest(':disabled, [aria-disabled="true"], [inert]')) {
+      return {
+        ok: false,
+        code: 'not_selectable',
+        message: 'Target <select> is disabled.',
+      };
+    }
+    const wanted = ${safeValues};
+    const options = Array.from(el.options || []);
+    const doc = el.ownerDocument || document;
+    const win = doc.defaultView || window;
+    if (wanted.length === 0) {
+      if (el.multiple) {
+        for (const opt of options) opt.selected = false;
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+        return { ok: true, values: [], labels: [] };
+      }
+      return {
+        ok: false,
+        code: 'invalid_interaction',
+        message: 'select-option requires at least one value or label for a single <select>.',
+      };
+    }
+    const matched = [];
+    for (const needle of wanted) {
+      const trimmed = String(needle).trim();
+      const found = options.find((o) => o.value === String(needle))
+        || options.find((o) => (o.label || '').trim() === trimmed || (o.text || '').trim() === trimmed);
+      if (!found) {
+        const available = options.slice(0, 10).map((o) => o.value + ' (' + (o.text || '').trim() + ')').join(', ');
+        return {
+          ok: false,
+          code: 'option_not_found',
+          message: 'Option ' + JSON.stringify(needle) + ' not found in <select>.',
+          hint: available ? 'Available options: ' + available : 'The <select> currently has no <option> elements.',
+        };
+      }
+      if (found.disabled) {
+        return {
+          ok: false,
+          code: 'not_selectable',
+          message: 'Option ' + JSON.stringify(needle) + ' is disabled.',
+        };
+      }
+      matched.push(found);
+      if (!el.multiple) break;
+    }
+
+    try { el.focus({ preventScroll: true }); } catch (_) { try { el.focus(); } catch (_) {} }
+    if (el.multiple) {
+      const chosen = new Set(matched);
+      for (const opt of options) opt.selected = chosen.has(opt);
+    } else {
+      const targetOpt = matched[0];
+      const proto = win.HTMLSelectElement ? win.HTMLSelectElement.prototype : HTMLSelectElement.prototype;
+      const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+      if (setter) setter.call(el, targetOpt.value);
+      else el.value = targetOpt.value;
+      targetOpt.selected = true;
+    }
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+    return {
+      ok: true,
+      values: matched.map((o) => o.value),
+      labels: matched.map((o) => (o.text || '').trim()),
+    };
   })()`;
 }
 function cursorOverlayExpression(x, y) {
@@ -1170,6 +2566,142 @@ function cursorOverlayExpression(x, y) {
       el.style.top = ${JSON.stringify(y)} + 'px';
     })()
   `;
+}
+const KEY_MODIFIER_FLAGS = { Alt: 1, Ctrl: 2, Meta: 4, Shift: 8 };
+const KEY_LAYOUT = [
+  { code: "Enter", keyCode: 13, key: "Enter", text: "\r" },
+  { code: "Tab", keyCode: 9, key: "Tab" },
+  { code: "Backspace", keyCode: 8, key: "Backspace" },
+  { code: "Escape", keyCode: 27, key: "Escape" },
+  { code: "Space", keyCode: 32, key: " " },
+  { code: "Delete", keyCode: 46, key: "Delete" },
+  { code: "Insert", keyCode: 45, key: "Insert" },
+  { code: "Home", keyCode: 36, key: "Home" },
+  { code: "End", keyCode: 35, key: "End" },
+  { code: "PageUp", keyCode: 33, key: "PageUp" },
+  { code: "PageDown", keyCode: 34, key: "PageDown" },
+  { code: "ArrowLeft", keyCode: 37, key: "ArrowLeft" },
+  { code: "ArrowUp", keyCode: 38, key: "ArrowUp" },
+  { code: "ArrowRight", keyCode: 39, key: "ArrowRight" },
+  { code: "ArrowDown", keyCode: 40, key: "ArrowDown" },
+  { code: "CapsLock", keyCode: 20, key: "CapsLock" },
+  { code: "ContextMenu", keyCode: 93, key: "ContextMenu" },
+  { code: "ShiftLeft", keyCode: 16, key: "Shift", location: 1 },
+  { code: "ControlLeft", keyCode: 17, key: "Control", location: 1 },
+  { code: "AltLeft", keyCode: 18, key: "Alt", location: 1 },
+  { code: "MetaLeft", keyCode: 91, key: "Meta", location: 1 },
+  { code: "Minus", keyCode: 189, key: "-", shiftKey: "_" },
+  { code: "Equal", keyCode: 187, key: "=", shiftKey: "+" },
+  { code: "BracketLeft", keyCode: 219, key: "[", shiftKey: "{" },
+  { code: "BracketRight", keyCode: 221, key: "]", shiftKey: "}" },
+  { code: "Backslash", keyCode: 220, key: "\\", shiftKey: "|" },
+  { code: "Semicolon", keyCode: 186, key: ";", shiftKey: ":" },
+  { code: "Quote", keyCode: 222, key: "'", shiftKey: '"' },
+  { code: "Comma", keyCode: 188, key: ",", shiftKey: "<" },
+  { code: "Period", keyCode: 190, key: ".", shiftKey: ">" },
+  { code: "Slash", keyCode: 191, key: "/", shiftKey: "?" },
+  { code: "Backquote", keyCode: 192, key: "`", shiftKey: "~" }
+];
+for (let n = 1; n <= 12; n++) KEY_LAYOUT.push({ code: `F${n}`, keyCode: 111 + n, key: `F${n}` });
+[...")!@#$%^&*("].forEach((shiftKey, n) => {
+  KEY_LAYOUT.push({ code: `Digit${n}`, keyCode: 48 + n, key: String(n), shiftKey });
+});
+for (let c = 65; c <= 90; c++) {
+  const upper = String.fromCharCode(c);
+  KEY_LAYOUT.push({ code: `Key${upper}`, keyCode: c, key: upper.toLowerCase(), shiftKey: upper });
+}
+const KEY_BY_NAME = /* @__PURE__ */ new Map();
+for (const entry of KEY_LAYOUT) {
+  KEY_BY_NAME.set(entry.key, { entry, shifted: false });
+  if (entry.shiftKey) KEY_BY_NAME.set(entry.shiftKey, { entry, shifted: true });
+  if (!KEY_BY_NAME.has(entry.code)) KEY_BY_NAME.set(entry.code, { entry, shifted: false });
+}
+const KEY_ALIASES = {
+  return: "Enter",
+  esc: "Escape",
+  space: " ",
+  del: "Delete",
+  ctrl: "Control",
+  cmd: "Meta",
+  command: "Meta",
+  controlorMeta: "Meta",
+  option: "Alt",
+  up: "ArrowUp",
+  down: "ArrowDown",
+  left: "ArrowLeft",
+  right: "ArrowRight"
+};
+const KEY_BY_LOWER = /* @__PURE__ */ new Map();
+for (const name of KEY_BY_NAME.keys()) {
+  if (name.length > 1 && !KEY_BY_LOWER.has(name.toLowerCase())) KEY_BY_LOWER.set(name.toLowerCase(), name);
+}
+function lookupKey(name) {
+  const exact = KEY_BY_NAME.get(name);
+  if (exact) return exact;
+  if (name.length <= 1) return void 0;
+  const lower = name.toLowerCase();
+  const canonical = KEY_ALIASES[lower] ?? KEY_BY_LOWER.get(lower);
+  return canonical === void 0 ? void 0 : KEY_BY_NAME.get(canonical);
+}
+function parseKeyChord(rawKey) {
+  if (rawKey.length <= 1) return { key: rawKey, modifiers: [] };
+  const endsWithPlus = rawKey.endsWith("++");
+  const head = endsWithPlus ? rawKey.slice(0, -2) : rawKey;
+  const rawParts = endsWithPlus ? [...head.split("+").map((p) => p.trim()).filter(Boolean), "+"] : rawKey.split("+").map((p) => p.trim()).filter(Boolean);
+  if (rawParts.length <= 1) return { key: rawKey, modifiers: [] };
+  const modifiers = [];
+  for (const token of rawParts.slice(0, -1)) {
+    const normalized = token.toLowerCase();
+    if (normalized === "ctrl" || normalized === "control") modifiers.push("Ctrl");
+    else if (normalized === "cmd" || normalized === "command" || normalized === "meta" || normalized === "controlormeta") modifiers.push("Meta");
+    else if (normalized === "option" || normalized === "alt") modifiers.push("Alt");
+    else if (normalized === "shift") modifiers.push("Shift");
+    else return { key: rawKey, modifiers: [] };
+  }
+  const key = rawParts.at(-1);
+  return key ? { key, modifiers } : { key: rawKey, modifiers: [] };
+}
+function keyModifierFlags(modifiers) {
+  let flags = 0;
+  for (const mod of modifiers) {
+    if (mod === "Alt") flags |= KEY_MODIFIER_FLAGS.Alt;
+    if (mod === "Ctrl" || mod === "Control") flags |= KEY_MODIFIER_FLAGS.Ctrl;
+    if (mod === "Meta") flags |= KEY_MODIFIER_FLAGS.Meta;
+    if (mod === "Shift") flags |= KEY_MODIFIER_FLAGS.Shift;
+  }
+  return flags;
+}
+function cdpKeyPressEvents(name, modifiers = 0) {
+  const found = lookupKey(name);
+  let key = name;
+  let code;
+  let keyCode;
+  let text;
+  let location;
+  if (found) {
+    const { entry } = found;
+    const shifted = found.shifted || (modifiers & KEY_MODIFIER_FLAGS.Shift) !== 0 && entry.shiftKey !== void 0;
+    key = shifted && entry.shiftKey ? entry.shiftKey : entry.key;
+    code = entry.code;
+    keyCode = entry.keyCode;
+    text = entry.text ?? (key.length === 1 ? key : void 0);
+    location = entry.location;
+  } else if ([...name].length === 1) {
+    text = name;
+  }
+  if (modifiers & -9) text = void 0;
+  const fields = { key };
+  if (code !== void 0) {
+    fields.code = code;
+    fields.windowsVirtualKeyCode = keyCode;
+    fields.nativeVirtualKeyCode = keyCode;
+  }
+  if (location !== void 0) fields.location = location;
+  fields.modifiers = modifiers;
+  return {
+    keyDown: text !== void 0 ? { type: "keyDown", ...fields, text, unmodifiedText: text } : { type: "rawKeyDown", ...fields },
+    keyUp: { type: "keyUp", ...fields }
+  };
 }
 
 let ws = null;
@@ -1479,10 +3011,29 @@ function withLeaseMutation(fn) {
   leaseMutationQueue = run.then(() => void 0, () => void 0);
   return run;
 }
+function getSessionTabIds(session) {
+  if (!session.owned) return session.preferredTabId !== null ? [session.preferredTabId] : [];
+  const ids = [];
+  for (const id of session.ownedTabIds) {
+    if (!ids.includes(id)) ids.push(id);
+  }
+  if (session.preferredTabId !== null && !ids.includes(session.preferredTabId)) {
+    ids.push(session.preferredTabId);
+  }
+  return ids;
+}
+function isTabSharedWithOtherLease(leaseKey, tabId) {
+  return [...automationSessions.entries()].some(([key, lease]) => key !== leaseKey && (lease.preferredTabId === tabId || lease.ownedTabIds.has(tabId)));
+}
 function makeSession(key, session) {
   const ownership = session.owned ? "owned" : "borrowed";
+  const ownedTabIds = new Set(session.owned ? session.ownedTabIds ?? [] : []);
+  if (session.owned && session.preferredTabId !== null) {
+    ownedTabIds.add(session.preferredTabId);
+  }
   return {
     ...session,
+    ownedTabIds,
     contextId: currentContextId,
     ownership,
     lifecycle: getLeaseLifecycle(key, session.kind),
@@ -1538,6 +3089,7 @@ async function writeRegistry(registry) {
 async function persistRuntimeState() {
   const leases = {};
   for (const [leaseKey, session] of automationSessions.entries()) {
+    const ownedTabIds = session.owned ? getSessionTabIds(session) : void 0;
     leases[leaseKey] = {
       session: session.session,
       surface: session.surface,
@@ -1545,6 +3097,7 @@ async function persistRuntimeState() {
       windowId: session.windowId,
       owned: session.owned,
       preferredTabId: session.preferredTabId,
+      ...ownedTabIds && ownedTabIds.length > 0 ? { ownedTabIds } : {},
       ...session.bindIdentity ? { bindIdentity: session.bindIdentity } : {},
       contextId: session.contextId,
       ownership: session.ownership,
@@ -1648,7 +3201,11 @@ function selectOwnedContainerGroupCandidate(candidates) {
   })[0];
 }
 function getReservedIdleTabs() {
-  return new Set([...automationSessions.values()].flatMap((session) => session.preferredTabId === null ? [] : [session.preferredTabId]));
+  const reserved = /* @__PURE__ */ new Set();
+  for (const session of automationSessions.values()) {
+    for (const id of getSessionTabIds(session)) reserved.add(id);
+  }
+  return reserved;
 }
 function isMissingTabGroupError(err) {
   return err instanceof Error && /No group with id|group no longer exists/i.test(err.message);
@@ -1681,7 +3238,7 @@ function updateOwnedSessionWindowForTabs(role, tabIds, windowId) {
   const moved = new Set(tabIds);
   for (const [leaseKey, session] of automationSessions.entries()) {
     if (!session.owned || getOwnedWindowRole(leaseKey) !== role) continue;
-    if (session.preferredTabId !== null && moved.has(session.preferredTabId)) {
+    if (session.preferredTabId !== null && moved.has(session.preferredTabId) || [...session.ownedTabIds].some((id) => moved.has(id))) {
       session.windowId = windowId;
     }
   }
@@ -1715,9 +3272,10 @@ async function convergeOwnedGroupDuplicates(role, canonical, candidates) {
     if (duplicate.id === canonical.id) continue;
     const tabs = await chrome.tabs.query({ groupId: duplicate.id });
     const tabIds = tabs.flatMap((tab) => {
-      if (tab.id === void 0 || tab.pendingUrl || tab.incognito) return [];
-      const leases = [...automationSessions.entries()].filter(([, lease]) => lease.preferredTabId === tab.id);
-      return leases.length === 1 && leases[0][1].owned && leases[0][1].windowId === tab.windowId && getOwnedWindowRole(leases[0][0]) === role ? [tab.id] : [];
+      const id = tab.id;
+      if (id === void 0 || tab.pendingUrl || tab.incognito) return [];
+      const leases = [...automationSessions.entries()].filter(([, lease]) => lease.preferredTabId === id || lease.ownedTabIds.has(id));
+      return leases.length === 1 && leases[0][1].owned && leases[0][1].windowId === tab.windowId && getOwnedWindowRole(leases[0][0]) === role ? [id] : [];
     });
     if (tabIds.length === 0) continue;
     await ensureTabsInWindow(tabIds, canonical.windowId);
@@ -1858,13 +3416,13 @@ async function ensureOwnedContainerWindow(role, mode, cmd) {
 }
 function hasBrowserAnchor(windowId) {
   return [...automationSessions.values()].some(
-    (session) => session.owned && session.surface === "browser" && session.windowId === windowId && session.preferredTabId !== null
+    (session) => session.owned && session.surface === "browser" && session.windowId === windowId && (session.preferredTabId !== null || session.ownedTabIds.size > 0)
   );
 }
 function initialTabIsAvailable(tabId) {
   if (tabId === void 0) return false;
   for (const session of automationSessions.values()) {
-    if (session.preferredTabId === tabId) return false;
+    if (session.preferredTabId === tabId || session.ownedTabIds.has(tabId)) return false;
   }
   return true;
 }
@@ -1912,13 +3470,15 @@ async function createOwnedTabLeaseUnlocked(leaseKey, initialUrl, placement, cmd)
       });
     }
   }
+  const mergedOwnedTabIds = current?.owned ? /* @__PURE__ */ new Set([...getSessionTabIds(current), tabId]) : /* @__PURE__ */ new Set([tabId]);
   setLeaseSession(leaseKey, {
     session: getSessionFromKey(leaseKey),
     surface: getSurfaceFromKey(leaseKey),
     kind: "owned",
     windowId: sessionWindowId,
     owned: true,
-    preferredTabId: tabId
+    preferredTabId: tabId,
+    ownedTabIds: mergedOwnedTabIds
   });
   resetWindowIdleTimer(leaseKey);
   return { tabId, tab };
@@ -1942,11 +3502,51 @@ chrome.windows.onRemoved.addListener(async (windowId) => {
   }
   await persistRuntimeState();
 });
+chrome.tabs?.onCreated?.addListener?.(async (tab) => {
+  await workerReady;
+  const tabId = tab.id;
+  const openerTabId = tab.openerTabId;
+  if (tabId === void 0 || openerTabId === void 0 || tab.incognito) return;
+  for (const existing of automationSessions.values()) {
+    if (existing.ownedTabIds.has(tabId) || existing.preferredTabId === tabId) return;
+  }
+  for (const [leaseKey, session] of automationSessions.entries()) {
+    if (!session.owned) continue;
+    if (session.ownedTabIds.has(openerTabId) || session.preferredTabId === openerTabId) {
+      session.ownedTabIds.add(tabId);
+      const role = getOwnedWindowRole(leaseKey);
+      if (role === "interactive" && tab.windowId === session.windowId && isDebuggableUrl(tab.url)) {
+        void ensureOwnedContainerGroup(role, session.windowId, [tabId]).catch(() => {
+        });
+      }
+      await persistRuntimeState();
+      break;
+    }
+  }
+});
 chrome.tabs.onRemoved.addListener(async (tabId) => {
   await workerReady;
   evictTab(tabId);
+  let mutated = false;
   for (const [leaseKey, session] of automationSessions.entries()) {
-    if (session.preferredTabId === tabId) {
+    if (session.owned) {
+      const hadOwned = session.ownedTabIds.delete(tabId);
+      const wasPreferred = session.preferredTabId === tabId;
+      if (!hadOwned && !wasPreferred) continue;
+      mutated = true;
+      if (session.ownedTabIds.size > 0) {
+        if (wasPreferred) {
+          session.preferredTabId = [...session.ownedTabIds].at(-1) ?? null;
+        }
+        continue;
+      }
+      if (session.idleTimer) clearTimeout(session.idleTimer);
+      automationSessions.delete(leaseKey);
+      sessionOverrides.delete(leaseKey);
+      scheduleIdleAlarm(leaseKey, IDLE_TIMEOUT_NONE);
+      console.log(`[opencli] Session ${session.session} detached from tab ${tabId} (tab closed)`);
+    } else if (session.preferredTabId === tabId) {
+      mutated = true;
       if (session.idleTimer) clearTimeout(session.idleTimer);
       automationSessions.delete(leaseKey);
       sessionOverrides.delete(leaseKey);
@@ -1954,7 +3554,9 @@ chrome.tabs.onRemoved.addListener(async (tabId) => {
       console.log(`[opencli] Session ${session.session} detached from tab ${tabId} (tab closed)`);
     }
   }
-  await persistRuntimeState();
+  if (mutated || automationSessions.size >= 0) {
+    await persistRuntimeState();
+  }
 });
 let initialized = false;
 function initialize() {
@@ -2045,7 +3647,7 @@ async function handleCommand(cmd) {
       return await withLeaseMutation(async () => ({ id: cmd.id, ok: true, data: await callChrome(
         cmd.chromeMethod ?? "",
         cmd.chromeArgs ?? [],
-        new Set([...automationSessions.values()].map((s) => s.preferredTabId).filter((id) => id !== null)),
+        getReservedIdleTabs(),
         /* @__PURE__ */ new Set([...interactiveGroupLedger, ...Object.values(ownedContainers).map((c) => c.groupId).filter((id) => id !== null)])
       ) }));
     } catch (error) {
@@ -2109,6 +3711,12 @@ async function handleCommand(cmd) {
         return await handleFrames(cmd, leaseKey);
       case "interact":
         return await handleInteract(cmd, leaseKey);
+      case "console":
+        return await handleConsole(cmd, leaseKey);
+      case "dialog":
+        return await handleDialogCommand(cmd, leaseKey);
+      case "finish":
+        return await handleFinish(cmd, leaseKey);
       default:
         return { id: cmd.id, ok: false, error: `Unknown action: ${cmd.action}` };
     }
@@ -2220,7 +3828,8 @@ async function resolveTab(tabId, leaseKey, initialUrl, cmd) {
     try {
       const tab = await chrome.tabs.get(tabId);
       const session = existingSession;
-      const matchesSession = session ? session.preferredTabId !== null ? session.preferredTabId === tabId : tab.windowId === session.windowId : false;
+      const trackedIds = session ? getSessionTabIds(session) : [];
+      const matchesSession = session ? session.owned ? trackedIds.length > 0 ? trackedIds.includes(tabId) : tab.windowId === session.windowId : session.preferredTabId === tabId : false;
       if (isDebuggableUrl(tab.url) && matchesSession) {
         if (session) assertBoundTabIdentity(leaseKey, session, tab);
         return { tabId, tab };
@@ -2277,6 +3886,21 @@ async function resolveTab(tabId, leaseKey, initialUrl, cmd) {
       }
     } catch (err) {
       if (err instanceof CommandFailure) throw err;
+      if (session.owned) {
+        session.ownedTabIds.delete(existingPreferredTabId);
+        for (const fallbackId of [...session.ownedTabIds].reverse()) {
+          try {
+            const fallbackTab = await chrome.tabs.get(fallbackId);
+            if (isDebuggableUrl(fallbackTab.url)) {
+              session.preferredTabId = fallbackId;
+              void persistRuntimeState();
+              return { tabId: fallbackId, tab: fallbackTab };
+            }
+          } catch {
+            session.ownedTabIds.delete(fallbackId);
+          }
+        }
+      }
       await removeLeaseSession(leaseKey);
       if (!session.owned) {
         throw new CommandFailure(
@@ -2315,13 +3939,38 @@ async function resolvePageTabId(cmd, leaseKey) {
 async function listAutomationTabs(leaseKey) {
   const session = automationSessions.get(leaseKey);
   if (!session) return [];
-  if (session.preferredTabId !== null) {
+  if (!session.owned) {
+    if (session.preferredTabId === null) return [];
     try {
       return [await chrome.tabs.get(session.preferredTabId)];
     } catch {
       automationSessions.delete(leaseKey);
       return [];
     }
+  }
+  const trackedIds = getSessionTabIds(session);
+  if (trackedIds.length > 0) {
+    const liveTabs = [];
+    let pruned = false;
+    for (const id of trackedIds) {
+      try {
+        liveTabs.push(await chrome.tabs.get(id));
+      } catch {
+        session.ownedTabIds.delete(id);
+        pruned = true;
+      }
+    }
+    if (liveTabs.length === 0) {
+      automationSessions.delete(leaseKey);
+      void persistRuntimeState();
+      return [];
+    }
+    if (session.preferredTabId !== null && !liveTabs.some((t) => t.id === session.preferredTabId)) {
+      session.preferredTabId = liveTabs[liveTabs.length - 1].id ?? null;
+      pruned = true;
+    }
+    if (pruned) void persistRuntimeState();
+    return liveTabs;
   }
   try {
     return await chrome.tabs.query({ windowId: session.windowId });
@@ -2364,9 +4013,15 @@ function errorResult(id, err) {
 async function settleAfterNavigation(cmd, leaseKey, tabId, code) {
   const session = automationSessions.get(leaseKey);
   const matchesLease = (tab) => {
-    if (!session || automationSessions.get(leaseKey) !== session || tab.windowId !== session.windowId || !isDebuggableUrl(tab.url) || session.preferredTabId !== null && session.preferredTabId !== tabId) return false;
-    assertBoundTabIdentity(leaseKey, session, tab);
-    return true;
+    if (!session || automationSessions.get(leaseKey) !== session || !isDebuggableUrl(tab.url)) return false;
+    if (!session.owned) {
+      if (session.preferredTabId !== tabId) return false;
+      assertBoundTabIdentity(leaseKey, session, tab);
+      return true;
+    }
+    const tracked = getSessionTabIds(session);
+    if (tracked.length > 0) return tracked.includes(tabId);
+    return tab.windowId === session.windowId;
   };
   const initial = await chrome.tabs.get(tabId);
   if (!matchesLease(initial) || initial.pendingUrl) throw new CommandFailure("stale_page", "Navigation target is no longer available.");
@@ -2439,13 +4094,15 @@ async function handleFrames(cmd, leaseKey) {
 function preferOwnedTab(leaseKey, tabId) {
   const session = automationSessions.get(leaseKey);
   if (!session?.owned) return;
+  const merged = /* @__PURE__ */ new Set([...getSessionTabIds(session), tabId]);
   setLeaseSession(leaseKey, {
     session: session.session,
     surface: session.surface,
     kind: session.kind,
     windowId: session.windowId,
     owned: true,
-    preferredTabId: tabId
+    preferredTabId: tabId,
+    ownedTabIds: merged
   });
 }
 async function handleNavigate(cmd, leaseKey) {
@@ -2559,19 +4216,41 @@ async function handleTabs(cmd, leaseKey) {
       return pageScopedResult(cmd.id, created.tabId, { url: created.tab?.url });
     }
     case "close": {
+      const closeTargetInLease = async (targetTabId) => {
+        const closedPage = await resolveTargetId(targetTabId).catch(() => void 0);
+        const currentSession = automationSessions.get(leaseKey);
+        if (currentSession?.owned) {
+          const tracked = getSessionTabIds(currentSession);
+          const remaining = tracked.filter((id) => id !== targetTabId);
+          if (tracked.length > 0 && remaining.length === 0) {
+            await releaseLease(leaseKey);
+          } else {
+            currentSession.ownedTabIds.delete(targetTabId);
+            if (currentSession.preferredTabId === targetTabId) {
+              currentSession.preferredTabId = remaining[remaining.length - 1] ?? null;
+            }
+            if (!isTabSharedWithOtherLease(leaseKey, targetTabId)) {
+              await safeDetach(targetTabId);
+              await chrome.tabs.remove(targetTabId);
+              evictTab(targetTabId);
+            }
+            await persistRuntimeState();
+          }
+          return { id: cmd.id, ok: true, data: { closed: closedPage } };
+        }
+        if (currentSession?.preferredTabId === targetTabId) {
+          await releaseLease(leaseKey);
+        } else {
+          await safeDetach(targetTabId);
+          await chrome.tabs.remove(targetTabId);
+        }
+        return { id: cmd.id, ok: true, data: { closed: closedPage } };
+      };
       if (cmd.index !== void 0) {
         const tabs = await listAutomationWebTabs(leaseKey);
         const target = tabs[cmd.index];
         if (!target?.id) return { id: cmd.id, ok: false, error: `Tab index ${cmd.index} not found` };
-        const closedPage2 = await resolveTargetId(target.id).catch(() => void 0);
-        const currentSession2 = automationSessions.get(leaseKey);
-        if (currentSession2?.preferredTabId === target.id) {
-          await releaseLease(leaseKey);
-        } else {
-          await safeDetach(target.id);
-          await chrome.tabs.remove(target.id);
-        }
-        return { id: cmd.id, ok: true, data: { closed: closedPage2 } };
+        return closeTargetInLease(target.id);
       }
       if (cmd.page !== void 0 && session?.owned) {
         let tabId2;
@@ -2589,28 +4268,13 @@ async function handleTabs(cmd, leaseKey) {
         } catch {
           return { id: cmd.id, ok: false, error: `Page no longer exists` };
         }
-        if (tab.windowId !== session.windowId) {
+        if (!session.ownedTabIds.has(tabId2) && session.preferredTabId !== tabId2 && tab.windowId !== session.windowId) {
           return { id: cmd.id, ok: false, error: `Page is not in the automation container` };
         }
-        const closedPage2 = await resolveTargetId(tabId2).catch(() => void 0);
-        if (session.preferredTabId === tabId2) {
-          await releaseLease(leaseKey);
-        } else {
-          await safeDetach(tabId2);
-          await chrome.tabs.remove(tabId2);
-        }
-        return { id: cmd.id, ok: true, data: { closed: closedPage2 } };
+        return closeTargetInLease(tabId2);
       }
       const tabId = await resolvePageTabId(cmd, leaseKey);
-      const closedPage = await resolveTargetId(tabId).catch(() => void 0);
-      const currentSession = automationSessions.get(leaseKey);
-      if (currentSession?.preferredTabId === tabId) {
-        await releaseLease(leaseKey);
-      } else {
-        await safeDetach(tabId);
-        await chrome.tabs.remove(tabId);
-      }
-      return { id: cmd.id, ok: true, data: { closed: closedPage } };
+      return closeTargetInLease(tabId);
     }
     case "select": {
       if (cmd.index === void 0 && cmd.page === void 0)
@@ -2624,7 +4288,7 @@ async function handleTabs(cmd, leaseKey) {
         } catch {
           return { id: cmd.id, ok: false, error: `Page no longer exists` };
         }
-        if (!session2 || tab.windowId !== session2.windowId) {
+        if (!session2 || !session2.ownedTabIds.has(cmdTabId) && session2.preferredTabId !== cmdTabId && tab.windowId !== session2.windowId) {
           return { id: cmd.id, ok: false, error: `Page is not in the automation container` };
         }
         await chrome.tabs.update(cmdTabId, { active: true });
@@ -2736,10 +4400,14 @@ async function handleListSessions(cmd) {
   await workerReady;
   const entries = await Promise.all([...automationSessions.values()].map(async (lease) => {
     const rawTabs = [];
-    if (lease.preferredTabId !== null) {
-      try {
-        rawTabs.push(await chrome.tabs.get(lease.preferredTabId));
-      } catch {
+    const trackedIds = getSessionTabIds(lease);
+    if (trackedIds.length > 0) {
+      for (const id of trackedIds) {
+        try {
+          const tab = await chrome.tabs.get(id);
+          if (isDebuggableUrl(tab.url)) rawTabs.push(tab);
+        } catch {
+        }
       }
     } else {
       try {
@@ -2787,41 +4455,56 @@ async function handleCloseWindow(cmd, leaseKey) {
         throw new CommandFailure("session_busy", "Cannot close a tab while another command is using this session.");
       }
       closingLeases.add(leaseKey);
-      let closingTabId;
+      const closingTabIds = [];
       try {
         const session = automationSessions.get(leaseKey);
         if (!session?.owned) {
           await releaseLeaseUnlocked(leaseKey);
           return { id: cmd.id, ok: true, data: { closed: true, session: getSessionFromKey(leaseKey), tabCleanup: "no-owned-tab" } };
         }
-        const tabId = session.preferredTabId;
-        if (tabId === null) {
+        const tabIds = getSessionTabIds(session);
+        if (tabIds.length === 0) {
           throw new CommandFailure("owned_tab_identity_missing", "Cannot close an owned lease without a tab identity.");
         }
-        if ([...automationSessions.entries()].some(([key, lease]) => key !== leaseKey && lease.preferredTabId === tabId)) {
+        if (tabIds.some((id) => isTabSharedWithOtherLease(leaseKey, id))) {
           throw new CommandFailure("session_busy", "Another session also uses this tab; release that session before closing it.");
         }
-        closingTabId = tabId;
-        closingTabs.add(tabId);
-        const tab = await chrome.tabs.get(tabId);
-        if (tab.pendingUrl || !hasOwnedPlacement(tab, session.windowId, getOwnedWindowRole(leaseKey))) {
-          throw new CommandFailure(
-            "owned_tab_identity_missing",
-            "The leased tab moved or is navigating. It was left open.",
-            "Check the tab in Chrome before retrying cleanup."
-          );
+        const role = getOwnedWindowRole(leaseKey);
+        const liveToClose = [];
+        for (const id of tabIds) {
+          closingTabIds.push(id);
+          closingTabs.add(id);
+          try {
+            const tab = await chrome.tabs.get(id);
+            if (tab.pendingUrl || !hasOwnedPlacement(tab, session.windowId, role)) {
+              if (tabIds.length === 1) {
+                throw new CommandFailure(
+                  "owned_tab_identity_missing",
+                  "The leased tab moved or is navigating. It was left open.",
+                  "Check the tab in Chrome before retrying cleanup."
+                );
+              }
+              continue;
+            }
+            liveToClose.push(tab);
+          } catch (err) {
+            if (err instanceof CommandFailure || tabIds.length === 1) throw err;
+          }
         }
-        if (tabGroupsAvailable && tab.groupId !== void 0 && tab.groupId !== chrome.tabGroups.TAB_GROUP_ID_NONE) {
-          await chrome.tabs.ungroup(tabId);
+        for (const tab of liveToClose) {
+          const tabId = tab.id;
+          if (tabGroupsAvailable && tab.groupId !== void 0 && tab.groupId !== chrome.tabGroups.TAB_GROUP_ID_NONE) {
+            await chrome.tabs.ungroup(tabId);
+          }
+          await safeDetach(tabId);
+          await chrome.tabs.remove(tabId);
+          evictTab(tabId);
         }
-        await safeDetach(tabId);
-        await chrome.tabs.remove(tabId);
-        evictTab(tabId);
         await removeLeaseSession(leaseKey);
         return { id: cmd.id, ok: true, data: { closed: true, session: session.session, tabCleanup: "closed-owned-tab" } };
       } finally {
         closingLeases.delete(leaseKey);
-        if (closingTabId !== void 0) closingTabs.delete(closingTabId);
+        for (const id of closingTabIds) closingTabs.delete(id);
       }
     });
   }
@@ -2908,19 +4591,47 @@ async function releaseLease(leaseKey, { idle = false } = {}) {
 }
 async function releaseLeaseUnlocked(leaseKey) {
   const session = automationSessions.get(leaseKey);
-  const tabId = session?.preferredTabId;
-  if (!session || tabId == null || [...automationSessions.entries()].some(([key, lease]) => key !== leaseKey && lease.preferredTabId === tabId)) {
+  if (!session) return removeLeaseSession(leaseKey);
+  if (!session.owned) {
+    const boundTabId = session.preferredTabId;
+    if (boundTabId !== null && !isTabSharedWithOtherLease(leaseKey, boundTabId)) {
+      await safeDetach(boundTabId);
+    }
     return removeLeaseSession(leaseKey);
   }
+  const allTabIds = getSessionTabIds(session);
+  const unsharedIds = allTabIds.filter((id) => !isTabSharedWithOtherLease(leaseKey, id));
+  if (unsharedIds.length === 0) {
+    return removeLeaseSession(leaseKey);
+  }
+  const role = getOwnedWindowRole(leaseKey);
+  const extraIds = unsharedIds.slice(0, -1);
+  for (const extraId of extraIds) {
+    closingTabs.add(extraId);
+    try {
+      await safeDetach(extraId);
+      evictTab(extraId);
+      const extraTab = await chrome.tabs.get(extraId).catch(() => null);
+      if (extraTab && !extraTab.pendingUrl && hasOwnedPlacement(extraTab, session.windowId, role)) {
+        if (tabGroupsAvailable && extraTab.groupId !== void 0 && extraTab.groupId !== chrome.tabGroups.TAB_GROUP_ID_NONE && (interactiveGroupLedger.has(extraTab.groupId) || ownedContainers.interactive.groupId === extraTab.groupId)) {
+          await chrome.tabs.ungroup(extraId).catch(() => {
+          });
+        }
+        await chrome.tabs.remove(extraId).catch(() => {
+        });
+      }
+    } finally {
+      closingTabs.delete(extraId);
+    }
+  }
+  const tabId = unsharedIds[unsharedIds.length - 1];
   closingTabs.add(tabId);
   try {
     await safeDetach(tabId);
-    if (!session.owned) return;
     evictTab(tabId);
     const tab = await chrome.tabs.get(tabId);
-    const role = getOwnedWindowRole(leaseKey);
     if (tab.pendingUrl || !hasOwnedPlacement(tab, session.windowId, role)) return;
-    const otherOwned = [...automationSessions.entries()].some(([key, lease]) => key !== leaseKey && lease.owned && lease.windowId === session.windowId && lease.preferredTabId !== null);
+    const otherOwned = [...automationSessions.entries()].some(([key, lease]) => key !== leaseKey && lease.owned && lease.windowId === session.windowId && (lease.preferredTabId !== null || lease.ownedTabIds.size > 0));
     if (otherOwned) {
       await chrome.tabs.remove(tabId);
       return;
@@ -2962,27 +4673,47 @@ async function reconcileTargetLeaseRegistry() {
   }
   automationSessions.clear();
   for (const [leaseKey, stored] of Object.entries(registry.leases)) {
-    const tabId = stored.preferredTabId;
-    if (tabId === null) continue;
+    const isBound = stored.kind === "bound" || stored.owned === false;
+    const candidateIds = [];
+    if (!isBound && Array.isArray(stored.ownedTabIds)) {
+      for (const id of stored.ownedTabIds) {
+        if (typeof id === "number" && !candidateIds.includes(id)) candidateIds.push(id);
+      }
+    }
+    if (typeof stored.preferredTabId === "number" && !candidateIds.includes(stored.preferredTabId)) {
+      candidateIds.push(stored.preferredTabId);
+    }
+    if (candidateIds.length === 0) continue;
     try {
-      const tab = await chrome.tabs.get(tabId);
-      if (!isDebuggableUrl(tab.url)) continue;
       const role = getOwnedWindowRole(leaseKey);
-      if (stored.owned && !hasOwnedPlacement(tab, stored.windowId, role)) continue;
+      const validTabs = [];
+      for (const candidateId of candidateIds) {
+        try {
+          const tab = await chrome.tabs.get(candidateId);
+          if (!isDebuggableUrl(tab.url)) continue;
+          if (!isBound && !hasOwnedPlacement(tab, stored.windowId, role)) continue;
+          if (isBound) {
+            const snap = stored.bindIdentity;
+            if (snap && !boundIdentityMatches(tab, snap)) continue;
+          }
+          validTabs.push(tab);
+        } catch {
+        }
+      }
+      if (validTabs.length === 0) continue;
       if (stored.lifecycle === "ephemeral" || stored.lifecycle === "persistent" || stored.lifecycle === "pinned") {
         setSessionOverride(leaseKey, { lifecycle: stored.lifecycle });
       }
-      if (stored.kind === "bound" || stored.owned === false) {
-        const snap = stored.bindIdentity;
-        if (snap && !boundIdentityMatches(tab, snap)) continue;
-      }
+      const preferredTab = validTabs.find((t) => t.id === stored.preferredTabId) ?? validTabs[validTabs.length - 1];
+      const preferredTabId = preferredTab.id;
       const session = makeSession(leaseKey, {
         session: typeof stored.session === "string" ? stored.session : getSessionFromKey(leaseKey),
         surface: stored.surface === "adapter" ? "adapter" : getSurfaceFromKey(leaseKey),
-        kind: stored.kind === "bound" || stored.owned === false ? "bound" : "owned",
-        windowId: tab.windowId,
-        owned: stored.owned,
-        preferredTabId: tabId,
+        kind: isBound ? "bound" : "owned",
+        windowId: preferredTab.windowId,
+        owned: !isBound,
+        preferredTabId,
+        ownedTabIds: isBound ? [] : validTabs.map((t) => t.id).filter((id) => typeof id === "number"),
         ...stored.bindIdentity ? { bindIdentity: stored.bindIdentity } : {}
       });
       automationSessions.set(leaseKey, {
@@ -2991,7 +4722,7 @@ async function reconcileTargetLeaseRegistry() {
         idleDeadlineAt: stored.idleDeadlineAt,
         lastActivityAt: typeof stored.lastActivityAt === "number" ? stored.lastActivityAt : typeof stored.updatedAt === "number" ? stored.updatedAt : void 0
       });
-      if (session.owned && ownedContainers[role].windowId === null) ownedContainers[role].windowId = tab.windowId;
+      if (session.owned && ownedContainers[role].windowId === null) ownedContainers[role].windowId = preferredTab.windowId;
     } catch {
     }
   }
@@ -3017,21 +4748,112 @@ async function reconcileTargetLeaseRegistry() {
   await persistRuntimeState();
 }
 async function handleBind(cmd, leaseKey) {
-  const existing = automationSessions.get(leaseKey);
-  if (existing?.owned) {
-    await releaseLease(leaseKey);
+  let boundTab;
+  if (typeof cmd.bindTabId === "number") {
+    let candidate;
+    try {
+      candidate = await chrome.tabs.get(cmd.bindTabId);
+    } catch {
+      return {
+        id: cmd.id,
+        ok: false,
+        errorCode: "bound_tab_not_found",
+        error: `Tab ${cmd.bindTabId} not found`,
+        errorHint: "Check available Chrome tabs or pass --url to match a live http(s) tab."
+      };
+    }
+    if (!isDebuggableUrl(candidate.url)) {
+      return {
+        id: cmd.id,
+        ok: false,
+        errorCode: "bound_tab_not_debuggable",
+        error: `Tab ${cmd.bindTabId} is not debuggable (${candidate.url ?? "unknown URL"})`,
+        errorHint: "Select a regular http(s) web tab to bind."
+      };
+    }
+    if (typeof cmd.bindUrl === "string" && cmd.bindUrl.trim()) {
+      const needle = cmd.bindUrl.trim().toLowerCase();
+      if (!isTargetUrl(candidate.url, cmd.bindUrl.trim()) && !(candidate.url ?? "").toLowerCase().includes(needle)) {
+        return {
+          id: cmd.id,
+          ok: false,
+          errorCode: "bound_tab_not_found",
+          error: `Tab ${cmd.bindTabId} (${candidate.url ?? ""}) does not match bindUrl "${cmd.bindUrl}"`,
+          errorHint: "Verify the tab id and URL before binding."
+        };
+      }
+    }
+    boundTab = candidate;
+  } else if (typeof cmd.bindUrl === "string" && cmd.bindUrl.trim()) {
+    const rawPattern = cmd.bindUrl.trim();
+    const needle = rawPattern.toLowerCase();
+    const otherOwned = /* @__PURE__ */ new Set();
+    for (const [key, s] of automationSessions.entries()) {
+      if (key === leaseKey || !s.owned) continue;
+      for (const id of getSessionTabIds(s)) otherOwned.add(id);
+    }
+    const allTabs = await chrome.tabs.query({});
+    const candidates = allTabs.filter((t) => t.id !== void 0 && !otherOwned.has(t.id) && isDebuggableUrl(t.url));
+    const exactMatches = candidates.filter((t) => isTargetUrl(t.url, rawPattern));
+    const matches = exactMatches.length > 0 ? exactMatches : candidates.filter((t) => (t.url ?? "").toLowerCase().includes(needle) || (t.title ?? "").toLowerCase().includes(needle));
+    if (matches.length === 0) {
+      return {
+        id: cmd.id,
+        ok: false,
+        errorCode: "bound_tab_not_found",
+        error: `No debuggable tab matched "${rawPattern}"`,
+        errorHint: "Open the target page in Chrome or pass a narrower URL/title pattern."
+      };
+    }
+    if (matches.length === 1) {
+      boundTab = matches[0];
+    } else {
+      const focusedTabs = await chrome.tabs.query({ active: true, lastFocusedWindow: true }).catch(() => []);
+      const focusedIds = new Set(focusedTabs.map((t) => t.id));
+      const focusedMatches = matches.filter((t) => focusedIds.has(t.id));
+      if (focusedMatches.length === 1) {
+        boundTab = focusedMatches[0];
+      } else {
+        const preview = matches.slice(0, 5).map((t) => `${t.id}: ${t.url ?? ""}`).join(", ");
+        return {
+          id: cmd.id,
+          ok: false,
+          errorCode: "bound_tab_ambiguous",
+          error: `Pattern "${rawPattern}" matched ${matches.length} tabs`,
+          errorHint: `Pass bindTabId or a more specific bindUrl (${preview}).`
+        };
+      }
+    }
+  } else {
+    const existing2 = automationSessions.get(leaseKey);
+    if (existing2?.owned) {
+      await releaseLease(leaseKey);
+    }
+    const activeTabs = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+    const fallbackTabs = await chrome.tabs.query({ lastFocusedWindow: true });
+    boundTab = activeTabs.find((tab) => isDebuggableUrl(tab.url)) ?? fallbackTabs.find((tab) => isDebuggableUrl(tab.url));
+    if (!boundTab?.id) {
+      return {
+        id: cmd.id,
+        ok: false,
+        errorCode: "bound_tab_not_found",
+        error: "No debuggable tab found in the current window",
+        errorHint: "Focus the target Chrome tab/window, then retry bind."
+      };
+    }
   }
-  const activeTabs = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
-  const fallbackTabs = await chrome.tabs.query({ lastFocusedWindow: true });
-  const boundTab = activeTabs.find((tab) => isDebuggableUrl(tab.url)) ?? fallbackTabs.find((tab) => isDebuggableUrl(tab.url));
   if (!boundTab?.id) {
     return {
       id: cmd.id,
       ok: false,
       errorCode: "bound_tab_not_found",
-      error: "No debuggable tab found in the current window",
-      errorHint: "Focus the target Chrome tab/window, then retry bind."
+      error: "No debuggable tab found to bind",
+      errorHint: "Focus the target Chrome tab/window or pass bindTabId/bindUrl."
     };
+  }
+  const existing = automationSessions.get(leaseKey);
+  if (existing?.owned) {
+    await releaseLease(leaseKey);
   }
   const current = automationSessions.get(leaseKey);
   if (current && !current.owned && current.preferredTabId !== null && current.preferredTabId !== boundTab.id) {
@@ -3062,24 +4884,362 @@ async function handleBind(cmd, leaseKey) {
     identity: bindIdentity
   });
 }
+async function handleConsole(cmd, leaseKey) {
+  const tabId = await resolvePageTabId(cmd, leaseKey);
+  try {
+    const aggressive = getSurfaceFromKey(leaseKey) === "browser";
+    await ensureAttached(tabId, aggressive);
+    const readFn = readConsoleMessages;
+    const messages = typeof readFn === "function" ? readFn(tabId, { level: cmd.level }) : [];
+    return pageScopedResult(cmd.id, tabId, { messages });
+  } catch (err) {
+    return errorResult(cmd.id, err);
+  }
+}
+async function handleDialogCommand(cmd, leaseKey) {
+  const tabId = await resolvePageTabId(cmd, leaseKey);
+  try {
+    const aggressive = getSurfaceFromKey(leaseKey) === "browser";
+    const dialogAction = cmd.dialogAction ?? "status";
+    const dialogFn = handleJavaScriptDialog;
+    if (typeof dialogFn !== "function") {
+      throw new Error("Dialog handler unavailable");
+    }
+    const data = await dialogFn(tabId, dialogAction, cmd.promptText, aggressive, commandBudgetMs(cmd));
+    return pageScopedResult(cmd.id, tabId, data);
+  } catch (err) {
+    return errorResult(cmd.id, err);
+  }
+}
+async function handoffOwnedTab(leaseKey, session, tabId) {
+  const pageId = await resolveTargetId(tabId).catch(() => void 0);
+  if (!isTabSharedWithOtherLease(leaseKey, tabId)) {
+    await safeDetach(tabId);
+  }
+  try {
+    const tab = await chrome.tabs.get(tabId);
+    if (tabGroupsAvailable && tab.groupId !== void 0 && tab.groupId !== chrome.tabGroups.TAB_GROUP_ID_NONE && (interactiveGroupLedger.has(tab.groupId) || ownedContainers.interactive.groupId === tab.groupId)) {
+      const groupId = tab.groupId;
+      await chrome.tabs.ungroup(tabId).catch(() => {
+      });
+      const remainingInGroup = await chrome.tabs.query({ groupId }).catch(() => []);
+      if (remainingInGroup.length === 0) {
+        interactiveGroupLedger.delete(groupId);
+        if (ownedContainers.interactive.groupId === groupId) {
+          ownedContainers.interactive.groupId = null;
+        }
+      }
+    }
+  } catch {
+  }
+  const role = getOwnedWindowRole(leaseKey);
+  const otherOwnedInWindow = [...automationSessions.entries()].some(([key, lease]) => key !== leaseKey && lease.owned && lease.windowId === session.windowId && (lease.preferredTabId !== null || lease.ownedTabIds.size > 0));
+  if (!otherOwnedInWindow && ownedContainers[role].windowId === session.windowId) {
+    ownedContainers[role].windowId = null;
+  }
+  return pageId;
+}
+async function handleFinish(cmd, leaseKey) {
+  const mode = cmd.finishMode ?? "handoff";
+  if (mode !== "handoff" && mode !== "close") {
+    throw new CommandFailure("invalid_finish_mode", 'Expected finishMode "handoff" or "close".');
+  }
+  return withLeaseMutation(async () => {
+    if ((activeCommandCounts.get(leaseKey) ?? 0) > 1) {
+      throw new CommandFailure("session_busy", "Cannot finish a session while another command is running on it.");
+    }
+    const session = automationSessions.get(leaseKey);
+    const sessionName = session?.session ?? getSessionFromKey(leaseKey);
+    if (!session) {
+      sessionOverrides.delete(leaseKey);
+      scheduleIdleAlarm(leaseKey, IDLE_TIMEOUT_NONE);
+      return {
+        id: cmd.id,
+        ok: true,
+        data: { finished: true, session: sessionName, mode, handedOffPages: [], closedPages: [] }
+      };
+    }
+    closingLeases.add(leaseKey);
+    try {
+      if (!session.owned) {
+        const handedOffPages2 = [];
+        if (session.preferredTabId !== null) {
+          const pageId = await resolveTargetId(session.preferredTabId).catch(() => void 0);
+          if (pageId) handedOffPages2.push(pageId);
+          if (!isTabSharedWithOtherLease(leaseKey, session.preferredTabId)) {
+            await safeDetach(session.preferredTabId);
+          }
+        }
+        await removeLeaseSession(leaseKey);
+        return {
+          id: cmd.id,
+          ok: true,
+          data: { finished: true, session: sessionName, mode, ownership: "borrowed", handedOffPages: handedOffPages2, closedPages: [] }
+        };
+      }
+      const tabIds = getSessionTabIds(session);
+      const keepTabIds = /* @__PURE__ */ new Set();
+      if (mode === "handoff") {
+        for (const id of tabIds) keepTabIds.add(id);
+      } else if (Array.isArray(cmd.keepPages) && cmd.keepPages.length > 0) {
+        for (const pageTargetId of cmd.keepPages) {
+          const resolvedId = await resolveTabId$1(pageTargetId).catch(() => void 0);
+          if (resolvedId !== void 0 && tabIds.includes(resolvedId)) {
+            keepTabIds.add(resolvedId);
+          }
+        }
+      }
+      const handedOffPages = [];
+      const closedPages = [];
+      if (keepTabIds.size === 0 && mode === "close") {
+        for (const id of tabIds) {
+          const pageId = await resolveTargetId(id).catch(() => void 0);
+          if (pageId) closedPages.push(pageId);
+        }
+        await releaseLeaseUnlocked(leaseKey);
+        return {
+          id: cmd.id,
+          ok: true,
+          data: { finished: true, session: sessionName, mode, ownership: "owned", handedOffPages, closedPages }
+        };
+      }
+      const role = getOwnedWindowRole(leaseKey);
+      for (const id of tabIds) {
+        if (keepTabIds.has(id)) {
+          const pageId = await handoffOwnedTab(leaseKey, session, id);
+          if (pageId) handedOffPages.push(pageId);
+        } else {
+          const pageId = await resolveTargetId(id).catch(() => void 0);
+          if (!isTabSharedWithOtherLease(leaseKey, id)) {
+            closingTabs.add(id);
+            try {
+              const tab = await chrome.tabs.get(id).catch(() => null);
+              await safeDetach(id);
+              if (tab && !tab.pendingUrl && hasOwnedPlacement(tab, session.windowId, role)) {
+                if (tabGroupsAvailable && tab.groupId !== void 0 && tab.groupId !== chrome.tabGroups.TAB_GROUP_ID_NONE && (interactiveGroupLedger.has(tab.groupId) || ownedContainers.interactive.groupId === tab.groupId)) {
+                  await chrome.tabs.ungroup(id).catch(() => {
+                  });
+                }
+                await chrome.tabs.remove(id).catch(() => {
+                });
+                evictTab(id);
+                if (pageId) closedPages.push(pageId);
+              }
+            } finally {
+              closingTabs.delete(id);
+            }
+          }
+        }
+      }
+      await removeLeaseSession(leaseKey);
+      return {
+        id: cmd.id,
+        ok: true,
+        data: { finished: true, session: sessionName, mode, ownership: "owned", handedOffPages, closedPages }
+      };
+    } finally {
+      closingLeases.delete(leaseKey);
+    }
+  });
+}
+async function collectPageMeta(tabId) {
+  const getDialog = getDialogState;
+  const dialogInfo = typeof getDialog === "function" ? getDialog(tabId) : null;
+  const dialog = dialogInfo ? {
+    type: dialogInfo.type,
+    open: true,
+    ...dialogInfo.message ? { message: dialogInfo.message } : {}
+  } : null;
+  try {
+    const tab = await chrome.tabs.get(tabId);
+    return {
+      ...tab.url !== void 0 ? { url: tab.url } : {},
+      ...tab.title !== void 0 ? { title: tab.title } : {},
+      dialog
+    };
+  } catch {
+    return { dialog };
+  }
+}
+async function resolveFrameViewportOffset(tabId, targetFrame, budgetMs) {
+  try {
+    const owner = await sendDebuggerCommand(
+      { tabId },
+      "DOM.getFrameOwner",
+      { frameId: targetFrame.frameId },
+      Math.min(budgetMs ?? 5e3, 5e3)
+    );
+    if (typeof owner?.backendNodeId === "number") {
+      const box = await sendDebuggerCommand(
+        { tabId },
+        "DOM.getBoxModel",
+        { backendNodeId: owner.backendNodeId },
+        Math.min(budgetMs ?? 5e3, 5e3)
+      );
+      const content = box?.model?.content;
+      if (Array.isArray(content) && content.length >= 2 && Number.isFinite(content[0]) && Number.isFinite(content[1])) {
+        return { x: content[0], y: content[1] };
+      }
+    }
+  } catch {
+  }
+  return { x: 0, y: 0 };
+}
+const VALID_INTERACT_OPS = /* @__PURE__ */ new Set([
+  "click",
+  "dblclick",
+  "hover",
+  "resolve",
+  "focus",
+  "fill",
+  "type",
+  "press",
+  "check",
+  "uncheck",
+  "select-option",
+  "wait"
+]);
 async function handleInteract(cmd, leaseKey) {
+  const op = cmd.op ?? "click";
+  if (!VALID_INTERACT_OPS.has(op)) {
+    throw new CommandFailure(
+      "invalid_interaction",
+      "Expected click, dblclick, hover, resolve, focus, fill, type, press, check, uncheck, select-option or wait."
+    );
+  }
   const locator = cmd.locator;
-  if (!locator || !locator.css && !locator.role && !locator.name && !locator.label && !locator.text && !locator.testid) {
+  const hasLocator = hasLocatorCriteria(locator);
+  if (op !== "press" && !hasLocator) {
     return { id: cmd.id, ok: false, error: "interact requires locator.css or a semantic locator field" };
   }
-  const op = cmd.op ?? "click";
-  if (op !== "click" && op !== "dblclick" && op !== "hover" && op !== "resolve") {
-    throw new CommandFailure("invalid_interaction", "Expected click, dblclick, hover or resolve.");
+  const fillValue = typeof cmd.value === "string" ? cmd.value : typeof cmd.text === "string" ? cmd.text : void 0;
+  if ((op === "fill" || op === "type") && fillValue === void 0) {
+    throw new CommandFailure("invalid_interaction", `interact ${op} requires a string value.`);
+  }
+  const pressKeyName = typeof cmd.key === "string" && cmd.key ? cmd.key : typeof cmd.value === "string" && cmd.value ? cmd.value : void 0;
+  if (op === "press" && !pressKeyName) {
+    throw new CommandFailure("invalid_interaction", "interact press requires a non-empty key.");
+  }
+  const waitState = cmd.state ?? "visible";
+  if (op === "wait" && waitState !== "visible" && waitState !== "hidden" && waitState !== "attached" && waitState !== "detached") {
+    throw new CommandFailure("invalid_interaction", `Unsupported wait state: ${String(waitState)}`);
   }
   const tabId = await resolvePageTabId(cmd, leaseKey);
   const lease = automationSessions.get(leaseKey);
+  const aggressive = getSurfaceFromKey(leaseKey) === "browser";
+  let targetFrame;
+  if (cmd.frameIndex != null) {
+    const tree = await getFrameTree(tabId);
+    const frames = enumerateCrossOriginFrames(tree);
+    if (cmd.frameIndex < 0 || cmd.frameIndex >= frames.length) {
+      return {
+        id: cmd.id,
+        ok: false,
+        errorCode: "frame_out_of_range",
+        error: `Frame index ${cmd.frameIndex} out of range (${frames.length} cross-origin frames available)`
+      };
+    }
+    targetFrame = frames[cmd.frameIndex];
+  }
+  const evalInTarget = async (expression, budgetMs) => {
+    if (targetFrame) {
+      return evaluateInFrame(tabId, expression, targetFrame.frameId, aggressive, budgetMs);
+    }
+    return evaluateAsync(tabId, expression, aggressive, budgetMs);
+  };
+  const evalQuickInTarget = async (expression) => {
+    if (targetFrame) {
+      const value = await evaluateInFrame(tabId, expression, targetFrame.frameId, aggressive, commandBudgetMs(cmd));
+      return { value };
+    }
+    const res = await sendDebuggerCommand(
+      { tabId },
+      "Runtime.evaluate",
+      { expression, returnByValue: true, awaitPromise: true },
+      commandBudgetMs(cmd)
+    );
+    if (res.exceptionDetails) {
+      const errMsg = res.exceptionDetails.exception?.description || res.exceptionDetails.text || "Eval error";
+      throw new CommandFailure("evaluation_failed", errMsg);
+    }
+    return { value: res.result?.value };
+  };
+  const interactResult = async (payload) => {
+    const pageMeta = await collectPageMeta(tabId);
+    const res = await pageScopedResult(cmd.id, tabId, { ...payload, pageMeta });
+    return { ...res, pageMeta };
+  };
+  const interrupted = () => new CommandFailure(
+    "command_result_unknown",
+    "The browser did not confirm the complete gesture.",
+    "Inspect the page before retrying."
+  );
+  const rethrowPreservingDialog = (err, gestureStarted) => {
+    if (err instanceof CommandFailure && err.code === "javascript_dialog_open") {
+      throw err;
+    }
+    const getDialog = getDialogState;
+    if (typeof getDialog === "function" && getDialog(tabId) !== null) {
+      throw new CommandFailure(
+        "javascript_dialog_open",
+        `JavaScript dialog is open on tab ${tabId}.`,
+        "Handle the dialog in the browser or use browser dialog accept or dismiss for this session."
+      );
+    }
+    if (err instanceof CommandFailure && err.code === "command_result_unknown") {
+      throw err;
+    }
+    if (gestureStarted) throw interrupted();
+    throw err;
+  };
+  const assertStillSameTarget = async () => {
+    const tab = await chrome.tabs.get(tabId);
+    if (!lease || automationSessions.get(leaseKey) !== lease || tab.pendingUrl) {
+      throw new CommandFailure("target_navigated", "The locator page changed while waiting.");
+    }
+    assertBoundTabIdentity(leaseKey, lease, tab);
+  };
+  const nativeHiddenResult = () => ({
+    id: cmd.id,
+    ok: false,
+    errorCode: "native_input_hidden",
+    error: "Native input requires a visible browser page; input was not dispatched.",
+    errorHint: "Select the target tab and restore/uncover its browser window, then retry."
+  });
+  if (op === "press" && !hasLocator) {
+    await ensureAttached(tabId, aggressive);
+    await assertStillSameTarget();
+    commandBudgetMs(cmd);
+    if (aggressive) {
+      const vis = await evalQuickInTarget('typeof document.visibilityState === "string" ? document.visibilityState : "unknown"');
+      if (vis.value !== "visible") return nativeHiddenResult();
+    }
+    const parsed = parseKeyChord(pressKeyName);
+    const { keyDown, keyUp } = cdpKeyPressEvents(parsed.key, keyModifierFlags(parsed.modifiers));
+    let keySent = false;
+    try {
+      const down = sendDebuggerCommand({ tabId }, "Input.dispatchKeyEvent", keyDown, commandBudgetMs(cmd));
+      keySent = true;
+      await down;
+      await sendDebuggerCommand({ tabId }, "Input.dispatchKeyEvent", keyUp, commandBudgetMs(cmd));
+    } catch (err) {
+      rethrowPreservingDialog(err, keySent);
+    }
+    return interactResult({ pressed: true, key: pressKeyName });
+  }
   const cdpBudgetMs = commandBudgetMs(cmd);
   const requestedTimeoutMs = typeof cmd.timeoutMs === "number" && cmd.timeoutMs > 0 ? cmd.timeoutMs : 8e3;
   const timeoutMs = cdpBudgetMs !== void 0 ? Math.min(requestedTimeoutMs, cdpBudgetMs) : requestedTimeoutMs;
-  const waitExpr = locatorWaitExpression(locator, timeoutMs, op === "click" || op === "dblclick");
-  const aggressive = getSurfaceFromKey(leaseKey) === "browser";
+  const isPointerClick = op === "click" || op === "dblclick" || op === "check" || op === "uncheck";
+  const needsEnabled = isPointerClick || op === "fill" || op === "type" || op === "select-option";
+  const waitExpr = op === "click" || op === "dblclick" || op === "hover" || op === "resolve" ? locatorWaitExpression(locator, timeoutMs, op === "click" || op === "dblclick") : locatorWaitExpression(locator, timeoutMs, {
+    forClick: op === "wait" ? false : needsEnabled,
+    state: op === "wait" ? waitState : "visible",
+    checkStability: isPointerClick,
+    hitTest: isPointerClick
+  });
   const waitBudget = Math.min(cdpBudgetMs ?? Infinity, timeoutMs + 2e3);
-  const waited = await evaluateAsync(tabId, waitExpr, aggressive, waitBudget);
+  const waited = await evalInTarget(waitExpr, waitBudget);
   if (waited?.error) {
     return {
       id: cmd.id,
@@ -3089,30 +5249,210 @@ async function handleInteract(cmd, leaseKey) {
       ...waited.error.hint ? { errorHint: waited.error.hint } : {}
     };
   }
+  if (op === "wait") {
+    return interactResult({
+      waited: true,
+      state: waitState,
+      matches_n: waited?.matches_n ?? (waitState === "detached" ? 0 : 1),
+      match_level: waited?.match_level ?? "exact",
+      ...waited?.rect ? { rect: waited.rect } : {},
+      ...waited?.tag ? { tag: waited.tag } : {}
+    });
+  }
   const rect = waited?.rect;
-  if (waited?.matches_n !== 1 || waited.match_level !== "exact" || !rect || !Number.isFinite(rect.x) || !Number.isFinite(rect.y) || !(rect.w > 0) || !(rect.h > 0)) {
+  if (waited?.matches_n !== 1 || !waited.match_level || !rect || !Number.isFinite(rect.x) || !Number.isFinite(rect.y) || !(rect.w > 0) || !(rect.h > 0)) {
     return { id: cmd.id, ok: false, error: "Locator resolved without a clickable rect", errorCode: "locator_timeout" };
   }
   if (op === "resolve") {
-    return pageScopedResult(cmd.id, tabId, {
+    return interactResult({
       matches_n: 1,
       match_level: waited.match_level,
       rect,
       tag: waited.tag
     });
   }
-  const tab = await chrome.tabs.get(tabId);
-  if (!lease || automationSessions.get(leaseKey) !== lease || tab.pendingUrl) {
-    throw new CommandFailure("target_navigated", "The locator page changed while waiting.");
+  await assertStillSameTarget();
+  commandBudgetMs(cmd);
+  if (op === "focus") {
+    const focused = await evalQuickInTarget(locatorFocusExpression());
+    const focusOutcome = focused.value;
+    if (!focusOutcome || focusOutcome.ok !== true) {
+      return {
+        id: cmd.id,
+        ok: false,
+        errorCode: "not_focusable",
+        error: "Target element is detached or does not support focus."
+      };
+    }
+    return interactResult({
+      focused: true,
+      active: focusOutcome.active === true,
+      matches_n: 1,
+      match_level: waited.match_level,
+      rect,
+      ...waited.tag ? { tag: waited.tag } : {}
+    });
   }
-  assertBoundTabIdentity(leaseKey, lease, tab);
+  if (op === "select-option") {
+    const requestedValues = Array.isArray(cmd.values) ? cmd.values : typeof cmd.value === "string" ? [cmd.value] : typeof cmd.text === "string" ? [cmd.text] : [];
+    const res = await evalQuickInTarget(locatorSelectOptionExpression(requestedValues));
+    const outcome = res.value;
+    if (!outcome?.ok) {
+      return {
+        id: cmd.id,
+        ok: false,
+        errorCode: outcome?.code ?? "not_selectable",
+        error: outcome?.message ?? "Failed to select option",
+        ...outcome?.hint ? { errorHint: outcome.hint } : {}
+      };
+    }
+    return interactResult({
+      selected: outcome.values ?? [],
+      values: outcome.values ?? [],
+      labels: outcome.labels ?? [],
+      value: outcome.values?.[0] ?? "",
+      label: outcome.labels?.[0] ?? "",
+      matches_n: 1,
+      match_level: waited.match_level
+    });
+  }
+  if (op === "fill") {
+    const text = fillValue;
+    const prepRes = await evalQuickInTarget(locatorPrepareFillExpression(text));
+    const prep = prepRes.value;
+    if (!prep?.ok) {
+      return {
+        id: cmd.id,
+        ok: false,
+        errorCode: "not_editable",
+        error: `Target <${prep?.tag || waited.tag || "element"}> is not a fillable input, textarea, or contenteditable element.`,
+        errorHint: 'Use browser state to pick an editable target, or use interact op="press" for keyboard shortcuts.'
+      };
+    }
+    if (!prep.filledInPage) {
+      let inputStarted = false;
+      try {
+        if (prep.mode === "contenteditable" && prep.hadContent) {
+          if (waited.visibilityState === "visible") {
+            const { keyDown, keyUp } = cdpKeyPressEvents("Backspace", 0);
+            const del = sendDebuggerCommand({ tabId }, "Input.dispatchKeyEvent", keyDown, commandBudgetMs(cmd));
+            inputStarted = true;
+            await del;
+            await sendDebuggerCommand({ tabId }, "Input.dispatchKeyEvent", keyUp, commandBudgetMs(cmd));
+          } else {
+            await evalQuickInTarget(locatorDomFillFallbackExpression(""));
+          }
+        }
+        if (text !== "") {
+          const ins = sendDebuggerCommand({ tabId }, "Input.insertText", { text }, commandBudgetMs(cmd));
+          inputStarted = true;
+          await ins;
+        }
+      } catch (err) {
+        rethrowPreservingDialog(err, inputStarted);
+      }
+    }
+    let verifyRes = await evalQuickInTarget(locatorVerifyFillExpression(text));
+    let verified = verifyRes.value;
+    if (!prep.filledInPage && verified?.ok === false && (text !== "" && verified.actual === "" || text === "")) {
+      await evalQuickInTarget(locatorDomFillFallbackExpression(text));
+      verifyRes = await evalQuickInTarget(locatorVerifyFillExpression(text));
+      verified = verifyRes.value;
+    }
+    const actual = typeof verified?.actual === "string" ? verified.actual : "";
+    const mode = verified?.mode ?? prep.mode;
+    return interactResult({
+      filled: true,
+      verified: verified?.ok === true,
+      expected: text,
+      actual,
+      length: actual.length,
+      ...mode ? { mode } : {},
+      matches_n: 1,
+      match_level: waited.match_level
+    });
+  }
+  if (op === "type") {
+    const text = fillValue;
+    if (aggressive && waited.visibilityState !== "visible") {
+      return nativeHiddenResult();
+    }
+    await evalQuickInTarget(locatorFocusExpression());
+    const delayMs = typeof cmd.delayMs === "number" && cmd.delayMs > 0 ? Math.min(cmd.delayMs, 5e3) : 0;
+    let started = false;
+    try {
+      if (waited.visibilityState !== "visible" && !aggressive) {
+        await evalQuickInTarget(locatorDomFillFallbackExpression(text));
+      } else if (delayMs > 0) {
+        for (const ch of [...text]) {
+          commandBudgetMs(cmd);
+          const { keyDown, keyUp } = cdpKeyPressEvents(ch, 0);
+          if (keyDown.type === "keyDown") {
+            const p = sendDebuggerCommand({ tabId }, "Input.dispatchKeyEvent", keyDown, commandBudgetMs(cmd));
+            started = true;
+            await p;
+            await sendDebuggerCommand({ tabId }, "Input.dispatchKeyEvent", keyUp, commandBudgetMs(cmd));
+          } else {
+            const p = sendDebuggerCommand({ tabId }, "Input.insertText", { text: ch }, commandBudgetMs(cmd));
+            started = true;
+            await p;
+          }
+          if (delayMs > 0) await new Promise((resolve) => setTimeout(resolve, delayMs));
+        }
+      } else if (text !== "") {
+        const p = sendDebuggerCommand({ tabId }, "Input.insertText", { text }, commandBudgetMs(cmd));
+        started = true;
+        await p;
+      }
+    } catch (err) {
+      rethrowPreservingDialog(err, started);
+    }
+    return interactResult({
+      typed: true,
+      length: text.length,
+      matches_n: 1,
+      match_level: waited.match_level
+    });
+  }
+  if (op === "press") {
+    if (aggressive && waited.visibilityState !== "visible") {
+      return nativeHiddenResult();
+    }
+    await evalQuickInTarget(locatorFocusExpression());
+    const parsed = parseKeyChord(pressKeyName);
+    const { keyDown, keyUp } = cdpKeyPressEvents(parsed.key, keyModifierFlags(parsed.modifiers));
+    let keySent = false;
+    try {
+      const down = sendDebuggerCommand({ tabId }, "Input.dispatchKeyEvent", keyDown, commandBudgetMs(cmd));
+      keySent = true;
+      await down;
+      await sendDebuggerCommand({ tabId }, "Input.dispatchKeyEvent", keyUp, commandBudgetMs(cmd));
+    } catch (err) {
+      rethrowPreservingDialog(err, keySent);
+    }
+    return interactResult({
+      pressed: true,
+      key: pressKeyName,
+      matches_n: 1,
+      match_level: waited.match_level
+    });
+  }
   const target = { tabId };
-  const interrupted = () => new CommandFailure(
-    "command_result_unknown",
-    "The browser did not confirm the complete gesture.",
-    "Inspect the page before retrying."
-  );
+  const frameOffset = targetFrame ? await resolveFrameViewportOffset(tabId, targetFrame, commandBudgetMs(cmd)) : { x: 0, y: 0 };
+  const dispatchX = rect.x + frameOffset.x;
+  const dispatchY = rect.y + frameOffset.y;
   const checkPoint = async (click) => {
+    if (targetFrame) {
+      const value = await evaluateInFrame(
+        tabId,
+        locatorConfirmExpression(rect.x, rect.y, click),
+        targetFrame.frameId,
+        aggressive,
+        commandBudgetMs(cmd)
+      );
+      if (click && typeof value !== "boolean") throw interrupted();
+      return value === true;
+    }
     const result = await sendDebuggerCommand(
       target,
       "Runtime.evaluate",
@@ -3125,59 +5465,118 @@ async function handleInteract(cmd, leaseKey) {
     if (click && (result.exceptionDetails || typeof result.result?.value !== "boolean")) throw interrupted();
     return result.result?.value === true;
   };
-  commandBudgetMs(cmd);
-  if (waited.visibilityState !== "visible") {
-    if (!aggressive && op === "click" && await checkPoint(true)) {
-      return pageScopedResult(cmd.id, tabId, {
-        clicked: true,
+  const executePointerClick = async (clicks2) => {
+    commandBudgetMs(cmd);
+    if (waited.visibilityState !== "visible") {
+      if (!aggressive && clicks2 === 1 && await checkPoint(true)) {
+        return "js";
+      }
+      return null;
+    }
+    if (cmd.windowMode === "foreground" && !targetFrame) {
+      await sendDebuggerCommand(
+        target,
+        "Runtime.evaluate",
+        { expression: cursorOverlayExpression(dispatchX, dispatchY) },
+        Math.min(commandBudgetMs(cmd) ?? Infinity, 2e3)
+      );
+    }
+    const mouse = (type, clickCount) => sendDebuggerCommand(target, "Input.dispatchMouseEvent", {
+      type,
+      x: dispatchX,
+      y: dispatchY,
+      ...clickCount && { button: "left", clickCount }
+    }, commandBudgetMs(cmd));
+    await mouse("mouseMoved");
+    let pressed = false;
+    try {
+      for (let n = 1; n <= clicks2; n++) {
+        if (!await checkPoint(false)) throw new CommandFailure("target_navigated", "The click target changed after hover.");
+        const press = mouse("mousePressed", n);
+        pressed = true;
+        await press;
+        await mouse("mouseReleased", n);
+      }
+    } catch (err) {
+      rethrowPreservingDialog(err, pressed);
+    }
+    return "cdp";
+  };
+  if (op === "check" || op === "uncheck") {
+    const desired = op === "check";
+    const beforeRes = await evalQuickInTarget(locatorReadCheckableExpression());
+    const before = beforeRes.value;
+    if (!before?.ok) {
+      return {
+        id: cmd.id,
+        ok: false,
+        errorCode: "not_checkable",
+        error: "Target is not a checkbox, radio, switch, or aria-checked control.",
+        errorHint: "Pick an input[type=checkbox], input[type=radio], or role=checkbox/switch target."
+      };
+    }
+    if (before.disabled) {
+      return {
+        id: cmd.id,
+        ok: false,
+        errorCode: "not_checkable",
+        error: `Target is disabled and cannot be ${desired ? "checked" : "unchecked"}.`
+      };
+    }
+    if ((before.kind === "radio" || before.kind === "menuitemradio") && !desired) {
+      return {
+        id: cmd.id,
+        ok: false,
+        errorCode: "not_checkable",
+        error: "Radio buttons cannot be unchecked directly.",
+        errorHint: "Check another radio option in the same group instead."
+      };
+    }
+    if (before.checked === desired) {
+      return interactResult({
+        checked: desired,
+        changed: false,
+        ...before.kind ? { kind: before.kind } : {},
         matches_n: 1,
-        match_level: waited.match_level,
-        click_method: "js",
-        rect
+        match_level: waited.match_level
       });
     }
-    return {
-      id: cmd.id,
-      ok: false,
-      errorCode: "native_input_hidden",
-      error: "Native input requires a visible browser page; input was not dispatched.",
-      errorHint: "Select the target tab and restore/uncover its browser window, then retry."
-    };
-  }
-  if (cmd.windowMode === "foreground") {
-    await sendDebuggerCommand(
-      target,
-      "Runtime.evaluate",
-      { expression: cursorOverlayExpression(rect.x, rect.y) },
-      Math.min(commandBudgetMs(cmd) ?? Infinity, 2e3)
-    );
-  }
-  const mouse = (type, clickCount) => sendDebuggerCommand(target, "Input.dispatchMouseEvent", {
-    type,
-    x: rect.x,
-    y: rect.y,
-    ...clickCount && { button: "left", clickCount }
-  }, commandBudgetMs(cmd));
-  await mouse("mouseMoved");
-  const clicks = op === "hover" ? 0 : op === "dblclick" ? 2 : 1;
-  let pressed = false;
-  try {
-    for (let n = 1; n <= clicks; n++) {
-      if (!await checkPoint(false)) throw new CommandFailure("target_navigated", "The click target changed after hover.");
-      const press = mouse("mousePressed", n);
-      pressed = true;
-      await press;
-      await mouse("mouseReleased", n);
+    const clickMethod2 = await executePointerClick(1);
+    if (!clickMethod2) return nativeHiddenResult();
+    let after = null;
+    try {
+      const afterRes = await evalQuickInTarget(locatorReadCheckableExpression());
+      after = afterRes.value ?? null;
+    } catch (err) {
+      rethrowPreservingDialog(err, true);
     }
-  } catch (err) {
-    if (pressed) throw interrupted();
-    throw err;
+    if (!after?.ok || after.checked !== desired) {
+      return {
+        id: cmd.id,
+        ok: false,
+        errorCode: "not_checkable",
+        error: `Target did not become ${desired ? "checked" : "unchecked"} after click.`,
+        errorHint: "The control may be prevented by app logic or require clicking its visible label."
+      };
+    }
+    return interactResult({
+      checked: desired,
+      changed: true,
+      click_method: clickMethod2,
+      ...after.kind ? { kind: after.kind } : {},
+      matches_n: 1,
+      match_level: waited.match_level,
+      rect
+    });
   }
-  return pageScopedResult(cmd.id, tabId, {
+  const clicks = op === "hover" ? 0 : op === "dblclick" ? 2 : 1;
+  const clickMethod = await executePointerClick(clicks);
+  if (!clickMethod) return nativeHiddenResult();
+  return interactResult({
     ...op === "hover" ? { hovered: true } : { clicked: true },
     matches_n: 1,
     match_level: waited.match_level,
-    click_method: "cdp",
+    click_method: clickMethod,
     rect
   });
 }

@@ -1,5 +1,6 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { parse, type AnyNode } from 'acorn';
 
 export type ConventionRuleId =
   | 'silent-column-drop'
@@ -8,7 +9,9 @@ export type ConventionRuleId =
   | 'silent-clamp'
   | 'silent-empty-fallback'
   | 'silent-sentinel'
-  | 'write-without-delete-pair';
+  | 'write-without-delete-pair'
+  | 'adhoc-poll-loop'
+  | 'single-locale-selector';
 
 type ManifestArg = {
   name?: string;
@@ -70,6 +73,8 @@ const RULES: ConventionRuleId[] = [
   'silent-empty-fallback',
   'silent-sentinel',
   'write-without-delete-pair',
+  'adhoc-poll-loop',
+  'single-locale-selector',
 ];
 
 const COLUMN_DROP_IGNORED_KEYS = new Set([
@@ -131,6 +136,7 @@ export function runConventionAudit(opts: ConventionAuditOptions): ConventionAudi
   const filtered = manifest.filter((entry) => matchesTarget(entry, opts));
   const violations: ConventionViolation[] = [];
   const sourceCache = new Map<string, string | null>();
+  const automationCache = new Map<string, RawConventionFinding[]>();
   const scannedFiles = new Set<string>();
 
   for (const entry of filtered) {
@@ -164,6 +170,7 @@ export function runConventionAudit(opts: ConventionAuditOptions): ConventionAudi
 
     violations.push(...auditColumnDrop(command, entry, source, sourcePath, opts.projectRoot));
     violations.push(...auditTypedErrorPatterns(command, source, sourcePath, opts.projectRoot));
+    violations.push(...auditAutomationPatterns(command, source, sourcePath, opts.projectRoot, automationCache));
   }
 
   violations.push(...auditWriteDeletePair(filtered));
@@ -611,4 +618,897 @@ function dedupeViolations(violations: ConventionViolation[]): ConventionViolatio
     seen.add(key);
     return true;
   });
+}
+
+type RawConventionFinding = Omit<ConventionViolation, 'site' | 'name' | 'command'>;
+
+type LocalizedConstraint = {
+  attr: 'aria-label' | 'placeholder' | 'title';
+  value: string;
+  normalizedValue: string;
+  multiLocaleRegex: boolean;
+  rawSelector: string;
+  line: number;
+};
+
+type SelectorBranch = {
+  kind: 'structural' | 'localized';
+  constraints: LocalizedConstraint[];
+};
+
+const EVALUATE_METHODS = new Set(['evaluate', 'evaluateOnce', 'evaluateWithArgs', 'evaluateInFrame']);
+const SELECTOR_CALL_METHODS = new Set([
+  'locator',
+  'click',
+  'dblclick',
+  'dblClick',
+  'fill',
+  'fillText',
+  'type',
+  'typeText',
+  'press',
+  'hover',
+  'focus',
+  'check',
+  'uncheck',
+  'waitForSelector',
+  'querySelector',
+  'querySelectorAll',
+  'closest',
+  'matches',
+]);
+const STRUCTURAL_CALL_METHODS = new Set(['getByTestId', 'getElementById', 'getElementsByClassName']);
+const METADATA_SKIP_KEYS = new Set(['description', 'help', 'example']);
+const HTML_TAG_SELECTOR_RE = /^(?:a|button|input|textarea|select|option|form|div|span|img|svg|nav|main|header|footer|section|article|aside|dialog|label|ul|ol|li|table|tr|td|th|h[1-6])$/i;
+const NON_LATIN_SCRIPT_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Cyrillic}\p{Script=Arabic}\p{Script=Thai}\p{Script=Devanagari}]/u;
+const EMBEDDED_JS_HINT_RE = /(?:=>|\bfunction\b|\bdocument\.(?:querySelector|getElement)|\bquerySelector(?:All)?\s*\()/;
+
+function auditAutomationPatterns(
+  command: Pick<ConventionViolation, 'site' | 'name' | 'command'>,
+  source: string,
+  sourcePath: string,
+  projectRoot: string,
+  cache: Map<string, RawConventionFinding[]>,
+): ConventionViolation[] {
+  let findings = cache.get(sourcePath);
+  if (!findings) {
+    const relative = relativeFile(projectRoot, sourcePath);
+    findings = scanSourceAutomationPatterns(source, relative);
+    cache.set(sourcePath, findings);
+  }
+  return dedupeViolations(findings.map((finding) => ({ ...finding, ...command })));
+}
+
+function scanSourceAutomationPatterns(source: string, relative: string): RawConventionFinding[] {
+  const findings: RawConventionFinding[] = [];
+  const lines = source.split(/\r?\n/);
+  const ast = parseJsModule(source);
+  if (!ast) return findings;
+
+  scanAdhocPollLoops(ast, lines, relative, findings);
+  scanSingleLocaleSelectors(ast, 0, relative, findings);
+  return findings;
+}
+
+function parseJsModule(source: string): AnyNode | null {
+  try {
+    return parse(source, {
+      ecmaVersion: 'latest',
+      sourceType: 'module',
+      locations: true,
+      allowReturnOutsideFunction: true,
+      allowAwaitOutsideFunction: true,
+    });
+  } catch {
+    return null;
+  }
+}
+
+function unwrapChain(node: AnyNode): AnyNode {
+  return node.type === 'ChainExpression' ? node.expression : node;
+}
+
+function isPageObjectNode(node: AnyNode): boolean {
+  const target = unwrapChain(node);
+  if (target.type === 'Identifier' && target.name === 'page') return true;
+  if (
+    target.type === 'MemberExpression'
+    && !target.computed
+    && target.object.type === 'Identifier'
+    && target.object.name === 'ctx'
+    && target.property.type === 'Identifier'
+    && target.property.name === 'page'
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function getMemberMethodName(callee: AnyNode): { object: AnyNode; method: string } | null {
+  const target = unwrapChain(callee);
+  if (target.type !== 'MemberExpression') return null;
+  if (!target.computed && target.property.type === 'Identifier') {
+    return { object: target.object, method: target.property.name };
+  }
+  if (target.computed && target.property.type === 'Literal' && typeof target.property.value === 'string') {
+    return { object: target.object, method: target.property.value };
+  }
+  return null;
+}
+
+function isConditionWaitCall(args: AnyNode[]): boolean {
+  const first = args[0];
+  if (!first || first.type !== 'ObjectExpression') return false;
+  let hasCondition = false;
+  let hasTime = false;
+  for (const prop of first.properties) {
+    if (prop.type !== 'Property') continue;
+    const key = prop.key.type === 'Identifier'
+      ? prop.key.name
+      : (prop.key.type === 'Literal' ? String(prop.key.value) : '');
+    if (key === 'selector' || key === 'text') hasCondition = true;
+    if (key === 'time') hasTime = true;
+  }
+  return hasCondition && !hasTime;
+}
+
+function forEachAstChild(node: AnyNode, visitor: (child: AnyNode) => void): void {
+  const record = node as unknown as Record<string, unknown>;
+  for (const key of Object.keys(record)) {
+    if (key === 'type' || key === 'start' || key === 'end' || key === 'loc' || key === 'range') continue;
+    const val = record[key];
+    if (Array.isArray(val)) {
+      for (const item of val) {
+        if (item && typeof item === 'object' && 'type' in item) {
+          visitor(item as AnyNode);
+        }
+      }
+    } else if (val && typeof val === 'object' && 'type' in val) {
+      visitor(val as AnyNode);
+    }
+  }
+}
+
+function isFunctionBoundary(node: AnyNode): boolean {
+  return (
+    node.type === 'FunctionDeclaration'
+    || node.type === 'FunctionExpression'
+    || node.type === 'ArrowFunctionExpression'
+  );
+}
+
+function isLoopStatement(node: AnyNode): boolean {
+  return (
+    node.type === 'ForStatement'
+    || node.type === 'WhileStatement'
+    || node.type === 'DoWhileStatement'
+  );
+}
+
+function scanAdhocPollLoops(
+  node: AnyNode,
+  lines: string[],
+  relative: string,
+  findings: RawConventionFinding[],
+): boolean {
+  let innerLoopFlaggedInScope = false;
+
+  forEachAstChild(node, (child) => {
+    if (isFunctionBoundary(child)) {
+      scanAdhocPollLoops(child, lines, relative, findings);
+    } else if (scanAdhocPollLoops(child, lines, relative, findings)) {
+      innerLoopFlaggedInScope = true;
+    }
+  });
+
+  if (!isLoopStatement(node) || innerLoopFlaggedInScope) {
+    return innerLoopFlaggedInScope;
+  }
+
+  const body = (node as { body: AnyNode }).body;
+  let evaluateCalls = 0;
+  let waitCall: 'page.wait' | 'page.sleep' | null = null;
+
+  const inspectBody = (current: AnyNode) => {
+    if (isFunctionBoundary(current)) return;
+    if (current.type === 'CallExpression') {
+      const member = getMemberMethodName(current.callee);
+      if (member && isPageObjectNode(member.object)) {
+        if (EVALUATE_METHODS.has(member.method)) {
+          evaluateCalls++;
+        } else if (member.method === 'sleep') {
+          waitCall = 'page.sleep';
+        } else if (member.method === 'wait' && !isConditionWaitCall(current.arguments as AnyNode[])) {
+          waitCall ??= 'page.wait';
+        }
+      }
+    }
+    forEachAstChild(current, inspectBody);
+  };
+  inspectBody(body);
+
+  if (evaluateCalls > 0 && waitCall !== null) {
+    const line = node.loc?.start.line ?? 1;
+    findings.push({
+      rule: 'adhoc-poll-loop',
+      file: relative,
+      line,
+      message: 'ad-hoc page.evaluate + page.wait/page.sleep polling loop; prefer page.locator(...).click() or page.waitForSelector(...)',
+      details: {
+        wait_call: waitCall,
+        evaluate_calls: evaluateCalls,
+        text: (lines[line - 1] ?? '').trim(),
+      },
+    });
+    return true;
+  }
+
+  return false;
+}
+
+function scanSingleLocaleSelectors(
+  root: AnyNode,
+  lineOffset: number,
+  relative: string,
+  findings: RawConventionFinding[],
+): void {
+  const consumed = new WeakSet<AnyNode>();
+
+  const markSubtreeConsumed = (node: AnyNode) => {
+    consumed.add(node);
+    forEachAstChild(node, markSubtreeConsumed);
+  };
+
+  const nodeLine = (node: AnyNode): number => (node.loc?.start.line ?? 1) + lineOffset;
+
+  const recordViolationFromBranches = (branches: SelectorBranch[]) => {
+    const violation = evaluateSelectorBranches(branches, relative);
+    if (violation) findings.push(violation);
+  };
+
+  const tryScanEmbeddedJs = (node: AnyNode, forceJs: boolean): boolean => {
+    let innerSource: string | null = null;
+    const baseOffset = nodeLine(node) - 1;
+    if (node.type === 'Literal' && typeof node.value === 'string') {
+      if (!forceJs && !EMBEDDED_JS_HINT_RE.test(node.value)) return false;
+      innerSource = node.value;
+    } else if (node.type === 'TemplateLiteral') {
+      const reconstructed = reconstructTemplateJs(node);
+      if (!forceJs && !EMBEDDED_JS_HINT_RE.test(reconstructed)) return false;
+      innerSource = reconstructed;
+    }
+    if (!innerSource) return false;
+    const innerAst = parseJsModule(innerSource);
+    if (!innerAst) {
+      if (forceJs || EMBEDDED_JS_HINT_RE.test(innerSource)) {
+        scanFallbackCommentStrippedJs(innerSource, baseOffset, relative, findings);
+        markSubtreeConsumed(node);
+        return true;
+      }
+      return false;
+    }
+    markSubtreeConsumed(node);
+    scanSingleLocaleSelectors(innerAst, baseOffset, relative, findings);
+    return true;
+  };
+
+  const extractBranchesFromExpr = (
+    expr: AnyNode,
+    opts?: { allowPlaywrightPrefix?: boolean; requireSelectorLookForStructural?: boolean },
+  ): { branches: SelectorBranch[]; nodesToConsume: AnyNode[] } => {
+    const target = unwrapChain(expr);
+    if (target.type === 'Literal' && typeof target.value === 'string') {
+      if (EMBEDDED_JS_HINT_RE.test(target.value)) return { branches: [], nodesToConsume: [] };
+      return {
+        branches: analyzeSelectorString(target.value, nodeLine(target), opts),
+        nodesToConsume: [expr, target],
+      };
+    }
+    if (target.type === 'TemplateLiteral' && target.expressions.length === 0) {
+      const text = target.quasis[0]?.value.cooked ?? target.quasis[0]?.value.raw ?? '';
+      if (EMBEDDED_JS_HINT_RE.test(text)) return { branches: [], nodesToConsume: [] };
+      return {
+        branches: analyzeSelectorString(text, nodeLine(target), opts),
+        nodesToConsume: [expr, target],
+      };
+    }
+    if (target.type === 'CallExpression') {
+      const member = getMemberMethodName(target.callee);
+      if (!member) return { branches: [], nodesToConsume: [] };
+      if (
+        member.method === 'getByLabel'
+        || member.method === 'getByPlaceholder'
+        || member.method === 'getByTitle'
+      ) {
+        const branches = analyzeSemanticByAttrCall(member.method, target.arguments as AnyNode[], nodeLine(target));
+        return { branches, nodesToConsume: [expr, target] };
+      }
+      if (member.method === 'locatorClick') {
+        const branches = analyzeLocatorClickCall(target.arguments as AnyNode[], nodeLine(target));
+        return { branches, nodesToConsume: [expr, target] };
+      }
+      if (STRUCTURAL_CALL_METHODS.has(member.method)) {
+        return {
+          branches: [{ kind: 'structural', constraints: [] }],
+          nodesToConsume: [expr, target],
+        };
+      }
+      if (member.method === 'getByRole' && isLocaleSafeGetByRole(target.arguments as AnyNode[])) {
+        return {
+          branches: [{ kind: 'structural', constraints: [] }],
+          nodesToConsume: [expr, target],
+        };
+      }
+      if (SELECTOR_CALL_METHODS.has(member.method) && target.arguments[0]) {
+        const inner = extractBranchesFromExpr(target.arguments[0] as AnyNode, {
+          allowPlaywrightPrefix: true,
+          requireSelectorLookForStructural: true,
+        });
+        if (inner.branches.length > 0) {
+          return {
+            branches: inner.branches,
+            nodesToConsume: [expr, target, ...inner.nodesToConsume],
+          };
+        }
+      }
+      // Chained action on a locator, e.g. page.locator('...').click() or page.getByLabel('...').first()
+      if (target.arguments.length === 0 || member.method === 'nth' || member.method === 'first' || member.method === 'last') {
+        const inner = extractBranchesFromExpr(member.object, opts);
+        if (inner.branches.length > 0) {
+          return {
+            branches: inner.branches,
+            nodesToConsume: [expr, target, ...inner.nodesToConsume],
+          };
+        }
+      }
+    }
+    return { branches: [], nodesToConsume: [] };
+  };
+
+  const flattenDisjunctiveOperands = (expr: AnyNode): AnyNode[] => {
+    const target = unwrapChain(expr);
+    if (target.type === 'LogicalExpression' && (target.operator === '||' || target.operator === '??')) {
+      return [...flattenDisjunctiveOperands(target.left), ...flattenDisjunctiveOperands(target.right)];
+    }
+    if (target.type === 'ConditionalExpression') {
+      return [...flattenDisjunctiveOperands(target.consequent), ...flattenDisjunctiveOperands(target.alternate)];
+    }
+    if (target.type === 'CallExpression') {
+      const member = getMemberMethodName(target.callee);
+      if (member && member.method === 'or' && target.arguments.length === 1) {
+        return [
+          ...flattenDisjunctiveOperands(member.object),
+          ...flattenDisjunctiveOperands(target.arguments[0] as AnyNode),
+        ];
+      }
+      // Unwrap terminal action on `.or(...)`, e.g. `locA.or(locB).click()`
+      if (member && (target.arguments.length === 0 || member.method === 'first' || member.method === 'nth')) {
+        const innerOps = flattenDisjunctiveOperands(member.object);
+        if (innerOps.length > 1) return innerOps;
+      }
+    }
+    return [expr];
+  };
+
+  const groupSequentialBlockFallbacks = (statements: AnyNode[]) => {
+    const byVar = new Map<string, { branches: SelectorBranch[]; nodes: AnyNode[] }>();
+
+    const recordVarAssign = (varName: string, rhs: AnyNode) => {
+      const extracted = extractBranchesFromExpr(rhs, {
+        allowPlaywrightPrefix: true,
+        requireSelectorLookForStructural: true,
+      });
+      if (extracted.branches.length === 0) return;
+      const entry = byVar.get(varName) ?? { branches: [], nodes: [] };
+      entry.branches.push(...extracted.branches);
+      entry.nodes.push(...extracted.nodesToConsume);
+      byVar.set(varName, entry);
+    };
+
+    for (const stmt of statements) {
+      if (stmt.type === 'VariableDeclaration') {
+        for (const decl of stmt.declarations) {
+          if (decl.id.type === 'Identifier' && decl.init) {
+            recordVarAssign(decl.id.name, decl.init);
+          }
+        }
+      } else if (stmt.type === 'ExpressionStatement' && stmt.expression.type === 'AssignmentExpression') {
+        const assign = stmt.expression;
+        if (
+          assign.left.type === 'Identifier'
+          && (assign.operator === '=' || assign.operator === '||=' || assign.operator === '??=')
+        ) {
+          recordVarAssign(assign.left.name, assign.right);
+        }
+      } else if (stmt.type === 'IfStatement' && !stmt.alternate) {
+        const test = stmt.test;
+        const negatedVar = test.type === 'UnaryExpression' && test.operator === '!' && test.argument.type === 'Identifier'
+          ? test.argument.name
+          : null;
+        if (negatedVar && byVar.has(negatedVar)) {
+          const singleStmt = stmt.consequent.type === 'BlockStatement' && stmt.consequent.body.length === 1
+            ? stmt.consequent.body[0]
+            : stmt.consequent;
+          if (
+            singleStmt.type === 'ExpressionStatement'
+            && singleStmt.expression.type === 'AssignmentExpression'
+            && singleStmt.expression.left.type === 'Identifier'
+            && singleStmt.expression.left.name === negatedVar
+          ) {
+            recordVarAssign(negatedVar, singleStmt.expression.right);
+          }
+        }
+      }
+    }
+
+    for (const entry of byVar.values()) {
+      if (entry.nodes.length >= 2 && entry.branches.some((b) => b.kind === 'localized')) {
+        for (const n of entry.nodes) markSubtreeConsumed(n);
+        recordViolationFromBranches(entry.branches);
+      }
+    }
+  };
+
+  const walk = (node: AnyNode) => {
+    if (consumed.has(node)) return;
+
+    if (node.type === 'ThrowStatement') {
+      markSubtreeConsumed(node);
+      return;
+    }
+
+    if (node.type === 'Property') {
+      const key = node.key.type === 'Identifier'
+        ? node.key.name
+        : (node.key.type === 'Literal' ? String(node.key.value) : '');
+      if (METADATA_SKIP_KEYS.has(key)) {
+        markSubtreeConsumed(node.value);
+        return;
+      }
+      if ((key === 'selector' || key === 'css') && !consumed.has(node.value)) {
+        const extracted = extractBranchesFromExpr(node.value, {
+          allowPlaywrightPrefix: true,
+          requireSelectorLookForStructural: true,
+        });
+        if (extracted.branches.some((b) => b.kind === 'localized')) {
+          markSubtreeConsumed(node.value);
+          recordViolationFromBranches(extracted.branches);
+          return;
+        }
+      }
+    }
+
+    if (node.type === 'Program' || node.type === 'BlockStatement') {
+      groupSequentialBlockFallbacks(node.body as AnyNode[]);
+    }
+
+    const disjuncts = flattenDisjunctiveOperands(node);
+    if (disjuncts.length >= 2) {
+      const collected: SelectorBranch[] = [];
+      const toConsume: AnyNode[] = [];
+      for (const op of disjuncts) {
+        const extracted = extractBranchesFromExpr(op, {
+          allowPlaywrightPrefix: true,
+          requireSelectorLookForStructural: true,
+        });
+        collected.push(...extracted.branches);
+        toConsume.push(...extracted.nodesToConsume);
+      }
+      if (collected.some((b) => b.kind === 'localized')) {
+        for (const n of toConsume) markSubtreeConsumed(n);
+        recordViolationFromBranches(collected);
+      }
+    }
+
+    if (node.type === 'ArrayExpression') {
+      const collected: SelectorBranch[] = [];
+      const toConsume: AnyNode[] = [];
+      for (const el of node.elements) {
+        if (!el || el.type === 'SpreadElement') continue;
+        const extracted = extractBranchesFromExpr(el, {
+          allowPlaywrightPrefix: true,
+          requireSelectorLookForStructural: true,
+        });
+        collected.push(...extracted.branches);
+        toConsume.push(...extracted.nodesToConsume);
+      }
+      if (collected.some((b) => b.kind === 'localized')) {
+        for (const n of toConsume) markSubtreeConsumed(n);
+        recordViolationFromBranches(collected);
+      }
+    }
+
+    if (node.type === 'CallExpression') {
+      const member = getMemberMethodName(node.callee);
+      if (member && EVALUATE_METHODS.has(member.method) && node.arguments[0]) {
+        tryScanEmbeddedJs(node.arguments[0] as AnyNode, true);
+      } else if (
+        member
+        && (
+          member.method === 'getByLabel'
+          || member.method === 'getByPlaceholder'
+          || member.method === 'getByTitle'
+          || member.method === 'locatorClick'
+        )
+      ) {
+        const extracted = extractBranchesFromExpr(node, {
+          allowPlaywrightPrefix: true,
+          requireSelectorLookForStructural: true,
+        });
+        if (extracted.branches.length > 0) {
+          markSubtreeConsumed(node);
+          recordViolationFromBranches(extracted.branches);
+          return;
+        }
+      } else if (member && SELECTOR_CALL_METHODS.has(member.method) && node.arguments[0] && !consumed.has(node.arguments[0] as AnyNode)) {
+        const arg0 = node.arguments[0] as AnyNode;
+        const extracted = extractBranchesFromExpr(arg0, {
+          allowPlaywrightPrefix: true,
+          requireSelectorLookForStructural: true,
+        });
+        if (extracted.branches.some((b) => b.kind === 'localized')) {
+          markSubtreeConsumed(arg0);
+          recordViolationFromBranches(extracted.branches);
+        }
+      }
+    }
+
+    if ((node.type === 'Literal' && typeof node.value === 'string') || node.type === 'TemplateLiteral') {
+      if (tryScanEmbeddedJs(node, false)) return;
+      if (node.type === 'Literal' && typeof node.value === 'string') {
+        const branches = analyzeSelectorString(node.value, nodeLine(node), {
+          allowPlaywrightPrefix: false,
+          requireSelectorLookForStructural: true,
+        });
+        if (branches.some((b) => b.kind === 'localized')) {
+          consumed.add(node);
+          recordViolationFromBranches(branches);
+        }
+        return;
+      }
+      if (node.type === 'TemplateLiteral') {
+        const reconstructed = reconstructTemplateJs(node);
+        const branches = analyzeSelectorString(reconstructed, nodeLine(node), {
+          allowPlaywrightPrefix: false,
+          requireSelectorLookForStructural: true,
+        });
+        if (branches.some((b) => b.kind === 'localized')) {
+          markSubtreeConsumed(node);
+          recordViolationFromBranches(branches);
+          return;
+        }
+      }
+    }
+
+    forEachAstChild(node, walk);
+  };
+
+  walk(root);
+}
+
+function reconstructTemplateJs(node: AnyNode & { type: 'TemplateLiteral' }): string {
+  let out = '';
+  for (let i = 0; i < node.quasis.length; i++) {
+    const quasi = node.quasis[i];
+    out += quasi.value.cooked ?? quasi.value.raw;
+    if (i < node.expressions.length) {
+      const nextQuasi = node.quasis[i + 1];
+      const exprStartLine = quasi.loc?.end.line ?? 0;
+      const exprEndLine = nextQuasi?.loc?.start.line ?? exprStartLine;
+      const extraNewlines = Math.max(0, exprEndLine - exprStartLine);
+      out += `__opencli_hole__${'\n'.repeat(extraNewlines)}`;
+    }
+  }
+  return out;
+}
+
+function scanFallbackCommentStrippedJs(
+  jsText: string,
+  baseOffset: number,
+  relative: string,
+  findings: RawConventionFinding[],
+): void {
+  const stripped = stripJsCommentsPreservingLines(jsText);
+  const stringLiteralRe = /(['"])((?:\\.|(?!\1)[^\\\r\n])*)\1/g;
+  for (const match of stripped.matchAll(stringLiteralRe)) {
+    if (match.index === undefined) continue;
+    const content = match[2].replace(/\\(['"])/g, '$1');
+    const line = baseOffset + lineForIndex(stripped, match.index);
+    const branches = analyzeSelectorString(content, line, {
+      allowPlaywrightPrefix: false,
+      requireSelectorLookForStructural: true,
+    });
+    const violation = evaluateSelectorBranches(branches, relative);
+    if (violation) findings.push(violation);
+  }
+}
+
+function stripJsCommentsPreservingLines(input: string): string {
+  let out = '';
+  let quote: '"' | "'" | '`' | null = null;
+  let escaped = false;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i];
+    const next = input[i + 1];
+    if (quote) {
+      out += ch;
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === '`') {
+      quote = ch;
+      out += ch;
+      continue;
+    }
+    if (ch === '/' && next === '/') {
+      while (i < input.length && input[i] !== '\n') i++;
+      if (i < input.length) out += '\n';
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      i += 2;
+      while (i < input.length && !(input[i] === '*' && input[i + 1] === '/')) {
+        if (input[i] === '\n') out += '\n';
+        i++;
+      }
+      i++;
+      continue;
+    }
+    out += ch;
+  }
+  return out;
+}
+
+function analyzeSemanticByAttrCall(
+  method: 'getByLabel' | 'getByPlaceholder' | 'getByTitle',
+  args: AnyNode[],
+  line: number,
+): SelectorBranch[] {
+  const attr = method === 'getByLabel'
+    ? 'aria-label'
+    : (method === 'getByPlaceholder' ? 'placeholder' : 'title');
+  const first = args[0];
+  if (!first) return [];
+  if (first.type === 'Literal' && typeof first.value === 'string') {
+    if (!isNaturalLanguageLocaleText(first.value)) return [];
+    return [{
+      kind: 'localized',
+      constraints: [{
+        attr,
+        value: first.value,
+        normalizedValue: normalizeLocaleValue(first.value),
+        multiLocaleRegex: hasMultipleScripts(first.value),
+        rawSelector: `${method}(${JSON.stringify(first.value)})`,
+        line,
+      }],
+    }];
+  }
+  if (first.type === 'Literal' && 'regex' in first && first.regex) {
+    const pattern = first.regex.pattern;
+    if (!isNaturalLanguageLocaleText(pattern)) return [];
+    return [{
+      kind: 'localized',
+      constraints: [{
+        attr,
+        value: `/${pattern}/${first.regex.flags}`,
+        normalizedValue: normalizeLocaleValue(pattern),
+        multiLocaleRegex: isMultiLocaleRegexPattern(pattern),
+        rawSelector: `${method}(/${pattern}/${first.regex.flags})`,
+        line,
+      }],
+    }];
+  }
+  return [];
+}
+
+function isLocaleSafeGetByRole(args: AnyNode[]): boolean {
+  const opts = args[1];
+  if (!opts || opts.type !== 'ObjectExpression') return true;
+  for (const prop of opts.properties) {
+    if (prop.type !== 'Property') continue;
+    const key = prop.key.type === 'Identifier'
+      ? prop.key.name
+      : (prop.key.type === 'Literal' ? String(prop.key.value) : '');
+    if (key !== 'name') continue;
+    if (prop.value.type === 'Literal' && typeof prop.value.value === 'string') {
+      return !isNaturalLanguageLocaleText(prop.value.value) || hasMultipleScripts(prop.value.value);
+    }
+    if (prop.value.type === 'Literal' && 'regex' in prop.value && prop.value.regex) {
+      return isMultiLocaleRegexPattern(prop.value.regex.pattern);
+    }
+  }
+  return true;
+}
+
+function analyzeLocatorClickCall(args: AnyNode[], line: number): SelectorBranch[] {
+  const first = args[0];
+  if (!first || first.type !== 'ObjectExpression') return [];
+  const branches: SelectorBranch[] = [];
+  for (const prop of first.properties) {
+    if (prop.type !== 'Property') continue;
+    const key = prop.key.type === 'Identifier'
+      ? prop.key.name
+      : (prop.key.type === 'Literal' ? String(prop.key.value) : '');
+    if ((key === 'testid' || key === 'role') && prop.value.type === 'Literal' && prop.value.value) {
+      if (key === 'testid') branches.push({ kind: 'structural', constraints: [] });
+    } else if (key === 'css' && prop.value.type === 'Literal' && typeof prop.value.value === 'string') {
+      branches.push(...analyzeSelectorString(prop.value.value, line, {
+        allowPlaywrightPrefix: true,
+        requireSelectorLookForStructural: true,
+      }));
+    } else if (key === 'label' && prop.value.type === 'Literal' && typeof prop.value.value === 'string') {
+      if (isNaturalLanguageLocaleText(prop.value.value)) {
+        branches.push({
+          kind: 'localized',
+          constraints: [{
+            attr: 'aria-label',
+            value: prop.value.value,
+            normalizedValue: normalizeLocaleValue(prop.value.value),
+            multiLocaleRegex: hasMultipleScripts(prop.value.value),
+            rawSelector: `locatorClick({ label: ${JSON.stringify(prop.value.value)} })`,
+            line,
+          }],
+        });
+      }
+    }
+  }
+  return branches;
+}
+
+function unwrapIsWhereBranches(selector: string): string[] {
+  const parts = splitTopLevel(selector, ',').map((s) => s.trim()).filter(Boolean);
+  const expanded: string[] = [];
+  for (const part of parts) {
+    const pseudoMatch = /^(?:[a-zA-Z0-9_-]*)?:(?:is|where)\(([\s\S]+)\)$/.exec(part);
+    if (pseudoMatch) {
+      expanded.push(...splitTopLevel(pseudoMatch[1], ',').map((s) => s.trim()).filter(Boolean));
+    } else {
+      expanded.push(part);
+    }
+  }
+  return expanded;
+}
+
+function analyzeSelectorString(
+  raw: string,
+  baseLine: number,
+  opts?: { allowPlaywrightPrefix?: boolean; requireSelectorLookForStructural?: boolean },
+): SelectorBranch[] {
+  const trimmed = raw.trim();
+  if (!trimmed) return [];
+  const hasAttrBracket = /\[\s*(?:aria-label|placeholder|title)\s*[*^$|~]?=/i.test(trimmed);
+  const hasPlaywrightPrefix = Boolean(
+    opts?.allowPlaywrightPrefix
+    && /(?:^|>>\s*)(?:placeholder|title|label)\s*=/i.test(trimmed),
+  );
+
+  if (!hasAttrBracket && !hasPlaywrightPrefix) {
+    if (opts?.requireSelectorLookForStructural && looksLikeStructuralCssSelector(trimmed, false)) {
+      return [{ kind: 'structural', constraints: [] }];
+    }
+    return [];
+  }
+
+  const rawBranches = unwrapIsWhereBranches(raw);
+  const hasMultipleCommaBranches = rawBranches.length >= 2;
+  const branches: SelectorBranch[] = [];
+
+  for (const branch of rawBranches) {
+    const constraints: LocalizedConstraint[] = [];
+    const attrRe = /\[\s*(aria-label|placeholder|title)\s*([*^$|~]?=)\s*(?:"([^"\\]*(?:\\.[^"\\]*)*)"|'([^'\\]*(?:\\.[^'\\]*)*)'|([^\]\s]+))\s*(?:[iIsS]\s*)?\]/gi;
+    for (const match of branch.matchAll(attrRe)) {
+      const attr = match[1].toLowerCase() as 'aria-label' | 'placeholder' | 'title';
+      const val = (match[3] ?? match[4] ?? match[5] ?? '').replace(/\\(['"])/g, '$1').trim();
+      if (!isNaturalLanguageLocaleText(val)) continue;
+      constraints.push({
+        attr,
+        value: val,
+        normalizedValue: normalizeLocaleValue(val),
+        multiLocaleRegex: hasMultipleScripts(val),
+        rawSelector: branch,
+        line: baseLine,
+      });
+    }
+
+    if (opts?.allowPlaywrightPrefix) {
+      const prefixRe = /(?:^|>>\s*)(placeholder|title|label)\s*=\s*(?:"([^"]+)"|'([^']+)'|\/([^/]+)\/([a-z]*)|([^\s>][^>]*))$/i;
+      const pm = prefixRe.exec(branch);
+      if (pm) {
+        const rawAttr = pm[1].toLowerCase();
+        const attr: 'aria-label' | 'placeholder' | 'title' = rawAttr === 'label'
+          ? 'aria-label'
+          : (rawAttr as 'placeholder' | 'title');
+        const regexBody = pm[4];
+        const val = (pm[2] ?? pm[3] ?? pm[4] ?? pm[6] ?? '').trim();
+        if (isNaturalLanguageLocaleText(val)) {
+          constraints.push({
+            attr,
+            value: regexBody ? `/${regexBody}/${pm[5] ?? ''}` : val,
+            normalizedValue: normalizeLocaleValue(val),
+            multiLocaleRegex: regexBody ? isMultiLocaleRegexPattern(regexBody) : hasMultipleScripts(val),
+            rawSelector: branch,
+            line: baseLine,
+          });
+        }
+      }
+    }
+
+    if (constraints.length > 0) {
+      branches.push({ kind: 'localized', constraints });
+    } else if (looksLikeStructuralCssSelector(branch, hasMultipleCommaBranches)) {
+      branches.push({ kind: 'structural', constraints: [] });
+    }
+  }
+
+  return branches;
+}
+
+function looksLikeStructuralCssSelector(branch: string, allowBareHtmlTag: boolean): boolean {
+  const trimmed = branch.trim();
+  if (!trimmed || trimmed.length > 240 || /[\r\n]/.test(trimmed)) return false;
+  if (/^(?:#|\.|\[|\*|:|(?:css|testid|data-testid|role|xpath|id)\s*=)/i.test(trimmed)) return true;
+  if (/^[a-zA-Z][a-zA-Z0-9-]*\s*(?:[#.\[:>+~]|\s+[a-zA-Z#.\[*])/.test(trimmed)) return true;
+  if (allowBareHtmlTag && HTML_TAG_SELECTOR_RE.test(trimmed)) return true;
+  return false;
+}
+
+function isNaturalLanguageLocaleText(value: string): boolean {
+  const trimmed = value.trim();
+  if (!trimmed) return false;
+  if (trimmed.includes('${') || trimmed.includes('__opencli_hole__')) return false;
+  if (/^(?:https?:\/\/|mailto:|tel:|\/)/i.test(trimmed)) return false;
+  if (/^[0-9YMDHMSymdhms\s/:.,+-]+$/.test(trimmed) && !/[A-Za-z]{5,}/.test(trimmed)) return false;
+  if (NON_LATIN_SCRIPT_RE.test(trimmed)) return true;
+  return /[A-Za-z]{2,}/.test(trimmed);
+}
+
+function hasMultipleScripts(value: string): boolean {
+  return /[A-Za-z]{2,}/.test(value) && NON_LATIN_SCRIPT_RE.test(value);
+}
+
+function isMultiLocaleRegexPattern(pattern: string): boolean {
+  if (hasMultipleScripts(pattern)) return true;
+  const parts = splitTopLevel(pattern, '|')
+    .map((part) => normalizeLocaleValue(part.replace(/^[\\^$(\s?:]+|[\\^$)\s?*+]+$/g, '')))
+    .filter((part) => isNaturalLanguageLocaleText(part));
+  return new Set(parts).size >= 2;
+}
+
+function normalizeLocaleValue(value: string): string {
+  return value.trim().toLowerCase().replace(/\s+/g, ' ');
+}
+
+function evaluateSelectorBranches(
+  branches: SelectorBranch[],
+  relative: string,
+): RawConventionFinding | null {
+  const localizedBranches = branches.filter((branch) => branch.kind === 'localized');
+  if (localizedBranches.length === 0) return null;
+  if (branches.some((branch) => branch.kind === 'structural')) return null;
+  if (localizedBranches.some((branch) => branch.constraints.some((c) => c.multiLocaleRegex))) {
+    return null;
+  }
+
+  if (localizedBranches.length >= 2) {
+    const firstBranchValues = new Set(localizedBranches[0].constraints.map((c) => c.normalizedValue));
+    const hasDistinctAlternativeBranch = localizedBranches.slice(1).some((branch) =>
+      branch.constraints.some((c) => !firstBranchValues.has(c.normalizedValue)),
+    );
+    if (hasDistinctAlternativeBranch) return null;
+  }
+
+  const first = localizedBranches[0].constraints[0];
+  return {
+    rule: 'single-locale-selector',
+    file: relative,
+    line: first.line,
+    message: `single-locale ${first.attr} selector ${JSON.stringify(first.value)} lacks structural or multi-locale fallback`,
+    details: {
+      attribute: first.attr,
+      value: first.value,
+      selector: first.rawSelector,
+    },
+  };
 }
