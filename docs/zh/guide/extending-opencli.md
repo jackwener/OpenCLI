@@ -9,6 +9,19 @@ OpenCLI 有四类扩展路径。按源码放在哪里、命令要如何共享来
 | 本地修改官方 adapter | Adapter override | `~/.opencli/clis/<site>/` | `opencli <site> <command>` |
 | 发布或安装第三方命令 | Plugin | Git repo，安装到 `~/.opencli/plugins/` | `opencli <plugin> <command>` |
 
+## 精简内置命令
+
+`OPENCLI_CONFIG_DIR` 可显式指向可信项目目录，例如 `"$PWD/.opencli"`。默认目录为
+`~/.opencli`。在这个目录创建 `config.json` 即可隐藏指定站点的内置命令。
+
+```json
+{ "disabledSites": ["arxiv", "hackernews"] }
+```
+
+设置 `"disableBuiltins": true` 可只保留本地适配器、插件和核心命令。
+`OPENCLI_DISABLE_BUILTINS=1` 或 `0` 覆盖这个开关，`OPENCLI_DISABLED_SITES`
+用逗号分隔要追加的站点。同名本地命令仍然可用。此设置仅影响命令发现，不提供权限隔离。
+
 ## 把个人命令放在自己的 Git repo
 
 如果你希望源码留在普通项目目录里，用 Git 管理，使用本地 plugin。
@@ -17,7 +30,7 @@ OpenCLI 有四类扩展路径。按源码放在哪里、命令要如何共享来
 opencli plugin create my-cnn
 cd my-cnn
 git init
-opencli plugin install file://$(pwd)
+opencli plugin install "file://$(pwd)"
 opencli my-cnn hello
 ```
 
@@ -32,6 +45,7 @@ opencli my-cnn hello
 ```bash
 opencli adapter init cnn/top
 # edit ~/.opencli/clis/cnn/top.js
+opencli adapter check cnn/top
 opencli adapter test cnn/top
 opencli cnn top
 ```
@@ -44,32 +58,30 @@ User adapter 加载路径是：
 
 这条路径适合快速本地自动化。需要版本管理、review、共享的代码推荐做成 plugin。
 
-如果命令有 required positional args，而且 fixture 还没创建，第一次 verify 时直接传 seed：
+`adapter check` 找不到匹配的命令时会以 `validation_failed` 退出。可用 `opencli list` 核对站点和命令名。
+
+`adapter check` 校验命令定义。`adapter test` 会执行命令，写入型适配器可能更改账号数据。下面以接受网址和条数限制的只读适配器为例，首次运行时保存验证样本。
 
 ```bash
-opencli adapter test instagram/collection-create --write-fixture --args opencli-verify
+opencli adapter check example/detail
 opencli adapter test example/detail --write-fixture --args '["https://example.com/item/1", "--limit", 3]'
+opencli adapter test example/detail
 ```
 
-`--args` 只在 fixture 没有 `args` 时生效。fixture 写出后，`opencli adapter test` 会从 `~/.opencli/sites/<site>/verify/<command>.json` 读取 args。
+最后一条命令复用 `~/.opencli/sites/example/verify/detail.json` 里保存的参数。显式传入 `--args` 会覆盖本次运行的参数。只有在需要用本次参数和结果替换原有样本时，才使用 `--update-fixture`。
 
-`browser verify` 也会先检查 row shape：每行保持紧凑（顶层 key 不超过 12 个）、嵌套深度不超过 1，并且 `id` / `user_id` 这类 id-shaped 字段必须在顶层。
+## 本地覆盖官方适配器
 
-## 本地覆盖官方 adapter
+`~/.opencli/clis/<site>/` 下的本地命令优先于同名内置命令。只想覆盖一个命令时，保留这个命令文件及其依赖的本地模块即可。其他命令继续使用内置版本，无需修改 manifest。
 
-如果你想改一个已有官方 adapter，用 `adapter eject`。
+用 `eject` 复制整个站点，用 `status` 查看哪些站点有本地文件。
 
 ```bash
 opencli adapter eject twitter
-# edit ~/.opencli/clis/twitter/*.js
-opencli adapter reset twitter
+opencli adapter status
 ```
 
-`~/.opencli/clis/<site>/<command>.js` 会在本机覆盖同名 package adapter。`opencli adapter test <site>/<command>` 也会跑本地覆盖版本，所以本地 verify 通过不代表 package 里的 adapter 已经改好。
-
-Package 里的 `cli-manifest.json` 只描述 bundled adapter。User adapter 是运行时发现的，不需要写 manifest。
-
-把本地修复复制到仓库发 PR 后，merge 后要删除本地副本，或运行 `opencli adapter reset <site>`。否则本地文件会继续 shadow 后续 package 更新。`opencli doctor` 会在发现这种 shadowing 时给出 warning。
+`adapter test` 也会执行本地版本。升级后，本地副本仍会覆盖包内的更新。清理前请先备份改动。`opencli adapter reset twitter` 会移除整个站点的本地目录，包括自定义命令。
 
 ## Plugin：共享命令
 

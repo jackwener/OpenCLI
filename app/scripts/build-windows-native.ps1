@@ -60,9 +60,15 @@ try {
   if (-not $SkipRuntimePreparation) {
     Run "npm.cmd" @("run", "prepare:runtime-resources")
   }
+  Remove-Item -LiteralPath $Installer, "$Installer.sig" -Force -ErrorAction SilentlyContinue
   # Passing inline JSON through Windows PowerShell -> npx.cmd strips its
   # quotes. A temporary UTF-8 config file preserves the JSON exactly.
-  Run "npx.cmd" @("tauri", "build", "--bundles", "nsis", "--ci", "--config", $BundleConfigPath)
+  $TauriBuildArgs = @("tauri", "build", "--bundles", "nsis", "--ci")
+  if ($CreateUpdaterArtifacts) {
+    $TauriBuildArgs += @("--config", (Join-Path $Root "src-tauri\tauri.release.conf.json"))
+  }
+  $TauriBuildArgs += @("--config", $BundleConfigPath)
+  Run "npx.cmd" $TauriBuildArgs
 
   Assert-File $AppExe "Missing native Windows app executable at $AppExe"
   Assert-File $Installer "Missing native Windows NSIS installer at $Installer"

@@ -119,6 +119,46 @@ describe('linkedin salesnav-message command', () => {
       .toThrow(CommandExecutionError);
   });
 
+  it.each([
+    { href: 'https://www.linkedin.com/sales/lead/P2,NAME_SEARCH,T2' },
+    { href: 'https://www.linkedin.com/sales/lead/P1', resourceUrns: ['https://other.example/sales-api/salesApiProfiles/(profileId:P1,authType:NAME_SEARCH,authToken:T1)'] },
+  ])('rejects stale or unrelated lead data before looking up credits (%j)', async probe => {
+    const page = createPageMock([probe]);
+    const command = getRegistry().get('linkedin/salesnav-message');
+    await expect(command.func(page, { recipient: 'https://www.linkedin.com/in/P1', subject: 'Fixture', body: 'Fixture' }))
+      .rejects.toBeInstanceOf(CommandExecutionError);
+    expect(page.evaluate).toHaveBeenCalledTimes(1);
+  });
+
+  it('resolves the selected lead from its matching Sales Navigator request', async () => {
+    const page = createPageMock([
+      { href: 'https://www.linkedin.com/sales/lead/P1', resourceUrns: [
+        'https://www.linkedin.com/sales-api/salesApiProfiles/(profileId:P1,authType:NAME_SEARCH,authToken:T1)?decoration=profile',
+      ] },
+      { status: 200, json: { data: { fullName: 'Sample User' } } },
+      { status: 200, json: { value: 12 } },
+    ]);
+    const command = getRegistry().get('linkedin/salesnav-message');
+    await expect(command.func(page, { recipient: 'https://www.linkedin.com/in/P1', subject: 'Fixture', body: 'Fixture' }))
+      .resolves.toMatchObject([{ status: 'validated_dry_run', recipient_urn: 'urn:li:fs_salesProfile:(P1,NAME_SEARCH,T1)' }]);
+  });
+
+  it('uses the non-replaying transport on the one message write', async () => {
+    const page = createPageMock([
+      { status: 200, json: { data: { fullName: 'Sample User', degree: 2, inmailRestriction: 'NO_RESTRICTION' } } },
+      { status: 200, json: { elements: [{ type: 'LSS_INMAIL', value: 12 }] } },
+    ]);
+    const interrupted = Object.assign(new Error('interrupted'), { code: 'command_result_unknown' });
+    page.evaluateOnce = vi.fn().mockRejectedValueOnce(interrupted);
+    const command = getRegistry().get('linkedin/salesnav-message');
+    await expect(command.func(page, {
+      recipient: 'urn:li:fs_salesProfile:(P1,NAME_SEARCH,T1)',
+      subject: 'Fixture', body: 'Fixture body', send: true,
+    })).rejects.toBe(interrupted);
+    expect(page.evaluateOnce).toHaveBeenCalledTimes(1);
+    expect(page.evaluateOnce).toHaveBeenCalledWith(expect.stringContaining('salesApiMessageActions'));
+  });
+
   it('keeps manifest columns aligned with dry-run rows and fails typed on malformed profile API', async () => {
     const cmd = getRegistry().get('linkedin/salesnav-message');
     expect(cmd?.columns).toEqual([

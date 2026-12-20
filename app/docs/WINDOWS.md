@@ -19,37 +19,39 @@ The MVP intentionally does not implement a privileged Windows helper. Keep-awake
 | CLI backups | `%LOCALAPPDATA%\BrowserBridge\cli-backups` |
 | Managed CLI shim | `%LOCALAPPDATA%\Microsoft\WindowsApps\opencli.cmd` |
 | Server port file | `%LOCALAPPDATA%\BrowserBridge\server-port` |
+| Server auth token | `%LOCALAPPDATA%\BrowserBridge\server-token` |
 
 `%LOCALAPPDATA%\Microsoft\WindowsApps` is normally on a user's `PATH`, so the app can install a per-user `opencli.cmd` without administrator elevation.
 
 ## IPC
 
-Windows uses the same NDJSON request/response protocol as macOS, but over loopback TCP instead of a Unix domain socket.
+Windows uses the same NDJSON request/response protocol as macOS, but over loopback TCP instead of a Unix domain socket, authenticated with a per-launch 256-bit CSPRNG token.
 
 - Host: `127.0.0.1`
 - Port range: `19826..19835`
 - Port discovery file: `%LOCALAPPDATA%\BrowserBridge\server-port`
+- Per-launch auth token file: `%LOCALAPPDATA%\BrowserBridge\server-token` (sent as `authToken` in every request; missing or mismatched tokens are rejected with `protocol.unauthorized`)
 - Endpoint format in diagnostics/state: `tcp://127.0.0.1:<port>`
 
-The existing OpenCLI daemon remains on port `19825`; BrowserBridge must not claim that port.
+The existing OpenCLI daemon remains on port `19825`; OpenCLIApp must not claim that port.
 
 ## Startup
 
 Launch at Login uses the current user's Run key:
 
 ```text
-HKCU\Software\Microsoft\Windows\CurrentVersion\Run\BrowserBridge
+HKCU\Software\Microsoft\Windows\CurrentVersion\Run\OpenCLIApp
 ```
 
-The value points at the current BrowserBridge executable. The installer must not enable this by default; the user toggle owns the preference.
+The value points at the current OpenCLIApp executable. The installer must not enable this by default; the user toggle owns the preference.
 
 ## Bundled Runtime
 
-Windows resource discovery expects the Tauri resource directory beside the executable:
+Windows resource discovery expects Tauri v2's NSIS resource layout directly beside the executable (with a `<app-dir>\resources\` fallback):
 
 ```text
-<app-dir>\resources\node_modules\node\bin\node.exe
-<app-dir>\resources\node_modules\@jackwener\opencli\dist\src\main.js
+<app-dir>\node_modules\node\bin\node.exe
+<app-dir>\node_modules\@jackwener\opencli\dist\src\main.js
 ```
 
 Local Node fallbacks also check common `Program Files\nodejs\node.exe` locations.
@@ -112,7 +114,7 @@ invokes PowerShell directly so `npm run` cannot inject the repository's
 .\scripts\smoke-windows-installer.ps1 -DisposableHost -ValidateCliInstallBranches
 ```
 
-It silently installs the exact current-version NSIS artifact, resolves the installed executable, first asserts the directly-invoked job has no ambient OpenCLI on `PATH`, places a temporary unmanaged CLI at the real shim target and requires the running app's `core.command.run` protocol to return `takeoverConfirmationRequired`, removes that fixture and requires a clean install to return exactly `installed`, then exercises the generated batch shim through `app-status` and `--version`. It continues through the full installed-app smoke suite, restores any pre-existing shim, and uninstalls in `finally`. Neither branch can pass because of accidental runner state, and the Windows job has a 30-minute hard timeout. `.github/workflows/platform-validation.yml` runs this gate for relevant pull requests and pushes to `main`.
+It silently installs the exact current-version NSIS artifact, resolves the installed executable, first asserts the directly-invoked job has no ambient OpenCLI on `PATH`, verifies unauthenticated and invalid-token TCP requests are rejected with `protocol.unauthorized`, places a temporary unmanaged CLI at the real shim target and requires the running app's `core.command.run` protocol to return `takeoverConfirmationRequired`, removes that fixture and requires a clean install to return exactly `installed`, then exercises the generated batch shim through `app-status`, `--version`, and `list --limit 1 -f json`. It continues through the full installed-app smoke suite, restores any pre-existing shim, and uninstalls cleanly in `finally`. Neither branch can pass because of accidental runner state, and the Windows job has a 30-minute hard timeout. `.github/workflows/app-validation.yml` runs this gate for relevant pull requests and pushes to `main`.
 
 The same workflow automatically runs the unsigned macOS build, TypeScript
 check, and Rust test suite for relevant pull requests and `main` pushes.

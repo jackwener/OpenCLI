@@ -1,10 +1,11 @@
-import { afterEach, describe, expect, it } from 'vitest';
-import { createServer, request, type IncomingMessage, type ServerResponse } from 'node:http';
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { parseJsonOutput, runCli } from './helpers.js';
+import { parseJsonOutput, runCli as runBuiltCli } from './helpers.js';
+import { installTestBridge, type TestBridge } from './bridge-install.js';
 
 // Match the running CLI's package version so BrowserBridge does not classify
 // this fake daemon as stale (PR #1399 auto-restarts daemons whose
@@ -31,44 +32,15 @@ type FakeTab = {
 type FakeDaemon = {
   close: () => Promise<void>;
   maxInFlightExec: () => number;
+  commands: () => Array<{ action: string; op?: string; page?: string; url?: string }>;
 };
 
-const DAEMON_PORT = 19825;
+let install: TestBridge;
+beforeAll(async () => { install = await installTestBridge(); });
+afterAll(() => install?.cleanup());
 
-function sleep(ms: number): Promise<void> {
-  return new Promise(resolve => setTimeout(resolve, ms));
-}
-
-async function shutdownExistingDaemon(): Promise<void> {
-  await new Promise<void>((resolve) => {
-    let settled = false;
-    const finish = () => {
-      if (!settled) {
-        settled = true;
-        resolve();
-      }
-    };
-
-    const req = request({
-      host: '127.0.0.1',
-      port: DAEMON_PORT,
-      path: '/shutdown',
-      method: 'POST',
-      headers: { 'X-OpenCLI': '1' },
-      timeout: 500,
-    }, (res) => {
-      res.resume();
-      res.on('end', finish);
-      res.on('close', finish);
-    });
-
-    req.on('timeout', () => req.destroy());
-    req.on('error', finish);
-    req.on('close', finish);
-    req.end();
-  });
-
-  await sleep(100);
+function runCli(args: string[], options: Parameters<typeof runBuiltCli>[1] = {}) {
+  return runBuiltCli(args, { ...options, root: install.app, env: { ...install.env, ...options.env } });
 }
 
 async function readBody(req: IncomingMessage): Promise<string> {
@@ -86,8 +58,6 @@ function json(res: ServerResponse, status: number, payload: unknown): void {
 }
 
 async function startFakeDaemon(): Promise<FakeDaemon> {
-  await shutdownExistingDaemon();
-
   const tabs = new Map<string, FakeTab>([
     ['tab-1', { page: 'tab-1', url: 'https://one.example/', title: 'tab-one', active: true }],
     ['tab-2', { page: 'tab-2', url: 'https://two.example/', title: 'tab-two', active: false }],
@@ -95,6 +65,7 @@ async function startFakeDaemon(): Promise<FakeDaemon> {
   let nextId = 3;
   let inFlightExec = 0;
   let maxInFlightExec = 0;
+  const recordedCommands: Array<{ action: string; op?: string; page?: string; url?: string }> = [];
 
   const server = createServer(async (req, res) => {
     const pathname = req.url?.split('?')[0] ?? '/';
@@ -109,7 +80,7 @@ async function startFakeDaemon(): Promise<FakeDaemon> {
         extensionVersion: 'test',
         pending: 0,
         memoryMB: 1,
-        port: DAEMON_PORT,
+        port: install.port,
       });
       return;
     }
@@ -128,6 +99,12 @@ async function startFakeDaemon(): Promise<FakeDaemon> {
       url?: string;
       code?: string;
     };
+    recordedCommands.push({
+      action: body.action,
+      ...(body.op !== undefined ? { op: body.op } : {}),
+      ...(body.page !== undefined ? { page: body.page } : {}),
+      ...(body.url !== undefined ? { url: body.url } : {}),
+    });
 
     const listTabs = () => [...tabs.values()].map((tab, index) => ({ index, ...tab }));
     const tabByIndex = (index?: number) => index === undefined ? undefined : listTabs()[index];
@@ -138,7 +115,8 @@ async function startFakeDaemon(): Promise<FakeDaemon> {
           case 'list':
             json(res, 200, { id: body.id, ok: true, data: listTabs() });
             return;
-          case 'new': {
+          case 'new':
+          case 'new-fresh': {
             const page = `tab-${nextId++}`;
             const url = body.url ?? 'about:blank';
             tabs.set(page, {
@@ -173,6 +151,11 @@ async function startFakeDaemon(): Promise<FakeDaemon> {
             json(res, 200, { id: body.id, ok: false, error: `Unknown tabs op: ${body.op}` });
             return;
         }
+      }
+      case 'network-capture-start': {
+        const targetPage = typeof body.page === 'string' && tabs.has(body.page) ? body.page : 'tab-1';
+        json(res, 200, { id: body.id, ok: true, page: targetPage, data: { started: true } });
+        return;
       }
       case 'navigate': {
         const targetPage = typeof body.page === 'string' && tabs.has(body.page) ? body.page : 'tab-1';
@@ -222,36 +205,13 @@ async function startFakeDaemon(): Promise<FakeDaemon> {
     }
   });
 
-  let lastBindError: unknown;
-  for (let attempt = 0; attempt < 10; attempt++) {
-    try {
-      await new Promise<void>((resolve, reject) => {
-        server.once('error', reject);
-        server.listen(DAEMON_PORT, '127.0.0.1', () => {
-          server.off('error', reject);
-          resolve();
-        });
-      });
-      lastBindError = undefined;
-      break;
-    } catch (err: any) {
-      lastBindError = err;
-      if (err?.code !== 'EADDRINUSE') {
-        break;
-      }
-      await shutdownExistingDaemon();
-      await sleep(100);
-    }
-  }
-
-  if (lastBindError) {
-    throw lastBindError;
-  }
-
-  const address = server.address();
-  if (!address || typeof address !== 'object') {
-    throw new Error(`Failed to bind fake daemon port ${DAEMON_PORT}`);
-  }
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(install.port, '127.0.0.1', () => {
+      server.off('error', reject);
+      resolve();
+    });
+  });
 
   return {
     close: async () => {
@@ -260,6 +220,7 @@ async function startFakeDaemon(): Promise<FakeDaemon> {
       });
     },
     maxInFlightExec: () => maxInFlightExec,
+    commands: () => [...recordedCommands],
   };
 }
 
@@ -375,5 +336,38 @@ describe('browser tab CLI e2e', () => {
     const fallback = await runCli(browserArgs(session, 'eval', 'document.title'), { env });
     expect(fallback.code).toBe(0);
     expect(parseJsonOutput(fallback.stdout)).toEqual(expect.objectContaining({ page: 'tab-1', title: 'tab-one' }));
+  }, 30_000);
+
+  it('opens a fresh tab on browser open --fresh with capture and rejects --tab', async () => {
+    const daemon = await startFakeDaemon();
+    daemons.push(daemon);
+    const cacheDir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-browser-fresh-'));
+    cacheDirs.push(cacheDir);
+    const env = {
+      OPENCLI_CACHE_DIR: cacheDir,
+    };
+    const session = 'tabs-open-fresh';
+
+    const selected = await runCli(browserArgs(session, 'tab', 'select', 'tab-2'), { env });
+    expect(selected.code).toBe(0);
+
+    const conflict = await runCli(browserArgs(session, 'open', 'https://one.example/', '--fresh', '--tab', 'tab-1'), { env });
+    expect(conflict.code).toBe(2);
+    expect(parseJsonOutput(conflict.stdout).error.code).toBe('invalid_args');
+
+    const opened = await runCli(browserArgs(session, 'open', 'https://one.example/', '--fresh'), { env });
+    expect(opened.code).toBe(0);
+    expect(parseJsonOutput(opened.stdout)).toEqual({
+      url: 'https://one.example/',
+      page: 'tab-3',
+    });
+
+    const cmds = daemon.commands();
+    const newIdx = cmds.findIndex((c) => c.action === 'tabs' && c.op === 'new-fresh');
+    const capIdx = cmds.findIndex((c) => c.action === 'network-capture-start' && c.page === 'tab-3');
+    const navIdx = cmds.findIndex((c) => c.action === 'navigate' && c.page === 'tab-3' && c.url === 'https://one.example/');
+    expect(newIdx).toBeGreaterThanOrEqual(0);
+    expect(capIdx).toBeGreaterThan(newIdx);
+    expect(navIdx).toBeGreaterThan(capIdx);
   }, 30_000);
 });

@@ -1,7 +1,8 @@
 import { Command, InvalidArgumentError } from 'commander';
-import { normalizeOutputFormat } from '../output-format.js';
+import { ArgumentError } from '../errors.js';
+import { normalizeOutputFormat, OUTPUT_FORMAT_HELP } from '../output-format.js';
 import { render } from '../output.js';
-import { fullName, getRegistry, type CliCommand } from '../registry.js';
+import { fullName, getRegistry, snapshotCanonicalCommands, type CliCommand } from '../registry.js';
 
 function integer(value: string): number {
   if (!/^\d+$/.test(value)) throw new InvalidArgumentError('Expected a non-negative integer.');
@@ -17,7 +18,7 @@ export function serializeAdapterCatalog(adapters: Iterable<CliCommand>, siteFilt
     .filter(cmd => !siteFilter || cmd.site === siteFilter)
     .filter(cmd => {
       if (!terms.length) return true;
-      const hay = `${cmd.site} ${cmd.name} ${cmd.description ?? ''} ${cmd.domain ?? ''}`.toLowerCase();
+      const hay = `${cmd.site} ${cmd.name} ${(cmd.aliases ?? []).join(' ')} ${cmd.description ?? ''} ${cmd.domain ?? ''}`.toLowerCase();
       return terms.every(term => hay.includes(term));
     })
     .sort((a, b) => a.site.localeCompare(b.site) || a.name.localeCompare(b.name))
@@ -27,11 +28,13 @@ export function serializeAdapterCatalog(adapters: Iterable<CliCommand>, siteFilt
       ...(cmd.aliases?.length ? { aliases: cmd.aliases } : {}),
       description: cmd.description ?? '',
       access: cmd.access,
+      ...(cmd.example ? { example: cmd.example } : {}),
       ...(cmd.domain ? { domain: cmd.domain } : {}),
       strategy: (cmd.strategy ?? 'public').toString().toLowerCase(),
       browser: cmd.browser ?? true,
       args: (cmd.args ?? []).map(arg => ({
         name: arg.name,
+        ...(arg.short ? { short: arg.short } : {}),
         type: arg.type ?? 'str',
         ...(arg.default !== undefined ? { default: arg.default } : {}),
         required: !!arg.required,
@@ -40,7 +43,10 @@ export function serializeAdapterCatalog(adapters: Iterable<CliCommand>, siteFilt
         help: arg.help ?? '',
         ...(arg.choices ? { choices: arg.choices } : {}),
       })),
+      ...(cmd.columns?.length ? { columns: cmd.columns } : {}),
       ...(cmd.defaultFormat ? { defaultFormat: cmd.defaultFormat } : {}),
+      ...(cmd.siteSession ? { siteSession: cmd.siteSession } : {}),
+      ...(cmd.defaultWindowMode ? { defaultWindowMode: cmd.defaultWindowMode } : {}),
       origin: cmd.origin ?? 'builtin',
     }));
 }
@@ -52,15 +58,29 @@ export function registerListCommand(program: Command): void {
     .option('--catalog', 'Emit full machine-readable adapter catalog including user/plugin adapters')
     .option('--limit <n>', 'Maximum results (1–100)', integer, 25)
     .option('--offset <n>', 'Start offset from the previous result', integer, 0)
-    .option('-f, --format <fmt>', 'json, table, yaml, md, csv', normalizeOutputFormat, 'json')
-    .action((query, opts) => {
+    .option('-f, --format <fmt>', OUTPUT_FORMAT_HELP, normalizeOutputFormat, 'json')
+    .action((query, opts, cmdObj: Command) => {
       if (opts.catalog) {
-        const entries = serializeAdapterCatalog(getRegistry().values(), opts.site, query);
+        if (cmdObj.getOptionValueSource('limit') === 'cli' || cmdObj.getOptionValueSource('offset') === 'cli') {
+          throw new ArgumentError(
+            '--catalog emits the complete adapter catalog and cannot be combined with --limit or --offset.',
+            'Remove --limit/--offset, or drop --catalog for paginated list output.',
+          );
+        }
+        if (opts.format !== 'json' && opts.format !== 'jsonl' && opts.format !== 'yaml') {
+          throw new ArgumentError(
+            '--catalog only supports structured formats: json, jsonl, yaml.',
+            'Re-run with -f json, -f jsonl, or -f yaml.',
+          );
+        }
+        const entries = serializeAdapterCatalog(snapshotCanonicalCommands(getRegistry()).values(), opts.site, query);
         render(entries, { fmt: opts.format, fmtExplicit: true });
         return;
       }
-      if (opts.limit < 1 || opts.limit > 100) throw new InvalidArgumentError('--limit must be between 1 and 100.');
-      const adapters = [...new Set(getRegistry().values())];
+      if (opts.limit < 1 || opts.limit > 100) {
+        throw new ArgumentError('--limit must be between 1 and 100.', 'Choose a --limit value from 1 to 100.');
+      }
+      const adapters = [...snapshotCanonicalCommands(getRegistry()).values()];
       const sites = new Set(adapters.map(cmd => cmd.site));
       const rows: Array<{ command: string; description: string; access?: string }> = adapters
         .filter(cmd => !opts.site || cmd.site === opts.site)

@@ -2,8 +2,11 @@
  * Pipeline step: intercept — declarative XHR interception.
  */
 
+import { ConfigError, EmptyResultError } from '../../errors.js';
+import { stepSelect } from './transform.js';
+import { evaluateOnce } from '../../browser/utils.js';
 import type { IPage } from '../../types.js';
-import { render, normalizeEvaluateSource } from '../template.js';
+import { prepareTemplate, normalizeEvaluateSource } from '../template.js';
 
 interface InterceptParams {
   trigger?: string;
@@ -18,50 +21,45 @@ export async function stepIntercept(
   data: unknown,
   args: Record<string, unknown>,
 ): Promise<unknown> {
-  const cfg: InterceptParams = typeof params === 'object' && params !== null ? (params as InterceptParams) : {};
+  const cfg = params as InterceptParams | null;
+  if (!page || typeof cfg?.capture !== 'string' || !cfg.capture.trim()) {
+    throw new ConfigError('intercept requires a page and a non-empty capture pattern.');
+  }
   const trigger = cfg.trigger ?? '';
-  const capturePattern = cfg.capture ?? '';
-  const timeout = cfg.timeout ?? 8;
-  const selectPath = cfg.select ?? null;
-
-  if (!capturePattern) return data;
-
-  // Step 1: Inject fetch/XHR interceptor BEFORE trigger
-  await page!.installInterceptor(capturePattern);
-
-  // Step 2: Execute the trigger action
-  if (trigger.startsWith('navigate:')) {
-    const url = render(trigger.slice('navigate:'.length), { args, data });
-    await page!.goto(String(url));
-  } else if (trigger.startsWith('evaluate:')) {
-    const js = trigger.slice('evaluate:'.length);
-    await page!.evaluate(normalizeEvaluateSource(render(js, { args, data }) as string));
-  } else if (trigger.startsWith('click:')) {
-    const ref = render(trigger.slice('click:'.length), { args, data });
-    await page!.click(String(ref).replace(/^@/, ''));
-  } else if (trigger === 'scroll') {
-    await page!.scroll('down');
-  }
-
-  // Step 3: Wait for network capture (event-driven, not fixed sleep)
-  await page!.waitForCapture(timeout);
-
-  // Step 4: Retrieve captured data
-  const matchingResponses = await page!.getInterceptedRequests();
-
-  // Step 5: Select from response if specified
-  let result: unknown = matchingResponses.length === 1 ? matchingResponses[0] :
-               matchingResponses.length > 1 ? matchingResponses : data;
-
-  if (selectPath && result) {
-    let current: unknown = result;
-    for (const part of String(selectPath).split('.')) {
-      if (current && typeof current === 'object' && !Array.isArray(current)) {
-        current = (current as Record<string, unknown>)[part];
-      } else break;
+  let action: (() => Promise<unknown>) | undefined;
+  if (trigger === 'scroll') {
+    action = () => page.scroll('down');
+  } else if (trigger !== '') {
+    const match = typeof trigger === 'string' && /^(click|evaluate):([\s\S]+)$/.exec(trigger);
+    if (!match) {
+      throw new ConfigError(
+        'intercept only observes requests in the current document.',
+        'Navigate first, then use click, scroll or evaluate in that document. Read already rendered data directly.',
+      );
     }
-    result = current ?? result;
+    const [, kind, template] = match;
+    const value = prepareTemplate(template, 'intercept trigger').render({ args, data });
+    if (kind === 'click') {
+      const ref = typeof value === 'string' || typeof value === 'number' ? String(value).trim().replace(/^@/, '').trim() : '';
+      if (!ref) throw new ConfigError('intercept click requires a reference.');
+      action = () => page.click(ref);
+    } else {
+      if (typeof value !== 'string' || !value.trim()) throw new ConfigError('intercept evaluate requires a script.');
+      action = () => evaluateOnce(page, normalizeEvaluateSource(value));
+    }
+  }
+  const timeout = cfg.timeout ?? 8;
+  if (!Number.isFinite(timeout) || timeout <= 0) {
+    throw new ConfigError('intercept timeout must be a positive number of seconds.');
   }
 
-  return result;
+  await page.installInterceptor(cfg.capture);
+  await action?.();
+  await page.waitForCapture(timeout);
+  const responses = await page.getInterceptedRequests();
+  if (!responses.length) {
+    throw new EmptyResultError('intercept', 'Check the capture pattern and trigger a new request in the current document.');
+  }
+  const result = responses.length === 1 ? responses[0] : responses;
+  return cfg.select ? stepSelect(page, cfg.select, result, args) : result;
 }
