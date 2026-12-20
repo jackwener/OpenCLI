@@ -10,12 +10,8 @@
  *   browser click <ref>              // when ref is numeric
  *   browser click "<sel>" --nth <n>  // always works
  *
- * Refs are *allocated on the spot* for matched elements that were not
- * tagged by a prior snapshot: `data-opencli-ref` is set on the element
- * and a fingerprint is written into `window.__opencli_ref_identity`
- * (same shape the snapshot uses). That makes `find` a first-class entry
- * point to the ref system — agents can skip running `browser state`
- * when they already know the selector.
+ * Find shares live bindings and fingerprints with snapshot, so agents can
+ * act on a result without a prior `browser state`.
  *
  * Attributes are whitelisted to keep output small and high-signal.
  * Invisible elements are still returned so agents can reason about
@@ -28,7 +24,7 @@
  * re-uploaded files) without forcing agents to probe further.
  */
 
-import { REF_MATCH_JS } from './ref-identity.js';
+import { REF_INDEX_JS, REF_LIVE_JS } from './ref-identity.js';
 import { RENDERED_TEXT_JS } from './rendered-text.js';
 import { COMPOUND_INFO_JS, type CompoundInfo } from './compound.js';
 
@@ -63,21 +59,17 @@ const FIND_RESULTS_JS = `
   ${COMPOUND_INFO_JS}
   ${RENDERED_TEXT_JS}
   ${PICK_ATTRS_JS}
-  ${REF_MATCH_JS}
+  ${REF_INDEX_JS}
 
   function findResults(matches, roleOf) {
     const identity = (window.__opencli_ref_identity = window.__opencli_ref_identity || {});
-    const tagged = new Map();
+    const refs = liveRefs(identity);
     const reserved = new Set(Object.keys(identity));
     for (const el of document.querySelectorAll('[data-opencli-ref], [data-ref]')) {
-      const legacy = el.getAttribute('data-ref');
-      if (legacy) reserved.add(legacy);
-      const key = el.getAttribute('data-opencli-ref');
-      if (!key) continue;
-      reserved.add(key);
-      // A clone can carry its source's annotation. Neither copy can claim
-      // the old number merely by appearing first in document order.
-      tagged.set(key, tagged.has(key) ? null : el);
+      for (const attr of ['data-opencli-ref', 'data-ref']) {
+        const ref = el.getAttribute(attr);
+        if (ref) reserved.add(ref);
+      }
     }
     let maxRef = 0;
     for (const key of reserved) {
@@ -85,19 +77,12 @@ const FIND_RESULTS_JS = `
       if (Number.isSafeInteger(n) && String(n) === key && n > maxRef) maxRef = n;
     }
     function refFor(el) {
-      const key = el.getAttribute('data-opencli-ref');
-      const n = Number(key);
-      const fp = fingerprintOf(el);
-      if (Number.isSafeInteger(n) && n > 0 && String(n) === key && tagged.get(key) === el
-          && (!identity[key] || classifyMatch(identity[key], fp) !== 'mismatch')) {
-        identity[key] ??= fp;
-        return n;
-      }
+      const known = refs.get(el);
+      if (known) return Number(known);
       do {
         maxRef = maxRef === Number.MAX_SAFE_INTEGER ? 1 : maxRef + 1;
       } while (reserved.has(String(maxRef)));
-      el.setAttribute('data-opencli-ref', String(maxRef));
-      identity[maxRef] = fp;
+      identity[maxRef] = bindRef(el);
       return maxRef;
     }
     const entries = [];
@@ -126,7 +111,7 @@ export interface FindEntry {
   /** Zero-based position within the match set — pair with `--nth` on downstream commands. */
   nth: number;
   /**
-   * Numeric data-opencli-ref. Find assigns one if the element was not
+   * Numeric page reference. Find assigns one if the element was not
    * tagged by a prior snapshot, so downstream `browser click <ref>` works
    * directly off the find output without requiring `browser state` first.
    */
@@ -381,6 +366,7 @@ export function buildSemanticLocatorWaitJs(
   const inner = buildSemanticFindJs({ ...opts, limit: opts.limit ?? 6 });
   return `
     (async () => {
+      ${REF_LIVE_JS}
       const REQUIRE_UNIQUE = ${JSON.stringify(requireUnique)};
       const deadline = Date.now() + ${timeoutMs};
       const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -389,7 +375,7 @@ export function buildSemanticLocatorWaitJs(
         last = ${inner};
         if (last && last.error && last.error.code && last.error.code !== 'semantic_not_found') return last;
         if (last && !last.error && last.matches_n === 1 && last.entries && last.entries[0] && last.entries[0].visible) {
-          const el = document.querySelector('[data-opencli-ref="' + last.entries[0].ref + '"]');
+          const el = liveElement(window.__opencli_ref_identity[last.entries[0].ref]);
           if (el && el.scrollIntoView) el.scrollIntoView({ block: 'center', inline: 'center' });
           const r = el && el.getBoundingClientRect ? el.getBoundingClientRect() : null;
           if (r && r.width > 0 && r.height > 0) {

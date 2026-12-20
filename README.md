@@ -18,6 +18,30 @@
     </td>
     <td valign="middle"><b>Sponsored by <a href="https://niuproxy.com/?utm_source=OpenCLI&amp;utm_medium=OpenCLI&amp;ref=OpenCLI">NiuProxy</a></b> — NiuProxy Plus: 100TB $0.20/GB, 10TB $0.25/GB. PAY2: 10% off recharges. Promo: Nov 19–Dec 19, 2026.</td>
   </tr>
+  <tr>
+    <td width="252" valign="middle">
+      <a href="https://everyinfra.com/app?ref=opencli&amp;sub=opencli"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/everyinfra-logo-dark.png"><source media="(prefers-color-scheme: light)" srcset="assets/everyinfra-logo-light.png"><img src="assets/everyinfra-logo-light.png" width="240" height="80" alt="EveryInfra"></picture></a>
+    </td>
+    <td valign="middle"><b>Sponsored by <a href="https://everyinfra.com/app?ref=opencli&amp;sub=opencli">EveryInfra</a></b> — Pay-as-you-go REST API and hosted MCP server for 126 platforms, including X/Twitter, Xiaohongshu, TikTok, YouTube, Bilibili and Reddit. From $0.56 per 1,000 calls.</td>
+  </tr>
+  <tr>
+    <td width="252" valign="middle">
+      <a href="https://www.thordata.com/products/serp-api?op=rhea&amp;from=CLI"><img src="assets/thordata.svg" width="240" height="80" alt="Thordata"></a>
+    </td>
+    <td valign="middle"><b>Sponsored by <a href="https://www.thordata.com/products/serp-api?op=rhea&amp;from=CLI">Thordata</a></b> — Give your AI agents live Google and Bing results with Thordata’s SERP API.</td>
+  </tr>
+  <tr>
+    <td width="252" valign="middle" align="center">
+      <a href="https://ipcrazy.com/?utm_source=opencli&amp;utm_medium=sponsor&amp;ref=opencli"><img src="assets/ipcrazy.png" width="80" height="80" alt="IPCrazy"></a>
+    </td>
+    <td valign="middle"><b>Sponsored by <a href="https://ipcrazy.com/?utm_source=opencli&amp;utm_medium=sponsor&amp;ref=opencli">IPCrazy</a></b> — Clean residential &amp; static ISP proxies across 229 countries (HTTP/SOCKS5) with a built-in MCP server (@ipcrazy/mcp-server) for AI agents and browser automation — from $1.69/GB, $1 minimum top-up.</td>
+  </tr>
+  <tr>
+    <td width="252" valign="middle" align="center">
+      <a href="https://crazyrouter.com/?utm_source=opencli&amp;utm_medium=sponsor&amp;ref=opencli"><img src="assets/crazyrouter.png" width="80" height="80" alt="CrazyRouter"></a>
+    </td>
+    <td valign="middle"><b>Sponsored by <a href="https://crazyrouter.com/?utm_source=opencli&amp;utm_medium=sponsor&amp;ref=opencli">CrazyRouter</a></b> — One unified AI API gateway for Claude Code, Cursor, and AI agents: access 600+ models (Claude, GPT, Gemini, DeepSeek) with a single key, pay-as-you-go pricing, and zero subscriptions.</td>
+  </tr>
 </table>
 
 OpenCLI is a **general-purpose browser automation CLI for AI agents** and an **agent-browser alternative** (Apache-2.0, 170+ built-in site adapters). Navigate, inspect, click, fill forms, extract, and screenshot websites through your logged-in Chrome — zero cookie export and zero built-in LLM token overhead. Install: `npm install -g @jackwener/opencli` · [Compare vs browser-use / Playwright MCP / agent-browser](https://opencli.info/compare) · [Use Cases](https://opencli.info/use-cases) · [llms.txt](https://opencli.info/llms.txt) · [Migration guide](./docs/guide/agent-browser-alternative.md).
@@ -175,6 +199,20 @@ npx skills add jackwener/opencli --skill opencli-browser
 npx skills add jackwener/opencli --skill opencli-usage
 ```
 
+### Install as an agent plugin
+
+The skills are also published as a plugin marketplace (`.agents/plugins/marketplace.json`), so agents that support plugin marketplaces can install them in one step:
+
+```bash
+# Codex
+codex plugin marketplace add jackwener/OpenCLI
+codex plugin add opencli@opencli
+
+# Claude Code
+claude plugin marketplace add jackwener/OpenCLI
+claude plugin install opencli@opencli
+```
+
 OpenCLI no longer ships the sitemap skills. Older `opencli-sitemap-author` and
 `opencli-browser-sitemap` copies may remain in an agent's separate skills directory after an
 upgrade. If they remain, use the agent's removal flow if available; otherwise remove only those two
@@ -302,11 +340,13 @@ opencli xiaoyuzhou transcript 69dd0c98e2c8be31551f6a33 --output ./xiaoyuzhou-tra
 
 ## Output Formats
 
-All built-in commands support `--format` / `-f` with `json` (default), `table`, `yaml`, `md`, and `csv`.
+Adapter commands support `--format` / `-f` with `json` (default), `table`, `plain`, `yaml`, `md`, `csv`, and `jsonl` (one JSON value per line). `list --catalog` accepts `json`, `jsonl` and `yaml`.
 
 ```bash
 opencli bilibili hot -f json    # Pipe to jq or LLMs
 opencli bilibili hot -f csv     # Spreadsheet-friendly
+opencli bilibili hot -f jsonl   # One result per line
+opencli list --catalog -f jsonl # One command per line
 opencli bilibili hot -v         # Verbose: show pipeline debug steps
 ```
 
@@ -329,8 +369,10 @@ Albato, Goofish and Taobao use local adapter-subdirectory installation; see the 
 
 | Plugin | Type | Description |
 |--------|------|-------------|
+| [opencli-plugin-aistudio](https://github.com/a179-sanae/opencli-plugin-aistudio) | JS | Google AI Studio text/multimodal prompts, Nano Banana 3 image generation, TTS audio, Omni/Veo video, and live model discovery |
 | [opencli-plugin-albato](https://github.com/vecyang1/opencli-plugin-albato) | JS | Albato automation workflow management: scenario inspection, start/pause, failure diagnosis, and retry |
 | [opencli-plugin-amap](https://github.com/vecyang1/opencli-plugin-amap) | JS | AutoNavi / 高德地图 spot & route extraction, coordinate decoders (GCJ-02 & WGS-84), and SSR search |
+| [opencli-plugin-claspo](https://github.com/vecyang1/opencli-plugin-claspo) | JS | Claspo widget automation: multi-step appearance extraction, surgical text patching, and live publishing |
 | [opencli-plugin-github-trending](https://github.com/ByteYue/opencli-plugin-github-trending) | JS | GitHub Trending repositories |
 | [opencli-plugin-goofish](https://github.com/vecyang1/opencli-plugin-goofish) | JS | Goofish / 闲鱼 buyer orders, favorites, IM chat, profile, item search, and fulfillment stats |
 | [opencli-plugin-hot-digest](https://github.com/ByteYue/opencli-plugin-hot-digest) | JS | Multi-platform trending aggregator |

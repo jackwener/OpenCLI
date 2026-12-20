@@ -17,31 +17,6 @@ describe('twitter delete command', () => {
         });
         expect(page.goto).toHaveBeenCalledWith('https://x.com/alice/status/2040254679301718161?s=20');
         expect(page.wait).toHaveBeenNthCalledWith(1, { selector: '[data-testid="primaryColumn"]' });
-        expect(page.wait).toHaveBeenNthCalledWith(2, 2);
-        const script = page.evaluate.mock.calls[0][0];
-        // Article-scoping must come from the shared helper (not an inline
-        // `pathname.includes('/status/' + tweetId)` substring match — see
-        // codex-mini0 #1400 catch where `/status/123` would match
-        // `/status/1234567`). The helper emits `__twHasLinkToTarget` and
-        // `__twGetStatusIdFromHref` plus the canonical anchored regex.
-        expect(script).toContain('__twHasLinkToTarget');
-        expect(script).toContain('__twGetStatusIdFromHref');
-        expect(script).toContain("document.querySelectorAll('article')");
-        expect(script).toContain("targetArticle.querySelectorAll('button,[role=\"button\"]')");
-        expect(script).toContain("closest('article') === targetArticle");
-        expect(script).toContain(".filter(belongsToTargetArticle)");
-        // Localized "More" caret: prefer the language-agnostic data-testid, fall
-        // back to a multilingual aria-label match (zh-Hans 更多), and poll for the
-        // late-hydrating target article before giving up.
-        expect(script).toContain('[data-testid="caret"]');
-        expect(script).toContain('/^(More|更多)/');
-        expect(script).toContain('i < 20');
-        // Delete menu item is localized (删除) and must exclude the Lists item in
-        // both languages (List / 列表).
-        expect(script).toContain('删除');
-        expect(script).toContain('列表');
-        // Substring match must NOT appear — exact-id match only.
-        expect(script).not.toContain("'/status/' + tweetId");
         expect(result).toEqual([
             {
                 status: 'success',
@@ -90,18 +65,18 @@ describe('twitter delete command', () => {
                 message: 'Tweet successfully deleted.',
             },
         ]);
-        expect(page.wait).toHaveBeenNthCalledWith(2, 2);
+        expect(page.wait).toHaveBeenCalledTimes(1);
     });
     it('ignores stale non-target delete menu items that existed before opening the matched tweet menu', async () => {
         const dom = new JSDOM(`
             <body>
               <div role="menuitem" data-stale-delete>删除</div>
               <article>
-                <a href="https://x.com/bob/status/999">wrong tweet</a>
+                <a href="https://x.com/bob/status/999"><time>wrong tweet</time></a>
                 <button data-testid="caret" aria-label="更多"></button>
               </article>
               <article>
-                <a href="https://x.com/alice/status/2040254679301718161">target tweet</a>
+                <a href="https://x.com/alice/status/2040254679301718161"><time>target tweet</time></a>
                 <button data-testid="caret" aria-label="更多" data-target-caret></button>
               </article>
             </body>
@@ -175,6 +150,14 @@ describe('twitter delete command', () => {
         dom.window.document.body.appendChild(item);
         return item;
     }
+    function acknowledge(dom) {
+        const doc = dom.window.document;
+        doc.querySelector('[data-target], #target, [data-target-caret]')?.closest('article')?.remove();
+        const alert = doc.createElement('div');
+        alert.setAttribute('role', 'alert');
+        alert.textContent = 'Your post was deleted.';
+        doc.body.append(alert);
+    }
     function wireDeleteFlow(dom, clicks, { menuDelay = 0, confirmDelay = 0, state } = {}) {
         const schedule = (delay, run) => {
             if (!delay) return run();
@@ -190,7 +173,7 @@ describe('twitter delete command', () => {
             schedule(confirmDelay, () => {
                 const confirm = dom.window.document.createElement('button');
                 confirm.setAttribute('data-testid', 'confirmationSheetConfirm');
-                confirm.addEventListener('click', () => clicks.push('confirm'));
+                confirm.addEventListener('click', () => { clicks.push('confirm'); acknowledge(dom); });
                 dom.window.document.body.appendChild(confirm);
             });
         };
@@ -210,7 +193,7 @@ describe('twitter delete command', () => {
         const { dom, state } = createDeleteDom(`
             <body>
               <article data-target>
-                <a href="https://x.com/alice/status/2040254679301718161">target tweet</a>
+                <a href="https://x.com/alice/status/2040254679301718161"><time>target tweet</time></a>
                 <button aria-label="12 Replies. Reply"></button>
               </article>
             </body>
@@ -237,7 +220,7 @@ describe('twitter delete command', () => {
         const { dom, state } = createDeleteDom(`
             <body>
               <article data-target>
-                <a href="https://x.com/alice/status/2040254679301718161">target tweet</a>
+                <a href="https://x.com/alice/status/2040254679301718161"><time>target tweet</time></a>
                 <button data-testid="caret" aria-label="更多" data-target-caret></button>
               </article>
             </body>
@@ -257,11 +240,11 @@ describe('twitter delete command', () => {
         const { dom, state } = createDeleteDom(`
             <body>
               <article>
-                <a href="https://x.com/bob/status/999">wrong tweet</a>
+                <a href="https://x.com/bob/status/999"><time>wrong tweet</time></a>
                 <button data-testid="caret" aria-label="More" data-wrong-caret></button>
               </article>
               <article data-target>
-                <a href="https://x.com/alice/status/2040254679301718161">target tweet</a>
+                <a href="https://x.com/alice/status/2040254679301718161"><time>target tweet</time></a>
                 <button data-testid="caret" aria-label="More" data-target-caret></button>
               </article>
             </body>
@@ -286,7 +269,7 @@ describe('twitter delete command', () => {
         const { dom, state } = createDeleteDom(`
             <body>
               <article data-target>
-                <a href="https://x.com/alice/status/2040254679301718161">target tweet</a>
+                <a href="https://x.com/alice/status/2040254679301718161"><time>target tweet</time></a>
                 <button aria-label="12 Replies. Reply"></button>
               </article>
             </body>
@@ -309,7 +292,7 @@ describe('twitter delete command', () => {
         const { dom } = createDeleteDom(`
             <body>
               <article>
-                <a href="https://x.com/alice/status/2040254679301718161">target tweet</a>
+                <a href="https://x.com/alice/status/2040254679301718161"><time>target tweet</time></a>
               </article>
             </body>
         `);
@@ -324,7 +307,7 @@ describe('twitter delete command', () => {
         const { dom } = createDeleteDom(`
             <body>
               <article>
-                <a href="https://x.com/alice/status/2040254679301718161">target tweet</a>
+                <a href="https://x.com/alice/status/2040254679301718161"><time>target tweet</time></a>
                 <button data-testid="caret" aria-label="More" data-target-caret></button>
               </article>
             </body>
@@ -364,7 +347,7 @@ describe('twitter delete command', () => {
         const { dom } = createDeleteDom(`
             <body>
               <article>
-                <a href="https://x.com/alice/status/2040254679301718161">target tweet</a>
+                <a href="https://x.com/alice/status/2040254679301718161"><time>target tweet</time></a>
                 <button data-testid="caret" aria-label="Ещё" data-target-caret></button>
               </article>
             </body>
@@ -377,7 +360,7 @@ describe('twitter delete command', () => {
             deleteItem.addEventListener('click', () => {
                 const confirm = dom.window.document.createElement('button');
                 confirm.setAttribute('data-testid', 'confirmationSheetConfirm');
-                confirm.addEventListener('click', () => { confirmed = true; });
+                confirm.addEventListener('click', () => { confirmed = true; acknowledge(dom); });
                 dom.window.document.body.appendChild(confirm);
             });
         });
@@ -389,7 +372,7 @@ describe('twitter delete command', () => {
         const { dom } = createDeleteDom(`
             <body>
               <article>
-                <a href="https://x.com/alice/status/2040254679301718161">target tweet</a>
+                <a href="https://x.com/alice/status/2040254679301718161"><time>target tweet</time></a>
                 <button data-testid="caret" aria-label="OtherLocaleMore" data-target-caret></button>
               </article>
             </body>
@@ -405,7 +388,7 @@ describe('twitter delete command', () => {
             item.addEventListener('click', () => {
                 const confirm = dom.window.document.createElement('button');
                 confirm.setAttribute('data-testid', 'confirmationSheetConfirm');
-                confirm.addEventListener('click', () => { confirmed = true; });
+                confirm.addEventListener('click', () => { confirmed = true; acknowledge(dom); });
                 dom.window.document.body.appendChild(confirm);
             });
             dom.window.document.body.appendChild(item);
@@ -413,5 +396,65 @@ describe('twitter delete command', () => {
         const result = await dom.window.eval(__test__.buildDeleteScript('2040254679301718161'));
         expect(result).toEqual({ ok: true, message: 'Tweet successfully deleted.' });
         expect(confirmed).toBe(true);
+    });
+    const url = 'https://x.com/alice/status/123';
+    const own = `<article id="target"><a href="/alice/status/123"><time>now</time></a><button data-testid="caret"></button></article>`;
+
+    it('uses focal analytics only on the requested detail route and never probes another own post', async () => {
+        const sibling = '<article><a href="/alice/status/122"><time>earlier</time></a><button data-testid="caret"></button></article>';
+        const focal = '<article id="target"><time>now</time><a href="/alice/status/123/analytics">Views</a><button data-testid="caret"></button></article>';
+        for (const [route, expected] of [[url, ['caret', 'delete', 'confirm']], [url + '4', []]]) {
+            const { dom, state } = createDeleteDom(sibling + focal, route);
+            const clicks = [];
+            const [parent, reply] = dom.window.document.querySelectorAll('button');
+            parent.onclick = () => clicks.push('parent');
+            reply.onclick = wireDeleteFlow(dom, clicks, { state });
+            await dom.window.eval(__test__.buildDeleteScript('123'));
+            expect(clicks).toEqual(expected);
+        }
+    });
+
+    it.each([
+        '<article><div data-testid="tweetText"><a href="/bob/status/123">mention</a></div><button data-testid="caret"></button></article>',
+        '<article><a href="/alice/status/122"><time>parent</time></a><div role="link"><a href="/bob/status/123"><time>quoted</time></a></div><button data-testid="caret"></button></article>',
+        `<article>${own}</article>`,
+        own + own,
+        own.replace('<time>now</time>', 'body link'),
+        own.replace('</article>', '<a href="/alice/status/122/analytics">other</a></article>'),
+    ])('refuses ambiguous or foreign identity before any menu click (%#)', async html => {
+        const { dom } = createDeleteDom(html, url);
+        const click = vi.fn();
+        dom.window.document.addEventListener('click', click);
+        const result = await dom.window.eval(__test__.buildDeleteScript('123'));
+        expect(click).not.toHaveBeenCalled();
+        expect(result.ok).toBe(false);
+    });
+
+    it.each(['stale', 'changed', 'ambiguous', 'unacknowledged'])('does not blindly confirm or replay the %s deletion', async scenario => {
+        const { dom } = createDeleteDom(own, url);
+        const doc = dom.window.document;
+        const confirm = vi.fn();
+        const sheet = () => {
+            const button = doc.createElement('button');
+            button.dataset.testid = 'confirmationSheetConfirm';
+            button.onclick = confirm;
+            doc.body.append(button);
+        };
+        if (scenario === 'stale') sheet();
+        doc.querySelector('button').onclick = () => {
+            appendMenuItem(dom, 'Delete').onclick = () => {
+                if (scenario !== 'stale') sheet();
+                if (scenario === 'ambiguous') sheet();
+                if (scenario === 'changed') doc.querySelector('a').href = '/alice/status/122';
+            };
+        };
+        const page = { goto: vi.fn(), wait: vi.fn(), evaluate: vi.fn(s => dom.window.eval(s)), evaluateOnce: vi.fn(s => dom.window.eval(s)) };
+        const uncertain = scenario === 'unacknowledged';
+        await expect(getRegistry().get('twitter/delete').func(page, { url })).rejects.toMatchObject({
+            code: uncertain ? 'command_result_unknown' : 'COMMAND_EXEC',
+        });
+        expect(confirm).toHaveBeenCalledTimes(uncertain ? 1 : 0);
+        expect(page.evaluateOnce).toHaveBeenCalledTimes(1);
+        expect(page.evaluate).not.toHaveBeenCalled();
     });
 });
