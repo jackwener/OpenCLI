@@ -56,18 +56,26 @@ cli({
         if (!query) throw new ArgumentError('query must be a non-empty string');
         const limit = requireLimit(args.limit, 10, 50);
         const rows = [];
+        const seen = new Set();
         for (let page = 1; page <= MAX_PAGES && rows.length < limit; page++) {
             const params = page === 1 ? { query } : { query, page };
             const { body } = await hgFetchJson('/api/search/result', { params, label: 'search' });
             if (!Array.isArray(body.searchList)) {
                 throw new CommandExecutionError('hongguo search returned no searchList', 'The search API changed shape.');
             }
+            let seriesHits = 0;
+            let added = 0;
             for (const hit of body.searchList) {
                 if (!hit?.video_data) continue;
-                rows.push(parseSearchHit(hit));
+                seriesHits++;
+                const row = parseSearchHit(hit);
+                if (seen.has(row.series_id)) continue;
+                seen.add(row.series_id);
+                rows.push(row);
+                added++;
                 if (rows.length >= limit) break;
             }
-            if (!body.hasMore || body.searchList.length === 0) break;
+            if (!body.hasMore || body.searchList.length === 0 || (seriesHits > 0 && added === 0)) break;
         }
         if (!rows.length) throw new EmptyResultError(`hongguo search "${query}"`, 'No series matched.');
         return rows.map((row, idx) => ({ rank: idx + 1, ...row }));

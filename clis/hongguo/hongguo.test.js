@@ -86,9 +86,34 @@ describe('hongguo utils', () => {
     it('normalizeSeriesId accepts ids and site URLs, rejects junk', () => {
         expect(normalizeSeriesId('7706512650816982040')).toBe('7706512650816982040');
         expect(normalizeSeriesId('https://hongguoduanju.com/detail?series_id=7706512650816982040')).toBe('7706512650816982040');
+        expect(normalizeSeriesId('https://www.hongguoduanju.com/detail?series_id=7706512650816982040')).toBe('7706512650816982040');
         expect(normalizeSeriesId('https://hongguoduanju.com/player/7706512650816982040')).toBe('7706512650816982040');
+        expect(normalizeSeriesId('https://www.hongguoduanju.com/player/7706512650816982040/7706514645208534041')).toBe('7706512650816982040');
         expect(() => normalizeSeriesId('少夫人来自东北')).toThrow(ArgumentError);
         expect(() => normalizeSeriesId(' ')).toThrow(ArgumentError);
+    });
+
+    it('normalizeSeriesId rejects off-host URLs and short (<6 digit) ids', () => {
+        expect(() => normalizeSeriesId('https://evil.com/detail?series_id=7706512650816982040')).toThrow(ArgumentError);
+        expect(() => normalizeSeriesId('https://evil.com/player/7706512650816982040')).toThrow(ArgumentError);
+        expect(() => normalizeSeriesId('https://hongguoduanju.com.evil.com/detail?series_id=7706512650816982040')).toThrow(ArgumentError);
+        expect(() => normalizeSeriesId('https://not-hongguoduanju.com/player/7706512650816982040')).toThrow(ArgumentError);
+        expect(() => normalizeSeriesId('12345')).toThrow(ArgumentError);
+        expect(() => normalizeSeriesId('https://hongguoduanju.com/detail?series_id=12345')).toThrow(ArgumentError);
+        expect(() => normalizeSeriesId('https://hongguoduanju.com/player/12345')).toThrow(ArgumentError);
+    });
+
+    it('passes AbortSignal timeout to fetch in both loader and JSON helpers', async () => {
+        const fetchMock = vi.fn()
+            .mockResolvedValueOnce(htmlResponse(ssrPage(DETAIL)))
+            .mockResolvedValueOnce(jsonResponse({ ...FEED_INITIAL, has_more: false }));
+        vi.stubGlobal('fetch', fetchMock);
+
+        await cmd('detail').func({ series_id: '7706512650816982040' });
+        await cmd('feed').func({ limit: 3 });
+
+        expect(fetchMock.mock.calls[0][1]?.signal).toBeInstanceOf(AbortSignal);
+        expect(fetchMock.mock.calls[1][1]?.signal).toBeInstanceOf(AbortSignal);
     });
 
     it('requireLimit rejects out-of-range values instead of clamping', () => {
@@ -209,9 +234,17 @@ describe('hongguo rank', () => {
     });
 
     it('finds the board under a route-specific loader key and pages until the limit', async () => {
-        const board = RANK.loaderData['rank_hot-drama/page'];
-        const newBoard = { loaderData: { layout: null, 'rank_new-drama/page': board } };
-        const fetchMock = vi.fn().mockImplementation(async () => htmlResponse(ssrPage(newBoard)));
+        const page1 = structuredClone(RANK.loaderData['rank_hot-drama/page']);
+        const page2 = structuredClone(RANK.loaderData['rank_hot-drama/page']);
+        page2.content.rankList.forEach((item, i) => {
+            const id = String(7800000000000000000n + BigInt(i));
+            item.id = id;
+            item.seriesId = id;
+            item.rank = 4 + i;
+        });
+        const fetchMock = vi.fn()
+            .mockResolvedValueOnce(htmlResponse(ssrPage({ loaderData: { layout: null, 'rank_new-drama/page': page1 } })))
+            .mockResolvedValueOnce(htmlResponse(ssrPage({ loaderData: { layout: null, 'rank_new-drama/page': page2 } })));
         vi.stubGlobal('fetch', fetchMock);
 
         const rows = await cmd('rank').func({ type: 'new', limit: 5 });
@@ -272,6 +305,66 @@ describe('hongguo rank', () => {
         vi.stubGlobal('fetch', vi.fn().mockResolvedValue(htmlResponse(ssrPage({ loaderData: { layout: null } }))));
         await expect(cmd('rank').func({ type: 'hot', limit: 3 })).rejects.toThrow(/carried no rankList/);
     });
+
+    it('stops paging when a subsequent rank page returns an empty rankList', async () => {
+        const page1 = structuredClone(RANK.loaderData['rank_hot-drama/page']);
+        page1.content.pagination = { pageNum: 1, totalPages: 5 };
+        const page2 = structuredClone(page1);
+        page2.content.rankList = [];
+        page2.content.pagination = { pageNum: 2, totalPages: 5 };
+        const fetchMock = vi.fn()
+            .mockResolvedValueOnce(htmlResponse(ssrPage({ loaderData: { 'rank_hot-drama/page': page1 } })))
+            .mockResolvedValueOnce(htmlResponse(ssrPage({ loaderData: { 'rank_hot-drama/page': page2 } })));
+        vi.stubGlobal('fetch', fetchMock);
+
+        const rows = await cmd('rank').func({ type: 'hot', limit: 20 });
+        expect(rows).toHaveLength(3);
+        expect(fetchMock).toHaveBeenCalledTimes(2);
+    });
+
+    it('caps rank pagination at MAX_PAGES when totalPages is unreasonably large', async () => {
+        let pageNum = 0;
+        const template = RANK.loaderData['rank_hot-drama/page'].content.rankList[0];
+        const fetchMock = vi.fn().mockImplementation(async () => {
+            pageNum++;
+            const id = String(7900000000000000000n + BigInt(pageNum));
+            const board = {
+                content: {
+                    pagination: { pageNum, totalPages: 50 },
+                    rankList: [{ ...template, id, seriesId: id, rank: pageNum }],
+                },
+            };
+            return htmlResponse(ssrPage({ loaderData: { 'rank_hot-drama/page': board } }));
+        });
+        vi.stubGlobal('fetch', fetchMock);
+
+        const rows = await cmd('rank').func({ type: 'hot', limit: 50 });
+        expect(rows).toHaveLength(20);
+        expect(fetchMock).toHaveBeenCalledTimes(20);
+    });
+
+    it('deduplicates rank series_id across pages and stops when a page adds no new series', async () => {
+        const page1 = structuredClone(RANK.loaderData['rank_hot-drama/page']);
+        page1.content.pagination = { pageNum: 1, totalPages: 5 };
+        const page2 = structuredClone(page1);
+        const newItem = { ...page1.content.rankList[0], id: '7900000000000000099', seriesId: '7900000000000000099', rank: 4 };
+        page2.content.rankList = [page1.content.rankList[1], newItem];
+        const page3 = structuredClone(page1);
+        const fetchMock = vi.fn()
+            .mockResolvedValueOnce(htmlResponse(ssrPage({ loaderData: { 'rank_hot-drama/page': page1 } })))
+            .mockResolvedValueOnce(htmlResponse(ssrPage({ loaderData: { 'rank_hot-drama/page': page2 } })))
+            .mockResolvedValueOnce(htmlResponse(ssrPage({ loaderData: { 'rank_hot-drama/page': page3 } })));
+        vi.stubGlobal('fetch', fetchMock);
+
+        const rows = await cmd('rank').func({ type: 'hot', limit: 20 });
+        expect(rows.map((r) => r.series_id)).toEqual([
+            '7705824595416190014',
+            '7704532495357725721',
+            '7697459724635098174',
+            '7900000000000000099',
+        ]);
+        expect(fetchMock).toHaveBeenCalledTimes(3);
+    });
 });
 
 describe('hongguo search', () => {
@@ -303,13 +396,37 @@ describe('hongguo search', () => {
     });
 
     it('fetches the next page with page=2 when more results are needed', async () => {
+        const page2 = structuredClone(SEARCH);
+        page2.hasMore = false;
+        page2.searchList.forEach((hit, i) => {
+            if (hit?.video_data) hit.video_data.series_id = String(7810000000000000000n + BigInt(i));
+        });
         const fetchMock = vi.fn()
             .mockResolvedValueOnce(jsonResponse(SEARCH))
-            .mockResolvedValueOnce(jsonResponse({ ...SEARCH, hasMore: false }));
+            .mockResolvedValueOnce(jsonResponse(page2));
         vi.stubGlobal('fetch', fetchMock);
         const rows = await cmd('search').func({ query: '重生', limit: 5 });
         expect(rows).toHaveLength(5);
         expect(new URL(fetchMock.mock.calls[1][0]).searchParams.get('page')).toBe('2');
+    });
+
+    it('deduplicates search series_id across pages', async () => {
+        const page2 = structuredClone(SEARCH);
+        page2.hasMore = false;
+        const fresh = structuredClone(SEARCH.searchList[0]);
+        fresh.video_data.series_id = '7820000000000000001';
+        page2.searchList = [SEARCH.searchList[1], fresh];
+        const fetchMock = vi.fn()
+            .mockResolvedValueOnce(jsonResponse(SEARCH))
+            .mockResolvedValueOnce(jsonResponse(page2));
+        vi.stubGlobal('fetch', fetchMock);
+        const rows = await cmd('search').func({ query: '重生', limit: 10 });
+        expect(rows.map((r) => r.series_id)).toEqual([
+            '7706434810419366937',
+            '7688615525244488729',
+            '7686008653844859966',
+            '7820000000000000001',
+        ]);
     });
 
     it('surfaces the captcha challenge as a typed error, not an empty result', async () => {
@@ -382,6 +499,13 @@ describe('hongguo detail', () => {
         vi.stubGlobal('fetch', fetchMock);
         await expect(cmd('detail').func({ series_id: 'abc' })).rejects.toBeInstanceOf(ArgumentError);
         expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    it('throws CommandExecutionError when returned series_id does not match requested id', async () => {
+        const mismatched = structuredClone(DETAIL);
+        mismatched.loaderData.detail_page.seriesDetail.series_id = '9999999999999999999';
+        vi.stubGlobal('fetch', vi.fn().mockResolvedValue(htmlResponse(ssrPage(mismatched))));
+        await expect(cmd('detail').func({ series_id: '7706512650816982040' })).rejects.toBeInstanceOf(CommandExecutionError);
     });
 });
 
@@ -558,5 +682,29 @@ describe('hongguo reviews', () => {
 
         vi.stubGlobal('fetch', vi.fn().mockResolvedValue(htmlResponse('', 404)));
         await expect(cmd('reviews').func({ series_id: SID })).rejects.toBeInstanceOf(EmptyResultError);
+    });
+
+    it('throws CommandExecutionError instead of EmptyResultError when an episode page lacks seriesDetail', async () => {
+        const fetchMock = vi.fn().mockImplementation(async (url) => {
+            if (url.includes('/detail?')) return htmlResponse(ssrPage(DETAIL));
+            return htmlResponse(ssrPage({ loaderData: { [PLAYER_KEY]: { vid: VIDS[0] } } }));
+        });
+        vi.stubGlobal('fetch', fetchMock);
+        await expect(cmd('reviews').func({ series_id: SID, scope: 'episodes' })).rejects.toBeInstanceOf(CommandExecutionError);
+    });
+
+    it('throws CommandExecutionError when detail or episode page series_id mismatches requested id', async () => {
+        const badDetail = structuredClone(DETAIL);
+        badDetail.loaderData.detail_page.seriesDetail.series_id = '9999999999999999999';
+        vi.stubGlobal('fetch', vi.fn().mockResolvedValue(htmlResponse(ssrPage(badDetail))));
+        await expect(cmd('reviews').func({ series_id: SID, scope: 'series' })).rejects.toBeInstanceOf(CommandExecutionError);
+
+        const badPlayer = playerFor(VIDS[0]);
+        badPlayer.loaderData[PLAYER_KEY].seriesDetail.series_id = '9999999999999999999';
+        vi.stubGlobal('fetch', vi.fn().mockImplementation(async (url) => {
+            if (url.includes('/detail?')) return htmlResponse(ssrPage(DETAIL));
+            return htmlResponse(ssrPage(badPlayer));
+        }));
+        await expect(cmd('reviews').func({ series_id: SID, scope: 'episodes' })).rejects.toBeInstanceOf(CommandExecutionError);
     });
 });

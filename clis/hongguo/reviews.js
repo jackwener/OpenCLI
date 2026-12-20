@@ -31,6 +31,7 @@ import {
     hgFetchLoaderData,
     normalizeSeriesId,
     requireLimit,
+    requireSeriesId,
     toInt,
 } from './utils.js';
 
@@ -84,8 +85,16 @@ cli({
         if (!Number.isInteger(rounds) || rounds < 1 || rounds > 5) throw new ArgumentError('rounds must be an integer between 1 and 5');
 
         const detail = (await hgFetchLoaderData(`/detail?series_id=${seriesId}`, `reviews ${seriesId}`))?.detail_page;
-        if (!detail?.seriesDetail) {
+        const sd = detail?.seriesDetail;
+        if (!sd || typeof sd !== 'object') {
             throw new CommandExecutionError('hongguo reviews: detail page carried no seriesDetail', 'Hongguo likely changed its page structure.');
+        }
+        const detailSeriesId = requireSeriesId(sd.series_id, 'hongguo reviews detail');
+        if (detailSeriesId !== seriesId) {
+            throw new CommandExecutionError(
+                `hongguo reviews detail returned series_id=${detailSeriesId}, expected ${seriesId}`,
+                'Hongguo redirected or served a different series than requested.',
+            );
         }
 
         const rows = [];
@@ -104,14 +113,27 @@ cli({
             add(parseReviewList(detail.seriesSocialInfo?.reviews, { scope: 'series', episode: null }));
         }
         if (scope !== 'series') {
-            const vids = webEpisodeVids(detail.seriesDetail);
+            const vids = webEpisodeVids(sd);
             const episodeCount = args['all-episodes'] === true ? vids.length : Math.min(vids.length, 1);
             for (let i = 0; i < episodeCount && rows.length < limit; i++) {
                 const path = i === 0 ? `/player/${seriesId}` : `/player/${seriesId}/${vids[i]}`;
                 for (let round = 0; round < rounds && rows.length < limit; round++) {
                     const loaderData = await hgFetchLoaderData(path, `reviews ${seriesId} episode ${i + 1}`);
                     const page = findLoaderEntry(loaderData, (v) => v.seriesDetail);
-                    if (String(page?.vid ?? '') !== String(vids[i])) break;
+                    if (!page || typeof page.seriesDetail !== 'object') {
+                        throw new CommandExecutionError(
+                            `hongguo reviews ${seriesId} episode ${i + 1} page carried no seriesDetail`,
+                            'Hongguo likely changed its page structure.',
+                        );
+                    }
+                    const pageSeriesId = requireSeriesId(page.seriesDetail.series_id, `hongguo reviews episode ${i + 1}`);
+                    if (pageSeriesId !== seriesId) {
+                        throw new CommandExecutionError(
+                            `hongguo reviews episode ${i + 1} returned series_id=${pageSeriesId}, expected ${seriesId}`,
+                            'Hongguo redirected or served a different series than requested.',
+                        );
+                    }
+                    if (String(page.vid ?? '') !== String(vids[i])) break;
                     add(parseReviewList(page.episodeSocialInfo?.reviews, { scope: 'episode', episode: i + 1 }));
                 }
             }

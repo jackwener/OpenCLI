@@ -38,6 +38,8 @@ export const RANK_TYPES = {
     ai: 'hot-ai-drama',
 };
 
+const MAX_PAGES = 20;
+
 export function findRankBoard(loaderData) {
     return findLoaderEntry(loaderData, (v) => Array.isArray(v.content?.rankList));
 }
@@ -84,16 +86,25 @@ cli({
         if (!slug) throw new ArgumentError(`type must be one of: ${Object.keys(RANK_TYPES).join(', ')}`);
         const limit = requireLimit(args.limit, 20, 100);
         const rows = [];
+        const seen = new Set();
         let totalPages = 1;
-        for (let page = 1; page <= totalPages && rows.length < limit; page++) {
+        for (let page = 1; page <= totalPages && page <= MAX_PAGES && rows.length < limit; page++) {
             const path = page === 1 ? `/rank/${slug}` : `/rank/${slug}?page=${page}`;
             const board = findRankBoard(await hgFetchLoaderData(path, `rank ${type} page ${page}`));
             if (!board) throw new CommandExecutionError(`hongguo rank ${type} page ${page} carried no rankList`);
             totalPages = toInt(board.content.pagination?.totalPages) ?? 1;
-            for (const item of board.content.rankList) {
-                rows.push(parseRankItem(item));
+            const rankList = board.content.rankList;
+            if (rankList.length === 0) break;
+            let added = 0;
+            for (const item of rankList) {
+                const row = parseRankItem(item);
+                if (seen.has(row.series_id)) continue;
+                seen.add(row.series_id);
+                rows.push(row);
+                added++;
                 if (rows.length >= limit) break;
             }
+            if (added === 0) break;
         }
         if (!rows.length) throw new EmptyResultError(`hongguo rank ${type}`, 'The board is empty.');
         return rows;

@@ -18,6 +18,8 @@ import { ArgumentError, CommandExecutionError, EmptyResultError } from '@jackwen
 export const HG_BASE = 'https://hongguoduanju.com';
 export const HG_DOMAIN = 'hongguoduanju.com';
 export const HG_AID = '8662';
+const FETCH_TIMEOUT_MS = 30_000;
+const ALLOWED_HOSTS = new Set(['hongguoduanju.com', 'www.hongguoduanju.com']);
 
 const UA =
     'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 '
@@ -75,6 +77,7 @@ export async function hgFetchLoaderData(path, label) {
     try {
         resp = await fetch(`${HG_BASE}${path}`, {
             headers: { 'User-Agent': UA, Referer: `${HG_BASE}/`, 'Accept-Language': 'zh-CN,zh;q=0.9' },
+            signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
         });
     } catch (err) {
         throw new CommandExecutionError(`hongguo ${label} network error: ${err?.message || err}`);
@@ -111,6 +114,7 @@ export async function hgFetchJson(path, { method = 'GET', params = {}, body, coo
             method,
             headers,
             body: body === undefined ? undefined : JSON.stringify(body),
+            signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
         });
     } catch (err) {
         throw new CommandExecutionError(`hongguo ${label} network error: ${err?.message || err}`);
@@ -143,17 +147,40 @@ export async function hgFetchJson(path, { method = 'GET', params = {}, body, coo
     return { body: json, cookies };
 }
 
-/** Accept a bare series id or a /detail?series_id= / /player/<id> URL. */
+/** Accept a bare series id (6+ digits) or a hongguoduanju.com /detail?series_id= / /player/<id> URL. */
 export function normalizeSeriesId(input) {
     const raw = String(input ?? '').trim();
     if (!raw) throw new ArgumentError('series_id must be a non-empty value');
-    const m = raw.match(/[?&]series_id=(\d+)/) || raw.match(/\/player\/(\d+)/) || raw.match(/^(\d+)$/);
-    if (!m) {
+    if (/^https?:\/\//i.test(raw)) {
+        let url;
+        try {
+            url = new URL(raw);
+        } catch {
+            throw new ArgumentError(
+                `'${input}' does not look like a hongguo series id (6+ digits, or a hongguoduanju.com/detail?series_id=<id> URL)`,
+            );
+        }
+        if (!ALLOWED_HOSTS.has(url.hostname.toLowerCase())) {
+            throw new ArgumentError(
+                `Unsupported host '${url.hostname}': expected hongguoduanju.com or www.hongguoduanju.com`,
+            );
+        }
+        const fromQuery = url.searchParams.get('series_id');
+        const fromPath = url.pathname.match(/^\/player\/([^/]+)(?:\/[^/]+)?\/?$/)?.[1];
+        const candidate = (fromQuery ?? fromPath ?? '').trim();
+        if (!/^\d{6,}$/.test(candidate)) {
+            throw new ArgumentError(
+                `'${input}' does not look like a hongguo series id (6+ digits, or a hongguoduanju.com/detail?series_id=<id> URL)`,
+            );
+        }
+        return candidate;
+    }
+    if (!/^\d{6,}$/.test(raw)) {
         throw new ArgumentError(
-            `'${input}' does not look like a hongguo series id (digits, or a hongguoduanju.com/detail?series_id=<id> URL)`,
+            `'${input}' does not look like a hongguo series id (6+ digits, or a hongguoduanju.com/detail?series_id=<id> URL)`,
         );
     }
-    return m[1];
+    return raw;
 }
 
 /** Validate an integer limit in [1, max] without clamping. */

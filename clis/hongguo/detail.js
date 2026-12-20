@@ -31,7 +31,7 @@ function formatCast(celebrities) {
         .join(', ');
 }
 
-export function parseDetail(loaderData) {
+export function parseDetail(loaderData, expectedSeriesId) {
     const page = loaderData?.detail_page;
     const sd = page?.seriesDetail;
     if (!sd || typeof sd !== 'object') {
@@ -39,6 +39,12 @@ export function parseDetail(loaderData) {
     }
     const social = page.seriesSocialInfo || {};
     const seriesId = requireSeriesId(sd.series_id, 'hongguo detail');
+    if (expectedSeriesId && seriesId !== expectedSeriesId) {
+        throw new CommandExecutionError(
+            `hongguo detail returned series_id=${seriesId}, expected ${expectedSeriesId}`,
+            'Hongguo redirected or served a different series than requested.',
+        );
+    }
     const fields = [
         ['series_id', seriesId],
         ['title', clean(sd.series_name)],
@@ -78,6 +84,6 @@ cli({
     func: async (args) => {
         const seriesId = normalizeSeriesId(args.series_id);
         const loaderData = await hgFetchLoaderData(`/detail?series_id=${seriesId}`, `detail ${seriesId}`);
-        return parseDetail(loaderData);
+        return parseDetail(loaderData, seriesId);
     },
 });
