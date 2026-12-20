@@ -5996,6 +5996,123 @@
   },
   {
     "site": "chatgpt",
+    "name": "dot-ask",
+    "description": "Send a message to your ChatGPT dot and wait for its reply",
+    "access": "write",
+    "example": "opencli chatgpt dot-ask \"What is blocked right now?\" --timeout 600",
+    "domain": "chatgpt.com",
+    "strategy": "cookie",
+    "browser": true,
+    "args": [
+      {
+        "name": "prompt",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "Message to send"
+      },
+      {
+        "name": "timeout",
+        "type": "int",
+        "default": 300,
+        "required": false,
+        "help": "Max seconds to wait for the dot reply"
+      },
+      {
+        "name": "stable",
+        "type": "int",
+        "default": 10,
+        "required": false,
+        "help": "Seconds the transcript must stay unchanged after the dot replies"
+      },
+      {
+        "name": "markdown",
+        "type": "boolean",
+        "default": false,
+        "required": false,
+        "help": "Emit the dot reply as markdown"
+      }
+    ],
+    "columns": [
+      "dot",
+      "url",
+      "response"
+    ],
+    "type": "js",
+    "modulePath": "chatgpt/dot-ask.js",
+    "sourceFile": "chatgpt/dot-ask.js",
+    "navigateBefore": false,
+    "siteSession": "persistent"
+  },
+  {
+    "site": "chatgpt",
+    "name": "dot-read",
+    "description": "Read the latest messages in your ChatGPT dot conversation",
+    "access": "read",
+    "example": "opencli chatgpt dot-read --limit 10",
+    "domain": "chatgpt.com",
+    "strategy": "cookie",
+    "browser": true,
+    "args": [
+      {
+        "name": "limit",
+        "type": "int",
+        "default": 20,
+        "required": false,
+        "help": "Max messages to return, oldest first"
+      },
+      {
+        "name": "markdown",
+        "type": "boolean",
+        "default": false,
+        "required": false,
+        "help": "Emit dot messages as markdown"
+      }
+    ],
+    "columns": [
+      "index",
+      "role",
+      "time",
+      "text"
+    ],
+    "type": "js",
+    "modulePath": "chatgpt/dot-read.js",
+    "sourceFile": "chatgpt/dot-read.js",
+    "navigateBefore": false,
+    "siteSession": "persistent"
+  },
+  {
+    "site": "chatgpt",
+    "name": "dot-send",
+    "description": "Send a message to your ChatGPT dot without waiting for the reply",
+    "access": "write",
+    "example": "opencli chatgpt dot-send \"What needs my decision today?\"",
+    "domain": "chatgpt.com",
+    "strategy": "cookie",
+    "browser": true,
+    "args": [
+      {
+        "name": "prompt",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "Message to send"
+      }
+    ],
+    "columns": [
+      "status",
+      "dot",
+      "url",
+      "injected_text"
+    ],
+    "type": "js",
+    "modulePath": "chatgpt/dot-send.js",
+    "sourceFile": "chatgpt/dot-send.js",
+    "navigateBefore": false,
+    "siteSession": "persistent"
+  },
+  {
+    "site": "chatgpt",
     "name": "history",
     "description": "List visible ChatGPT web conversation history from the sidebar",
     "access": "read",
@@ -10641,6 +10758,155 @@
     "modulePath": "douyin/publish.js",
     "sourceFile": "douyin/publish.js",
     "navigateBefore": "https://creator.douyin.com"
+  },
+  {
+    "site": "douyin",
+    "name": "publish-article",
+    "description": "发布文章（UTF-8纯文本；默认仅预览，--publish 才提交）",
+    "access": "write",
+    "domain": "creator.douyin.com",
+    "strategy": "cookie",
+    "browser": true,
+    "args": [
+      {
+        "name": "body-file",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "UTF-8 纯文本正文文件（≤20000字，保留分段；不解析 HTML/Markdown）"
+      },
+      {
+        "name": "title",
+        "type": "str",
+        "required": true,
+        "help": "文章标题（≤30字）"
+      },
+      {
+        "name": "summary",
+        "type": "str",
+        "default": "",
+        "required": false,
+        "help": "文章摘要（≤30字）"
+      },
+      {
+        "name": "cover",
+        "type": "str",
+        "default": "",
+        "required": false,
+        "help": "封面图片路径；提交或保存草稿时必填"
+      },
+      {
+        "name": "visibility",
+        "type": "str",
+        "default": "private",
+        "required": false,
+        "help": "默认仅自己可见",
+        "choices": [
+          "public",
+          "friends",
+          "private"
+        ]
+      },
+      {
+        "name": "publish",
+        "type": "bool",
+        "default": false,
+        "required": false,
+        "help": "明确授权提交发布；结果未知时不自动重试"
+      },
+      {
+        "name": "save-draft",
+        "type": "bool",
+        "default": false,
+        "required": false,
+        "help": "暂存离开；不能与 --publish 同用"
+      }
+    ],
+    "columns": [
+      "status",
+      "kind",
+      "title",
+      "visibility",
+      "submitted",
+      "verification",
+      "message"
+    ],
+    "type": "js",
+    "modulePath": "douyin/publish-article.js",
+    "sourceFile": "douyin/publish-article.js",
+    "navigateBefore": false,
+    "siteSession": "persistent"
+  },
+  {
+    "site": "douyin",
+    "name": "publish-images",
+    "description": "发布多图图文（默认只填写预览；--publish 才提交，--save-draft 存草稿）",
+    "access": "write",
+    "domain": "creator.douyin.com",
+    "strategy": "cookie",
+    "browser": true,
+    "args": [
+      {
+        "name": "images",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "1–35 张本地图片路径，逗号分隔（jpg/png/webp，单张 ≤50MB）"
+      },
+      {
+        "name": "title",
+        "type": "str",
+        "required": true,
+        "help": "图文标题（≤20字）"
+      },
+      {
+        "name": "caption",
+        "type": "str",
+        "default": "",
+        "required": false,
+        "help": "图文正文（≤1000字；话题实体请在预览中人工确认）"
+      },
+      {
+        "name": "visibility",
+        "type": "str",
+        "default": "private",
+        "required": false,
+        "help": "默认仅自己可见",
+        "choices": [
+          "public",
+          "friends",
+          "private"
+        ]
+      },
+      {
+        "name": "publish",
+        "type": "bool",
+        "default": false,
+        "required": false,
+        "help": "明确授权提交发布；结果未知时不自动重试"
+      },
+      {
+        "name": "save-draft",
+        "type": "bool",
+        "default": false,
+        "required": false,
+        "help": "暂存离开；不能与 --publish 同用"
+      }
+    ],
+    "columns": [
+      "status",
+      "kind",
+      "title",
+      "visibility",
+      "submitted",
+      "verification",
+      "message"
+    ],
+    "type": "js",
+    "modulePath": "douyin/publish-images.js",
+    "sourceFile": "douyin/publish-images.js",
+    "navigateBefore": false,
+    "siteSession": "persistent"
   },
   {
     "site": "douyin",
@@ -28061,7 +28327,7 @@
   {
     "site": "pinterest",
     "name": "board-pins",
-    "description": "List pins inside a Pinterest board",
+    "description": "List pins inside a Pinterest board or board section",
     "access": "read",
     "domain": "www.pinterest.com",
     "strategy": "cookie",
@@ -28079,7 +28345,28 @@
         "type": "int",
         "default": 25,
         "required": false,
-        "help": "Number of pins (max 100)"
+        "help": "Number of pins (max 1000)"
+      },
+      {
+        "name": "bookmark",
+        "type": "string",
+        "default": "",
+        "required": false,
+        "help": "Resume from the nextBookmark of a previous call"
+      },
+      {
+        "name": "section",
+        "type": "string",
+        "default": "",
+        "required": false,
+        "help": "Only list pins in this board section (id or slug)"
+      },
+      {
+        "name": "include-sections",
+        "type": "bool",
+        "default": false,
+        "required": false,
+        "help": "Also list pins filed in sections (default: board root only)"
       }
     ],
     "columns": [
@@ -28088,8 +28375,14 @@
       "description",
       "pinner",
       "board",
+      "link",
+      "domain",
+      "createdAt",
+      "mediaType",
+      "altText",
       "imageUrl",
-      "url"
+      "url",
+      "nextBookmark"
     ],
     "type": "js",
     "modulePath": "pinterest/board-pins.js",
@@ -28210,7 +28503,7 @@
   {
     "site": "pinterest",
     "name": "board-update",
-    "description": "Update the name, description, or privacy of your board",
+    "description": "Update the name, description, or privacy of your board, or archive it",
     "access": "write",
     "domain": "www.pinterest.com",
     "strategy": "cookie",
@@ -28245,12 +28538,27 @@
           "public",
           "secret"
         ]
+      },
+      {
+        "name": "archive",
+        "type": "bool",
+        "default": false,
+        "required": false,
+        "help": "Archive the board (hides it from your profile; pins are kept)"
+      },
+      {
+        "name": "unarchive",
+        "type": "bool",
+        "default": false,
+        "required": false,
+        "help": "Restore an archived board"
       }
     ],
     "columns": [
       "boardId",
       "name",
       "privacy",
+      "archived",
       "url"
     ],
     "type": "js",
@@ -28261,7 +28569,7 @@
   {
     "site": "pinterest",
     "name": "download",
-    "description": "Download a pin's original image to disk",
+    "description": "Download the media of a pin, or of every pin on a board / board section",
     "access": "read",
     "domain": "www.pinterest.com",
     "strategy": "cookie",
@@ -28270,9 +28578,9 @@
       {
         "name": "pin",
         "type": "string",
-        "required": true,
+        "required": false,
         "positional": true,
-        "help": "Pin id or pin URL, e.g. 1234567890123456"
+        "help": "Pin id or pin URL, e.g. 1234567890123456 (omit when using --board)"
       },
       {
         "name": "output",
@@ -28280,13 +28588,51 @@
         "default": "./pinterest-downloads",
         "required": false,
         "help": "Output directory"
+      },
+      {
+        "name": "board",
+        "type": "string",
+        "default": "",
+        "required": false,
+        "help": "Download every pin on this board instead: <username>/<slug>, board URL, or board id"
+      },
+      {
+        "name": "section",
+        "type": "string",
+        "default": "",
+        "required": false,
+        "help": "With --board: only this board section (id or slug)"
+      },
+      {
+        "name": "limit",
+        "type": "int",
+        "default": 25,
+        "required": false,
+        "help": "With --board: number of pins (max 1000)"
+      },
+      {
+        "name": "bookmark",
+        "type": "string",
+        "default": "",
+        "required": false,
+        "help": "With --board: resume from the nextBookmark of a previous call"
+      },
+      {
+        "name": "timeout",
+        "type": "int",
+        "default": 600,
+        "required": false,
+        "help": "Max seconds for the whole download (default 600)"
       }
     ],
     "columns": [
       "pinId",
+      "index",
+      "type",
       "status",
       "size",
-      "path"
+      "path",
+      "nextBookmark"
     ],
     "type": "js",
     "modulePath": "pinterest/download.js",
@@ -28316,10 +28662,20 @@
       "description",
       "pinner",
       "board",
+      "boardId",
+      "boardUrl",
+      "section",
+      "sectionId",
       "saveCount",
       "commentCount",
       "link",
+      "domain",
+      "createdAt",
+      "mediaType",
+      "altText",
+      "isRepin",
       "imageUrl",
+      "videoUrl",
       "url"
     ],
     "type": "js",
@@ -28330,7 +28686,7 @@
   {
     "site": "pinterest",
     "name": "pin-create",
-    "description": "Create a pin from a remote image URL onto a board",
+    "description": "Create a pin from an image URL or a local image file onto a board",
     "access": "write",
     "domain": "www.pinterest.com",
     "strategy": "cookie",
@@ -28341,7 +28697,7 @@
         "type": "string",
         "required": true,
         "positional": true,
-        "help": "Direct image URL Pinterest can fetch (not a page URL), e.g. https://example.com/image.jpg"
+        "help": "Direct image URL Pinterest can fetch (not a page URL), or a local image file path, e.g. https://example.com/image.jpg"
       },
       {
         "name": "board",
@@ -28376,6 +28732,13 @@
         "default": "",
         "required": false,
         "help": "Destination link for the pin"
+      },
+      {
+        "name": "alt-text",
+        "type": "string",
+        "default": "",
+        "required": false,
+        "help": "Alt text describing the image"
       }
     ],
     "columns": [
@@ -28426,8 +28789,43 @@
   },
   {
     "site": "pinterest",
+    "name": "pin-delete-batch",
+    "description": "Delete multiple of your own pins from a comma-separated pin list",
+    "access": "write",
+    "domain": "www.pinterest.com",
+    "strategy": "cookie",
+    "browser": true,
+    "args": [
+      {
+        "name": "pins",
+        "type": "string",
+        "required": true,
+        "positional": true,
+        "help": "Comma-separated pin ids or pin URLs, e.g. 1234567890123456,2345678901234567"
+      },
+      {
+        "name": "confirm",
+        "type": "bool",
+        "default": false,
+        "required": false,
+        "help": "Actually delete — without it nothing is touched"
+      }
+    ],
+    "columns": [
+      "pinId",
+      "deleted",
+      "status",
+      "message"
+    ],
+    "type": "js",
+    "modulePath": "pinterest/pin-delete-batch.js",
+    "sourceFile": "pinterest/pin-delete-batch.js",
+    "navigateBefore": "https://www.pinterest.com"
+  },
+  {
+    "site": "pinterest",
     "name": "pin-update",
-    "description": "Update a pin's title, description, link, or board",
+    "description": "Update a pin's title, description, link, alt text, or board",
     "access": "write",
     "domain": "www.pinterest.com",
     "strategy": "cookie",
@@ -28443,9 +28841,8 @@
       {
         "name": "title",
         "type": "string",
-        "default": "",
         "required": false,
-        "help": "New pin title"
+        "help": "New pin title (pass \"\" to clear)"
       },
       {
         "name": "description",
@@ -28460,18 +28857,23 @@
         "help": "New destination link (pass \"\" to clear)"
       },
       {
+        "name": "alt-text",
+        "type": "string",
+        "required": false,
+        "help": "New alt text (pass \"\" to clear)"
+      },
+      {
         "name": "board",
         "type": "string",
         "default": "",
         "required": false,
-        "help": "Move the pin to this board: <username>/<slug>, board URL, or board id"
+        "help": "Move the pin to this board: <username>/<slug>, board URL, or board id (lands on the board root unless --section is given)"
       },
       {
         "name": "section",
         "type": "string",
-        "default": "",
         "required": false,
-        "help": "Move the pin to this board section id or slug (requires --board)"
+        "help": "With --board: board section id or slug to move the pin into (\"\" = board root)"
       }
     ],
     "columns": [
@@ -28483,6 +28885,73 @@
     "type": "js",
     "modulePath": "pinterest/pin-update.js",
     "sourceFile": "pinterest/pin-update.js",
+    "navigateBefore": "https://www.pinterest.com"
+  },
+  {
+    "site": "pinterest",
+    "name": "pin-update-batch",
+    "description": "Update or move multiple pins from a comma-separated pin list",
+    "access": "write",
+    "domain": "www.pinterest.com",
+    "strategy": "cookie",
+    "browser": true,
+    "args": [
+      {
+        "name": "pins",
+        "type": "string",
+        "required": true,
+        "positional": true,
+        "help": "Comma-separated pin ids or pin URLs, e.g. 1234567890123456,2345678901234567"
+      },
+      {
+        "name": "title",
+        "type": "string",
+        "required": false,
+        "help": "New pin title (pass \"\" to clear)"
+      },
+      {
+        "name": "description",
+        "type": "string",
+        "required": false,
+        "help": "New pin description (pass \"\" to clear)"
+      },
+      {
+        "name": "link",
+        "type": "string",
+        "required": false,
+        "help": "New destination link (pass \"\" to clear)"
+      },
+      {
+        "name": "alt-text",
+        "type": "string",
+        "required": false,
+        "help": "New alt text (pass \"\" to clear)"
+      },
+      {
+        "name": "board",
+        "type": "string",
+        "default": "",
+        "required": false,
+        "help": "Move the pins to this board: <username>/<slug>, board URL, or board id (lands on the board root unless --section is given)"
+      },
+      {
+        "name": "section",
+        "type": "string",
+        "required": false,
+        "help": "With --board: board section id or slug to move the pins into (\"\" = board root)"
+      }
+    ],
+    "columns": [
+      "pinId",
+      "title",
+      "board",
+      "url",
+      "status",
+      "message"
+    ],
+    "type": "js",
+    "modulePath": "pinterest/pin-update-batch.js",
+    "sourceFile": "pinterest/pin-update-batch.js",
     "navigateBefore": "https://www.pinterest.com"
   },
   {
@@ -28528,6 +28997,49 @@
   },
   {
     "site": "pinterest",
+    "name": "save-batch",
+    "description": "Save multiple pins to your profile or a board from a comma-separated pin list",
+    "access": "write",
+    "domain": "www.pinterest.com",
+    "strategy": "cookie",
+    "browser": true,
+    "args": [
+      {
+        "name": "pins",
+        "type": "string",
+        "required": true,
+        "positional": true,
+        "help": "Comma-separated pin ids or pin URLs to repin, e.g. 1234567890123456,2345678901234567"
+      },
+      {
+        "name": "board",
+        "type": "string",
+        "required": false,
+        "help": "Target board: <username>/<slug>, board URL, or board id (omit to save to your profile)"
+      },
+      {
+        "name": "section",
+        "type": "string",
+        "default": "",
+        "required": false,
+        "help": "Optional board section id or slug (requires --board)"
+      }
+    ],
+    "columns": [
+      "sourcePinId",
+      "pinId",
+      "board",
+      "url",
+      "status",
+      "message"
+    ],
+    "type": "js",
+    "modulePath": "pinterest/save-batch.js",
+    "sourceFile": "pinterest/save-batch.js",
+    "navigateBefore": "https://www.pinterest.com"
+  },
+  {
+    "site": "pinterest",
     "name": "search-boards",
     "description": "Search for boards on Pinterest",
     "access": "read",
@@ -28547,7 +29059,7 @@
         "type": "int",
         "default": 25,
         "required": false,
-        "help": "Number of boards (max 100)"
+        "help": "Number of boards (max 500)"
       }
     ],
     "columns": [
@@ -28584,7 +29096,19 @@
         "type": "int",
         "default": 25,
         "required": false,
-        "help": "Number of pins (max 100)"
+        "help": "Number of pins (max 300)"
+      },
+      {
+        "name": "scope",
+        "type": "string",
+        "default": "pins",
+        "required": false,
+        "help": "pins (everything), my_pins (your own pins, needs login), or videos",
+        "choices": [
+          "pins",
+          "my_pins",
+          "videos"
+        ]
       }
     ],
     "columns": [
@@ -28593,6 +29117,11 @@
       "description",
       "pinner",
       "board",
+      "link",
+      "domain",
+      "createdAt",
+      "mediaType",
+      "altText",
       "imageUrl",
       "url"
     ],
@@ -28622,7 +29151,7 @@
         "type": "int",
         "default": 25,
         "required": false,
-        "help": "Number of users (max 100)"
+        "help": "Number of users (max 500)"
       }
     ],
     "columns": [
@@ -28692,7 +29221,14 @@
         "type": "int",
         "default": 25,
         "required": false,
-        "help": "Number of boards (max 250)"
+        "help": "Number of boards (max 500)"
+      },
+      {
+        "name": "bookmark",
+        "type": "string",
+        "default": "",
+        "required": false,
+        "help": "Resume from the nextBookmark of a previous call"
       },
       {
         "name": "sort",
@@ -28705,15 +29241,33 @@
           "alphabetical",
           "custom"
         ]
+      },
+      {
+        "name": "privacy",
+        "type": "string",
+        "default": "all",
+        "required": false,
+        "help": "Only boards with this privacy (secret needs you to be the owner)",
+        "choices": [
+          "all",
+          "public",
+          "secret"
+        ]
       }
     ],
     "columns": [
       "boardId",
       "name",
+      "description",
       "pinCount",
       "sectionCount",
       "privacy",
-      "url"
+      "followerCount",
+      "collaboratorCount",
+      "createdAt",
+      "coverImageUrl",
+      "url",
+      "nextBookmark"
     ],
     "type": "js",
     "modulePath": "pinterest/user-boards.js",
@@ -28741,7 +29295,14 @@
         "type": "int",
         "default": 25,
         "required": false,
-        "help": "Number of pins (max 100)"
+        "help": "Number of pins (max 1000)"
+      },
+      {
+        "name": "bookmark",
+        "type": "string",
+        "default": "",
+        "required": false,
+        "help": "Resume from the nextBookmark of a previous call"
       }
     ],
     "columns": [
@@ -28750,8 +29311,14 @@
       "description",
       "pinner",
       "board",
+      "link",
+      "domain",
+      "createdAt",
+      "mediaType",
+      "altText",
       "imageUrl",
-      "url"
+      "url",
+      "nextBookmark"
     ],
     "type": "js",
     "modulePath": "pinterest/user-pins.js",
@@ -39150,7 +39717,9 @@
       "tweets",
       "likes",
       "verified",
-      "created_at"
+      "created_at",
+      "avatar",
+      "user_id"
     ],
     "type": "js",
     "modulePath": "twitter/profile.js",
@@ -39342,7 +39911,7 @@
   {
     "site": "twitter",
     "name": "search",
-    "description": "Search Twitter/X for tweets, with optional --from / --has / --exclude / --product filters mapped to X's search operators",
+    "description": "Search Twitter/X for tweets (or accounts with --type people), with optional --from / --has / --exclude / --product filters mapped to X's search operators",
     "access": "read",
     "domain": "x.com",
     "strategy": "cookie",
@@ -39360,17 +39929,28 @@
         "type": "string",
         "default": "top",
         "required": false,
-        "help": "Legacy alias for --product. Kept for backwards compatibility; if --product is set it wins.",
+        "help": "Legacy alias for --product. Kept for backwards compatibility; if --product is set it wins. Tweet search only (rejected with --type people).",
         "choices": [
           "top",
           "live"
         ]
       },
       {
+        "name": "type",
+        "type": "string",
+        "default": "tweets",
+        "required": false,
+        "help": "tweets (default) returns tweet rows; people reads the People tab and returns account rows {user_id, screen_name, name, bio, followers, verified, url, avatar}.",
+        "choices": [
+          "tweets",
+          "people"
+        ]
+      },
+      {
         "name": "product",
         "type": "string",
         "required": false,
-        "help": "Which X search tab to read: top (default), live (Latest), photos, videos. Maps to the f= URL param.",
+        "help": "Which X search tab to read: top (default), live (Latest), photos, videos. Maps to the f= URL param. Tweet search only (rejected with --type people).",
         "choices": [
           "top",
           "live",
@@ -39382,13 +39962,13 @@
         "name": "from",
         "type": "string",
         "required": false,
-        "help": "Restrict to tweets authored by <user>. Leading @ is stripped. Equivalent to appending `from:<user>` to the query."
+        "help": "Restrict to tweets authored by <user>. Leading @ is stripped. Equivalent to appending `from:<user>` to the query. Tweet search only (rejected with --type people)."
       },
       {
         "name": "has",
         "type": "string",
         "required": false,
-        "help": "Restrict to tweets that have media|images|videos|links|replies. Maps to X's `filter:<has>` operator.",
+        "help": "Restrict to tweets that have media|images|videos|links|replies. Maps to X's `filter:<has>` operator. Tweet search only (rejected with --type people).",
         "choices": [
           "media",
           "images",
@@ -39401,7 +39981,7 @@
         "name": "exclude",
         "type": "string",
         "required": false,
-        "help": "Exclude tweets matching <type>: replies|retweets|media|links. Maps to X's `-filter:<x>` operator (retweets → -filter:nativeretweets).",
+        "help": "Exclude tweets matching <type>: replies|retweets|media|links. Maps to X's `-filter:<x>` operator (retweets → -filter:nativeretweets). Tweet search only (rejected with --type people).",
         "choices": [
           "replies",
           "retweets",
@@ -39414,7 +39994,7 @@
         "type": "int",
         "default": 15,
         "required": false,
-        "help": "Maximum number of tweets to return (default 15). Result count after server-side filtering."
+        "help": "Maximum number of results to return (default 15). Result count after server-side filtering."
       },
       {
         "name": "coverage",
@@ -39428,7 +40008,7 @@
         "type": "int",
         "default": 0,
         "required": false,
-        "help": "When set to N>0, re-rank the results by weighted engagement (likes×1 + retweets×3 + replies×2 + bookmarks×5 + log10(views+1)×0.5) and return the top N. Default 0 keeps X's native ordering."
+        "help": "When set to N>0, re-rank tweet results by weighted engagement (likes×1 + retweets×3 + replies×2 + bookmarks×5 + log10(views+1)×0.5) and return the top N. Default 0 keeps X's native ordering. Tweet search only (rejected with --type people)."
       }
     ],
     "columns": [
@@ -39449,6 +40029,12 @@
       "media_durations",
       "card",
       "quoted_tweet",
+      "user_id",
+      "screen_name",
+      "name",
+      "followers",
+      "verified",
+      "avatar",
       "author_verified"
     ],
     "type": "js",
@@ -43454,6 +44040,12 @@
       "likes",
       "collects",
       "comments",
+      "shares",
+      "impressions",
+      "followers_gained",
+      "avg_watch_sec",
+      "cover_ctr",
+      "cover_url",
       "url"
     ],
     "type": "js",
@@ -43529,7 +44121,7 @@
   {
     "site": "xiaohongshu",
     "name": "creator-stats",
-    "description": "小红书创作者数据总览 (观看/点赞/收藏/评论/分享/涨粉，含每日趋势)",
+    "description": "小红书创作者数据总览 (观看/曝光/完播/互动/涨粉，含每日趋势)",
     "access": "read",
     "domain": "creator.xiaohongshu.com",
     "strategy": "cookie",
@@ -43804,7 +44396,7 @@
   {
     "site": "xiaohongshu",
     "name": "follow",
-    "description": "关注小红书用户 (profile UI automation)",
+    "description": "关注小红书用户（走页面 store 的 toFollow 接口，已关注时返回 already_following=true 而不报错）",
     "access": "write",
     "domain": "www.xiaohongshu.com",
     "strategy": "cookie",
@@ -43819,8 +44411,11 @@
       }
     ],
     "columns": [
-      "status",
+      "ok",
       "user_id",
+      "already_following",
+      "status",
+      "verified",
       "url"
     ],
     "type": "js",
@@ -43864,6 +44459,85 @@
     "modulePath": "xiaohongshu/liked.js",
     "sourceFile": "xiaohongshu/liked.js",
     "navigateBefore": false
+  },
+  {
+    "site": "xiaohongshu",
+    "name": "live-comment-send",
+    "description": "在小红书直播间发送一条评论（发送后以输入框清空 + 评论流出现为后置证据）",
+    "access": "write",
+    "domain": "www.xiaohongshu.com",
+    "strategy": "ui",
+    "browser": true,
+    "args": [
+      {
+        "name": "room-url",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "Live room URL (https://www.xiaohongshu.com/livestream/<room_id>) or bare numeric room id"
+      },
+      {
+        "name": "text",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "Comment text (max 200 chars)"
+      }
+    ],
+    "columns": [
+      "status",
+      "room_id",
+      "msg",
+      "comment_id"
+    ],
+    "type": "js",
+    "modulePath": "xiaohongshu/live-comment-send.js",
+    "sourceFile": "xiaohongshu/live-comment-send.js",
+    "navigateBefore": false,
+    "siteSession": "persistent"
+  },
+  {
+    "site": "xiaohongshu",
+    "name": "live-comments",
+    "description": "采集小红书直播间评论流（页内 MutationObserver 持续捕获，跨调用不丢）",
+    "access": "read",
+    "domain": "www.xiaohongshu.com",
+    "strategy": "cookie",
+    "browser": true,
+    "args": [
+      {
+        "name": "room-url",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "Live room URL (https://www.xiaohongshu.com/livestream/<room_id>) or bare numeric room id"
+      },
+      {
+        "name": "duration",
+        "type": "int",
+        "default": 15,
+        "required": false,
+        "help": "Seconds to collect before draining (0-60; 0 = drain what accumulated since the last call)"
+      },
+      {
+        "name": "limit",
+        "type": "int",
+        "default": 200,
+        "required": false,
+        "help": "Maximum comments to return"
+      }
+    ],
+    "columns": [
+      "seq",
+      "kind",
+      "nickname",
+      "msg"
+    ],
+    "type": "js",
+    "modulePath": "xiaohongshu/live-comments.js",
+    "sourceFile": "xiaohongshu/live-comments.js",
+    "navigateBefore": false,
+    "siteSession": "persistent"
   },
   {
     "site": "xiaohongshu",
@@ -43928,7 +44602,7 @@
     "description": "小红书通知 (mentions/likes/connections)",
     "access": "read",
     "domain": "www.xiaohongshu.com",
-    "strategy": "intercept",
+    "strategy": "cookie",
     "browser": true,
     "args": [
       {
@@ -43936,7 +44610,12 @@
         "type": "str",
         "default": "mentions",
         "required": false,
-        "help": "Notification type: mentions, likes, or connections"
+        "help": "Notification type: mentions, likes, or connections",
+        "choices": [
+          "mentions",
+          "likes",
+          "connections"
+        ]
       },
       {
         "name": "limit",
@@ -43957,7 +44636,7 @@
     "type": "js",
     "modulePath": "xiaohongshu/notifications.js",
     "sourceFile": "xiaohongshu/notifications.js",
-    "navigateBefore": true
+    "navigateBefore": false
   },
   {
     "site": "xiaohongshu",
@@ -44020,6 +44699,69 @@
     "type": "js",
     "modulePath": "xiaohongshu/publish.js",
     "sourceFile": "xiaohongshu/publish.js",
+    "navigateBefore": false
+  },
+  {
+    "site": "xiaohongshu",
+    "name": "publish-video",
+    "description": "小红书发布视频笔记 (creator center UI automation)",
+    "access": "write",
+    "domain": "creator.xiaohongshu.com",
+    "strategy": "cookie",
+    "browser": true,
+    "args": [
+      {
+        "name": "content",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "笔记正文"
+      },
+      {
+        "name": "title",
+        "type": "str",
+        "required": true,
+        "help": "笔记标题 (最多20字)"
+      },
+      {
+        "name": "video",
+        "type": "str",
+        "required": true,
+        "help": "视频文件路径 (.mp4/.mov，视频内容以文件实际类型校验)"
+      },
+      {
+        "name": "topics",
+        "type": "str",
+        "required": false,
+        "help": "话题标签，逗号分隔，不含 # 号；无法精确匹配时整体失败"
+      },
+      {
+        "name": "cover",
+        "type": "str",
+        "required": false,
+        "help": "自定义封面图片路径 (.png/.jpg)，上传失败即中止发布"
+      },
+      {
+        "name": "declaration",
+        "type": "str",
+        "required": false,
+        "help": "内容类型声明：ai = 笔记含AI合成内容"
+      },
+      {
+        "name": "draft",
+        "type": "bool",
+        "default": false,
+        "required": false,
+        "help": "保存为草稿，不直接发布"
+      }
+    ],
+    "columns": [
+      "status",
+      "detail"
+    ],
+    "type": "js",
+    "modulePath": "xiaohongshu/publish-video.js",
+    "sourceFile": "xiaohongshu/publish-video.js",
     "navigateBefore": false
   },
   {
