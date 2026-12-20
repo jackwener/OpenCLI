@@ -111,6 +111,78 @@ describe('ChatGPT file upload scope',()=>{
     await expect(uploadChatGPTFiles(f.page,[f.file])).resolves.toMatchObject({ok:false});
     expect(f.page.setFileInput).not.toHaveBeenCalled();
   });
+  it('keeps portal ambiguity fail-closed even when portal inputs have different accept attributes',async()=>{
+    const f=fixture('<input type="file" accept="image/*" multiple><input type="file" multiple>');
+    f.scope.querySelector('input').remove();
+    const img=path.join(path.dirname(f.file),'photo.png');
+    fs.writeFileSync(img,'PNG');
+    await expect(uploadChatGPTFiles(f.page,[img])).resolves.toMatchObject({ok:false});
+    expect(f.page.setFileInput).not.toHaveBeenCalled();
+  });
+  it('selects the uniquely most specific local composer input among multiple compatible inputs',async()=>{
+    const f=fixture();
+    f.scope.insertAdjacentHTML('afterbegin',
+      '<input type="file" accept="image/*" capture>' +
+      '<input type="file" accept="image/*,video/*">' +
+      '<input type="file" accept="image/*" multiple>',
+    );
+    const img=path.join(path.dirname(f.file),'photo.png');
+    fs.writeFileSync(img,'PNG');
+    f.page.setFileInput.mockImplementation(async(_files,selector)=>{
+      const chosen=f.document.querySelector(selector);
+      expect(chosen.getAttribute('accept')).toBe('image/*');
+      expect(chosen.multiple).toBe(true);
+      chip(f.document,f.scope,'photo.png');
+    });
+    await expect(uploadChatGPTFiles(f.page,[img])).resolves.toMatchObject({ok:true});
+    expect(f.page.setFileInput).toHaveBeenCalledTimes(1);
+    expect(f.page.evaluateOnce).not.toHaveBeenCalled();
+  });
+  it.each([
+    ['identical generic inputs','<input type="file" multiple>','notes.txt'],
+    ['tied image inputs','<input type="file" accept="image/*" multiple><input type="file" accept="image/*" multiple>','photo.png'],
+  ])('rejects top-score ties when scoring local composer inputs (%s)',async(_label,extraInputs,filename)=>{
+    const f=fixture();
+    f.scope.insertAdjacentHTML('afterbegin',extraInputs);
+    const targetFile=path.join(path.dirname(f.file),filename);
+    if(!fs.existsSync(targetFile))fs.writeFileSync(targetFile,'Synthetic');
+    await expect(uploadChatGPTFiles(f.page,[targetFile])).resolves.toMatchObject({ok:false});
+    expect(f.page.setFileInput).not.toHaveBeenCalled();
+  });
+  it('does not trigger chunked fallback or double-upload when React clears input.files after setFileInput',async()=>{
+    const f=fixture();
+    const input=f.scope.querySelector('input');
+    Object.defineProperty(input,'files',{writable:true,value:[]});
+    f.dom.window.File=File;
+    f.dom.window.DataTransfer=class {constructor(){this.files=[];this.items={add:file=>this.files.push(file)};}};
+    const onChange=vi.fn();
+    input.__reactProps$test={onChange};
+    f.page.setFileInput.mockImplementation(async()=>{
+      // Simulate React ingesting the file and immediately clearing input.value = ''
+      input.files=[];
+    });
+    let polls=0;
+    f.page.sleep.mockImplementation(async()=>{
+      polls+=1;
+      if(polls===2)chip(f.document,f.scope,'notes.txt');
+    });
+    await expect(uploadChatGPTFiles(f.page,[f.file])).resolves.toMatchObject({ok:true});
+    expect(f.page.setFileInput).toHaveBeenCalledTimes(1);
+    expect(f.page.evaluateOnce).not.toHaveBeenCalled();
+    expect(onChange).not.toHaveBeenCalled();
+  });
+  it('accepts timestamp deduplication suffixes like photo(20261218-192936).png',async()=>{
+    const f=fixture();
+    const img=path.join(path.dirname(f.file),'photo.png');
+    fs.writeFileSync(img,'PNG');
+    f.page.setFileInput.mockImplementation(async()=>chip(f.document,f.scope,'photo(20261218-192936).png'));
+    await expect(uploadChatGPTFiles(f.page,[img])).resolves.toMatchObject({ok:true});
+  });
+  it.each(['notes(-).txt','notes(---).txt','notes(-1).txt','notes(1-).txt','notes(1--2).txt','notes(1-2-3).txt'])('rejects malformed deduplication suffix %s',async badLabel=>{
+    const f=fixture();
+    f.page.setFileInput.mockImplementation(async()=>chip(f.document,f.scope,badLabel));
+    await expect(uploadChatGPTFiles(f.page,[f.file])).resolves.toMatchObject({ok:false});
+  });
   it('does not replay final file assignment after an uncertain transport failure', async () => {
     const f = fixture();
     const input = f.scope.querySelector('input');
