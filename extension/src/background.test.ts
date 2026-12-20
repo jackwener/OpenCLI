@@ -3964,4 +3964,454 @@ describe('background tab isolation', () => {
 
     expect(await retry).toMatchObject({ id: 'recover-container', ok: true });
   });
+
+  it('tracks multi-tab ownedTabIds across tabs new, openerTabId popups, tabs select/close, worker recovery, and releaseLease', async () => {
+    const onCreatedListeners: Array<(tab: chrome.tabs.Tab) => void | Promise<void>> = [];
+    const { chrome, tabs } = createChromeMock();
+    (chrome.tabs as any).onCreated = {
+      addListener: vi.fn((fn: (tab: chrome.tabs.Tab) => void) => { onCreatedListeners.push(fn); }),
+    };
+    vi.stubGlobal('chrome', chrome);
+
+    const mod = await import('./background');
+    const key = browserKey('multi-tab');
+
+    // Create initial tab 1 in owned interactive container
+    const first = await mod.__test__.handleTabs(
+      { id: 't1', action: 'tabs', op: 'new-fresh', session: 'multi-tab', surface: 'browser' },
+      key,
+    );
+    expect(first).toMatchObject({ ok: true, page: 'target-1' });
+    tabs.find((t) => t.id === 1)!.url = 'https://one.example/';
+
+    // Open second tab via tabs new
+    const second = await mod.__test__.handleTabs(
+      { id: 't2', action: 'tabs', op: 'new', url: 'https://two.example/', session: 'multi-tab', surface: 'browser' },
+      key,
+    );
+    expect(second).toMatchObject({ ok: true, page: 'target-10' });
+
+    // Simulate a target="_blank" popup opened by tab 10
+    const popupTab = {
+      id: 25,
+      windowId: 1,
+      openerTabId: 10,
+      url: 'https://popup.example/',
+      title: 'Popup',
+      active: true,
+      status: 'complete',
+      groupId: -1,
+    };
+    tabs.push(popupTab);
+    for (const listener of onCreatedListeners) {
+      await listener(popupTab as chrome.tabs.Tab);
+    }
+
+    // tabs list returns ALL 3 tabs in the session instead of 1-tab blindness
+    const listed = await mod.__test__.handleTabs(
+      { id: 'list-all', action: 'tabs', op: 'list', session: 'multi-tab', surface: 'browser' },
+      key,
+    );
+    expect(listed.ok).toBe(true);
+    expect((listed.data as Array<{ page: string; url: string }>).map((t) => t.page)).toEqual([
+      'target-1',
+      'target-10',
+      'target-25',
+    ]);
+
+    // Select index 0 (target-1) updates preferredTabId while preserving all 3 ownedTabIds
+    const selected = await mod.__test__.handleTabs(
+      { id: 'sel-0', action: 'tabs', op: 'select', index: 0, session: 'multi-tab', surface: 'browser' },
+      key,
+    );
+    expect(selected).toMatchObject({ ok: true, page: 'target-1' });
+    expect(mod.__test__.getSession(key)?.preferredTabId).toBe(1);
+    expect([...(mod.__test__.getSession(key)?.ownedTabIds ?? [])]).toEqual([1, 10, 25]);
+
+    // Reconcile from storage.session preserves all 3 ownedTabIds across worker restarts
+    await mod.__test__.reconcileTargetLeaseRegistry();
+    expect([...(mod.__test__.getSession(key)?.ownedTabIds ?? [])]).toEqual([1, 10, 25]);
+
+    // Closing 1 tab in a multi-tab session keeps the remaining tabs alive
+    const closedPopup = await mod.__test__.handleTabs(
+      { id: 'close-2', action: 'tabs', op: 'close', index: 2, session: 'multi-tab', surface: 'browser' },
+      key,
+    );
+    expect(closedPopup).toMatchObject({ ok: true, data: { closed: 'target-25' } });
+    expect([...(mod.__test__.getSession(key)?.ownedTabIds ?? [])]).toEqual([1, 10]);
+
+    // Releasing the lease cleans up extra owned tabs too (no leaked tab 1!)
+    await mod.__test__.handleCommand({
+      id: 'close-session',
+      action: 'close-window',
+      session: 'multi-tab',
+      surface: 'browser',
+    });
+    expect(chrome.tabs.remove).toHaveBeenCalledWith(1);
+    expect(mod.__test__.getSession(key)).toBeNull();
+  });
+
+  it('finish handoff detaches debugger, ungroups from OpenCLI Browser, clears lease/timers, and leaves live pages untouched', async () => {
+    const { chrome, tabs, groups } = createChromeMock();
+    vi.stubGlobal('chrome', chrome);
+
+    const mod = await import('./background');
+    const key = browserKey('deliverable');
+    await mod.__test__.handleTabs(
+      { id: 'f-new', action: 'tabs', op: 'new-fresh', session: 'deliverable', surface: 'browser' },
+      key,
+    );
+    tabs.find((t) => t.id === 1)!.url = 'https://report.example/ready';
+    expect(groups).toHaveLength(1);
+    expect(tabs.find((t) => t.id === 1)?.groupId).toBe(groups[0].id);
+
+    chrome.tabs.update.mockClear();
+    chrome.tabs.remove.mockClear();
+
+    const finished = await mod.__test__.handleCommand({
+      id: 'finish-handoff',
+      action: 'finish',
+      finishMode: 'handoff',
+      session: 'deliverable',
+      surface: 'browser',
+    });
+
+    expect(finished).toMatchObject({
+      ok: true,
+      data: {
+        finished: true,
+        mode: 'handoff',
+        handedOffPages: ['target-1'],
+        closedPages: [],
+      },
+    });
+    // Tab ungrouped, live URL untouched (not navigated to idle.html or removed!), lease & alarm cleared
+    expect(tabs.find((t) => t.id === 1)?.groupId).toBe(-1);
+    expect(tabs.find((t) => t.id === 1)?.url).toBe('https://report.example/ready');
+    expect(chrome.tabs.remove).not.toHaveBeenCalled();
+    expect(chrome.tabs.update).not.toHaveBeenCalled();
+    expect(mod.__test__.getSession(key)).toBeNull();
+  });
+
+  it('finish close keeps keepPages via handoff and closes remaining owned tabs while never closing borrowed bound tabs', async () => {
+    const { chrome, tabs } = createChromeMock();
+    vi.stubGlobal('chrome', chrome);
+
+    const mod = await import('./background');
+    const key = browserKey('partial-keep');
+    await mod.__test__.handleTabs(
+      { id: 'p1', action: 'tabs', op: 'new-fresh', session: 'partial-keep', surface: 'browser' },
+      key,
+    );
+    tabs.find((t) => t.id === 1)!.url = 'https://scratch.example/';
+    await mod.__test__.handleTabs(
+      { id: 'p2', action: 'tabs', op: 'new', url: 'https://keep.example/', session: 'partial-keep', surface: 'browser' },
+      key,
+    );
+
+    const res = await mod.__test__.handleCommand({
+      id: 'finish-partial',
+      action: 'finish',
+      finishMode: 'close',
+      keepPages: ['target-10'],
+      session: 'partial-keep',
+      surface: 'browser',
+    });
+
+    expect(res).toMatchObject({
+      ok: true,
+      data: {
+        finished: true,
+        mode: 'close',
+        handedOffPages: ['target-10'],
+        closedPages: ['target-1'],
+      },
+    });
+    expect(chrome.tabs.remove).toHaveBeenCalledWith(1);
+    expect(chrome.tabs.remove).not.toHaveBeenCalledWith(10);
+    expect(tabs.find((t) => t.id === 10)?.groupId).toBe(-1);
+
+    // Borrowed bound session never closes its user tab even under finishMode: 'close'
+    chrome.tabs.remove.mockClear();
+    const boundKey = browserKey('borrowed-finish');
+    mod.__test__.setSession(boundKey, { windowId: 2, owned: false, preferredTabId: 2 });
+    const boundFinish = await mod.__test__.handleCommand({
+      id: 'finish-bound',
+      action: 'finish',
+      finishMode: 'close',
+      session: 'borrowed-finish',
+      surface: 'browser',
+    });
+    expect(boundFinish).toMatchObject({
+      ok: true,
+      data: { finished: true, ownership: 'borrowed', handedOffPages: ['target-2'], closedPages: [] },
+    });
+    expect(chrome.tabs.remove).not.toHaveBeenCalled();
+    expect(mod.__test__.getSession(boundKey)).toBeNull();
+  });
+
+  it('supports explicit bindTabId and bindUrl without manual window focus while preserving fail-closed bind_identity_mismatch', async () => {
+    const { chrome, tabs } = createChromeMock();
+    tabs.push(
+      { id: 41, windowId: 9, url: 'https://dashboard.example/billing', title: 'Billing', active: false, status: 'complete', groupId: -1 },
+      { id: 42, windowId: 9, url: 'https://dup.example/a', title: 'Dup A', active: false, status: 'complete', groupId: -1 },
+      { id: 43, windowId: 9, url: 'https://dup.example/b', title: 'Dup B', active: false, status: 'complete', groupId: -1 },
+    );
+    vi.stubGlobal('chrome', chrome);
+
+    const mod = await import('./background');
+
+    // Ambiguous bindUrl fails closed with matching tab previews
+    const ambig = await mod.__test__.handleBind(
+      { id: 'b-ambig', action: 'bind', bindUrl: 'dup.example', session: 'b1' },
+      browserKey('b1'),
+    );
+    expect(ambig).toMatchObject({ ok: false, errorCode: 'bound_tab_ambiguous' });
+
+    // Unique bindUrl binds background window 9 tab 41 directly
+    const byUrl = await mod.__test__.handleBind(
+      { id: 'b-url', action: 'bind', bindUrl: 'dashboard.example/billing', session: 'b1' },
+      browserKey('b1'),
+    );
+    expect(byUrl).toMatchObject({ ok: true, page: 'target-41' });
+
+    // Explicit bindTabId binds tab 42 directly and snapshots origin
+    const byId = await mod.__test__.handleBind(
+      { id: 'b-id', action: 'bind', bindTabId: 42, session: 'b2' },
+      browserKey('b2'),
+    );
+    expect(byId).toMatchObject({
+      ok: true,
+      page: 'target-42',
+      data: expect.objectContaining({
+        identity: expect.objectContaining({ tabId: 42, origin: 'https://dup.example' }),
+      }),
+    });
+
+    // Cross-origin drift still fails closed with bind_identity_mismatch
+    tabs.find((t) => t.id === 42)!.url = 'https://attacker.example/';
+    const drifted = await mod.__test__.handleCommand({
+      id: 'b-drift',
+      action: 'exec',
+      code: '1',
+      session: 'b2',
+      surface: 'browser',
+    });
+    expect(drifted).toMatchObject({ ok: false, errorCode: 'bind_identity_mismatch' });
+  });
+
+  it('executes atomic interact fill, press, check/uncheck, select-option, wait, frameIndex, pageMeta, and preserves mid-interact dialog errors', async () => {
+    const { chrome } = createChromeMock();
+    const events: Array<(source: any, method: string, params: any) => void> = [];
+    chrome.debugger.onEvent.addListener = vi.fn((fn: any) => { events.push(fn); });
+
+    let checkedState = false;
+    let triggerDialogOnNextPress = false;
+    vi.mocked(chrome.debugger.sendCommand).mockImplementation(async (_target: any, method: string, params?: any) => {
+      if (triggerDialogOnNextPress && method === 'Input.dispatchMouseEvent' && params?.type === 'mousePressed') {
+        triggerDialogOnNextPress = false;
+        for (const fn of events) {
+          fn({ tabId: 2 }, 'Page.javascriptDialogOpening', { type: 'confirm', message: 'Delete item?', url: 'https://user.example/' });
+        }
+        return {};
+      }
+      const expr = typeof params?.expression === 'string' ? params.expression : '';
+      if (method === 'Page.getFrameTree') {
+        return {
+          frameTree: {
+            frame: { id: 'root', url: 'https://user.example/' },
+            childFrames: [{ frame: { id: 'oopif-1', url: 'https://embed.example/form', name: 'embed' } }],
+          },
+        };
+      }
+      if (method === 'Target.getTargets') {
+        return { targetInfos: [{ targetId: 'oopif-1', type: 'iframe', url: 'https://embed.example/form' }] };
+      }
+      if (method === 'DOM.getFrameOwner') return { backendNodeId: 77 };
+      if (method === 'DOM.getBoxModel') return { model: { content: [100, 200, 400, 200, 400, 500, 100, 500] } };
+      if (method === 'Runtime.evaluate') {
+        if (expr.includes('nativeRole')) {
+          return {
+            result: {
+              value: {
+                matches_n: 1,
+                match_level: 'exact',
+                state: 'visible',
+                rect: { x: 15, y: 25, w: 50, h: 20 },
+                tag: 'input',
+                visibilityState: 'visible',
+              },
+            },
+          };
+        }
+        if (expr.includes('filledInPage')) {
+          return { result: { value: { ok: true, mode: 'input', inputType: 'text', hadContent: false, filledInPage: false } } };
+        }
+        if (expr.includes('normalizedActual')) {
+          return { result: { value: { ok: true, actual: 'hello@opencli.dev', expected: 'hello@opencli.dev', length: 17, mode: 'input' } } };
+        }
+        if (expr.includes('not_checkable')) {
+          return { result: { value: { ok: true, checked: checkedState, disabled: false, kind: 'checkbox' } } };
+        }
+        if (expr.includes('not_selectable')) {
+          return { result: { value: { ok: true, values: ['pro'], labels: ['Pro Plan'] } } };
+        }
+        if (expr.startsWith('typeof document.visibilityState')) {
+          return { result: { value: 'visible' } };
+        }
+        return { result: { value: true } };
+      }
+      if (method === 'Input.dispatchMouseEvent' && params?.type === 'mouseReleased') {
+        checkedState = true;
+      }
+      return {};
+    });
+    vi.stubGlobal('chrome', chrome);
+
+    const mod = await import('./background');
+    await mod.__test__.handleBind({ id: 'bind-i', action: 'bind', session: 'default' }, browserKey('default'));
+
+    // 1. Atomic fill returns verified value + pageMeta
+    const fillRes = await mod.__test__.handleCommand({
+      id: 'i-fill',
+      action: 'interact',
+      op: 'fill',
+      value: 'hello@opencli.dev',
+      locator: { role: 'textbox', label: 'Email' },
+      session: 'default',
+      surface: 'browser',
+    });
+    expect(fillRes).toMatchObject({
+      ok: true,
+      pageMeta: { url: 'https://user.example', title: 'user', dialog: null },
+      data: expect.objectContaining({
+        filled: true,
+        verified: true,
+        actual: 'hello@opencli.dev',
+        pageMeta: { url: 'https://user.example', title: 'user', dialog: null },
+      }),
+    });
+    expect(chrome.debugger.sendCommand).toHaveBeenCalledWith(
+      { tabId: 2 },
+      'Input.insertText',
+      { text: 'hello@opencli.dev' },
+    );
+
+    // 2. Atomic check toggles unchecked -> checked (changed: true), then second check is idempotent (changed: false)
+    const check1 = await mod.__test__.handleCommand({
+      id: 'i-check-1',
+      action: 'interact',
+      op: 'check',
+      locator: { role: 'checkbox', name: 'Agree' },
+      session: 'default',
+      surface: 'browser',
+    });
+    expect(check1).toMatchObject({ ok: true, data: expect.objectContaining({ checked: true, changed: true }) });
+
+    const check2 = await mod.__test__.handleCommand({
+      id: 'i-check-2',
+      action: 'interact',
+      op: 'check',
+      locator: { role: 'checkbox', name: 'Agree' },
+      session: 'default',
+      surface: 'browser',
+    });
+    expect(check2).toMatchObject({ ok: true, data: expect.objectContaining({ checked: true, changed: false }) });
+
+    // 3. Atomic select-option & press (without locator)
+    const selOpt = await mod.__test__.handleCommand({
+      id: 'i-sel',
+      action: 'interact',
+      op: 'select-option',
+      value: 'pro',
+      locator: { role: 'combobox', label: 'Plan' },
+      session: 'default',
+      surface: 'browser',
+    });
+    expect(selOpt).toMatchObject({ ok: true, data: expect.objectContaining({ value: 'pro', label: 'Pro Plan' }) });
+
+    const pressRes = await mod.__test__.handleCommand({
+      id: 'i-press',
+      action: 'interact',
+      op: 'press',
+      key: 'Control+Enter',
+      session: 'default',
+      surface: 'browser',
+    });
+    expect(pressRes).toMatchObject({ ok: true, data: expect.objectContaining({ pressed: true, key: 'Control+Enter' }) });
+
+    // 4. Cross-frame frameIndex click adds iframe content box offset (100+15=115, 200+25=225)
+    const frameClick = await mod.__test__.handleCommand({
+      id: 'i-frame-click',
+      action: 'interact',
+      op: 'click',
+      frameIndex: 0,
+      locator: { role: 'button', name: 'Pay' },
+      session: 'default',
+      surface: 'browser',
+    });
+    expect(frameClick).toMatchObject({ ok: true, data: expect.objectContaining({ clicked: true }) });
+    expect(chrome.debugger.sendCommand).toHaveBeenCalledWith(
+      { tabId: 2 },
+      'Input.dispatchMouseEvent',
+      expect.objectContaining({ type: 'mousePressed', x: 115, y: 225 }),
+    );
+
+    // 5. Mid-interact JS dialog preserves exact javascript_dialog_open error code + dialog/console actions work
+    triggerDialogOnNextPress = true;
+
+    const dialogClick = await mod.__test__.handleCommand({
+      id: 'i-dialog-click',
+      action: 'interact',
+      op: 'click',
+      locator: { role: 'button', name: 'Delete' },
+      session: 'default',
+      surface: 'browser',
+    });
+    expect(dialogClick).toMatchObject({
+      ok: false,
+      errorCode: 'javascript_dialog_open',
+    });
+
+    // Resolve the dialog via action: 'dialog' and read console via action: 'console'
+    for (const fn of events) {
+      fn({ tabId: 2 }, 'Runtime.consoleAPICalled', {
+        type: 'info',
+        args: [{ type: 'string', value: 'deleted item' }],
+        timestamp: 1_760_000_000_000,
+      });
+    }
+
+    const dlgStatus = await mod.__test__.handleCommand({
+      id: 'dlg-status',
+      action: 'dialog',
+      dialogAction: 'status',
+      session: 'default',
+      surface: 'browser',
+    });
+    expect(dlgStatus).toMatchObject({
+      ok: true,
+      data: { open: true, dialog: expect.objectContaining({ type: 'confirm', message: 'Delete item?' }) },
+    });
+
+    const dlgDismiss = await mod.__test__.handleCommand({
+      id: 'dlg-dismiss',
+      action: 'dialog',
+      dialogAction: 'dismiss',
+      session: 'default',
+      surface: 'browser',
+    });
+    expect(dlgDismiss).toMatchObject({ ok: true, data: expect.objectContaining({ open: false, handled: 'dismiss' }) });
+
+    const consoleRes = await mod.__test__.handleCommand({
+      id: 'c-read',
+      action: 'console',
+      session: 'default',
+      surface: 'browser',
+    });
+    expect(consoleRes).toMatchObject({
+      ok: true,
+      data: { messages: [expect.objectContaining({ type: 'info', text: 'deleted item' })] },
+    });
+  });
 });
