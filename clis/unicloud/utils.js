@@ -66,7 +66,9 @@ export async function loadSpaces(page, navigate = true) {
     for (let i = 0; i < 20; i++) {
         const state = await page.evaluate(`(${readSpacesDOM.toString()})()`);
         lastState = state;
-        if (!state?.auth) throw new AuthRequiredError('unicloud.dcloud.net.cn', '请先在浏览器登录 uniCloud');
+        if (!state || typeof state !== 'object') throw new CommandExecutionError('无法识别 uniCloud 服务空间页面状态');
+        if (state.auth === false) throw new AuthRequiredError('unicloud.dcloud.net.cn', '请先在浏览器登录 uniCloud');
+        if (state.auth !== true) throw new CommandExecutionError('无法识别 uniCloud 登录状态');
         if (state.ready && state.entries.length && state.entries.every(raw => raw.rawId && raw.rawName)) {
             return state.entries.map(raw => {
                 if (!raw.rawId || !raw.rawName) throw new CommandExecutionError('服务空间表格缺少名称或 SpaceID');
@@ -200,7 +202,7 @@ export function inspectPaymentDOM(expected, submit = false) {
     const details = info.expand_info;
     const packageId = { aliyun: 'free', alipay: 'public_cloudd_cd_cn_free_bag' }[expected.provider];
     const productCode = { aliyun: 'ali_cloud_space', alipay: 'alipay_cloud_space' }[expected.provider];
-    const zero = value => value === 0 || value === '0.00';
+    const zero = value => value === 0 || value === '0' || value === '0.0' || value === '0.00';
     if (vm.uniPay.order_id !== ids[0] || details?.buyType !== 2 || details.businessType !== 1 || details.spaceId !== expected.space_id || details.spaceName !== expected.name || details.provider !== expected.provider || details.duration !== 1 || info.product_code !== productCode || info.skuInfo?.version?.value !== packageId || !zero(info.real_amount) || !zero(info.total_amount)) return { kind: 'unsafe', reason: '订单数据与免费空间续期不一致' };
     const amounts = [...roots[0].querySelectorAll('.pc-pay-order-detial-code-info-subtitle')].filter(visible);
     const types = [...roots[0].querySelectorAll('.pc-pay-order-detial-content .content-item-latest')].filter(visible);

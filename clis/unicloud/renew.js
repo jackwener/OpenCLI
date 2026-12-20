@@ -1,5 +1,5 @@
 import { cli, Strategy } from '@jackwener/opencli/registry';
-import { CommandExecutionError } from '@jackwener/opencli/errors';
+import { AuthRequiredError, CommandExecutionError } from '@jackwener/opencli/errors';
 import { checkOrder, confirmFreeOrder, inspectOrderDOM, loadOrder, loadSpaces, orderUrl, parseExpiry, selectSpace, validateRenewArgs } from './utils.js';
 
 cli({
@@ -27,17 +27,21 @@ cli({
         if (!confirm) return result('preview', space.expires_at, quote.notices);
         if (typeof page.evaluateOnce !== 'function') throw new CommandExecutionError('当前浏览器不支持单次提交，请更新 OpenCLI；未执行续费');
         // evaluateOnce 禁止导航错误后的脚本重放，避免重复创建订单。
+        let submitted;
         try {
-            const submitted = await page.evaluateOnce(`(${inspectOrderDOM.toString()})(${JSON.stringify(expected)}, true)`);
-            checkOrder(submitted);
-            if (submitted.kind !== 'submitted') throw new CommandExecutionError('提交时订单未就绪；未执行续费');
+            submitted = await page.evaluateOnce(`(${inspectOrderDOM.toString()})(${JSON.stringify(expected)}, true)`);
         } catch (error) {
+            if (error instanceof AuthRequiredError) throw error;
             throw new CommandExecutionError('续费提交未确认，请先运行 unicloud spaces 核对到期时间，勿直接重试', error?.code === 'COMMAND_EXEC' ? error.message : undefined);
         }
+        // checkOrder 在点击前就返回 auth/unsafe/loading，不应误报为「已提交未确认」。
+        checkOrder(submitted);
+        if (submitted.kind !== 'submitted') throw new CommandExecutionError('提交时订单未就绪；未执行续费');
         // 平台先创建订单，再进入订单确认页；必须完成0元确认才算续期。
         try {
             await confirmFreeOrder(page, { space_id: space.space_id, name: space.name, provider: space.provider });
         } catch (error) {
+            if (error instanceof AuthRequiredError) throw error;
             throw new CommandExecutionError('免费订单确认未完成，请先核对订单中心与到期时间，勿直接重试续费', error?.code === 'COMMAND_EXEC' ? error.message : undefined);
         }
         // 平台完成订单后才会延长控制台到期时间，轮询只读页面，不重复提交。

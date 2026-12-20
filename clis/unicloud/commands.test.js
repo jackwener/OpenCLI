@@ -265,4 +265,21 @@ describe('uniCloud 续费命令的副作用边界', () => {
         await expect(getRegistry().get('unicloud/spaces').func(page)).rejects.toMatchObject({ code: 'TIMEOUT' });
         page.close();
     });
+    it('服务空间页面返回空值时报 COMMAND_EXEC 而不是 AUTH_REQUIRED', async () => {
+        const page = createDOMPage();
+        page.evaluate.mockResolvedValue(null);
+        await expect(getRegistry().get('unicloud/spaces').func(page)).rejects.toMatchObject({ code: 'COMMAND_EXEC' });
+        page.close();
+    });
+    it('提交前登录失效或订单校验拒绝直接透传原因，不误报已提交未确认', async () => {
+        const page = createDOMPage();
+        page.evaluateOnce.mockResolvedValueOnce({ kind: 'auth' });
+        await expect(renew().func(page, { space: demo('alipay').space_id, confirm: true })).rejects.toMatchObject({ code: 'AUTH_REQUIRED' });
+        page.evaluateOnce.mockResolvedValueOnce({ kind: 'unsafe', reason: '价格已变化' });
+        await expect(renew().func(page, { space: demo('alipay').space_id, confirm: true })).rejects.toMatchObject({
+            code: 'COMMAND_EXEC',
+            message: '价格已变化',
+        });
+        page.close();
+    });
 });
