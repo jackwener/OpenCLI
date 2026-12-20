@@ -3,6 +3,7 @@ import { JSDOM } from 'jsdom';
 import { getRegistry } from '@jackwener/opencli/registry';
 import { userCommand, parseProfileCapture } from './user.js';
 import { BROWSER_HELPERS } from './utils.js';
+import { followingCommand } from './following.js';
 import './auth.js';
 const doms = [];
 afterEach(() => { for (const dom of doms.splice(0)) dom.window.close(); });
@@ -76,12 +77,73 @@ describe('TikTok capture parsing', () => {
         expect(parseProfileCapture(entry([], false, { captureComplete: false }), 'sec-nasa')).toBeNull();
         expect(parseProfileCapture(entry([], false, { url: 'https://evil.invalid/api/post/item_list/?secUid=sec-nasa' }), 'sec-nasa')).toBeNull();
     });
+    it('keeps query parameters and upstream response text out of API errors', async () => {
+        const f = fixture();
+        f.dom.window.fetch = vi.fn(async () => ({ ok: false, status: 403, text: async () => 'private response' }));
+        await expect(f.dom.window.eval(`(async()=>{${BROWSER_HELPERS};return await fetchJson('/api/user/list/?msToken=fixture');})()`))
+            .rejects.toThrow(/^HTTP 403 from \/api\/user\/list\/$/);
+    });
     it('shared fetch helper rejects empty successful API bodies', async () => {
         const f = fixture(); f.dom.window.fetch = vi.fn(async () => ({ ok: true, text: async () => '' }));
         await expect(f.dom.window.eval(`(async()=>{${BROWSER_HELPERS};return await fetchJson('/api/user/detail/');})()`)).rejects.toThrow(/empty response/);
     });
 });
 describe('TikTok current identity', () => {
+    it('respects an explicit sign-out over embedded viewer data', async () => {
+        const f = fixture([], { __DEFAULT_SCOPE__: { 'webapp.app-context': { user: { secUid: 'stale' } } } });
+        f.dom.window.__$UNIVERSAL_DATA$__ = { __DEFAULT_SCOPE__: { 'webapp.app-context': { user: null } } };
+        await expect(getRegistry().get('tiktok/whoami').func(f.page)).rejects.toMatchObject({ code: 'AUTH_REQUIRED' });
+    });
+
+    it.each(['account change', 'server failure', 'invalid rows', 'repeated cursor'])('rejects partial following on %s', async failure => {
+        const f = fixture();
+        const user = { secUid: 'self' };
+        f.dom.window.__$UNIVERSAL_DATA$__ = { __DEFAULT_SCOPE__: { 'webapp.app-context': { user } } };
+        let calls = 0;
+        f.dom.window.fetch = vi.fn(async () => {
+            calls++;
+            if (calls > 1 && failure === 'server failure') return { ok: false, status: 503, text: async () => '' };
+            if (failure === 'account change') user.secUid = 'changed';
+            const data = calls > 1 && failure === 'invalid rows'
+                ? { userList: [{ profile: {} }] }
+                : { userList: [{ user: { uniqueId: 'one' } }], hasMore: true, minCursor: '99' };
+            return { ok: true, text: async () => JSON.stringify(data) };
+        });
+        await expect(followingCommand.func(f.page, { limit: 2 })).rejects.toMatchObject({
+            code: failure === 'account change' ? 'AUTH_REQUIRED' : 'COMMAND_EXEC',
+        });
+        expect(calls).toBeLessThanOrEqual(2);
+    });
+
+    it('keeps large cursor strings exact across pages', async () => {
+        const f = fixture([], { __DEFAULT_SCOPE__: { 'webapp.app-context': { user: { secUid: 'me' } } } });
+        const cursor = '9007199254740993';
+        f.dom.window.fetch = vi.fn(async url => {
+            const next = new URL(url).searchParams.get('minCursor') !== '0';
+            return { ok: true, text: async () => JSON.stringify({ userList: [{ user: { uniqueId: next ? 'two' : 'one' } }],
+                has_more: next ? 0 : 1, min_cursor: cursor }) };
+        });
+        expect((await followingCommand.func(f.page, { limit: 2 })).map(row => row.username)).toEqual(['one', 'two']);
+        expect(new URL(f.dom.window.fetch.mock.calls[1][0]).searchParams.get('minCursor')).toBe(cursor);
+    });
+
+    it('keeps server errors distinct from a signed-out session during identity lookup', async () => {
+        const f = fixture();
+        f.dom.window.fetch = vi.fn(async () => ({ ok: false, status: 503, text: async () => '' }));
+        await expect(followingCommand.func(f.page, { limit: 2 })).rejects.toMatchObject({ code: 'COMMAND_EXEC' });
+    });
+
+    it('uses the live viewer for both following and whoami, even when viewing a different profile', async () => {
+        const f = fixture();
+        f.dom.window.__$UNIVERSAL_DATA$__ = { __DEFAULT_SCOPE__: { 'webapp.app-context': { user: { sec_uid: 'self', uniqueId: 'me' } } } };
+        f.dom.window.fetch = vi.fn(async () => ({ ok: true, text: async () => JSON.stringify({ userList: [{ user: { uniqueId: 'followed' } }] }) }));
+        expect(await followingCommand.func(f.page, { limit: 1 })).toMatchObject([{ username: 'followed' }]);
+        expect(f.dom.window.fetch).toHaveBeenCalledTimes(1);
+        const url = new URL(f.dom.window.fetch.mock.calls[0][0], f.dom.window.location.href);
+        expect(url.pathname).toBe('/api/user/list/');
+        expect(url.searchParams.get('secUid')).toBe('self');
+        expect(await getRegistry().get('tiktok/whoami').func(f.page)).toMatchObject({ sec_uid: 'self', username: 'me' });
+    });
     it('reads app-context user without owner flags', async () => {
         const f = fixture([], { __DEFAULT_SCOPE__: { 'webapp.app-context': { user: { secUid: 'self', uniqueId: 'me', nickName: 'Me' } }, 'webapp.user-detail': { userInfo: { user: { secUid: 'other', uniqueId: 'someone' } } } } });
         expect(await getRegistry().get('tiktok/whoami').func(f.page)).toMatchObject({ logged_in: true, sec_uid: 'self', username: 'me', nickname: 'Me' });

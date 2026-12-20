@@ -34,6 +34,47 @@ async function startServer(handler: http.RequestListener): Promise<string> {
 // Windows runners occasionally exceed the default 5s timeout on the first
 // http.createServer + downloadMedia roundtrip (cold-start cost on a loaded VM).
 describe('media downloads', { retry: process.platform === 'win32' ? 2 : 0 }, () => {
+  it('uses the browser cookie scope for direct media too', async () => {
+    let seen: string | undefined;
+    const url = await startServer((req, res) => {
+      seen = req.headers.cookie;
+      res.end('image');
+    });
+    const output = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-media-'));
+    tempDirs.push(output);
+    await downloadMedia([{ type: 'image', url }], {
+      output, verbose: false,
+      browserCookies: [
+        { name: 'session', value: 'one', domain: 'origin.example' },
+        { name: 'local', value: 'two', domain: '127.0.0.1' },
+      ],
+    });
+    expect(seen).toBe('local=two');
+  });
+
+  it('rejects a subdirectory outside the output root before creating it', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-media-'));
+    tempDirs.push(dir);
+    const output = path.join(dir, 'out');
+    for (const subdir of ['../escape', '..\\escape', path.join(dir, 'absolute')]) {
+      await expect(downloadMedia([{ type: 'image', url: 'invalid' }], { output, subdir, verbose: false }))
+        .rejects.toThrow(/subdirectory/i);
+    }
+    expect(fs.readdirSync(dir)).toEqual([]);
+  });
+
+  it('does not follow a linked media directory', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-media-'));
+    tempDirs.push(dir);
+    const output = path.join(dir, 'out');
+    fs.mkdirSync(output);
+    fs.symlinkSync(dir, path.join(output, 'link'), 'junction');
+    await expect(downloadMedia([{ type: 'image', url: 'invalid' }], {
+      output, subdir: 'link/escape', verbose: false,
+    })).rejects.toThrow(/subdirectory/i);
+    expect(fs.existsSync(path.join(dir, 'escape'))).toBe(false);
+  });
+
   it('keeps custom filenames inside the output directory', async () => {
     const baseUrl = await startServer((_req, res) => {
       res.statusCode = 200;
