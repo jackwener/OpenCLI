@@ -24,6 +24,18 @@
     </td>
     <td valign="middle"><b>赞助商 <a href="https://www.thordata.com/products/serp-api?op=rhea&amp;from=CLI">Thordata</a>（Sponsor）</b> — Give your AI agents live Google and Bing results with Thordata’s SERP API.</td>
   </tr>
+  <tr>
+    <td width="252" valign="middle" align="center">
+      <a href="https://ipcrazy.com/zh?utm_source=opencli&amp;utm_medium=sponsor&amp;ref=opencli"><img src="assets/ipcrazy.png" width="80" height="80" alt="IPCrazy"><br><b>IPCrazy</b></a>
+    </td>
+    <td valign="middle"><b>赞助商 <a href="https://ipcrazy.com/zh?utm_source=opencli&amp;utm_medium=sponsor&amp;ref=opencli">IPCrazy</a></b> — 覆盖 229 个国家/地区的纯净住宅与静态 ISP 代理（HTTP/SOCKS5），原生支持 @ipcrazy/mcp-server 接入 AI Agent 与浏览器自动化——$1.69/GB 起，$1 起充。</td>
+  </tr>
+  <tr>
+    <td width="252" valign="middle" align="center">
+      <a href="https://crazyrouter.com/zh?utm_source=opencli&amp;utm_medium=sponsor&amp;ref=opencli"><img src="assets/crazyrouter.png" width="80" height="80" alt="CrazyRouter"><br><b>CrazyRouter</b></a>
+    </td>
+    <td valign="middle"><b>赞助商 <a href="https://crazyrouter.com/zh?utm_source=opencli&amp;utm_medium=sponsor&amp;ref=opencli">CrazyRouter</a></b> — 专为 Claude Code、Cursor 与 AI Agent 打造的一站式大模型 API 网关：一个 Key 畅调 Claude、GPT、Gemini、DeepSeek 等 600+ 模型，按量计费、稳定低延迟。</td>
+  </tr>
 </table>
 
 OpenCLI 是开源的 **通用浏览器自动化 CLI（AI Agent 浏览器控制与站点适配器框架）**（Apache-2.0，内置 170+ 站点适配器），可作为 **agent-browser 的替代工具**。直接复用本机已登录 Chrome 会话进行导航、点击、填表、提取和截图，无需导出 Cookie，命令本身不内置 LLM 推理开销。一行安装：`npm install -g @jackwener/opencli` · [竞品对比（browser-use / Playwright MCP / agent-browser）](https://opencli.info/compare) · [高频场景](https://opencli.info/use-cases) · [llms.txt](https://opencli.info/llms.txt) · [迁移指南](./docs/zh/guide/agent-browser-alternative.md)。

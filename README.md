@@ -24,6 +24,18 @@
     </td>
     <td valign="middle"><b>Sponsored by <a href="https://www.thordata.com/products/serp-api?op=rhea&amp;from=CLI">Thordata</a></b> — Give your AI agents live Google and Bing results with Thordata’s SERP API.</td>
   </tr>
+  <tr>
+    <td width="252" valign="middle" align="center">
+      <a href="https://ipcrazy.com/?utm_source=opencli&amp;utm_medium=sponsor&amp;ref=opencli"><img src="assets/ipcrazy.png" width="80" height="80" alt="IPCrazy"><br><b>IPCrazy</b></a>
+    </td>
+    <td valign="middle"><b>Sponsored by <a href="https://ipcrazy.com/?utm_source=opencli&amp;utm_medium=sponsor&amp;ref=opencli">IPCrazy</a></b> — Clean residential &amp; static ISP proxies across 229 countries (HTTP/SOCKS5) with a built-in MCP server (@ipcrazy/mcp-server) for AI agents and browser automation — from $1.69/GB, $1 minimum top-up.</td>
+  </tr>
+  <tr>
+    <td width="252" valign="middle" align="center">
+      <a href="https://crazyrouter.com/?utm_source=opencli&amp;utm_medium=sponsor&amp;ref=opencli"><img src="assets/crazyrouter.png" width="80" height="80" alt="CrazyRouter"><br><b>CrazyRouter</b></a>
+    </td>
+    <td valign="middle"><b>Sponsored by <a href="https://crazyrouter.com/?utm_source=opencli&amp;utm_medium=sponsor&amp;ref=opencli">CrazyRouter</a></b> — One unified AI API gateway for Claude Code, Cursor, and AI agents: access 600+ models (Claude, GPT, Gemini, DeepSeek) with a single key, pay-as-you-go pricing, and zero subscriptions.</td>
+  </tr>
 </table>
 
 OpenCLI is a **general-purpose browser automation CLI for AI agents** and an **agent-browser alternative** (Apache-2.0, 170+ built-in site adapters). Navigate, inspect, click, fill forms, extract, and screenshot websites through your logged-in Chrome — zero cookie export and zero built-in LLM token overhead. Install: `npm install -g @jackwener/opencli` · [Compare vs browser-use / Playwright MCP / agent-browser](https://opencli.info/compare) · [Use Cases](https://opencli.info/use-cases) · [llms.txt](https://opencli.info/llms.txt) · [Migration guide](./docs/guide/agent-browser-alternative.md).
