@@ -2,38 +2,16 @@ import { cli, Strategy } from '@jackwener/opencli/registry';
 import { ArgumentError, CommandExecutionError } from '@jackwener/opencli/errors';
 import {
     CHATGPT_DOMAIN,
-    CHATGPT_URL,
-    currentChatGPTUrl,
-    ensureChatGPTComposer,
-    ensureOnChatGPT,
+    prepareChatGPTPromptTarget,
     getChatGPTResponsePairCounts,
     getVisibleMessages,
     normalizeBooleanFlag,
-    openChatGPTConversation,
     requireNonEmptyPrompt,
     requirePositiveInt,
-    parseChatGPTConversationId,
     sendChatGPTMessage,
     selectChatGPTTool,
-    isGenerating,
-    startNewChat,
-    navigateToProject,
     waitForChatGPTResponse,
 } from './utils.js';
-
-async function waitForConversationUrl(page, timeoutSeconds = 30) {
-    const startTime = Date.now();
-    while (Date.now() - startTime < timeoutSeconds * 1000) {
-        const conversationUrl = await currentChatGPTUrl(page);
-        try {
-            const conversationId = parseChatGPTConversationId(conversationUrl);
-            return { conversationId, conversationUrl };
-        } catch {
-            await page.wait(1);
-        }
-    }
-    throw new CommandExecutionError('ChatGPT did not create a conversation URL after sending the message.');
-}
 
 export const askCommand = cli({
     site: 'chatgpt',
@@ -72,51 +50,16 @@ export const askCommand = cli({
                 'Choose one ChatGPT composer tool for this message.',
             );
         }
-        if (normalizeBooleanFlag(kwargs.new) && kwargs.conversation) {
-            throw new ArgumentError(
-                'chatgpt ask cannot use --new and --conversation together',
-                'Choose either a new chat or an existing conversation.',
-            );
-        }
-        if (kwargs.project && kwargs.conversation) {
-            throw new ArgumentError(
-                'chatgpt ask cannot use --project and --conversation together',
-                'Choose either a project new chat or an existing conversation.',
-            );
-        }
+        const route = await prepareChatGPTPromptTarget(page, kwargs, 'ask');
         const tool = useDeepResearch ? 'deep-research' : (useWebSearch ? 'web-search' : null);
-
-        if (kwargs.conversation) {
-            await openChatGPTConversation(page, kwargs.conversation);
-        } else if (kwargs.project) {
-            await navigateToProject(page, kwargs.project);
-        } else if (normalizeBooleanFlag(kwargs.new)) {
-            await startNewChat(page);
-        } else {
-            await ensureOnChatGPT(page);
-        }
-        // startNewChat / ensureOnChatGPT now wait for the composer selector
-        // after navigating, so the previous standalone 2 s settle is redundant.
-        await ensureChatGPTComposer(page, 'ChatGPT ask requires a logged-in ChatGPT session with a visible composer.');
         const selectedTool = tool ? await selectChatGPTTool(page, tool) : null;
 
-        const settleStart = Date.now();
-        while (await isGenerating(page)) {
-            if (Date.now() - settleStart > timeout * 1000) {
-                throw new CommandExecutionError('ChatGPT conversation is still generating; wait for it to finish before sending another message.');
-            }
-            await page.sleep(3);
-        }
-
-        const baselineMessages = await getVisibleMessages(page);
+        const baselineMessages = await getVisibleMessages(page, { textOnly: true });
         const baseline = baselineMessages.length;
         const baselinePairCounts = getChatGPTResponsePairCounts(baselineMessages, prompt);
-        const sent = await sendChatGPTMessage(page, prompt);
-        if (!sent) {
-            throw new CommandExecutionError('Failed to send message to ChatGPT', `Open ${CHATGPT_URL} and verify the composer is ready.`);
-        }
-
-        const { conversationId, conversationUrl } = await waitForConversationUrl(page);
+        const sent = await sendChatGPTMessage(page, prompt, route);
+        if (!sent) throw new CommandExecutionError('ChatGPT did not submit the prompt. Check the composer and conversation.');
+        const { conversationId, conversationUrl } = sent;
         if (!shouldWait) {
             return [{ conversationId, conversationUrl, tool: selectedTool?.Tool ?? '', response: '' }];
         }

@@ -1,7 +1,8 @@
-import { ArgumentError, AuthRequiredError, CommandExecutionError } from '@jackwener/opencli/errors';
+import { coverageArg, paginateTimeline, timelineEntries, timelineLimit } from './pagination.js';
+import { ArgumentError, AuthRequiredError } from '@jackwener/opencli/errors';
 import { cli, Strategy } from '@jackwener/opencli/registry';
-import { extractAuthorAvatar, extractMedia, extractCard, extractQuotedTweet, normalizeTwitterGraphqlPayload, resolveTwitterOperationMetadata, describeTwitterApiError } from './shared.js';
-import { TWITTER_BEARER_TOKEN, applyTopByEngagement } from './utils.js';
+import { extractAuthorAvatar, extractMedia, extractCard, extractQuotedTweet, resolveTwitterOperationMetadata } from './shared.js';
+import { TWITTER_BEARER_TOKEN } from './utils.js';
 
 // ── Public-search operator surface ─────────────────────────────────────
 //
@@ -23,8 +24,8 @@ const EXCLUDE_CHOICES = Object.freeze(['replies', 'retweets', 'media', 'links'])
 /**
  * Operands accepted by `--product`. `photos`/`videos` are the human-friendly
  * forms used by the X UI tabs; the URL param uses the singular forms (image,
- * video). `people` is intentionally NOT supported here because that tab
- * returns User objects, not tweets, and would need a different output schema.
+ * video). People search uses `--type people` because that tab returns User
+ * objects rather than tweets.
  */
 const PRODUCT_CHOICES = Object.freeze(['top', 'live', 'photos', 'videos']);
 
@@ -41,7 +42,13 @@ const PRODUCT_TO_GRAPHQL_PRODUCT = Object.freeze({
     photos: 'Photos',
     videos: 'Videos',
 });
-const MAX_PAGINATION_PAGES = 100;
+
+/**
+ * `--type` selects the result schema. `tweets` (default) reads the tab chosen
+ * by --product; `people` reads X's "People" tab (`f=user`), whose GraphQL
+ * product is `People` and whose entries are User objects instead of tweets.
+ */
+const TYPE_CHOICES = Object.freeze(['tweets', 'people']);
 
 const SEARCH_TIMELINE_OPERATION = {
     queryId: 'Yw6L66Pw54NHKuq4Dp7b4Q',
@@ -162,6 +169,7 @@ function resolveSearchFParam(kwargs) {
 }
 
 function resolveSearchProduct(kwargs) {
+    if (kwargs.type === 'people') return 'People';
     const product = kwargs.product || (kwargs.filter === 'live' ? 'live' : 'top');
     return PRODUCT_TO_GRAPHQL_PRODUCT[product] || 'Top';
 }
@@ -233,61 +241,113 @@ function tweetToRow(result, seen) {
 }
 
 function parseSearchTimeline(data, seen) {
-    const rows = [];
-    let nextCursor = null;
-    const instructions = data?.data?.search_by_raw_query?.search_timeline?.timeline?.instructions || [];
-    const visit = (value) => {
-        if (!value || typeof value !== 'object') return;
-        if (value.tweet_results?.result) {
-            const row = tweetToRow(value.tweet_results.result, seen);
-            if (row) rows.push(row);
+    return timelineEntries(data?.data?.search_by_raw_query?.search_timeline?.timeline?.instructions, seen, tweetToRow);
+}
+
+function nullableCount(...values) {
+    for (const value of values) {
+        if (typeof value === 'number' && Number.isFinite(value)) return value;
+    }
+    return null;
+}
+
+function assertCompatibleSearchArgs(kwargs) {
+    if (kwargs.type !== 'people') return;
+    const optionSources = kwargs.__opencliOptionSources || {};
+    const invalid = [];
+    for (const name of ['product', 'from', 'has', 'exclude']) {
+        if (optionSources[name] === 'cli' || (kwargs[name] != null && kwargs[name] !== '')) {
+            invalid.push(`--${name}`);
         }
-        if (
-            (value.entryType === 'TimelineTimelineCursor' || value.__typename === 'TimelineTimelineCursor')
-            && (value.cursorType === 'Bottom' || value.cursorType === 'ShowMore')
-            && value.value
-        ) {
-            nextCursor = value.value;
-        }
-        if (Array.isArray(value)) {
-            for (const item of value) visit(item);
-            return;
-        }
-        for (const child of Object.values(value)) {
-            if (child && typeof child === 'object') visit(child);
-        }
+    }
+    if (
+        optionSources['top-by-engagement'] === 'cli'
+        || (kwargs['top-by-engagement'] != null && Number(kwargs['top-by-engagement']) !== 0)
+    ) {
+        invalid.push('--top-by-engagement');
+    }
+    if (
+        optionSources.filter === 'cli'
+        || (kwargs.filter != null && kwargs.filter !== '' && kwargs.filter !== 'top')
+    ) {
+        invalid.push('--filter');
+    }
+    if (invalid.length > 0) {
+        throw new ArgumentError(
+            `${invalid.join(', ')} cannot be used with --type people`,
+            'Remove tweet-only filter/ranking flags when using --type people, or use --type tweets.',
+        );
+    }
+}
+
+/**
+ * Map one `user_results.result` node from the People tab into a row.
+ * Dedupes on rest_id (handles can change, ids cannot).
+ */
+function userToRow(result, seen) {
+    if (!result || (result.__typename && result.__typename !== 'User')) return null;
+    const restId = result.rest_id ?? result.id_str;
+    if (typeof restId !== 'string' || !/^\d+$/.test(restId) || seen.has(restId)) return null;
+    const core = result.core || {};
+    const legacy = result.legacy || {};
+    const screenName = core.screen_name || legacy.screen_name || '';
+    if (!screenName) return null;
+    seen.add(restId);
+    return {
+        user_id: restId,
+        screen_name: screenName,
+        name: core.name || legacy.name || '',
+        bio: result.profile_bio?.description || legacy.description || '',
+        followers: nullableCount(result.relationship_counts?.followers, legacy.followers_count, legacy.normal_followers_count),
+        verified: Boolean(result.is_blue_verified || result.verification?.verified || legacy.verified),
+        url: `https://x.com/${screenName}`,
+        avatar: extractAuthorAvatar(result) || null,
     };
-    visit(instructions);
-    return { rows, nextCursor };
+}
+
+function parsePeopleTimeline(data, seen) {
+    return timelineEntries(
+        data?.data?.search_by_raw_query?.search_timeline?.timeline?.instructions,
+        seen,
+        userToRow,
+        { entryKind: 'user' },
+    );
 }
 
 cli({
     site: 'twitter',
     name: 'search',
     access: 'read',
-    description: 'Search Twitter/X for tweets, with optional --from / --has / --exclude / --product filters mapped to X\'s search operators',
+    description: 'Search Twitter/X for tweets (or accounts with --type people), with optional --from / --has / --exclude / --product filters mapped to X\'s search operators',
     domain: 'x.com',
     strategy: Strategy.COOKIE,
     browser: true,
     args: [
         { name: 'query', type: 'string', required: true, positional: true, help: 'Search query. Raw X operators (e.g. "exact phrase", #tag, OR, lang:en, since:YYYY-MM-DD, from:, since:) are passed through unchanged.' },
-        { name: 'filter', type: 'string', default: 'top', choices: ['top', 'live'], help: 'Legacy alias for --product. Kept for backwards compatibility; if --product is set it wins.' },
-        { name: 'product', type: 'string', choices: PRODUCT_CHOICES, help: 'Which X search tab to read: top (default), live (Latest), photos, videos. Maps to the f= URL param.' },
-        { name: 'from', type: 'string', help: 'Restrict to tweets authored by <user>. Leading @ is stripped. Equivalent to appending `from:<user>` to the query.' },
-        { name: 'has', type: 'string', choices: HAS_CHOICES, help: 'Restrict to tweets that have media|images|videos|links|replies. Maps to X\'s `filter:<has>` operator.' },
-        { name: 'exclude', type: 'string', choices: EXCLUDE_CHOICES, help: 'Exclude tweets matching <type>: replies|retweets|media|links. Maps to X\'s `-filter:<x>` operator (retweets → -filter:nativeretweets).' },
-        { name: 'limit', type: 'int', default: 15, help: 'Maximum number of tweets to return (default 15). Result count after server-side filtering.' },
-        { name: 'top-by-engagement', type: 'int', default: 0, help: 'When set to N>0, re-rank the results by weighted engagement (likes×1 + retweets×3 + replies×2 + bookmarks×5 + log10(views+1)×0.5) and return the top N. Default 0 keeps X\'s native ordering.' },
+        { name: 'filter', type: 'string', default: 'top', choices: ['top', 'live'], help: 'Legacy alias for --product. Kept for backwards compatibility; if --product is set it wins. Tweet search only (rejected with --type people).' },
+        { name: 'type', type: 'string', default: 'tweets', choices: TYPE_CHOICES, help: 'tweets (default) returns tweet rows; people reads the People tab and returns account rows {user_id, screen_name, name, bio, followers, verified, url, avatar}.' },
+        { name: 'product', type: 'string', choices: PRODUCT_CHOICES, help: 'Which X search tab to read: top (default), live (Latest), photos, videos. Maps to the f= URL param. Tweet search only (rejected with --type people).' },
+        { name: 'from', type: 'string', help: 'Restrict to tweets authored by <user>. Leading @ is stripped. Equivalent to appending `from:<user>` to the query. Tweet search only (rejected with --type people).' },
+        { name: 'has', type: 'string', choices: HAS_CHOICES, help: 'Restrict to tweets that have media|images|videos|links|replies. Maps to X\'s `filter:<has>` operator. Tweet search only (rejected with --type people).' },
+        { name: 'exclude', type: 'string', choices: EXCLUDE_CHOICES, help: 'Exclude tweets matching <type>: replies|retweets|media|links. Maps to X\'s `-filter:<x>` operator (retweets → -filter:nativeretweets). Tweet search only (rejected with --type people).' },
+        { name: 'limit', type: 'int', default: 15, help: 'Maximum number of results to return (default 15). Result count after server-side filtering.' },
+        coverageArg,
+        { name: 'top-by-engagement', type: 'int', default: 0, help: 'When set to N>0, re-rank tweet results by weighted engagement (likes×1 + retweets×3 + replies×2 + bookmarks×5 + log10(views+1)×0.5) and return the top N. Default 0 keeps X\'s native ordering. Tweet search only (rejected with --type people).' },
     ],
-    columns: ['id', 'author', 'author_avatar', 'bio', 'text', 'created_at', 'likes', 'retweets', 'replies', 'views', 'url', 'has_media', 'media_urls', 'media_posters', 'media_durations', 'card', 'quoted_tweet', 'author_verified'],
+    columns: ['id', 'author', 'author_avatar', 'bio', 'text', 'created_at', 'likes', 'retweets', 'replies', 'views', 'url', 'has_media', 'media_urls', 'media_posters', 'media_durations', 'card', 'quoted_tweet', 'user_id', 'screen_name', 'name', 'followers', 'verified', 'avatar', 'author_verified'],
     func: async (page, kwargs) => {
+        assertCompatibleSearchArgs(kwargs);
+        const wantPeople = kwargs.type === 'people';
         const finalQuery = buildSearchQuery(kwargs.query, kwargs);
         if (!finalQuery) {
-            throw new ArgumentError('twitter search query is empty', 'Provide a non-empty <query>, or use at least one of --from / --has / --exclude.');
+            throw new ArgumentError(
+                'twitter search query is empty',
+                wantPeople
+                    ? 'Provide a non-empty <query> when using --type people.'
+                    : 'Provide a non-empty <query>, or use at least one of --from / --has / --exclude.',
+            );
         }
-        if (!Number.isInteger(Number(kwargs.limit)) || Number(kwargs.limit) <= 0) {
-            throw new ArgumentError('twitter search --limit must be a positive integer', 'Example: opencli twitter search opencli --limit 15');
-        }
+        const limit = timelineLimit(kwargs.limit ?? 15);
         const cookies = await page.getCookies({ url: 'https://x.com' });
         const ct0 = cookies.find((c) => c.name === 'ct0')?.value || null;
         if (!ct0) throw new AuthRequiredError('x.com', 'Not logged into x.com (no ct0 cookie)');
@@ -301,48 +361,41 @@ cli({
             'Content-Type': 'application/json',
         });
         const product = resolveSearchProduct(kwargs);
-        const results = [];
-        const seen = new Set();
-        const seenCursors = new Set();
-        let cursor = null;
-        // Runaway guard only; --limit, empty pages, and cursor exhaustion control normal pagination.
-        for (let i = 0; i < MAX_PAGINATION_PAGES && results.length < kwargs.limit; i++) {
-            const fetchCount = Number(kwargs.limit) - results.length + 10;
-            const [requestUrl, requestPayload] = buildSearchTimelineRequest(operation, finalQuery, product, fetchCount, cursor);
-            const requestBody = JSON.stringify(requestPayload);
-            const data = normalizeTwitterGraphqlPayload(await page.evaluate(`async () => {
-        const options = {
-          method: 'POST',
-          headers: ${headers},
-          credentials: 'include',
-        };
-        options['body'] = ${JSON.stringify(requestBody)};
-        const r = await fetch(${JSON.stringify(requestUrl)}, {
-          ...options,
+        return paginateTimeline(kwargs, {
+            operation: 'SearchTimeline',
+            limit,
+            parse: wantPeople ? parsePeopleTimeline : parseSearchTimeline,
+            rank: !wantPeople,
+            fetchPage: async (cursor, remaining) => {
+                const [requestUrl, requestPayload] = buildSearchTimelineRequest(operation, finalQuery, product, remaining + 10, cursor);
+                const requestBody = JSON.stringify(requestPayload);
+                return page.evaluate(`async () => {
+                    const options = {
+                      method: 'POST',
+                      headers: ${headers},
+                      credentials: 'include',
+                    };
+                    options['body'] = ${JSON.stringify(requestBody)};
+                    const r = await fetch(${JSON.stringify(requestUrl)}, {
+                      ...options,
+                    });
+                    return r.ok ? await r.json() : { error: r.status };
+                }`);
+            },
         });
-        return r.ok ? await r.json() : { error: r.status };
-      }`));
-            if (data?.error) {
-                if (results.length === 0) throw new CommandExecutionError(describeTwitterApiError('SearchTimeline', data.error));
-                break;
-            }
-            const { rows, nextCursor } = parseSearchTimeline(data, seen);
-            results.push(...rows);
-            if (rows.length === 0 || !nextCursor || nextCursor === cursor || seenCursors.has(nextCursor)) break;
-            seenCursors.add(nextCursor);
-            cursor = nextCursor;
-        }
-        const trimmed = results.slice(0, kwargs.limit);
-        return applyTopByEngagement(trimmed, kwargs['top-by-engagement']);
     }
 });
 
 export const __test__ = {
+    assertCompatibleSearchArgs,
     buildSearchQuery,
     resolveSearchFParam,
     resolveSearchProduct,
     buildSearchTimelineRequest,
     parseSearchTimeline,
+    parsePeopleTimeline,
+    userToRow,
+    TYPE_CHOICES,
     HAS_CHOICES,
     EXCLUDE_CHOICES,
     PRODUCT_CHOICES,

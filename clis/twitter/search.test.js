@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { ArgumentError } from '@jackwener/opencli/errors';
 import { getRegistry } from '@jackwener/opencli/registry';
 import { __test__ } from './search.js';
 import { applyTopByEngagement } from './utils.js';
@@ -90,7 +91,7 @@ describe('twitter search command', () => {
                 },
             },
         };
-        const { rows } = parseSearchTimeline(payload, new Set());
+        const { tweets: rows } = parseSearchTimeline(payload, new Set());
         expect(rows).toHaveLength(1);
         expect(rows[0].author).toBe('');
         expect(rows[0].id).toBe('2');
@@ -109,7 +110,7 @@ describe('twitter search command', () => {
             type: 'TimelineAddEntries',
             entries: [tweet('1', { favorite_count: 5 }), tweet('2', { favorite_count: 1, retweet_count: 4, reply_count: 3 })],
         }] } } } } };
-        const { rows } = parseSearchTimeline(payload, new Set());
+        const { tweets: rows } = parseSearchTimeline(payload, new Set());
         expect(rows.map(({ id, retweets, replies }) => ({ id, retweets, replies }))).toEqual([
             { id: '1', retweets: 0, replies: 0 },
             { id: '2', retweets: 4, replies: 3 },
@@ -334,5 +335,246 @@ describe('twitter search filter helpers', () => {
             expect(rows.map((r) => r.id)).toEqual(['1001', '1002', '1003']);
             expect(getFetchCalls()).toBe(3);
         });
+    });
+});
+
+describe('twitter search --type people', () => {
+    const { assertCompatibleSearchArgs, parsePeopleTimeline, userToRow, TYPE_CHOICES } = __test__;
+
+    function peoplePayload(users, cursor, { extraEntries = [], extraInstructions = [] } = {}) {
+        const entries = users.map((u) => ({
+            entryId: `user-${u.rest_id}`,
+            content: { entryType: 'TimelineTimelineItem', itemContent: { itemType: 'TimelineUser', user_results: { result: u } } },
+        }));
+        entries.push(...extraEntries);
+        if (cursor) entries.push({ entryId: `cursor-bottom-${cursor}`, content: { entryType: 'TimelineTimelineCursor', cursorType: 'Bottom', value: cursor } });
+        return {
+            data: {
+                search_by_raw_query: {
+                    search_timeline: {
+                        timeline: {
+                            instructions: [{ type: 'TimelineAddEntries', entries }, ...extraInstructions],
+                        },
+                    },
+                },
+            },
+        };
+    }
+
+    function user(id, screenName, extra = {}) {
+        return {
+            __typename: 'User',
+            rest_id: id,
+            core: { screen_name: screenName, name: `Name ${screenName}` },
+            legacy: { description: `bio ${screenName}`, followers_count: 42 },
+            avatar: { image_url: `https://pbs.twimg.com/profile_images/${id}/p_normal.png` },
+            ...extra,
+        };
+    }
+
+    it('exposes tweets|people as --type choices', () => {
+        expect(TYPE_CHOICES).toEqual(['tweets', 'people']);
+        expect(resolveSearchProduct({ type: 'people', product: 'live' })).toBe('People');
+        expect(resolveSearchProduct({ type: 'tweets', product: 'live' })).toBe('Latest');
+    });
+
+    it('maps User nodes into account rows with nullable followers and upscaled avatar', () => {
+        expect(userToRow(user('1', 'alice', { is_blue_verified: true }), new Set())).toEqual({
+            user_id: '1',
+            screen_name: 'alice',
+            name: 'Name alice',
+            bio: 'bio alice',
+            followers: 42,
+            verified: true,
+            url: 'https://x.com/alice',
+            avatar: 'https://pbs.twimg.com/profile_images/1/p_400x400.png',
+        });
+
+        // Absent followers count must be null (not fabricated 0), while explicit 0 is preserved.
+        expect(userToRow(user('2', 'nodata', { legacy: { description: 'sparse' } }), new Set()).followers).toBeNull();
+        expect(userToRow(user('3', 'zero', { legacy: { description: 'new', followers_count: 0 } }), new Set()).followers).toBe(0);
+        expect(userToRow(user('4', 'modern', { relationship_counts: { followers: 99 }, legacy: { followers_count: 1 } }), new Set()).followers).toBe(99);
+
+        const seen = new Set(['1']);
+        expect(userToRow(user('1', 'alice'), seen)).toBeNull();
+        expect(userToRow({ __typename: 'UserUnavailable' }, seen)).toBeNull();
+        expect(userToRow({ __typename: 'User', rest_id: '5', core: {} }, seen)).toBeNull();
+        expect(seen.has('5')).toBe(false);
+    });
+
+    it('walks only timeline containers, skips promoted users, and ignores nested user_results', () => {
+        const alice = user('1', 'alice', {
+            pinned_tweet: {
+                core: { user_results: { result: user('99', 'nested_pinned') } },
+            },
+        });
+        const bob = user('2', 'bob');
+        const promoted = {
+            entryId: 'promoted-user-77',
+            content: {
+                entryType: 'TimelineTimelineItem',
+                itemContent: {
+                    itemType: 'TimelineUser',
+                    promotedMetadata: { impressionId: 'ad-1' },
+                    user_results: { result: user('77', 'ad_account') },
+                },
+            },
+        };
+        const moduleEntry = {
+            entryId: 'people-module-1',
+            content: {
+                entryType: 'TimelineTimelineModule',
+                items: [{
+                    entryId: 'people-module-1-item-0',
+                    item: { itemContent: { itemType: 'TimelineUser', user_results: { result: bob } } },
+                }],
+            },
+        };
+        const parsed = parsePeopleTimeline(peoplePayload([alice], 'c1', { extraEntries: [promoted, moduleEntry] }), new Set());
+        expect(parsed.tweets.map((r) => r.screen_name)).toEqual(['alice', 'bob']);
+        expect(parsed.nextCursor).toBe('c1');
+        expect(parsed.partial).toBe(false);
+        expect(parsed.otherCursors).toBe(false);
+    });
+
+    it('does not extract users nested inside TimelineTweet entries and flags malformed/partial timelines', () => {
+        const nestedTweetEntry = {
+            entryId: 'tweet-55',
+            content: {
+                entryType: 'TimelineTimelineItem',
+                itemContent: {
+                    itemType: 'TimelineTweet',
+                    tweet_results: {
+                        result: {
+                            __typename: 'Tweet',
+                            rest_id: '55',
+                            core: { user_results: { result: user('88', 'tweet_author') } },
+                            legacy: { full_text: 'hi' },
+                        },
+                    },
+                },
+            },
+        };
+        const parsed = parsePeopleTimeline(peoplePayload([user('1', 'alice')], 'c1', { extraEntries: [nestedTweetEntry] }), new Set());
+        expect(parsed.tweets.map((r) => r.screen_name)).toEqual(['alice']);
+        expect(parsed.partial).toBe(true);
+
+        const unavailable = parsePeopleTimeline(peoplePayload([{ __typename: 'UserUnavailable', rest_id: '2' }], null), new Set());
+        expect(unavailable.tweets).toEqual([]);
+        expect(unavailable.partial).toBe(true);
+
+        const malformed = parsePeopleTimeline({ data: {} }, new Set());
+        expect(malformed.malformed).toBe(true);
+    });
+
+    it('honors TimelineTerminateTimeline(Bottom) and reports otherCursors accurately', () => {
+        const terminated = parsePeopleTimeline(
+            peoplePayload([user('1', 'alice')], 'stale-bottom', {
+                extraInstructions: [{ type: 'TimelineTerminateTimeline', direction: 'Bottom' }],
+            }),
+            new Set(),
+        );
+        expect(terminated.tweets.map((r) => r.screen_name)).toEqual(['alice']);
+        expect(terminated.nextCursor).toBeNull();
+        expect(terminated.partial).toBe(false);
+
+        const withBranch = parsePeopleTimeline(
+            peoplePayload([user('1', 'alice')], 'bottom-1', {
+                extraEntries: [{
+                    entryId: 'cursor-showmore-branch',
+                    content: { entryType: 'TimelineTimelineCursor', cursorType: 'ShowMore', value: 'branch-1' },
+                }],
+            }),
+            new Set(),
+        );
+        expect(withBranch.nextCursor).toBe('bottom-1');
+        expect(withBranch.otherCursors).toBe(true);
+    });
+
+    it('rejects incompatible tweet-only flags with ArgumentError before browser I/O when --type people is set', async () => {
+        const command = getRegistry().get('twitter/search');
+        const page = {
+            getCookies: vi.fn(),
+            goto: vi.fn(),
+            evaluate: vi.fn(),
+        };
+        const incompatibleCases = [
+            { query: 'ml', type: 'people', product: 'live' },
+            { query: 'ml', type: 'people', from: 'alice' },
+            { query: 'ml', type: 'people', has: 'media' },
+            { query: 'ml', type: 'people', exclude: 'retweets' },
+            { query: 'ml', type: 'people', 'top-by-engagement': 5 },
+            { query: 'ml', type: 'people', 'top-by-engagement': 0, __opencliOptionSources: { type: 'cli', 'top-by-engagement': 'cli' } },
+            { query: 'ml', type: 'people', filter: 'live' },
+            { query: 'ml', type: 'people', filter: 'top', __opencliOptionSources: { type: 'cli', filter: 'cli' } },
+        ];
+        for (const args of incompatibleCases) {
+            await expect(command.func(page, args)).rejects.toThrow(ArgumentError);
+            await expect(command.func(page, args)).rejects.toMatchObject({
+                hint: expect.stringMatching(/--type people/),
+            });
+        }
+        expect(page.getCookies).not.toHaveBeenCalled();
+        expect(page.goto).not.toHaveBeenCalled();
+
+        // Default values injected by Commander/prepareCommandArgs are allowed when not explicitly passed on CLI.
+        expect(() => assertCompatibleSearchArgs({
+            query: 'ml',
+            type: 'people',
+            filter: 'top',
+            'top-by-engagement': 0,
+            __opencliOptionSources: { type: 'cli' },
+        })).not.toThrow();
+    });
+
+    it('sends product=People, paginates via paginateTimeline, and supports --coverage & empty/cycle guards', async () => {
+        const command = getRegistry().get('twitter/search');
+        const evaluate = vi.fn()
+            .mockResolvedValueOnce(null)
+            .mockResolvedValueOnce(peoplePayload([user('1', 'a'), user('2', 'b')], 'c1'))
+            .mockResolvedValueOnce(peoplePayload([user('3', 'c')], 'stale', {
+                extraInstructions: [{ type: 'TimelineTerminateTimeline', direction: 'Bottom' }],
+            }));
+        const page = {
+            getCookies: vi.fn().mockResolvedValue([{ name: 'ct0', value: 'csrf' }]),
+            goto: vi.fn().mockResolvedValue(undefined),
+            evaluate,
+        };
+        const result = await command.func(page, {
+            query: 'machine learning',
+            type: 'people',
+            filter: 'top',
+            'top-by-engagement': 0,
+            limit: 5,
+            coverage: true,
+        });
+        expect(result.posts.map((r) => r.screen_name)).toEqual(['a', 'b', 'c']);
+        expect(result.posts[0]).not.toHaveProperty('engagement_score');
+        expect(result.receipt).toMatchObject({
+            pages_fetched: 2,
+            stop_reason: 'cursor_exhausted',
+            has_remaining_cursor: false,
+            rows_seen: 3,
+            rows_returned: 3,
+            completed: true,
+        });
+        expect(evaluate.mock.calls[1][0]).toContain('\\"product\\":\\"People\\"');
+
+        // Empty-page guard on rotating cursors.
+        let calls = 0;
+        const emptyPage = {
+            getCookies: vi.fn().mockResolvedValue([{ name: 'ct0', value: 'csrf' }]),
+            goto: vi.fn().mockResolvedValue(undefined),
+            evaluate: vi.fn(async (script) => {
+                if (typeof script === 'string' && script.includes('/i/api/graphql/')) {
+                    calls += 1;
+                    return peoplePayload([], `rot-${calls}`);
+                }
+                return null;
+            }),
+        };
+        const emptyRows = await command.func(emptyPage, { query: 'nobody99999', type: 'people', limit: 10 });
+        expect(emptyRows).toEqual([]);
+        expect(calls).toBe(1);
     });
 });

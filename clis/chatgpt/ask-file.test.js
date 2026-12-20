@@ -3,43 +3,20 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 
-const {
-    mockEnsureChatGPTComposer,
-    mockEnsureOnChatGPT,
-    mockGetVisibleMessages,
-    mockSendChatGPTMessage,
-    mockStartNewChat,
-    mockUploadChatGPTFiles,
-    mockWaitForChatGPTResponse,
-    mockCurrentChatGPTUrl,
-    mockParseChatGPTConversationId,
-} = vi.hoisted(() => ({
-    mockEnsureChatGPTComposer: vi.fn(),
-    mockEnsureOnChatGPT: vi.fn(),
-    mockGetVisibleMessages: vi.fn(),
+const { mockSendChatGPTMessage, mockUploadChatGPTFiles, mockWaitForChatGPTResponse } = vi.hoisted(() => ({
     mockSendChatGPTMessage: vi.fn(),
-    mockStartNewChat: vi.fn(),
     mockUploadChatGPTFiles: vi.fn(),
     mockWaitForChatGPTResponse: vi.fn(),
-    mockCurrentChatGPTUrl: vi.fn(),
-    mockParseChatGPTConversationId: vi.fn(),
 }));
 
 vi.mock('./utils.js', () => ({
     CHATGPT_DOMAIN: 'chatgpt.com',
-    ensureChatGPTComposer: mockEnsureChatGPTComposer,
-    ensureOnChatGPT: mockEnsureOnChatGPT,
-    getVisibleMessages: mockGetVisibleMessages,
+    prepareChatGPTPromptTarget: async () => '/c/test-conv',
+    getVisibleMessages: async () => [],
     sendChatGPTMessage: mockSendChatGPTMessage,
-    startNewChat: mockStartNewChat,
     uploadChatGPTFiles: mockUploadChatGPTFiles,
     waitForChatGPTResponse: mockWaitForChatGPTResponse,
-    currentChatGPTUrl: mockCurrentChatGPTUrl,
-    parseChatGPTConversationId: mockParseChatGPTConversationId,
-    normalizeBooleanFlag: (v, f = false) => (v === true || v === 'true' ? true : (v === false || v === 'false' ? false : f)),
-    openChatGPTConversation: vi.fn(),
-    navigateToProject: vi.fn(),
-    getChatGPTResponsePairCounts: vi.fn(() => new Map()),
+    getChatGPTResponsePairCounts: () => new Map(),
 }));
 
 import { askFileCommand } from './ask-file.js';
@@ -51,14 +28,9 @@ describe('chatgpt/ask-file command', () => {
     beforeEach(() => {
         vi.clearAllMocks();
         tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'chatgpt-ask-file-test-'));
-        mockEnsureChatGPTComposer.mockResolvedValue(true);
-        mockEnsureOnChatGPT.mockResolvedValue(undefined);
         mockUploadChatGPTFiles.mockResolvedValue({ ok: true, files: ['test.png'] });
-        mockGetVisibleMessages.mockResolvedValue([]);
-        mockSendChatGPTMessage.mockResolvedValue(true);
+        mockSendChatGPTMessage.mockResolvedValue({ conversationId: 'test-conv', conversationUrl: 'https://chatgpt.com/c/test-conv' });
         mockWaitForChatGPTResponse.mockResolvedValue('File received.');
-        mockCurrentChatGPTUrl.mockResolvedValue('https://chatgpt.com/c/test-conv');
-        mockParseChatGPTConversationId.mockReturnValue('test-conv');
     });
 
     afterEach(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
@@ -82,20 +54,15 @@ describe('chatgpt/ask-file command', () => {
             .rejects.toThrow('requires at least one file path');
     });
 
-    it('rejects conflicting --new and --conversation arguments', async () => {
-        const filePath = path.join(tmpDir, 'sample.txt');
-        fs.writeFileSync(filePath, 'hello');
-        await expect(askFileCommand.func(page, { prompt: 'hello', file: filePath, new: true, conversation: '123' }))
-            .rejects.toThrow('cannot use --new and --conversation together');
-    });
-
     it('successfully uploads file, sends prompt, and returns structured result', async () => {
         const filePath = path.join(tmpDir, 'doc.txt');
         fs.writeFileSync(filePath, 'sample content');
 
         const result = await askFileCommand.func(page, { prompt: 'summarize', file: filePath });
-        expect(mockUploadChatGPTFiles).toHaveBeenCalledWith(page, [filePath]);
-        expect(mockSendChatGPTMessage).toHaveBeenCalledWith(page, 'summarize');
+        expect(mockUploadChatGPTFiles).toHaveBeenCalledWith(page, [filePath], '/c/test-conv');
+        expect(mockSendChatGPTMessage).toHaveBeenCalledWith(page, 'summarize', '/c/test-conv');
+        expect(mockWaitForChatGPTResponse).toHaveBeenCalledWith(page, 0, 'summarize', 120,
+            expect.objectContaining({ conversationUrl: 'https://chatgpt.com/c/test-conv' }));
         expect(result).toEqual([{
             conversation_id: 'test-conv',
             conversation_url: 'https://chatgpt.com/c/test-conv',

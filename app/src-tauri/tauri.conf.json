@@ -46,7 +46,7 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost https://opencli.info"
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; connect-src 'self' ipc: http://ipc.localhost"
     }
   },
   "bundle": {
@@ -68,14 +68,13 @@
       "infoPlist": "Info.plist"
     },
     "resources": {
-      "../.runtime-resources/node_modules": "node_modules",
-      "uninstall.sh": "uninstall.sh"
+      "../.runtime-resources/node_modules": "node_modules"
     }
   },
   "plugins": {
     "updater": {
-      "endpoints": ["https://opencli.info/download/latest.json"],
-      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEMxNUU5QkVCQTYxMEQ5NEEKUldSSzJSQ202NXRld2NKVjdnczJ3dm9HR1F5b0JyazhOMmttU2NBUURHWHJ0M2NWM0NESWNQUFQK"
+      "endpoints": [],
+      "pubkey": ""
     }
   }
 }

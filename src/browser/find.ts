@@ -10,12 +10,8 @@
  *   browser click <ref>              // when ref is numeric
  *   browser click "<sel>" --nth <n>  // always works
  *
- * Refs are *allocated on the spot* for matched elements that were not
- * tagged by a prior snapshot: `data-opencli-ref` is set on the element
- * and a fingerprint is written into `window.__opencli_ref_identity`
- * (same shape the snapshot uses). That makes `find` a first-class entry
- * point to the ref system — agents can skip running `browser state`
- * when they already know the selector.
+ * Find shares live bindings and fingerprints with snapshot, so agents can
+ * act on a result without a prior `browser state`.
  *
  * Attributes are whitelisted to keep output small and high-signal.
  * Invisible elements are still returned so agents can reason about
@@ -28,6 +24,8 @@
  * re-uploaded files) without forcing agents to probe further.
  */
 
+import { REF_INDEX_JS, REF_LIVE_JS } from './ref-identity.js';
+import { RENDERED_TEXT_JS } from './rendered-text.js';
 import { COMPOUND_INFO_JS, type CompoundInfo } from './compound.js';
 
 /** Whitelist of attributes surfaced per entry. Keep small; agents do not need full DOM dumps. */
@@ -45,11 +43,75 @@ export const FIND_ATTR_WHITELIST = [
   'data-testid',
 ] as const;
 
+const PICK_ATTRS_JS = `
+  function pickAttrs(el) {
+    const out = {};
+    for (const key of ATTR_WHITELIST) {
+      if (key === 'value' && (el.type === 'password' || el.type === 'hidden' || !isRendered(el))) continue;
+      const v = el.getAttribute(key);
+      if (v != null && v !== '') out[key] = v;
+    }
+    return out;
+  }
+`;
+
+const FIND_RESULTS_JS = `
+  ${COMPOUND_INFO_JS}
+  ${RENDERED_TEXT_JS}
+  ${PICK_ATTRS_JS}
+  ${REF_INDEX_JS}
+
+  function findResults(matches, roleOf) {
+    const identity = (window.__opencli_ref_identity = window.__opencli_ref_identity || {});
+    const refs = liveRefs(identity);
+    const reserved = new Set(Object.keys(identity));
+    for (const el of document.querySelectorAll('[data-opencli-ref], [data-ref]')) {
+      for (const attr of ['data-opencli-ref', 'data-ref']) {
+        const ref = el.getAttribute(attr);
+        if (ref) reserved.add(ref);
+      }
+    }
+    let maxRef = 0;
+    for (const key of reserved) {
+      const n = Number(key);
+      if (Number.isSafeInteger(n) && String(n) === key && n > maxRef) maxRef = n;
+    }
+    function refFor(el) {
+      const known = refs.get(el);
+      if (known) return Number(known);
+      do {
+        maxRef = maxRef === Number.MAX_SAFE_INTEGER ? 1 : maxRef + 1;
+      } while (reserved.has(String(maxRef)));
+      identity[maxRef] = bindRef(el);
+      return maxRef;
+    }
+    const entries = [];
+    const take = Math.min(matches.length, LIMIT);
+    for (let nth = 0; nth < take; nth++) {
+      const el = matches[nth];
+      const rect = el.getBoundingClientRect();
+      const entry = {
+        nth,
+        ref: refFor(el),
+        tag: el.tagName.toLowerCase(),
+        role: roleOf(el),
+        text: renderedText(el).slice(0, TEXT_MAX),
+        attrs: pickAttrs(el),
+        visible: rect.width > 0 && rect.height > 0 && isRendered(el),
+      };
+      const compound = compoundInfoOf(el);
+      if (compound) entry.compound = compound;
+      entries.push(entry);
+    }
+    return { matches_n: matches.length, entries };
+  }
+`;
+
 export interface FindEntry {
   /** Zero-based position within the match set — pair with `--nth` on downstream commands. */
   nth: number;
   /**
-   * Numeric data-opencli-ref. Find assigns one if the element was not
+   * Numeric page reference. Find assigns one if the element was not
    * tagged by a prior snapshot, so downstream `browser click <ref>` works
    * directly off the find output without requiring `browser state` first.
    */
@@ -112,7 +174,7 @@ export function buildFindJs(selector: string, opts: FindOptions = {}): string {
       const TEXT_MAX = ${textMax};
       const ATTR_WHITELIST = ${whitelist};
 
-      ${COMPOUND_INFO_JS}
+      ${FIND_RESULTS_JS}
 
       let matches;
       try {
@@ -137,94 +199,7 @@ export function buildFindJs(selector: string, opts: FindOptions = {}): string {
         };
       }
 
-      function pickAttrs(el) {
-        const out = {};
-        for (const key of ATTR_WHITELIST) {
-          const v = el.getAttribute(key);
-          if (v != null && v !== '') out[key] = v;
-        }
-        return out;
-      }
-
-      function isVisible(el) {
-        const rect = el.getBoundingClientRect();
-        if (rect.width === 0 && rect.height === 0) return false;
-        try {
-          const style = getComputedStyle(el);
-          if (style.display === 'none' || style.visibility === 'hidden') return false;
-          if (parseFloat(style.opacity || '1') === 0) return false;
-        } catch (_) {}
-        return true;
-      }
-
-      // Ref allocation: reuse \`window.__opencli_ref_identity\` (the same map
-      // snapshot populates) as the source of truth. For matched elements that
-      // don't already carry a \`data-opencli-ref\`, assign the next free numeric
-      // ref and write the fingerprint so the target resolver can verify it on
-      // downstream click/type/get calls.
-      const identity = (window.__opencli_ref_identity = window.__opencli_ref_identity || {});
-      let maxRef = 0;
-      for (const k in identity) {
-        const n = parseInt(k, 10);
-        if (!isNaN(n) && n > maxRef) maxRef = n;
-      }
-      // Also walk any \`data-opencli-ref\` already in the DOM in case the identity
-      // map was cleared but annotations remain (e.g. soft navigation without a
-      // fresh snapshot). Guarantees allocated refs don't collide.
-      try {
-        const tagged = document.querySelectorAll('[data-opencli-ref]');
-        for (let t = 0; t < tagged.length; t++) {
-          const v = tagged[t].getAttribute('data-opencli-ref');
-          const n = v != null && /^\\d+$/.test(v) ? parseInt(v, 10) : NaN;
-          if (!isNaN(n) && n > maxRef) maxRef = n;
-        }
-      } catch (_) {}
-
-      function fingerprintOf(el) {
-        return {
-          tag: el.tagName.toLowerCase(),
-          role: el.getAttribute('role') || '',
-          text: (el.textContent || '').trim().slice(0, 30),
-          ariaLabel: el.getAttribute('aria-label') || '',
-          id: el.id || '',
-          testId: el.getAttribute('data-testid') || el.getAttribute('data-test') || '',
-        };
-      }
-
-      const take = Math.min(matches.length, LIMIT);
-      const entries = [];
-      for (let i = 0; i < take; i++) {
-        const el = matches[i];
-        const refAttr = el.getAttribute('data-opencli-ref');
-        let refNum = refAttr != null && /^\\d+$/.test(refAttr) ? parseInt(refAttr, 10) : null;
-        if (refNum === null) {
-          refNum = ++maxRef;
-          try { el.setAttribute('data-opencli-ref', '' + refNum); } catch (_) {}
-          identity['' + refNum] = fingerprintOf(el);
-        } else if (!identity['' + refNum]) {
-          // Ref annotation survived but identity map was cleared — repopulate so the
-          // target resolver's fingerprint check passes on downstream calls.
-          identity['' + refNum] = fingerprintOf(el);
-        }
-        const text = (el.textContent || '').trim();
-        const entry = {
-          nth: i,
-          ref: refNum,
-          tag: el.tagName.toLowerCase(),
-          role: el.getAttribute('role') || '',
-          text: text.length > TEXT_MAX ? text.slice(0, TEXT_MAX) : text,
-          attrs: pickAttrs(el),
-          visible: isVisible(el),
-        };
-        const compound = compoundInfoOf(el);
-        if (compound) entry.compound = compound;
-        entries.push(entry);
-      }
-
-      return {
-        matches_n: matches.length,
-        entries,
-      };
+      return findResults(matches, el => el.getAttribute('role') || '');
     })()
   `;
 }
@@ -248,7 +223,7 @@ export function buildSemanticFindJs(opts: SemanticFindOptions): string {
       const TEXT_MAX = ${textMax};
       const ATTR_WHITELIST = ${whitelist};
 
-      ${COMPOUND_INFO_JS}
+      ${FIND_RESULTS_JS}
 
       function normalize(value) {
         return String(value || '').replace(/\\s+/g, ' ').trim().toLowerCase();
@@ -321,40 +296,9 @@ export function buildSemanticFindJs(opts: SemanticFindOptions): string {
           el.getAttribute('alt') || '',
           el.getAttribute('title') || '',
           el.getAttribute('placeholder') || '',
-          el.getAttribute('value') || '',
+          el.type === 'password' || el.type === 'hidden' ? '' : el.getAttribute('value') || '',
           el.textContent || '',
         ].filter(Boolean).join(' ');
-      }
-
-      function pickAttrs(el) {
-        const out = {};
-        for (const key of ATTR_WHITELIST) {
-          const v = el.getAttribute(key);
-          if (v != null && v !== '') out[key] = v;
-        }
-        return out;
-      }
-
-      function isVisible(el) {
-        const rect = el.getBoundingClientRect();
-        if (rect.width === 0 && rect.height === 0) return false;
-        try {
-          const style = getComputedStyle(el);
-          if (style.display === 'none' || style.visibility === 'hidden') return false;
-          if (parseFloat(style.opacity || '1') === 0) return false;
-        } catch (_) {}
-        return true;
-      }
-
-      function fingerprintOf(el) {
-        return {
-          tag: el.tagName.toLowerCase(),
-          role: el.getAttribute('role') || '',
-          text: (el.textContent || '').trim().slice(0, 30),
-          ariaLabel: el.getAttribute('aria-label') || '',
-          id: el.id || '',
-          testId: el.getAttribute('data-testid') || el.getAttribute('data-test') || '',
-        };
       }
 
       function matches(el) {
@@ -399,53 +343,7 @@ export function buildSemanticFindJs(opts: SemanticFindOptions): string {
         };
       }
 
-      const identity = (window.__opencli_ref_identity = window.__opencli_ref_identity || {});
-      let maxRef = 0;
-      for (const k in identity) {
-        const n = parseInt(k, 10);
-        if (!isNaN(n) && n > maxRef) maxRef = n;
-      }
-      try {
-        const tagged = document.querySelectorAll('[data-opencli-ref]');
-        for (let t = 0; t < tagged.length; t++) {
-          const v = tagged[t].getAttribute('data-opencli-ref');
-          const n = v != null && /^\\d+$/.test(v) ? parseInt(v, 10) : NaN;
-          if (!isNaN(n) && n > maxRef) maxRef = n;
-        }
-      } catch (_) {}
-
-      const take = Math.min(matchesList.length, LIMIT);
-      const entries = [];
-      for (let i = 0; i < take; i++) {
-        const el = matchesList[i];
-        const refAttr = el.getAttribute('data-opencli-ref');
-        let refNum = refAttr != null && /^\\d+$/.test(refAttr) ? parseInt(refAttr, 10) : null;
-        if (refNum === null) {
-          refNum = ++maxRef;
-          try { el.setAttribute('data-opencli-ref', '' + refNum); } catch (_) {}
-          identity['' + refNum] = fingerprintOf(el);
-        } else if (!identity['' + refNum]) {
-          identity['' + refNum] = fingerprintOf(el);
-        }
-        const text = (el.textContent || '').trim();
-        const entry = {
-          nth: i,
-          ref: refNum,
-          tag: el.tagName.toLowerCase(),
-          role: nativeRole(el),
-          text: text.length > TEXT_MAX ? text.slice(0, TEXT_MAX) : text,
-          attrs: pickAttrs(el),
-          visible: isVisible(el),
-        };
-        const compound = compoundInfoOf(el);
-        if (compound) entry.compound = compound;
-        entries.push(entry);
-      }
-
-      return {
-        matches_n: matchesList.length,
-        entries,
-      };
+      return findResults(matchesList, nativeRole);
     })()
   `;
 }
@@ -468,6 +366,7 @@ export function buildSemanticLocatorWaitJs(
   const inner = buildSemanticFindJs({ ...opts, limit: opts.limit ?? 6 });
   return `
     (async () => {
+      ${REF_LIVE_JS}
       const REQUIRE_UNIQUE = ${JSON.stringify(requireUnique)};
       const deadline = Date.now() + ${timeoutMs};
       const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -476,7 +375,7 @@ export function buildSemanticLocatorWaitJs(
         last = ${inner};
         if (last && last.error && last.error.code && last.error.code !== 'semantic_not_found') return last;
         if (last && !last.error && last.matches_n === 1 && last.entries && last.entries[0] && last.entries[0].visible) {
-          const el = document.querySelector('[data-opencli-ref="' + last.entries[0].ref + '"]');
+          const el = liveElement(window.__opencli_ref_identity[last.entries[0].ref]);
           if (el && el.scrollIntoView) el.scrollIntoView({ block: 'center', inline: 'center' });
           const r = el && el.getBoundingClientRect ? el.getBoundingClientRect() : null;
           if (r && r.width > 0 && r.height > 0) {

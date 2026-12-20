@@ -44,9 +44,10 @@ file_size() {
 assert_pe_binary() {
   bin_path="$1"
   expected_machine="${2:-}"
+  require_gui="${3:-0}"
   node -e '
     const fs = require("node:fs");
-    const [filePath, expected] = process.argv.slice(1);
+    const [filePath, expected, requireGui] = process.argv.slice(1);
     const fd = fs.openSync(filePath, "r");
     const buf = Buffer.alloc(1024);
     const n = fs.readSync(fd, buf, 0, buf.length, 0);
@@ -67,14 +68,31 @@ assert_pe_binary() {
         process.exit(65);
       }
     }
-  ' "$bin_path" "$expected_machine"
+    if (requireGui === "1") {
+      const optOff = peOff + 24;
+      if (optOff + 70 > n) {
+        console.error(`truncated PE optional header in: ${filePath}`);
+        process.exit(65);
+      }
+      const magic = buf.readUInt16LE(optOff);
+      if (magic !== 0x010b && magic !== 0x020b) {
+        console.error(`unsupported PE optional header magic 0x${magic.toString(16)} in: ${filePath}`);
+        process.exit(65);
+      }
+      const subsystem = buf.readUInt16LE(optOff + 68);
+      if (subsystem !== 2) {
+        console.error(`Windows app executable is not a GUI-subsystem binary (subsystem=${subsystem}): ${filePath}`);
+        process.exit(65);
+      }
+    }
+  ' "$bin_path" "$expected_machine" "$require_gui"
 }
 
 # --- app executable -------------------------------------------------------
 
 [ -f "$APP_EXE" ] || fail "missing Windows app executable: $APP_EXE" \
   "run npm run build:windows before validating"
-assert_pe_binary "$APP_EXE" "$EXPECTED_PE_MACHINE"
+assert_pe_binary "$APP_EXE" "$EXPECTED_PE_MACHINE" 1
 
 assert_embeds() {
   if ! strings "$APP_EXE" | grep -q "$1"; then
@@ -83,12 +101,12 @@ assert_embeds() {
   fi
 }
 
-assert_embeds 'tauri://localhost'          "Tauri's production app protocol"
-assert_embeds '/index.html'                'the frontend index.html'
-assert_embeds '/assets/.*\.js'             'frontend JS assets'
-assert_embeds '/assets/SettingsApp-.*\.js' 'Settings frontend assets'
-assert_embeds '/assets/WizardApp-.*\.js'   'Wizard frontend assets'
-assert_embeds '/assets/.*\.css'            'frontend CSS assets'
+assert_embeds 'tauri://localhost'                        "Tauri's production app protocol"
+assert_embeds '/index\.html'                             'the frontend index.html'
+assert_embeds '/assets/[A-Za-z0-9._-]+\.js'              'frontend JS assets'
+assert_embeds '/assets/SettingsApp-[A-Za-z0-9._-]+\.js'  'Settings frontend assets'
+assert_embeds '/assets/WizardApp-[A-Za-z0-9._-]+\.js'    'Wizard frontend assets'
+assert_embeds '/assets/[A-Za-z0-9._-]+\.css'             'frontend CSS assets'
 
 # --- bundled runtime ------------------------------------------------------
 
@@ -101,7 +119,7 @@ assert_pe_binary "$NODE_EXE" "$EXPECTED_PE_MACHINE"
 [ -f "$OPENCLI_ENTRY" ] || fail "missing bundled OpenCLI entry: $OPENCLI_ENTRY"
 
 EXPECTED_OPENCLI="$(cd "$MONOREPO_ROOT" && node -e "console.log(require('./package.json').version)")"
-BUNDLED_OPENCLI="$(node -e "console.log(require('$RUNTIME_ROOT/@jackwener/opencli/package.json').version)")"
+BUNDLED_OPENCLI="$(node -e "console.log(require(process.argv[1]).version)" "$RUNTIME_ROOT/@jackwener/opencli/package.json")"
 if [ "$EXPECTED_OPENCLI" != "$BUNDLED_OPENCLI" ]; then
   fail "bundled OpenCLI version does not match monorepo package.json" \
     "monorepo root is $EXPECTED_OPENCLI but .runtime-resources contains $BUNDLED_OPENCLI — re-run prepare:runtime-resources"
@@ -113,7 +131,13 @@ for pkg in '@base-ui' '@heroui' '@react-aria' '@tauri-apps/api' '@tauri-apps/plu
   fi
 done
 
-leaked_test_dir="$(find "$RUNTIME_ROOT" -type d \( -name test -o -name tests -o -name __tests__ -o -name __fixtures__ \) -print -quit 2>/dev/null || true)"
+leaked_strict_dir="$(find "$RUNTIME_ROOT" -type d \( -name __tests__ -o -name __fixtures__ \) -print -quit 2>/dev/null || true)"
+if [ -n "$leaked_strict_dir" ]; then
+  fail "test/fixture directory leaked into runtime resources: $leaked_strict_dir"
+fi
+leaked_test_dir="$(find "$RUNTIME_ROOT" \
+  \( -path "$RUNTIME_ROOT/@jackwener/opencli/clis" -o -path "$RUNTIME_ROOT/@jackwener/opencli/skills" \) -prune -o \
+  -type d \( -name test -o -name tests \) -print -quit 2>/dev/null || true)"
 if [ -n "$leaked_test_dir" ]; then
   fail "test/fixture directory leaked into runtime resources: $leaked_test_dir"
 fi

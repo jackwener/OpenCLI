@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { JSDOM } from 'jsdom';
-import { resolveTargetJs } from './target-resolver.js';
+import { getTextResolvedJs, resolveTargetJs, scrollResolvedJs } from './target-resolver.js';
 import { buildFindJs, buildSemanticFindJs, buildSemanticLocatorWaitJs, isFindError, type FindError, type FindResult } from './find.js';
 
 describe('isFindError', () => {
@@ -42,7 +42,8 @@ describe('buildSemanticFindJs', () => {
       ],
     });
     const button = dom.window.document.querySelector('button')!;
-    expect(button.getAttribute('data-opencli-ref')).toBe('1');
+    expect(dom.window.eval(resolveTargetJs('1'))).toMatchObject({ ok: true });
+    expect(dom.window.__resolved).toBe(button);
     expect((dom.window as any).__opencli_ref_identity['1']).toMatchObject({ tag: 'button', ariaLabel: 'Save expense' });
   });
 
@@ -95,6 +96,112 @@ function page(html: string) {
 const pages: JSDOM[] = [];
 afterEach(() => { for (const dom of pages.splice(0)) dom.window.close(); });
 
+describe('rendered browser text', () => {
+  it('keeps script data and hidden descendants out of text and interaction previews', () => {
+    const dom = page('<button>Read<script type="application/json">SCRIPT_MARKER</script><span hidden>HIDDEN_MARKER</span></button><button>More</button>');
+    const run = (js: string) => dom.window.eval(js);
+    const first = dom.window.document.querySelector('button')!;
+    Object.defineProperty(first, 'innerText', { value: '  Read  ' });
+    expect(run(resolveTargetJs('button', { nth: 0 }))).toMatchObject({ ok: true });
+    expect(run(getTextResolvedJs())).toBe('Read');
+    expect(run(getTextResolvedJs({ raw: true }))).toBe('ReadSCRIPT_MARKERHIDDEN_MARKER');
+    expect(run(scrollResolvedJs({ skipScroll: true }))).toMatchObject({ text: 'Read' });
+    expect((run(buildFindJs('button')) as FindResult).entries[0].text).toBe('Read');
+    expect((run(buildSemanticFindJs({ role: 'button' })) as FindResult).entries[0].text).toBe('Read');
+    expect(JSON.stringify(run(resolveTargetJs('button')))).not.toContain('MARKER');
+    first.textContent = 'Different';
+    const stale = run(resolveTargetJs('1'));
+    expect(stale).toMatchObject({ code: 'stale_ref' });
+    expect(JSON.stringify(stale)).not.toContain('MARKER');
+  });
+
+  it('keeps password and hidden field values out of both find previews', () => {
+    const dom = page('<input type="PASSWORD" data-testid="field" value="PASSWORD_MARKER">'
+      + '<input type="hidden" data-testid="field" value="HIDDEN_MARKER">');
+    for (const js of [buildFindJs('input'), buildSemanticFindJs({ testid: 'field' })]) {
+      const result = dom.window.eval(js) as FindResult;
+      expect(result.entries).toHaveLength(2);
+      expect(JSON.stringify(result)).not.toContain('_MARKER');
+    }
+  });
+
+  it('checks ancestor visibility when native visibility checks are unavailable', () => {
+    const dom = page('<div style="display:none"><button>HIDDEN_MARKER</button></div>'
+      + '<svg><text>Graph</text><text style="visibility:hidden">SVG_MARKER</text></svg>');
+    for (const selector of ['button', 'svg']) {
+      const result = dom.window.eval(buildFindJs(selector)) as FindResult;
+      expect(result.entries[0].text).toBe(selector === 'svg' ? 'Graph' : '');
+    }
+  });
+
+  it('does not fall back to unrendered text on direct targets, empty innerText or SVG', () => {
+    const dom = page('<script type="application/json">SCRIPT_MARKER</script><div hidden>HIDDEN_MARKER</div>'
+      + '<main>EMPTY_MARKER</main><svg><text>Chart</text><script>SVG_MARKER</script></svg>');
+    const run = (js: string) => dom.window.eval(js);
+    const doc = dom.window.document;
+    Object.defineProperty(doc.querySelector('main')!, 'innerText', { value: '' });
+    Object.defineProperty(doc.querySelector('div')!, 'innerText', { value: 'HIDDEN_MARKER' });
+    for (const target of ['head script', 'div', 'main', 'svg']) {
+      expect(run(resolveTargetJs(target))).toMatchObject({ ok: true });
+      expect(run(getTextResolvedJs())).toBe(target === 'svg' ? 'Chart' : '');
+    }
+  });
+});
+
+describe('shared reference identity', () => {
+  it.each([
+    ['CSS', buildFindJs('button')],
+    ['semantic', buildSemanticFindJs({ role: 'button' })],
+  ])('%s find gives copied and stale elements distinct actionable refs', (_name, script) => {
+    const { window } = page('<button id="save">Save</button><button id="cancel">Cancel</button>');
+    window.eval(script);
+    const [save, cancel] = window.document.querySelectorAll('button');
+    const copy = save.cloneNode(true) as HTMLElement;
+    copy.id = 'copy';
+    window.document.body.prepend(copy);
+    cancel.id = 'confirm';
+    const result = window.eval(script) as FindResult;
+    const refs = result.entries.map(entry => String(entry.ref));
+    expect(new Set(refs).size).toBe(3);
+    expect(refs).not.toContain('2');
+    for (const [i, node] of [copy, save, cancel].entries()) {
+      expect(window.eval(resolveTargetJs(refs[i]))).toMatchObject({ ok: true });
+      expect(window.__resolved).toBe(node);
+    }
+  });
+
+  it.each(['data-opencli-ref', 'data-ref'])('rejects duplicate %s before resolving a target', attr => {
+    const { window } = page(`<button ${attr}="1">Delete</button><button ${attr}="1">Delete</button>`);
+    window.eval(resolveTargetJs('button', { nth: 1 }));
+    expect(window.eval(resolveTargetJs('1'))).toMatchObject({ ok: false, code: 'stale_ref' });
+    expect(window.__resolved).toBeFalsy();
+  });
+
+  it('reserves legacy annotation numbers when allocating new refs', () => {
+    const { window } = page('<button data-ref="1">Existing</button><button id="other">New</button>');
+    const result = window.eval(buildFindJs('#other')) as FindResult;
+    expect(result.entries[0].ref).not.toBe(1);
+    expect(window.eval(resolveTargetJs('1'))).toMatchObject({ ok: true });
+    expect(window.__resolved).toBe(window.document.querySelector('[data-ref]'));
+  });
+
+  it('refuses ambiguous recovery even for a duplicated DOM id', () => {
+    const { window } = page('<button id="save">Save</button>');
+    window.eval(buildFindJs('button'));
+    window.document.body.innerHTML = '<button id="save">A</button><button id="save">B</button>';
+    expect(window.eval(resolveTargetJs('1'))).toMatchObject({ ok: false });
+  });
+
+  it('uses rendered visibility for CSS and semantic matches under a hidden ancestor', () => {
+    const { window } = page('<div style="opacity:0"><button>Button</button></div>');
+    const button = window.document.querySelector('button')!;
+    button.getBoundingClientRect = () => new window.DOMRect(10, 10, 100, 30);
+    for (const script of [buildFindJs('button'), buildSemanticFindJs({ role: 'button' })]) {
+      expect((window.eval(script) as FindResult).entries[0].visible).toBe(false);
+    }
+  });
+});
+
 describe('CSS find and target resolution', () => {
   it('limits results, truncates text, filters attributes and allocates noncolliding refs', () => {
     const dom = page('<button data-opencli-ref="7">Old</button><button class="btn" id="save" style="color:red" onclick="x()">Save now</button><button class="btn">Cancel</button>');
@@ -130,7 +237,7 @@ describe('CSS find and target resolution', () => {
     expect(dom.window.eval(resolveTargetJs('1'))).toMatchObject({ ok: true, match_level: 'stable' });
     dom.window.document.body.innerHTML = '<button id="save">Save again</button>';
     expect(dom.window.eval(resolveTargetJs('1'))).toMatchObject({ ok: true, match_level: 'reidentified' });
-    expect(dom.window.document.querySelector('button')!.getAttribute('data-opencli-ref')).toBe('1');
+    expect(dom.window.document.querySelector('[data-opencli-ref]')).toBeNull();
     expect(dom.window.eval(resolveTargetJs('1'))).toMatchObject({ ok: true, match_level: 'exact' });
   });
 

@@ -13,11 +13,11 @@ if (process.platform !== 'win32') {
 }
 
 import * as fs from 'node:fs';
-import * as os from 'node:os';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { getCompletionsFromManifest, hasAllManifests, printCompletionScriptFast } from './completion-fast.js';
-import { getUserClisDir } from './config-paths.js';
+import { getCompletionsFromManifest, printCompletionScriptFast } from './completion-fast.js';
+import { loadUserConfig } from './user-config.js';
+import { getPluginsDir, getUserClisDir } from './config-paths.js';
 import { findPackageRoot, getCliManifestPath } from './package-paths.js';
 import { PKG_VERSION } from './version.js';
 import { EXIT_CODES } from './errors.js';
@@ -61,42 +61,38 @@ if (argv[0] === 'completion' && argv.length >= 2) {
   // Unknown shell — fall through to full path for proper error handling
 }
 
-// Fast path: --get-completions — read from manifest, skip discovery
-const getCompIdx = process.argv.indexOf('--get-completions');
-if (getCompIdx !== -1) {
-  // Only include manifests that actually exist on disk.
-  // With sparse override, the user clis dir may exist but have no manifest.
-  const manifestPaths = [getCliManifestPath(BUILTIN_CLIS)];
-  const userManifest = getCliManifestPath(USER_CLIS);
-  try { fs.accessSync(userManifest); manifestPaths.push(userManifest); } catch { /* no user manifest */ }
-  if (hasAllManifests(manifestPaths)) {
-    const rest = process.argv.slice(getCompIdx + 1);
-    let cursor: number | undefined;
-    const words: string[] = [];
-    for (let i = 0;i < rest.length;i++) {
-      if (rest[i] === '--cursor' && i + 1 < rest.length) {
-        cursor = parseInt(rest[i + 1], 10);
-        i++;
-      } else {
-        words.push(rest[i]);
-      }
-    }
-    if (cursor === undefined) cursor = words.length;
-    const candidates = getCompletionsFromManifest(words, cursor, manifestPaths);
+function parseCompletionArgs(args: string[]) {
+  const words: string[] = [];
+  let cursor: number | undefined;
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === '--cursor' && i + 1 < args.length) cursor = Number.parseInt(args[++i], 10);
+    else words.push(args[i]);
+  }
+  return { words, cursor: cursor ?? words.length };
+}
+
+function hasLocalEntries(dir: string): boolean {
+  try { return fs.readdirSync(dir).some(name => !name.startsWith('.')); }
+  catch (err) { return (err as NodeJS.ErrnoException).code !== 'ENOENT'; }
+}
+
+try {
+  const skipUserDiscovery = argv[0] === 'convention-audit';
+  const config = skipUserDiscovery ? undefined : loadUserConfig();
+  const completion = argv[0] === '--get-completions' ? parseCompletionArgs(argv.slice(1)) : undefined;
+  // Only the built-in catalog is known to be compiled without local overrides.
+  // Local manifests still need registration, validation and alias replacement.
+  if (completion && config && !fs.existsSync(getCliManifestPath(USER_CLIS))
+      && !hasLocalEntries(USER_CLIS) && !hasLocalEntries(getPluginsDir())) {
+    const builtin = config.disableBuiltins ? null : getCliManifestPath(BUILTIN_CLIS);
+    const candidates = getCompletionsFromManifest(completion.words, completion.cursor, builtin, config.disabledSites);
     if (candidates !== null) {
       process.stdout.write(candidates.join('\n') + '\n');
       process.exit(EXIT_CODES.SUCCESS);
     }
   }
-  // Manifest unavailable or invalid — fall through to full discovery below.
-}
 
-// ── Full startup path ───────────────────────────────────────────────────
-// Dynamic imports: these are deferred so the fast path above never pays the cost.
-try {
-  const { discoverClis, discoverPlugins, ensureUserCliCompatShims, ensureUserAdapters } = await import('./discovery.js');
-  const { getCompletions } = await import('./completion.js');
-  const { runCli } = await import('./cli.js');
+  const { discoverClis, discoverCliRoot, discoverPlugins, ensureUserCliCompatShims, ensureUserAdapters } = await import('./discovery.js');
   const { emitHook } = await import('./hooks.js');
   const { installNodeNetwork } = await import('./node-network.js');
   const { registerUpdateNoticeOnExit, checkForUpdateBackground } = await import('./update-check.js');
@@ -111,35 +107,26 @@ try {
   //    user-CLI discovery MUST run after built-in discovery to preserve the
   //    intended override order (user adapters override built-in ones).
   //  - discoverPlugins runs last: plugins may override both built-in and user CLIs.
-  const skipUserDiscovery = argv[0] === 'convention-audit';
-  const { getRegistry } = await import('./registry.js');
+  const { getRegistry, snapshotCanonicalCommands, stampDiscoveredOrigins } = await import('./registry.js');
   if (skipUserDiscovery) {
     await discoverClis(BUILTIN_CLIS);
-    for (const cmd of getRegistry().values()) cmd.origin ??= 'builtin';
+    stampDiscoveredOrigins(getRegistry(), new Map(), 'builtin');
   } else {
-    const [, ,] = await Promise.all([
+    const [userRuntimeReady] = await Promise.all([
       ensureUserCliCompatShims(),
       ensureUserAdapters(),
-      discoverClis(BUILTIN_CLIS),
+      config?.disableBuiltins ? undefined : discoverCliRoot(BUILTIN_CLIS, config?.disabledSites),
     ]);
     const registry = getRegistry();
-    const builtinSnapshot = new Map(registry.entries());
-    for (const cmd of builtinSnapshot.values()) cmd.origin ??= 'builtin';
+    stampDiscoveredOrigins(registry, new Map(), 'builtin');
+    const builtinCanonical = snapshotCanonicalCommands(registry);
 
-    await discoverClis(USER_CLIS);
-    for (const [key, cmd] of registry.entries()) {
-      if (builtinSnapshot.get(key) !== cmd) {
-        cmd.origin = builtinSnapshot.has(key) ? 'override' : 'user';
-      }
-    }
+    if (userRuntimeReady) await discoverClis(USER_CLIS);
+    stampDiscoveredOrigins(registry, builtinCanonical, 'user');
 
-    const beforePlugins = new Map(registry.entries());
+    const beforePlugins = snapshotCanonicalCommands(registry);
     await discoverPlugins();
-    for (const [key, cmd] of registry.entries()) {
-      if (beforePlugins.get(key) !== cmd) {
-        cmd.origin = 'plugin';
-      }
-    }
+    stampDiscoveredOrigins(registry, beforePlugins, 'plugin');
   }
 
   // Register exit hook: notice appears after command output (same as npm/gh/yarn)
@@ -148,34 +135,18 @@ try {
   checkForUpdateBackground();
 
   // ── Fallback completion: manifest unavailable, use full registry ─────────
-  if (getCompIdx !== -1) {
-    const rest = process.argv.slice(getCompIdx + 1);
-    let cursor: number | undefined;
-    const words: string[] = [];
-    for (let i = 0;i < rest.length;i++) {
-      if (rest[i] === '--cursor' && i + 1 < rest.length) {
-        cursor = parseInt(rest[i + 1], 10);
-        i++;
-      } else {
-        words.push(rest[i]);
-      }
-    }
-    if (cursor === undefined) cursor = words.length;
-    const candidates = getCompletions(words, cursor);
+  if (completion) {
+    const { getCompletions } = await import('./completion.js');
+    const candidates = getCompletions(completion.words, completion.cursor);
     process.stdout.write(candidates.join('\n') + '\n');
     process.exit(EXIT_CODES.SUCCESS);
   }
 
-  // Preserve literal leading-dash adapter arguments; browser options are parsed by Commander.
+  // Resolve short flags against the same registry as Commander, including aliases and overrides.
+  const { runCli } = await import('./cli.js');
   const { escapeLeadingDashPositional } = await import('./cli-argv-preprocess.js');
-  try {
-    const manifestPath = getCliManifestPath(BUILTIN_CLIS);
-    if (fs.existsSync(manifestPath)) {
-      const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf-8'));
-      if (Array.isArray(manifest)) process.argv.splice(2, process.argv.length - 2,
-        ...escapeLeadingDashPositional(process.argv.slice(2), manifest));
-    }
-  } catch { /* manifest unavailable; parse the original arguments */ }
+  process.argv.splice(2, process.argv.length - 2,
+    ...escapeLeadingDashPositional(process.argv.slice(2), getRegistry()));
 
   await emitHook('onStartup', { command: '__startup__', args: {} });
   await runCli(BUILTIN_CLIS, USER_CLIS);

@@ -19,7 +19,7 @@ import { registerProfileCommands } from './commands/profile.js';
 import { printCompletionScript } from './completion.js';
 import { CliError, EXIT_CODES } from './errors.js';
 import { formatRootAdapterHelpText, installCommanderNamespaceStructuredHelp, installStructuredHelp, rootHelpData, type RootAdapterGroups } from './help.js';
-import { normalizeOutputFormat } from './output-format.js';
+import { normalizeOutputFormat, OUTPUT_FORMAT_HELP } from './output-format.js';
 import { render as renderOutput } from './output.js';
 import { findPackageRoot } from './package-paths.js';
 import { listOpenCliSkills, readOpenCliSkill } from './skills.js';
@@ -66,7 +66,7 @@ export function createProgram(BUILTIN_CLIS: string, USER_CLIS: string): Command 
   skillsCmd
     .command('list')
     .description('List bundled opencli-* skills')
-    .option('-f, --format <fmt>', 'Output format: table, json, yaml, md, csv', normalizeOutputFormat, 'json')
+    .option('-f, --format <fmt>', OUTPUT_FORMAT_HELP, normalizeOutputFormat, 'json')
     .action((opts) => {
       const rows = listOpenCliSkills();
       renderOutput(rows, {
@@ -103,7 +103,7 @@ export function createProgram(BUILTIN_CLIS: string, USER_CLIS: string): Command 
     .description('Scan adapters for agent-native convention violations')
     .argument('[target]', 'site or site/name')
     .option('--site <site>', 'Limit audit to one site')
-    .option('-f, --format <fmt>', 'Output format: table, json, yaml', normalizeOutputFormat, 'json')
+    .option('-f, --format <fmt>', 'Output format: table, json, jsonl, yaml', normalizeOutputFormat, 'json')
     .option('--strict', 'Exit non-zero when violations are found', false)
     .action(async (target, opts) => {
       const { runConventionAudit, renderConventionAuditText } = await import('./convention-audit.js');
@@ -113,8 +113,8 @@ export function createProgram(BUILTIN_CLIS: string, USER_CLIS: string): Command 
         site: opts.site,
       });
       if (opts.strict && !report.ok) { emitFailure({ code: 'convention_violations', message: 'Adapter convention violations found.', details: report }); return; }
-      const fmt = String(opts.format ?? 'json').toLowerCase();
-      if (fmt === 'json' || fmt === 'yaml' || fmt === 'yml') {
+      const fmt = opts.format;
+      if (fmt === 'json' || fmt === 'jsonl' || fmt === 'yaml') {
         renderOutput(report, { fmt });
       } else {
         console.log(renderConventionAuditText(report));
@@ -133,13 +133,20 @@ export function createProgram(BUILTIN_CLIS: string, USER_CLIS: string): Command 
   program
     .command('doctor')
     .description('Diagnose opencli browser bridge connectivity')
+    .addOption(new Option('-f, --format <fmt>', 'Diagnostic output').choices(['json', 'yaml', 'plain']).default('json'))
+    .option('--strict', 'Exit non-zero if the diagnostic report contains issues')
     .option('-v, --verbose', 'Debug output')
     .action(async (opts) => {
       applyVerbose(opts);
-      const { runBrowserDoctor } = await import('./doctor.js');
+      const { runBrowserDoctor, renderBrowserDoctorReport } = await import('./doctor.js');
       const report = await runBrowserDoctor({ cliVersion: PKG_VERSION });
-      emitResult(report);
-      if (report.daemonRunning && report.extensionConnected && report.issues.length === 0) {
+      if (opts.strict && !report.ok) {
+        emitFailure({ code: 'doctor_issues', message: 'OpenCLI diagnostics found issues.', details: report }, EXIT_CODES.GENERIC_ERROR);
+        return;
+      }
+      if (opts.format === 'plain') console.log(renderBrowserDoctorReport(report));
+      else renderOutput(report, { fmt: opts.format });
+      if (report.ok) {
         const { maybePrintStarHint } = await import('./star-prompt.js');
         maybePrintStarHint();
       }

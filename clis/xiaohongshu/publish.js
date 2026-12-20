@@ -22,14 +22,18 @@ import {
     TITLE_SELECTORS,
     BODY_SELECTORS,
     IMAGE_INPUT_SELECTOR,
+    TOPIC_ENTITY_MAX_WAIT_MS,
+    TOPIC_SUGGESTION_MAX_WAIT_MS,
+    TOPIC_SUGGESTION_POLL_MS,
     assertTopicsOnSingleLine,
     clickByText,
+    countTopicEntities,
     fillField,
     focusBodyEnd,
     invokePublishAction,
+    pickTopicSuggestion,
     readPublishOutcome,
     startTopicEntry,
-    topicMarkerCountScript,
     unwrapBrowserResult,
     uploadImages,
     validateImagePaths,
@@ -108,118 +112,23 @@ async function waitForUploads(page, maxWaitMs = 30_000) {
  * For each topic we:
  *   1. focus the body contenteditable and move the caret to the end, then
  *      press Enter before the first topic or type a space before later ones,
- *   2. type "#<topic>" using native CDP insertion (falls back to execCommand)
- *      so XHS fires its inline suggestion dropdown,
- *   3. wait for the dropdown, then click the suggestion whose text best matches
- *      the topic (falling back to the first suggestion, then to Enter),
- *   4. confirm a topic chip/link was produced before moving on.
+ *   2. type "#<topic>" with native CDP insertion so XHS opens its inline
+ *      suggestion dropdown (a tiptap suggestion rendered in a light-DOM tippy),
+ *   3. poll the dropdown (read-only) until the search results load, then
+ *      DOM-click (via evaluateOnce) the item whose name is exactly "#<topic>",
+ *   4. confirm a topic entity was produced before moving on, and if multiple
+ *      topics were attached, verify they landed on a single line.
+ *
+ * Neither a fixed sleep nor an Enter key press is reliable here: the results
+ * load behind a client-side debounce plus a search request, and Chrome clamps
+ * that debounce to ~1s and silently drops CDP key events whenever the tab is
+ * hidden (a minimized, occluded, or other-Space window, even one opened with
+ * --window foreground). A DOM click on the item works in every window state.
  *
  * A requested topic is a write-side postcondition: if XHS does not create a
  * real topic entity, fail before publishing instead of silently emitting a note
  * with bare "#text".
  */
-function topicSuggestionScript(topic, { click = false } = {}) {
-    // Returns the best matching suggestion's screen coordinates (center) so the
-    // caller can issue a real click.
-    return `
-    (topicName => {
-      const norm = (value) => (value || '').replace(/^#/, '').replace(/\\s+/g, '').trim();
-      const want = norm(topicName);
-      const SUGGESTION_SELECTORS = [
-        '[class*="topic-item"]',
-        '[class*="hashtag-item"]',
-        '[class*="suggest-item"]',
-        '[class*="suggestion"] li',
-        '[class*="mention"] li',
-        '[class*="dropdown"] li',
-        '[id*="topic"] li',
-        '[class*="topic"] li',
-      ];
-      const seen = new Set();
-      const items = [];
-      for (const sel of SUGGESTION_SELECTORS) {
-        for (const node of document.querySelectorAll(sel)) {
-          if (!node || seen.has(node)) continue;
-          if (node.offsetParent === null) continue;
-          const rect = node.getBoundingClientRect();
-          if (rect.width <= 0 || rect.height <= 0) continue;
-          seen.add(node);
-          items.push(node);
-        }
-      }
-      if (!items.length) return { ok: false, count: 0 };
-      let target = items.find(node => norm(node.innerText || node.textContent) === want);
-      if (!target) target = items.find(node => norm(node.innerText || node.textContent).includes(want));
-      if (!target) target = items[0];
-      const rect = target.getBoundingClientRect();
-      ${click ? "try { target.click(); } catch (e) { return { ok: false, count: items.length, message: String(e) }; }" : ''}
-      return {
-        ok: true,
-        count: items.length,
-        x: Math.round(rect.left + rect.width / 2),
-        y: Math.round(rect.top + rect.height / 2),
-        text: (target.innerText || target.textContent || '').trim().slice(0, 40),
-      };
-    })(${JSON.stringify(topic)})
-  `;
-}
-function topicEntityCountScript(topic, bodySelectors) {
-    return `
-    ((topicName, selectors) => {
-      const norm = (value) => (value || '').replace(/^#/, '').replace(/\\s+/g, '').trim();
-      const want = norm(topicName);
-      const editor = selectors
-        .map(sel => Array.from(document.querySelectorAll(sel)))
-        .flat()
-        .find(node => node && node.offsetParent !== null && node.isContentEditable);
-      if (!editor || !want) return 0;
-      const hasTopicSignal = (node) => {
-        const tag = (node.tagName || '').toLowerCase();
-        const role = (node.getAttribute && node.getAttribute('role')) || '';
-        const cls = String(node.className || '');
-        const id = String(node.id || '');
-        const href = (node.getAttribute && node.getAttribute('href')) || '';
-        const dataKeys = node.dataset ? Object.keys(node.dataset).join(' ') : '';
-        const haystack = [tag, role, cls, id, href, dataKeys].join(' ');
-        return tag === 'a'
-          || /link/i.test(role)
-          || /topic|hashtag|hash-tag|tag|mention|keyword/i.test(haystack)
-          || node.isContentEditable === false;
-      };
-      let count = 0;
-      for (const node of Array.from(editor.querySelectorAll('*'))) {
-        if (!node || node.offsetParent === null) continue;
-        if (!hasTopicSignal(node)) continue;
-        const text = norm(node.innerText || node.textContent || '');
-        if (text === want || text === '#' + want) count += 1;
-      }
-      return count;
-    })(${JSON.stringify(topic)}, ${JSON.stringify(bodySelectors)})
-  `;
-}
-async function typeTopicQuery(page, topic) {
-    // Type "#<topic>" so XHS recognizes it as a topic query and pops the inline
-    // suggestion dropdown. The caller separates topics with Enter beforehand so
-    // each query starts on its own line and matches cleanly.
-    const query = `#${topic}`;
-    if (typeof page.insertText === 'function') {
-        try {
-            await page.insertText(query);
-            return true;
-        }
-        catch {
-            // fall through to execCommand path
-        }
-    }
-    return unwrapBrowserResult(await page.evaluate(`
-    (text => {
-      const ok = document.execCommand('insertText', false, text);
-      const active = document.activeElement;
-      if (active) active.dispatchEvent(new Event('input', { bubbles: true }));
-      return ok;
-    })(${JSON.stringify(query)})
-  `));
-}
 async function addTopics(page, bodySelectors, topics) {
     const added = [];
     for (const topic of topics) {
@@ -227,7 +136,7 @@ async function addTopics(page, bodySelectors, topics) {
         if (!focused) {
             throw new CommandExecutionError(`Could not attach topic "${topic}": body editor not found`);
         }
-        const beforeMarkerCount = Number(unwrapBrowserResult(await page.evaluate(topicMarkerCountScript(topic, bodySelectors)))) || 0;
+        const beforeCount = await countTopicEntities(page, topic, bodySelectors);
         await startTopicEntry(page, topic, added.length === 0);
         // Type the inline "#<topic>" query so XHS pops the inline suggestion
         // dropdown. We must use `page.insertText` (CDP) rather than the legacy
@@ -242,31 +151,41 @@ async function addTopics(page, bodySelectors, topics) {
         catch {
             throw new CommandExecutionError(`Could not attach topic "${topic}": failed to type inline topic query`);
         }
-        await page.wait({ time: 1.2 }); // Let the suggestion dropdown render.
-        // The suggestion dropdown lives inside the editor's closed shadow root,
-        // so light-DOM queries cannot enumerate its items. XHS auto-highlights
-        // the first matching suggestion as soon as the query is typed, so
-        // pressing Enter accepts it directly. `page.nativeClick` would also
-        // work but is not always wired up in the browser-bridge wrapper.
-        if (typeof page.pressKey !== 'function') {
-            throw new CommandExecutionError(`Could not attach topic "${topic}": page.pressKey is unavailable`);
+        const suggestion = await pickTopicSuggestion(page, topic);
+        if (!suggestion.clicked) {
+            if (suggestion.count > 0) {
+                throw new CommandExecutionError(`Could not attach topic "${topic}": no suggestion named "#${topic}" `
+                    + `(saw: ${suggestion.names.join(' ')})`);
+            }
+            // No suggestion items we recognize (e.g. an editor variant that
+            // renders the dropdown in a closed shadow root): accept the
+            // auto-highlighted first suggestion with Enter and let the
+            // postcondition below decide.
+            if (typeof page.pressKey !== 'function') {
+                throw new CommandExecutionError(`Could not attach topic "${topic}": no suggestion dropdown found and page.pressKey is unavailable`);
+            }
+            try {
+                await page.pressKey('Enter');
+            }
+            catch (err) {
+                throw new CommandExecutionError(`Could not attach topic "${topic}": failed to accept suggestion (${err && err.message || err})`);
+            }
         }
-        try {
-            await page.pressKey('Enter');
+        // Require the scoped entity count to increase so an existing topic
+        // elsewhere in the body cannot satisfy the write postcondition.
+        let afterCount = beforeCount;
+        const entityAttempts = Math.ceil(TOPIC_ENTITY_MAX_WAIT_MS / TOPIC_SUGGESTION_POLL_MS);
+        for (let attempt = 0; attempt < entityAttempts && afterCount <= beforeCount; attempt++) {
+            await page.wait({ time: TOPIC_SUGGESTION_POLL_MS / 1_000 });
+            afterCount = await countTopicEntities(page, topic, bodySelectors);
         }
-        catch (err) {
-            throw new CommandExecutionError(`Could not attach topic "${topic}": failed to accept suggestion (${err && err.message || err})`);
-        }
-        await page.wait({ time: 0.8 });
-        // Verify the topic chip actually rendered. The chip itself lives in a
-        // closed shadow root so we cannot count `<a>` elements, but XHS exposes
-        // a stable "#<topic>[话题]" marker in the body editor's innerText once
-        // the suggestion is accepted. Require the scoped marker count to
-        // increase so an existing marker elsewhere cannot satisfy the write
-        // postcondition.
-        const afterMarkerCount = Number(unwrapBrowserResult(await page.evaluate(topicMarkerCountScript(topic, bodySelectors)))) || 0;
-        if (afterMarkerCount <= beforeMarkerCount) {
-            throw new CommandExecutionError(`Could not attach topic "${topic}": no real topic entity appeared after selection`);
+        if (afterCount <= beforeCount) {
+            const detail = suggestion.clicked
+                ? ''
+                : suggestion.container
+                    ? ` (suggestions did not load within ${TOPIC_SUGGESTION_MAX_WAIT_MS / 1_000}s${suggestion.placeholder ? `; dropdown: ${suggestion.placeholder}` : ''})`
+                    : ' (no suggestion dropdown found)';
+            throw new CommandExecutionError(`Could not attach topic "${topic}": no real topic entity appeared after selection${detail}`);
         }
         added.push(topic);
         await page.wait({ time: 0.4 });

@@ -13,13 +13,10 @@
 
 ```bash
 # Generate an image
-opencli jimeng generate --prompt "一只在星空下的猫"
-
-# Use a specific model
-opencli jimeng generate --prompt "cyberpunk city" --model high_aes_general_v50
+opencli jimeng generate "一只在星空下的猫"
 
 # Set custom wait timeout
-opencli jimeng generate --prompt "sunset landscape" --wait 60
+opencli jimeng generate "sunset landscape" --wait 60
 
 # View generation history
 opencli jimeng history --limit 10
@@ -29,9 +26,13 @@ opencli jimeng history --limit 10
 
 | Option | Description |
 |--------|-------------|
-| `--prompt` | Image description prompt (required) |
-| `--model` | Model: `high_aes_general_v50` (5.0 Lite), `high_aes_general_v42` (4.6), `high_aes_general_v40` (4.0) |
+| `prompt` (positional) | Image description prompt (required) |
+| `--model` | Unsupported. Select the model in Jimeng and omit this option. |
 | `--wait` | Wait seconds for generation (default: 40) |
+
+Generation can consume credits. The command uses the model selected in Jimeng
+and leaves a non-empty draft alone. Keep the same image workspace open until the result appears. If the result is `command_result_unknown`,
+check generation history before retrying.
 
 ## Prerequisites
 

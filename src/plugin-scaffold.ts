@@ -7,13 +7,14 @@
  *   <name>/
  *     opencli-plugin.json   — manifest with name, version, description
  *     package.json          — ESM package with opencli peer dependency
- *     hello.ts              — sample pipeline command
- *     greet.ts              — sample TS command using func()
+ *     hello.js              — sample pipeline command
+ *     greet.js              — sample JavaScript command using func()
  *     README.md             — basic documentation
  */
 
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { ArgumentError, PluginError } from './errors.js';
 import { PKG_VERSION } from './version.js';
 
 export interface ScaffoldOptions {
@@ -35,7 +36,7 @@ export interface ScaffoldResult {
 export function createPluginScaffold(name: string, opts: ScaffoldOptions = {}): ScaffoldResult {
   // Validate name
   if (!/^[a-z][a-z0-9-]*$/.test(name)) {
-    throw new Error(
+    throw new ArgumentError(
       `Invalid plugin name "${name}". ` +
       `Plugin names must start with a lowercase letter and contain only lowercase letters, digits, and hyphens.`
     );
@@ -46,7 +47,7 @@ export function createPluginScaffold(name: string, opts: ScaffoldOptions = {}): 
     : path.resolve(name);
 
   if (fs.existsSync(targetDir) && fs.readdirSync(targetDir).length > 0) {
-    throw new Error(`Directory "${targetDir}" already exists and is not empty.`);
+    throw new PluginError(`Directory "${targetDir}" already exists and is not empty.`, 'Choose an empty directory with --dir.');
   }
 
   fs.mkdirSync(targetDir, { recursive: true });
@@ -72,11 +73,15 @@ export function createPluginScaffold(name: string, opts: ScaffoldOptions = {}): 
     peerDependencies: {
       '@jackwener/opencli': `>=${PKG_VERSION}`,
     },
+    // The installer links the running host. Avoid downloading a second CLI.
+    peerDependenciesMeta: {
+      '@jackwener/opencli': { optional: true },
+    },
   };
   writeFile(targetDir, 'package.json', JSON.stringify(pkg, null, 2) + '\n');
   files.push('package.json');
 
-  // hello.ts — sample pipeline command
+  // hello.js — sample pipeline command
   const helloContent = `/**
  * Sample pipeline command for ${name}.
  * Demonstrates the declarative pipeline API.
@@ -98,12 +103,12 @@ cli({
   ],
 });
 `;
-  writeFile(targetDir, 'hello.ts', helloContent);
-  files.push('hello.ts');
+  writeFile(targetDir, 'hello.js', helloContent);
+  files.push('hello.js');
 
-  // greet.ts — sample TS command using registry API
-  const tsContent = `/**
- * Sample TypeScript command for ${name}.
+  // greet.js — sample JavaScript command using registry API
+  const greetContent = `/**
+ * Sample JavaScript command for ${name}.
  * Demonstrates the programmatic cli() registration API.
  */
 
@@ -120,11 +125,11 @@ cli({
     { name: 'name', positional: true, required: true, help: 'Name to greet' },
   ],
   columns: ['greeting'],
-  func: async (kwargs) => [{ greeting: \`Hello, \${String(kwargs.name ?? 'World')}!\` }],
+  func: async (kwargs) => [{ greeting: \`Hello, \${kwargs.name}!\` }],
 });
 `;
-  writeFile(targetDir, 'greet.ts', tsContent);
-  files.push('greet.ts');
+  writeFile(targetDir, 'greet.js', greetContent);
+  files.push('greet.js');
 
   // README.md
   const readme = `# opencli-plugin-${name}
@@ -135,10 +140,10 @@ ${opts.description ?? `An opencli plugin: ${name}`}
 
 \`\`\`bash
 # From local development directory
-opencli plugin install file://${targetDir}
+opencli plugin install "$PWD"
 
 # From GitHub (after publishing)
-opencli plugin install github:<user>/opencli-plugin-${name}
+opencli plugin install github:YOUR_USERNAME/opencli-plugin-${name}
 \`\`\`
 
 ## Commands
@@ -146,20 +151,17 @@ opencli plugin install github:<user>/opencli-plugin-${name}
 | Command | Type | Description |
 |---------|------|-------------|
 | \`${name}/hello\` | Pipeline | Sample pipeline command |
-| \`${name}/greet\` | TypeScript | Sample TS command with func() |
+| \`${name}/greet\` | JavaScript | Sample command with func() |
 
 ## Development
 
 \`\`\`bash
-# Install locally for development (symlinked, changes reflect immediately)
-opencli plugin install file://${targetDir}
-
 # Verify commands are registered
 opencli list | grep ${name}
 
 # Run a command
 opencli ${name} hello
-opencli ${name} greet --name World
+opencli ${name} greet World
 \`\`\`
 `;
   writeFile(targetDir, 'README.md', readme);

@@ -2,8 +2,8 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import vm from 'node:vm';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { ArgumentError, CommandExecutionError } from '@jackwener/opencli/errors';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { ArgumentError, AuthRequiredError, CommandExecutionError } from '@jackwener/opencli/errors';
 import { getRegistry } from '@jackwener/opencli/registry';
 import {
     UPLOAD_CHUNK_BYTES,
@@ -12,14 +12,24 @@ import {
     validateMediaFile,
     waitForVideoReady,
 } from './publish-helpers.js';
+import { buildReadTopicNamesScript } from './publish-video.js';
 import './publish-video.js';
+
+const tempDirs = [];
 
 function writeMedia(name, bytes) {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-xhs-video-'));
+    tempDirs.push(dir);
     const filePath = path.join(dir, name);
     fs.writeFileSync(filePath, Buffer.from(bytes));
     return filePath;
 }
+
+afterEach(() => {
+    while (tempDirs.length > 0) {
+        fs.rmSync(tempDirs.pop(), { recursive: true, force: true });
+    }
+});
 
 const MP4_BYTES = [
     0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d, // ....ftypisom
@@ -44,15 +54,29 @@ const PNG_BYTES = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
  */
 function createVideoPage({
     suggestions = () => null,
+    dropdownSuggestions = null,
     topicLineCount = null,
     deleteWorks = true,
     transcode = { hasForm: true, uploading: false, done: true, failed: false },
+    initialUrl = 'https://creator.xiaohongshu.com/publish/publish?from=menu_left&target=video',
     finalUrl = 'https://creator.xiaohongshu.com/publish/success',
+    beforeSaveText = '',
     successMsg = '发布成功',
+    coverPreviews = [
+        { hasPreview: true, value: 'https://cdn.example/default-frame.jpg' },
+        { hasPreview: true, value: 'https://cdn.example/custom-cover.jpg' },
+    ],
     uploadPage = null,
     answer,
 } = {}) {
-    const state = { chips: [], lineStarts: 0, pendingAccept: null, arrowDownSteps: 0 };
+    const state = {
+        chips: [],
+        lineStarts: 0,
+        pendingAccept: null,
+        arrowDownSteps: 0,
+        submitted: false,
+        coverPreviewIndex: 0,
+    };
     const accept = () => {
         if (!state.pendingAccept) return;
         const { query } = state.pendingAccept;
@@ -82,6 +106,20 @@ function createVideoPage({
             const answered = answer(code, state);
             if (answered !== undefined) return answered;
         }
+        if (code.includes('__opencli_xhs_topic_suggestion')) {
+            if (dropdownSuggestions && state.pendingAccept) {
+                const list = dropdownSuggestions(state.pendingAccept.query) || [];
+                const idx = list.findIndex((item) => item.replace(/^#/, '') === state.pendingAccept.query);
+                const isClick = code.includes('__opencli_xhs_topic_suggestion_click = true');
+                if (isClick && idx >= 0) {
+                    state.chips.push(list[idx].replace(/^#/, ''));
+                    state.pendingAccept = null;
+                    return { container: true, count: list.length, names: list, placeholder: '', matchIndex: idx, clicked: true, name: list[idx], index: idx };
+                }
+                return { container: true, count: list.length, names: list, placeholder: '', matchIndex: idx, clicked: false };
+            }
+            return { container: false, count: 0, names: [], placeholder: '', matchIndex: -1, clicked: false };
+        }
         if (code.includes('data-opencli-video-input')) return 'input[data-opencli-video-input="1"]';
         if (code.includes("'上传中'")) return transcode;
         if (code.includes('__opencli_xhs_fill_phase = "locate"')) return { ok: true, sel: 'input[x]', kind: 'input' };
@@ -94,23 +132,33 @@ function createVideoPage({
         }
         if (code.includes('range.collapse(false)')) return true;
         if (code.includes('__opencli_xhs_topic_line_count')) return topicLineCount ?? Math.max(1, state.lineStarts);
+        if (code.includes('__opencli_xhs_cover_preview')) {
+            const idx = Math.min(state.coverPreviewIndex, coverPreviews.length - 1);
+            state.coverPreviewIndex += 1;
+            return coverPreviews[idx];
+        }
         if (code.includes('data-opencli-cover-input')) return 'input[data-opencli-cover-input="1"]';
         if (code.includes('cover-edit-entry')) return true;
         if (code.includes('.d-button')) return true;
-        if (code.includes('getComputedStyle')) return true;
         if (code.includes('添加内容类型声明')) return true;
         if (code.includes('.d-option')) return true;
         if (code.includes('host.innerText')) return true;
-        if (code.includes('xhs-publish-btn')) return { ok: true, via: 'method', name: '_onPublish' };
+        if (code.includes('__opencli_xhs_save_marker')) return beforeSaveText;
+        if (code.includes('xhs-publish-btn')) {
+            state.submitted = true;
+            return { ok: true, via: 'method', name: '_onPublish' };
+        }
         if (code.includes('__opencli_xhs_click_label')) return { ok: true, text: 'clicked' };
-        if (code.includes('location.href')) return finalUrl;
+        if (code.includes('location.href')) return state.submitted ? finalUrl : initialUrl;
         if (code.includes('markers =>')) return successMsg;
         throw new Error(`Unhandled evaluate call: ${code.slice(0, 120)}`);
     });
+    const evaluateOnce = vi.fn(async (code) => evaluate(code));
     const page = {
         goto: vi.fn().mockResolvedValue(undefined),
         wait: vi.fn().mockResolvedValue(undefined),
         evaluate,
+        evaluateOnce,
         setFileInput: vi.fn().mockResolvedValue(undefined),
         insertText,
         pressKey,
@@ -301,12 +349,65 @@ describe('xiaohongshu publish-video', () => {
         await expect(run(page)).rejects.toThrow(/could not be verified/i);
     });
 
-    it('treats a post-submit bounce to login as failure, not success', async () => {
+    it('treats a post-submit bounce to login as AuthRequiredError, not success', async () => {
         const { page } = createVideoPage({
             finalUrl: 'https://creator.xiaohongshu.com/login?redirect=/publish',
             successMsg: '',
         });
-        await expect(run(page)).rejects.toThrow(/could not be verified/i);
+        await expect(run(page)).rejects.toBeInstanceOf(AuthRequiredError);
+    });
+
+    it('detects pre-upload login redirect and throws AuthRequiredError before uploading', async () => {
+        const { page } = createVideoPage({
+            initialUrl: 'https://creator.xiaohongshu.com/login?redirect=/publish',
+        });
+        await expect(run(page)).rejects.toBeInstanceOf(AuthRequiredError);
+        expect(page.setFileInput).not.toHaveBeenCalled();
+    });
+
+    it('clicks exact light-DOM topic suggestion via evaluateOnce and invokes publish via evaluateOnce', async () => {
+        const { page } = createVideoPage({
+            dropdownSuggestions: (q) => (q === '梦核' ? ['#梦核世界', '#梦核'] : ['#怀旧']),
+        });
+        const result = await run(page, { topics: '梦核,怀旧' });
+        expect(result[0].detail).toContain('话题: 梦核 怀旧');
+        expect(page.evaluateOnce.mock.calls.some(([c]) => c.includes('__opencli_xhs_topic_suggestion_click = true'))).toBe(true);
+        expect(page.evaluateOnce.mock.calls.some(([c]) => c.includes('xhs-publish-btn'))).toBe(true);
+    });
+
+    it('fails closed when custom cover preview did not change from the default frame', async () => {
+        const { page } = createVideoPage({
+            coverPreviews: [
+                { hasPreview: true, value: 'https://cdn.example/default-frame.jpg' },
+                { hasPreview: true, value: 'https://cdn.example/default-frame.jpg' },
+            ],
+        });
+        await expect(run(page, { cover: coverPath })).rejects.toThrow(/did not change/i);
+        expect(page.evaluate.mock.calls.some(([c]) => c.includes('xhs-publish-btn'))).toBe(false);
+    });
+
+    it('ignores stale pre-submit auto-save banner when verifying draft save', async () => {
+        const { page } = createVideoPage({
+            finalUrl: 'https://creator.xiaohongshu.com/publish/publish?target=video',
+            beforeSaveText: '保存于 12:00',
+            successMsg: '保存于 12:00',
+        });
+        await expect(run(page, { draft: true })).rejects.toThrow(/could not be verified/i);
+    });
+
+    it('extracts text-form #topic[话题] markers accurately in VM (preserving lowercase s and literal brackets)', () => {
+        const editor = {
+            offsetParent: {},
+            isContentEditable: true,
+            innerText: '正文 #status[话题] #梦核[话题] #假话题',
+            textContent: '正文 #status[话题] #梦核[话题] #假话题',
+            querySelectorAll: () => [],
+        };
+        const context = vm.createContext({
+            document: { querySelectorAll: () => [editor] },
+        });
+        const extracted = vm.runInContext(buildReadTopicNamesScript(['.tiptap.ProseMirror']), context);
+        expect(extracted).toEqual(['status', '梦核']);
     });
 });
 
@@ -360,8 +461,8 @@ describe('publish-helpers sniffMime / validateMediaFile / uploadFiles', () => {
         expect(file.type).toBe('video/mp4');
         expect(Buffer.from(await file.arrayBuffer()).equals(bytes)).toBe(true);
         expect(upload.events).toEqual(['change', 'input']);
-        // Staged bytes are dropped once assembled.
-        expect(Object.values(upload.window)).toEqual([[]]);
+        // Staged property is deleted once assembled.
+        expect(Object.keys(upload.window)).toEqual([]);
     });
 
     it('refuses to assemble a short staging array and still drops the bytes', async () => {
@@ -384,7 +485,7 @@ describe('publish-helpers sniffMime / validateMediaFile / uploadFiles', () => {
             error: 'staged 1 of 2 chunks for demo.mp4',
         });
         expect(upload.input.files).toHaveLength(0);
-        expect(Object.values(upload.window)).toEqual([[]]);
+        expect(Object.keys(upload.window)).toEqual([]);
     });
 
     it('keeps every file separate when several are staged together', async () => {

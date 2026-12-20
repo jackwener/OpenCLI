@@ -7,7 +7,8 @@
 import { randomUUID } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { ArgumentError, CommandExecutionError } from '@jackwener/opencli/errors';
+import { ArgumentError, AuthRequiredError, CommandExecutionError } from '@jackwener/opencli/errors';
+import { evaluateOnce } from '@jackwener/opencli/browser/utils';
 
 /**
  * XHS creator center wraps the publish/save button in an `<xhs-publish-btn>`
@@ -215,7 +216,7 @@ export async function fillField(page, selectors, text, fieldName) {
   `);
     if (!located.ok) {
         await page.screenshot({ path: `/tmp/xhs_publish_${fieldName}_debug.png` });
-        throw new Error(`Could not find ${fieldName} input. Debug screenshot: /tmp/xhs_publish_${fieldName}_debug.png`);
+        throw new CommandExecutionError(`Could not find ${fieldName} input. Debug screenshot: /tmp/xhs_publish_${fieldName}_debug.png`);
     }
     const applyInPage = () => page.evaluate(`
       ((selector, expectedText) => {
@@ -307,7 +308,7 @@ export async function fillField(page, selectors, text, fieldName) {
     `);
         if (!prepared?.ok) {
             await page.screenshot({ path: `/tmp/xhs_publish_${fieldName}_debug.png` });
-            throw new Error(`Could not prepare ${fieldName} input. Debug screenshot: /tmp/xhs_publish_${fieldName}_debug.png`);
+            throw new CommandExecutionError(`Could not prepare ${fieldName} input. Debug screenshot: /tmp/xhs_publish_${fieldName}_debug.png`);
         }
         try {
             await page.insertText(text);
@@ -346,7 +347,7 @@ export async function fillField(page, selectors, text, fieldName) {
     if (!result?.ok) {
         await page.screenshot({ path: `/tmp/xhs_publish_${fieldName}_debug.png` });
         const actual = typeof result?.actual === 'string' ? result.actual : '';
-        throw new Error(`Failed to set ${fieldName}. Expected "${text}", got "${actual}". Debug screenshot: /tmp/xhs_publish_${fieldName}_debug.png`);
+        throw new CommandExecutionError(`Failed to set ${fieldName}. Expected "${text}", got "${actual}". Debug screenshot: /tmp/xhs_publish_${fieldName}_debug.png`);
     }
 }
 
@@ -376,6 +377,111 @@ export async function focusBodyEnd(page, bodySelectors) {
   `));
 }
 
+export const TOPIC_SUGGESTION_POLL_MS = 250;
+/** Upper bound for the search results to load (hidden tabs take ~2s). */
+export const TOPIC_SUGGESTION_MAX_WAIT_MS = 8_000;
+/**
+ * If no dropdown container shows up at all within this window, assume an
+ * editor variant whose dropdown our light-DOM queries cannot see.
+ */
+export const TOPIC_DROPDOWN_APPEAR_MS = 2_500;
+export const TOPIC_ENTITY_MAX_WAIT_MS = 2_000;
+
+/**
+ * Inspect the inline topic dropdown and, when `click` is true, click the item
+ * named exactly "#<topic>". Polling uses `click = false` (read-only); only the
+ * single matched click runs with `click = true` via `evaluateOnce`.
+ */
+export function topicSuggestionScript(topic, { click = false } = {}) {
+    return `
+    (topicName => {
+      const __opencli_xhs_topic_suggestion = true;
+      const __opencli_xhs_topic_suggestion_click = ${Boolean(click)};
+      const norm = (value) => String(value || '')
+        .replace(/[\\u200b-\\u200d\\u2060\\ufeff]/g, '')
+        .replace(/\\s+/g, '')
+        .replace(/^#/, '');
+      const want = norm(topicName);
+      const isVisible = (node) => {
+        if (!node || node.offsetParent === null) return false;
+        const rect = node.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) return false;
+        const tippy = node.closest('[data-tippy-root]');
+        return !tippy || getComputedStyle(tippy).visibility !== 'hidden';
+      };
+      const container = document.querySelector('#creator-editor-topic-container');
+      const containerVisible = isVisible(container);
+      const ITEM_SELECTORS = [
+        '#creator-editor-topic-container .item',
+        // Older editor variants.
+        '[class*="topic-item"]',
+        '[class*="hashtag-item"]',
+        '[class*="suggest-item"]',
+      ];
+      const seen = new Set();
+      const items = [];
+      for (const sel of ITEM_SELECTORS) {
+        for (const node of document.querySelectorAll(sel)) {
+          if (seen.has(node) || !isVisible(node)) continue;
+          seen.add(node);
+          items.push(node);
+        }
+      }
+      const nameOf = (node) => {
+        const nameNode = node.querySelector('.name');
+        const text = nameNode ? nameNode.textContent : String(node.innerText || node.textContent || '').split('\\n')[0];
+        // Not trim(): it also strips the U+FEFF padding that tells look-alikes apart.
+        return String(text || '').replace(/^[ \\t\\r\\n]+|[ \\t\\r\\n]+$/g, '');
+      };
+      const names = items.map(nameOf);
+      const placeholder = containerVisible && !items.length
+        ? String(container.innerText || container.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 40)
+        : '';
+      // Prefer the literal name; XHS also lists look-alikes padded with
+      // zero-width characters, which only count when no literal match exists.
+      let index = names.findIndex(name => name.replace(/^#/, '') === String(topicName).trim());
+      if (index === -1) index = names.findIndex(name => norm(name) === want);
+      if (index === -1) {
+        return { container: containerVisible, count: items.length, names: names.slice(0, 8), placeholder, matchIndex: -1, clicked: false };
+      }
+      if (!__opencli_xhs_topic_suggestion_click) {
+        return { container: containerVisible, count: items.length, names: names.slice(0, 8), placeholder, matchIndex: index, name: names[index], index, clicked: false };
+      }
+      items[index].click();
+      return { container: containerVisible, count: items.length, names: names.slice(0, 8), placeholder, matchIndex: index, clicked: true, name: names[index], index };
+    })(${JSON.stringify(topic)})
+  `;
+}
+
+export async function pickTopicSuggestion(page, topic) {
+    const maxAttempts = Math.ceil(TOPIC_SUGGESTION_MAX_WAIT_MS / TOPIC_SUGGESTION_POLL_MS);
+    const appearAttempts = Math.ceil(TOPIC_DROPDOWN_APPEAR_MS / TOPIC_SUGGESTION_POLL_MS);
+    let state = { container: false, count: 0, names: [], placeholder: '', matchIndex: -1, clicked: false };
+    // The container briefly unmounts while results load, so remember whether
+    // it was ever seen instead of trusting a single poll.
+    let seenDropdown = false;
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+        state = unwrapBrowserResult(await page.evaluate(topicSuggestionScript(topic))) || state;
+        seenDropdown = seenDropdown || Boolean(state.container) || state.count > 0;
+        if (typeof state.matchIndex === 'number' && state.matchIndex >= 0) {
+            const clickResult = unwrapBrowserResult(await evaluateOnce(page, topicSuggestionScript(topic, { click: true }))) || state;
+            if (clickResult.clicked) return { ...clickResult, container: true };
+            state = clickResult;
+        }
+        else if (state.clicked) {
+            return { ...state, container: true };
+        }
+        if (!seenDropdown && attempt + 1 >= appearAttempts) break;
+        await page.wait({ time: TOPIC_SUGGESTION_POLL_MS / 1_000 });
+    }
+    return { ...state, container: seenDropdown };
+}
+
+/**
+ * Count real topic entities for `topic` in the body editor: the current tiptap
+ * editor renders each as `<a data-topic='{"name":...}'>`, and every variant
+ * serializes it as "#<topic>[话题]" in the editor text.
+ */
 export function topicMarkerCountScript(topic, bodySelectors) {
     return `
     ((topicName, selectors) => {
@@ -385,17 +491,28 @@ export function topicMarkerCountScript(topic, bodySelectors) {
         .map(sel => Array.from(document.querySelectorAll(sel)))
         .flat()
         .find(node => node && node.offsetParent !== null && node.isContentEditable);
-      if (!editor || !marker) return 0;
-      const text = editor.innerText || editor.textContent || '';
-      let count = 0;
+      if (!editor || !topicName) return 0;
+      const norm = (value) => String(value || '').replace(/[\\u200b-\\u200d\\u2060\\ufeff\\s]/g, '');
+      let entities = 0;
+      for (const node of editor.querySelectorAll('[data-topic]')) {
+        try {
+          if (norm(JSON.parse(node.getAttribute('data-topic') || '{}').name) === norm(topicName)) entities += 1;
+        } catch { /* not a topic payload */ }
+      }
+      const text = editor.textContent || '';
+      let markers = 0;
       let index = text.indexOf(marker);
       while (index !== -1) {
-        count += 1;
+        markers += 1;
         index = text.indexOf(marker, index + marker.length);
       }
-      return count;
+      return Math.max(entities, markers);
     })(${JSON.stringify(topic)}, ${JSON.stringify(bodySelectors)})
   `;
+}
+
+export async function countTopicEntities(page, topic, bodySelectors) {
+    return Number(unwrapBrowserResult(await page.evaluate(topicMarkerCountScript(topic, bodySelectors)))) || 0;
 }
 
 export function topicLineCountScript(topics, bodySelectors) {
@@ -407,11 +524,18 @@ export function topicLineCountScript(topics, bodySelectors) {
         .flat()
         .find(node => node && node.offsetParent !== null && node.isContentEditable);
       if (!editor) return 0;
-      const lines = (editor.innerText || editor.textContent || '')
+      const stripZeroWidth = (value) => String(value || '').replace(/[\\u200b-\\u200d\\u2060\\ufeff]/g, '');
+      const markers = topicNames.map(name => '#' + stripZeroWidth(name) + '[话题]');
+      const rawInner = stripZeroWidth(typeof editor.innerText === 'string' ? editor.innerText : '');
+      const childText = editor.children && editor.children.length > 0
+        ? Array.from(editor.children).map(node => node.textContent || '').join('\\n')
+        : '';
+      const rawText = stripZeroWidth(childText || (typeof editor.textContent === 'string' ? editor.textContent : ''));
+      const source = markers.some(marker => rawInner.includes(marker)) ? rawInner : (rawText || rawInner);
+      const lines = source
         .split('\\n')
         .map(line => line.trim())
         .filter(Boolean);
-      const markers = topicNames.map(name => '#' + name + '[话题]');
       const lastLine = lines[lines.length - 1] || '';
       if (markers.every(marker => lastLine.includes(marker))) return 1;
       return lines.filter(line => markers.some(marker => line.includes(marker))).length;
@@ -517,7 +641,7 @@ export async function assertTopicsOnSingleLine(page, topics, bodySelectors) {
  * caller decides how an untriggerable action fails.
  */
 export async function invokePublishAction(page, isDraft, actionLabels) {
-    const invokeResult = await page.evaluate(`
+    const invokeResult = unwrapBrowserResult(await evaluateOnce(page, `
       (cfg => {
         const { isDraftMode, publishNames, draftNames, labels } = cfg;
         const isVisible = (el) => {
@@ -562,11 +686,11 @@ export async function invokePublishAction(page, isDraft, actionLabels) {
             draftNames: DRAFT_METHOD_NAMES,
             labels: actionLabels,
         })})
-    `);
+    `));
     if (!invokeResult?.ok) {
         // ── Draft fallback: try leave-and-save flow ──────────────────────────
         if (isDraft) {
-            const leaveTriggered = await page.evaluate(`
+            const leaveTriggered = unwrapBrowserResult(await evaluateOnce(page, `
               (() => {
                 const labels = ['返回', '关闭', '取消', '离开'];
                 const buttons = document.querySelectorAll('button, [role="button"], div, span');
@@ -579,11 +703,11 @@ export async function invokePublishAction(page, isDraft, actionLabels) {
                 }
                 return false;
               })()
-            `);
+            `));
             if (leaveTriggered) {
                 await page.wait({ time: 1 });
                 const saveLabels = ['暂存离开', '存草稿', '保存草稿'];
-                const saved = await page.evaluate(`
+                const saved = unwrapBrowserResult(await evaluateOnce(page, `
                 (labels => {
                   const buttons = document.querySelectorAll('button, [role="button"]');
                   for (const btn of buttons) {
@@ -599,7 +723,7 @@ export async function invokePublishAction(page, isDraft, actionLabels) {
                   }
                   return false;
                 })(${JSON.stringify(saveLabels)})
-              `);
+              `));
                 if (saved) {
                     invokeResult.ok = true;
                     invokeResult.via = 'leave-save-fallback';
@@ -608,7 +732,7 @@ export async function invokePublishAction(page, isDraft, actionLabels) {
             // Check if auto-saved
             if (!invokeResult?.ok) {
                 await page.wait({ time: 2 });
-                const autoSaved = await page.evaluate(`
+                const autoSaved = unwrapBrowserResult(await page.evaluate(`
                 () => {
                   const markers = ['草稿箱(', '保存于', '编辑于'];
                   for (const el of document.querySelectorAll('*')) {
@@ -617,7 +741,7 @@ export async function invokePublishAction(page, isDraft, actionLabels) {
                   }
                   return false;
                 }
-              `);
+              `));
                 if (autoSaved) {
                     invokeResult.ok = true;
                     invokeResult.via = 'auto-save';
@@ -628,16 +752,35 @@ export async function invokePublishAction(page, isDraft, actionLabels) {
     return invokeResult;
 }
 
+/** Read any currently visible status/save marker text (used to snapshot before submit). */
+export async function readSaveMarkerText(page, markers, { strict = true } = {}) {
+    const found = unwrapBrowserResult(await page.evaluate(`
+      (markers => {
+        const __opencli_xhs_save_marker = true;
+        for (const el of document.querySelectorAll('*')) {
+          if (el.tagName === 'STYLE' || el.tagName === 'SCRIPT') continue;
+          ${strict ? "if (el.closest && el.closest('.tiptap, .ProseMirror, .note-content, .editor-content')) continue;" : ''}
+          const text = (el.innerText || '').trim();
+          if (text.length > 200) continue;
+          if (el.children.length === 0 && markers.some(marker => text.includes(marker))) return text;
+        }
+        return '';
+      })(${JSON.stringify(markers)})
+    `));
+    return typeof found === 'string' ? found : '';
+}
+
 /**
  * Wait for the submit's outcome and read it: the first visible success marker
  * among `markers`, the final URL, and whether the page left the composer.
  * With `strict`, text inside the note editor and a bounce to a login wall do
- * not count as success.
+ * not count as success. When `ignoreText` is provided, an unchanged pre-submit
+ * marker text is ignored so stale auto-save banners cannot confirm a write.
  */
-export async function readPublishOutcome(page, markers, { strict = false } = {}) {
+export async function readPublishOutcome(page, markers, { strict = false, ignoreText = '' } = {}) {
     await page.wait({ time: 4 });
-    const finalUrl = await page.evaluate('() => location.href');
-    const successMsg = await page.evaluate(`
+    const finalUrl = unwrapBrowserResult(await page.evaluate('() => location.href'));
+    const rawMsg = unwrapBrowserResult(await page.evaluate(`
       (markers => {
         for (const el of document.querySelectorAll('*')) {
           if (el.tagName === 'STYLE' || el.tagName === 'SCRIPT') continue;
@@ -648,10 +791,12 @@ export async function readPublishOutcome(page, markers, { strict = false } = {})
         }
         return '';
       })(${JSON.stringify(markers)})
-    `);
+    `));
+    const candidate = typeof rawMsg === 'string' ? rawMsg : '';
+    const successMsg = ignoreText && candidate === ignoreText ? '' : candidate;
     const url = String(finalUrl || '');
     const navigatedAway = !url.includes('/publish/publish') && !(strict && /login|passport|signin|captcha/i.test(url));
-    return { successMsg, finalUrl, navigatedAway };
+    return { successMsg, finalUrl: url, navigatedAway };
 }
 
 // ── Video notes ──────────────────────────────────────────────────────────────
@@ -734,6 +879,7 @@ export async function stageFilesIntoInput(page, absPaths, selector) {
         mimeType: sniffMime(absPath) || 'application/octet-stream',
     }));
     const resetStaged = `(() => { window.${key} = []; return true; })()`;
+    const cleanupStaged = `(() => { delete window.${key}; return true; })()`;
     await page.evaluate(resetStaged);
     try {
         let staged = 0;
@@ -755,12 +901,12 @@ export async function stageFilesIntoInput(page, absPaths, selector) {
                     // A reloaded page or a dropped evaluate leaves the array
                     // short; assembling it would hand the site a truncated file.
                     if (count !== staged) {
-                        throw new Error(`staged ${count} of ${staged} chunks for ${files[index].name}`);
+                        throw new CommandExecutionError(`staged ${count} of ${staged} chunks for ${files[index].name}`);
                     }
                 }
                 files[index].chunks = staged - before;
                 if (files[index].chunks !== expected) {
-                    throw new Error(`${files[index].name} changed while it was being read`);
+                    throw new CommandExecutionError(`${files[index].name} changed while it was being read`);
                 }
             } finally {
                 fs.closeSync(fd);
@@ -792,7 +938,7 @@ export async function stageFilesIntoInput(page, absPaths, selector) {
       })()
     `));
     } finally {
-        await Promise.resolve(page.evaluate(resetStaged)).catch(() => {});
+        await Promise.resolve(page.evaluate(cleanupStaged)).catch(() => {});
     }
 }
 
@@ -836,9 +982,18 @@ export async function uploadFiles(page, absPaths, selector) {
  * text (may be '' when navigation alone proves success); throws a typed error
  * otherwise.
  */
-export async function verifyPublishSuccess(page, isDraft) {
+export async function verifyPublishSuccess(page, isDraft, { beforeSaveText = '' } = {}) {
     const markers = isDraft ? ['草稿已保存', '暂存成功', '保存成功', '保存于'] : ['发布成功'];
-    const { successMsg, finalUrl, navigatedAway } = await readPublishOutcome(page, markers, { strict: true });
+    const { successMsg, finalUrl, navigatedAway } = await readPublishOutcome(page, markers, {
+        strict: true,
+        ignoreText: beforeSaveText,
+    });
+    if (/\/login|passport|signin/i.test(String(finalUrl || ''))) {
+        throw new AuthRequiredError(
+            'creator.xiaohongshu.com',
+            `${isDraft ? '暂存成功' : '发布成功'} could not be verified: session redirected to login (${finalUrl}). Log in and check creator center before retrying.`,
+        );
+    }
     if (!successMsg && !navigatedAway) {
         throw new CommandExecutionError(
             `${isDraft ? '暂存成功' : '发布成功'} could not be verified: no success marker or post-submit navigation was observed. `
@@ -899,7 +1054,22 @@ export const COVER_ACCEPTED_MIMES = ['image/png', 'image/jpeg'];
  * opened, uploaded or confirmed throws — the publish must not silently fall
  * back to the default frame.
  */
+const COVER_PREVIEW_SCRIPT = `
+  (() => {
+    const __opencli_xhs_cover_preview = true;
+    const preview = document.querySelector('.default.row, .cover-plugin-preview img');
+    if (!preview) return { hasPreview: false, value: '' };
+    if (preview.tagName === 'IMG') {
+      const src = String(preview.currentSrc || preview.getAttribute('src') || '').trim();
+      return { hasPreview: Boolean(src), value: src };
+    }
+    const bg = String(getComputedStyle(preview).backgroundImage || '').trim();
+    return { hasPreview: /url\\(/.test(bg), value: bg };
+  })()
+`;
+
 export async function uploadCover(page, coverPath) {
+    const beforePreview = unwrapBrowserResult(await page.evaluate(COVER_PREVIEW_SCRIPT));
     const opened = unwrapBrowserResult(await page.evaluate(`
       (() => {
         const entry = document.querySelector('.cover-edit-entry');
@@ -965,16 +1135,16 @@ export async function uploadCover(page, coverPath) {
     }
     await page.wait({ time: 2 });
 
-    const applied = unwrapBrowserResult(await page.evaluate(`
-      (() => {
-        const preview = document.querySelector('.default.row, .cover-plugin-preview img');
-        if (!preview) return false;
-        if (preview.tagName === 'IMG') return Boolean(preview.getAttribute('src'));
-        return /url\\(/.test(getComputedStyle(preview).backgroundImage || '');
-      })()
-    `));
-    if (!applied) {
+    const afterPreview = unwrapBrowserResult(await page.evaluate(COVER_PREVIEW_SCRIPT));
+    const afterOk = afterPreview === true
+        || (afterPreview && typeof afterPreview === 'object' && afterPreview.hasPreview === true);
+    if (!afterOk) {
         throw new CommandExecutionError('Cover preview did not update after confirming; the cover was not applied.');
+    }
+    const beforeVal = beforePreview && typeof beforePreview === 'object' ? String(beforePreview.value || '') : '';
+    const afterVal = afterPreview && typeof afterPreview === 'object' ? String(afterPreview.value || '') : '';
+    if (beforeVal && afterVal && beforeVal === afterVal) {
+        throw new CommandExecutionError('Cover preview did not change after confirming; the cover was not applied.');
     }
     return 'ok';
 }

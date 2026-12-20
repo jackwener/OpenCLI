@@ -12,13 +12,15 @@ import { WebSocket, type RawData } from 'ws';
 import { request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { readFileSync, statSync } from 'node:fs';
-import type { BrowserCookie, BrowserEvaluateFunction, IPage, ScreenshotOptions } from '../types.js';
+import type { BrowserEvaluateFunction, IPage, ScreenshotOptions } from '../types.js';
 import type { IBrowserFactory } from '../runtime.js';
 import { buildEvaluateExpression } from './utils.js';
 import { generateStealthJs } from './stealth.js';
 import { waitForDomStableJs } from './dom-helpers.js';
 import { isRecord, saveBase64ToFile } from '../utils.js';
-import { CommandExecutionError } from '../errors.js';
+import type { CookieScope } from './cookies.js';
+import { assertBrowserDispatch } from './command-scope.js';
+import { CliError } from '../errors.js';
 import { CDPBasePage } from './base-page.js';
 
 export interface CDPTarget {
@@ -144,13 +146,14 @@ export class CDPBridge implements IBrowserFactory {
     }
     for (const p of this._pending.values()) {
       clearTimeout(p.timer);
-      p.reject(new Error('CDP connection closed'));
+      p.reject(new CliError('command_result_unknown', 'CDP connection closed during a request.', 'Inspect the page before retrying.'));
     }
     this._pending.clear();
     this._eventListeners.clear();
   }
 
   async send(method: string, params: Record<string, unknown> = {}, timeoutMs: number = CDP_SEND_TIMEOUT): Promise<unknown> {
+    assertBrowserDispatch();
     if (!this._ws || this._ws.readyState !== WebSocket.OPEN) {
       throw new Error('CDP connection is not open');
     }
@@ -158,7 +161,7 @@ export class CDPBridge implements IBrowserFactory {
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this._pending.delete(id);
-        reject(new Error(`CDP command '${method}' timed out after ${timeoutMs / 1000}s`));
+        reject(new CliError('cdp_timeout', `CDP command '${method}' timed out after ${timeoutMs / 1000}s`, 'Inspect the page before retrying.'));
       }, timeoutMs);
       this._pending.set(id, { resolve, reject, timer });
       this._ws!.send(JSON.stringify({ id, method, params }));
@@ -260,20 +263,13 @@ class CDPPage extends CDPBasePage {
     return this.evaluate<T>(js);
   }
 
-  async getCookies(opts: { domain?: string; url?: string } = {}): Promise<BrowserCookie[]> {
+  protected async readCookies(opts: CookieScope): Promise<unknown> {
     // Network.getCookies without URLs is scoped to the current page, which may
     // be on another site during a no-navigation auth check.
     const result = opts.url
       ? await this.bridge.send('Network.getCookies', { urls: [opts.url] })
       : await this.bridge.send('Storage.getCookies', {});
-    if (!isRecord(result) || !Array.isArray(result.cookies) || !result.cookies.every(isCookie)) {
-      throw new CommandExecutionError('CDP returned an invalid cookies response');
-    }
-    const cookies = result.cookies;
-    const domain = opts.domain;
-    return domain
-      ? cookies.filter((cookie): cookie is BrowserCookie => isCookie(cookie) && matchesCookieDomain(cookie.domain, domain))
-      : cookies;
+    return isRecord(result) ? result.cookies : undefined;
   }
 
   async screenshot(options: ScreenshotOptions = {}): Promise<string> {
@@ -532,20 +528,6 @@ class CDPPage extends CDPBasePage {
   async insertText(text: string): Promise<void> {
     await this.nativeType(text);
   }
-}
-
-function isCookie(value: unknown): value is BrowserCookie {
-  return isRecord(value)
-    && typeof value.name === 'string'
-    && typeof value.value === 'string'
-    && typeof value.domain === 'string';
-}
-
-function matchesCookieDomain(cookieDomain: string, targetDomain: string): boolean {
-  const normalizedCookieDomain = cookieDomain.replace(/^\./, '').toLowerCase();
-  const normalizedTargetDomain = targetDomain.replace(/^\./, '').toLowerCase();
-  return normalizedTargetDomain === normalizedCookieDomain
-    || normalizedCookieDomain.endsWith(`.${normalizedTargetDomain}`);
 }
 
 function selectCDPTarget(targets: CDPTarget[]): CDPTarget | undefined {

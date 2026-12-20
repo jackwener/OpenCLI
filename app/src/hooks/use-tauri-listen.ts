@@ -14,10 +14,12 @@ export function useTauriListen<T>(eventName: string, handler: (payload: T) => vo
     let unlisten: (() => void) | undefined;
     void listen<T>(eventName, (event) => {
       handlerRef.current(event.payload);
-    }).then((cleanup) => {
-      if (cancelled) cleanup();
-      else unlisten = cleanup;
-    });
+    })
+      .then((cleanup) => {
+        if (cancelled) cleanup();
+        else unlisten = cleanup;
+      })
+      .catch(() => {});
     return () => {
       cancelled = true;
       unlisten?.();

@@ -24,17 +24,21 @@
  */
 
 import * as path from 'node:path';
-import { ArgumentError, CommandExecutionError } from '@jackwener/opencli/errors';
+import { ArgumentError, AuthRequiredError, CommandExecutionError } from '@jackwener/opencli/errors';
 import { cli, Strategy } from '@jackwener/opencli/registry';
 import {
     BODY_SELECTORS,
     COVER_ACCEPTED_MIMES,
     COVER_MAX_BYTES,
     TITLE_SELECTORS,
+    TOPIC_ENTITY_MAX_WAIT_MS,
+    TOPIC_SUGGESTION_POLL_MS,
     assertTopicsOnSingleLine,
     fillField,
     focusBodyEnd,
     invokePublishAction,
+    pickTopicSuggestion,
+    readSaveMarkerText,
     selectDeclaration,
     startTopicEntry,
     uploadCover,
@@ -82,9 +86,8 @@ function normalizeTopicName(raw) {
         .trim();
 }
 
-/** Topic names as the body editor renders them: chip elements plus "#name[话题]" text markers. */
-async function readTopicNames(page) {
-    const names = unwrapBrowserResult(await page.evaluate(`
+export function buildReadTopicNamesScript(selectors = VIDEO_BODY_SELECTORS) {
+    return `
       (selectors => {
         const editor = selectors
           .map(sel => Array.from(document.querySelectorAll(sel)))
@@ -97,12 +100,17 @@ async function readTopicNames(page) {
         // Text-form topics render as "#<name>[话题]"; match on the whole text
         // (splitting on '#' first would eat the marker's trailing '#').
         const markers = [];
-        const pattern = /#([^#\s[\]]+)\[话题\]/g;
+        const pattern = /#([^#\\s[\\]]+)\\[话题\\]/g;
         let match;
         while ((match = pattern.exec(text)) !== null) markers.push(match[1].trim());
         return chips.concat(markers);
-      })(${JSON.stringify(VIDEO_BODY_SELECTORS)})
-    `));
+      })(${JSON.stringify(selectors)})
+    `;
+}
+
+/** Topic names as the body editor renders them: chip elements plus "#name[话题]" text markers. */
+async function readTopicNames(page) {
+    const names = unwrapBrowserResult(await page.evaluate(buildReadTopicNamesScript(VIDEO_BODY_SELECTORS)));
     // Keep the rendered spacing: the single-line check looks these names up
     // in the editor text verbatim.
     return Array.isArray(names)
@@ -166,6 +174,31 @@ async function addTopics(page, topics) {
         for (let attempt = 0; attempt < 5 && !matched; attempt += 1) {
             await typeTopicQuery(page, topic, attached.length === 0, !separated);
             separated = true;
+            if (attempt === 0) {
+                const suggestion = await pickTopicSuggestion(page, topic);
+                if (suggestion.clicked) {
+                    const entityAttempts = Math.ceil(TOPIC_ENTITY_MAX_WAIT_MS / TOPIC_SUGGESTION_POLL_MS);
+                    for (let poll = 0; poll < entityAttempts; poll += 1) {
+                        await page.wait({ time: TOPIC_SUGGESTION_POLL_MS / 1_000 });
+                        const after = await readTopicNames(page);
+                        if (countNamed(after) > beforeMatches) {
+                            matched = after.find((name) => normalizeTopicName(name) === want);
+                            break;
+                        }
+                    }
+                    if (!matched) {
+                        throw new CommandExecutionError(
+                            `Topic "${topic}" could not be attached with an exact name match after clicking suggestion. Refusing to publish.`,
+                        );
+                    }
+                    continue;
+                }
+                if (suggestion.count > 0) {
+                    throw new CommandExecutionError(
+                        `Topic "${topic}" could not be attached with an exact name match (saw: ${suggestion.names.join(' ')}). Refusing to publish.`,
+                    );
+                }
+            }
             for (let down = 0; down < attempt; down += 1) {
                 if (typeof page.pressKey === 'function') {
                     await page.pressKey('ArrowDown');
@@ -235,7 +268,7 @@ cli({
     ],
     columns: ['status', 'detail'],
     func: async (page, kwargs) => {
-        if (!page) throw new Error('Browser page required');
+        if (!page) throw new CommandExecutionError('Browser page required');
         // ── Validate everything before touching the account page ──────────────
         const title = String(kwargs.title ?? '').trim();
         if (!title) throw new ArgumentError('--title is required');
@@ -273,6 +306,11 @@ cli({
         await page.goto(PUBLISH_VIDEO_URL);
         await page.wait({ time: 3 });
 
+        const currentUrl = String(unwrapBrowserResult(await page.evaluate('() => location.href')) || '');
+        if (/\/login|passport|signin/i.test(currentUrl) || (currentUrl && !currentUrl.includes('creator.xiaohongshu.com'))) {
+            throw new AuthRequiredError('creator.xiaohongshu.com', 'Run: opencli xiaohongshu login');
+        }
+
         const inputSel = await videoInputSelector(page);
         if (!inputSel) {
             throw new CommandExecutionError('No video file input found on creator.xiaohongshu.com/publish/publish');
@@ -298,13 +336,15 @@ cli({
         }
 
         const actionLabels = isDraft ? ['暂存离开', '存草稿'] : ['发布', '发布笔记'];
+        const outcomeMarkers = isDraft ? ['草稿已保存', '暂存成功', '保存成功', '保存于'] : ['发布成功'];
+        const beforeSaveText = await readSaveMarkerText(page, outcomeMarkers);
         const invoked = await invokePublishAction(page, isDraft, actionLabels);
         if (!invoked?.ok) {
             const viaClause = invoked?.via ? ` (via=${invoked.via})` : '';
             const lastMethodClause = invoked?.lastMethodError ? `, lastMethodError=${invoked.lastMethodError}` : '';
             throw new CommandExecutionError(`Could not trigger "${actionLabels[0]}" action${viaClause}${lastMethodClause}.`);
         }
-        const { successMsg } = await verifyPublishSuccess(page, isDraft);
+        const { successMsg } = await verifyPublishSuccess(page, isDraft, { beforeSaveText });
 
         return [
             {
