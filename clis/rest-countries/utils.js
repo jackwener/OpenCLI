@@ -76,6 +76,10 @@ export async function restCountriesFetch(url, label) {
     catch (err) {
         throw new CommandExecutionError(`${label} returned malformed JSON: ${err?.message ?? err}`);
     }
+    if (body?.success === false || body?.errors?.length) {
+        const detail = (body.errors || []).map((error) => error?.message || String(error)).join('; ');
+        throw new CommandExecutionError(`${label}: ${detail || 'REST Countries API error'}`);
+    }
     return body;
 }
 

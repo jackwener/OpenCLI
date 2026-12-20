@@ -14,6 +14,7 @@ import { NETWORK_INTERCEPTOR_JS } from '../browser/network-interceptor.js';
 import { assignKeys } from '../browser/network-key.js';
 import { sanitizeCapturedRequest, sanitizeCapturedUrl, type SafeNetworkRequest } from '../browser/network-request.js';
 import { profileRouteParams, resolveProfileSelection, type ProfileSelection } from '../browser/profile.js';
+import { validatePasteFilePaths } from '../browser/paste-files.js';
 import { parseFilter, shapeMatchesFilter } from '../browser/shape-filter.js';
 import { inferShape } from '../browser/shape.js';
 import { TargetError, type TargetErrorCode } from '../browser/target-errors.js';
@@ -683,11 +684,15 @@ export function registerBrowserCommands(program: Command): Command {
   type BrowserSessionCommandContext = {
     session: string;
     contextId?: string;
+    opts: Record<string, unknown>;
   };
 
   function browserSessionCommandAction(fn: (ctx: BrowserSessionCommandContext) => Promise<void>) {
     return browserLifecycle(async (optsOrCommand: unknown, maybeCommand?: Command) => {
       const command = optsOrCommand instanceof Command ? optsOrCommand : maybeCommand;
+      const opts = (optsOrCommand instanceof Command || !optsOrCommand || typeof optsOrCommand !== 'object')
+        ? {}
+        : optsOrCommand as Record<string, unknown>;
       try {
         const session = getBrowserSession(command);
         const profileSelection = getBrowserProfileSelection(command);
@@ -695,15 +700,23 @@ export function registerBrowserCommands(program: Command): Command {
         const { BrowserBridge } = await import('../browser/index.js');
         const bridge = new BrowserBridge();
         await bridge.connect({ timeout: DEFAULT_BROWSER_CONNECT_TIMEOUT, session, surface: 'browser', ...profileRouteParams(profileSelection) });
-        await fn({ session, contextId });
+        await fn({ session, contextId, opts });
       } catch (err) { emitFailure(err); }
     });
   }
 
   browser.command('bind')
-    .description('Bind the current Chrome tab/window to the browser session named by <session>')
-    .action(browserSessionCommandAction(async ({ session, contextId }) => {
-      const data = await bindTab(session, { ...(contextId && { contextId }) });
+    .description('Bind the current Chrome tab/window (or a named tab by --page / --url without focusing it) to the browser session named by <session>')
+    .option('--page <targetId>', 'Bind a specific tab by targetId without focusing it')
+    .option('--url <url>', 'Bind the unique debuggable tab at this exact URL without focusing it')
+    .action(browserSessionCommandAction(async ({ session, contextId, opts }) => {
+      const page = typeof opts.page === 'string' && opts.page.trim() ? opts.page.trim() : undefined;
+      const url = typeof opts.url === 'string' && opts.url.trim() ? opts.url.trim() : undefined;
+      const data = await bindTab(session, {
+        ...(contextId && { contextId }),
+        ...(page && { page }),
+        ...(url && { url }),
+      });
       saveBrowserTargetState(undefined, getBrowserScope(session, contextId));
       emitResult({ session, ...((data && typeof data === 'object') ? data as Record<string, unknown> : { data }) });
     }));
@@ -1783,6 +1796,54 @@ export function registerBrowserCommands(program: Command): Command {
         return;
       }
       const result = await page.uploadFiles(resolvedTarget, resolvedFiles.files, parsed.opts);
+      emitResult(result);
+    }));
+
+  addBrowserTabOption(
+    addSemanticLocatorOptions(browser.command('paste'))
+      .argument('[files...]', 'Local file path(s) to paste')
+      .option('--target <target>', 'Numeric ref or CSS selector to focus and paste into (defaults to the currently focused element)')
+      .option('--nth <n>', 'When --target is a multi-match CSS selector, pick the nth match (0-based)')
+      .description('Paste local file(s) into the focused or targeted element via a ClipboardEvent — JSON envelope {pasted, files, file_names, target, default_prevented}'),
+  )
+    .action(browserAction(async (page, files, opts) => {
+      if (typeof page.pasteFiles !== 'function') throw new Error('browser paste is not supported by this browser backend');
+      const explicitTarget = typeof opts?.target === 'string' && opts.target.trim() ? opts.target.trim() : undefined;
+      const hasSemantic = !!semanticLocatorFromOptions(opts ?? {});
+      if (explicitTarget && hasSemantic) {
+        emitFailure({
+          code: 'usage_error',
+          message: 'Pass either --target or semantic locator flags (--role/--name/--label/etc.), not both.',
+        }, EXIT_CODES.USAGE_ERROR);
+        return;
+      }
+      const parsed = nthToResolveOpts(opts?.nth);
+      if ('error' in parsed) {
+        emitFailure({ code: 'usage_error', message: parsed.error }, EXIT_CODES.USAGE_ERROR);
+        return;
+      }
+      if (!explicitTarget && !hasSemantic && parsed.opts.nth !== undefined) {
+        emitFailure({
+          code: 'usage_error',
+          message: '--nth requires --target or semantic locator flags.',
+        }, EXIT_CODES.USAGE_ERROR);
+        return;
+      }
+      const validatedFiles = validatePasteFilePaths(files);
+      if ('error' in validatedFiles) {
+        emitFailure(validatedFiles.error, EXIT_CODES.USAGE_ERROR);
+        return;
+      }
+      let resolvedTarget: string | undefined;
+      if (explicitTarget || hasSemantic) {
+        const target = await resolveWriteTargetOrPrint(page, explicitTarget, opts ?? {});
+        if (!target) return;
+        resolvedTarget = target;
+      }
+      const result = await page.pasteFiles(validatedFiles.files, {
+        ...(resolvedTarget ? { target: resolvedTarget } : {}),
+        ...parsed.opts,
+      });
       emitResult(result);
     }));
 

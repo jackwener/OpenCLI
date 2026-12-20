@@ -1709,7 +1709,7 @@ async function handleExec(cmd: Command, leaseKey: string): Promise<Result> {
     const aggressive = getSurfaceFromKey(leaseKey) === 'browser';
     if (cmd.frameIndex != null) {
       const tree = await executor.getFrameTree(tabId);
-      const frames = enumerateCrossOriginFrames(tree);
+      const frames = await withFrameTargets(tabId, tree, enumerateCrossOriginFrames(tree));
       if (cmd.frameIndex < 0 || cmd.frameIndex >= frames.length) {
         return { id: cmd.id, ok: false, error: `Frame index ${cmd.frameIndex} out of range (${frames.length} cross-origin frames available)` };
       }
@@ -1727,10 +1727,54 @@ async function handleFrames(cmd: Command, leaseKey: string): Promise<Result> {
   const tabId = await resolvePageTabId(cmd, leaseKey);
   try {
     const tree = await executor.getFrameTree(tabId);
-    return { id: cmd.id, ok: true, data: enumerateCrossOriginFrames(tree) };
+    const frames = await withFrameTargets(tabId, tree, enumerateCrossOriginFrames(tree));
+    return { id: cmd.id, ok: true, data: frames };
   } catch (err) {
     return errorResult(cmd.id, err);
   }
+}
+
+const INTERNAL_NON_FRAME_URL_RE = /^(?:devtools|chrome|chrome-extension|chrome-untrusted|edge):/i;
+
+function collectFrameTreeIds(node: any, out: Set<string>): void {
+  if (!node || typeof node !== 'object') return;
+  if (typeof node.frame?.id === 'string' && node.frame.id) {
+    out.add(node.frame.id);
+  }
+  if (Array.isArray(node.childFrames)) {
+    for (const child of node.childFrames) {
+      collectFrameTreeIds(child, out);
+    }
+  }
+}
+
+/**
+ * Append out-of-process frame targets (OOPIF) that the page target's
+ * Page.getFrameTree cannot see: that tree is built from LocalFrames only, and
+ * a cross-process child frame is a RemoteFrame in the parent renderer, so it
+ * never appears as childFrames. Appending keeps every existing index stable;
+ * appended entries are sorted by target id so ordering is deterministic
+ * across calls. See issue #2223.
+ */
+async function withFrameTargets(
+  tabId: number,
+  tree: any,
+  frames: Array<{ index: number; frameId: string; url: string; name: string }>,
+): Promise<Array<{ index: number; frameId: string; url: string; name: string }>> {
+  const oopif = typeof executor.getIframeTargets === 'function'
+    ? await executor.getIframeTargets(tabId).catch(() => [])
+    : [];
+  const known = new Set(frames.map((frame) => frame.frameId));
+  collectFrameTreeIds(tree?.frameTree, known);
+  const rootUrl = typeof tree?.frameTree?.frame?.url === 'string' ? tree.frameTree.frame.url : '';
+  const merged = [...frames];
+  for (const target of [...oopif].sort((a, b) => a.targetId.localeCompare(b.targetId))) {
+    if (known.has(target.targetId)) continue;
+    if (INTERNAL_NON_FRAME_URL_RE.test(target.url)) continue;
+    if (rootUrl && target.url === rootUrl) continue;
+    merged.push({ index: merged.length, frameId: target.targetId, url: target.url, name: target.name });
+  }
+  return merged;
 }
 
 function preferOwnedTab(leaseKey: string, tabId: number): void {
@@ -2395,14 +2439,46 @@ async function reconcileTargetLeaseRegistry(): Promise<void> {
 }
 
 async function handleBind(cmd: Command, leaseKey: string): Promise<Result> {
-  const existing = automationSessions.get(leaseKey);
-  if (existing?.owned) {
-    await releaseLease(leaseKey);
+  let boundTab: chrome.tabs.Tab | undefined;
+  if (cmd.page || cmd.url) {
+    // A named tab (page targetId, or the one tab at this exact URL) is bound where it is: nothing is
+    // activated or focused, so an agent can drive a background tab while the user keeps theirs.
+    // Validate the requested tab BEFORE releasing any existing owned lease so a failed bind is non-destructive.
+    let named: chrome.tabs.Tab[] = [];
+    if (cmd.page) {
+      try {
+        const resolvedTabId = await identity.resolveTabId(cmd.page);
+        const tab = await chrome.tabs.get(resolvedTabId);
+        if (tab && (!cmd.url || isTargetUrl(tab.url, cmd.url))) {
+          named = [tab];
+        }
+      } catch {
+        named = [];
+      }
+    } else {
+      named = (await chrome.tabs.query({})).filter((tab) => isTargetUrl(tab.url, cmd.url!));
+    }
+    if (named.length !== 1 || !isDebuggableUrl(named[0].url)) {
+      const error = named.length > 1
+        ? `${named.length} tabs match ${cmd.url}`
+        : (cmd.page && cmd.url
+          ? `The named tab ${cmd.page} is missing, not debuggable, or does not match ${cmd.url}`
+          : 'The named tab is missing or not debuggable');
+      return {
+        id: cmd.id,
+        ok: false,
+        errorCode: 'bound_tab_not_found',
+        error,
+        errorHint: 'Name exactly one debuggable tab by page (targetId) or exact URL.',
+      };
+    }
+    boundTab = named[0];
+  } else {
+    const activeTabs = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+    const fallbackTabs = await chrome.tabs.query({ lastFocusedWindow: true });
+    boundTab = activeTabs.find((tab) => isDebuggableUrl(tab.url))
+      ?? fallbackTabs.find((tab) => isDebuggableUrl(tab.url));
   }
-  const activeTabs = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
-  const fallbackTabs = await chrome.tabs.query({ lastFocusedWindow: true });
-  const boundTab = activeTabs.find((tab) => isDebuggableUrl(tab.url))
-    ?? fallbackTabs.find((tab) => isDebuggableUrl(tab.url));
   if (!boundTab?.id) {
     return {
       id: cmd.id,
@@ -2411,6 +2487,11 @@ async function handleBind(cmd: Command, leaseKey: string): Promise<Result> {
       error: 'No debuggable tab found in the current window',
       errorHint: 'Focus the target Chrome tab/window, then retry bind.',
     };
+  }
+
+  const existing = automationSessions.get(leaseKey);
+  if (existing?.owned) {
+    await releaseLease(leaseKey);
   }
 
   const current = automationSessions.get(leaseKey);
