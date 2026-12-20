@@ -26,13 +26,13 @@
   </tr>
   <tr>
     <td width="252" valign="middle" align="center">
-      <a href="https://ipcrazy.com/?utm_source=opencli&amp;utm_medium=sponsor&amp;ref=opencli"><img src="assets/ipcrazy.png" width="80" height="80" alt="IPCrazy"><br><b>IPCrazy</b></a>
+      <a href="https://ipcrazy.com/?utm_source=opencli&amp;utm_medium=sponsor&amp;ref=opencli"><img src="assets/ipcrazy.png" width="80" height="80" alt="IPCrazy"></a>
     </td>
     <td valign="middle"><b>Sponsored by <a href="https://ipcrazy.com/?utm_source=opencli&amp;utm_medium=sponsor&amp;ref=opencli">IPCrazy</a></b> — Clean residential &amp; static ISP proxies across 229 countries (HTTP/SOCKS5) with a built-in MCP server (@ipcrazy/mcp-server) for AI agents and browser automation — from $1.69/GB, $1 minimum top-up.</td>
   </tr>
   <tr>
     <td width="252" valign="middle" align="center">
-      <a href="https://crazyrouter.com/?utm_source=opencli&amp;utm_medium=sponsor&amp;ref=opencli"><img src="assets/crazyrouter.png" width="80" height="80" alt="CrazyRouter"><br><b>CrazyRouter</b></a>
+      <a href="https://crazyrouter.com/?utm_source=opencli&amp;utm_medium=sponsor&amp;ref=opencli"><img src="assets/crazyrouter.png" width="80" height="80" alt="CrazyRouter"></a>
     </td>
     <td valign="middle"><b>Sponsored by <a href="https://crazyrouter.com/?utm_source=opencli&amp;utm_medium=sponsor&amp;ref=opencli">CrazyRouter</a></b> — One unified AI API gateway for Claude Code, Cursor, and AI agents: access 600+ models (Claude, GPT, Gemini, DeepSeek) with a single key, pay-as-you-go pricing, and zero subscriptions.</td>
   </tr>
