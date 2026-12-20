@@ -1,16 +1,12 @@
+import { evaluateOnce } from '@jackwener/opencli/browser/utils';
 import { cli, Strategy } from '@jackwener/opencli/registry';
 import { ArgumentError, AuthRequiredError, CommandExecutionError } from '@jackwener/opencli/errors';
-import { unwrapEvaluateResult } from './shared.js';
+import { LINKEDIN_DOMAIN, linkedInFetch, normalizeWhitespace, requireLinkedInCookie, unwrapEvaluateResult } from './shared.js';
 
-const LINKEDIN_DOMAIN = 'www.linkedin.com';
 const SALES_HOME = 'https://www.linkedin.com/sales/';
 const PROFILE_DECO = '(entityUrn,objectUrn,firstName,lastName,fullName,headline,degree,inmailRestriction,memberBadges,defaultPosition)';
 const CREDITS_URL = 'https://www.linkedin.com/sales-api/salesApiCredits?q=findCreditGrant&creditGrantType=LSS_INMAIL';
 const MESSAGE_ACTION_URL = 'https://www.linkedin.com/sales-api/salesApiMessageActions?action=createMessage';
-
-function normalizeWhitespace(value) {
-  return String(value ?? '').replace(/[\u00a0\u202f]/g, ' ').replace(/\s+/g, ' ').trim();
-}
 
 function requireStringArg(args, key, label = key) {
   const value = normalizeWhitespace(args[key]);
@@ -133,8 +129,7 @@ function fetchJsonScript(url, csrf, options = {}) {
       ...((${JSON.stringify(Boolean(options.body))}) ? { 'content-type': 'application/json' } : {}),
     };
     try {
-      const res = await fetch(${JSON.stringify(url)}, {
-        credentials: 'include',
+      const res = await (${linkedInFetch.toString()})(${JSON.stringify(url)}, {
         method: ${JSON.stringify(options.method || 'GET')},
         headers,
         body: ${options.body ? JSON.stringify(JSON.stringify(options.body)) : 'undefined'},
@@ -142,9 +137,9 @@ function fetchJsonScript(url, csrf, options = {}) {
       const text = await res.text();
       let json = null;
       try { json = text ? JSON.parse(text) : null; } catch (_) { json = null; }
-      if (res.status === 401 || res.status === 403) return ['auth', res.status, json, text];
-      if (!res.ok) return ['error', res.status, json, text, 'HTTP ' + res.status];
-      return ['ok', res.status, json, text];
+      if (res.status === 401 || res.status === 403) return ['auth', res.status];
+      if (!res.ok) return ['error', res.status, null, null, 'HTTP ' + res.status];
+      return ['ok', res.status, json];
     } catch (e) {
       return ['error', 0, null, '', 'fetch failed: ' + ((e && e.message) || String(e))];
     }
@@ -153,13 +148,12 @@ function fetchJsonScript(url, csrf, options = {}) {
 
 function requireFetchResult(result, label, { requireJson = true } = {}) {
   if (Array.isArray(result)) {
-    const [kind, status, json, text, error] = result;
+    const [kind, status, json, , error] = result;
     result = {
       authRequired: kind === 'auth',
       error: kind === 'error' ? error || `HTTP ${status}` : '',
       status,
       json,
-      text,
     };
   }
   if (result?.authRequired) throw new AuthRequiredError(LINKEDIN_DOMAIN, `${label} auth failed.`);
@@ -180,14 +174,7 @@ function salesPageShowsSentMessage(text, recipientName) {
     && (!firstName || normalizedText.includes(firstName));
 }
 
-async function getCsrf(page) {
-  const cookies = await page.getCookies({ url: 'https://www.linkedin.com' });
-  const jsession = cookies.find((c) => c.name === 'JSESSIONID')?.value;
-  if (!jsession) throw new AuthRequiredError(LINKEDIN_DOMAIN, 'LinkedIn JSESSIONID cookie not found. Please sign in to LinkedIn.');
-  return jsession.replace(/^\"|\"$/g, '');
-}
-
-async function resolveRecipient(page, parsed, csrf) {
+async function resolveRecipient(page, parsed) {
   if (!parsed) throw new ArgumentError('--recipient must be a Sales Navigator lead URL, Sales Navigator profile URL, LinkedIn /in/ URL, or urn:li:fs_salesProfile:(...)');
   if (parsed.entityUrn && parsed.authType && parsed.authToken) return parsed;
 
@@ -195,35 +182,29 @@ async function resolveRecipient(page, parsed, csrf) {
   await page.wait(6);
   const probe = unwrapEvaluateResult(await page.evaluate(String.raw`(() => {
     const href = location.href;
-    const text = document.body ? document.body.innerText : '';
     const resourceUrns = Array.from(performance.getEntriesByType('resource'))
-      .map((entry) => entry.name)
-      .filter((name) => name.includes('/sales-api/salesApiProfiles/'))
+      .map(entry => entry.name)
+      .filter(name => name.startsWith('https://www.linkedin.com/sales-api/salesApiProfiles/'))
       .slice(-20);
-    return { href, text: text.slice(0, 1000), resourceUrns };
+    return { href, resourceUrns };
   })()`));
-    const urlMatch = String(probe?.href || '').match(/\/sales\/lead\/([^,/]+),([^,/]+),([^/?#]+)/i);
-  if (urlMatch && isResolvedSalesProfileParts(urlMatch[1], urlMatch[2], urlMatch[3])) {
-    return {
-      profileId: decodeURIComponent(urlMatch[1]),
-      authType: decodeURIComponent(urlMatch[2]),
-      authToken: decodeURIComponent(urlMatch[3]),
-      entityUrn: `urn:li:fs_salesProfile:(${decodeURIComponent(urlMatch[1])},${decodeURIComponent(urlMatch[2])},${decodeURIComponent(urlMatch[3])})`,
-    };
-  }
-  for (const resource of probe?.resourceUrns || []) {
-    const resourceMatch = String(resource).match(/profileId:([^,)]+),authType:([^,)]+),authToken:([^,)]+)\)/);
-    if (resourceMatch && resourceMatch[1] === parsed.profileId) {
-      return {
-        profileId: resourceMatch[1],
-        authType: resourceMatch[2],
-        authToken: resourceMatch[3],
-        entityUrn: `urn:li:fs_salesProfile:(${resourceMatch[1]},${resourceMatch[2]},${resourceMatch[3]})`,
-      };
+  const current = URL.canParse(probe?.href) ? new URL(probe.href) : null;
+  if (current?.origin === 'https://www.linkedin.com' && !current.username && !current.password) {
+    const lead = parseRecipient(current.href);
+    if (lead?.entityUrn && lead.profileId === parsed.profileId) return lead;
+    if (current.pathname.replace(/\/$/, '') === '/sales/lead/' + encodeURIComponent(parsed.profileId)) {
+      for (const resource of Array.isArray(probe.resourceUrns) ? probe.resourceUrns : []) {
+        if (!URL.canParse(resource)) continue;
+        const url = new URL(resource);
+        if (url.origin !== current.origin || url.username || url.password) continue;
+        const match = url.pathname.match(/^\/sales-api\/salesApiProfiles\/\(profileId:([^,()]+),authType:([^,()]+),authToken:([^,()]+)\)\/?$/);
+        if (match?.[1] !== parsed.profileId) continue;
+        const resolved = parseSalesProfileUrn(`urn:li:fs_salesProfile:(${match[1]},${match[2]},${match[3]})`);
+        if (resolved) return resolved;
+      }
     }
   }
-  void csrf;
-  throw new CommandExecutionError('Could not resolve Sales Navigator auth token for recipient', `Observed URL: ${probe?.href || 'url_not_available'}\nBody: ${normalizeWhitespace(probe?.text || '').slice(0, 500)}`);
+  throw new CommandExecutionError('Could not resolve the Sales Navigator recipient', 'Check the selected lead in Sales Navigator and retry with its profile URL.');
 }
 
 function profileSummary(json) {
@@ -272,8 +253,8 @@ cli({
 
     await page.goto(SALES_HOME);
     await page.wait(4);
-    const csrf = await getCsrf(page);
-    const recipient = await resolveRecipient(page, parseRecipient(recipientArg), csrf);
+    const csrf = await requireLinkedInCookie(page, 'linkedin salesnav-message');
+    const recipient = await resolveRecipient(page, parseRecipient(recipientArg));
 
     let summary = { recipient: '', title: '', company: '', degree: '', inmail_restriction: '', open_link: false };
     const profileUrl = profileApiUrl(recipient);
@@ -308,7 +289,7 @@ cli({
       }];
     }
 
-    const sendResult = requireFetchResult(unwrapEvaluateResult(await page.evaluate(fetchJsonScript(MESSAGE_ACTION_URL, csrf, {
+    const sendResult = requireFetchResult(unwrapEvaluateResult(await evaluateOnce(page, fetchJsonScript(MESSAGE_ACTION_URL, csrf, {
       method: 'POST',
       accept: 'application/vnd.linkedin.normalized+json+2.1',
       body: payload,

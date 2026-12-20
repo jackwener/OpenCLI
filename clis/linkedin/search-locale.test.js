@@ -1,3 +1,4 @@
+import { runInNewContext } from 'node:vm';
 import { describe, expect, it, vi } from 'vitest';
 
 const registration = vi.hoisted(() => ({ command: null }));
@@ -19,8 +20,9 @@ describe('LinkedIn search on a localized page', () => {
             ]),
             evaluate: vi.fn()
                 .mockResolvedValueOnce(false)
-                .mockResolvedValueOnce({
-                    elements: [{
+                .mockImplementationOnce(async script => ({ session: 'fixture', data: await runInNewContext(script, {
+                    URL, location: { origin: 'https://www.linkedin.com' },
+                    fetch: async () => Response.json({ elements: [{
                         jobCardUnion: {
                             jobPostingCard: {
                                 jobPostingUrn: 'urn:li:jobPosting:123',
@@ -29,8 +31,8 @@ describe('LinkedIn search on a localized page', () => {
                                 secondaryDescription: { text: '香港' },
                             },
                         },
-                    }],
-                }),
+                    }] }),
+                }) })),
         };
 
         const rows = await registration.command.func(page, {
@@ -48,5 +50,17 @@ describe('LinkedIn search on a localized page', () => {
         }]);
         expect(page.wait).not.toHaveBeenCalled();
         expect(page.evaluate).toHaveBeenCalledTimes(2);
+    });
+
+    it('does not turn malformed job cards into an empty search', async () => {
+        const page = {
+            goto: vi.fn(),
+            getCookies: async () => [{ name: 'JSESSIONID', value: 'fixture' }],
+            evaluate: vi.fn().mockResolvedValueOnce(false).mockImplementationOnce(script => runInNewContext(script, {
+                URL, location: { origin: 'https://www.linkedin.com' },
+                fetch: async () => Response.json({ errorCode: 400 }),
+            })),
+        };
+        await expect(registration.command.func(page, { query: 'engineer' })).rejects.toMatchObject({ code: 'COMMAND_EXEC' });
     });
 });
