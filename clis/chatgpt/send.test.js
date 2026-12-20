@@ -225,3 +225,145 @@ it('does not replay or report a generic failure if the click loses its result', 
     await expect(sendCommand.func(f.page, { prompt })).rejects.toMatchObject({ code: 'command_result_unknown' });
     expect(clicked).toHaveBeenCalledTimes(1);
 });
+
+describe('chatgpt send confirmation invariants and instant-chat routes', () => {
+    it('never confirms submission solely on routeChanged when the outgoing turn text does not match', async () => {
+        const f = fixture({ url: 'https://chatgpt.com/' });
+        const clicked = vi.fn(() => {
+            f.setUrl('https://chatgpt.com/c/unrelated-chat-1234');
+            f.appendMessage('unrelated-1', 'Some other prompt from another chat');
+        });
+        f.send.onclick = clicked;
+
+        await expect(sendCommand.func(f.page, { prompt })).rejects.toMatchObject({ code: 'command_result_unknown' });
+        expect(clicked).toHaveBeenCalledTimes(1);
+    });
+
+    it('rejects confirmation when existing before.ids prefix is altered even if a matching turn appears', async () => {
+        const f = fixture();
+        const existing = f.appendMessage('existing-1', 'Earlier turn');
+        const clicked = vi.fn(() => {
+            existing.setAttribute('data-message-id', 'mutated-1');
+            f.appendMessage('new-1', prompt);
+        });
+        f.send.onclick = clicked;
+
+        await expect(sendCommand.func(f.page, { prompt })).rejects.toMatchObject({ code: 'command_result_unknown' });
+        expect(clicked).toHaveBeenCalledTimes(1);
+    });
+
+    it.each(['local-chatgpt%3A12345678-abcd', 'local-chatgpt:12345678-abcd'])(
+        'confirms instant-chat route %s once the matching outgoing turn renders',
+        async (localId) => {
+            const f = fixture({ url: 'https://chatgpt.com/' });
+            const clicked = vi.fn(() => {
+                f.setUrl(`https://chatgpt.com/c/${localId}`);
+                f.appendMessage('turn-1', prompt);
+            });
+            f.send.onclick = clicked;
+
+            await expect(sendCommand.func(f.page, { prompt })).resolves.toEqual([{
+                Status: 'Success',
+                InjectedText: prompt,
+                conversation_id: localId,
+                conversation_url: `https://chatgpt.com/c/${localId}`,
+            }]);
+            expect(clicked).toHaveBeenCalledTimes(1);
+        },
+    );
+
+    it('follows local-chatgpt route migration to a persisted ID during confirmation', async () => {
+        const f = fixture({ url: 'https://chatgpt.com/' });
+        const clicked = vi.fn(() => {
+            f.setUrl('https://chatgpt.com/c/local-chatgpt%3A12345678-abcd');
+            f.page.wait.mockImplementationOnce(async () => {
+                f.setUrl('https://chatgpt.com/c/persisted-12345678');
+                f.appendMessage('turn-1', prompt);
+            });
+        });
+        f.send.onclick = clicked;
+
+        await expect(sendCommand.func(f.page, { prompt })).resolves.toEqual([{
+            Status: 'Success',
+            InjectedText: prompt,
+            conversation_id: 'persisted-12345678',
+            conversation_url: 'https://chatgpt.com/c/persisted-12345678',
+        }]);
+        expect(clicked).toHaveBeenCalledTimes(1);
+    });
+
+    it('rejects jumping from local-chatgpt route to another local-chatgpt route or wrong project during confirmation', async () => {
+        for (const badRoute of [
+            'https://chatgpt.com/c/local-chatgpt%3Aother-99999999',
+            'https://chatgpt.com/g/g-p-87654321-other/c/persisted-12345678',
+        ]) {
+            const f = fixture({ url: 'https://chatgpt.com/' });
+            const clicked = vi.fn(() => {
+                f.setUrl('https://chatgpt.com/c/local-chatgpt%3A12345678-abcd');
+                f.page.wait.mockImplementationOnce(async () => {
+                    f.setUrl(badRoute);
+                    f.appendMessage('turn-1', prompt);
+                });
+            });
+            f.send.onclick = clicked;
+
+            await expect(sendCommand.func(f.page, { prompt })).rejects.toMatchObject({ code: 'command_result_unknown' });
+            expect(clicked).toHaveBeenCalledTimes(1);
+        }
+    });
+
+    it.each([
+        Object.assign(new Error('Target navigated'), { code: 'target_navigated' }),
+        new Error('Inspected target navigated or closed'),
+        new Error('Execution context was destroyed.'),
+        new Error('CDP -32000: Cannot find default execution context'),
+    ])('retries transient navigation evaluation error during read-only confirmation: %s', async (transientError) => {
+        const f = fixture({ url: 'https://chatgpt.com/' });
+        let navFailures = 2;
+        const baseEval = f.page.evaluate.getMockImplementation();
+        const clicked = vi.fn(() => {
+            f.setUrl('https://chatgpt.com/c/persisted-12345678');
+            f.page.evaluate.mockImplementation(async (script) => {
+                if (navFailures > 0) {
+                    navFailures -= 1;
+                    throw transientError;
+                }
+                return baseEval(script);
+            });
+            f.appendMessage('turn-1', prompt);
+        });
+        f.send.onclick = clicked;
+
+        await expect(sendCommand.func(f.page, { prompt })).resolves.toEqual([{
+            Status: 'Success',
+            InjectedText: prompt,
+            conversation_id: 'persisted-12345678',
+            conversation_url: 'https://chatgpt.com/c/persisted-12345678',
+        }]);
+        expect(clicked).toHaveBeenCalledTimes(1);
+        expect(navFailures).toBe(0);
+    });
+
+    it.each([
+        new Error('Extension disconnected'),
+        new Error('Unexpected evaluation failure'),
+        Object.assign(new Error('Unknown outcome'), { code: 'command_result_unknown', cause: { code: 'target_navigated' } }),
+        Object.assign(new Error('Dialog open'), { code: 'javascript_dialog_open' }),
+        Object.assign(new Error('Execution context was destroyed'), { code: 'page_exception' }),
+    ])('does not retry non-navigation evaluation errors during confirmation: %s', async (fatalError) => {
+        const f = fixture({ url: 'https://chatgpt.com/' });
+        let confirmEvalCalls = 0;
+        const clicked = vi.fn(() => {
+            f.setUrl('https://chatgpt.com/c/persisted-12345678');
+            f.page.evaluate.mockImplementation(async () => {
+                confirmEvalCalls += 1;
+                throw fatalError;
+            });
+        });
+        f.send.onclick = clicked;
+
+        await expect(sendCommand.func(f.page, { prompt })).rejects.toMatchObject({ code: 'command_result_unknown' });
+        expect(clicked).toHaveBeenCalledTimes(1);
+        expect(confirmEvalCalls).toBe(1);
+    });
+});

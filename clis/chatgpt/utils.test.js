@@ -193,6 +193,111 @@ describe('chatgpt image wait contract', () => {
             'https://chatgpt.com/c/demo',
         )).toBe(false);
     });
+
+    it('restricts local-chatgpt route migration to same chatgpt.com origin, same project prefix, and non-local destination ID', () => {
+        // Allowed: root local-chatgpt (%3A and :) -> root persisted ID
+        expect(__test__.isSameChatGPTConversation(
+            'https://chatgpt.com/c/persisted-12345678',
+            'https://chatgpt.com/c/local-chatgpt%3A12345678-abcd',
+        )).toBe(true);
+        expect(__test__.isSameChatGPTConversation(
+            'https://chatgpt.com/c/persisted-12345678?model=gpt-5',
+            'https://chatgpt.com/c/local-chatgpt:12345678-abcd',
+        )).toBe(true);
+        // Allowed: same project prefix local -> persisted
+        expect(__test__.isSameChatGPTConversation(
+            'https://chatgpt.com/g/g-p-12345678-proj/c/persisted-12345678',
+            'https://chatgpt.com/g/g-p-12345678-proj/c/local-chatgpt%3A12345678-abcd',
+        )).toBe(true);
+        expect(__test__.isSameChatGPTConversation(
+            'https://chatgpt.com/g/g-p-12345678-proj/c/persisted-12345678',
+            'https://chatgpt.com/g/g-p-12345678-proj/c/local-chatgpt:12345678-abcd',
+        )).toBe(true);
+        // Allowed: exact same local ID differing only in : vs %3A encoding
+        expect(__test__.isSameChatGPTConversation(
+            'https://chatgpt.com/c/local-chatgpt:12345678-abcd',
+            'https://chatgpt.com/c/local-chatgpt%3A12345678-abcd',
+        )).toBe(true);
+
+        // Rejected: different origin, scheme, subdomain, port, credentials
+        expect(__test__.isSameChatGPTConversation(
+            'https://evil.example/c/persisted-12345678',
+            'https://chatgpt.com/c/local-chatgpt%3A12345678-abcd',
+        )).toBe(false);
+        expect(__test__.isSameChatGPTConversation(
+            'http://chatgpt.com/c/persisted-12345678',
+            'https://chatgpt.com/c/local-chatgpt%3A12345678-abcd',
+        )).toBe(false);
+        expect(__test__.isSameChatGPTConversation(
+            'https://sub.chatgpt.com/c/persisted-12345678',
+            'https://chatgpt.com/c/local-chatgpt%3A12345678-abcd',
+        )).toBe(false);
+        expect(__test__.isSameChatGPTConversation(
+            'https://chatgpt.com:8443/c/persisted-12345678',
+            'https://chatgpt.com/c/local-chatgpt%3A12345678-abcd',
+        )).toBe(false);
+
+        // Rejected: different project prefix
+        expect(__test__.isSameChatGPTConversation(
+            'https://chatgpt.com/c/persisted-12345678',
+            'https://chatgpt.com/g/g-p-12345678-proj/c/local-chatgpt%3A12345678-abcd',
+        )).toBe(false);
+        expect(__test__.isSameChatGPTConversation(
+            'https://chatgpt.com/g/g-p-12345678-proj/c/persisted-12345678',
+            'https://chatgpt.com/c/local-chatgpt%3A12345678-abcd',
+        )).toBe(false);
+        expect(__test__.isSameChatGPTConversation(
+            'https://chatgpt.com/g/g-p-87654321-other/c/persisted-12345678',
+            'https://chatgpt.com/g/g-p-12345678-proj/c/local-chatgpt%3A12345678-abcd',
+        )).toBe(false);
+
+        // Rejected: destination is a local-chatgpt ID (different local or local-chatgpt-* prefix)
+        expect(__test__.isSameChatGPTConversation(
+            'https://chatgpt.com/c/local-chatgpt%3Aother-99999999',
+            'https://chatgpt.com/c/local-chatgpt%3A12345678-abcd',
+        )).toBe(false);
+        expect(__test__.isSameChatGPTConversation(
+            'https://chatgpt.com/c/local-chatgpt:other-99999999',
+            'https://chatgpt.com/c/local-chatgpt:12345678-abcd',
+        )).toBe(false);
+        expect(__test__.isSameChatGPTConversation(
+            'https://chatgpt.com/c/local-chatgpt-fake1234',
+            'https://chatgpt.com/c/local-chatgpt%3A12345678-abcd',
+        )).toBe(false);
+
+        // Rejected: extra path segments or persisted -> persisted migration
+        expect(__test__.isSameChatGPTConversation(
+            'https://chatgpt.com/c/persisted-12345678/extra',
+            'https://chatgpt.com/c/local-chatgpt%3A12345678-abcd',
+        )).toBe(false);
+        expect(__test__.isSameChatGPTConversation(
+            'https://chatgpt.com/c/persisted-other-99',
+            'https://chatgpt.com/c/persisted-12345678',
+        )).toBe(false);
+    });
+
+    it('pins the first migrated persisted conversation URL in waitForChatGPTResponse and rejects later drift', async () => {
+        const urls = [
+            'https://chatgpt.com/c/persisted-first-11',
+            'https://chatgpt.com/c/persisted-second-22',
+        ];
+        let urlIndex = 0;
+        const page = {
+            sleep: vi.fn().mockResolvedValue(undefined),
+            evaluate: vi.fn(async (script) => {
+                if (script === 'window.location.href') {
+                    return urls[Math.min(urlIndex++, urls.length - 1)];
+                }
+                // First poll: still generating
+                return true;
+            }),
+        };
+        await expect(
+            waitForChatGPTResponse(page, 0, 'hello', 30, {
+                conversationUrl: 'https://chatgpt.com/c/local-chatgpt%3A12345678-abcd',
+            }),
+        ).rejects.toThrow(/navigated away/i);
+    });
 });
 
 describe('chatgpt conversation id parsing', () => {
