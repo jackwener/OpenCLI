@@ -1956,6 +1956,37 @@
   },
   {
     "site": "arxiv",
+    "name": "bibtex",
+    "description": "Get the BibTeX citation record for an arXiv paper",
+    "access": "read",
+    "domain": "arxiv.org",
+    "strategy": "public",
+    "browser": false,
+    "args": [
+      {
+        "name": "id",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "arXiv paper ID (e.g. 1706.03762 or 1706.03762v7)"
+      }
+    ],
+    "columns": [
+      "id",
+      "cite_key",
+      "title",
+      "authors",
+      "year",
+      "primary_class",
+      "bibtex",
+      "url"
+    ],
+    "type": "js",
+    "modulePath": "arxiv/bibtex.js",
+    "sourceFile": "arxiv/bibtex.js"
+  },
+  {
+    "site": "arxiv",
     "name": "paper",
     "description": "Get arXiv paper details by ID",
     "access": "read",
@@ -1987,6 +2018,42 @@
     "type": "js",
     "modulePath": "arxiv/paper.js",
     "sourceFile": "arxiv/paper.js"
+  },
+  {
+    "site": "arxiv",
+    "name": "pdf",
+    "description": "Download an arXiv paper PDF (arxiv.org/pdf/<id>)",
+    "access": "read",
+    "domain": "arxiv.org",
+    "strategy": "public",
+    "browser": false,
+    "args": [
+      {
+        "name": "id",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "arXiv paper ID (e.g. 1706.03762 or cs/0701001)"
+      },
+      {
+        "name": "output",
+        "type": "str",
+        "default": "./arxiv-pdfs",
+        "required": false,
+        "help": "Output directory (default ./arxiv-pdfs)"
+      }
+    ],
+    "columns": [
+      "id",
+      "status",
+      "size",
+      "bytes",
+      "path",
+      "url"
+    ],
+    "type": "js",
+    "modulePath": "arxiv/pdf.js",
+    "sourceFile": "arxiv/pdf.js"
   },
   {
     "site": "arxiv",
@@ -2059,6 +2126,60 @@
     "type": "js",
     "modulePath": "arxiv/search.js",
     "sourceFile": "arxiv/search.js"
+  },
+  {
+    "site": "arxiv",
+    "name": "since",
+    "description": "List arXiv submissions in a category within a date window (default: last 7 days, UTC)",
+    "access": "read",
+    "domain": "arxiv.org",
+    "strategy": "public",
+    "browser": false,
+    "args": [
+      {
+        "name": "category",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "arXiv category (e.g. cs.CL, cs.LG, math.PR, q-bio.NC)"
+      },
+      {
+        "name": "days",
+        "type": "int",
+        "required": false,
+        "help": "Look back N days including today (default 7). Cannot be combined with --from/--to."
+      },
+      {
+        "name": "from",
+        "type": "str",
+        "required": false,
+        "help": "Window start, inclusive (YYYY-MM-DD, UTC)"
+      },
+      {
+        "name": "to",
+        "type": "str",
+        "required": false,
+        "help": "Window end, inclusive (YYYY-MM-DD, UTC; default: today)"
+      },
+      {
+        "name": "limit",
+        "type": "int",
+        "default": 50,
+        "required": false,
+        "help": "Max results (max 200)"
+      }
+    ],
+    "columns": [
+      "id",
+      "title",
+      "authors",
+      "published",
+      "primary_category",
+      "url"
+    ],
+    "type": "js",
+    "modulePath": "arxiv/since.js",
+    "sourceFile": "arxiv/since.js"
   },
   {
     "site": "autohome",
@@ -11908,6 +12029,92 @@
   },
   {
     "site": "facebook",
+    "name": "marketplace-search",
+    "description": "Search Facebook Marketplace listings for sale (buyer side)",
+    "access": "read",
+    "domain": "www.facebook.com",
+    "strategy": "cookie",
+    "browser": true,
+    "args": [
+      {
+        "name": "query",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "What to search for, e.g. \"road bike\""
+      },
+      {
+        "name": "location",
+        "type": "str",
+        "required": false,
+        "help": "City slug or numeric city id from a Marketplace URL (chicago, nyc, 108659242498155). Defaults to your saved location"
+      },
+      {
+        "name": "limit",
+        "type": "int",
+        "default": 20,
+        "required": false,
+        "help": "Number of listings (1-100); scrolls for more than 24"
+      },
+      {
+        "name": "min-price",
+        "type": "int",
+        "required": false,
+        "help": "Minimum price"
+      },
+      {
+        "name": "max-price",
+        "type": "int",
+        "required": false,
+        "help": "Maximum price"
+      },
+      {
+        "name": "sort",
+        "type": "str",
+        "default": "best",
+        "required": false,
+        "help": "Sort order",
+        "choices": [
+          "best",
+          "newest",
+          "price-asc",
+          "price-desc",
+          "distance"
+        ]
+      },
+      {
+        "name": "days",
+        "type": "int",
+        "required": false,
+        "help": "Only listings posted within the last N days (1, 7, 30)"
+      },
+      {
+        "name": "exact",
+        "type": "boolean",
+        "default": false,
+        "required": false,
+        "help": "Require an exact phrase match"
+      }
+    ],
+    "columns": [
+      "index",
+      "id",
+      "title",
+      "price",
+      "currency",
+      "original_price",
+      "location",
+      "badge",
+      "image",
+      "url"
+    ],
+    "type": "js",
+    "modulePath": "facebook/marketplace-search.js",
+    "sourceFile": "facebook/marketplace-search.js",
+    "navigateBefore": false
+  },
+  {
+    "site": "facebook",
     "name": "memories",
     "description": "Get your Facebook memories (On This Day)",
     "access": "read",
@@ -14304,6 +14511,111 @@
   },
   {
     "site": "grok",
+    "name": "bot-transcript",
+    "description": "Read a Grok bot's whole transcript, including archived history",
+    "access": "read",
+    "example": "opencli grok bot-transcript 0e3b9a52-6d4f-4c1e-8a27-93f5b1c0d6e4 -f json",
+    "domain": "grok.com",
+    "strategy": "cookie",
+    "browser": true,
+    "args": [
+      {
+        "name": "id",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "Bot ID (UUID) or full https://grok.com/bot/<id> URL"
+      },
+      {
+        "name": "timeout",
+        "type": "int",
+        "default": 300,
+        "required": false,
+        "help": "Max seconds for the whole read"
+      }
+    ],
+    "columns": [
+      "index",
+      "id",
+      "kind",
+      "type",
+      "role",
+      "text",
+      "created_at",
+      "request_id",
+      "entry_version",
+      "reply_to",
+      "extras"
+    ],
+    "type": "js",
+    "modulePath": "grok/bot-transcript.js",
+    "sourceFile": "grok/bot-transcript.js",
+    "navigateBefore": false,
+    "siteSession": "persistent"
+  },
+  {
+    "site": "grok",
+    "name": "bots",
+    "description": "List the account's Grok bots (grok.com/bot/<id>)",
+    "access": "read",
+    "example": "opencli grok bots -f json",
+    "domain": "grok.com",
+    "strategy": "cookie",
+    "browser": true,
+    "args": [],
+    "columns": [
+      "index",
+      "id",
+      "name",
+      "description",
+      "is_group",
+      "created_at",
+      "updated_at",
+      "last_activity_at",
+      "url"
+    ],
+    "type": "js",
+    "modulePath": "grok/bots.js",
+    "sourceFile": "grok/bots.js",
+    "navigateBefore": false,
+    "siteSession": "persistent"
+  },
+  {
+    "site": "grok",
+    "name": "conversations",
+    "description": "List every Grok chat in the account through grok.com's own API",
+    "access": "read",
+    "example": "opencli grok conversations -f json",
+    "domain": "grok.com",
+    "strategy": "cookie",
+    "browser": true,
+    "args": [
+      {
+        "name": "limit",
+        "type": "int",
+        "default": 0,
+        "required": false,
+        "help": "Max conversations, in the order grok.com lists them; 0 lists all"
+      }
+    ],
+    "columns": [
+      "index",
+      "id",
+      "title",
+      "created_at",
+      "updated_at",
+      "starred",
+      "temporary",
+      "url"
+    ],
+    "type": "js",
+    "modulePath": "grok/conversations.js",
+    "sourceFile": "grok/conversations.js",
+    "navigateBefore": false,
+    "siteSession": "persistent"
+  },
+  {
+    "site": "grok",
     "name": "delete",
     "description": "Delete a Grok conversation by ID. Grok takes effect immediately with no confirmation dialog — require --yes to actually delete.",
     "access": "write",
@@ -14733,6 +15045,52 @@
     "type": "js",
     "modulePath": "grok/status.js",
     "sourceFile": "grok/status.js",
+    "navigateBefore": false,
+    "siteSession": "persistent"
+  },
+  {
+    "site": "grok",
+    "name": "transcript",
+    "description": "Read a full Grok chat, including edit branches, reasoning steps and tool calls",
+    "access": "read",
+    "example": "opencli grok transcript 7c4197f2-10a1-4ebb-a84a-fea89f4f1d06 -f json",
+    "domain": "grok.com",
+    "strategy": "cookie",
+    "browser": true,
+    "args": [
+      {
+        "name": "id",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "Conversation ID (UUID) or full https://grok.com/c/<id> URL"
+      },
+      {
+        "name": "timeout",
+        "type": "int",
+        "default": 120,
+        "required": false,
+        "help": "Max seconds for the whole read"
+      }
+    ],
+    "columns": [
+      "index",
+      "id",
+      "parent_id",
+      "role",
+      "text",
+      "model",
+      "effort",
+      "created_at",
+      "partial",
+      "thinking_start_time",
+      "thinking_end_time",
+      "steps",
+      "attachments"
+    ],
+    "type": "js",
+    "modulePath": "grok/transcript.js",
+    "sourceFile": "grok/transcript.js",
     "navigateBefore": false,
     "siteSession": "persistent"
   },
@@ -35180,6 +35538,191 @@
     "modulePath": "tdx/hot-rank.js",
     "sourceFile": "tdx/hot-rank.js",
     "navigateBefore": true
+  },
+  {
+    "site": "tencent-map",
+    "name": "address",
+    "description": "腾讯地图正向地理编码：完整地址 → 坐标（可用 --verify 反查该坐标的真实地址）",
+    "access": "read",
+    "domain": "h5gw.map.qq.com",
+    "strategy": "public",
+    "browser": false,
+    "args": [
+      {
+        "name": "address",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "地址文本，需含城市，如「深圳市南山区海天二路33号」"
+      },
+      {
+        "name": "region",
+        "type": "str",
+        "default": "",
+        "required": false,
+        "help": "城市名；当地址里没写城市时作为前缀补充（网关没有独立的 region 参数）"
+      },
+      {
+        "name": "verify",
+        "type": "boolean",
+        "default": false,
+        "required": false,
+        "help": "对解析出的坐标再做一次反查，把该点真实的地址填进 verify_address"
+      }
+    ],
+    "columns": [
+      "query",
+      "title",
+      "address",
+      "lat",
+      "lng",
+      "province",
+      "city",
+      "district",
+      "street",
+      "street_number",
+      "adcode",
+      "similarity",
+      "reliability",
+      "level",
+      "deviation",
+      "verify_address"
+    ],
+    "type": "js",
+    "modulePath": "tencent-map/address.js",
+    "sourceFile": "tencent-map/address.js"
+  },
+  {
+    "site": "tencent-map",
+    "name": "convert",
+    "description": "坐标转换：WGS-84(GPS) / GCJ-02(腾讯·高德) / BD-09(百度) 互转，纯本地计算",
+    "access": "read",
+    "domain": "lbs.qq.com",
+    "strategy": "public",
+    "browser": false,
+    "args": [
+      {
+        "name": "coords",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "一个或多个 \"lat,lng\"，用 ; 分隔；纬度在前"
+      },
+      {
+        "name": "from",
+        "type": "str",
+        "default": "wgs84",
+        "required": false,
+        "help": "源坐标系：wgs84(GPS) / gcj02(腾讯·高德) / bd09(百度)"
+      },
+      {
+        "name": "to",
+        "type": "str",
+        "default": "gcj02",
+        "required": false,
+        "help": "目标坐标系：wgs84 / gcj02 / bd09"
+      }
+    ],
+    "columns": [
+      "input",
+      "from",
+      "to",
+      "lat",
+      "lng",
+      "shift_meters",
+      "inside_china"
+    ],
+    "type": "js",
+    "modulePath": "tencent-map/convert.js",
+    "sourceFile": "tencent-map/convert.js"
+  },
+  {
+    "site": "tencent-map",
+    "name": "locate",
+    "description": "腾讯地图逆地址解析：坐标 → 具体地址 / 行政区划 / 最近 POI",
+    "access": "read",
+    "domain": "h5gw.map.qq.com",
+    "strategy": "public",
+    "browser": false,
+    "args": [
+      {
+        "name": "location",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "坐标，纬度在前：\"lat,lng\"，如 22.522807,113.935338"
+      }
+    ],
+    "columns": [
+      "lat",
+      "lng",
+      "address",
+      "standard_address",
+      "recommend_address",
+      "nation",
+      "province",
+      "city",
+      "district",
+      "street",
+      "street_number",
+      "adcode",
+      "phone_area_code",
+      "nearest_poi",
+      "poi_count"
+    ],
+    "type": "js",
+    "modulePath": "tencent-map/locate.js",
+    "sourceFile": "tencent-map/locate.js"
+  },
+  {
+    "site": "tencent-map",
+    "name": "search",
+    "description": "腾讯地图关键词搜索：候选地点列表（标题 / 地址 / 坐标 / POI ID），--region 限定城市",
+    "access": "read",
+    "domain": "h5gw.map.qq.com",
+    "strategy": "public",
+    "browser": false,
+    "args": [
+      {
+        "name": "keyword",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "关键词，如「腾讯滨海大厦」"
+      },
+      {
+        "name": "region",
+        "type": "str",
+        "default": "",
+        "required": false,
+        "help": "城市名限定范围（如 深圳市）；省略则在全国范围用输入提示接口检索"
+      },
+      {
+        "name": "limit",
+        "type": "int",
+        "default": 10,
+        "required": false,
+        "help": "返回条数 (max 60)"
+      }
+    ],
+    "columns": [
+      "rank",
+      "title",
+      "address",
+      "lat",
+      "lng",
+      "category",
+      "tel",
+      "poi_id",
+      "adcode",
+      "province",
+      "city",
+      "district",
+      "source"
+    ],
+    "type": "js",
+    "modulePath": "tencent-map/search.js",
+    "sourceFile": "tencent-map/search.js"
   },
   {
     "site": "ths",
