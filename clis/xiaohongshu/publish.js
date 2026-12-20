@@ -600,12 +600,13 @@ export function topicLineCountScript(topics, bodySelectors) {
         .flat()
         .find(node => node && node.offsetParent !== null && node.isContentEditable);
       if (!editor) return 0;
-      const markers = topicNames.map(name => '#' + name + '[话题]');
-      const rawInner = typeof editor.innerText === 'string' ? editor.innerText : '';
+      const stripZeroWidth = (value) => String(value || '').replace(/[\\u200b-\\u200d\\u2060\\ufeff]/g, '');
+      const markers = topicNames.map(name => '#' + stripZeroWidth(name) + '[话题]');
+      const rawInner = stripZeroWidth(typeof editor.innerText === 'string' ? editor.innerText : '');
       const childText = editor.children && editor.children.length > 0
         ? Array.from(editor.children).map(node => node.textContent || '').join('\\n')
         : '';
-      const rawText = childText || (typeof editor.textContent === 'string' ? editor.textContent : '');
+      const rawText = stripZeroWidth(childText || (typeof editor.textContent === 'string' ? editor.textContent : ''));
       const source = markers.some(marker => rawInner.includes(marker)) ? rawInner : (rawText || rawInner);
       const lines = source
         .split('\\n')

@@ -2,7 +2,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { JSDOM } from 'jsdom';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { CommandExecutionError, ArgumentError } from '@jackwener/opencli/errors';
 import { getRegistry } from '@jackwener/opencli/registry';
 import { topicLineCountScript } from './publish.js';
@@ -710,6 +710,12 @@ describe('xiaohongshu publish topics', () => {
         });
         return { page, state };
     }
+    const openDoms = [];
+    afterEach(() => {
+        while (openDoms.length > 0) {
+            openDoms.pop().window.close();
+        }
+    });
     /**
      * JSDOM stand-in for the creator-center tiptap editor and its tippy topic
      * dropdown, mirroring the live DOM: typing "#<q>" opens an "无结果"
@@ -724,6 +730,7 @@ describe('xiaohongshu publish topics', () => {
             url: 'https://creator.xiaohongshu.com/publish/publish?from=menu_left',
             runScripts: 'outside-only',
         });
+        openDoms.push(dom);
         const { window } = dom;
         const { document } = window;
         // JSDOM has no layout: report every connected element as rendered.
@@ -794,7 +801,7 @@ describe('xiaohongshu publish topics', () => {
         });
         const topicNames = () => Array.from(editor.querySelectorAll('[data-topic]'))
             .map((node) => JSON.parse(node.getAttribute('data-topic')).name);
-        return { evaluate, evaluateOnce, insertText, clicked, topicNames, editor };
+        return { evaluate, evaluateOnce, insertText, clicked, topicNames, editor, close: () => dom.window.close() };
     }
     it('polls dropdown read-only, clicks exact suggestion via evaluateOnce, and keeps topics on one line', async () => {
         // Prefix and zero-width look-alikes are listed before the exact topic.
@@ -889,6 +896,59 @@ describe('xiaohongshu publish topics', () => {
             '正文\n#AI\n#效率提升',
             ['AI', '效率提升'],
         )).toBe(2);
+    });
+    it('strips zero-width characters in topicLineCountScript for multi-topic look-alikes (1 line vs 2 lines)', async () => {
+        const evalLineCount = (editorText, topics) => {
+            const dom = new JSDOM(`<div class="ql-editor" contenteditable="true"></div>`);
+            try {
+                const editor = dom.window.document.querySelector('.ql-editor');
+                Object.defineProperty(editor, 'offsetParent', { value: dom.window.document.body });
+                Object.defineProperty(editor, 'isContentEditable', { value: true });
+                editor.innerText = editorText;
+                const script = topicLineCountScript(topics, ['.ql-editor']);
+                return new Function('document', `return (${script})`)(dom.window.document);
+            }
+            finally {
+                dom.window.close();
+            }
+        };
+        expect(evalLineCount('正文\n#家庭教育\ufeff[话题] #未成年人保护\u200b[话题]\n', ['家庭教育', '未成年人保护'])).toBe(1);
+        expect(evalLineCount('正文\n#家庭教育\ufeff[话题]\n#未成年人保护\u200b[话题]', ['家庭教育', '未成年人保护'])).toBe(2);
+
+        const evalHiddenSuffix = (html, innerText, topics) => {
+            const dom = new JSDOM(`<div class="tiptap ProseMirror" contenteditable="true">${html}</div>`);
+            try {
+                const editor = dom.window.document.querySelector('.tiptap');
+                Object.defineProperty(editor, 'offsetParent', { value: dom.window.document.body });
+                Object.defineProperty(editor, 'isContentEditable', { value: true });
+                Object.defineProperty(editor, 'innerText', { value: innerText });
+                const script = topicLineCountScript(topics, ['.tiptap.ProseMirror']);
+                return new Function('document', `return (${script})`)(dom.window.document);
+            }
+            finally {
+                dom.window.close();
+            }
+        };
+        expect(evalHiddenSuffix(
+            '<p>正文</p><p><a>#家庭教育\ufeff<span class="content-hide">[话题]#</span></a> <a>#未成年人保护\u200b<span class="content-hide">[话题]#</span></a></p>',
+            '正文\n#家庭教育\ufeff #未成年人保护\u200b',
+            ['家庭教育', '未成年人保护'],
+        )).toBe(1);
+        expect(evalHiddenSuffix(
+            '<p>正文</p><p><a>#家庭教育\ufeff<span class="content-hide">[话题]#</span></a></p><p><a>#未成年人保护\u200b<span class="content-hide">[话题]#</span></a></p>',
+            '正文\n#家庭教育\ufeff\n#未成年人保护\u200b',
+            ['家庭教育', '未成年人保护'],
+        )).toBe(2);
+
+        // End-to-end multi-topic flow where every matched suggestion is a zero-width look-alike.
+        const fake = createTopicEditorDom((q) => [`#${q}经验`, `#${q}\ufeff`]);
+        const { page, state } = createTopicFlowPage(fake.evaluate, {
+            insertText: fake.insertText,
+            evaluateOnce: fake.evaluateOnce,
+        });
+        await runPublish(page, '家庭教育,未成年人保护');
+        expect(fake.clicked).toEqual(['家庭教育\ufeff', '未成年人保护\ufeff']);
+        expect(state.published).toBe(true);
     });
     it('accepts a zero-width padded look-alike when no literal match is listed', async () => {
         const fake = createTopicEditorDom((q) => [`#${q}经验`, `#${q}﻿`]);
@@ -1296,10 +1356,15 @@ describe('xiaohongshu publish 文字配图 flow', () => {
                     url: 'https://creator.xiaohongshu.com/publish/publish?from=menu_left',
                     runScripts: 'outside-only',
                 });
-                const logo = dom.window.document.querySelector('#site-logo');
-                Object.defineProperty(logo, 'offsetParent', { configurable: true, value: dom.window.document.body });
-                logo.getBoundingClientRect = () => ({ left: 1, top: 1, width: 128, height: 128 });
-                return dom.window.eval(code);
+                try {
+                    const logo = dom.window.document.querySelector('#site-logo');
+                    Object.defineProperty(logo, 'offsetParent', { configurable: true, value: dom.window.document.body });
+                    logo.getBoundingClientRect = () => ({ left: 1, top: 1, width: 128, height: 128 });
+                    return dom.window.eval(code);
+                }
+                finally {
+                    dom.window.close();
+                }
             }
             if (code.includes('const sels =') && code.includes('for (const sel of sels)')) return true;
             return null;
