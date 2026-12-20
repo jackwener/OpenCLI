@@ -1,6 +1,6 @@
 {
   "name": "@jackwener/opencli",
-  "version": "2.0.3",
+  "version": "2.1.0",
   "publishConfig": {
     "access": "public",
     "provenance": true
@@ -33,6 +33,8 @@
   "files": [
     "dist/src/",
     "clis/",
+    "docs/guide/",
+    "docs/zh/guide/",
     "skills/opencli-*/**",
     "cli-manifest.json",
     "scripts/",
@@ -87,7 +89,7 @@
     "js-yaml": "^4.3.2",
     "turndown": "^7.2.2",
     "turndown-plugin-gfm": "^1.0.2",
-    "undici": "7.30.1",
+    "undici": "7.30.4",
     "ws": "^8.23.1"
   },
   "devDependencies": {

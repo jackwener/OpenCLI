@@ -1,14 +1,14 @@
 /**
  * Xiaohongshu note — read full note content from a public note page.
  *
- * Extracts title, author, description text, and engagement metrics
- * (likes, collects, comment count) via DOM extraction.
+ * Reads the current detail panel, engagement counts and ordered media together.
  *
  * Requires a full Xiaohongshu note URL with xsec_token.
  */
 import { cli, Strategy } from '@jackwener/opencli/registry';
 import { AuthRequiredError, CliError, CommandExecutionError, EmptyResultError } from '@jackwener/opencli/errors';
-import { parseNoteId, buildNoteUrl } from './note-helpers.js';
+import { NOTE_MEDIA_JS, mediaUrl } from './note-media.js';
+import { parseNoteId, buildNoteUrl, metricCount } from './note-helpers.js';
 import { readXhsDetailPage } from './risk-control.js';
 /**
  * Host-agnostic IIFE that scrapes note title / author / counts / tags from a
@@ -48,20 +48,31 @@ export const NOTE_EXTRACT_JS = `
         // comment's like/reply buttons in the comment section, and
         // querySelector returns the FIRST match (a comment's count, not the
         // post's). The post's true counts live inside .interact-container.
-        const likeNode = document.querySelector('.interact-container .like-wrapper .count')
+        const panel = scope || document
+        const likeNode = panel.querySelector('.interact-container .like-wrapper .count')
         const likes = clean(likeNode)
         const likesPresent = Boolean(likeNode)
-        const collects = clean(document.querySelector('.interact-container .collect-wrapper .count'))
-        const comments = clean(document.querySelector('.interact-container .chat-wrapper .count'))
+        const collects = clean(panel.querySelector('.interact-container .collect-wrapper .count'))
+        const comments = clean(panel.querySelector('.interact-container .chat-wrapper .count'))
 
         // Try to extract tags/topics
         const tags = []
-        document.querySelectorAll('#detail-desc a.tag, #detail-desc a[href*="search_result"]').forEach(el => {
+        panel.querySelectorAll('#detail-desc a.tag, #detail-desc a[href*="search_result"]').forEach(el => {
           const t = (el.textContent || '').trim()
           if (t) tags.push(t)
         })
 
-        return { pageUrl: location.href, securityBlock, loginWall, notFound, title, desc, author, likes, likesPresent, collects, comments, tags }
+        const media = !scope || securityBlock || loginWall || notFound ? []
+          : ${NOTE_MEDIA_JS}((${parseNoteId})(location.pathname), scope)
+        const hasVideo = !!scope?.querySelector('video') || media.some(item => item.type === 'video')
+        const dateEl = scope?.querySelector(':scope > .date, :scope > time[datetime], .bottom-container .date, .note-content time[datetime]')
+        const date = dateEl?.getAttribute('datetime') || clean(dateEl)
+        const ip = scope?.querySelector('.ip-container, .ip-detail, .bottom-container .location')
+        const label = clean(ip) || [...(scope?.children || [])]
+          .filter(el => el.matches('span, p')).map(clean).find(text => /^IP属地[:：]/.test(text))
+        const locationText = label?.replace(/^IP属地[:：]\\s*/, '')
+        return { pageUrl: location.origin + location.pathname, securityBlock, loginWall, notFound, title, desc, author, likes, likesPresent,
+          collects, comments, tags, media, hasVideo, date, location: locationText }
       })()
     `;
 // A loaded bar renders a zero collect/comment count as its localized label,
@@ -85,15 +96,15 @@ const XHS_NOTE_SITE = {
 };
 function unloadedCounts(d) {
     const recognised = (field) => {
-        const val = String(d[field] || '').trim();
-        return /^\d/.test(val) || ZERO_LABEL_PATTERNS[field].test(val);
+        const val = d[field];
+        return metricCount(val) !== '' || ZERO_LABEL_PATTERNS[field].test(String(val ?? '').trim());
     };
     const missing = ['collects', 'comments'].filter((field) => !recognised(field));
     if (!recognised('likes') && (missing.length || d.likes || !d.likesPresent))
         missing.unshift('likes');
     return missing;
 }
-const countValue = (v) => /^\d/.test(v) ? v : '0';
+const countValue = (v) => metricCount(v) || '0';
 
 export async function runNote(page, kwargs, siteConfig = XHS_NOTE_SITE) {
     const {
@@ -133,6 +144,15 @@ export async function runNote(page, kwargs, siteConfig = XHS_NOTE_SITE) {
     if (data.notFound) {
         throw new EmptyResultError(commandId, `Note ${noteId} not found or unavailable — it may have been deleted or restricted`);
     }
+    const matchesNote = href => {
+        if (!URL.canParse(href)) return false;
+        const current = new URL(href);
+        return current.protocol === 'https:' && !current.username && !current.password && !current.port
+            && allowedHosts.includes(current.hostname) && parseNoteId(current.pathname) === noteId;
+    };
+    if (!matchesNote(data.pageUrl)) {
+        throw new CommandExecutionError('The page did not resolve to the requested note.');
+    }
     const d = data;
     // A note may legitimately have no title, but a real note page always
     // renders an author. If both are missing, the page failed to load.
@@ -154,14 +174,15 @@ export async function runNote(page, kwargs, siteConfig = XHS_NOTE_SITE) {
         if (fresh.notFound) {
             throw new EmptyResultError(commandId, `Note ${noteId} is no longer available`);
         }
-        let currentUrl;
-        try { currentUrl = new URL(fresh.pageUrl); } catch { /* rejected below */ }
-        if (!currentUrl || !allowedHosts.includes(currentUrl.hostname)
-            || parseNoteId(currentUrl.href) !== noteId) {
+        if (!matchesNote(fresh.pageUrl)) {
             throw new CommandExecutionError('The note page changed while interaction counts were loading');
         }
         for (const field of [...COUNT_FIELDS, 'likesPresent'])
             d[field] = fresh[field];
+        if (fresh.media?.length) d.media = fresh.media;
+        if (fresh.hasVideo) d.hasVideo = true;
+        if (fresh.date) d.date = fresh.date;
+        if (fresh.location) d.location = fresh.location;
     }
     const missing = unloadedCounts(d);
     if (missing.length) {
@@ -182,6 +203,14 @@ export async function runNote(page, kwargs, siteConfig = XHS_NOTE_SITE) {
     if (d.tags?.length) {
         rows.push({ field: 'tags', value: d.tags.join(', ') });
     }
+    const media = Array.isArray(d.media) ? d.media : [];
+    const images = media.filter(item => item?.type === 'image').map(item => mediaUrl(item.url)).filter(Boolean);
+    const video = mediaUrl(media.find(item => item?.type === 'video')?.url);
+    if (images.length) rows.push({ field: 'images', value: images });
+    if (d.hasVideo || video) rows.push({ field: 'has_video', value: true });
+    if (video) rows.push({ field: 'video', value: video });
+    if (d.date) rows.push({ field: 'date', value: d.date });
+    if (d.location) rows.push({ field: 'location', value: d.location });
     return rows;
 }
 

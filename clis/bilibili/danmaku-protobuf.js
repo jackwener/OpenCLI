@@ -14,7 +14,7 @@ function readVarint(buf, pos) {
     result |= BigInt(b & 0x7f) << shift;
     if (!(b & 0x80)) return [result, pos];
     shift += 7n;
-    if (shift > 70n) throw new Error('protobuf: varint too long');
+    if (shift >= 70n) throw new Error('protobuf: varint too long');
   }
 }
 
@@ -33,8 +33,8 @@ function* fields(buf) {
     } else if (wire === 2) {
       let len;
       [len, pos] = readVarint(buf, pos);
+      if (len > BigInt(buf.length - pos)) throw new Error('protobuf: truncated length-delimited field');
       const end = pos + Number(len);
-      if (end > buf.length) throw new Error('protobuf: truncated length-delimited field');
       yield [field, wire, buf.subarray(pos, end)];
       pos = end;
     } else if (wire === 1) {

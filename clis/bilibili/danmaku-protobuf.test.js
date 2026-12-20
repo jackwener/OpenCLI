@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { decodeDmSegReply } from './danmaku-protobuf.js';
 
 const varint = (n) => {
-  n = BigInt(n);
+  n = BigInt.asUintN(64, BigInt(n));
   const o = [];
   while (n > 0x7fn) { o.push(Number(n & 0x7fn) | 0x80); n >>= 7n; }
   o.push(Number(n));
@@ -38,4 +38,22 @@ test('decodes UTF-8 text and large int64 IDs and ignores unused fields', () => {
 test('empty buffer gives no elems; truncated buffer throws', () => {
   assert.deepEqual(decodeDmSegReply(new Uint8Array()), []);
   assert.throws(() => decodeDmSegReply(Uint8Array.from([0x0a, 0x05, 0x01])), /truncated/);
+});
+
+test('accepts valid 10-byte signed int64 varints and rejects 11-byte varints', () => {
+  // Valid 10-byte two's-complement int64 (-1) for ctime (field 8)
+  const validNeg = elem([...vint(2, 5000), ...str(7, 'neg'), ...vint(8, -1n)]);
+  const out = decodeDmSegReply(Uint8Array.from(validNeg));
+  assert.equal(out.length, 1);
+  assert.equal(out[0].ctime, -1);
+
+  // 11-byte varint (10 continuation bytes + final byte) must be rejected
+  const elevenByteVarint = Uint8Array.from([0x08, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01]);
+  assert.throws(() => decodeDmSegReply(elevenByteVarint), /varint too long/);
+});
+
+test('rejects length-delimited fields whose varint length exceeds remaining bytes', () => {
+  // Field 1, wire type 2 (0x0a), with a huge 64-bit length (0xffffffffffffffff)
+  const hugeLength = Uint8Array.from([0x0a, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01]);
+  assert.throws(() => decodeDmSegReply(hugeLength), /truncated length-delimited field/);
 });

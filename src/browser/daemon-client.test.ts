@@ -790,7 +790,7 @@ describe('daemon-client', () => {
 
 describe('isUnknownOutcomeError', () => {
   it('is true for each unknown-outcome code', () => {
-    for (const code of ['command_result_unknown', 'command_lost', 'result_evicted']) {
+    for (const code of ['command_result_unknown', 'command_lost', 'result_evicted', 'detached_mid_command', 'cdp_timeout', 'chrome_call_timeout']) {
       expect(isUnknownOutcomeError(new BrowserCommandError('unknown', code))).toBe(true);
     }
   });

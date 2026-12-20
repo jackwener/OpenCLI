@@ -67,6 +67,54 @@ it.each([
 });
 
 describe('reddit listing failures', () => {
+  it.each([
+    ['hot', {}, '/hot.json'],
+    ['hot', { subreddit: 'pics' }, '/r/pics/hot.json'],
+    ['frontpage', {}, '/r/all.json'],
+    ['popular', {}, '/r/popular.json'],
+  ])('reddit/%s rejects an empty ranked feed without switching feeds', async (name, args, path) => {
+    const fetch = vi.fn().mockResolvedValue(response({ kind: 'Listing', data: { children: [] } }));
+    await expect(getRegistry().get(`reddit/${name}`).func(runtimePage(fetch), { ...args, limit: 3 }))
+      .rejects.toMatchObject({ code: 'EMPTY_RESULT', hint: expect.any(String) });
+    expect(fetch).toHaveBeenCalledExactlyOnceWith(path + '?limit=3&raw_json=1', { credentials: 'include' });
+  });
+
+  it('keeps an empty personal listing distinct from an empty ranked feed', async () => {
+    const fetch = vi.fn().mockResolvedValue(response({ data: { children: [] } }));
+    await expect(getRegistry().get('reddit/user-posts').func(runtimePage(fetch), { username: 'alice' }))
+      .resolves.toEqual([]);
+  });
+
+  it.each(['hot', 'frontpage', 'popular'])('reddit/%s validates the single-page limit before reading', async name => {
+    const page = { goto: vi.fn(), evaluate: vi.fn() };
+    const command = getRegistry().get(`reddit/${name}`);
+    for (const limit of [0, -1, 1.5, 101]) {
+      await expect(command.func(page, { limit })).rejects.toMatchObject({ code: 'ARGUMENT' });
+    }
+    expect(page.goto).not.toHaveBeenCalled();
+    expect(page.evaluate).not.toHaveBeenCalled();
+  });
+
+  it.each(['hot', 'frontpage', 'popular'])('reddit/%s rejects mismatched post links', async name => {
+    const data = { ...post, permalink: '/r/pics/comments/different/' };
+    const fetch = vi.fn().mockResolvedValue(response({ data: { children: [{ data }] } }));
+    await expect(getRegistry().get(`reddit/${name}`).func(runtimePage(fetch), {}))
+      .rejects.toBeInstanceOf(CommandExecutionError);
+  });
+
+  it('does not publish invalid JSON or transport diagnostics in ranked feed errors', async () => {
+    for (const fetch of [vi.fn().mockResolvedValue(response('diagnostic-only')), vi.fn().mockRejectedValue(new Error('diagnostic-only'))]) {
+      await expect(getRegistry().get('reddit/popular').func(runtimePage(fetch), {}))
+        .rejects.toMatchObject({ code: 'COMMAND_EXEC', message: expect.not.stringContaining('diagnostic-only') });
+    }
+  });
+
+  it('rejects a malformed listing child before mapping rows', async () => {
+    const fetch = vi.fn().mockResolvedValue(response({ data: { children: [null] } }));
+    await expect(getRegistry().get('reddit/hot').func(runtimePage(fetch), {}))
+      .rejects.toBeInstanceOf(CommandExecutionError);
+  });
+
   const commands = [
     ['hot', {}],
     ['frontpage', {}],

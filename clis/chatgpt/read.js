@@ -31,7 +31,7 @@ export const readCommand = cli({
         await ensureChatGPTLogin(page, 'ChatGPT read requires a logged-in ChatGPT session.');
         const messages = await getVisibleMessages(page);
         if (!messages.length) {
-            throw new EmptyResultError('chatgpt read', 'No visible ChatGPT messages were found in the current conversation.');
+            throw new EmptyResultError('chatgpt read', 'No messages are visible in this chat. Open a conversation or use opencli chatgpt detail <id-or-url>.');
         }
         return messages.map((message) => ({
             Index: message.Index,
