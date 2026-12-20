@@ -20,7 +20,7 @@
  *  13. Incremental diff (mark new elements with *)
  *
  * Additional tools:
- *   - scrollToRefJs(ref) — scroll to a data-opencli-ref element
+ *   - scrollToRefJs(ref) — scroll to a referenced element
  *   - getFormStateJs()  — extract all form fields as structured JSON
  *
  * Compound sidecar:
@@ -31,6 +31,9 @@
  *   agents kept blowing turns on.
  */
 
+import { REF_FINGERPRINT_JS, REF_INDEX_JS } from './ref-identity.js';
+import { resolveTargetJs, scrollResolvedJs } from './target-resolver.js';
+import { RENDERED_TEXT_JS } from './rendered-text.js';
 import { COMPOUND_INFO_JS } from './compound.js';
 
 // ─── Types ───────────────────────────────────────────────────────────
@@ -56,7 +59,7 @@ export interface DomSnapshotOptions {
   maxIframes?: number;
   /** Enable paint-order occlusion detection (default true) */
   paintOrderCheck?: boolean;
-  /** Annotate interactive elements with data-opencli-ref (default true) */
+  /** Annotate interactive elements with data-opencli-ref for legacy consumers (default false) */
   annotateRefs?: boolean;
   /** Report hidden interactive elements outside viewport (default true) */
   reportHidden?: boolean;
@@ -71,22 +74,17 @@ export interface DomSnapshotOptions {
 // ─── Utility JS Generators ───────────────────────────────────────────
 
 /**
- * Generate JS to scroll to an element identified by data-opencli-ref.
+ * Generate JS to scroll to an element by reference.
  * Completes the snapshot→action loop: snapshot identifies `[3]<button>`,
  * caller can then `scrollToRef('3')` to bring it into view.
  */
 export function scrollToRefJs(ref: string): string {
-  const safeRef = JSON.stringify(ref);
-  return `
-    (() => {
-      const ref = ${safeRef};
-      const el = document.querySelector('[data-opencli-ref="' + ref + '"]')
-        || document.querySelector('[data-ref="' + ref + '"]');
-      if (!el) throw new Error('Element not found: ref=' + ref);
-      el.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' });
-      return { scrolled: true, tag: el.tagName.toLowerCase(), text: (el.textContent || '').trim().slice(0, 80) };
-    })()
-  `.trim();
+  const target = /^\d+$/.test(ref) ? ref : `[data-opencli-ref=${JSON.stringify(ref)}], [data-ref=${JSON.stringify(ref)}]`;
+  return `(() => {
+    const result = ${resolveTargetJs(target)};
+    if (!result.ok) throw new Error('Element not found: ' + result.message);
+    return (${scrollResolvedJs()});
+  })()`;
 }
 
 /**
@@ -96,6 +94,10 @@ export function scrollToRefJs(ref: string): string {
 export function getFormStateJs(): string {
   return `
     (() => {
+      ${RENDERED_TEXT_JS}
+      ${REF_INDEX_JS}
+      const identity = window.__opencli_ref_identity || {};
+      const refs = liveRefs(identity);
       const result = { forms: [], orphanFields: [] };
 
       // Collect all forms
@@ -125,9 +127,10 @@ export function getFormStateJs(): string {
       function extractField(el) {
         const tag = el.tagName.toLowerCase();
         const type = (el.getAttribute('type') || (tag === 'textarea' ? 'textarea' : tag === 'select' ? 'select' : 'text')).toLowerCase();
-        if (type === 'hidden' || type === 'submit' || type === 'button' || type === 'reset') return null;
+        if (type === 'hidden' || type === 'submit' || type === 'button' || type === 'reset' || !isRendered(el)) return null;
         const name = el.name || el.id || null;
-        const ref = el.getAttribute('data-opencli-ref') || null;
+        const legacy = el.getAttribute('data-opencli-ref');
+        const ref = refs.get(el) ?? (legacy && !identity[legacy]?.element ? legacy : null);
         const label = findLabel(el);
         let value;
         if (tag === 'select') {
@@ -138,7 +141,7 @@ export function getFormStateJs(): string {
         } else if (type === 'password') {
           value = el.value ? '••••' : '';
         } else if (el.isContentEditable) {
-          value = (el.textContent || '').trim().slice(0, 200);
+          value = renderedText(el).slice(0, 200);
         } else {
           value = (el.value || '').slice(0, 200);
         }
@@ -148,15 +151,8 @@ export function getFormStateJs(): string {
       function findLabel(el) {
         // 1. aria-label
         if (el.getAttribute('aria-label')) return el.getAttribute('aria-label');
-        // 2. associated <label>
-        if (el.id) {
-          const label = document.querySelector('label[for="' + el.id + '"]');
-          if (label) return label.textContent.trim().slice(0, 80);
-        }
-        // 3. parent label
-        const parentLabel = el.closest('label');
-        if (parentLabel) return parentLabel.textContent.trim().slice(0, 80);
-        // 4. placeholder
+        const label = el.labels?.[0] || el.closest('label');
+        if (label) return renderedText(label).slice(0, 80);
         return el.placeholder || null;
       }
 
@@ -195,7 +191,7 @@ export function generateSnapshotJs(opts: DomSnapshotOptions = {}): string {
   const includeIframes = opts.includeIframes ?? true;
   const maxIframes = opts.maxIframes ?? 5;
   const paintOrderCheck = opts.paintOrderCheck ?? true;
-  const annotateRefs = opts.annotateRefs ?? true;
+  const annotateRefs = opts.annotateRefs ?? false;
   const reportHidden = opts.reportHidden ?? true;
   const filterAds = opts.filterAds ?? true;
   const markdownTables = opts.markdownTables ?? true;
@@ -206,6 +202,7 @@ export function generateSnapshotJs(opts: DomSnapshotOptions = {}): string {
   'use strict';
 
   ${COMPOUND_INFO_JS}
+  ${RENDERED_TEXT_JS}
 
   // ── Config ─────────────────────────────────────────────────────────
   const VIEWPORT_EXPAND = ${viewportExpand};
@@ -402,6 +399,7 @@ export function generateSnapshotJs(opts: DomSnapshotOptions = {}): string {
 
   function isInteractive(el) {
     const tag = el.tagName.toLowerCase();
+    if (el.matches(':disabled, [aria-disabled="true"]')) return false;
     if (INTERACTIVE_TAGS.has(tag)) {
       // Skip labels that proxy via "for" to avoid double-activating external inputs
       if (tag === 'label') {
@@ -409,7 +407,6 @@ export function generateSnapshotJs(opts: DomSnapshotOptions = {}): string {
         // Detect labels that wrap form controls up to two levels deep (label > span > input)
         if (hasFormControlDescendant(el, 2)) return true;
       }
-      if (el.disabled && (tag === 'button' || tag === 'input')) return false;
       return true;
     }
     // Span wrappers for UI components - check if they contain form controls
@@ -562,7 +559,7 @@ export function generateSnapshotJs(opts: DomSnapshotOptions = {}): string {
       if (!val) continue;
       if (val.length > 120) val = val.slice(0, 100) + '…';
       if (attr.name === 'type' && val.toLowerCase() === el.tagName.toLowerCase()) continue;
-      if (attr.name === 'value' && el.getAttribute('type') === 'password') { parts.push('value=••••'); continue; }
+      if (attr.name === 'value' && el.type === 'password') { parts.push('value=••••'); continue; }
       if (attr.name === 'href') {
         if (val.startsWith('javascript:')) continue;
         try {
@@ -604,26 +601,21 @@ export function generateSnapshotJs(opts: DomSnapshotOptions = {}): string {
   function serializeTable(table, depth) {
     if (!MARKDOWN_TABLES) return false;
     try {
+      // Markdown is a lossy projection. Keep widgets in the normal walk so
+      // names, visibility, refs and compound metadata cannot drift apart.
       const rows = table.querySelectorAll('tr');
-      if (rows.length === 0 || rows.length > 50) return false; // skip huge tables
+      if (rows.length === 0 || rows.length > 50 || table.querySelector('table') || isInteractive(table)) return false;
+      for (const node of table.querySelectorAll('*')) {
+        if (isInteractive(node) || node.shadowRoot) return false;
+      }
       const grid = [];
       let maxCols = 0;
       for (const row of rows) {
+        if (!isRendered(row)) continue;
         const cells = [];
         for (const cell of row.querySelectorAll('th, td')) {
-          let text = capText(cell.textContent || '');
-          // Include interactive elements in cells
-          const links = cell.querySelectorAll('a[href]');
-          if (links.length === 1 && text) {
-            const href = links[0].getAttribute('href');
-            if (href && !href.startsWith('javascript:')) {
-              try {
-                const u = new URL(href, location.origin);
-                text = '[' + text + '](' + (u.origin === location.origin ? u.pathname + u.search : href) + ')';
-              } catch { text = '[' + text + '](' + href + ')'; }
-            }
-          }
-          cells.push(text || '');
+          const text = capText(renderedText(cell));
+          cells.push(text.replaceAll('|', '\\\\|'));
         }
         if (cells.length > 0) {
           grid.push(cells);
@@ -659,17 +651,32 @@ export function generateSnapshotJs(opts: DomSnapshotOptions = {}): string {
   const lines = [];
   const hiddenInteractives = [];
   const currentHashes = [];
+  ${REF_FINGERPRINT_JS}
   const refIdentity = {};
+  function annotate(el) {
+    interactiveIndex++;
+    const ref = String(interactiveIndex);
+    if (ANNOTATE_REFS) el.setAttribute('data-opencli-ref', ref);
+    refIdentity[ref] = bindRef(el);
+  }
   const compoundInfos = {};
   let iframeCount = 0;
   let crossOriginIndex = 0;
+
+  function clearPreviousRefs(root) {
+    if (!ANNOTATE_REFS) return;
+    for (const el of root.querySelectorAll('[data-opencli-ref]')) el.removeAttribute('data-opencli-ref');
+  }
 
   function walk(el, depth, parentPropagatingRect) {
     if (depth > MAX_DEPTH) return false;
     if (el.nodeType !== 1) return false;
 
     const tag = el.tagName.toLowerCase();
-    if (SKIP_TAGS.has(tag)) return false;
+    if (SKIP_TAGS.has(tag) || (tag === 'input' && el.type === 'hidden')) return false;
+    // A display:none subtree has zero area. Check its root before special
+    // serialization as well as before the generic walk.
+    if (!(tag === 'input' && el.type === 'file') && (el.hidden || !isVisibleByCSS(el))) return false;
     if (isAdElement(el)) return false;
 
     // SVG: emit tag, collapse children
@@ -678,8 +685,7 @@ export function generateSnapshotJs(opts: DomSnapshotOptions = {}): string {
       const interactive = isInteractive(el);
       let prefix = '';
       if (interactive) {
-        interactiveIndex++;
-        if (ANNOTATE_REFS) el.setAttribute('data-opencli-ref', '' + interactiveIndex);
+        annotate(el);
         prefix = '[' + interactiveIndex + ']';
       }
       lines.push('  '.repeat(depth) + prefix + '<svg' + (attrs ? ' ' + attrs : '') + ' />');
@@ -708,9 +714,6 @@ export function generateSnapshotJs(opts: DomSnapshotOptions = {}): string {
     let rect;
     try { rect = el.getBoundingClientRect(); } catch { return false; }
     const hasArea = rect.width > 0 && rect.height > 0;
-    if (hasArea && !isVisibleByCSS(el)) {
-      if (!(tag === 'input' && el.type === 'file')) return false;
-    }
 
     // \`interactive\` gets demoted below if bbox containment folds this node
     // into a propagating ancestor — using \`let\` so the dedup pass can mutate it.
@@ -772,6 +775,7 @@ export function generateSnapshotJs(opts: DomSnapshotOptions = {}): string {
 
     // Shadow DOM
     if (INCLUDE_SHADOW_DOM && el.shadowRoot) {
+      clearPreviousRefs(el.shadowRoot);
       const shadowOrigLen = lines.length;
       for (const child of el.shadowRoot.children) {
         const r = walk(child, depth + 1, propagateRect);
@@ -811,18 +815,8 @@ export function generateSnapshotJs(opts: DomSnapshotOptions = {}): string {
 
     // Interactive index + data-ref + fingerprint
     if (interactive) {
-      interactiveIndex++;
-      if (ANNOTATE_REFS) el.setAttribute('data-opencli-ref', '' + interactiveIndex);
+      annotate(el);
       line += isScrollable ? '|scroll[' + interactiveIndex + ']|' : '[' + interactiveIndex + ']';
-      // Store fingerprint for stale-ref detection
-      refIdentity['' + interactiveIndex] = {
-        tag: tag,
-        role: el.getAttribute('role') || '',
-        text: (el.textContent || '').trim().slice(0, 30),
-        ariaLabel: el.getAttribute('aria-label') || '',
-        id: el.id || '',
-        testId: el.getAttribute('data-testid') || el.getAttribute('data-test') || '',
-      };
       // Compound contract for date/select/file — captured per-ref so the
       // sidecar maps one-to-one with the [N] tokens in the tree.
       const compound = compoundInfoOf(el);
@@ -869,6 +863,7 @@ export function generateSnapshotJs(opts: DomSnapshotOptions = {}): string {
       const attrs = serializeAttrs(el);
       lines.push(indent + '|iframe|<iframe' + (attrs ? ' ' + attrs : '') + ' />');
       let has = false;
+      clearPreviousRefs(doc);
       for (const child of doc.body.children) {
         if (walk(child, depth + 1, null)) has = true;
       }
@@ -894,6 +889,7 @@ export function generateSnapshotJs(opts: DomSnapshotOptions = {}): string {
   lines.push('---');
 
   const root = document.body || document.documentElement;
+  clearPreviousRefs(document);
   if (root) walk(root, 0, null);
 
   // Hidden interactive elements hint
@@ -928,7 +924,7 @@ export function generateSnapshotJs(opts: DomSnapshotOptions = {}): string {
   // Store hashes on window for next diff snapshot
   try { window.__opencli_prev_hashes = JSON.stringify(currentHashes); } catch {}
   // Store ref identity map for stale-ref detection by target resolver
-  try { window.__opencli_ref_identity = refIdentity; } catch {}
+  window.__opencli_ref_identity = refIdentity;
 
   return lines.join('\\n');
 })()

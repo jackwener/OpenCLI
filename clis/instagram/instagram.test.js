@@ -2,7 +2,6 @@ import { describe, expect, it, vi } from 'vitest';
 import './follow.js';
 import './followers.js';
 import './following.js';
-import './profile.js';
 import './save.js';
 import './unfollow.js';
 import { getRegistry } from '@jackwener/opencli/registry';
@@ -13,6 +12,15 @@ import { getRegistry } from '@jackwener/opencli/registry';
  */
 async function runCommandEvaluate(commandName, fetchFn, replacements) {
     const cmd = getRegistry().get('instagram/' + commandName);
+    if (cmd.func) {
+        const args = Object.fromEntries(Object.entries(replacements).map(([key, value]) => [key.match(/args\.(\w+)/)[1], JSON.parse(value)]));
+        const page = { goto: vi.fn(), evaluate: async script => new Function('fetch', `return (${script})`)(async (...args) => {
+            const response = await fetchFn(...args);
+            return { ...response, text: response.text ?? (async () => JSON.stringify(await response.json())) };
+        }) };
+        return cmd.func(page, args);
+    }
+
     let js = cmd.pipeline.find((s) => s.evaluate).evaluate;
     for (const [placeholder, value] of Object.entries(replacements)) {
         js = js.split(placeholder).join(value);
@@ -502,67 +510,6 @@ describe('instagram business-account endpoint fallback', () => {
         await expect(runCommandEvaluate('unfollow', fetchFn, {
             '${{ args.username | json }}': JSON.stringify('bizaccount'),
         })).rejects.toThrow('Instagram unfollow returned no success evidence');
-    });
-
-    it('profile falls back to users info and maps the mobile field names', async () => {
-        const fetchFn = vi.fn()
-            .mockResolvedValueOnce(gatedResponse)
-            .mockResolvedValueOnce(feedResponse)
-            .mockResolvedValueOnce({
-                ok: true,
-                json: () => Promise.resolve({
-                    user: {
-                        username: 'bizaccount',
-                        full_name: 'Biz Account',
-                        biography: 'line one\nline two',
-                        follower_count: 136386446,
-                        following_count: 510,
-                        media_count: 1493,
-                        is_verified: true,
-                    },
-                }),
-            });
-
-        const result = await runCommandEvaluate('profile', fetchFn, {
-            '${{ args.username | json }}': JSON.stringify('bizaccount'),
-        });
-
-        expect(result).toEqual([{
-            username: 'bizaccount',
-            name: 'Biz Account',
-            bio: 'line one line two',
-            followers: 136386446,
-            following: 510,
-            posts: 1493,
-            verified: 'Yes',
-        }]);
-        expect(fetchFn.mock.calls[2][0]).toContain('/api/v1/users/4213518589/info/');
-    });
-
-    it('profile keeps the single-request path for ungated accounts', async () => {
-        const fetchFn = vi.fn().mockResolvedValueOnce({
-            ok: true,
-            json: () => Promise.resolve({
-                data: {
-                    user: {
-                        username: 'personal',
-                        full_name: 'Personal User',
-                        biography: '',
-                        edge_followed_by: { count: 10 },
-                        edge_follow: { count: 20 },
-                        edge_owner_to_timeline_media: { count: 30 },
-                        is_verified: false,
-                    },
-                },
-            }),
-        });
-
-        const result = await runCommandEvaluate('profile', fetchFn, {
-            '${{ args.username | json }}': JSON.stringify('personal'),
-        });
-
-        expect(result[0]).toMatchObject({ username: 'personal', followers: 10, following: 20, posts: 30 });
-        expect(fetchFn).toHaveBeenCalledTimes(1);
     });
 
     it('following paginates after resolving the id through the fallback', async () => {
