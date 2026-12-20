@@ -3,7 +3,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { EXIT_CODES } from '../errors.js';
+import { CliError, EXIT_CODES } from '../errors.js';
 import { filterDirectoryEntries, isDirectoryEntrySync, isDirectoryOrDanglingLinkEntry, isFileEntrySync } from '../fs-dirent.js';
 import { installCommanderNamespaceStructuredHelp } from '../help.js';
 import { findPackageRoot, getBuiltEntryCandidates } from '../package-paths.js';
@@ -302,7 +302,13 @@ cli({
     .action(async target => {
       const { validateClisWithTarget } = await import('../validate.js');
       const report = validateClisWithTarget(target);
-      if (!report.ok) { emitFailure({ code: 'validation_failed', message: `${report.errors} definition errors`, details: report }); return; }
+      if (!report.ok) {
+        const failure = report.commands === 0
+          ? new CliError('validation_failed', report.results[0].errors[0], 'Run opencli list to check the site and command names.',
+            target === undefined ? EXIT_CODES.CONFIG_ERROR : EXIT_CODES.USAGE_ERROR)
+          : new CliError('validation_failed', `${report.errors} definition errors`, 'Inspect the errors in the validation report.');
+        return emitFailure(Object.assign(failure, { details: report }));
+      }
       emitResult(report);
     });
 

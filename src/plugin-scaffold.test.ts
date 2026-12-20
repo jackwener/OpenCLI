@@ -29,8 +29,8 @@ describe('createPluginScaffold', () => {
     expect(result.dir).toBe(dir);
     expect(result.files).toContain('opencli-plugin.json');
     expect(result.files).toContain('package.json');
-    expect(result.files).toContain('hello.ts');
-    expect(result.files).toContain('greet.ts');
+    expect(result.files).toContain('hello.js');
+    expect(result.files).toContain('greet.js');
     expect(result.files).toContain('README.md');
 
     // All files exist
@@ -59,20 +59,7 @@ describe('createPluginScaffold', () => {
     const pkg = JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf-8'));
     expect(pkg.type).toBe('module');
     expect(pkg.peerDependencies?.['@jackwener/opencli']).toBeDefined();
-  });
-
-  it('generates a TS sample that matches the current plugin API', () => {
-    const dir = path.join(os.tmpdir(), `opencli-scaffold-${Date.now()}`);
-    createdDirs.push(dir);
-
-    createPluginScaffold('test-ts', { dir });
-    const tsSample = fs.readFileSync(path.join(dir, 'greet.ts'), 'utf-8');
-
-    expect(tsSample).toContain(`import { cli, Strategy } from '@jackwener/opencli/registry';`);
-    expect(tsSample).toContain(`strategy: Strategy.PUBLIC`);
-    expect(tsSample).toContain(`help: 'Name to greet'`);
-    expect(tsSample).toContain(`func: async (kwargs)`);
-    expect(tsSample).not.toContain('async run(');
+    expect(pkg.peerDependenciesMeta?.['@jackwener/opencli']?.optional).toBe(true);
   });
 
   it('registers every generated sample command with access metadata', async () => {
@@ -85,17 +72,20 @@ describe('createPluginScaffold', () => {
     const registry = getRegistry();
 
     for (const commandName of ['hello', 'greet']) {
-      const sourcePath = path.join(dir, `${commandName}.ts`);
       const modulePath = path.join(dir, `${commandName}.js`);
       const source = fs
-        .readFileSync(sourcePath, 'utf-8')
+        .readFileSync(modulePath, 'utf-8')
         .replace("'@jackwener/opencli/registry'", `'${registryImport}'`);
       fs.writeFileSync(modulePath, source);
 
       const key = `${pluginName}/${commandName}`;
       try {
         await expect(import(`${pathToFileURL(modulePath).href}?${commandName}-${Date.now()}`)).resolves.toBeDefined();
-        expect(registry.get(key)?.access).toBe('read');
+        const command = registry.get(key);
+        expect(command?.access).toBe('read');
+        if (commandName === 'greet') {
+          expect(command?.args[0]).toMatchObject({ name: 'name', positional: true, required: true });
+        }
       } finally {
         registry.delete(key);
       }
@@ -109,7 +99,8 @@ describe('createPluginScaffold', () => {
     createPluginScaffold('test-readme', { dir });
     const readme = fs.readFileSync(path.join(dir, 'README.md'), 'utf-8');
 
-    expect(readme).toContain(`opencli plugin install file://${dir}`);
+    expect(readme).toContain('opencli plugin install "$PWD"');
+    expect(readme).toContain('opencli test-readme greet World');
   });
 
   it('rejects invalid names', () => {

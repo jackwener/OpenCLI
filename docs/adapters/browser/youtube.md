@@ -33,6 +33,8 @@ opencli youtube subscriptions --limit 30
 
 # Search and video info
 opencli youtube search "rust programming" --limit 5
+# Narrow query: keep whatever was found if pagination runs out before --limit
+opencli youtube search "rust programming" --limit 15 --upload month --partial
 opencli youtube video "https://www.youtube.com/watch?v=xxx"
 opencli youtube transcript "https://www.youtube.com/watch?v=xxx"
 
@@ -67,6 +69,7 @@ opencli youtube comment "https://www.youtube.com/watch?v=xxx" "Great video!" --e
 ## Notes
 
 - `feed` and `search` emit `channel_avatar` (largest thumbnail the list page carries) and `video_id`; both are empty for result types that have no channel avatar or video, such as playlist lockups
+- `search` reads the initial page and up to 10 continuations. If a cursor repeats or another request would exceed the cap, `--partial` keeps the rows found so far. A natural end of results succeeds in either mode. Empty searches, unreadable continuations, inconsistent links and request failures still raise errors. A video with no reported duration has `duration: null` unless YouTube marks it live.
 - `video` falls back to the channel's own browse response for `channelAvatar` / `subscribers` when the watch page ships no `videoOwnerRenderer` — one extra InnerTube call, only on the pages that need it
 
 `channel` accepts a channel ID (`UC…`) or a handle with or without `@` (for example, `opencli youtube channel halfbraindev`). Handles are resolved before channel data is requested; unresolved handles return an error.

@@ -9,7 +9,7 @@ function runExtract(html) {
         url: 'https://www.xiaohongshu.com/explore/69c131c9000000002800be4c?xsec_token=abc',
         runScripts: 'outside-only',
     });
-    return dom.window.eval(NOTE_EXTRACT_JS);
+    try { return dom.window.eval(NOTE_EXTRACT_JS); } finally { dom.window.close(); }
 }
 
 const RECOMMEND_FEED = `
@@ -34,9 +34,10 @@ function notePage({ title = '', desc = '正文在这里', author = '芭比 Q' } 
     </body></html>`;
 }
 function createPageMock(evaluateResult) {
+    const goto = vi.fn().mockResolvedValue(undefined);
     return {
-        goto: vi.fn().mockResolvedValue(undefined),
-        evaluate: vi.fn().mockResolvedValue(evaluateResult),
+        goto,
+        evaluate: vi.fn(async () => evaluateResult && ({ pageUrl: goto.mock.lastCall?.[0], ...evaluateResult })),
         snapshot: vi.fn().mockResolvedValue(undefined),
         click: vi.fn().mockResolvedValue(undefined),
         typeText: vi.fn().mockResolvedValue(undefined),
@@ -78,6 +79,15 @@ describe('parseNoteId', () => {
     });
 });
 describe('buildNoteUrl', () => {
+    it.each([
+        'https://user@www.xiaohongshu.com/explore/abc123',
+        'https://www.xiaohongshu.com:8443/explore/abc123',
+        'https://www.xiaohongshu.com/explore/abc123/extra',
+        'http://www.xiaohongshu.com/explore/abc123',
+        'https://www.xiaohongshu.com/explore/abc123?xsec_token=one&',
+    ])('rejects an ambiguous or untrusted signed note target %s', base => {
+        expect(() => buildNoteUrl(base + (base.endsWith('&') ? '' : '?') + 'xsec_token=fixture')).toThrow(/signed URL/);
+    });
     it('returns full URL as-is when given https URL', () => {
         const url = 'https://www.xiaohongshu.com/search_result/abc123?xsec_token=tok';
         expect(buildNoteUrl(url)).toBe(url);
@@ -94,6 +104,70 @@ describe('buildNoteUrl', () => {
 });
 describe('xiaohongshu note', () => {
     const command = getRegistry().get('xiaohongshu/note');
+
+    it('reads counts and tags only from the current note, without returning signed query parameters', () => {
+        const html = notePage({ title: 'Current' }).replace('<body>', `<body>
+          <div class="interact-container"><span class="like-wrapper"><span class="count">999</span></span></div>
+          <div id="detail-desc"><a class="tag">another note</a></div>`);
+        const data = runExtract(html);
+        expect(data.likes).toBe('10');
+        expect(data.tags).toEqual([]);
+        expect(data.pageUrl).toBe('https://www.xiaohongshu.com/explore/69c131c9000000002800be4c');
+    });
+
+    it('rejects partial count strings instead of publishing unrelated text', async () => {
+        const url = 'https://www.xiaohongshu.com/explore/69c131c9000000002800be4c?xsec_token=fixture';
+        const page = createPageMock({ pageUrl: url, title: 'Note', likes: '10 days', collects: '2', comments: '1' });
+        await expect(command.func(page, { 'note-id': url })).rejects.toMatchObject({ code: 'COUNTS_NOT_LOADED' });
+    });
+
+    it('reads the selected carousel and detail metadata in one page evaluation', async () => {
+        const id = '69c131c9000000002800be4c';
+        const url = `https://www.xiaohongshu.com/explore/${id}?xsec_token=fixture`;
+        const cdn = 'https://sns-webpic.xhscdn.com/';
+        const html = notePage({ title: 'Post' }).replace('<div class="interact-container">', `
+          <video poster="${cdn}poster.jpg"><source src="${cdn}video.mp4"></video>
+          <time datetime="2026-12-01">Yesterday</time><span>IP属地：广东</span>
+          <div class="interact-container">`).replace('</body>', `
+          <div class="swiper-slide"><img src="${cdn}recommendation.jpg"></div></body>`);
+        const dom = new JSDOM(html, { url, runScripts: 'outside-only' });
+        const images = [cdn + 'first', cdn + 'second'];
+        const imageList = images.map(urlDefault => ({ urlDefault }));
+        dom.window.__INITIAL_STATE__ = { note: { noteDetailMap: { [id]: { note: { imageList } } } } };
+        const page = createPageMock(undefined);
+        page.evaluate.mockImplementation(script => dom.window.eval(script));
+        try {
+            const rows = await command.func(page, { 'note-id': url });
+            expect(rows.slice(6)).toEqual([
+                { field: 'images', value: images },
+                { field: 'has_video', value: true },
+                { field: 'video', value: cdn + 'video.mp4' },
+                { field: 'date', value: '2026-12-01' },
+                { field: 'location', value: '广东' },
+            ]);
+            expect(page.goto).toHaveBeenCalledExactlyOnceWith(url);
+            expect(page.evaluate).toHaveBeenCalledTimes(1);
+        } finally { dom.window.close(); }
+    });
+
+    it('keeps a poster-only video flag separate from a playable URL and ignores feed metadata', () => {
+        const html = notePage({ desc: 'IP属地：正文内容' }).replace('<div id="noteContainer">',
+            '<div id="noteContainer"><video poster="https://sns-webpic.xhscdn.com/poster"></video>')
+            .replace('</body>', '<div class="swiper-slide"><img src="https://sns-webpic.xhscdn.com/feed"></div><time datetime="2026-01-01"></time></body>');
+        const data = runExtract(html);
+        expect(data.hasVideo).toBe(true);
+        expect(data.media).toEqual([]);
+        expect(data.date).toBeFalsy();
+        expect(data.location).toBeFalsy();
+    });
+
+    it('rejects a different note before returning its metadata', async () => {
+        const page = createPageMock({ title: 'Other', author: 'Author', likes: '1', comments: '1', collects: '1',
+            pageUrl: 'https://www.xiaohongshu.com/explore/def456' });
+        await expect(command.func(page, {
+            'note-id': 'https://www.xiaohongshu.com/explore/abc123?xsec_token=fixture',
+        })).rejects.toMatchObject({ code: 'COMMAND_EXEC' });
+    });
 
     it('returns note content as field/value rows for signed full URLs', async () => {
         const page = createPageMock({
