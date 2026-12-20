@@ -1,3 +1,9 @@
+import { evaluateOnce, tryNativeInput } from '@jackwener/opencli/browser/utils';
+import { matchesPromptExpression } from '../_shared/composer.js';
+import {
+    clickThinkingToggleInMenuScript, dismissModelMenuScript, getCurrentGeminiModelScript,
+    openModelPickerScript, selectModelInMenuScript, selectThinkingInMenuScript,
+} from './model-picker.js';
 import { CommandExecutionError, TimeoutError } from '@jackwener/opencli/errors';
 export const GEMINI_DOMAIN = 'gemini.google.com';
 export const GEMINI_APP_URL = 'https://gemini.google.com/app';
@@ -50,7 +56,7 @@ function unwrapGeminiEvaluateResult(value, context) {
     }
     return value;
 }
-function requireGeminiArrayResult(value, context) {
+export function requireGeminiArrayResult(value, context) {
     const unwrapped = unwrapGeminiEvaluateResult(value, context);
     if (!Array.isArray(unwrapped)) {
         throw new CommandExecutionError(`${context} returned a malformed result`);
@@ -69,7 +75,7 @@ function buildGeminiComposerLocatorScript() {
     const markerAttrJson = JSON.stringify(GEMINI_COMPOSER_MARKER_ATTR);
     return `
       const isVisible = (el) => {
-        if (!(el instanceof HTMLElement)) return false;
+        if (!(el instanceof HTMLElement) || el.closest('[hidden], [inert], [aria-hidden="true"]')) return false;
         const style = window.getComputedStyle(el);
         if (style.display === 'none' || style.visibility === 'hidden') return false;
         const rect = el.getBoundingClientRect();
@@ -91,10 +97,10 @@ function buildGeminiComposerLocatorScript() {
       };
 
       const findComposer = () => {
-        const marked = document.querySelector('[' + markerAttr + '="1"]');
-        if (marked instanceof HTMLElement && isVisible(marked)) return marked;
-
         const selectors = ${selectorsJson};
+        const marked = document.querySelector('[' + markerAttr + '="1"]');
+        if (marked instanceof HTMLElement && isVisible(marked) && selectors.some(selector => marked.matches(selector))) return marked;
+
         for (const selector of selectors) {
           const node = Array.from(document.querySelectorAll(selector)).find((candidate) => candidate instanceof HTMLElement && isVisible(candidate));
           if (node instanceof HTMLElement) return markComposer(node);
@@ -553,6 +559,7 @@ function prepareComposerScript(native = false) {
     return `
     (() => {
       ${buildGeminiComposerLocatorScript()}
+      if (location.origin !== 'https://gemini.google.com') throw new Error('Not on Gemini');
       const composer = findComposer();
 
       if (!(composer instanceof HTMLElement)) {
@@ -592,7 +599,7 @@ function composerHasTextScript() {
       const composer = findComposer();
 
       return {
-        hasText: !!(composer && ((composer.textContent || '').trim() || (composer.innerText || '').trim())),
+        hasText: composer && !!((composer.textContent || '').trim() || (composer.innerText || '').trim()),
       };
     })()
   `;
@@ -601,6 +608,7 @@ function insertComposerTextFallbackScript(text) {
     return `
     ((inputText) => {
       ${buildGeminiComposerLocatorScript()}
+      if (location.origin !== 'https://gemini.google.com') throw new Error('Not on Gemini');
       const composer = findComposer();
 
       if (!(composer instanceof HTMLElement)) {
@@ -640,85 +648,41 @@ function insertComposerTextFallbackScript(text) {
     })(${JSON.stringify(text)})
   `;
 }
-function submitComposerScript() {
+function submitComposerScript(text) {
     return `
     (() => {
       ${buildGeminiComposerLocatorScript()}
+      if (location.origin !== 'https://gemini.google.com') throw new Error('Not on Gemini');
       const composer = findComposer();
 
-      if (!(composer instanceof HTMLElement)) {
-        throw new Error('Could not find Gemini composer');
-      }
+      if (!${matchesPromptExpression(text)}) return 'changed';
 
-      const composerRect = composer.getBoundingClientRect();
-      const rootCandidates = [
-        composer.closest('form'),
-        composer.closest('[role="form"]'),
-        composer.closest('.input-area-container'),
-        composer.closest('.textbox-container'),
-        composer.closest('.input-wrapper'),
-        composer.parentElement,
-        composer.parentElement?.parentElement,
-      ].filter(Boolean);
-
-      const seen = new Set();
-      const buttons = [];
-      for (const root of rootCandidates) {
-        root.querySelectorAll('button, [role="button"]').forEach((node) => {
-          if (!(node instanceof HTMLElement)) return;
-          if (seen.has(node)) return;
-          seen.add(node);
-          buttons.push(node);
-        });
-      }
-
-      const excludedPattern = /main menu|主菜单|microphone|麦克风|upload|上传|mode|模式|tools|工具|settings|临时对话|new chat|新对话|dictar|dictate|micrófono|subidas|herramientas|modo|ajustes|conversación temporal|temporary chat|nueva conversación/i;
-      const submitPattern = /send|发送|傳送|submit|提交|enviar/i;
-      let bestButton = null;
-      let bestScore = -1;
-
-      for (const button of buttons) {
-        if (!isVisible(button)) continue;
-        if (button instanceof HTMLButtonElement && button.disabled) continue;
-        if (button.getAttribute('aria-disabled') === 'true') continue;
-
-        const label = ((button.getAttribute('aria-label') || '') + ' ' + ((button.textContent || '').trim())).trim();
-        if (excludedPattern.test(label)) continue;
-
-        const rect = button.getBoundingClientRect();
-        const verticalDistance = Math.abs((rect.top + rect.bottom) / 2 - (composerRect.top + composerRect.bottom) / 2);
-        if (verticalDistance > 160) continue;
-
-        let score = 0;
-        if (submitPattern.test(label)) score += 10;
-        if (rect.left >= composerRect.right - 160) score += 3;
-        if (rect.left >= composerRect.left) score += 1;
-        if (rect.width <= 96 && rect.height <= 96) score += 1;
-
-        if (score > bestScore) {
-          bestScore = score;
-          bestButton = button;
-        }
-      }
-
-      if (bestButton instanceof HTMLElement && bestScore >= 3) {
-        bestButton.click();
+      const root = composer.closest('form, [role="form"], .input-area-container, .textbox-container, .input-wrapper')
+        || composer.parentElement?.parentElement || composer.parentElement;
+      const submitPattern = /^(?:send(?: (?:message|prompt))?|submit|发送(?:消息)?|傳送(?:訊息)?|提交|enviar(?: mensaje)?)(?:\\s*\\(enter\\))?$/i;
+      const matches = Array.from(root.querySelectorAll('button, [role="button"]')).filter(button => {
+        if (!isVisible(button)) return false;
+        const label = button.getAttribute('aria-label') || button.getAttribute('title') || button.textContent || '';
+        return submitPattern.test(label.trim()) || button.matches('button.send-button, [data-test-id="send-button"]');
+      });
+      if (matches.length === 1 && !matches[0].matches(':disabled, [aria-disabled="true"]')) {
+        matches[0].click();
         return 'button';
       }
-
-      return 'enter';
+      if (matches.length) return 'unavailable';
+      composer.focus();
+      return document.activeElement === composer ? 'enter' : 'unavailable';
     })()
   `;
 }
-function dispatchComposerEnterScript() {
+function dispatchComposerEnterScript(text) {
     return `
     (() => {
       ${buildGeminiComposerLocatorScript()}
+      if (location.origin !== 'https://gemini.google.com') throw new Error('Not on Gemini');
       const composer = findComposer();
 
-      if (!(composer instanceof HTMLElement)) {
-        throw new Error('Could not find Gemini composer');
-      }
+      if (!${matchesPromptExpression(text)}) return 'changed';
 
       composer.focus();
       composer.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
@@ -760,16 +724,7 @@ function clickNewChatScript() {
     })()
   `;
 }
-function openGeminiToolsMenuScript() {
-    return `
-    (() => {
-      const labels = ['tools', 'tool', 'mode', '研究', 'deep research', 'deep-research', '工具'];
-      const normalize = (value) => (value || '').replace(/\\s+/g, ' ').trim().toLowerCase();
-      const matchesLabel = (value) => {
-        const text = normalize(value);
-        return labels.some((label) => text.includes(label));
-      };
-
+const GEMINI_MENU_CONTROLS = `
       const isDisabled = (el) => {
         if (!(el instanceof HTMLElement)) return true;
         if ('disabled' in el && el.disabled) return true;
@@ -793,7 +748,18 @@ function openGeminiToolsMenuScript() {
       };
 
       const isInteractable = (el) => isVisible(el) && !isDisabled(el);
+`;
+function openGeminiToolsMenuScript() {
+    return `
+    (() => {
+      const labels = ['tools', 'tool', '研究', 'deep research', 'deep-research', '工具', '업로드 및 도구'];
+      const normalize = (value) => (value || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+      const matchesLabel = (value) => {
+        const text = normalize(value);
+        return labels.some((label) => text.includes(label));
+      };
 
+      ${GEMINI_MENU_CONTROLS}
       const roots = [
         document.querySelector('main'),
         document.querySelector('[role="main"]'),
@@ -858,31 +824,8 @@ function openGeminiToolsMenuScript() {
 function selectGeminiToolScript(labels) {
     const labelsJson = JSON.stringify(labels);
     return `
-    ((targetLabels) => {
-      const isDisabled = (el) => {
-        if (!(el instanceof HTMLElement)) return true;
-        if ('disabled' in el && el.disabled) return true;
-        if (el.hasAttribute('disabled')) return true;
-        const ariaDisabled = (el.getAttribute('aria-disabled') || '').toLowerCase();
-        return ariaDisabled === 'true';
-      };
-
-      const isVisible = (el) => {
-        if (!(el instanceof HTMLElement)) return false;
-        if (el.hidden || el.closest('[hidden]')) return false;
-        const ariaHidden = el.getAttribute('aria-hidden');
-        if (ariaHidden && ariaHidden.toLowerCase() === 'true') return false;
-        if (el.closest('[aria-hidden="true"]')) return false;
-        const style = window.getComputedStyle(el);
-        if (style.display === 'none' || style.visibility === 'hidden') return false;
-        if (Number(style.opacity) === 0) return false;
-        if (style.pointerEvents === 'none') return false;
-        const rect = el.getBoundingClientRect();
-        return rect.width > 0 && rect.height > 0;
-      };
-
-      const isInteractable = (el) => isVisible(el) && !isDisabled(el);
-
+    (async (targetLabels) => {
+      ${GEMINI_MENU_CONTROLS}
       const normalized = Array.isArray(targetLabels)
         ? targetLabels.map((label) => String(label || '').trim()).filter((label) => label)
         : [];
@@ -896,30 +839,36 @@ function selectGeminiToolScript(labels) {
         '[aria-label*="mode" i]',
         '[aria-modal="true"]',
       ];
-      const menuRoots = Array.from(document.querySelectorAll(menuSelectors.join(','))).filter(isVisible);
-      if (menuRoots.length === 0) return '';
-      const seen = new Set();
-
-      for (const root of menuRoots) {
-        const candidates = Array.from(root.querySelectorAll('button, [role="menuitem"], [role="option"], [role="button"], a, li'));
-        for (const node of candidates) {
-          if (seen.has(node)) continue;
-          seen.add(node);
-          if (!isInteractable(node)) continue;
-          const text = (node.textContent || '').trim().toLowerCase();
-          const aria = (node.getAttribute('aria-label') || '').trim().toLowerCase();
-          if (!text && !aria) continue;
-          const combined = \`\${text} \${aria}\`.trim();
-          for (let index = 0; index < lowered.length; index += 1) {
-            const label = lowered[index];
-            if (label && combined.includes(label)) {
-              if (node instanceof HTMLElement) node.click();
+      const select = (expand) => {
+        let more;
+        for (const root of document.querySelectorAll(menuSelectors.join(','))) {
+          if (!isVisible(root)) continue;
+          for (const node of root.querySelectorAll('button, [role="menuitem"], [role="option"], [role="button"], a, li')) {
+            if (!isInteractable(node)) continue;
+            const text = (node.textContent || '').trim().toLowerCase();
+            const aria = (node.getAttribute('aria-label') || '').trim().toLowerCase();
+            const index = lowered.findIndex(label => text.includes(label) || aria.includes(label));
+            if (index !== -1) {
+              node.click();
               return normalized[index];
             }
+            if (expand && !more && node.matches('button, [role="button"], [role="menuitem"]')
+                && node.getAttribute('aria-expanded') !== 'true'
+                && [text, aria].some(value => value === 'more tools' || value === '更多工具')) more = node;
           }
         }
-      }
+        if (!more) return '';
+        more.click();
+        return null;
+      };
 
+      const direct = select(true);
+      if (direct !== null) return direct;
+      for (let attempt = 0; attempt < 10; attempt++) {
+        await new Promise(resolve => setTimeout(resolve, 100));
+        const match = select(false);
+        if (match) return match;
+      }
       return '';
     })(${labelsJson})
   `;
@@ -1078,7 +1027,10 @@ function expandGeminiRecentScript() {
       // 1. Open the sidebar if it is collapsed (button only renders when closed).
       const openSidebar = buttons.find((b) => {
         const label = normalize(b.getAttribute('aria-label') || '');
-        return /打开边栏|open sidebar|open navigation|展开边栏/i.test(label);
+        const expanded = b.getAttribute('aria-expanded');
+        if (expanded === 'true') return false;
+        if (b.getAttribute('data-test-id') === 'side-nav-sparkle-button' && expanded === 'false') return true;
+        return /打开边栏|open sidebar|open navigation|展开边栏|사이드바 열기/i.test(label);
       });
       if (openSidebar) { openSidebar.click(); changed = true; }
 
@@ -1086,7 +1038,8 @@ function expandGeminiRecentScript() {
       const recentToggle = buttons.find((b) => {
         const label = normalize(b.getAttribute('aria-label') || '');
         const expanded = (b.getAttribute('aria-expanded') || '').toLowerCase();
-        return /最近|recent/i.test(label) && (
+        const chatToggle = b.getAttribute('data-test-id') === 'expandable-section-toggle' && !!b.closest('[data-test-id="chats-expandable-section"]');
+        return (chatToggle || /最近|recent|최근/i.test(label)) && (
           /展开|收起|expand|collapse|toggle|show|hide/i.test(label)
           || expanded === 'false'
           || expanded === 'true'
@@ -1154,8 +1107,7 @@ export async function isOnGemini(page) {
     if (typeof url !== 'string' || !url)
         return false;
     try {
-        const hostname = new URL(url).hostname;
-        return hostname === GEMINI_DOMAIN || hostname.endsWith(`.${GEMINI_DOMAIN}`);
+        return new URL(url).origin === new URL(GEMINI_APP_URL).origin;
     }
     catch {
         return false;
@@ -1172,7 +1124,7 @@ export async function ensureGeminiPage(page) {
     if (typeof page.tabs === 'function' && typeof page.selectTab === 'function') {
         const tabs = await page.tabs();
         const candidates = Array.isArray(tabs) ? tabs.filter((tab) => {
-            try { return new URL(tab.url).hostname === GEMINI_DOMAIN; }
+            try { return new URL(tab.url).origin === new URL(GEMINI_APP_URL).origin; }
             catch { return false; }
         }) : [];
         const targetId = page.getActivePage?.();
@@ -1192,7 +1144,7 @@ export async function getCurrentGeminiUrl(page) {
 }
 export async function openGeminiToolsMenu(page) {
     await ensureGeminiPage(page);
-    const opened = await page.evaluate(openGeminiToolsMenuScript());
+    const opened = await page.evaluateOnce(openGeminiToolsMenuScript());
     if (opened) {
         await page.wait(0.5);
         return true;
@@ -1200,9 +1152,8 @@ export async function openGeminiToolsMenu(page) {
     return false;
 }
 export async function selectGeminiTool(page, labels) {
-    await ensureGeminiPage(page);
-    await openGeminiToolsMenu(page);
-    const matched = await page.evaluate(selectGeminiToolScript(labels));
+    if (!await openGeminiToolsMenu(page)) return '';
+    const matched = await page.evaluateOnce(selectGeminiToolScript(labels));
     return typeof matched === 'string' ? matched : '';
 }
 export async function waitForGeminiConfirmButton(page, labels, timeoutSeconds) {
@@ -1211,9 +1162,9 @@ export async function waitForGeminiConfirmButton(page, labels, timeoutSeconds) {
     const maxPolls = Math.max(1, Math.ceil(timeoutSeconds / pollIntervalSeconds));
     for (let index = 0; index < maxPolls; index += 1) {
         await page.wait(index === 0 ? 0.5 : pollIntervalSeconds);
-        const matched = await page.evaluate(clickGeminiConfirmButtonScript(labels));
-        if (typeof matched === 'string' && matched)
-            return matched;
+        const matched = await evaluateOnce(page, clickGeminiConfirmButtonScript(labels));
+        if (typeof matched !== 'string') throw new CommandExecutionError('Gemini confirmation returned an invalid result');
+        if (matched) return matched;
     }
     return '';
 }
@@ -1223,7 +1174,7 @@ export async function getGeminiPageState(page) {
 }
 export async function startNewGeminiChat(page) {
     await ensureGeminiPage(page);
-    const action = await page.evaluate(clickNewChatScript());
+    const action = await evaluateOnce(page, clickNewChatScript());
     if (action === 'navigate') {
         await page.goto(GEMINI_APP_URL, { waitUntil: 'load', settleMs: 2500 });
     }
@@ -1247,7 +1198,7 @@ export async function getGeminiConversationList(page) {
         });
         if (rows.length > 0)
             break;
-        const changedRaw = unwrapGeminiEvaluateResult(await page.evaluate(expandGeminiRecentScript()), 'Gemini sidebar expand');
+        const changedRaw = unwrapGeminiEvaluateResult(await evaluateOnce(page, expandGeminiRecentScript()), 'Gemini sidebar expand');
         const changed = changedRaw === true;
         // Give the React sidebar a moment to render the expanded anchors,
         // longer on the first expansion (sidebar slide-in is async).
@@ -1262,7 +1213,7 @@ export async function clickGeminiConversationByTitle(page, query) {
     const normalizedQuery = normalizeGeminiTitle(query);
     if (!normalizedQuery)
         return false;
-    const clicked = await page.evaluate(clickGeminiConversationByTitleScript(normalizedQuery));
+    const clicked = await evaluateOnce(page, clickGeminiConversationByTitleScript(normalizedQuery));
     if (clicked)
         await page.wait(1);
     return !!clicked;
@@ -1380,10 +1331,11 @@ export async function waitForGeminiSubmission(page, before, timeoutSeconds) {
     return null;
 }
 export async function sendGeminiMessage(page, text) {
+    if (typeof text !== 'string' || !text.trim()) throw new CommandExecutionError('A non-empty Gemini prompt is required');
     await ensureGeminiPage(page);
     let prepared;
     for (let attempt = 0; attempt < GEMINI_COMPOSER_PREPARE_ATTEMPTS; attempt += 1) {
-        prepared = await page.evaluate(prepareComposerScript(typeof page.nativeType === 'function'));
+        prepared = await evaluateOnce(page, prepareComposerScript(typeof page.nativeType === 'function'));
         if (prepared?.ok)
             break;
         if (attempt < GEMINI_COMPOSER_PREPARE_ATTEMPTS - 1)
@@ -1392,41 +1344,24 @@ export async function sendGeminiMessage(page, text) {
     if (!prepared?.ok) {
         throw new CommandExecutionError(prepared?.reason || 'Could not find Gemini composer');
     }
-    let hasText = false;
-    if (page.nativeType) {
-        try {
-            await page.nativeType(text);
-            await page.wait(0.2);
-            const nativeState = await page.evaluate(composerHasTextScript());
-            hasText = !!nativeState?.hasText;
+    const typed = page.nativeType && await tryNativeInput(() => page.nativeType(text));
+    if (typed) await page.wait(0.2);
+    const nativeState = typed ? await page.evaluate(composerHasTextScript()) : null;
+    if (!typed || nativeState?.hasText === false) {
+        const fallbackState = await evaluateOnce(page, insertComposerTextFallbackScript(text));
+        if (!fallbackState?.hasText) throw new CommandExecutionError('Failed to insert text into Gemini composer');
+    }
+    const action = await evaluateOnce(page, submitComposerScript(text));
+    if (action === 'enter') {
+        if (!page.nativeKeyPress || !await tryNativeInput(() => page.nativeKeyPress('Enter'))) {
+            const result = await evaluateOnce(page, dispatchComposerEnterScript(text));
+            if (result !== 'enter') throw new CommandExecutionError('Gemini composer changed before Enter');
         }
-        catch { }
-    }
-    if (!hasText) {
-        const fallbackState = await page.evaluate(insertComposerTextFallbackScript(text));
-        hasText = !!fallbackState?.hasText;
-    }
-    if (!hasText) {
-        throw new CommandExecutionError('Failed to insert text into Gemini composer');
-    }
-    const submitAction = await page.evaluate(submitComposerScript());
-    if (submitAction === 'button') {
-        await page.wait(1);
-        return 'button';
-    }
-    if (page.nativeKeyPress) {
-        try {
-            await page.nativeKeyPress('Enter');
-        }
-        catch {
-            await page.evaluate(dispatchComposerEnterScript());
-        }
-    }
-    else {
-        await page.evaluate(dispatchComposerEnterScript());
+    } else if (action !== 'button') {
+        throw new CommandExecutionError('Could not confirm Gemini submit action or composer contents', 'Inspect the current conversation before retrying.');
     }
     await page.wait(1);
-    return 'enter';
+    return action;
 }
 function normalizeGeminiExportUrls(value) {
     if (!Array.isArray(value))
@@ -1939,465 +1874,52 @@ export async function exportGeminiDeepResearchReport(page, timeoutSeconds = 120)
         : await getCurrentGeminiUrl(page);
     return pickGeminiDeepResearchExportUrl(urls, currentUrl);
 }
-// ── Thinking-level selection ─────────────────────────────────────────
 
-/**
- * Browser evaluate script that opens the Gemini model-picker menu.
- * Returns { ok: true } on success, { ok: false } on failure.
- */
-function openModelPickerForThinkingScript() {
-    return `
-    (() => {
-      const isVisible = (el) => {
-        if (!(el instanceof HTMLElement)) return false;
-        if (el.hidden || el.closest('[hidden]')) return false;
-        const ariaHidden = el.getAttribute('aria-hidden');
-        if (ariaHidden && ariaHidden.toLowerCase() === 'true') return false;
-        if (el.closest('[aria-hidden="true"]')) return false;
-        const style = window.getComputedStyle(el);
-        if (style.display === 'none' || style.visibility === 'hidden') return false;
-        if (Number(style.opacity) === 0 || style.pointerEvents === 'none') return false;
-        const rect = el.getBoundingClientRect();
-        return rect.width > 0 && rect.height > 0;
-      };
-
-      const normalize = (value) => String(value || '').replace(/\\s+/g, ' ').trim().toLowerCase();
-      const VERSION_LABEL_RE = /\\d+\\.\\d+/;
-
-      const MODE_SELECTOR_PATTERNS = [
-        /模式选择器/i,
-        /mode[\\s-]*selector/i,
-        /model[\\s-]*selector/i,
-        /model[\\s-]*picker/i,
-        /选择模型/i,
-        /select[\\s-]+model/i,
-        /choose[\\s-]+model/i,
-        /switch[\\s-]+model/i,
-        /change[\\s-]+model/i,
-      ];
-
-      const MODEL_VARIANT_RE = /^(?:gemini\\s+)?(flash|lite|pro|ultra|nano|flash-lite|flash[\\s-]*thinking)$/i;
-
-      const findModelPicker = () => {
-        const buttons = Array.from(
-          document.querySelectorAll('button, [role="button"]')
-        ).filter(isVisible);
-
-        // Method 1: Detect model/mode selector via aria-label patterns.
-        for (const button of buttons) {
-          const aria = normalize(button.getAttribute('aria-label') || '');
-          for (const pattern of MODE_SELECTOR_PATTERNS) {
-            if (pattern.test(aria)) return button;
-          }
-        }
-
-        // Method 2: Detect buttons whose text contains a model-version pattern.
-        const versionCandidates = buttons.filter((b) => {
-          const text = normalize(b.textContent || '') || normalize(b.getAttribute('aria-label') || '');
-          return VERSION_LABEL_RE.test(text) && text.length < 80;
-        });
-        versionCandidates.sort((a, b) => {
-          const aRect = a.getBoundingClientRect();
-          const bRect = b.getBoundingClientRect();
-          return aRect.top - bRect.top || aRect.left - bRect.left;
-        });
-        if (versionCandidates.length > 0) return versionCandidates[0];
-
-        // Method 3: Detect buttons showing a known model variant as their
-        // sole text (e.g. "Pro", "Flash", "Flash-Lite").
-        const variantCandidates = buttons.filter((b) => {
-          const text = normalize(b.textContent || '');
-          return MODEL_VARIANT_RE.test(text) && text.length < 30;
-        });
-        variantCandidates.sort((a, b) => {
-          const aRect = a.getBoundingClientRect();
-          const bRect = b.getBoundingClientRect();
-          return aRect.top - bRect.top || aRect.left - bRect.left;
-        });
-        if (variantCandidates.length > 0) return variantCandidates[0];
-
-        // Method 4: Fallback — look for any element with model-related attributes.
-        const attrEls = Array.from(
-          document.querySelectorAll('[data-model-selector], [aria-label*="model" i], [aria-label*="模式" i]')
-        ).filter(isVisible);
-        if (attrEls.length > 0) return attrEls[0];
-
-        return null;
-      };
-
-      const picker = findModelPicker();
-      if (!picker) return { ok: false, reason: 'Model picker not found' };
-
-      try {
-        picker.click();
-        return { ok: true };
-      } catch (_) {
-        return { ok: false, reason: 'Failed to click model picker' };
-      }
-    })()
-    `;
+// Discovery and selection require a picker. Optional reads can report an
+// unavailable control. A cleanup failure must never hide the operation error.
+export async function withOpenModelMenu(page, operation, { optional = false } = {}) {
+    const opened = unwrapGeminiEvaluateResult(await evaluateOnce(page, openModelPickerScript()), 'Gemini model picker');
+    if (opened?.ok !== true) {
+        if (optional) return '';
+        throw new CommandExecutionError(opened?.reason || 'Failed to open Gemini model picker');
+    }
+    const dismiss = async () => evaluateOnce(page, dismissModelMenuScript(opened.menuId));
+    let result;
+    try {
+        await page.wait(1);
+        result = await operation(opened.menuId);
+    } catch (error) {
+        await dismiss().catch(() => {});
+        throw error;
+    }
+    await dismiss();
+    return result;
 }
 
-/**
- * Browser evaluate script that clicks the "思考等级" / "Thinking level"
- * toggle inside an already-open model-picker menu to expand thinking options.
- * Returns true if the toggle was found and clicked.
- */
-function clickThinkingToggleInMenuScript() {
-    return `
-    (() => {
-      const isVisible = (el) => {
-        if (!el) return false;
-        if (!(el instanceof HTMLElement) && !(el instanceof Element)) return false;
-        if (el.hidden || el.closest('[hidden]')) return false;
-        const style = window.getComputedStyle(el);
-        if (style.display === 'none' || style.visibility === 'hidden') return false;
-        const rect = el.getBoundingClientRect();
-        return rect.width > 0 && rect.height > 0;
-      };
-
-      const MENU_SELECTORS = [
-        '[role="menu"] [role="menuitem"]',
-        '[role="menu"] [role="menuitemradio"]',
-        '[role="listbox"] [role="option"]',
-        '[role="menu"] button',
-        '[role="listbox"] button',
-        '[role="menu"] li',
-        '[role="listbox"] li',
-        '[role="dialog"] [role="menuitem"]',
-        '[role="dialog"] [role="option"]',
-        '[aria-modal="true"] [role="menuitem"]',
-        '[aria-modal="true"] [role="option"]',
-        'gem-menu-item',
-        'GEM-MENU-ITEM',
-      ];
-
-      let menuItems = [];
-      for (const sel of MENU_SELECTORS) {
-        const items = Array.from(document.querySelectorAll(sel)).filter(isVisible);
-        if (items.length >= 2) { menuItems = items; break; }
-      }
-
-      if (menuItems.length === 0) {
-        const containers = Array.from(
-          document.querySelectorAll('[role="menu"], [role="listbox"], [role="dialog"], [aria-modal="true"]')
-        ).filter(isVisible);
-        for (const container of containers) {
-          const children = Array.from(
-            container.querySelectorAll('button, [role="button"], li, [role="menuitem"], [role="option"], gem-menu-item, GEM-MENU-ITEM, :not(script):not(style)')
-          ).filter(isVisible);
-          if (children.length >= 2) { menuItems = children; break; }
-        }
-      }
-
-      const thinkingToggle = menuItems.find((item) => {
-        const text = (item.textContent || '').replace(/\\s+/g, ' ').trim();
-        return /思考等级|thinking level|thinking mode/i.test(text);
-      });
-
-      if (thinkingToggle) {
-        try { thinkingToggle.click(); } catch (_) { return false; }
-        return true;
-      }
-      return false;
-    })()
-    `;
-}
-
-/**
- * Browser evaluate script that selects a specific thinking level from an
- * already-open model-picker menu (after the thinking section has been
- * expanded).  Closes the menu after selection (or on failure).
- *
- * @param {string} thinkingValue - 'standard' or 'extended'
- * @returns a function string for page.evaluate() that returns the matched
- *          label text, or empty string on failure
- */
-function selectThinkingInMenuScript(thinkingValue) {
-    const normalizedValue = String(thinkingValue || '').trim().toLowerCase();
-    if (!normalizedValue) return '(() => "")';
-    const labelMap = JSON.stringify({
-        standard: ['standard', '标准', '標準'],
-        extended: ['extended', '扩展', '擴展', '拡張'],
-    });
-    return `
-    (() => {
-      const LABEL_MAP = ${labelMap};
-      const candidateLabels = LABEL_MAP['${normalizedValue}'] || ['${normalizedValue}'];
-
-      const isVisible = (el) => {
-        if (!(el instanceof HTMLElement)) return false;
-        if (el.hidden || el.closest('[hidden]')) return false;
-        const ariaHidden = el.getAttribute('aria-hidden');
-        if (ariaHidden && ariaHidden.toLowerCase() === 'true') return false;
-        if (el.closest('[aria-hidden="true"]')) return false;
-        const style = window.getComputedStyle(el);
-        if (style.display === 'none' || style.visibility === 'hidden') return false;
-        if (Number(style.opacity) === 0 || style.pointerEvents === 'none') return false;
-        const rect = el.getBoundingClientRect();
-        return rect.width > 0 && rect.height > 0;
-      };
-
-      const normalize = (value) => String(value || '').replace(/\\s+/g, ' ').trim().toLowerCase();
-
-      const textOf = (node) => [
-        node?.textContent || '',
-        node instanceof HTMLElement ? (node.innerText || '') : '',
-        node?.getAttribute?.('aria-label') || '',
-        node?.getAttribute?.('title') || '',
-        node?.getAttribute?.('data-tooltip') || '',
-      ].join(' ');
-
-      const matchesThinking = (node) => {
-        const combined = normalize(textOf(node));
-        if (!combined) return false;
-        return candidateLabels.some((label) => combined.includes(label));
-      };
-
-      // Search inside visible menu containers first.
-      const containers = Array.from(
-        document.querySelectorAll('[role="menu"], [role="listbox"], [role="dialog"], [aria-modal="true"]')
-      ).filter(isVisible);
-
-      const SELECTORS = [
-        'button', '[role="button"]', '[role="menuitem"]', '[role="menuitemradio"]',
-        '[role="option"]', '[role="radio"]', '[role="switch"]', 'li',
-      ];
-
-      let candidates = [];
-      for (const container of containers) {
-        for (const sel of SELECTORS) {
-          const nodes = Array.from(container.querySelectorAll(sel))
-            .filter((node) => isVisible(node) && matchesThinking(node));
-          candidates.push(...nodes);
-        }
-      }
-
-      // Fallback: search the entire page.
-      if (candidates.length === 0) {
-        for (const sel of SELECTORS) {
-          const nodes = Array.from(document.querySelectorAll(sel))
-            .filter((node) => isVisible(node) && matchesThinking(node));
-          candidates.push(...nodes);
-        }
-      }
-
-      if (candidates.length === 0) {
-        try { document.body.click(); } catch (_) {}
-        return '';
-      }
-
-      // Prefer exact match over substring.
-      candidates.sort((a, b) => {
-        const aText = normalize(textOf(a));
-        const bText = normalize(textOf(b));
-        const aExact = candidateLabels.some((l) => aText === l);
-        const bExact = candidateLabels.some((l) => bText === l);
-        if (aExact && !bExact) return -1;
-        if (!aExact && bExact) return 1;
-        return 0;
-      });
-
-      const target = candidates[0];
-      let matchedLabel = '';
-      try {
-        target.click();
-        matchedLabel = (target.textContent || '').trim();
-      } catch (_) {
-        try { document.body.click(); } catch (_) {}
-        return '';
-      }
-
-      // Close the menu after successful selection.
-      try { document.body.click(); } catch (_) {}
-
-      return matchedLabel;
-    })()
-    `;
-}
-
-/**
- * Select a Gemini thinking level in the web UI.
- *
- * Multi-step approach matching modelsCommand.func:
- *  1. Open the model-picker menu.
- *  2. Wait for React to render the menu.
- *  3. Click the "思考等级"/"Thinking level" toggle to expand thinking options.
- *  4. Wait for the expanded items to render.
- *  5. Select the requested thinking level.
- *  6. Close the menu.
- *
- * @param {object} page - Puppeteer page object
- * @param {string} thinkingValue - 'standard' or 'extended'
- * @returns {Promise<string>} matched label text, or empty string on failure
- */
+// Re-open after the click. A visible label alone does not confirm a change.
 export async function selectGeminiThinking(page, thinkingValue) {
     await ensureGeminiPage(page);
-
-    // Step 1: Open the picker menu.
-    const pickerRaw = await page.evaluate(openModelPickerForThinkingScript()).catch(() => null);
-    const pickerResult = unwrapGeminiEvaluateResult(pickerRaw, 'Gemini thinking model picker');
-    if (!pickerResult || !pickerResult.ok) return '';
-
-    // Step 2: Wait for React to render the menu.
-    await page.wait(0.8);
-
-    // Step 3: Click the thinking toggle to expand thinking options.
-    const toggleRaw = await page.evaluate(clickThinkingToggleInMenuScript()).catch(() => false);
-    const toggleClicked = unwrapGeminiEvaluateResult(toggleRaw, 'Gemini thinking toggle');
-
-    if (toggleClicked) {
-        // Step 4: Wait for the expanded thinking items to render.
-        await page.wait(0.5);
-    }
-
-    // Step 5: Select the requested thinking level (also closes the menu).
-    const matchedRaw = await page.evaluate(selectThinkingInMenuScript(thinkingValue)).catch(() => '');
-    const matched = unwrapGeminiEvaluateResult(matchedRaw, 'Gemini thinking selection');
-
-    if (typeof matched === 'string' && matched) {
+    for (const readOnly of [false, true]) {
+        const label = await withOpenModelMenu(page, async menuId => {
+            const expanded = unwrapGeminiEvaluateResult(
+                await evaluateOnce(page, clickThinkingToggleInMenuScript(menuId)), 'Gemini thinking toggle');
+            if (expanded) await page.wait(0.5);
+            const scope = typeof expanded === 'string' ? expanded : menuId;
+            return unwrapGeminiEvaluateResult(
+                await evaluateOnce(page, selectThinkingInMenuScript(thinkingValue, readOnly, scope)), 'Gemini thinking selection');
+        }, { optional: true });
+        if (typeof label !== 'string' || !label) return '';
+        if (readOnly) return label;
         await page.wait(0.3);
-        return matched;
     }
-
-    return '';
 }
 
-// ── Current model detection ─────────────────────────────────────────
-
-/**
- * Browser evaluate script that reads the currently selected model from the
- * Gemini model-picker button and returns its canonical model ID.
- *
- * Uses the same canonicalModelId logic as discoverModelsScript so that
- * the returned ID can be matched against discovered model entries.
- *
- * @returns a function string for page.evaluate()
- */
-function getCurrentGeminiModelScript() {
-    return `
-    (() => {
-      const isVisible = (el) => {
-        if (!(el instanceof HTMLElement)) return false;
-        if (el.hidden || el.closest('[hidden]')) return false;
-        const ariaHidden = el.getAttribute('aria-hidden');
-        if (ariaHidden && ariaHidden.toLowerCase() === 'true') return false;
-        if (el.closest('[aria-hidden="true"]')) return false;
-        const style = window.getComputedStyle(el);
-        if (style.display === 'none' || style.visibility === 'hidden') return false;
-        if (Number(style.opacity) === 0 || style.pointerEvents === 'none') return false;
-        const rect = el.getBoundingClientRect();
-        return rect.width > 0 && rect.height > 0;
-      };
-
-      const normalize = (value) => String(value || '').replace(/\\s+/g, ' ').trim().toLowerCase();
-
-      const VERSION_LABEL_RE = /\\d+\\.\\d+/;
-
-      const MODE_SELECTOR_PATTERNS = [
-        /模式选择器/i,
-        /mode[\\s-]*selector/i,
-        /model[\\s-]*selector/i,
-        /model[\\s-]*picker/i,
-        /选择模型/i,
-        /select[\\s-]+model/i,
-        /choose[\\s-]+model/i,
-        /switch[\\s-]+model/i,
-        /change[\\s-]+model/i,
-      ];
-
-      const MODEL_VARIANT_RE = /^(?:gemini\\s+)?(flash|lite|pro|ultra|nano|flash-lite|flash[\\s-]*thinking)$/i;
-
-      const findModelPicker = () => {
-        const buttons = Array.from(
-          document.querySelectorAll('button, [role="button"]')
-        ).filter(isVisible);
-
-        // Method 1: Detect model/mode selector via aria-label patterns.
-        for (const button of buttons) {
-          const aria = normalize(button.getAttribute('aria-label') || '');
-          for (const pattern of MODE_SELECTOR_PATTERNS) {
-            if (pattern.test(aria)) return button;
-          }
-        }
-
-        // Method 2: Detect buttons whose text contains a model-version pattern.
-        const versionCandidates = buttons.filter((b) => {
-          const text = normalize(b.textContent || '') || normalize(b.getAttribute('aria-label') || '');
-          return VERSION_LABEL_RE.test(text) && text.length < 80;
-        });
-        versionCandidates.sort((a, b) => {
-          const aRect = a.getBoundingClientRect();
-          const bRect = b.getBoundingClientRect();
-          return aRect.top - bRect.top || aRect.left - bRect.left;
-        });
-        if (versionCandidates.length > 0) return versionCandidates[0];
-
-        // Method 3: Detect buttons showing a known model variant as their
-        // sole text (e.g. "Pro", "Flash", "Flash-Lite").
-        const variantCandidates = buttons.filter((b) => {
-          const text = normalize(b.textContent || '');
-          return MODEL_VARIANT_RE.test(text) && text.length < 30;
-        });
-        variantCandidates.sort((a, b) => {
-          const aRect = a.getBoundingClientRect();
-          const bRect = b.getBoundingClientRect();
-          return aRect.top - bRect.top || aRect.left - bRect.left;
-        });
-        if (variantCandidates.length > 0) return variantCandidates[0];
-
-        // Method 4: Fallback — look for any element with model-related attributes.
-        const attrEls = Array.from(
-          document.querySelectorAll('[data-model-selector], [aria-label*="model" i], [aria-label*="模式" i]')
-        ).filter(isVisible);
-        if (attrEls.length > 0) return attrEls[0];
-
-        return null;
-      };
-
-      const canonicalModelId = (raw) => {
-        const text = normalize(raw);
-        if (!text) return '';
-        const cleaned = text.replace(/^[^a-z0-9]+/i, '').trim();
-        const versionRe = /^((?:gemini[\\s-]*)?(\\d+(?:\\.\\d+)?)(?:[\\s-]+(flash|pro|lite|ultra|nano|thinking|experimental))(?:[\\s-]*(flash|pro|lite|ultra|nano|thinking|experimental))?)/i;
-        const match = cleaned.match(versionRe);
-        if (match) {
-          const version = match[2];
-          let variant = (match[3] || '').toLowerCase();
-          const extra = (match[4] || '').toLowerCase();
-          if (extra) variant = variant + '-' + extra;
-          return version + '-' + variant;
-        }
-        const fallbackRe = /(\\d+(?:\\.\\d+)?)\\s*(flash|pro|lite|ultra|nano|thinking|experimental)/i;
-        const fallbackMatch = cleaned.match(fallbackRe);
-        if (fallbackMatch) {
-          return fallbackMatch[1] + '-' + fallbackMatch[2].toLowerCase();
-        }
-        if (/\\d+(?:\\.\\d+)?/.test(cleaned) && cleaned.length < 60) {
-          return cleaned.replace(/\\s+/g, '-').replace(/[^a-z0-9.-]/g, '');
-        }
-        return '';
-      };
-
-      const picker = findModelPicker();
-      if (!picker) return '';
-
-      const combined = normalize(picker.textContent || '') + ' ' + normalize(picker.getAttribute('aria-label') || '');
-      return canonicalModelId(combined);
-    })()
-    `;
-}
-
-/**
- * Get the canonical ID of the currently selected Gemini model from the
- * model-picker button in the web UI.
- *
- * @param {object} page - Puppeteer page object
- * @returns {Promise<string>} canonical model ID, or empty string on failure
- */
 export async function getCurrentGeminiModel(page) {
     await ensureGeminiPage(page);
-    const modelId = await page.evaluate(getCurrentGeminiModelScript()).catch(() => '');
+    const read = async menuId => unwrapGeminiEvaluateResult(
+        await page.evaluate(getCurrentGeminiModelScript(menuId)), 'Gemini model read-back');
+    // Codename-only buttons need the selected row to recover the version.
+    const modelId = await read() || await withOpenModelMenu(page, read, { optional: true });
     return typeof modelId === 'string' ? modelId : '';
 }
 
@@ -2414,11 +1936,6 @@ export const __test__ = {
     expandGeminiRecentScript,
     submitComposerScript,
     insertComposerTextFallbackScript,
-    openModelPickerForThinkingScript,
-    clickThinkingToggleInMenuScript,
-    selectThinkingInMenuScript,
-    selectGeminiModelScript,
-    getCurrentGeminiModelScript,
 };
 export async function getGeminiVisibleImageUrls(page) {
     await ensureGeminiPage(page);
@@ -2680,160 +2197,15 @@ export async function waitForGeminiResponse(page, baseline, promptText, timeoutS
     return '';
 }
 
-/**
- * Evaluate script that selects a specific Gemini model from the web UI
- * model picker by canonical model id (e.g. "2.5-flash").
- *
- * Returns { ok: true } on success, or { ok: false, reason: "..." }
- * when the picker or model item could not be found / clicked.
- */
-/**
- * Browser evaluate script that finds and clicks a model entry in an
- * already-open Gemini model-picker menu.  Does NOT open the picker.
- */
-function selectModelInMenuScript(modelId) {
-    return `
-    (() => {
-      const targetModelId = ${JSON.stringify(modelId)};
-      if (!targetModelId) return { ok: false, reason: 'No model id provided' };
-
-      const isVisible = (el) => {
-        if (!(el instanceof HTMLElement) && !(el instanceof Element)) return false;
-        if (el.hidden || el.closest('[hidden]')) return false;
-        const ariaHidden = el.getAttribute('aria-hidden');
-        if (ariaHidden && ariaHidden.toLowerCase() === 'true') return false;
-        if (el.closest('[aria-hidden="true"]')) return false;
-        const style = window.getComputedStyle(el);
-        if (style.display === 'none' || style.visibility === 'hidden') return false;
-        if (Number(style.opacity) === 0 || style.pointerEvents === 'none') return false;
-        const rect = el.getBoundingClientRect();
-        return rect.width > 0 && rect.height > 0;
-      };
-
-      const normalize = (value) => String(value || '').replace(/\\s+/g, ' ').trim().toLowerCase();
-
-      const canonicalModelId = (raw) => {
-        const text = normalize(raw);
-        if (!text) return '';
-        const cleaned = text.replace(/^[^a-z0-9]+/i, '').trim();
-        const versionRe = /^((?:gemini[\\s-]*)?(\\d+(?:\\.\\d+)?)(?:[\\s-]+(flash|pro|lite|ultra|nano|thinking|experimental))(?:[\\s-]*(flash|pro|lite|ultra|nano|thinking|experimental))?)/i;
-        const match = cleaned.match(versionRe);
-        if (match) {
-          const version = match[2];
-          let variant = (match[3] || '').toLowerCase();
-          const extra = (match[4] || '').toLowerCase();
-          if (extra) variant = variant + '-' + extra;
-          return version + '-' + variant;
-        }
-        const fallbackRe = /(\\d+(?:\\.\\d+)?)\\s*(flash|pro|lite|ultra|nano|thinking|experimental)/i;
-        const fallbackMatch = cleaned.match(fallbackRe);
-        if (fallbackMatch) {
-          return fallbackMatch[1] + '-' + fallbackMatch[2].toLowerCase();
-        }
-        if (/\\d+(?:\\.\\d+)?/.test(cleaned) && cleaned.length < 60) {
-          return cleaned.replace(/\\s+/g, '-').replace(/[^a-z0-9.-]/g, '');
-        }
-        return '';
-      };
-
-      const MENU_SELECTORS = [
-        '[role="menu"] [role="menuitem"]',
-        '[role="menu"] [role="menuitemradio"]',
-        '[role="listbox"] [role="option"]',
-        '[role="menu"] button',
-        '[role="listbox"] button',
-        '[role="menu"] li',
-        '[role="listbox"] li',
-        '[role="dialog"] [role="menuitem"]',
-        '[role="dialog"] [role="option"]',
-        '[aria-modal="true"] [role="menuitem"]',
-        '[aria-modal="true"] [role="option"]',
-        'gem-menu-item',
-        'GEM-MENU-ITEM',
-      ];
-
-      let menuItems = [];
-      for (const sel of MENU_SELECTORS) {
-        const items = Array.from(document.querySelectorAll(sel)).filter(isVisible);
-        if (items.length >= 2) { menuItems = items; break; }
-      }
-
-      if (menuItems.length === 0) {
-        const containers = Array.from(
-          document.querySelectorAll('[role="menu"], [role="listbox"], [role="dialog"], [aria-modal="true"]')
-        ).filter(isVisible);
-        for (const container of containers) {
-          const children = Array.from(
-            container.querySelectorAll('button, [role="button"], li, [role="menuitem"], [role="option"], gem-menu-item, GEM-MENU-ITEM, :not(script):not(style)')
-          ).filter(isVisible);
-          if (children.length >= 2) { menuItems = children; break; }
-        }
-      }
-
-      let matched = null;
-      for (const item of menuItems) {
-        const id = canonicalModelId(item.textContent || '');
-        if (id === targetModelId) {
-          matched = item;
-          break;
-        }
-      }
-
-      if (!matched) {
-        try { document.body.click(); } catch (_) {}
-        return { ok: false, reason: 'Model "' + targetModelId + '" not found in picker menu' };
-      }
-
-      try {
-        matched.click();
-      } catch (_) {
-        try { document.body.click(); } catch (_) {}
-        return { ok: false, reason: 'Failed to click model menu item' };
-      }
-
-      return { ok: true };
-    })()
-    `;
-}
-
-/**
- * Legacy wrapper kept for test compatibility — delegates to
- * selectModelInMenuScript.  New callers should prefer the split
- * openModelPickerForThinkingScript + selectModelInMenuScript
- * pattern with an explicit page.wait between them.
- */
-export function selectGeminiModelScript(modelId) {
-    return selectModelInMenuScript(modelId);
-}
-
-/**
- * Select a Gemini model by canonical id (e.g. "2.5-flash") in the
- * web UI model picker.  Opens the picker, waits for React, then clicks
- * the matching entry.  Throws CommandExecutionError on failure.
- */
 export async function selectGeminiModel(page, modelId) {
     await ensureGeminiPage(page);
-
-    // Open the picker menu.
-    const pickerRaw = await page.evaluate(openModelPickerForThinkingScript());
-    const pickerResult = unwrapGeminiEvaluateResult(pickerRaw, 'Gemini model picker');
-    if (!pickerResult || !pickerResult.ok) {
-        throw new CommandExecutionError(
-            pickerResult?.reason || 'Failed to open model picker for model selection'
-        );
-    }
-
-    // Wait for React to render the menu.
-    await page.wait(0.8);
-
-    // Find and click the matching menu item.
-    const raw = await page.evaluate(selectModelInMenuScript(modelId));
-    const result = unwrapGeminiEvaluateResult(raw, 'Gemini model selection');
-    if (!result || !result.ok) {
-        throw new CommandExecutionError(
-            result?.reason || 'Failed to select Gemini model "' + modelId + '"'
-        );
-    }
+    await withOpenModelMenu(page, async menuId => {
+        const raw = await evaluateOnce(page, selectModelInMenuScript(modelId, menuId));
+        const result = unwrapGeminiEvaluateResult(raw, 'Gemini model selection');
+        if (result?.ok !== true) {
+            throw new CommandExecutionError(result?.reason || 'Failed to select Gemini model "' + modelId + '"');
+        }
+    });
 
     await page.wait(0.5);
     const selectedModelId = await getCurrentGeminiModel(page);

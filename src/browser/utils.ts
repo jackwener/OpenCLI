@@ -2,6 +2,34 @@
  * Utility functions for browser operations
  */
 
+import type { IPage } from '../types.js';
+export { pageLifetimeCode } from './errors.js';
+export { cookieHeaderForUrl } from './cookies.js';
+
+/** Use the non-replaying transport for page code that can change state.
+ * Legacy IPage providers may have only a single evaluation method. */
+export function evaluateOnce<T = unknown>(page: Pick<IPage, 'evaluate' | 'evaluateOnce'>, js: string): Promise<T> {
+  return page.evaluateOnce ? page.evaluateOnce<T>(js) : page.evaluate<T>(js);
+}
+
+// Older extensions reply without a code when the action is absent. A typed
+// page exception can contain identical text and is never a capability probe.
+export function isUnsupportedBrowserAction(error: unknown, action: 'cdp' | 'insert-text' | 'interact' = 'cdp'): boolean {
+  return error instanceof Error && (!('code' in error) || error.code == null)
+    && error.message.toLowerCase() === `unknown action: ${action}`;
+}
+
+/** False means that no input was dispatched and another mechanism is safe. */
+export async function tryNativeInput(input: () => Promise<unknown>, action: 'cdp' | 'insert-text' = 'cdp'): Promise<boolean> {
+  try {
+    await input();
+    return true;
+  } catch (error) {
+    if (!isUnsupportedBrowserAction(error, action)) throw error;
+    return false;
+  }
+}
+
 type EvaluateFunction = (...args: never[]) => unknown;
 
 function describeJsonError(err: unknown): string {

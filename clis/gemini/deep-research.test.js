@@ -84,25 +84,11 @@ describe('gemini/deep-research', () => {
         expect(mockWaitForGeminiSubmission).not.toHaveBeenCalled();
         expect(mockWaitForGeminiConfirmButton).not.toHaveBeenCalled();
     });
-    it('retries send once when first submission cannot be confirmed', async () => {
-        mockWaitForGeminiSubmission.mockResolvedValueOnce(null).mockResolvedValueOnce({
-            snapshot: { turns: [], transcriptLines: [], composerHasText: false, isGenerating: false, structuredTurnsTrusted: true },
-            preSendAssistantCount: 0,
-            userAnchorTurn: null,
-            reason: 'user_turn',
-        });
+    it('does not resubmit an unacknowledged research request', async () => {
+        mockWaitForGeminiSubmission.mockResolvedValueOnce(null);
         const result = await runCommand({ prompt: 'research this topic' });
-        expect(mockSelectGeminiTool).toHaveBeenCalledTimes(2);
-        expect(mockReadGeminiSnapshot).toHaveBeenCalledTimes(2);
-        expect(mockSendGeminiMessage).toHaveBeenCalledTimes(2);
-        expect(mockWaitForGeminiSubmission).toHaveBeenCalledTimes(2);
-        expect(result).toEqual([{ status: 'started', url: 'https://gemini.google.com/app/chat' }]);
-    });
-    it('returns submit-not-found when submission cannot be confirmed after retry', async () => {
-        mockWaitForGeminiSubmission.mockResolvedValue(null);
-        const result = await runCommand({ prompt: 'research this topic' });
-        expect(mockSelectGeminiTool).toHaveBeenCalledTimes(2);
-        expect(mockSendGeminiMessage).toHaveBeenCalledTimes(2);
+        expect(mockSelectGeminiTool).toHaveBeenCalledTimes(1);
+        expect(mockSendGeminiMessage).toHaveBeenCalledTimes(1);
         expect(mockWaitForGeminiConfirmButton).not.toHaveBeenCalled();
         expect(result).toEqual([{ status: 'submit-not-found', url: 'https://gemini.google.com/app/chat' }]);
     });
@@ -125,31 +111,13 @@ describe('gemini/deep-research', () => {
         const result = await runCommand({ prompt: 'research this topic' });
         expect(result).toEqual([{ status: 'confirm-not-found', url: 'https://gemini.google.com/app/abc999' }]);
     });
-    it('retries once when stuck on root app URL and starts successfully on second confirm', async () => {
-        mockWaitForGeminiConfirmButton.mockResolvedValueOnce('').mockResolvedValueOnce('Start research');
-        mockGetCurrentGeminiUrl.mockResolvedValueOnce('https://gemini.google.com/app').mockResolvedValueOnce('https://gemini.google.com/app/retry123');
-        const result = await runCommand({ prompt: 'research this topic', timeout: 20 });
-        expect(mockSelectGeminiTool).toHaveBeenCalledTimes(2);
+    it('does not click a second time while navigation after confirmation is pending', async () => {
+        mockGetCurrentGeminiUrl.mockResolvedValue('https://gemini.google.com/app');
+        mockGetLatestGeminiAssistantResponse.mockResolvedValue('I drafted a plan. Start research');
+        const result = await runCommand({ prompt: 'research this topic' });
+        expect(mockSelectGeminiTool).toHaveBeenCalledTimes(1);
         expect(mockSendGeminiMessage).toHaveBeenCalledTimes(1);
-        expect(mockWaitForGeminiConfirmButton).toHaveBeenCalledTimes(2);
-        expect(result).toEqual([{ status: 'started', url: 'https://gemini.google.com/app/retry123' }]);
-    });
-    it('treats root-url confirm as false-positive and retries', async () => {
-        mockWaitForGeminiConfirmButton.mockResolvedValueOnce('Start research').mockResolvedValueOnce('Start research');
-        mockGetCurrentGeminiUrl.mockResolvedValueOnce('https://gemini.google.com/app').mockResolvedValueOnce('https://gemini.google.com/app/retry456');
-        const result = await runCommand({ prompt: 'research this topic', timeout: 20 });
-        expect(mockSelectGeminiTool).toHaveBeenCalledTimes(2);
-        expect(mockSendGeminiMessage).toHaveBeenCalledTimes(1);
-        expect(result).toEqual([{ status: 'started', url: 'https://gemini.google.com/app/retry456' }]);
-    });
-    it('does not resend prompt during root-url retry to avoid duplicate chats', async () => {
-        mockWaitForGeminiConfirmButton.mockResolvedValueOnce('Start research').mockResolvedValueOnce('');
-        mockGetCurrentGeminiUrl.mockResolvedValueOnce('https://gemini.google.com/app').mockResolvedValueOnce('https://gemini.google.com/app');
-        mockGetLatestGeminiAssistantResponse.mockResolvedValue('');
-        const result = await runCommand({ prompt: 'research this topic', timeout: 20 });
-        expect(mockSelectGeminiTool).toHaveBeenCalledTimes(2);
-        expect(mockSendGeminiMessage).toHaveBeenCalledTimes(1);
-        expect(mockWaitForGeminiConfirmButton).toHaveBeenCalledTimes(2);
+        expect(mockWaitForGeminiConfirmButton).toHaveBeenCalledTimes(1);
         expect(result).toEqual([{ status: 'confirm-not-found', url: 'https://gemini.google.com/app' }]);
     });
     it('attempts one more confirm click when still waiting for start research', async () => {

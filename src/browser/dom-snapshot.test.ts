@@ -13,6 +13,10 @@ import { afterEach, describe, it, expect, vi } from 'vitest';
 import { JSDOM } from 'jsdom';
 import { generateSnapshotJs, scrollToRefJs, getFormStateJs } from './dom-snapshot.js';
 
+import { buildFindJs, buildSemanticLocatorWaitJs } from './find.js';
+import { resolveTargetJs } from './target-resolver.js';
+import { installVisualRefOverlayJs, removeVisualRefOverlayJs } from './visual-refs.js';
+
 describe('generateSnapshotJs', () => {
 
   it('clamps maxDepth between 1 and 200', () => {
@@ -32,6 +36,43 @@ function page(html: string) {
 }
 
 describe('scroll and form scripts', () => {
+  it('shares live refs across snapshot, find, wait, form, scroll and overlay without annotating the page', async () => {
+    const { window } = page('<input aria-label="Title"><button>Save</button><div data-opencli-ref="9"></div>');
+    const doc = window.document;
+    window.Element.prototype.getBoundingClientRect = () => new window.DOMRect(10, 10, 100, 30);
+    window.Element.prototype.scrollIntoView = vi.fn();
+    const changes: MutationRecord[] = [];
+    const observer = new window.MutationObserver(records => changes.push(...records));
+    observer.observe(doc, { subtree: true, attributes: true });
+    const snapshot = window.eval(generateSnapshotJs({ paintOrderCheck: false }));
+    expect(snapshot).toContain('interactive: 2');
+    expect(window.eval(getFormStateJs())).toMatchObject({ orphanFields: expect.arrayContaining([expect.objectContaining({ ref: '1' })]) });
+    expect(window.eval(buildFindJs('input'))).toMatchObject({ entries: [{ ref: 1 }] });
+    const wait = await window.eval(buildSemanticLocatorWaitJs({ name: 'Save', role: 'button' }));
+    expect(wait).toMatchObject({ ref: 2, rect: { x: 60, y: 25 } });
+    expect(window.eval(scrollToRefJs('2'))).toMatchObject({ scrolled: true, tag: 'button' });
+    expect(window.eval(installVisualRefOverlayJs({ maxRefs: 2 }))).toEqual({ annotated: 2, truncated: false });
+    window.eval(removeVisualRefOverlayJs());
+    expect(doc.querySelector('[data-opencli-ref="9"]')).toBeTruthy();
+    expect(doc.querySelectorAll('[data-opencli-ref]')).toHaveLength(1);
+    expect([...changes, ...observer.takeRecords()]).toHaveLength(0);
+    observer.disconnect();
+  });
+
+  it('never lets an unrelated legacy annotation claim a detached live ref', () => {
+    const { window } = page('<button>Save</button>');
+    window.eval(generateSnapshotJs({ paintOrderCheck: false }));
+    window.document.body.innerHTML = '<button data-opencli-ref="1">Save</button>';
+    expect(window.eval(resolveTargetJs('1'))).toMatchObject({ ok: false, code: 'stale_ref' });
+    expect(window.__resolved).toBeFalsy();
+  });
+
+  it('supports explicit legacy DOM annotations', () => {
+    const { window } = page('<input>');
+    window.eval(generateSnapshotJs({ annotateRefs: true, paintOrderCheck: false }));
+    expect(window.document.querySelector('input')!.getAttribute('data-opencli-ref')).toBe('1');
+  });
+
   it.each(['data-opencli-ref', 'data-ref'])('scrolls the selected %s element and reports missing refs', (attribute) => {
     const dom = page(`<button ${attribute}="7">Target</button>`);
     const scroll = vi.fn();
@@ -39,6 +80,14 @@ describe('scroll and form scripts', () => {
     expect(dom.window.eval(scrollToRefJs('7'))).toEqual({ scrolled: true, tag: 'button', text: 'Target' });
     expect(scroll).toHaveBeenCalledWith({ behavior: 'smooth', block: 'center', inline: 'nearest' });
     expect(() => dom.window.eval(scrollToRefJs('missing'))).toThrow('Element not found');
+  });
+
+  it('never scrolls the first element of a copied ref', () => {
+    const { window } = page('<button data-opencli-ref="7">A</button><button data-opencli-ref="7">B</button>');
+    const scroll = vi.fn();
+    window.HTMLElement.prototype.scrollIntoView = scroll;
+    expect(() => window.eval(scrollToRefJs('7'))).toThrow();
+    expect(scroll).not.toHaveBeenCalled();
   });
 
   it('extracts labeled form and orphan fields while masking passwords', () => {
@@ -57,6 +106,21 @@ describe('scroll and form scripts', () => {
     expect(JSON.stringify(state)).not.toMatch(/secret|private/);
   });
 
+  it('masks passwords regardless of source casing and ignores hidden form subtrees', () => {
+    const dom = page(`<form><input type="PassWord" value="PASSWORD_MARKER">
+      <div style="display:none"><input value="PRIVATE_MARKER"></div></form>`);
+    for (const script of [getFormStateJs(), generateSnapshotJs({ paintOrderCheck: false })]) {
+      const output = JSON.stringify(dom.window.eval(script));
+      expect(output).toContain('••••');
+      expect(output).not.toContain('_MARKER');
+    }
+  });
+
+  it('resolves native labels for IDs containing selector punctuation', () => {
+    const dom = page(`<label for='name"1'>Name</label><input id='name"1'>`);
+    expect(dom.window.eval(getFormStateJs())).toMatchObject({ orphanFields: [{ label: 'Name' }] });
+  });
+
   it('emits search controls and compound information in a snapshot', () => {
     const dom = page('<label><input type="search" placeholder="Search"></label><input type="date" value="2026-10-16"><script>private_script</script>');
     const snapshot = dom.window.eval(generateSnapshotJs());
@@ -64,6 +128,98 @@ describe('scroll and form scripts', () => {
     expect(snapshot).toContain('compounds (');
     expect(snapshot).toContain('YYYY-MM-DD');
     expect(snapshot).not.toContain('private_script');
-    expect(dom.window.document.querySelector('input[type="search"]')!.hasAttribute('data-opencli-ref')).toBe(true);
+    expect(dom.window.eval(getFormStateJs())).toMatchObject({ orphanFields: expect.arrayContaining([expect.objectContaining({ ref: '1' })]) });
+  });
+});
+
+describe('interactive tables', () => {
+  it.each([false, true])('retains actionable controls, names and compound refs (interactiveOnly=%s)', interactiveOnly => {
+    const dom = page(`<div><table><tr><th>Actions</th></tr><tr><td>
+      <button><span>Details</span></button><input type="date">
+      <select aria-label="Team"><option>Sales</option></select>
+      <textarea aria-label="Comment"></textarea><span role="button">Follow up</span>
+      <fieldset disabled><input></fieldset><select disabled></select><button aria-disabled="true">Unavailable</button>
+      <input type="hidden" value="private-id"><div hidden><button>Private action</button></div>
+    </td></tr></table></div>`);
+    const { window } = dom;
+    const output = window.eval(generateSnapshotJs({ interactiveOnly, paintOrderCheck: false }));
+    const identities = window.__opencli_ref_identity;
+    const targets = Object.keys(identities).map(ref => {
+      expect(window.eval(resolveTargetJs(ref))).toMatchObject({ ok: true });
+      return window.__resolved;
+    });
+    for (const disabled of window.document.querySelectorAll('fieldset input, :disabled, [aria-disabled], [hidden] button')) {
+      expect(targets.includes(disabled)).toBe(false);
+    }
+    for (const node of window.document.querySelectorAll('td > :nth-child(-n+5)')) {
+      expect(targets.includes(node)).toBe(true);
+      const ref = String(targets.indexOf(node) + 1);
+      expect(output).toContain('[' + ref + ']');
+      expect(identities[ref].tag).toBe(node.localName);
+    }
+    expect(output).toContain('Details');
+    expect(output).toContain('YYYY-MM-DD');
+    expect(output).not.toMatch(/private-id|Private action/);
+  });
+
+  it('preserves links and framework controls rather than flattening them into a markdown table', () => {
+    const dom = page(`<table><tr><th>Report</th></tr><tr><td><a href="/file">Open</a></td></tr></table>
+      <table><tr><th>Other</th></tr><tr><td id="action">Edit</td></tr></table>`);
+    const { window } = dom;
+    const action = window.document.getElementById('action')!;
+    Object.assign(action, { _vei: { onClick() {} } });
+    const output = window.eval(generateSnapshotJs({ paintOrderCheck: false }));
+    for (const [i, el] of [window.document.querySelector('a')!, action].entries()) {
+      const ref = String(i + 1);
+      expect(window.eval(resolveTargetJs(ref))).toMatchObject({ ok: true });
+      expect(window.__resolved).toBe(el);
+      expect(output).toContain('[' + ref + ']');
+    }
+  });
+
+  it('does not leak CSS-hidden table rows or split text on a literal pipe', () => {
+    const dom = page(`<table><tr><th>Name</th></tr><tr><td>Alpha|Beta</td></tr>
+      <tr style="display:none"><td>HIDDEN_MARKER</td></tr></table>`);
+    const output = dom.window.eval(generateSnapshotJs({ paintOrderCheck: false }));
+    expect(output).not.toContain('HIDDEN_MARKER');
+    expect(output).toContain('Alpha\\|Beta');
+  });
+
+  it('does not leave a hidden ref shadowing a visible control after a fresh snapshot', () => {
+    const dom = page('<button id="old">Before</button><button id="live">After</button>');
+    const { window } = dom;
+    const snapshot = () => window.eval(generateSnapshotJs({ paintOrderCheck: false }));
+    snapshot();
+    window.document.getElementById('old')!.hidden = true;
+    snapshot();
+    expect(window.eval(resolveTargetJs('1'))).toMatchObject({ ok: true });
+    expect(window.__resolved).toBe(window.document.getElementById('live'));
+    expect(window.eval(resolveTargetJs('2'))).toMatchObject({ ok: false });
+  });
+
+  it('records the same identity for a collapsed interactive SVG as other controls', () => {
+    const { window } = page('<svg role="button" id="chart" aria-label="Expand chart"><title>Chart</title></svg>');
+    window.eval(generateSnapshotJs({ paintOrderCheck: false }));
+    expect(window.eval(resolveTargetJs('1'))).toMatchObject({ ok: true });
+    expect(window.__resolved).toBe(window.document.querySelector('svg'));
+    expect(window.__opencli_ref_identity['1']).toMatchObject({ tag: 'svg', id: 'chart', ariaLabel: 'Expand chart' });
+  });
+
+  it('keeps static tables compact and single-row controls addressable', () => {
+    const dom = page(`<table><tr><th>Name</th></tr><tr><td>Alice</td></tr></table>
+      <table><tr><td><button>Details</button></td></tr></table>`);
+    const output = dom.window.eval(generateSnapshotJs({ paintOrderCheck: false }));
+    expect(output).toContain('|table|');
+    expect(output).toContain('Alice');
+    expect(dom.window.eval(resolveTargetJs('1'))).toMatchObject({ ok: true });
+    expect(dom.window.__resolved).toBe(dom.window.document.querySelector('button'));
+    expect(output).toContain('interactive: 1');
+  });
+
+  it('omits invisible data even without layout boxes', () => {
+    const dom = page('<input type="hidden" value="private-id"><div style="display:none"><button>Private action</button></div>');
+    const output = dom.window.eval(generateSnapshotJs({ paintOrderCheck: false }));
+    expect(output).not.toMatch(/private-id|Private action/);
+    expect(dom.window.document.querySelector('[data-opencli-ref]')).toBeNull();
   });
 });

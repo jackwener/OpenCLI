@@ -82,6 +82,28 @@ describe('reddit search adapter', () => {
       .resolves.toHaveLength(1);
   });
 
+  it('rejects non-text permalinks without leaking a JavaScript type error', async () => {
+    const page = makePage({ kind: 'ok', rows: [{ data: { id: 'abc', title: 'Post', permalink: false } }] });
+    await expect(command.func(page, { query: 'x' })).rejects.toMatchObject({ code: 'COMMAND_EXEC' });
+  });
+
+  it('preserves actual zeros and distinguishes missing statistics', async () => {
+    const page = makePage({ kind: 'ok', rows: [
+      { data: { id: 'abc', title: 'Post', score: 0 } },
+      { data: { id: 'def', title: 'Other', num_comments: 0 } },
+    ] });
+    await expect(command.func(page, { query: 'x' })).resolves.toMatchObject([
+      { score: 0, comments: null, created_utc: null, url: 'https://www.reddit.com/comments/abc' },
+      { score: null, comments: 0, created_utc: null },
+    ]);
+  });
+
+  it.each([{ query: '  ' }, { sort: 'bad' }, { time: 'invalid' }])('rejects invalid filters before visiting the site (%j)', async options => {
+    const page = makePage({ kind: 'ok', rows: [] });
+    await expect(command.func(page, { query: 'x', ...options })).rejects.toMatchObject({ code: 'ARGUMENT' });
+    expect(page.goto).not.toHaveBeenCalled();
+  });
+
   it('converts HTML login walls into LoginWallError', async () => {
     const page = makePage({
       kind: 'login-wall',
@@ -114,7 +136,7 @@ describe('reddit search adapter', () => {
       .rejects.toMatchObject({ constructor: CommandExecutionError, hint: expect.stringContaining('Stop retrying') });
     await expect(command.func(makePage({ kind: 'malformed', detail: 'payload is missing data.children' }), { query: 'x' }))
       .rejects.toBeInstanceOf(CommandExecutionError);
-    await expect(command.func(makePage({ kind: 'exception', detail: 'bridge failed' }), { query: 'x' }))
-      .rejects.toThrow('bridge failed');
+    await expect(command.func(makePage({ kind: 'exception', detail: 'diagnostic-only' }), { query: 'x' }))
+      .rejects.toMatchObject({ code: 'COMMAND_EXEC', message: expect.not.stringContaining('diagnostic-only') });
   });
 });
