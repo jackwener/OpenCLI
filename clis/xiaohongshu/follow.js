@@ -28,6 +28,7 @@
  */
 import { cli, Strategy } from '@jackwener/opencli/registry';
 import { AuthRequiredError, CliError, CommandExecutionError } from '@jackwener/opencli/errors';
+import { READ_XHS_ENVELOPE_JS } from './comment-helpers.js';
 import { isXiaohongshuHost, PINIA_ACCESS_JS, requireXhsUserId, xhsProfileUrl } from './pinia-helpers.js';
 import { unwrapEvaluateResult } from './shared.js';
 
@@ -37,7 +38,14 @@ const VERIFY_WAIT_SECONDS = 1;
 /** Rounds of "leave the page, come back, re-read" used to defeat the SPA cache. */
 const REFETCH_ROUNDS = 2;
 const FOLLOWING_STATES = new Set(['follows', 'both']);
+const AUTH_ERROR_CODES = new Set([-100, 401]);
 export const UNVERIFIED_MARKER = 'FOLLOW_UNVERIFIED';
+
+function isAuthErrorCode(code) {
+    if (typeof code === 'number') return AUTH_ERROR_CODES.has(code);
+    if (typeof code === 'string' && code.trim() !== '') return AUTH_ERROR_CODES.has(Number(code));
+    return false;
+}
 
 function requireActionResult(payload, context) {
     const inner = unwrapEvaluateResult(payload);
@@ -63,9 +71,19 @@ function buildReadStatusScript() {
   if (__xhsLoggedOut()) return { ok: false, reason: 'login_wall' };
   const store = __xhsStore('user');
   if (!store) return { ok: false, reason: 'store_unavailable' };
+  const rawFetchingStatus = __xhsClone(store.userFetchingStatus);
+  const fetchingStatus = typeof rawFetchingStatus === 'string'
+    ? rawFetchingStatus.toLowerCase()
+    : (rawFetchingStatus && typeof rawFetchingStatus === 'object'
+      ? String(rawFetchingStatus._value ?? rawFetchingStatus.value ?? '').toLowerCase()
+      : '');
+  const isFetching = fetchingStatus === 'pending' || fetchingStatus === 'loading';
   const pageData = __xhsClone(store.userPageData) || {};
-  const fstatus = pageData.extraInfo && typeof pageData.extraInfo.fstatus === 'string' ? pageData.extraInfo.fstatus : null;
-  return { ok: true, fstatus, hydrated: Boolean(pageData.basicInfo && Object.keys(pageData.basicInfo).length) };
+  const fstatus = !isFetching && pageData.extraInfo && typeof pageData.extraInfo.fstatus === 'string'
+    ? pageData.extraInfo.fstatus
+    : null;
+  const hydrated = !isFetching && Boolean(pageData.basicInfo && Object.keys(pageData.basicInfo).length);
+  return { ok: true, fstatus, hydrated, fetchingStatus: fetchingStatus || null };
 })()
 `;
 }
@@ -78,6 +96,7 @@ function buildFollowScript(userId) {
     return `
 (async () => {
   ${PINIA_ACCESS_JS}
+  ${READ_XHS_ENVELOPE_JS}
   const targetUserId = ${JSON.stringify(userId)};
   if (__xhsLoggedOut()) return { ok: false, state: 'failed', reason: 'login_wall' };
   const store = __xhsStore('user');
@@ -88,15 +107,28 @@ function buildFollowScript(userId) {
     // POST /api/sns/web/v1/user/follow answers with the resulting relation.
     // Depending on the axios interceptor the body may arrive unwrapped or
     // still nested under a data property, so read both shapes.
-    const payload = response && typeof response === 'object' ? response : {};
-    const inner = payload.data && typeof payload.data === 'object' ? payload.data : {};
-    const fstatus = typeof payload.fstatus === 'string' ? payload.fstatus
-      : typeof inner.fstatus === 'string' ? inner.fstatus : null;
-    return { ok: true, state: 'followed', fstatus, response: payload };
+    const env = __xhsEnvelope(response);
+    if (env.rejected) {
+      return {
+        ok: false,
+        state: 'failed',
+        reason: 'api_error',
+        code: env.code,
+        message: env.msg || 'follow rejected',
+      };
+    }
+    const fstatus = typeof env.payload.fstatus === 'string' ? env.payload.fstatus
+      : typeof env.inner.fstatus === 'string' ? env.inner.fstatus : null;
+    return { ok: true, state: 'followed', fstatus, response: env.payload };
   } catch (err) {
     const data = err && err.data ? __xhsClone(err.data) : null;
-    const code = (data && (data.code !== undefined ? data.code : data.result && data.result.code)) ?? (err && err.code);
-    const msg = (data && (data.msg || data.message)) || (err && (err.msg || err.message)) || String(err);
+    const responseData = err && err.response && err.response.data ? __xhsClone(err.response.data) : null;
+    const body = data || responseData;
+    const code = (body && (body.code !== undefined ? body.code : body.result && body.result.code))
+      ?? (err && err.code)
+      ?? (err && err.response && err.response.status)
+      ?? (err && err.status);
+    const msg = (body && (body.msg || body.message)) || (err && (err.msg || err.message)) || String(err);
     return { ok: false, state: 'failed', reason: 'api_error', code: code === undefined ? null : code, message: String(msg) };
   }
 })()
@@ -146,7 +178,7 @@ async function readFollowStatus(page, retries = VERIFY_RETRIES, awaitFollowing =
             'Update opencli or report this with `opencli xiaohongshu follow <id> --verbose`.',
         );
     }
-    return typeof result.fstatus === 'string' ? result.fstatus : null;
+    return result.hydrated && typeof result.fstatus === 'string' ? result.fstatus : null;
 }
 
 /**
@@ -158,13 +190,14 @@ async function readFollowStatus(page, retries = VERIFY_RETRIES, awaitFollowing =
  * had actually landed was reported as a failure). Bouncing through /explore
  * unmounts it, so coming back forces a real refetch.
  */
-async function refetchFollowStatus(page, profileUrl) {
+async function refetchFollowStatus(page, profileUrl, userId) {
     let fstatus = null;
     for (let round = 0; round < REFETCH_ROUNDS; round += 1) {
         await page.goto('https://www.xiaohongshu.com/explore');
         await page.wait({ time: VERIFY_WAIT_SECONDS });
         await page.goto(profileUrl);
         await page.wait({ time: PROFILE_SETTLE_MS / 1000 });
+        await readCurrentProfileHref(page, userId);
         fstatus = await readFollowStatus(page, VERIFY_RETRIES, true);
         if (isFollowingState(fstatus)) return fstatus;
     }
@@ -217,8 +250,13 @@ cli({
 
             const result = requireActionResult(await page.evaluateOnce(buildFollowScript(userId)), 'follow-action');
             if (!result.ok) {
-                if (result.reason === 'login_wall') {
-                    throw new AuthRequiredError('www.xiaohongshu.com');
+                if (result.reason === 'login_wall' || isAuthErrorCode(result.code)) {
+                    throw new AuthRequiredError(
+                        'www.xiaohongshu.com',
+                        result.reason === 'api_error' && result.message
+                            ? `Xiaohongshu follow requires login: ${result.message} (code ${result.code})`
+                            : undefined,
+                    );
                 }
                 const detail = result.reason === 'api_error'
                     ? `${result.message ?? 'unknown API error'}${result.code !== null && result.code !== undefined ? ` (code ${result.code})` : ''}`
@@ -231,7 +269,7 @@ cli({
             let after = typeof result.fstatus === 'string' ? result.fstatus : null;
             if (!isFollowingState(after)) {
                 try {
-                    after = await refetchFollowStatus(page, url);
+                    after = await refetchFollowStatus(page, url, userId);
                 }
                 catch {
                     after = null;

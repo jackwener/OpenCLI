@@ -1,9 +1,30 @@
 import { describe, expect, it, vi } from 'vitest';
+import vm from 'node:vm';
 import { getRegistry } from '@jackwener/opencli/registry';
 import { ArgumentError, AuthRequiredError, CommandExecutionError } from '@jackwener/opencli/errors';
 
 import { __test__ } from './follow.js';
 import './unfollow.js';
+
+function runPiniaScript(script, { userStore = null, pathname = '/user/profile/5d8f88dc0000000001005d3a' } = {}) {
+    const stores = new Map();
+    if (userStore) stores.set('user', userStore);
+    const appEl = {
+        __vue_app__: {
+            config: {
+                globalProperties: {
+                    $pinia: { _s: stores },
+                },
+            },
+        },
+    };
+    return vm.runInNewContext(script, {
+        document: {
+            querySelector: (selector) => (selector === '#app' ? appEl : null),
+        },
+        location: { pathname },
+    });
+}
 
 function makePage(evaluateResults = [], evaluateOnceResults = []) {
     const evaluate = vi.fn();
@@ -52,7 +73,7 @@ describe('xiaohongshu follow', () => {
 
     it('re-reads through /explore when the API response carries no fstatus', async () => {
         const page = makePage(
-            [profileUrl, notFollowing, following],
+            [profileUrl, notFollowing, profileUrl, following],
             [{ ok: true, state: 'followed', response: {} }],
         );
         const result = await getCommand().func(page, { 'user-id': validId });
@@ -175,7 +196,14 @@ describe('xiaohongshu follow', () => {
         // failure because the SPA kept serving the pre-follow profile. This
         // command is not idempotent, so a retry would double-follow.
         const page = makePage(
-            [profileUrl, notFollowing, ...Array.from({ length: 12 }, () => notFollowing)],
+            [
+                profileUrl,
+                notFollowing,
+                profileUrl,
+                ...Array.from({ length: 5 }, () => notFollowing),
+                profileUrl,
+                ...Array.from({ length: 5 }, () => notFollowing),
+            ],
             [{ ok: true, state: 'followed' }],
         );
         const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
@@ -187,10 +215,140 @@ describe('xiaohongshu follow', () => {
                 status: 'followed-unverified',
                 verified: false,
             });
+            expect(page.goto).toHaveBeenCalledTimes(5);
             expect(stderr.mock.calls[0][0]).toBe('FOLLOW_UNVERIFIED\n');
         } finally {
             stderr.mockRestore();
         }
+    });
+
+    it('rejects resolved 2xx API error envelopes instead of reporting followed-unverified', async () => {
+        const userStore = {
+            loggedIn: true,
+            userFetchingStatus: 'success',
+            userPageData: { basicInfo: { nickname: 'target' }, extraInfo: { fstatus: 'none' } },
+            toFollow: vi.fn().mockResolvedValue({ success: false, code: 300011, msg: '当前账号存在异常' }),
+        };
+        const page = {
+            goto: vi.fn().mockResolvedValue(undefined),
+            wait: vi.fn().mockResolvedValue(undefined),
+            evaluate: vi.fn(async (script) => (
+                String(script).includes('location.href')
+                    ? profileUrl
+                    : runPiniaScript(String(script), { userStore })
+            )),
+            evaluateOnce: vi.fn(async (script) => runPiniaScript(String(script), { userStore })),
+        };
+        await expect(getCommand().func(page, { 'user-id': validId })).rejects.toSatisfy((err) => (
+            err instanceof CommandExecutionError && /当前账号存在异常 \(code 300011\)/.test(err.message)
+        ));
+        expect(userStore.toFollow).toHaveBeenCalledTimes(1);
+        expect(page.goto).toHaveBeenCalledTimes(1);
+    });
+
+    it('maps resolved and thrown auth error codes (-100 and 401) to AuthRequiredError', async () => {
+        for (const authResponse of [
+            { success: false, code: -100, msg: '无登录信息' },
+            { data: { success: false, code: -100, msg: '无登录信息' } },
+            { success: false, code: 401, msg: 'Unauthorized' },
+        ]) {
+            const userStore = {
+                loggedIn: true,
+                userFetchingStatus: 'success',
+                userPageData: { basicInfo: { nickname: 'target' }, extraInfo: { fstatus: 'none' } },
+                toFollow: vi.fn().mockResolvedValue(authResponse),
+            };
+            const page = {
+                goto: vi.fn().mockResolvedValue(undefined),
+                wait: vi.fn().mockResolvedValue(undefined),
+                evaluate: vi.fn(async (script) => (
+                    String(script).includes('location.href')
+                        ? profileUrl
+                        : runPiniaScript(String(script), { userStore })
+                )),
+                evaluateOnce: vi.fn(async (script) => runPiniaScript(String(script), { userStore })),
+            };
+            await expect(getCommand().func(page, { 'user-id': validId })).rejects.toBeInstanceOf(AuthRequiredError);
+            expect(page.goto).toHaveBeenCalledTimes(1);
+        }
+
+        const pageThrownAuth = makePage(
+            [profileUrl, notFollowing],
+            [{ ok: false, state: 'failed', reason: 'api_error', code: -100, message: '无登录信息' }],
+        );
+        await expect(getCommand().func(pageThrownAuth, { 'user-id': validId })).rejects.toBeInstanceOf(AuthRequiredError);
+    });
+
+    it('does not read stale userPageData when refetchFollowStatus redirects away from target profile', async () => {
+        let hrefCalls = 0;
+        let statusCalls = 0;
+        const otherProfileUrl = 'https://www.xiaohongshu.com/user/profile/5d8f88dc0000000001005d4b';
+        const page = {
+            goto: vi.fn().mockResolvedValue(undefined),
+            wait: vi.fn().mockResolvedValue(undefined),
+            evaluate: vi.fn(async (script) => {
+                if (String(script).includes('location.href')) {
+                    hrefCalls += 1;
+                    return hrefCalls === 1 ? profileUrl : otherProfileUrl;
+                }
+                statusCalls += 1;
+                // Initial read sees notFollowing; any post-redirect read would
+                // see stale/other-profile `following` if href were not rechecked.
+                return statusCalls === 1 ? notFollowing : following;
+            }),
+            evaluateOnce: vi.fn().mockResolvedValue({ ok: true, state: 'followed', fstatus: null }),
+        };
+        const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+        try {
+            const result = await getCommand().func(page, { 'user-id': validId });
+            expect(result[0]).toMatchObject({
+                ok: true,
+                already_following: false,
+                status: 'followed-unverified',
+                verified: false,
+            });
+            expect(hrefCalls).toBe(2);
+            expect(statusCalls).toBe(1);
+            expect(stderr.mock.calls[0][0]).toBe('FOLLOW_UNVERIFIED\n');
+        } finally {
+            stderr.mockRestore();
+        }
+    });
+
+    it('waits when store.userFetchingStatus is pending/loading instead of reading previous profile fstatus', async () => {
+        const userStore = {
+            loggedIn: true,
+            userFetchingStatus: 'pending',
+            // Reused tab still holds a previously visited followed profile.
+            userPageData: { basicInfo: { nickname: 'previous-user' }, extraInfo: { fstatus: 'follows' } },
+            toFollow: vi.fn().mockResolvedValue({ code: 0, success: true, data: { fstatus: 'follows' } }),
+        };
+        let statusReads = 0;
+        const page = {
+            goto: vi.fn().mockResolvedValue(undefined),
+            wait: vi.fn(async () => {
+                // After the first hydration wait, the target profile finishes fetching.
+                if (statusReads >= 1) {
+                    userStore.userFetchingStatus = 'success';
+                    userStore.userPageData = { basicInfo: { nickname: 'target-user' }, extraInfo: { fstatus: 'none' } };
+                }
+            }),
+            evaluate: vi.fn(async (script) => {
+                if (String(script).includes('location.href')) return profileUrl;
+                statusReads += 1;
+                return runPiniaScript(String(script), { userStore });
+            }),
+            evaluateOnce: vi.fn(async (script) => runPiniaScript(String(script), { userStore })),
+        };
+        const result = await getCommand().func(page, { 'user-id': validId });
+        expect(statusReads).toBe(2);
+        expect(userStore.toFollow).toHaveBeenCalledTimes(1);
+        expect(result[0]).toMatchObject({
+            ok: true,
+            already_following: false,
+            status: 'followed',
+            verified: true,
+        });
     });
 
     it('still reports followed-unverified when post-write refetch throws', async () => {
@@ -250,10 +408,70 @@ describe('xiaohongshu follow', () => {
             const status = __test__.buildReadStatusScript();
             expect(status).toContain("__xhsStore('user')");
             expect(status).toContain('fstatus');
+            expect(status).toContain('userFetchingStatus');
             const follow = __test__.buildFollowScript(validId);
             expect(follow).toContain('__vue_app__');
             expect(follow).toContain('$pinia');
             expect(follow).toContain('toFollow');
+        });
+
+        it('buildReadStatusScript treats pending/loading userFetchingStatus as unhydrated with null fstatus', () => {
+            for (const fetchingStatus of ['pending', 'loading']) {
+                const res = runPiniaScript(__test__.buildReadStatusScript(), {
+                    userStore: {
+                        loggedIn: true,
+                        userFetchingStatus: fetchingStatus,
+                        userPageData: { basicInfo: { nickname: 'stale' }, extraInfo: { fstatus: 'follows' } },
+                    },
+                });
+                expect(res).toMatchObject({ ok: true, fstatus: null, hydrated: false, fetchingStatus });
+            }
+            const ready = runPiniaScript(__test__.buildReadStatusScript(), {
+                userStore: {
+                    loggedIn: true,
+                    userFetchingStatus: 'success',
+                    userPageData: { basicInfo: { nickname: 'target' }, extraInfo: { fstatus: 'none' } },
+                },
+            });
+            expect(ready).toMatchObject({ ok: true, fstatus: 'none', hydrated: true, fetchingStatus: 'success' });
+        });
+
+        it('buildFollowScript detects resolved rejection envelopes and preserves valid responses', async () => {
+            const rejected = await runPiniaScript(__test__.buildFollowScript(validId), {
+                userStore: {
+                    loggedIn: true,
+                    toFollow: async () => ({ success: false, code: 300011, msg: '风控限制' }),
+                },
+            });
+            expect(rejected).toEqual({
+                ok: false,
+                state: 'failed',
+                reason: 'api_error',
+                code: 300011,
+                message: '风控限制',
+            });
+
+            const authRejected = await runPiniaScript(__test__.buildFollowScript(validId), {
+                userStore: {
+                    loggedIn: true,
+                    toFollow: async () => ({ success: false, code: -100 }),
+                },
+            });
+            expect(authRejected).toEqual({
+                ok: false,
+                state: 'failed',
+                reason: 'api_error',
+                code: -100,
+                message: 'follow rejected',
+            });
+
+            const okWithData = await runPiniaScript(__test__.buildFollowScript(validId), {
+                userStore: {
+                    loggedIn: true,
+                    toFollow: async () => ({ code: 0, success: true, data: { fstatus: 'follows' } }),
+                },
+            });
+            expect(okWithData).toMatchObject({ ok: true, state: 'followed', fstatus: 'follows' });
         });
     });
 });
