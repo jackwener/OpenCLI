@@ -1,11 +1,11 @@
-import { AuthRequiredError, CommandExecutionError } from '@jackwener/opencli/errors';
+import { coverageArg, paginateTimeline, timelineEntries, timelineLimit } from './pagination.js';
+import { AuthRequiredError } from '@jackwener/opencli/errors';
 import { cli, Strategy } from '@jackwener/opencli/registry';
-import { resolveTwitterQueryId, extractMedia, extractCard, extractQuotedTweet, describeTwitterApiError } from './shared.js';
-import { TWITTER_BEARER_TOKEN, applyTopByEngagement } from './utils.js';
+import { resolveTwitterQueryId, extractMedia, extractCard, extractQuotedTweet } from './shared.js';
+import { TWITTER_BEARER_TOKEN } from './utils.js';
 // ── Twitter GraphQL constants ──────────────────────────────────────────
 const HOME_TIMELINE_QUERY_ID = 'c-CzHF1LboFilMpsx4ZCrQ';
 const HOME_LATEST_TIMELINE_QUERY_ID = 'BKB7oi212Fi7kQtCBGE4zA';
-const MAX_PAGINATION_PAGES = 100;
 // Endpoint config: for-you uses GET HomeTimeline, following uses POST HomeLatestTimeline
 const TIMELINE_ENDPOINTS = {
     'for-you': { endpoint: 'HomeTimeline', method: 'GET', fallbackQueryId: HOME_TIMELINE_QUERY_ID },
@@ -73,7 +73,7 @@ function extractTweet(result, seen) {
         return null;
     seen.add(tw.rest_id);
     const u = tw.core?.user_results?.result;
-    const screenName = u?.legacy?.screen_name || u?.core?.screen_name || 'unknown';
+    const screenName = u?.legacy?.screen_name || u?.core?.screen_name || '';
     const bio = u?.legacy?.description || '';
     const noteText = tw.note_tweet?.note_tweet_results?.result?.text;
     const views = tw.views?.count ? parseInt(tw.views.count, 10) : 0;
@@ -88,55 +88,14 @@ function extractTweet(result, seen) {
         replies: l.reply_count || 0,
         views,
         created_at: l.created_at || '',
-        url: `https://x.com/${screenName}/status/${tw.rest_id}`,
+        url: `https://x.com/${screenName || 'i'}/status/${tw.rest_id}`,
         ...extractMedia(l),
         card: extractCard(tw),
         quoted_tweet: extractQuotedTweet(tw),
     };
 }
 function parseHomeTimeline(data, seen) {
-    const tweets = [];
-    let nextCursor = null;
-    // Both HomeTimeline and HomeLatestTimeline share the same response envelope
-    const instructions = data?.data?.home?.home_timeline_urt?.instructions || [];
-    for (const inst of instructions) {
-        for (const entry of inst.entries || []) {
-            const c = entry.content;
-            // Cursor entries
-            if (c?.entryType === 'TimelineTimelineCursor' || c?.__typename === 'TimelineTimelineCursor') {
-                if (c.cursorType === 'Bottom')
-                    nextCursor = c.value;
-                continue;
-            }
-            if (entry.entryId?.startsWith('cursor-bottom-')) {
-                nextCursor = c?.value || nextCursor;
-                continue;
-            }
-            // Single tweet entry
-            const tweetResult = c?.itemContent?.tweet_results?.result;
-            if (tweetResult) {
-                // Skip promoted content
-                if (c?.itemContent?.promotedMetadata)
-                    continue;
-                const tw = extractTweet(tweetResult, seen);
-                if (tw)
-                    tweets.push(tw);
-                continue;
-            }
-            // Conversation module (grouped tweets)
-            for (const item of c?.items || []) {
-                const nested = item.item?.itemContent?.tweet_results?.result;
-                if (nested) {
-                    if (item.item?.itemContent?.promotedMetadata)
-                        continue;
-                    const tw = extractTweet(nested, seen);
-                    if (tw)
-                        tweets.push(tw);
-                }
-            }
-        }
-    }
-    return { tweets, nextCursor };
+    return timelineEntries(data?.data?.home?.home_timeline_urt?.instructions, seen, extractTweet);
 }
 // ── CLI definition ────────────────────────────────────────────────────
 cli({
@@ -155,11 +114,12 @@ cli({
             help: 'Which home-timeline feed to read. Default for-you (algorithmic). Use following for the chronological feed of accounts you follow.',
         },
         { name: 'limit', type: 'int', default: 20, help: 'Maximum number of tweets to return (default 20).' },
+        coverageArg,
         { name: 'top-by-engagement', type: 'int', default: 0, help: 'When set to N>0, re-rank the timeline by weighted engagement (likes×1 + retweets×3 + replies×2 + bookmarks×5 + log10(views+1)×0.5) and return the top N. Default 0 keeps X\'s native ordering.' },
     ],
     columns: ['id', 'author', 'bio', 'text', 'likes', 'retweets', 'replies', 'views', 'created_at', 'url', 'has_media', 'media_urls', 'media_posters', 'media_durations', 'card', 'quoted_tweet', 'author_verified'],
     func: async (page, kwargs) => {
-        const limit = kwargs.limit || 20;
+        const limit = timelineLimit(kwargs.limit ?? 20);
         const timelineType = kwargs.type === 'following' ? 'following' : 'for-you';
         const { endpoint, method, fallbackQueryId } = TIMELINE_ENDPOINTS[timelineType];
         // Cookie context auto-established by framework pre-nav (Strategy.COOKIE + domain).
@@ -177,37 +137,17 @@ cli({
             'X-Twitter-Auth-Type': 'OAuth2Session',
             'X-Twitter-Active-User': 'yes',
         });
-        // Paginate — fetch in browser, parse in TypeScript
-        const allTweets = [];
-        const seen = new Set();
-        const seenCursors = new Set();
-        let cursor = null;
-        let consecutiveEmptyPages = 0;
-        // Runaway guard only; --limit, empty pages, and cursor exhaustion control normal pagination.
-        for (let i = 0; i < MAX_PAGINATION_PAGES && allTweets.length < limit; i++) {
-            const fetchCount = Math.min(40, limit - allTweets.length + 5); // over-fetch slightly for promoted filtering
-            const variables = buildTimelineVariables(timelineType, fetchCount, cursor);
-            const apiUrl = buildHomeTimelineUrl(queryId, endpoint, variables);
-            const data = await page.evaluate(`async () => {
-        const r = await fetch("${apiUrl}", { method: "${method}", headers: ${headers}, credentials: 'include' });
-        return r.ok ? await r.json() : { error: r.status };
-      }`);
-            if (data?.error) {
-                if (allTweets.length === 0)
-                    throw new CommandExecutionError(describeTwitterApiError(endpoint, data.error));
-                break;
-            }
-            const { tweets, nextCursor } = parseHomeTimeline(data, seen);
-            allTweets.push(...tweets);
-            consecutiveEmptyPages = tweets.length === 0 ? consecutiveEmptyPages + 1 : 0;
-            // Allow at most one empty page (e.g. promoted-only slice) before treating the stream as exhausted.
-            if (consecutiveEmptyPages >= 2 || !nextCursor || nextCursor === cursor || seenCursors.has(nextCursor))
-                break;
-            seenCursors.add(nextCursor);
-            cursor = nextCursor;
-        }
-        const trimmed = allTweets.slice(0, limit);
-        return applyTopByEngagement(trimmed, kwargs['top-by-engagement']);
+        return paginateTimeline(kwargs, {
+            operation: endpoint, limit, emptyPages: 2, parse: parseHomeTimeline,
+            fetchPage: async (cursor, remaining) => {
+                const variables = buildTimelineVariables(timelineType, Math.min(40, remaining + 5), cursor);
+                const apiUrl = buildHomeTimelineUrl(queryId, endpoint, variables);
+                return page.evaluate(`async () => {
+                    const r = await fetch("${apiUrl}", { method: "${method}", headers: ${headers}, credentials: 'include' });
+                    return r.ok ? await r.json() : { error: r.status };
+                }`);
+            },
+        });
     },
 });
 export const __test__ = {

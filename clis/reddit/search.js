@@ -1,9 +1,10 @@
+import { pageReadError } from '../_shared/browser-errors.js';
 import { fetchRankedRedditSearch } from './web-search.js';
 import { log } from '@jackwener/opencli/logger';
 import { ArgumentError, AuthRequiredError, CommandExecutionError } from '@jackwener/opencli/errors';
 import { throwIfLoginWall } from '@jackwener/opencli/utils';
 import { cli, Strategy } from '@jackwener/opencli/registry';
-import { redditFetchJson, throwRedditFetchFailure } from './api.js';
+import { rankedPost, redditFetchJson, throwRedditFetchFailure, unwrapEvaluateResult } from './api.js';
 
 function buildRedditSearchPath(kwargs) {
     const query = String(kwargs.query ?? '');
@@ -23,57 +24,6 @@ function buildRedditSearchPath(kwargs) {
         raw_json: '1',
     });
     return `${basePath}?${params.toString()}`;
-}
-
-function unwrapEvaluateResult(payload) {
-    if (payload && typeof payload === 'object' && !Array.isArray(payload)
-        && 'session' in payload && 'data' in payload) {
-        return payload.data;
-    }
-    return payload;
-}
-
-function decodeHtml(value) {
-    if (typeof value !== 'string' || !value) return '';
-    return value
-        .replace(/&amp;/g, '&')
-        .replace(/&lt;/g, '<')
-        .replace(/&gt;/g, '>')
-        .replace(/&quot;/g, '"')
-        .replace(/&#x27;/gi, "'")
-        .replace(/&#39;/g, "'");
-}
-
-function mapRedditSearchRow(child, index) {
-    const item = child?.data;
-    if (!item || typeof item !== 'object') {
-        throw new CommandExecutionError(`Reddit search row ${index + 1} was missing data.`);
-    }
-    const preview = item.preview?.images?.[0]?.source?.url || '';
-    const gallery = [];
-    const galleryItems = item.gallery_data?.items;
-    const media = item.media_metadata;
-    if (Array.isArray(galleryItems) && media) {
-        for (const entry of galleryItems) {
-            const source = media[entry?.media_id]?.s;
-            if (source?.u) gallery.push(decodeHtml(source.u));
-        }
-    }
-    return {
-        id: item.id || '',
-        title: item.title || '',
-        subreddit: item.subreddit_name_prefixed || '',
-        author: item.author || '',
-        score: item.score || 0,
-        comments: item.num_comments || 0,
-        url: item.permalink ? `https://www.reddit.com${item.permalink}` : '',
-        created_utc: item.created_utc || 0,
-        selftext: item.selftext || '',
-        post_hint: item.post_hint || '',
-        url_overridden_by_dest: decodeHtml(item.url_overridden_by_dest || ''),
-        preview_image_url: decodeHtml(preview),
-        gallery_urls: gallery,
-    };
 }
 
 function mapSearchResult(result) {
@@ -103,12 +53,12 @@ function mapSearchResult(result) {
         throw new CommandExecutionError(`Reddit search returned a malformed listing: ${result.detail}`);
     }
     if (result?.kind === 'exception') {
-        throw new CommandExecutionError(`Reddit search failed: ${result.detail}`);
+        throw new CommandExecutionError('Reddit search failed.', 'Check the browser connection.');
     }
     if (result?.kind !== 'ok' || !Array.isArray(result.rows)) {
-        throw new CommandExecutionError(`Unexpected Reddit search result: ${JSON.stringify(result)}`);
+        throw new CommandExecutionError('Unexpected Reddit search result.');
     }
-    return result.rows.map(mapRedditSearchRow);
+    return result.rows.map(rankedPost);
 }
 
 cli({
@@ -132,23 +82,37 @@ cli({
         if (!page) throw new CommandExecutionError('Browser session required for Reddit search');
         const limit = Number(kwargs.limit ?? 15);
         if (!Number.isInteger(limit) || limit < 1 || limit > 1000) throw new ArgumentError('Reddit search limit must be an integer from 1 to 1000.');
+        const query = String(kwargs.query ?? '').trim();
+        const subreddit = String(kwargs.subreddit ?? '').trim();
+        const sort = kwargs.sort ?? 'relevance';
+        const time = kwargs.time ?? 'all';
+        if (!query) throw new ArgumentError('Reddit search requires a non-empty query.');
+        if (!['relevance', 'hot', 'top', 'new', 'comments'].includes(sort)) {
+            throw new ArgumentError('Use one of relevance, hot, top, new or comments for --sort.');
+        }
+        if (!['hour', 'day', 'week', 'month', 'year', 'all'].includes(time)) {
+            throw new ArgumentError('Use one of hour, day, week, month, year or all for --time.');
+        }
+        const requestPath = buildRedditSearchPath({ query, subreddit, sort, time, limit });
         await page.goto('https://www.reddit.com');
-        const requestPath = buildRedditSearchPath(kwargs);
         const rawResult = await page.evaluate(`(async () => {
       const redditFetchJson = ${redditFetchJson.toString()};
       try {
         const fetchRankedRedditSearch = ${fetchRankedRedditSearch.toString()};
-        return await fetchRankedRedditSearch(${JSON.stringify(String(kwargs.query ?? ''))}, ${JSON.stringify(String(kwargs.subreddit ?? '').trim())}, ${JSON.stringify(String(kwargs.sort ?? 'relevance'))}, ${JSON.stringify(String(kwargs.time ?? 'all'))}, ${limit}, ${JSON.stringify(requestPath)});
-      } catch (error) {
-        return { kind: 'exception', detail: String(error?.message || error) };
+        return await fetchRankedRedditSearch(...${JSON.stringify([query, subreddit, sort, time, limit, requestPath])});
+      } catch {
+        return { kind: 'exception' };
       }
-    })()`);
+    })()`).catch(error => {
+            throw pageReadError(error, 'Reddit search unavailable.', 'Check the browser connection.');
+        });
         const result = unwrapEvaluateResult(rawResult);
         if (result?.kind === 'login-wall') {
-            throwIfLoginWall(result.sentinel, { url: requestPath });
+            throwIfLoginWall(result.sentinel, { url: '/search/' });
         }
         const rows = mapSearchResult(result).slice(0, limit);
         if (result.fallback) log.warn('Reddit web-search markup was unavailable; using legacy search ranking.');
+        if (result.listingFallback) log.warn('SECURITY_BLOCK on post details. Returning ranked search cards where details are unavailable. Body and media may be missing.');
         if (result.missing) log.warn(`Reddit did not return details for ${result.missing} ranked posts; preserving the remaining web-search order.`);
         if (result.capped) log.warn('Reddit search reached its 10-page pagination limit.');
         return rows;

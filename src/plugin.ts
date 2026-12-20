@@ -320,8 +320,10 @@ function pathExistsSync(p: string): boolean {
   try {
     fs.lstatSync(p);
     return true;
-  } catch {
-    return false;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return false;
+    throw err;
   }
 }
 
@@ -893,7 +895,20 @@ function updateLocalPlugin(
   lock: Record<string, LockEntry>,
   lockEntry?: LockEntry,
 ): void {
-  const pluginDir = fs.realpathSync(targetDir);
+  let pluginDir: string;
+  try {
+    pluginDir = fs.realpathSync(targetDir);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code !== 'ENOENT' && code !== 'ENOTDIR') {
+      throw err;
+    }
+    const sourcePath = lockEntry?.source.kind === 'local' ? lockEntry.source.path : targetDir;
+    throw new PluginError(
+      `Local plugin "${name}" source is missing: ${sourcePath}`,
+      `Restore the source directory, or run "opencli plugin uninstall ${name}" and reinstall the plugin.`,
+    );
+  }
 
   const validation = validatePluginStructure(pluginDir);
   if (!validation.valid) {
@@ -1175,8 +1190,8 @@ function isSymlinkSync(p: string): boolean {
  */
 export function updatePlugin(name: string): void {
   const targetDir = managedPluginPath(pluginsDir(), name);
-  if (!fs.existsSync(targetDir)) {
-    throw new Error(`Plugin "${name}" is not installed.`);
+  if (!pathExistsSync(targetDir)) {
+    throw new PluginError(`Plugin "${name}" is not installed.`, 'Run "opencli plugin list" to check installed names.');
   }
 
   const lock = readLockFile();
@@ -1540,6 +1555,12 @@ export function resolveEsbuildBin(): string | null {
  */
 function transpilePluginTs(pluginDir: string): void {
   try {
+    const tsFiles = fs.readdirSync(pluginDir).filter(file =>
+      file.endsWith('.ts') && !file.endsWith('.d.ts') && !file.endsWith('.test.ts')
+      && !fs.existsSync(path.join(pluginDir, file.replace(/\.ts$/, '.js')))
+    );
+    if (!tsFiles.length) return;
+
     const esbuildBin = resolveEsbuildBin();
 
     if (!esbuildBin) {
@@ -1550,18 +1571,8 @@ function transpilePluginTs(pluginDir: string): void {
       return;
     }
 
-    const files = fs.readdirSync(pluginDir);
-    const tsFiles = files.filter(f =>
-      f.endsWith('.ts') && !f.endsWith('.d.ts') && !f.endsWith('.test.ts')
-    );
-
     for (const tsFile of tsFiles) {
       const jsFile = tsFile.replace(/\.ts$/, '.js');
-      const jsPath = path.join(pluginDir, jsFile);
-
-      // Skip if .js already exists (plugin may ship pre-compiled)
-      if (fs.existsSync(jsPath)) continue;
-
       try {
         execFileSync(esbuildBin, [tsFile, `--outfile=${jsFile}`, '--format=esm', '--platform=node'], {
           cwd: pluginDir,

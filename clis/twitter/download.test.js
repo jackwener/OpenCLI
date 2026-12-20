@@ -602,11 +602,11 @@ describe('twitter download helpers', () => {
         const cmd = getRegistry().get('twitter/download');
         const dom = new JSDOM(`
             <article>
-                <a href="https://x.com/other/status/999">reply</a>
+                <a href="https://x.com/other/status/999"><time>reply</time></a>
                 <img src="https://pbs.twimg.com/media/replyImg?format=jpg&name=small" />
             </article>
             <article>
-                <a href="https://x.com/alice/status/555">focal</a>
+                <a href="https://x.com/alice/status/555"><time>focal</time></a>
                 <img src="https://pbs.twimg.com/media/focalImg?format=jpg&name=small" />
                 <div data-testid="videoComponent">
                     <video src="blob:https://x.com/abc-123"></video>
@@ -638,5 +638,10 @@ describe('twitter download helpers', () => {
             ],
             expect.objectContaining({ subdir: 'tweets' }),
         );
+
+        dom.window.document.querySelectorAll('article')[1].remove();
+        await expect(cmd.func(page, { 'tweet-url': 'https://x.com/alice/status/555' }))
+            .rejects.toMatchObject({ code: 'COMMAND_EXEC' });
+        expect(mockDownloadMedia).toHaveBeenCalledTimes(1);
     });
 });
