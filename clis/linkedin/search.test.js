@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { JSDOM } from 'jsdom';
 
 import { ArgumentError, AuthRequiredError } from '@jackwener/opencli/errors';
@@ -92,23 +92,32 @@ describe('linkedin decodeLinkedinRedirect', () => {
 });
 
 describe('linkedin enrichJobDetails (silent failure fix)', () => {
-    function makeFakePage({ evaluateResults = [], gotoFails = [], evaluateFails = [] } = {}) {
-        let evalCall = 0;
-        let gotoCall = 0;
+    const windows = [];
+    afterEach(() => { for (const w of windows.splice(0)) w.close(); });
+
+    function makeFakePage({ pages = [], gotoFails = [] } = {}) {
+        let dom;
+        let index = 0;
         return {
-            goto: vi.fn(async () => {
-                if (gotoFails[gotoCall++]) {
-                    throw new Error(gotoFails[gotoCall - 1]);
-                }
+            goto: vi.fn(async url => {
+                const error = gotoFails[index];
+                const html = pages[index++];
+                if (error) throw new Error(error);
+                dom = new JSDOM(html, { url, runScripts: 'outside-only' });
+                windows.push(dom.window);
             }),
-            wait: vi.fn(async () => undefined),
-            evaluate: vi.fn(async () => {
-                const idx = evalCall++;
-                if (evaluateFails[idx]) throw new Error(evaluateFails[idx]);
-                return evaluateResults[idx];
-            }),
+            sleep: vi.fn(),
+            evaluate: vi.fn(async script => dom.window.eval(script)),
         };
     }
+
+    it('stops reading subsequent jobs after an interrupted browser action', async () => {
+        const page = makeFakePage();
+        page.goto.mockRejectedValueOnce(Object.assign(new Error('diagnostic-only'), { code: 'cdp_timeout' }));
+        await expect(enrichJobDetails(page, [{ url: '123' }, { url: '234' }]))
+            .rejects.toMatchObject({ code: 'cdp_timeout', message: expect.not.stringContaining('diagnostic-only') });
+        expect(page.goto).toHaveBeenCalledTimes(1);
+    });
 
     it('surfaces detail_error="no url" when row has no URL (instead of silent empty string)', async () => {
         const page = makeFakePage();
@@ -125,25 +134,19 @@ describe('linkedin enrichJobDetails (silent failure fix)', () => {
     });
 
     it('surfaces detail_error="fetch failed: ..." when goto throws (no silent swallow)', async () => {
-        const page = makeFakePage({ gotoFails: ['network down'] });
+        const page = makeFakePage({ gotoFails: ['diagnostic-only'] });
         const out = await enrichJobDetails(page, [
             { rank: 1, title: 'Fetch Fail', company: 'X', url: 'https://www.linkedin.com/jobs/view/1' },
         ]);
         expect(out).toHaveLength(1);
         expect(out[0].description).toBeNull();
         expect(out[0].apply_url).toBeNull();
-        expect(out[0].detail_error).toMatch(/^fetch failed: .*network down/);
+        expect(out[0].detail_error).toMatch(/^fetch failed:/);
+        expect(out[0].detail_error).not.toContain('diagnostic-only');
     });
 
     it('surfaces detail_error="missing description" on empty description (signals upstream gap, not crash)', async () => {
-        const page = makeFakePage({
-            evaluateResults: [
-                false, // auth wall probe
-                true, // description wait
-                undefined, // expand-show-more click result (ignored)
-                { description: '', applyUrl: '' },
-            ],
-        });
+        const page = makeFakePage({ pages: ['<main><h1>Role</h1></main>'] });
         const out = await enrichJobDetails(page, [
             { rank: 1, title: 'Empty Desc', company: 'X', url: 'https://www.linkedin.com/jobs/view/2' },
         ]);
@@ -153,14 +156,7 @@ describe('linkedin enrichJobDetails (silent failure fix)', () => {
     });
 
     it('surfaces detail_error=null on a fully successful enrichment', async () => {
-        const page = makeFakePage({
-            evaluateResults: [
-                false, // auth wall probe
-                true, // description wait
-                undefined,
-                { description: '  An interesting role  ', applyUrl: 'https://example.com/apply' },
-            ],
-        });
+        const page = makeFakePage({ pages: ['<main><h1>Role</h1><div id="job-details">  An interesting role  </div><a href="https://example.com/apply">Apply</a></main>'] });
         const out = await enrichJobDetails(page, [
             { rank: 1, title: 'OK', company: 'X', url: 'https://www.linkedin.com/jobs/view/3' },
         ]);
@@ -172,20 +168,10 @@ describe('linkedin enrichJobDetails (silent failure fix)', () => {
     });
 
     it('processes multiple rows with mixed outcomes without aborting the batch', async () => {
-        const page = makeFakePage({
-            evaluateResults: [
-                // Row 1 (success)
-                false,
-                true,
-                undefined,
-                { description: 'Good', applyUrl: 'https://a.example/' },
-                // Row 3 (success — row 2 had no URL so didn't navigate)
-                false,
-                true,
-                undefined,
-                { description: 'Also good', applyUrl: 'https://b.example/' },
-            ],
-        });
+        const page = makeFakePage({ pages: [
+            '<main><h1>A</h1><div id="job-details">Good</div></main>',
+            '<main><h1>C</h1><div id="job-details">Also good</div></main>',
+        ] });
         const out = await enrichJobDetails(page, [
             { rank: 1, title: 'A', company: 'X', url: 'https://www.linkedin.com/jobs/view/10' },
             { rank: 2, title: 'B', company: 'X', url: '' },
@@ -199,8 +185,15 @@ describe('linkedin enrichJobDetails (silent failure fix)', () => {
         expect(page.goto).toHaveBeenCalledTimes(2);
     });
 
+    it('reads a localized description without the English heading', async () => {
+        const page = makeFakePage({ pages: ['<main><h1>Contador</h1><div id="job-details">Sobre a vaga Conciliar contas.</div></main>'] });
+        const [row] = await enrichJobDetails(page, [{ url: 'https://www.linkedin.com/jobs/view/5' }]);
+        expect(row).toMatchObject({ description: 'Sobre a vaga Conciliar contas.', detail_error: null });
+        expect(page.sleep).not.toHaveBeenCalled();
+    });
+
     it('throws AuthRequiredError on detail auth wall instead of burying it in detail_error', async () => {
-        const page = makeFakePage({ evaluateResults: [true] });
+        const page = makeFakePage({ pages: ['<title>Sign in</title>'] });
 
         await expect(enrichJobDetails(page, [
             { rank: 1, title: 'Needs Auth', company: 'X', url: 'https://www.linkedin.com/jobs/view/4' },
@@ -287,22 +280,4 @@ describe('linkedin job description lookup (localized UI, #2714)', () => {
         expect(descriptionText('<main><h1>Contador</h1><div id="job-details"></div></main>')).toBeNull();
     });
 
-    it('does not need English text for the description wait', async () => {
-        const page = {
-            goto: vi.fn(async () => undefined),
-            wait: vi.fn(async (options) => {
-                if (typeof options === 'object' && options.text) throw new Error('Text not found: ' + options.text);
-            }),
-            evaluate: vi.fn()
-                .mockResolvedValueOnce(false) // auth wall probe
-                .mockResolvedValueOnce(true) // description wait
-                .mockResolvedValueOnce(undefined) // expand
-                .mockResolvedValueOnce({ description: 'Sobre a vaga Conciliar contas.', applyUrl: '' }),
-        };
-        const out = await enrichJobDetails(page, [
-            { rank: 1, title: 'Contador', company: 'X', url: 'https://www.linkedin.com/jobs/view/5' },
-        ]);
-        expect(out[0]).toMatchObject({ description: 'Sobre a vaga Conciliar contas.', detail_error: null });
-        expect(page.wait).not.toHaveBeenCalledWith(expect.objectContaining({ text: expect.anything() }));
-    });
 });

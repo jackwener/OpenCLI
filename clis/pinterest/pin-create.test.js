@@ -1,4 +1,7 @@
-import { beforeAll, describe, expect, it } from 'vitest';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { getRegistry } from '@jackwener/opencli/registry';
 import { ArgumentError, AuthRequiredError, CommandExecutionError } from '@jackwener/opencli/errors';
 import { createPageMock } from '../test-utils.js';
@@ -31,14 +34,56 @@ const boardById = {
   resource_response: { data: { id: '999', name: 'My Board', url: '/janedoe/my-board/' } },
 };
 
+let tmpDir;
+let imageFile;
+let textFile;
+
+afterAll(() => {
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  delete globalThis.window;
+  delete globalThis.document;
+});
+
 beforeAll(() => {
+  tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-pinterest-'));
+  imageFile = path.join(tmpDir, 'photo.JPG');
+  textFile = path.join(tmpDir, 'notes.txt');
+  fs.writeFileSync(imageFile, 'fake-image-bytes');
+  fs.writeFileSync(textFile, 'not an image');
   cmd = getRegistry().get('pinterest/pin-create');
   expect(cmd?.func).toBeTypeOf('function');
 });
 
 describe('pinterest pin-create', () => {
-  it('rejects a local file path (URL required)', async () => {
-    await expect(cmd.func(createPageMock([]), { ...OK, image: './photo.jpg' })).rejects.toThrow(ArgumentError);
+  it('rejects a missing file, a non-image file, and a non-http URL before any request', async () => {
+    const page = createPageMock([]);
+    await expect(cmd.func(page, { ...OK, image: path.join(tmpDir, 'missing.jpg') })).rejects.toThrow(/image file not found/);
+    await expect(cmd.func(page, { ...OK, image: textFile })).rejects.toThrow(/unsupported image type/);
+    await expect(cmd.func(page, { ...OK, image: 'file:///tmp/a.jpg' })).rejects.toThrow(ArgumentError);
+    expect(page.evaluate).not.toHaveBeenCalled();
+  });
+
+  it('uploads a local image inline and sends the alt text', async () => {
+    const page = createPageMock([boardMeta('999'), created('42')]);
+    await cmd.func(page, { ...OK, image: imageFile, 'alt-text': 'a red sofa' });
+    const sent = JSON.parse(decodeURIComponent(page.evaluate.mock.calls[1][0].match(/data=([^"&]+)/)[1]));
+    expect(sent.options).toEqual({
+      board_id: '999',
+      image_base64: Buffer.from('fake-image-bytes').toString('base64'),
+      method: 'uploaded',
+      alt_text: 'a red sofa',
+    });
+  });
+
+  it('keeps scraping a remote image URL', async () => {
+    const page = createPageMock([boardMeta('999'), created('42')]);
+    await cmd.func(page, OK);
+    const sent = JSON.parse(decodeURIComponent(page.evaluate.mock.calls[1][0].match(/data=([^"&]+)/)[1]));
+    expect(sent.options).toEqual({ board_id: '999', image_url: 'https://example.com/a.jpg', method: 'scraped' });
   });
 
   it('throws ArgumentError on a board reference that is neither <username>/<slug> nor an id', async () => {
@@ -102,5 +147,55 @@ describe('pinterest pin-create', () => {
     const page = createPageMock([boardMeta('999'), sections]);
     await expect(cmd.func(page, { ...OK, section: 'birds' })).rejects.toThrow(/No section matching "birds"/);
     expect(page.evaluate).toHaveBeenCalledTimes(2); // nothing was created
+  });
+
+  it('stages >512 KB local images in <=256 KB chunks via evaluateOnce and cleans up window state in finally', async () => {
+    const largeFile = path.join(tmpDir, 'large.png');
+    const largeBuf = Buffer.alloc(600 * 1024, 0xab);
+    fs.writeFileSync(largeFile, largeBuf);
+    const expectedBase64 = largeBuf.toString('base64');
+
+    const fakeWindow = {};
+    globalThis.window = fakeWindow;
+    globalThis.document = { cookie: 'csrftoken=tok123' };
+
+    let receivedBody = null;
+    vi.stubGlobal('fetch', vi.fn(async (_url, init) => {
+      receivedBody = init.body;
+      return new Response(JSON.stringify(created('77')), { status: 200 });
+    }));
+
+    const evaluateOnce = vi.fn(async (script) => (0, eval)(script));
+    const page = createPageMock([boardMeta('999')], { evaluateOnce });
+
+    const rows = await cmd.func(page, { ...OK, image: largeFile, title: 'Big Pin' });
+    expect(rows[0].pinId).toBe('77');
+    expect(page.evaluate).toHaveBeenCalledTimes(1); // BoardResource/get read only
+    // 600 KB -> ~800 KB base64 -> >= 4 staging calls + 1 create + 1 finally cleanup
+    expect(evaluateOnce.mock.calls.length).toBeGreaterThanOrEqual(5);
+    for (const [script] of evaluateOnce.mock.calls) {
+      expect(script.length).toBeLessThan(256 * 1024);
+    }
+    const sent = JSON.parse(decodeURIComponent(receivedBody.match(/data=([^&]+)/)[1]));
+    expect(sent.options).toEqual({
+      board_id: '999',
+      method: 'uploaded',
+      title: 'Big Pin',
+      image_base64: expectedBase64,
+    });
+    expect(Object.getOwnPropertyNames(fakeWindow)).toEqual([]);
+
+    // Cleanup also runs when staging fails mid-transfer.
+    const failWindow = {};
+    globalThis.window = failWindow;
+    let callIndex = 0;
+    const failingOnce = vi.fn(async (script) => {
+      callIndex += 1;
+      if (callIndex === 2) throw new Error('bridge disconnected');
+      return (0, eval)(script);
+    });
+    const failPage = createPageMock([boardMeta('999')], { evaluateOnce: failingOnce });
+    await expect(cmd.func(failPage, { ...OK, image: largeFile })).rejects.toThrow(/bridge disconnected/);
+    expect(Object.getOwnPropertyNames(failWindow)).toEqual([]);
   });
 });

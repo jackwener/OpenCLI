@@ -3,6 +3,26 @@ import { describe, expect, it, vi } from 'vitest';
 import { sendGeminiMessage, readGeminiSnapshot } from './utils.js';
 
 describe('Gemini native composer input', () => {
+    it('checks the prompt at the point of submission', async () => {
+        const dom = new JSDOM('<form><div contenteditable="true" class="ql-editor" role="textbox"></div><button type="button" aria-label="Send">Send</button></form>',
+            { url: 'https://gemini.google.com/app', runScripts: 'outside-only' });
+        try {
+            const composer = dom.window.document.querySelector('[contenteditable]');
+            const button = dom.window.document.querySelector('button');
+            for (const node of dom.window.document.querySelectorAll('*')) {
+                node.getBoundingClientRect = () => ({ left: 0, right: 100, top: 0, bottom: 30, width: 100, height: 30 });
+            }
+            button.onclick = vi.fn();
+            const page = {
+                evaluate: async script => dom.window.eval(script),
+                wait: async () => {},
+                nativeType: async () => { composer.textContent = 'different draft'; },
+            };
+            await expect(sendGeminiMessage(page, 'hello')).rejects.toThrow(/composer|prompt/i);
+            expect(button.onclick).not.toHaveBeenCalled();
+            expect(composer.textContent).toBe('different draft');
+        } finally { dom.window.close(); }
+    });
     it('preserves rich editor paragraphs across consecutive native submissions', async () => {
         const dom = new JSDOM('<form><div contenteditable="true" role="textbox" aria-label="Enter a prompt for Gemini"><p><br></p></div><button type="button" aria-label="Send">Send</button></form>',
             { url: 'https://gemini.google.com/app', runScripts: 'outside-only' });

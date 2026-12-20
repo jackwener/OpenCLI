@@ -1,0 +1,8 @@
+{
+  "bundle": {
+    "resources": {
+      "../.runtime-resources/node_modules": "node_modules",
+      "uninstall.sh": "uninstall.sh"
+    }
+  }
+}

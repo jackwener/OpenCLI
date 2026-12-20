@@ -4,6 +4,7 @@ import { TWITTER_BEARER_TOKEN } from './utils.js';
 const QUERY_ID_PATTERN = /^[A-Za-z0-9_-]+$/;
 const SCREEN_NAME_PATTERN = /^[A-Za-z0-9_]{1,15}$/;
 const TWEET_PATH_PATTERN = /^\/(?:[^/]+|i)\/status\/(\d+)\/?$/;
+const TWEET_MEDIA_PATH_PATTERN = /^(\/(?:[^/]+|i)\/status\/(\d+))(?:\/(?:photo|video)\/\d+)?\/?$/;
 const TWEET_HOSTS = new Set(['x.com', 'twitter.com']);
 const SCREEN_NAME_HOSTS = new Set(['x.com', 'twitter.com', 'mobile.twitter.com']);
 const USER_BY_SCREEN_NAME_FEATURES = {
@@ -45,7 +46,7 @@ function isTwitterHost(hostname) {
         || hostname.endsWith('.twitter.com');
 }
 
-export function parseTweetUrl(rawUrl) {
+export function parseTweetUrl(rawUrl, options = {}) {
     const value = String(rawUrl ?? '').trim();
     if (!value) {
         throw new ArgumentError('twitter tweet URL cannot be empty', 'Example: opencli twitter retweet https://x.com/jack/status/20');
@@ -60,6 +61,21 @@ export function parseTweetUrl(rawUrl) {
     const hostname = parsed.hostname.toLowerCase();
     if (parsed.protocol !== 'https:' || !isTwitterHost(hostname)) {
         throw new ArgumentError(`Invalid tweet URL host: ${value}`, 'Use a full https://x.com/<user>/status/<id> URL');
+    }
+    if (options.allowMediaSuffix) {
+        const match = parsed.pathname.match(TWEET_MEDIA_PATH_PATTERN);
+        if (!match?.[2]) {
+            throw new ArgumentError(`Could not extract tweet ID from URL: ${value}`, 'Use a full https://x.com/<user>/status/<id> URL');
+        }
+        // Strip optional /photo/<n> or /video/<n> media lightbox suffix so
+        // media downloaders always navigate to the canonical status URL.
+        if (parsed.pathname !== match[1]) {
+            parsed.pathname = match[1];
+        }
+        return {
+            id: match[2],
+            url: parsed.toString(),
+        };
     }
     const match = parsed.pathname.match(TWEET_PATH_PATTERN);
     if (!match?.[1]) {
@@ -84,13 +100,14 @@ export function parseTweetUrl(rawUrl) {
  * Declared bindings (available to the embedding IIFE):
  *   - `tweetId`                       : the requested status id (string)
  *   - `__twGetStatusIdFromHref(href)` : extract status id from a link href, or null
- *   - `__twHasLinkToTarget(root)`     : true iff `root` contains any link to tweetId
+ *   - `__twOwned(article, selector)`  : controls on this post, excluding embedded content
+ *   - `__twUsable(el)`                : connected, visible and enabled
  *   - `findTargetArticle()`           : the <article> matching tweetId, or undefined
  */
 export function buildTwitterArticleScopeSource(tweetId) {
     return `
         const tweetId = ${JSON.stringify(tweetId)};
-        const __twTweetPathRe = /^\\/(?:[^/]+|i)\\/status\\/(\\d+)\\/?$/;
+        const __twTweetPathRe = ${TWEET_PATH_PATTERN};
         const __twIsTwitterHost = (hostname) => hostname === 'x.com'
             || hostname === 'twitter.com'
             || hostname.endsWith('.x.com')
@@ -106,10 +123,33 @@ export function buildTwitterArticleScopeSource(tweetId) {
                 return null;
             }
         };
-        const __twHasLinkToTarget = (root) => Array.from(root.querySelectorAll('a[href*="/status/"]'))
-            .some((link) => __twGetStatusIdFromHref(link.href) === tweetId);
-        const findTargetArticle = () => Array.from(document.querySelectorAll('article'))
-            .find(__twHasLinkToTarget);
+        const __twUsable = el => el.isConnected && !el.closest('[hidden],[inert],[aria-hidden="true"],:disabled,[aria-disabled="true"]')
+            && (el.checkVisibility?.({ visibilityProperty: true }) ?? true);
+        // A body link, embedded quote or child article does not identify its container.
+        const __twOwned = (article, selector) => Array.from(article.querySelectorAll(selector))
+            .filter(el => {
+                const embedded = el.closest('[data-testid="tweetText"], [data-testid="card.wrapper"], [data-testid="quoteTweet"], div[role="link"]');
+                return el.closest('article') === article && !article.contains(embedded);
+            });
+        const __twMatchesArticle = (article) => {
+            if (article.parentElement?.closest('article')) return false;
+            const times = __twOwned(article, 'time');
+            if (times.length !== 1) return false;
+            const permalink = times[0].closest('a[href]');
+            const analytics = __twOwned(article, 'a[href*="/analytics"]')
+                .filter(a => /\\/analytics\\/?$/.test(a.pathname))
+                .map(a => __twGetStatusIdFromHref(a.origin + a.pathname.replace(/\\/analytics\\/?$/, '')))
+                .filter(Boolean);
+            if (analytics.some(id => id !== tweetId)) return false;
+            if (permalink) return __twGetStatusIdFromHref(permalink.href) === tweetId;
+            // The focused status can render a plain time. Require independent
+            // per-card evidence, never infer its identity from position or ownership.
+            return __twGetStatusIdFromHref(window.location.href) === tweetId && analytics.includes(tweetId);
+        };
+        const findTargetArticle = () => {
+            const matches = Array.from(document.querySelectorAll('article')).filter(__twMatchesArticle);
+            return matches.length === 1 ? matches[0] : undefined;
+        };
     `;
 }
 
@@ -591,7 +631,7 @@ export function extractCard(tweet) {
  * via `twitter thread <id>` — keeping this slim avoids ballooning every
  * timeline/list/search response by 2-3x.
  */
-export function extractQuotedTweet(tweet) {
+export function extractQuotedTweet(tweet, { expandUrls = false } = {}) {
     const legacy = tweet?.legacy;
     if (!legacy?.is_quote_status) return null;
     const q = tweet?.quoted_status_result?.result
@@ -624,9 +664,10 @@ export function extractQuotedTweet(tweet) {
         ? qLegacyDisplayName
         : (typeof qCoreDisplayName === 'string' ? qCoreDisplayName : '');
     const qNoteText = qTw.note_tweet?.note_tweet_results?.result?.text;
-    const qText = (typeof qNoteText === 'string' && qNoteText.length > 0)
+    let qText = (typeof qNoteText === 'string' && qNoteText.length > 0)
         ? qNoteText
         : (typeof qLegacy.full_text === 'string' ? qLegacy.full_text : '');
+    if (expandUrls) qText = expandTweetUrls(qText, collectTweetUrlMap(qTw));
     const qMedia = extractMedia(qLegacy);
     const qCard = extractCard(qTw);
     if (!qText && !qMedia.has_media && !qCard) return null;
@@ -643,6 +684,135 @@ export function extractQuotedTweet(tweet) {
         media_durations: qMedia.media_durations,
     };
     if (qCard) out.card = qCard;
+    return out;
+}
+
+const T_CO_SHORT_URL_PATTERN = /^https?:\/\/t\.co\/[A-Za-z0-9]+$/i;
+
+/**
+ * Build a `t.co short URL -> expanded_url` map from a tweet node.
+ *
+ * Reads `legacy.entities.urls` (regular posts), the long-form
+ * `note_tweet.note_tweet_results.result.entity_set.urls` (posts whose text
+ * comes from `note_tweet`, whose links are only listed there), and the media
+ * entities (the trailing t.co for attached photos/videos).
+ */
+export function collectTweetUrlMap(tweet) {
+    const map = new Map();
+    const tw = tweet?.tweet && typeof tweet.tweet === 'object' ? tweet.tweet : tweet;
+    if (!tw || typeof tw !== 'object') return map;
+    const add = (urls) => {
+        if (!Array.isArray(urls)) return;
+        for (const u of urls) {
+            const shortUrl = typeof u?.url === 'string' ? u.url.trim() : '';
+            const expandedUrl = typeof u?.expanded_url === 'string' ? u.expanded_url.trim() : '';
+            if (shortUrl && T_CO_SHORT_URL_PATTERN.test(shortUrl) && expandedUrl && !map.has(shortUrl)) {
+                map.set(shortUrl, expandedUrl);
+            }
+        }
+    };
+    add(tw?.legacy?.entities?.urls);
+    add(tw?.note_tweet?.note_tweet_results?.result?.entity_set?.urls);
+    // Attached media also gets a trailing t.co in the text; its entity lives
+    // under `media`, with `expanded_url` pointing at the x.com photo/video page.
+    add(tw?.legacy?.entities?.media);
+    add(tw?.legacy?.extended_entities?.media);
+    return map;
+}
+
+/**
+ * Replace every `https://t.co/...` occurrence in `text` with its expanded URL
+ * from `urlMap` (see `collectTweetUrlMap`). Unknown short links are left as-is.
+ *
+ * Performs a single-pass replacement sorted longest-first with a boundary check
+ * so prefix-sharing t.co codes are never corrupted and expanded URLs are never
+ * re-expanded.
+ */
+export function expandTweetUrls(text, urlMap) {
+    if (
+        typeof text !== 'string'
+        || !text
+        || !urlMap
+        || typeof urlMap.keys !== 'function'
+        || typeof urlMap.get !== 'function'
+        || urlMap.size === 0
+    ) {
+        return text;
+    }
+    const keys = [...urlMap.keys()].filter((k) => typeof k === 'string' && k.length > 0);
+    if (keys.length === 0) return text;
+    keys.sort((a, b) => b.length - a.length);
+    const pattern = new RegExp(
+        keys.map((k) => {
+            const escaped = k.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            return /[A-Za-z0-9]$/.test(k) ? `${escaped}(?![A-Za-z0-9])` : escaped;
+        }).join('|'),
+        'g',
+    );
+    return text.replace(pattern, (match) => {
+        const expanded = urlMap.get(match);
+        return typeof expanded === 'string' && expanded ? expanded : match;
+    });
+}
+
+/**
+ * Extract the ORIGINAL tweet behind a repost.
+ *
+ * A repost row in a user timeline carries only a truncated `"RT @user: …"`
+ * string, the reposter as author, and no media of its own. The original lives
+ * under `legacy.retweeted_status_result.result` and is returned here in the
+ * same shape as `extractQuotedTweet` so consumers can recover the full text,
+ * the real author and the original's media.
+ *
+ * Returns `null` for non-reposts and for tombstoned / unavailable originals.
+ */
+export function extractRetweetedTweet(tweet, { expandUrls = false } = {}) {
+    const r = tweet?.legacy?.retweeted_status_result?.result;
+    if (!r || typeof r !== 'object') return null;
+    const rTw = r.tweet || r;
+    if (!rTw || typeof rTw !== 'object') return null;
+    if (typeof rTw.rest_id !== 'string' || !rTw.rest_id.trim()) return null;
+    const rId = rTw.rest_id.trim();
+    const rLegacy = rTw.legacy && typeof rTw.legacy === 'object' ? rTw.legacy : {};
+    const rUser = rTw.core?.user_results?.result;
+    const rLegacyScreenName = rUser?.legacy?.screen_name;
+    const rCoreScreenName = rUser?.core?.screen_name;
+    const rScreenName = typeof rLegacyScreenName === 'string' && rLegacyScreenName.trim()
+        ? rLegacyScreenName.trim()
+        : (typeof rCoreScreenName === 'string' && rCoreScreenName.trim() ? rCoreScreenName.trim() : '');
+    if (!SCREEN_NAME_PATTERN.test(rScreenName)) return null;
+    const rLegacyDisplayName = rUser?.legacy?.name;
+    const rCoreDisplayName = rUser?.core?.name;
+    const rDisplayName = typeof rLegacyDisplayName === 'string'
+        ? rLegacyDisplayName
+        : (typeof rCoreDisplayName === 'string' ? rCoreDisplayName : '');
+    const rNoteText = rTw.note_tweet?.note_tweet_results?.result?.text;
+    let rText = (typeof rNoteText === 'string' && rNoteText.length > 0)
+        ? rNoteText
+        : (typeof rLegacy.full_text === 'string' ? rLegacy.full_text : '');
+    if (expandUrls) rText = expandTweetUrls(rText, collectTweetUrlMap(rTw));
+    const rMedia = extractMedia(rLegacy);
+    const rCard = extractCard(rTw);
+    const rQuoted = extractQuotedTweet(rTw, { expandUrls });
+    if (!rText && !rMedia.has_media && !rCard && !rQuoted) return null;
+    const out = {
+        id: rId,
+        author: rScreenName,
+        name: rDisplayName,
+        text: rText,
+        likes: rLegacy.favorite_count || 0,
+        retweets: rLegacy.retweet_count || 0,
+        replies: rLegacy.reply_count || 0,
+        views: Number(rTw.views?.count) || 0,
+        created_at: typeof rLegacy.created_at === 'string' ? rLegacy.created_at : '',
+        url: `https://x.com/${rScreenName}/status/${rId}`,
+        has_media: rMedia.has_media,
+        media_urls: rMedia.media_urls,
+        media_posters: rMedia.media_posters,
+        media_durations: rMedia.media_durations,
+    };
+    if (rCard) out.card = rCard;
+    if (rQuoted) out.quoted_tweet = rQuoted;
     return out;
 }
 
@@ -695,6 +865,9 @@ export const __test__ = {
     extractAuthorAvatar,
     extractCard,
     extractQuotedTweet,
+    extractRetweetedTweet,
+    collectTweetUrlMap,
+    expandTweetUrls,
     parseTweetUrl,
     buildTwitterArticleScopeSource,
     looksLikePrivateTwitterTimeline,

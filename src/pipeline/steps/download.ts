@@ -21,9 +21,6 @@ import {
   requiresYtdlp,
   sanitizeFilename,
   generateFilename,
-  exportCookiesToNetscape,
-  getTempDir,
-  formatCookieHeader,
 } from '../../download/index.js';
 import { DownloadProgressTracker, formatBytes } from '../../download/progress.js';
 import { mapConcurrent } from '../../utils.js';
@@ -36,52 +33,13 @@ export interface DownloadResult {
   duration?: number;
 }
 
-
-
-/**
- * Extract cookies from browser page.
- */
-async function extractBrowserCookies(page: IPage, domain: string): Promise<string> {
-  try {
-    const cookies = await page.getCookies({ domain });
-    return formatCookieHeader(cookies);
-  } catch {
-    return '';
-  }
-}
-
-/**
- * Extract cookies as array for yt-dlp Netscape format.
- */
-async function extractCookiesArray(
-  page: IPage,
-  domain: string,
-): Promise<Array<{ name: string; value: string; domain: string; path: string; secure: boolean; httpOnly: boolean }>> {
-  try {
-    const cookies = await page.getCookies({ domain });
-    return cookies
-      .filter((cookie) => cookie.name)
-      .map((cookie) => ({
-        name: cookie.name,
-        value: cookie.value,
-        domain: cookie.domain,
-        path: cookie.path ?? '/',
-        secure: cookie.secure ?? false,
-        httpOnly: cookie.httpOnly ?? false,
-      }));
-  } catch {
-    return [];
-  }
-}
-
-function dedupeCookies(
-  cookies: Array<{ name: string; value: string; domain: string; path: string; secure: boolean; httpOnly: boolean }>,
-): Array<{ name: string; value: string; domain: string; path: string; secure: boolean; httpOnly: boolean }> {
-  const deduped = new Map<string, { name: string; value: string; domain: string; path: string; secure: boolean; httpOnly: boolean }>();
-  for (const cookie of cookies) {
-    deduped.set(`${cookie.domain}\t${cookie.path}\t${cookie.name}`, cookie);
-  }
-  return [...deduped.values()];
+// Query only the initial target, after skip and document decisions. The transport
+// checks the returned scopes again on redirects. Never fall back to an unscoped read.
+async function downloadCookies(page: IPage | null, url: string) {
+  if (!page || !URL.canParse(url)) return undefined;
+  const target = new URL(url);
+  if (!['https:', 'http:'].includes(target.protocol) || target.username || target.password) return undefined;
+  return page.getCookies({ url });
 }
 
 /**
@@ -106,6 +64,7 @@ interface DownloadParams {
   filename?: string;
   concurrency?: number;
   skip_existing?: boolean;
+  /** HTTP idle timeout in seconds. */
   timeout?: number;
   use_ytdlp?: boolean;
   ytdlp_args?: unknown;
@@ -156,42 +115,6 @@ export async function stepDownload(
   // Create progress tracker
   const tracker = new DownloadProgressTracker(items.length, showProgress);
 
-  // Cache cookie lookups per domain so mixed-domain batches stay isolated without repeated browser calls.
-  const cookieHeaderCache = new Map<string, Promise<string>>();
-  let cookiesFile: string | undefined;
-
-  if (page) {
-    // For yt-dlp, we need to export cookies to Netscape format
-    if (useYtdlp || items.some((item, index) => {
-      const url = String(render(urlTemplate, { args, data, item, index }));
-      return requiresYtdlp(url);
-    })) {
-      try {
-        const ytdlpDomains = [...new Set(items.flatMap((item, index) => {
-          const url = String(render(urlTemplate, { args, data, item, index }));
-          if (!useYtdlp && !requiresYtdlp(url)) return [];
-          try {
-            return [new URL(url).hostname];
-          } catch {
-            return [];
-          }
-        }))];
-        const cookiesArray = dedupeCookies(
-          (await Promise.all(ytdlpDomains.map((domain) => extractCookiesArray(page, domain)))).flat(),
-        );
-
-        if (cookiesArray.length > 0) {
-          const tempDir = getTempDir();
-          fs.mkdirSync(tempDir, { recursive: true });
-          cookiesFile = path.join(tempDir, `cookies_${Date.now()}.txt`);
-          exportCookiesToNetscape(cookiesArray, cookiesFile);
-        }
-      } catch {
-        // Ignore cookie extraction errors
-      }
-    }
-  }
-
   // Process downloads with concurrency
   type DownloadedItem = Record<string, unknown> & { _download: DownloadResult };
   const results = await mapConcurrent(items, concurrency, async (item, index): Promise<DownloadedItem> => {
@@ -214,7 +137,10 @@ export async function stepDownload(
     } else {
       filename = generateFilename(url, index);
     }
-    filename = sanitizeFilename(filename);
+    // A sanitized name can be empty (a template that renders to only
+    // punctuation). `path.join(dir, '')` is `dir` itself, so fall back to a
+    // URL-derived name rather than trying to write to the directory.
+    filename = sanitizeFilename(filename) || generateFilename(url, index);
 
     const destPath = path.join(dir, filename);
 
@@ -260,7 +186,7 @@ export async function stepDownload(
       } else if (shouldUseYtdlp) {
         // Use yt-dlp for video downloads
         result = await ytdlpDownload(url, destPath, {
-          cookiesFile,
+          browserCookies: await downloadCookies(page, url),
           extraArgs: ytdlpArgs,
           onProgress: (percent) => {
             if (progressBar) {
@@ -274,23 +200,8 @@ export async function stepDownload(
         }
       } else {
         // Direct HTTP download
-        let cookies = '';
-        if (page) {
-          try {
-            const targetDomain = new URL(url).hostname;
-            let cookiePromise = cookieHeaderCache.get(targetDomain);
-            if (!cookiePromise) {
-              cookiePromise = extractBrowserCookies(page, targetDomain);
-              cookieHeaderCache.set(targetDomain, cookiePromise);
-            }
-            cookies = await cookiePromise;
-          } catch {
-            cookies = '';
-          }
-        }
-
         result = await httpDownload(url, destPath, {
-          cookies,
+          browserCookies: await downloadCookies(page, url),
           timeout,
           onProgress: (received, total) => {
             if (progressBar) {
@@ -326,15 +237,6 @@ export async function stepDownload(
       } as DownloadResult,
     };
   });
-
-  // Cleanup temp cookie file
-  if (cookiesFile && fs.existsSync(cookiesFile)) {
-    try {
-      fs.unlinkSync(cookiesFile);
-    } catch {
-      // Ignore cleanup errors
-    }
-  }
 
   // Show summary
   tracker.finish();

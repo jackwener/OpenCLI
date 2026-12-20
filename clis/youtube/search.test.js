@@ -316,7 +316,41 @@ describe('youtube search', () => {
             duration: 'CHANNEL',
             published: '',
             url: 'https://www.youtube.com/@OpenAI',
+            // Ids and numeric counts alongside the display text.
+            channel_id: 'channel-id',
+            handle: '@OpenAI',
+            subscribers: '2M subscribers',
+            subscribers_count: 2000000,
+            video_count: null,
+            description: null,
         }]);
+    });
+
+    it('does not copy videoCountText into subscribers when subscriberCountText holds the handle', async () => {
+        const item = {
+            channelRenderer: {
+                channelId: 'UCvideoonly',
+                title: { simpleText: 'Handle Channel' },
+                subscriberCountText: { simpleText: '@handle' },
+                videoCountText: { simpleText: '345 videos' },
+                navigationEndpoint: {
+                    browseEndpoint: { browseId: 'UCvideoonly', canonicalBaseUrl: '/@handle' },
+                    commandMetadata: { webCommandMetadata: { url: '/@handle' } },
+                },
+            },
+        };
+        const page = makePage({ initialData: payload([item]) });
+        const [row] = await getRegistry().get('youtube/search').func(page, {
+            query: 'handle', type: 'channel', limit: 1,
+        });
+        expect(row).toMatchObject({
+            channel_id: 'UCvideoonly',
+            handle: '@handle',
+            subscribers: null,
+            subscribers_count: null,
+            video_count: 345,
+            views: '345 videos',
+        });
     });
 
     it('normalizes current playlist lockup results', async () => {
@@ -426,10 +460,88 @@ describe('youtube search', () => {
         expect(page.__fetchMock).toHaveBeenCalledTimes(10);
     });
 
+    it.each([false, true])('reads the last fetched page in both modes (partial=%s)', async (partial) => {
+        const responses = Array.from({ length: 10 }, (_, index) =>
+            response(payload(index === 9
+                ? [video('last'), continuation('cursor-10')]
+                : [continuation(`cursor-${index + 1}`)])));
+        const page = makePage({
+            initialData: payload([video('first'), continuation('cursor-0')]),
+            responses,
+        });
+        const rows = await getRegistry().get('youtube/search').func(page, { query: 'test', limit: partial ? 5 : 2, partial });
+        expect(rows.map(row => row.video_id)).toEqual(['first', 'last']);
+        expect(rows.map(row => row.rank)).toEqual([1, 2]);
+        expect(page.__fetchMock).toHaveBeenCalledTimes(10);
+    });
+
+    it('still rejects the page cap with --partial when no rows were found', async () => {
+        const responses = Array.from({ length: 10 }, (_, index) =>
+            response(payload([continuation(`cursor-${index + 1}`)])));
+        const page = makePage({
+            initialData: payload([continuation('cursor-0')]),
+            responses,
+        });
+        await expect(getRegistry().get('youtube/search').func(page, { query: 'test', limit: 2, partial: true }))
+            .rejects.toBeInstanceOf(CommandExecutionError);
+    });
+
+    it('returns accumulated rows on a repeated cursor when --partial is set', async () => {
+        const page = makePage({
+            initialData: payload([video('first'), continuation('same')]),
+            responses: [response(payload([video('second'), continuation('same')]))],
+        });
+        const rows = await getRegistry().get('youtube/search').func(page, { query: 'test', limit: 5, partial: true });
+        expect(rows.map(row => row.video_id)).toEqual(['first', 'second']);
+    });
+
+    it('keeps continuation failures as errors even with --partial', async () => {
+        const page = makePage({
+            initialData: payload([video('first'), continuation('next')]),
+            responses: [response({}, { status: 500 })],
+        });
+        await expect(getRegistry().get('youtube/search').func(page, { query: 'test', limit: 5, partial: true }))
+            .rejects.toBeInstanceOf(CommandExecutionError);
+    });
+
     it('rejects malformed rows instead of silently dropping them', async () => {
         const page = makePage({ initialData: payload([video('first', { title: '' })]) });
         await expect(getRegistry().get('youtube/search').func(page, { query: 'test', limit: 1 }))
             .rejects.toBeInstanceOf(CommandExecutionError);
+    });
+
+    it.each([
+        null, {}, { contents: { items: 'not an array' } },
+        { header: { items: [] } }, payload([{ unrecognizedRenderer: {} }]),
+        payload([video('')]), payload([continuation('')]),
+        payload([video('second', { url: '/watch?v=other' })]),
+    ])('does not call damaged continuation data a natural end with --partial (%#)', async next => {
+        const page = makePage({
+            initialData: payload([video('first'), continuation('next')]), responses: [response(next)],
+        });
+        await expect(getRegistry().get('youtube/search').func(page, { query: 'test', partial: true }))
+            .rejects.toBeInstanceOf(CommandExecutionError);
+    });
+
+    it('keeps an explicit end of results and distinguishes missing duration from a live broadcast', async () => {
+        const live = video('live', { duration: '' });
+        live.videoRenderer.badges = [{ metadataBadgeRenderer: { style: 'BADGE_STYLE_TYPE_LIVE_NOW' } }];
+        const page = makePage({
+            initialData: payload([video('first', { duration: '' }), live, continuation('next')]),
+            responses: [response({ onResponseReceivedCommands: [{ appendContinuationItemsAction: { continuationItems: [] } }] })],
+        });
+        const rows = await getRegistry().get('youtube/search').func(page, { query: 'test' });
+        expect(rows.map(r => r.duration)).toEqual([null, 'LIVE']);
+    });
+
+    it.each([
+        { fetchImpl: vi.fn().mockRejectedValue(new Error('diagnostic-only')) },
+        { responses: [response(null, { jsonError: new SyntaxError('diagnostic-only') })] },
+        { responses: [response({ error: { message: 'diagnostic-only' } })] },
+    ])('keeps untrusted continuation diagnostics out of the CLI error (%#)', async options => {
+        const page = makePage({ initialData: payload([video('first'), continuation('next')]), ...options });
+        await expect(getRegistry().get('youtube/search').func(page, { query: 'test', partial: true }))
+            .rejects.toMatchObject({ code: 'COMMAND_EXEC', message: expect.not.stringContaining('diagnostic-only') });
     });
 
     it('reports valid empty results as EmptyResultError', async () => {
