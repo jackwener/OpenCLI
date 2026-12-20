@@ -39150,7 +39150,9 @@
       "tweets",
       "likes",
       "verified",
-      "created_at"
+      "created_at",
+      "avatar",
+      "user_id"
     ],
     "type": "js",
     "modulePath": "twitter/profile.js",
@@ -39342,7 +39344,7 @@
   {
     "site": "twitter",
     "name": "search",
-    "description": "Search Twitter/X for tweets, with optional --from / --has / --exclude / --product filters mapped to X's search operators",
+    "description": "Search Twitter/X for tweets (or accounts with --type people), with optional --from / --has / --exclude / --product filters mapped to X's search operators",
     "access": "read",
     "domain": "x.com",
     "strategy": "cookie",
@@ -39360,17 +39362,28 @@
         "type": "string",
         "default": "top",
         "required": false,
-        "help": "Legacy alias for --product. Kept for backwards compatibility; if --product is set it wins.",
+        "help": "Legacy alias for --product. Kept for backwards compatibility; if --product is set it wins. Tweet search only (rejected with --type people).",
         "choices": [
           "top",
           "live"
         ]
       },
       {
+        "name": "type",
+        "type": "string",
+        "default": "tweets",
+        "required": false,
+        "help": "tweets (default) returns tweet rows; people reads the People tab and returns account rows {user_id, screen_name, name, bio, followers, verified, url, avatar}.",
+        "choices": [
+          "tweets",
+          "people"
+        ]
+      },
+      {
         "name": "product",
         "type": "string",
         "required": false,
-        "help": "Which X search tab to read: top (default), live (Latest), photos, videos. Maps to the f= URL param.",
+        "help": "Which X search tab to read: top (default), live (Latest), photos, videos. Maps to the f= URL param. Tweet search only (rejected with --type people).",
         "choices": [
           "top",
           "live",
@@ -39382,13 +39395,13 @@
         "name": "from",
         "type": "string",
         "required": false,
-        "help": "Restrict to tweets authored by <user>. Leading @ is stripped. Equivalent to appending `from:<user>` to the query."
+        "help": "Restrict to tweets authored by <user>. Leading @ is stripped. Equivalent to appending `from:<user>` to the query. Tweet search only (rejected with --type people)."
       },
       {
         "name": "has",
         "type": "string",
         "required": false,
-        "help": "Restrict to tweets that have media|images|videos|links|replies. Maps to X's `filter:<has>` operator.",
+        "help": "Restrict to tweets that have media|images|videos|links|replies. Maps to X's `filter:<has>` operator. Tweet search only (rejected with --type people).",
         "choices": [
           "media",
           "images",
@@ -39401,7 +39414,7 @@
         "name": "exclude",
         "type": "string",
         "required": false,
-        "help": "Exclude tweets matching <type>: replies|retweets|media|links. Maps to X's `-filter:<x>` operator (retweets → -filter:nativeretweets).",
+        "help": "Exclude tweets matching <type>: replies|retweets|media|links. Maps to X's `-filter:<x>` operator (retweets → -filter:nativeretweets). Tweet search only (rejected with --type people).",
         "choices": [
           "replies",
           "retweets",
@@ -39414,7 +39427,7 @@
         "type": "int",
         "default": 15,
         "required": false,
-        "help": "Maximum number of tweets to return (default 15). Result count after server-side filtering."
+        "help": "Maximum number of results to return (default 15). Result count after server-side filtering."
       },
       {
         "name": "coverage",
@@ -39428,7 +39441,7 @@
         "type": "int",
         "default": 0,
         "required": false,
-        "help": "When set to N>0, re-rank the results by weighted engagement (likes×1 + retweets×3 + replies×2 + bookmarks×5 + log10(views+1)×0.5) and return the top N. Default 0 keeps X's native ordering."
+        "help": "When set to N>0, re-rank tweet results by weighted engagement (likes×1 + retweets×3 + replies×2 + bookmarks×5 + log10(views+1)×0.5) and return the top N. Default 0 keeps X's native ordering. Tweet search only (rejected with --type people)."
       }
     ],
     "columns": [
@@ -39449,6 +39462,12 @@
       "media_durations",
       "card",
       "quoted_tweet",
+      "user_id",
+      "screen_name",
+      "name",
+      "followers",
+      "verified",
+      "avatar",
       "author_verified"
     ],
     "type": "js",
