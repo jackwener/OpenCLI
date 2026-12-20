@@ -12,7 +12,6 @@
  */
 import { cli, Strategy } from '@jackwener/opencli/registry';
 import { ArgumentError, AuthRequiredError, CliError, CommandExecutionError, EmptyResultError } from '@jackwener/opencli/errors';
-import { formatCookieHeader } from '@jackwener/opencli/download';
 import { downloadMedia } from '@jackwener/opencli/download/media-download';
 import {
     resolveTwitterOperationMetadata,
@@ -501,7 +500,6 @@ async function downloadUserMedia(page, username, limit, output) {
     return downloadTwitterMedia(trimmed, {
         output,
         subdir: username,
-        cookies: formatCookieHeader(cookies),
         browserCookies: cookies,
         filenamePrefix: username,
         ytdlpExtraArgs: ['--merge-output-format', 'mp4'],
@@ -544,7 +542,7 @@ async function fetchSingleTweetMediaGraphql(page, target, ct0) {
 async function downloadSingleTweet(page, tweetUrl, output) {
     const target = parseTweetUrl(tweetUrl, { allowMediaSuffix: true });
     await page.goto(target.url);
-    const cookies = await page.getCookies({ domain: 'x.com' });
+    const cookies = await page.getCookies({ url: 'https://x.com' });
     const ct0 = cookies.find((c) => c.name === 'ct0')?.value || null;
 
     let items = null;
@@ -560,9 +558,10 @@ async function downloadSingleTweet(page, tweetUrl, output) {
         items = unwrapBrowserResult(await page.evaluate(`
           (() => {
             ${buildTwitterArticleScopeSource(target.id)}
-            const root = findTargetArticle() || document;
+            const root = findTargetArticle();
+            if (!root) return null;
             const out = [];
-            root.querySelectorAll('img[src*="pbs.twimg.com/media"]').forEach(img => {
+            __twOwned(root, 'img[src*="pbs.twimg.com/media"]').forEach(img => {
               let src = img.src || '';
               if (/([?&])name=\\w+/.test(src)) {
                 src = src.replace(/([?&])name=\\w+/, '$1name=large');
@@ -572,14 +571,14 @@ async function downloadSingleTweet(page, tweetUrl, output) {
               if (src) out.push({ type: 'image', url: src });
             });
             let hasDirectVideo = false;
-            root.querySelectorAll('video').forEach(video => {
+            __twOwned(root, 'video').forEach(video => {
               const src = video.currentSrc || video.src || video.querySelector('source')?.src || '';
               if (src && !src.startsWith('blob:')) {
                 hasDirectVideo = true;
                 out.push({ type: 'video', url: src });
               }
             });
-            if (!hasDirectVideo && root.querySelector('[data-testid="videoPlayer"], [data-testid="videoComponent"]')) {
+            if (!hasDirectVideo && __twOwned(root, '[data-testid="videoPlayer"], [data-testid="videoComponent"]').length) {
               out.push({ type: 'video-tweet', url: ${JSON.stringify(target.url)} });
             }
             return out;
@@ -587,6 +586,9 @@ async function downloadSingleTweet(page, tweetUrl, output) {
         `));
     }
 
+    if (items === null) {
+        throw new CommandExecutionError('Could not identify the requested tweet for download.', 'Check the tweet URL and visibility.');
+    }
     if (!Array.isArray(items)) {
         throw new CommandExecutionError('Twitter tweet media extraction returned malformed payload');
     }
@@ -604,7 +606,6 @@ async function downloadSingleTweet(page, tweetUrl, output) {
     return downloadTwitterMedia(unique, {
         output,
         subdir: 'tweets',
-        cookies: formatCookieHeader(cookies),
         browserCookies: cookies,
         filenamePrefix: 'tweet',
         ytdlpExtraArgs: ['--merge-output-format', 'mp4'],

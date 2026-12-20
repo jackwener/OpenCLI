@@ -1,16 +1,14 @@
-import { normalizeOutputFormat } from '../output-format.js';
+import { normalizeOutputFormat, OUTPUT_FORMAT_HELP } from '../output-format.js';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { loadLazyCommand } from '../adapter-loader.js';
 import { Command, InvalidArgumentError, Option } from 'commander';
 import { getOpenCliConfigDir } from '../config-paths.js';
 import { AuthRequiredError, CommandExecutionError, CliError, getErrorMessage } from '../errors.js';
-import { executeCommand } from '../execution.js';
 import {
   type BrowserCliCommand,
   type CliCommand,
-  type CommandArgs,
-  type InternalCliCommand,
+  type SiteSessionMode,
   fullName,
   getRegistry,
 } from '../registry.js';
@@ -139,13 +137,6 @@ function authWhoamiCommands(): CliCommand[] {
       return cmd.name === 'whoami' && cmd.browser === true && cmd.access === 'read';
     })
     .sort((a, b) => a.site.localeCompare(b.site));
-}
-
-async function loadLazyCommand(cmd: CliCommand): Promise<CliCommand> {
-  const internal = cmd as InternalCliCommand;
-  if (!internal._lazy || !internal._modulePath) return cmd;
-  await import(pathToFileURL(internal._modulePath).href);
-  return getRegistry().get(fullName(cmd)) ?? cmd;
 }
 
 function withTimeoutArg(cmd: CliCommand, timeoutSeconds: number): CliCommand {
@@ -297,7 +288,24 @@ function refreshRowForError(
   };
 }
 
-async function runQuick(cmd: CliCommand, opts: { timeoutSeconds: number; profile?: string }): Promise<AuthStatusRow> {
+// Resolve the executor once for each batch, before starting concurrent probes.
+async function createProbe(timeoutSeconds: number, profile: string | undefined, siteSession: SiteSessionMode) {
+  const { executeCommand } = await import('../execution.js');
+  return {
+    timeoutSeconds,
+    profile,
+    execute: (cmd: CliCommand) => executeCommand(cmd, { timeout: timeoutSeconds }, false, {
+      siteSession,
+      keepTab: String(siteSession === 'persistent'),
+      windowMode: 'background',
+      ...(profile ? { profile } : {}),
+    }),
+  };
+}
+
+type ProbeOptions = Awaited<ReturnType<typeof createProbe>>;
+
+async function runQuick(cmd: CliCommand, opts: ProbeOptions): Promise<AuthStatusRow> {
   try {
     const loaded = await loadLazyCommand(cmd);
     const quickCmd = quickCheckCommand(loaded, opts.timeoutSeconds);
@@ -312,12 +320,7 @@ async function runQuick(cmd: CliCommand, opts: { timeoutSeconds: number; profile
       };
     }
 
-    const result = await executeCommand(quickCmd, { timeout: opts.timeoutSeconds } as CommandArgs, false, {
-      siteSession: 'ephemeral',
-      keepTab: 'false',
-      windowMode: 'background',
-      ...(opts.profile ? { profile: opts.profile } : {}),
-    });
+    const result = await opts.execute(quickCmd);
     const loggedIn = normalizeQuickResult(result);
     if (loggedIn === true) {
       return { site: cmd.site, status: 'logged_in', logged_in: true, identity: '', checked: 'quick', error: '' };
@@ -346,16 +349,11 @@ async function runQuick(cmd: CliCommand, opts: { timeoutSeconds: number; profile
   }
 }
 
-async function runFull(cmd: CliCommand, opts: { timeoutSeconds: number; profile?: string }): Promise<AuthStatusRow> {
+async function runFull(cmd: CliCommand, opts: ProbeOptions): Promise<AuthStatusRow> {
   try {
     const loaded = await loadLazyCommand(cmd);
     const fullCmd = withTimeoutArg(loaded, opts.timeoutSeconds);
-    const result = await executeCommand(fullCmd, { timeout: opts.timeoutSeconds } as CommandArgs, false, {
-      siteSession: 'ephemeral',
-      keepTab: 'false',
-      windowMode: 'background',
-      ...(opts.profile ? { profile: opts.profile } : {}),
-    });
+    const result = await opts.execute(fullCmd);
     const signal = normalizeQuickResult(result);
     if (signal === false) throw new AuthRequiredError(cmd.domain ?? cmd.site);
     const rows = Array.isArray(result) ? result : [result];
@@ -377,9 +375,7 @@ async function runFull(cmd: CliCommand, opts: { timeoutSeconds: number; profile?
   }
 }
 
-async function runRefresh(cmd: CliCommand, opts: {
-  timeoutSeconds: number;
-  profile?: string;
+async function runRefresh(cmd: CliCommand, opts: ProbeOptions & {
   now: Date;
   state: AuthRefreshState;
   force: boolean;
@@ -412,12 +408,7 @@ async function runRefresh(cmd: CliCommand, opts: {
       };
     }
 
-    const result = await executeCommand(refreshCmd, { timeout: opts.timeoutSeconds } as CommandArgs, false, {
-      siteSession: 'persistent',
-      keepTab: 'true',
-      windowMode: 'background',
-      ...(opts.profile ? { profile: opts.profile } : {}),
-    });
+    const result = await opts.execute(refreshCmd);
     const status = normalizeRefreshStatus(result);
     opts.state.sites[stateKey] = {
       ...existing,
@@ -467,11 +458,9 @@ export async function collectAuthStatus(options: AuthStatusOptions): Promise<Aut
   }
 
   const commands = authWhoamiCommands().filter(cmd => !selectedSites || selectedSites.has(cmd.site));
-  const rows = await mapConcurrent(commands, concurrency, cmd => (
-    mode === 'full'
-      ? runFull(cmd, { timeoutSeconds, profile: options.profile })
-      : runQuick(cmd, { timeoutSeconds, profile: options.profile })
-  ));
+  const probe = await createProbe(timeoutSeconds, options.profile, 'ephemeral');
+  const run = mode === 'full' ? runFull : runQuick;
+  const rows = await mapConcurrent(commands, concurrency, cmd => run(cmd, probe));
 
   const normalizedOnly = only.replace(/-/g, '_');
   return normalizedOnly === 'all'
@@ -488,13 +477,9 @@ export async function collectAuthRefresh(options: AuthRefreshOptions): Promise<A
   const state = await loadAuthRefreshState(statePath);
 
   const commands = authWhoamiCommands().filter(cmd => !selectedSites || selectedSites.has(cmd.site));
-  const rows = await mapConcurrent(commands, concurrency, cmd => runRefresh(cmd, {
-    timeoutSeconds,
-    profile: options.profile,
-    now,
-    state,
-    force: options.all === true,
-  }));
+  const probe = await createProbe(timeoutSeconds, options.profile, 'persistent');
+  const opts = { ...probe, now, state, force: options.all === true };
+  const rows = await mapConcurrent(commands, concurrency, cmd => runRefresh(cmd, opts));
   await saveAuthRefreshState(statePath, state);
   return rows;
 }
@@ -512,7 +497,7 @@ export function registerAuthCommands(program: Command): Command {
     .option('--concurrency <n>', 'Maximum sites to check at once')
     .option('--timeout <seconds>', 'Per-site timeout in seconds')
     .addOption(new Option('--only <status>', 'Filter rows by status').choices(['all', 'logged-in', 'not-logged-in', 'unknown', 'error']).default('all'))
-    .option('-f, --format <fmt>', 'Output format: table, plain, json, yaml, md, csv', normalizeOutputFormat, 'json')
+    .option('-f, --format <fmt>', OUTPUT_FORMAT_HELP, normalizeOutputFormat, 'json')
     .action(async (opts) => {
       const globals = typeof status.optsWithGlobals === 'function' ? status.optsWithGlobals() as Record<string, unknown> : {};
       const rows = await collectAuthStatus({
@@ -540,7 +525,7 @@ export function registerAuthCommands(program: Command): Command {
     .option('--all', 'Ignore the 24h refresh throttle and force every selected site', false)
     .option('--concurrency <n>', 'Maximum sites to refresh at once')
     .option('--timeout <seconds>', 'Per-site timeout in seconds')
-    .option('-f, --format <fmt>', 'Output format: table, plain, json, yaml, md, csv', normalizeOutputFormat, 'json')
+    .option('-f, --format <fmt>', OUTPUT_FORMAT_HELP, normalizeOutputFormat, 'json')
     .action(async (opts) => {
       const globals = typeof refresh.optsWithGlobals === 'function' ? refresh.optsWithGlobals() as Record<string, unknown> : {};
       const rows = await collectAuthRefresh({

@@ -50,9 +50,10 @@ function buildExtractorJs(limit) {
   return '(' + buildExtractFn(limit) + '(document))';
 }
 
-function buildPaginateJs(limit, keyword, offset, region) {
+function buildPaginateJs(limit, keyword, offset, region, time) {
   var params = 'q=' + encodeURIComponent(keyword) + '&s=' + offset + '&v=l&o=json';
   if (region) params += '&kl=' + encodeURIComponent(region);
+  if (time) params += '&df=' + encodeURIComponent(time);
   return (
     'new Promise(function($r){' +
     'var x=new XMLHttpRequest();' +
@@ -108,9 +109,15 @@ const command = cli({
     if (offset === 0) {
       raw = await runBrowserStep('duckduckgo search extraction', () => page.evaluate(buildExtractorJs(limit)));
     } else {
-      raw = await runBrowserStep('duckduckgo search pagination extraction', () => page.evaluate(buildPaginateJs(limit, keyword, offset, kwargs.region)));
+      raw = await runBrowserStep('duckduckgo search pagination extraction', () => page.evaluate(buildPaginateJs(limit, keyword, offset, kwargs.region, kwargs.time)));
     }
-    const rows = requireRows(raw, 'duckduckgo search');
+    let rows = requireRows(raw, 'duckduckgo search');
+    if (rows.length === 0 && offset === 0) {
+      // The first-page GET can render without result nodes while the same query
+      // through the form POST (used for pagination) still returns them.
+      const retried = await runBrowserStep('duckduckgo search POST fallback', () => page.evaluate(buildPaginateJs(limit, keyword, 0, kwargs.region, kwargs.time)));
+      rows = requireRows(retried, 'duckduckgo search');
+    }
     if (rows.length === 0) {
       throw emptySearchResults('DuckDuckGo', keyword);
     }

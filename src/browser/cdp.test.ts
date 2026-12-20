@@ -44,6 +44,18 @@ vi.mock('ws', () => ({
 
 import { CDPBridge, CDP_REQUEST_BODY_CAPTURE_LIMIT } from './cdp.js';
 
+it('reports a direct CDP timeout as uncertain once a command was sent', async () => {
+  const bridge = new CDPBridge();
+  const init = vi.spyOn(bridge, 'send').mockResolvedValue({});
+  await bridge.connect({ cdpEndpoint: 'ws://127.0.0.1:9222/devtools/page/1' });
+  init.mockRestore();
+  try {
+    await expect(bridge.send('Runtime.evaluate', { expression: '1' }, 5)).rejects.toMatchObject({ code: 'cdp_timeout' });
+  } finally {
+    await bridge.close();
+  }
+});
+
 describe('CDPBridge cookies', () => {
   beforeEach(() => {
     vi.unstubAllEnvs();
@@ -71,6 +83,16 @@ describe('CDPBridge cookies', () => {
       { name: 'exact', value: '2', domain: 'example.com' },
       { name: 'child', value: '4', domain: 'account.example.com' },
     ]);
+  });
+
+  it('does not query storage without a scope', async () => {
+    vi.stubEnv('OPENCLI_CDP_ENDPOINT', 'ws://127.0.0.1:9222/devtools/page/1');
+    const bridge = new CDPBridge();
+    vi.spyOn(bridge, 'send').mockResolvedValue({ cookies: [] });
+    const page = await bridge.connect();
+    await expect(page.getCookies()).rejects.toMatchObject({ code: 'ARGUMENT' });
+    expect(bridge.send).not.toHaveBeenCalledWith('Storage.getCookies', expect.anything());
+    await bridge.close();
   });
 
   it.each([{}, { cookies: null }, { cookies: [null] }])('rejects malformed cookie responses %j', async result => {

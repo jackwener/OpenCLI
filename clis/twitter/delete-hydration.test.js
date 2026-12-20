@@ -3,7 +3,7 @@ import { JSDOM } from 'jsdom';
 import { __test__ } from './delete.js';
 
 it('waits for Delete when another menu item renders first', async () => {
-  const dom = new JSDOM('<article><a href="https://x.com/alice/status/123">target</a><button data-testid="caret">More</button></article>', { url: 'https://x.com/alice/status/123', runScripts: 'outside-only' });
+  const dom = new JSDOM('<article><a href="https://x.com/alice/status/123"><time>target</time></a><button data-testid="caret">More</button></article>', { url: 'https://x.com/alice/status/123', runScripts: 'outside-only' });
   const doc = dom.window.document;
   Object.defineProperty(dom.window.HTMLElement.prototype, 'getClientRects', { value: () => [{}] });
   let elapsed = 0;
@@ -12,7 +12,16 @@ it('waits for Delete when another menu item renders first', async () => {
     elapsed += ms;
     if (elapsed >= 750 && !doc.querySelector('#delete')) {
       const item = doc.createElement('div'); item.id = 'delete'; item.setAttribute('role','menuitem'); item.textContent = 'Delete';
-      item.onclick = () => { const confirm = doc.createElement('button'); confirm.setAttribute('data-testid','confirmationSheetConfirm'); confirm.onclick = () => { deleted = true; }; doc.body.append(confirm); };
+      item.onclick = () => {
+        const confirm = doc.createElement('button');
+        confirm.setAttribute('data-testid', 'confirmationSheetConfirm');
+        confirm.onclick = () => {
+          deleted = true;
+          doc.querySelector('article').remove();
+          doc.body.insertAdjacentHTML('beforeend', '<div role="alert">Your post was deleted.</div>');
+        };
+        doc.body.append(confirm);
+      };
       doc.body.append(item);
     }
     handler(); return 0;
@@ -27,7 +36,7 @@ import './block.js';
 import './hide-reply.js';
 
 it.each(['block', 'hide-reply'])('waits for a delayed %s row after unrelated menu items', async (command) => {
-  const dom = new JSDOM('<main data-testid="primaryColumn"><article><a href="https://x.com/alice/status/123">target</a><button data-testid="userActions" aria-label="More">More</button></article></main>', { url: 'https://x.com/alice/status/123', runScripts: 'outside-only' });
+  const dom = new JSDOM('<main data-testid="primaryColumn"><article><a href="https://x.com/alice/status/123"><time>target</time></a><button data-testid="userActions" aria-label="More">More</button></article></main>', { url: 'https://x.com/alice/status/123', runScripts: 'outside-only' });
   const doc = dom.window.document;
   Object.defineProperty(dom.window.HTMLElement.prototype, 'getClientRects', { value: () => [{}] });
   let elapsed = 0;
@@ -43,6 +52,7 @@ it.each(['block', 'hide-reply'])('waits for a delayed %s row after unrelated men
       const item = doc.createElement('div'); item.id = 'action'; item.setAttribute('role', 'menuitem'); item.textContent = command === 'block' ? 'Block @alice' : 'Hide reply';
       item.onclick = () => {
         clicked = true;
+        if (command === 'hide-reply') doc.body.insertAdjacentHTML('beforeend', '<div role="alert">Reply hidden.</div>');
         if (command === 'block') {
           const confirm = doc.createElement('button'); confirm.setAttribute('data-testid', 'confirmationSheetConfirm');
           confirm.onclick = () => doc.querySelector('main').insertAdjacentHTML('beforeend', '<button data-testid="alice-unblock">Blocked</button>');

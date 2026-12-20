@@ -9,6 +9,13 @@ describe('formatBytes', () => {
     expect(formatBytes(Number.POSITIVE_INFINITY)).toBe('0 B');
   });
 
+  it('moves a size that rounds up to the next unit instead of printing 1024.0', () => {
+    expect(formatBytes(1023)).toBe('1023.0 B');
+    expect(formatBytes(1048575)).toBe('1.0 MB');
+    expect(formatBytes(1024 ** 3 - 1)).toBe('1.0 GB');
+    expect(formatBytes(1048524)).toBe('1023.9 KB');
+  });
+
   it('caps very large values at the largest supported unit', () => {
     expect(formatBytes(1024 ** 5)).toBe('1024.0 TB');
   });

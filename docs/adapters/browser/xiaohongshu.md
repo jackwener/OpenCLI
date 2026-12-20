@@ -15,7 +15,7 @@
 | `opencli xiaohongshu user` | Get public notes from a user profile |
 | `opencli xiaohongshu saved` | List saved/collected notes (`/user/profile/<id>?tab=fav&subTab=note`) |
 | `opencli xiaohongshu liked` | List liked notes (`/user/profile/<id>?tab=liked&subTab=note`) |
-| `opencli xiaohongshu download` | Download images and videos from a note |
+| `opencli xiaohongshu download` | Download the ordered images and one highest-resolution video from a note without forwarding browser cookies |
 | `opencli xiaohongshu publish` | Publish image-text notes (creator center UI automation) |
 | `opencli xiaohongshu delete-note` | Verify or delete a published creator-center note by exact note ID |
 | `opencli xiaohongshu comment` | Post a top-level comment on a note through the page's own signed request layer (requires `--execute`) |
@@ -23,10 +23,12 @@
 | `opencli xiaohongshu follow` | Follow a user from the profile UI and verify the button state flips |
 | `opencli xiaohongshu unfollow` | Unfollow a user from the profile UI, confirm the modal, and verify the button state flips |
 | `opencli xiaohongshu creator-notes` | Creator's note list with per-note metrics |
-| `opencli xiaohongshu creator-note-detail` | Detailed analytics for a single creator note |
+| `opencli xiaohongshu creator-note-detail` | Detailed analytics by note ID or Creator Center detail URL from `creator-notes` |
 | `opencli xiaohongshu creator-notes-summary` | Combined note list + detail analytics summary |
 | `opencli xiaohongshu creator-profile` | Creator account info (followers, growth level) |
 | `opencli xiaohongshu creator-stats` | Creator data overview (views, likes, collects, trends) |
+
+Creator Center links use IDs from the analytics response or the same note card. Text-only rows leave `id` and `url` empty. The summary skips detail requests for those rows and keeps their list metrics. It includes `published_at`, `top_source_pct` and `top_interest_pct` when available.
 
 ## Usage Examples
 
@@ -84,9 +86,19 @@ opencli xiaohongshu delete-note 6a08ba0b000000000702a893 --execute
 
 `search` supports the same visible filter-panel choices as the website: `--sort comprehensive|latest|most-liked|most-commented|most-collected`, `--note-type all|video|image`, `--publish-time anytime|day|week|half-year`, `--scope all|seen|unseen|following`, and `--location all|same-city|nearby`. Account-scoped and location filters fail explicitly when the logged-in browser session lacks the required account or geolocation capability. The query is submitted through whichever search control the homepage renders: the classic `#search-input` box, or the AI-search homepage's textarea (submitted with Enter, landing on `/search_result_ai`). If the homepage renders neither control, the command opens `/search_result?keyword=` directly as a fallback; that page is accepted only when it shows results for the same keyword, and a captcha redirect still fails as `SECURITY_BLOCK`.
 
+`note` preserves the original field/value rows and appends available metadata in the same page read. `images` is an ordered array. `has_video` can be true even when there is no playable `video` URL. `date` and `location` come from the detail panel.
+
+Search preserves the website order. `likes`, `collects` and `comments` use named counts from the current search results or identified card labels. An empty string means unavailable and `"0"` means a reported zero. A generic sort counter is ignored.
+
 > Note: `note` and `comments` now require a full signed note URL with `xsec_token`. `download` accepts either a signed note URL or an `xhslink` short link. Bare note IDs are no longer reliable on xiaohongshu.
+
+Signed note links must use HTTPS on the selected site's main host or its `www` host with a single nonempty `xsec_token`. A download verifies the final 24-character note ID before naming the files. Each media redirect must remain on a supported media host.
+
+Creator Center commands observe only the requested analytics endpoints while the command runs. List rows retain missing counts as `null` and explicit zeros as `0`. The summary leaves missing values blank. A changed note or incomplete capture with a known total stops the read.
 > With `comments --with-replies`, `reply_to` is the direct reply target displayed by the page. Replies without an explicit `回复 <name>` marker target the enclosing top-level comment.
-> `ask` is separate from ordinary `search`: it submits the question to 点点, returns `answer`, `source_count`, and `sources[]`, and keeps `xsec_token` in JSON when Xiaohongshu returns one. The current 点点 source API may return bare note IDs without `xsec_token`; in that case `url` falls back to `/explore/<note_id>` and `xsec_token` is an empty string. Each source also carries the engagement and identity metadata 点点 returns: `like_count`, `note_type` (`normal`/`video`), `user_id`, and `published_at` (each omitted when 点点 does not provide it), so citation analysis can read likes and note format without a follow-up `search`/`note` round-trip.
+> `search` rechecks the active query during filtering and scrolling. `ask` sends each question once. If its acknowledgement is lost (`command_result_unknown`), check the chat before trying again.
+>
+> `ask` returns the answer and ordered citations. An ID alone does not establish a usable web link. When a link is unavailable or belongs to another note, `url` stays empty, `warning` reports the count, and the original note ID, title and rank remain available. Each source also carries the engagement and identity metadata 点点 returns: `like_count`, `note_type` (`normal`/`video`), `user_id`, and `published_at` (each omitted when 点点 does not provide it), so citation analysis can read likes and note format without a follow-up `search`/`note` round-trip.
 > `delete-note` operates in creator center and accepts a 24-character note ID or exact Xiaohongshu note URL; it defaults to dry-run verification and only deletes with `--execute`.
 > `comment` posts a top-level comment on a note and refuses to send anything without `--execute` (without it you get an `ArgumentError` before any navigation or request). It does not click the UI — the send button is intercepted by overlays here, and a click that quietly does nothing looks exactly like one that posted. There is no Pinia action for posting a comment either (the note store holds only comment *view* state), so the command reaches the note page's own bundled API module through webpack's runtime and calls the wrapper that posts to `/api/sns/web/v1/comment/post`, which is how the signed `X-s`/`X-t`/`X-S-Common` headers get produced. That wrapper is located by matching the endpoint in its source, not by its minified export name, which changes on every xiaohongshu build. The target should be a full signed note URL with `xsec_token`; a bare 24-character hex note ID is accepted but often fails to open. Navigation is paced by the shared risk-control helper, and the command posts **exactly once** — it never retries, because a retried comment is a duplicate comment.
 > On success the row is `status: "success"` with `comment_id`, `verified: true`, and `url` pointing at the comment (`<note url>#comment-<id>`). When xiaohongshu accepts the write but returns no comment id, the command **still reports success** (`status: "posted-unverified"`, `verified: false`, `url` = the note URL) and prints `COMMENT_UNVERIFIED` on stderr. Treat that as "sent, go check the note", never as a failure to retry.

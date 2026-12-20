@@ -1,6 +1,6 @@
 import { cli, Strategy } from '@jackwener/opencli/registry';
 import { ArgumentError, AuthRequiredError, CommandExecutionError, EmptyResultError } from '@jackwener/opencli/errors';
-import { unwrapEvaluateResult } from './shared.js';
+import { linkedInFetch, requireLinkedInCookie, unwrapEvaluateResult } from './shared.js';
 
 const LINKEDIN_DOMAIN = 'linkedin.com';
 const MESSAGING_URL = 'https://www.linkedin.com/messaging/';
@@ -26,7 +26,14 @@ function threadUrl(threadId) {
 // Prefers the category-scoped query (the primary inbox) over the sync-token query.
 function findMessagingApiUrl() {
   if (/\/(login|checkpoint|authwall|uas)/i.test(location.pathname)) return { loginRequired: true };
-  const urls = performance.getEntriesByType('resource').map((e) => e.name);
+  const urls = performance.getEntriesByType('resource').map(e => e.name).filter(value => {
+    try {
+      const url = new URL(value);
+      return url.origin === 'https://www.linkedin.com' && url.pathname === '/voyager/api/voyagerMessagingGraphQL/graphql';
+    } catch {
+      return false;
+    }
+  });
   const matches = (re) => urls.find((u) => /messengerConversations\.[a-f0-9]+/i.test(u) && re.test(u));
   const url =
     matches(/PRIMARY_INBOX/i) ||
@@ -38,10 +45,9 @@ function findMessagingApiUrl() {
 }
 
 // Runs in-page: re-issue the messaging request with the session's csrf token.
-async function fetchMessagingApi(url, csrf) {
+async function fetchMessagingApi(url, csrf, request) {
   try {
-    const res = await fetch(url, {
-      credentials: 'include',
+    const res = await request(url, {
       headers: {
         'csrf-token': csrf,
         accept: 'application/vnd.linkedin.normalized+json+2.1',
@@ -182,17 +188,12 @@ cli({
       );
     }
 
-    const cookies = await page.getCookies({ url: 'https://www.linkedin.com' });
-    const jsession = cookies.find((c) => c.name === 'JSESSIONID')?.value;
-    if (!jsession) {
-      throw new AuthRequiredError(LINKEDIN_DOMAIN, 'LinkedIn JSESSIONID cookie not found. Please sign in to LinkedIn.');
-    }
-    const csrf = jsession.replace(/^"|"$/g, '');
+    const csrf = await requireLinkedInCookie(page, 'linkedin inbox');
 
     // Widen the page size to the requested limit where the query supports it.
     const targetUrl = located.url.replace(/count:\d+/, 'count:' + limit);
     const fetched = unwrapEvaluateResult(
-      await page.evaluate(`(${fetchMessagingApi.toString()})(${JSON.stringify(targetUrl)}, ${JSON.stringify(csrf)})`),
+      await page.evaluate(`(${fetchMessagingApi.toString()})(${JSON.stringify(targetUrl)}, ${JSON.stringify(csrf)}, ${linkedInFetch.toString()})`),
     );
     if (fetched && fetched.authRequired) {
       throw new AuthRequiredError(LINKEDIN_DOMAIN, 'LinkedIn messaging API authentication failed: ' + fetched.error);

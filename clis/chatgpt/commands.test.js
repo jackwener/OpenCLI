@@ -1,10 +1,12 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { runInNewContext } from 'node:vm';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { CommandExecutionError, EmptyResultError } from '@jackwener/opencli/errors';
 import { getRegistry } from '@jackwener/opencli/registry';
 import './ask.js';
+import './ask-file.js';
 import './send.js';
 import './read.js';
 import './history.js';
@@ -16,6 +18,50 @@ import './image.js';
 import './model.js';
 import './project-list.js';
 import './project-file-add.js';
+
+function researchPage(payload) {
+    return {
+        goto: vi.fn().mockResolvedValue(undefined),
+        wait: vi.fn().mockResolvedValue(undefined),
+        sleep: vi.fn().mockResolvedValue(undefined),
+        startNetworkCapture: vi.fn().mockResolvedValue(true),
+        readNetworkCapture: vi.fn().mockResolvedValue([]),
+        getCookies: vi.fn().mockResolvedValue([]),
+        evaluate: vi.fn((script) => {
+            const s = String(script);
+            if (s === 'window.location.href') return Promise.resolve('https://chatgpt.com/');
+            if (s.includes('/backend-api/conversation/')) {
+                return runInNewContext(s, {
+                    location: new URL('https://chatgpt.com/c/requested123'),
+                    fetch: async (url, options) => {
+                        expect(url).toBe('https://chatgpt.com/backend-api/conversation/requested123');
+                        expect(options).toMatchObject({ credentials: 'same-origin', mode: 'same-origin', redirect: 'error' });
+                        return Response.json(payload);
+                    },
+                });
+            }
+            if (s.includes("document.querySelectorAll('iframe')")) {
+                return Promise.resolve({
+                    url: 'https://chatgpt.com/c/requested123',
+                    title: 'ChatGPT',
+                    iframes: [],
+                    deepResearchIframe: null,
+                });
+            }
+            if (s.includes('composerSelectors') && s.includes('hasComposer')) {
+                return Promise.resolve({
+                    url: 'https://chatgpt.com/c/requested123',
+                    title: 'ChatGPT',
+                    hasComposer: true,
+                    isLoggedIn: true,
+                    hasLoginGate: false,
+                });
+            }
+            if (s.includes('Stop generating') || s.includes('Thinking')) return Promise.resolve(false);
+            return Promise.resolve(undefined);
+        }),
+    };
+}
 
 const tempDirs = [];
 
@@ -75,6 +121,12 @@ describe('chatgpt browser command registration', () => {
         }
     });
 
+    it('rejects conflicting file targets before trying to navigate or upload', async () => {
+        const cmd = getRegistry().get('chatgpt/ask-file');
+        await expect(cmd.func({}, { prompt: 'hello', file: 'doc.txt', new: true, conversation: '12345678' }))
+            .rejects.toThrow('cannot use --new and --conversation together');
+    });
+
     it('rejects using project and conversation routing together', async () => {
         const ask = getRegistry().get('chatgpt/ask');
         const send = getRegistry().get('chatgpt/send');
@@ -92,45 +144,7 @@ describe('chatgpt browser command registration', () => {
 
     it('does not return a success row when no completed deep research report exists', async () => {
         const command = getRegistry().get('chatgpt/deep-research-result');
-        const page = {
-            goto: vi.fn().mockResolvedValue(undefined),
-            wait: vi.fn().mockResolvedValue(undefined),
-            sleep: vi.fn().mockResolvedValue(undefined),
-            startNetworkCapture: vi.fn().mockResolvedValue(true),
-            readNetworkCapture: vi.fn().mockResolvedValue([]),
-            getCookies: vi.fn().mockResolvedValue([]),
-            evaluate: vi.fn((script) => {
-                const s = String(script);
-                if (s === 'window.location.href') return Promise.resolve('https://chatgpt.com/');
-                if (s.includes("fetch('/backend-api/conversation/requested123'")) {
-                    return Promise.resolve({
-                        ok: true,
-                        status: 200,
-                        contentType: 'application/json',
-                        text: JSON.stringify({ mapping: {} }),
-                    });
-                }
-                if (s.includes("document.querySelectorAll('iframe')")) {
-                    return Promise.resolve({
-                        url: 'https://chatgpt.com/c/requested123',
-                        title: 'ChatGPT',
-                        iframes: [],
-                        deepResearchIframe: null,
-                    });
-                }
-                if (s.includes('composerSelectors') && s.includes('hasComposer')) {
-                    return Promise.resolve({
-                        url: 'https://chatgpt.com/c/requested123',
-                        title: 'ChatGPT',
-                        hasComposer: true,
-                        isLoggedIn: true,
-                        hasLoginGate: false,
-                    });
-                }
-                if (s.includes('Stop generating') || s.includes('Thinking')) return Promise.resolve(false);
-                return Promise.resolve(undefined);
-            }),
-        };
+        const page = researchPage({ mapping: {} });
 
         await expect(command.func(page, { id: 'requested123' }))
             .rejects.toBeInstanceOf(EmptyResultError);
@@ -165,45 +179,7 @@ describe('chatgpt browser command registration', () => {
                 },
             },
         };
-        const page = {
-            goto: vi.fn().mockResolvedValue(undefined),
-            wait: vi.fn().mockResolvedValue(undefined),
-            sleep: vi.fn().mockResolvedValue(undefined),
-            startNetworkCapture: vi.fn().mockResolvedValue(true),
-            readNetworkCapture: vi.fn().mockResolvedValue([]),
-            getCookies: vi.fn().mockResolvedValue([]),
-            evaluate: vi.fn((script) => {
-                const s = String(script);
-                if (s === 'window.location.href') return Promise.resolve('https://chatgpt.com/');
-                if (s.includes("fetch('/backend-api/conversation/requested123'")) {
-                    return Promise.resolve({
-                        ok: true,
-                        status: 200,
-                        contentType: 'application/json',
-                        text: JSON.stringify(payload),
-                    });
-                }
-                if (s.includes("document.querySelectorAll('iframe')")) {
-                    return Promise.resolve({
-                        url: 'https://chatgpt.com/c/requested123',
-                        title: 'ChatGPT',
-                        iframes: [],
-                        deepResearchIframe: null,
-                    });
-                }
-                if (s.includes('composerSelectors') && s.includes('hasComposer')) {
-                    return Promise.resolve({
-                        url: 'https://chatgpt.com/c/requested123',
-                        title: 'ChatGPT',
-                        hasComposer: true,
-                        isLoggedIn: true,
-                        hasLoginGate: false,
-                    });
-                }
-                if (s.includes('Stop generating') || s.includes('Thinking')) return Promise.resolve(false);
-                return Promise.resolve(undefined);
-            }),
-        };
+        const page = researchPage(payload);
 
         await expect(command.func(page, { id: 'requested123' })).resolves.toEqual([
             expect.objectContaining({
@@ -224,7 +200,7 @@ describe('chatgpt browser command registration', () => {
         ]);
     });
 
-    it('typed-fails malformed deep research source rows instead of falling back to empty success', async () => {
+    it('typed-fails a non-HTTP(S) deep research source URL', async () => {
         const command = getRegistry().get('chatgpt/deep-research-result');
         const report = `# Executive Summary\n\n${'Completed Deep Research report paragraph with enough detail to pass extraction heuristics. '.repeat(12)}\n\n## Sources`;
         const payload = {
@@ -241,7 +217,7 @@ describe('chatgpt browser command registration', () => {
                                         content: { parts: [report] },
                                         metadata: {
                                             search_result_groups: [
-                                                { entries: [{ title: 'Source without URL' }] },
+                                                { entries: [{ title: 'Invalid source URL', url: 'ftp://example.com/source' }] },
                                             ],
                                         },
                                     },
@@ -252,45 +228,7 @@ describe('chatgpt browser command registration', () => {
                 },
             },
         };
-        const page = {
-            goto: vi.fn().mockResolvedValue(undefined),
-            wait: vi.fn().mockResolvedValue(undefined),
-            sleep: vi.fn().mockResolvedValue(undefined),
-            startNetworkCapture: vi.fn().mockResolvedValue(true),
-            readNetworkCapture: vi.fn().mockResolvedValue([]),
-            getCookies: vi.fn().mockResolvedValue([]),
-            evaluate: vi.fn((script) => {
-                const s = String(script);
-                if (s === 'window.location.href') return Promise.resolve('https://chatgpt.com/');
-                if (s.includes("fetch('/backend-api/conversation/requested123'")) {
-                    return Promise.resolve({
-                        ok: true,
-                        status: 200,
-                        contentType: 'application/json',
-                        text: JSON.stringify(payload),
-                    });
-                }
-                if (s.includes("document.querySelectorAll('iframe')")) {
-                    return Promise.resolve({
-                        url: 'https://chatgpt.com/c/requested123',
-                        title: 'ChatGPT',
-                        iframes: [],
-                        deepResearchIframe: null,
-                    });
-                }
-                if (s.includes('composerSelectors') && s.includes('hasComposer')) {
-                    return Promise.resolve({
-                        url: 'https://chatgpt.com/c/requested123',
-                        title: 'ChatGPT',
-                        hasComposer: true,
-                        isLoggedIn: true,
-                        hasLoginGate: false,
-                    });
-                }
-                if (s.includes('Stop generating') || s.includes('Thinking')) return Promise.resolve(false);
-                return Promise.resolve(undefined);
-            }),
-        };
+        const page = researchPage(payload);
 
         await expect(command.func(page, { id: 'requested123' }))
             .rejects.toBeInstanceOf(CommandExecutionError);

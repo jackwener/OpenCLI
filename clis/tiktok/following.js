@@ -2,15 +2,14 @@
 //
 // Replaces legacy DOM-link scraping which mistakenly hoovered up navigation
 // links and "Profile" / "Upload" labels. We resolve the viewer's `secUid` from
-// the warm `__UNIVERSAL_DATA_FOR_REHYDRATION__` snapshot, then page through
+// the current app context or embedded owner record, then page through
 // `/api/user/list/?scene=21` (TikTok's own following endpoint).
 
 import { cli, Strategy } from '@jackwener/opencli/registry';
-import {
-    EmptyResultError,
-} from '@jackwener/opencli/errors';
+import { CommandExecutionError, EmptyResultError } from '@jackwener/opencli/errors';
 import {
     BROWSER_HELPERS,
+    VIEWER_SCRIPT,
     MAX_PAGES,
     SERVER_PAGE_MAX,
     TIKTOK_AID,
@@ -34,53 +33,23 @@ function buildFollowingScript(limit) {
   ${BROWSER_HELPERS}
   ${USER_ITEM_NORMALIZER}
 
-  function findViewerSecUid(root) {
-    if (!root) return '';
-    let found = '';
-    walkObjects(root, (node) => {
-      if (Array.isArray(node)) return false;
-      const candidate = node?.user;
-      if (candidate && typeof candidate === 'object') {
-        const secUid = String(candidate.secUid || candidate.sec_uid || '').trim();
-        const isMe = Boolean(candidate.isOwner || candidate.is_owner || candidate.isCurrentUser);
-        if (secUid && isMe) {
-          found = secUid;
-          return true;
-        }
-      }
-      const direct = node?.userInfo?.user;
-      if (direct && (direct.isOwner || direct.is_owner)) {
-        const secUid = String(direct.secUid || direct.sec_uid || '').trim();
-        if (secUid) {
-          found = secUid;
-          return true;
-        }
-      }
-      return false;
-    });
-    return found;
-  }
-
-  const universal = findUniversalData();
-  let viewerSecUid = findViewerSecUid(universal);
+  const currentViewer = () => ${VIEWER_SCRIPT}?.sec_uid;
+  const initialViewer = currentViewer();
+  let viewerSecUid = initialViewer;
   const msToken = getCookie('msToken');
-
   if (!viewerSecUid) {
-    try {
-      const me = await fetchJson('/api/user/info/?aid=' + aid + (msToken ? '&msToken=' + encodeURIComponent(msToken) : ''));
-      viewerSecUid = String(me?.userInfo?.user?.secUid || me?.user?.secUid || me?.userInfo?.secUid || '').trim();
-    } catch {
-      // Fall through to typed AUTH_REQUIRED below.
-    }
-  }
-  if (!viewerSecUid) {
-    throw new Error('AUTH_REQUIRED: cannot resolve viewer secUid (login required)');
+    const me = await fetchJson('/api/user/info/?aid=' + aid + (msToken ? '&msToken=' + encodeURIComponent(msToken) : ''));
+    assertTikTokApiSuccess(me, 'user-info');
+    const user = me?.userInfo?.user ?? me?.user ?? me?.userInfo;
+    const id = user?.secUid ?? user?.sec_uid;
+    if (typeof id !== 'string' || !id.trim()) throw new Error('AUTH_REQUIRED: cannot resolve viewer secUid');
+    viewerSecUid = id.trim();
   }
 
   const dedup = new Map();
-  let apiFailure = null;
-  let cursor = 0;
-  for (let page = 0; page < maxPages && dedup.size < limit; page += 1) {
+  const cursors = new Set(['0']);
+  let cursor = '0';
+  for (let page = 0; page < maxPages; page += 1) {
     const params = new URLSearchParams({
       aid,
       scene: '21',
@@ -90,34 +59,30 @@ function buildFollowingScript(limit) {
       maxCursor: '0',
     });
     if (msToken) params.set('msToken', msToken);
-    try {
-      const data = await fetchJson('/api/user/list/?' + params.toString());
-      assertTikTokApiSuccess(data, 'user-list');
-      const list = Array.isArray(data.userList)
-        ? data.userList
-        : (Array.isArray(data.user_list) ? data.user_list : []);
-      if (list.length === 0) break;
-      for (const entry of list) {
-        const row = normalizeUserRow(entry?.user || entry, dedup.size + 1);
-        if (row && !dedup.has(row.username)) dedup.set(row.username, row);
-      }
-      if (data.hasMore !== true) break;
-      cursor = asNumber(data.minCursor) ?? asNumber(data.cursor) ?? cursor + list.length;
-    } catch (error) {
-      apiFailure = error instanceof Error ? error.message : String(error);
-      break;
+    const data = await fetchJson('/api/user/list/?' + params.toString());
+    const viewer = currentViewer();
+    if ((viewer || initialViewer) && viewer !== viewerSecUid) throw new Error('AUTH_REQUIRED: TikTok viewer changed during pagination');
+    assertTikTokApiSuccess(data, 'user-list');
+    const list = data?.userList ?? data?.user_list;
+    if (!Array.isArray(list)) throw new Error('Malformed TikTok following list');
+    for (const entry of list) {
+      const row = normalizeUserRow(entry?.user || entry, dedup.size + 1);
+      if (!row) throw new Error('Malformed TikTok following entry');
+      if (!dedup.has(row.username)) dedup.set(row.username, row);
+      if (dedup.size === limit) return Array.from(dedup.values());
     }
+    const more = data.hasMore ?? data.has_more;
+    if (more == null || more === false || more === 0 || more === '0') return Array.from(dedup.values());
+    const next = data.minCursor ?? data.min_cursor ?? data.cursor;
+    if ((more !== true && more !== 1 && more !== '1') || !list.length
+        || !(typeof next === 'string' ? /^[0-9]+$/.test(next) : Number.isSafeInteger(next) && next >= 0)
+        || cursors.has(String(next))) {
+      throw new Error('TikTok returned an invalid or repeated following cursor');
+    }
+    cursor = String(next);
+    cursors.add(cursor);
   }
-
-  const rows = Array.from(dedup.values())
-    .slice(0, limit)
-    .map((row, index) => ({ ...row, index: index + 1 }));
-
-  if (rows.length === 0) {
-    const suffix = apiFailure ? ' (user-list API failed: ' + apiFailure + ')' : '';
-    throw new Error('No following entries returned' + suffix);
-  }
-  return rows;
+  throw new Error('TikTok following pagination did not finish within the page limit');
 })()
 `;
 }
@@ -136,7 +101,8 @@ async function listFollowing(page, args) {
             failureMessage: 'Failed to load TikTok following list',
         });
     }
-    if (!Array.isArray(rows) || rows.length === 0) {
+    if (!Array.isArray(rows)) throw new CommandExecutionError('TikTok returned a malformed following result');
+    if (rows.length === 0) {
         throw new EmptyResultError('tiktok following', 'TikTok returned no following entries');
     }
     return rows;
