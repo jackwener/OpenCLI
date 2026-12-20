@@ -35,6 +35,7 @@ export const deepResearchCommand = cli({
     columns: ['status', 'url'],
     func: async (page, kwargs) => {
         const prompt = kwargs.prompt;
+        if (typeof prompt !== 'string' || !prompt.trim()) throw new ArgumentError('A non-empty prompt is required');
         const timeout = kwargs.timeout;
         if (!Number.isInteger(timeout) || timeout < 1) {
             throw new ArgumentError('--timeout must be a positive integer (seconds)');
@@ -48,16 +49,10 @@ export const deepResearchCommand = cli({
             const url = await getCurrentGeminiUrl(page);
             return [{ status: 'tool-not-found', url }];
         }
-        let baseline = await readGeminiSnapshot(page);
+        const baseline = await readGeminiSnapshot(page);
         await sendGeminiMessage(page, prompt);
-        let submitted = await waitForGeminiSubmission(page, baseline, submitTimeout);
-        if (!submitted) {
-            // Retry once when submit did not stick (e.g. composer swallowed Enter/click in this UI state).
-            await selectGeminiTool(page, toolLabels);
-            baseline = await readGeminiSnapshot(page);
-            await sendGeminiMessage(page, prompt);
-            submitted = await waitForGeminiSubmission(page, baseline, submitTimeout);
-        }
+        const submitted = await waitForGeminiSubmission(page, baseline, submitTimeout);
+        // A missing receipt does not prove that the research request failed.
         if (!submitted) {
             const url = await getCurrentGeminiUrl(page);
             return [{ status: 'submit-not-found', url }];
@@ -67,37 +62,25 @@ export const deepResearchCommand = cli({
         if (confirmed && !isGeminiRootAppUrl(url)) {
             return [{ status: 'started', url }];
         }
-        // false-positive confirm click can happen on generic buttons while still at /app root.
-        {
-            // Retry once when we are still at the root app URL, which usually means submit did not stick.
-            if (isGeminiRootAppUrl(url)) {
-                await selectGeminiTool(page, toolLabels);
-                // Avoid resending prompt here: it can create a duplicate conversation thread.
-                const confirmedRetry = await waitForGeminiConfirmButton(page, confirmLabels, timeout);
+        // A root URL can persist briefly after a click. Only read back progress.
+        let response = await getLatestGeminiAssistantResponse(page);
+        let { isResearching, waitingForStart } = parseDeepResearchProgress(response);
+        // Some UIs render the plan card first; click confirm one more time without resending prompt.
+        if (!confirmed && !isResearching && waitingForStart) {
+            const fallbackConfirmLabels = Array.from(new Set([
+                ...confirmLabels,
+                ...GEMINI_DEEP_RESEARCH_DEFAULT_CONFIRM_LABELS,
+            ]));
+            const confirmedFallback = await waitForGeminiConfirmButton(page, fallbackConfirmLabels, Math.min(timeout, 8));
+            if (confirmedFallback) {
                 url = await getCurrentGeminiUrl(page);
-                if (confirmedRetry && !isGeminiRootAppUrl(url)) {
-                    return [{ status: 'started', url }];
-                }
+                response = await getLatestGeminiAssistantResponse(page);
+                ({ isResearching, waitingForStart } = parseDeepResearchProgress(response));
             }
-            let response = await getLatestGeminiAssistantResponse(page);
-            let { isResearching, waitingForStart } = parseDeepResearchProgress(response);
-            // Some UIs render the plan card first; click confirm one more time without resending prompt.
-            if (!isResearching && waitingForStart) {
-                const fallbackConfirmLabels = Array.from(new Set([
-                    ...confirmLabels,
-                    ...GEMINI_DEEP_RESEARCH_DEFAULT_CONFIRM_LABELS,
-                ]));
-                const confirmedFallback = await waitForGeminiConfirmButton(page, fallbackConfirmLabels, Math.min(timeout, 8));
-                if (confirmedFallback) {
-                    url = await getCurrentGeminiUrl(page);
-                    response = await getLatestGeminiAssistantResponse(page);
-                    ({ isResearching, waitingForStart } = parseDeepResearchProgress(response));
-                }
-            }
-            if (isResearching && !waitingForStart) {
-                return [{ status: 'started', url }];
-            }
-            return [{ status: 'confirm-not-found', url }];
         }
+        if (isResearching && !waitingForStart) {
+            return [{ status: 'started', url }];
+        }
+        return [{ status: 'confirm-not-found', url }];
     },
 });

@@ -67,10 +67,10 @@ opencli gemini models -f json
 | Option | Description |
 |--------|-------------|
 | `prompt` | Prompt to send (required positional argument) |
-| `--model` | Gemini model to use (e.g. `2.5-flash`, `2.5-pro`). Use `opencli gemini models` to list available values. |
+| `--model` | Choose an ID returned by `opencli gemini models`, such as `auto`, `4-neon` or `2.5-flash`. |
 | `--timeout` | Max seconds to wait for a reply (default: `60`) |
 | `--new` | Start a new chat before sending (default: `false`) |
-| `--thinking` | Thinking level: `standard` or `extended` (omitted = leave unchanged) |
+| `--thinking` | Choose `low`, `medium`, `high`, `standard` or `extended` when available. Omit to keep the current level. The command checks the selection before sending. |
 
 ### `image`
 
@@ -97,6 +97,7 @@ opencli gemini models -f json
 ## Behavior
 
 - Reused Gemini automation tabs are activated within their session so response rendering can resume after another adapter has run.
+- Each submission checks the visible prompt before sending. If Deep Research reports `submit-not-found` or `confirm-not-found`, inspect the conversation before retrying. The command never resends the prompt or repeats an acknowledged confirmation click.
 - Native prompt insertion replaces the selected composer contents while preserving the rich editor structure, preventing visible text from becoming detached from the editor state.
 - Response polling uses fixed elapsed-time waits, so quiet model reasoning does not prematurely exhaust `--timeout`. The current submitted turn remains the reply anchor across consecutive asks.
 

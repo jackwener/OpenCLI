@@ -10,7 +10,8 @@
 // self-contained) and returns `{ ok: true, data }` or `{ ok: false, failure }`.
 // `throwRedditFetchFailure` turns a failure into a typed error on the Node side.
 // The post-media helpers below are shared by the listing commands.
-import { AuthRequiredError, CliError, CommandExecutionError, EmptyResultError, EXIT_CODES } from '@jackwener/opencli/errors';
+import { ArgumentError, AuthRequiredError, CliError, CommandExecutionError, EmptyResultError, EXIT_CODES } from '@jackwener/opencli/errors';
+import { pageReadError } from '../_shared/browser-errors.js';
 import { throwIfLoginWall } from '@jackwener/opencli/utils';
 
 export async function redditFetchJson(path, init) {
@@ -21,23 +22,22 @@ export async function redditFetchJson(path, init) {
     const url = response.url || path;
     const trimmed = text.replace(/^\s+/, '');
     const isHtml = /text\/html/i.test(contentType) || trimmed.startsWith('<');
+    if (status === 429) return { ok: false, failure: { reason: 'rate-limited', status, url } };
     if (isHtml && /blocked by network security/i.test(text)) {
         return { ok: false, failure: { reason: 'blocked', status, url } };
     }
-    if (status === 429) return { ok: false, failure: { reason: 'rate-limited', status, url } };
     if (isHtml) {
-        return { ok: false, failure: { reason: 'html', status, url, contentType, bodyPreview: trimmed.slice(0, 100) } };
+        return { ok: false, failure: { reason: 'html', status, url, contentType, bodyPreview: '' } };
     }
     let data;
     try {
         data = JSON.parse(text);
-    } catch (error) {
+    } catch {
         if (!response.ok) return { ok: false, failure: { reason: 'http', status, url } };
-        return { ok: false, failure: { reason: 'malformed', status, url, detail: String(error && error.message || error) } };
+        return { ok: false, failure: { reason: 'malformed', status, url } };
     }
     if (!response.ok) {
-        const apiReason = data && typeof data.reason === 'string' ? data.reason : '';
-        return { ok: false, failure: { reason: 'http', status, url, apiReason } };
+        return { ok: false, failure: { reason: 'http', status, url } };
     }
     return { ok: true, data };
 }
@@ -47,9 +47,9 @@ export const REDDIT_SECURITY_BLOCK_HINT = 'Reddit\'s network-security filter rej
     + 'wait and retry later, or retry from a different network. The request was not retried.';
 
 /** Throw the typed error for a `redditFetchJson` failure. `label` names the
- * request in the message (defaults to the failing URL). */
+ * operation in the message. Omit request parameters and raw failures. */
 export function throwRedditFetchFailure(failure, label) {
-    const where = label || failure?.url || 'Reddit request';
+    const where = String(label || 'Reddit request').split(/[?#]/, 1)[0];
     const status = failure?.status;
     switch (failure?.reason) {
         case 'blocked':
@@ -69,23 +69,23 @@ export function throwRedditFetchFailure(failure, label) {
             throwIfLoginWall({
                 __loginWall: true,
                 status,
-                url: failure.url || '',
+                url: where,
                 contentType: failure.contentType || '',
-                bodyPreview: failure.bodyPreview || '',
+                bodyPreview: '',
             }, { url: where });
             break;
         case 'http': {
-            const detail = `Reddit ${where} returned HTTP ${status}${failure.apiReason ? ` (${failure.apiReason})` : ''}`;
+            const detail = `Reddit ${where} returned HTTP ${status}`;
             if (status === 401 || status === 403) throw new AuthRequiredError('reddit.com', detail);
             if (status === 404) throw new EmptyResultError(where, `${detail}.`);
             throw new CommandExecutionError(`${detail}.`);
         }
         case 'malformed':
-            throw new CommandExecutionError(`Reddit ${where} returned invalid JSON: ${failure.detail}`);
+            throw new CommandExecutionError(`Reddit ${where} returned invalid JSON.`, 'Check whether Reddit is available.');
         case 'exception':
-            throw new CommandExecutionError(`Reddit request ${where} failed: ${failure.detail}`);
+            throw new CommandExecutionError(`Reddit request ${where} failed.`, 'Check the browser connection.');
     }
-    throw new CommandExecutionError(`Unexpected Reddit fetch failure for ${where}: ${JSON.stringify(failure)}`);
+    throw new CommandExecutionError(`Unexpected Reddit fetch failure for ${where}.`);
 }
 
 export function unwrapEvaluateResult(payload) {
@@ -98,27 +98,74 @@ export function unwrapEvaluateResult(payload) {
 
 /** Fetch one Reddit JSON endpoint from the current page and return its body,
  * or throw the typed error for the failure. */
-export async function fetchRedditJson(page, path, label = path) {
+export async function fetchRedditJson(page, path, label = path.split('?')[0]) {
     const result = unwrapEvaluateResult(await page.evaluate(`(async () => {
       const redditFetchJson = ${redditFetchJson.toString()};
       try {
         return await redditFetchJson(${JSON.stringify(path)});
-      } catch (error) {
-        return { ok: false, failure: { reason: 'exception', detail: String(error && error.message || error) } };
+      } catch {
+        return { ok: false, failure: { reason: 'exception' } };
       }
-    })()`));
+    })()`).catch(error => {
+        throw pageReadError(error, 'Reddit listing unavailable.', 'Check the browser connection.');
+    }));
     if (!result || result.ok !== true) throwRedditFetchFailure(result?.failure, label);
     return result.data;
 }
 
 /** Fetch a Reddit Listing endpoint and return `data.children`. */
-export async function fetchRedditListing(page, path, label = path) {
+export async function fetchRedditListing(page, path, label = path.split('?')[0]) {
     const payload = await fetchRedditJson(page, path, label);
     const children = payload?.data?.children;
     if (!Array.isArray(children)) {
         throw new CommandExecutionError(`Reddit ${label} returned a malformed listing (missing data.children).`);
     }
+    if (children.some(child => !child?.data || typeof child.data !== 'object' || Array.isArray(child.data))) {
+        throw new CommandExecutionError(`Reddit ${label} returned a listing row without data.`);
+    }
     return children;
+}
+
+// A ranked feed has a single page and an explicit identity. Personal and
+// community listings can legitimately be empty, so keep that policy local.
+export async function fetchRankedFeed(page, name, path, limit) {
+    if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
+        throw new ArgumentError(`Reddit ${name} limit must be an integer from 1 to 100.`);
+    }
+    await page.goto('https://www.reddit.com');
+    const children = await fetchRedditListing(page, `${path}?limit=${limit}&raw_json=1`, path);
+    if (!children.length) {
+        const hint = path === '/hot.json'
+            ? 'Your frontpage was empty. Choose a feed explicitly with --subreddit <name> or run opencli reddit popular.'
+            : 'Reddit returned no posts for this feed. Check the selected feed or try again later.';
+        throw new EmptyResultError(`reddit ${name}`, hint);
+    }
+    return children.slice(0, limit).map(rankedPost);
+}
+
+// Search cards and ranked feeds must identify the same post by ID and URL.
+export function rankedPost(child) {
+    const item = child?.data;
+    const id = item?.id;
+    if ((child?.kind != null && child.kind !== 't3') || typeof id !== 'string' || !/^[a-z0-9]+$/.test(id)
+        || (item.name != null && item.name !== 't3_' + id) || typeof item.title !== 'string' || !item.title.trim()) {
+        throw new CommandExecutionError('Invalid Reddit post identity or title.', 'Check the listing format.');
+    }
+    const link = item.permalink ?? '/comments/' + id;
+    const path = typeof link === 'string' && link.split(/[?#]/, 1)[0];
+    const match = path && /^\/(?:(?:r|user)\/[^/]+\/)?comments\/([a-z0-9]+)(?:\/|$)/.exec(path);
+    if (!match || match[1] !== id || /[\\\s]/.test(path) || new URL(path, 'https://www.reddit.com').pathname !== path) {
+        throw new CommandExecutionError('Reddit post link does not match its identity.', 'Check the listing format.');
+    }
+    return {
+        id, title: item.title, subreddit: item.subreddit_name_prefixed || '', author: item.author || '',
+        score: Number.isSafeInteger(item.score) ? item.score : null,
+        comments: Number.isSafeInteger(item.num_comments) && item.num_comments >= 0 ? item.num_comments : null,
+        url: 'https://www.reddit.com' + path,
+        created_utc: Number.isFinite(item.created_utc) && item.created_utc > 0 ? item.created_utc : null,
+        selftext: item.selftext || '',
+        ...extractRedditMedia(item),
+    };
 }
 
 export function decodeRedditHtml(value) {

@@ -89,3 +89,72 @@ it.each(['hot','search'])('does not turn missing %s payload into empty success',
     const command = getRegistry().get(`xueqiu/${name}`);
     await expect(command.func(page,{query:'test',limit:1})).rejects.toMatchObject({code:'COMMAND_EXEC',message:expect.stringContaining('array')});
 });
+
+import './comments.js';
+
+describe('Xueqiu discussion responses', () => {
+    const comments = getRegistry().get('xueqiu/comments');
+    const run = (payload, { wrapped = false, status = 200, type = 'application/json' } = {}) => {
+        const page = scriptPage(typeof payload === 'string' ? payload : JSON.stringify(payload), status, type);
+        return comments.func({
+            goto: async () => {},
+            evaluate: async script => {
+                const data = await page.evaluate(script);
+                return wrapped ? { session: 'fixture', data } : data;
+            },
+        }, { symbol: 'SH600519', limit: 1 });
+    };
+
+    it('keeps both decimal IDs from a large JSON number without rounding', async () => {
+        const [row] = await run('{"list":[{"id":1900000000000000001,"user":{"id":1900000000000000003}}]}');
+        expect(row).toMatchObject({
+            id: '1900000000000000001', url: 'https://xueqiu.com/1900000000000000003/1900000000000000001',
+        });
+    });
+
+    it.each([{ success: false }, { error_code: 'failed' }, { error: 'temporary failure' }])(
+        'rejects stale rows in an unsuccessful reply (%#)', async error => {
+            await expect(run({ ...error, list: [{ id: '1' }] })).rejects.toMatchObject({ code: 'COMMAND_EXEC' });
+        },
+    );
+
+    it('does not downgrade an interrupted page to a network warning', async () => {
+        const cause = Object.assign(new Error('diagnostic-only'), { code: 'target_navigated' });
+        const page = { goto: async () => {}, evaluate: async () => { throw new Error('diagnostic-only', { cause }); } };
+        await expect(comments.func(page, { symbol: 'SH600519', limit: 1 })).rejects.toMatchObject({
+            code: 'target_navigated', message: expect.not.stringContaining('diagnostic-only'),
+        });
+    });
+
+    it('unwraps the bridge response and preserves post identity and real zeros', async () => {
+        const [row] = await run({ data: { list: [{ id: '42', user: { id: 5 }, fav_count: 0 }] } }, { wrapped: true });
+        expect(row).toMatchObject({ id: '42', url: 'https://xueqiu.com/5/42', likes: 0, replies: null });
+        expect(Object.keys(row).sort()).toEqual([...comments.columns].sort());
+    });
+
+    it('does not use the content of a discussion as an authentication signal', async () => {
+        const [row] = await run({ list: [{ id: 1, description: 'Why does the app say login required?' }] });
+        expect(row.text).toContain('login required');
+    });
+
+    it('propagates server failures even when an error document mentions authentication', async () => {
+        await expect(run({ message: 'forbidden', list: [] }, { status: 503 })).rejects.toMatchObject({
+            code: 'COMMAND_EXEC', message: expect.stringContaining('HTTP 503'),
+        });
+    });
+
+    it.each([401, 429])('keeps HTTP %i visible inside a bridge envelope', async status => {
+        await expect(run({ list: [{ id: '1' }] }, { wrapped: true, status })).rejects.toMatchObject(
+            status === 401 ? { code: 'AUTH_REQUIRED' } : { code: 'COMMAND_EXEC', message: expect.stringContaining('HTTP 429') },
+        );
+    });
+
+    it.each([
+        ['<html>安全验证</html>', 'text/plain', 200],
+        ['<textarea id="renderData"></textarea>', 'text/html', 200],
+        ['<html>security challenge required</html>', 'text/html', 403],
+        ['<html>login required</html>', 'text/html', 200],
+    ])('classifies login or verification pages from the actual response (%s)', async (body, type, status) => {
+        await expect(run(body, { type, status })).rejects.toMatchObject({ code: 'AUTH_REQUIRED' });
+    });
+});
