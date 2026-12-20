@@ -1,16 +1,15 @@
+import { decimalId } from '../_shared/decimal-id.js';
 import { cli, Strategy } from '@jackwener/opencli/registry';
 import { ArgumentError, AuthRequiredError, CommandExecutionError, EmptyResultError } from '@jackwener/opencli/errors';
 import { log } from '@jackwener/opencli/logger';
 import { isRecord } from '@jackwener/opencli/utils';
-import { responseSummary } from './utils.js';
+import { fetchXueqiuResponse, requiresXueqiuLogin, responseSummary } from './utils.js';
 const XUEQIU_SYMBOL_PATTERN = /^(?:[A-Z]{2}\d{5,6}|\d{4,6}|[A-Z]{1,5}(?:[.-][A-Z]{1,2})?)$/;
 const FAILURE_REASON_BY_KIND = {
     auth: 'auth failure',
-    'anti-bot': 'anti-bot challenge',
     argument: 'invalid symbol',
     empty: 'no more discussion data',
     incompatible: 'unexpected response shape',
-    unknown: 'unknown request failure',
 };
 function getCommentList(json) {
     if (Array.isArray(json.list))
@@ -19,22 +18,9 @@ function getCommentList(json) {
         return json.data.list;
     return null;
 }
-function isAntiBotHtml(response, envelopeText) {
-    const htmlText = `${envelopeText} ${response.textSnippet}`.toLowerCase();
-    return response.contentType.includes('text/html')
-        && (/captcha|challenge|aliyun_waf|risk/i.test(htmlText)
-            || /_WAF_|_waf_|renderData|aliyun_waf/i.test(response.textSnippet));
-}
 function toFiniteCount(value) {
-    const count = Number(value ?? 0);
-    return Number.isFinite(count) ? count : 0;
-}
-function normalizeIdentifier(value) {
-    if (typeof value === 'string')
-        return value.trim();
-    if (typeof value === 'number' && Number.isFinite(value))
-        return String(value);
-    return '';
+    if (typeof value === 'string' && /^\d+$/.test(value.trim())) value = Number(value);
+    return Number.isSafeInteger(value) && value >= 0 ? value : null;
 }
 function buildPaginationStopMessage(requestNumber, collected, target, reason) {
     return `xueqiu comments pagination stopped after request ${requestNumber}, `
@@ -42,7 +28,7 @@ function buildPaginationStopMessage(requestNumber, collected, target, reason) {
         + `reason: ${reason}`;
 }
 function throwFirstPageFailure(kind, symbol, response) {
-    if (kind === 'auth' || kind === 'anti-bot') {
+    if (kind === 'auth') {
         throw new AuthRequiredError('xueqiu.com', 'Stock discussions require login or challenge clearance');
     }
     if (kind === 'argument') {
@@ -53,24 +39,6 @@ function throwFirstPageFailure(kind, symbol, response) {
     }
     throw new CommandExecutionError(`Unexpected response while loading xueqiu comments for ${symbol} (${responseSummary(response)})`, 'Inspect /query/v1/symbol/search/status in browser Network; share a sanitized response shape without cookies or tokens.');
 }
-/**
- * Extract the raw item list from one classified JSON payload.
- *
- * @param json Raw parsed JSON payload from browser fetch.
- * @returns Discussion items when the response shape is usable.
- */
-export function getCommentItems(json) {
-    if (!isRecord(json))
-        return [];
-    const list = getCommentList(json) ?? [];
-    return list.filter((item) => !!item && typeof item === 'object');
-}
-/**
- * Classify one raw browser response before command-level error handling.
- *
- * @param response Structured browser response payload.
- * @returns Tagged result describing the response class.
- */
 export function classifyXueqiuCommentsResponse(response) {
     const jsonRecord = isRecord(response.json) ? response.json : null;
     const commentList = jsonRecord ? getCommentList(jsonRecord) : null;
@@ -81,58 +49,29 @@ export function classifyXueqiuCommentsResponse(response) {
         jsonRecord?.message,
         jsonRecord?.msg,
     ].filter(Boolean).join(' ').toLowerCase();
-    const responseText = `${envelopeText} ${response.textSnippet}`.toLowerCase();
-    if (isAntiBotHtml(response, envelopeText)) {
-        return { kind: 'anti-bot' };
-    }
-    if (response.status === 401 || response.status === 403) {
-        return { kind: 'auth' };
-    }
-    if (/login required|unauthorized|unauthorised|forbidden|not logged in|need login/.test(responseText)) {
+    if (requiresXueqiuLogin(response)) {
         return { kind: 'auth' };
     }
     if (response.status < 200 || response.status >= 300) return { kind: 'incompatible' };
+    if (/login required|unauthorized|unauthorised|forbidden|not logged in|need login/.test(envelopeText)) {
+        return { kind: 'auth' };
+    }
     if (/invalid symbol|invalid code|bad symbol/.test(envelopeText)) {
         return { kind: 'argument' };
     }
     if (/no data|no result|not found|no matching/.test(envelopeText)) {
         return { kind: 'empty' };
     }
+    if (jsonRecord?.success === false || jsonRecord?.error || jsonRecord?.errors?.length
+        || (jsonRecord?.error_code != null && ![0, '0', ''].includes(jsonRecord.error_code))) {
+        return { kind: 'incompatible' };
+    }
     if (commentList && commentList.length === 0) {
         return { kind: 'empty' };
     }
-    if (response.contentType.includes('application/json') && jsonRecord && commentList === null) {
-        return { kind: 'incompatible' };
-    }
-    return { kind: 'unknown' };
+    if (!commentList) return { kind: 'incompatible' };
+    return { kind: 'ok', items: commentList };
 }
-/**
- * Merge one new page of rows while preserving the first occurrence of each ID.
- *
- * @param current Rows already collected.
- * @param incoming Rows from the next page.
- * @returns Deduplicated merged rows.
- */
-export function mergeUniqueCommentRows(current, incoming) {
-    const merged = [...current];
-    const seen = new Set(current.map(item => item.id));
-    for (const row of incoming) {
-        if (seen.has(row.id))
-            continue;
-        seen.add(row.id);
-        merged.push(row);
-    }
-    return merged;
-}
-/**
- * Normalize one raw xueqiu discussion item into the CLI row shape.
- *
- * Returned rows represent stock-scoped discussion posts, not replies under
- * one parent post.
- *
- * @param item Raw API item.
- * @returns Cleaned CLI row.
- */
 export function normalizeCommentItem(item) {
     const text = String(item.description ?? '')
         .replace(/<[^>]+>/g, ' ')
@@ -142,8 +81,8 @@ export function normalizeCommentItem(item) {
         .replace(/&gt;/g, '>')
         .replace(/\s+/g, ' ')
         .trim();
-    const id = normalizeIdentifier(item.id);
-    const userId = normalizeIdentifier(item.user?.id);
+    const id = decimalId(item.id);
+    const userId = decimalId(item.user?.id);
     const createdAtDate = item.created_at ? new Date(item.created_at) : null;
     const createdAt = createdAtDate && !Number.isNaN(createdAtDate.getTime())
         ? createdAtDate.toISOString()
@@ -159,117 +98,42 @@ export function normalizeCommentItem(item) {
         url: userId && id ? `https://xueqiu.com/${userId}/${id}` : null,
     };
 }
-/**
- * Remove internal-only fields before returning rows to the CLI renderer.
- *
- * @param row Internal row shape used during pagination.
- * @returns Public output row that matches the documented command contract.
- */
-export function toCommentOutputRow(row) {
-    const { id: _id, ...outputRow } = row;
-    return outputRow;
-}
-/**
- * Convert response classification into a compact warning phrase.
- *
- * @param kind Classifier result kind.
- * @returns Human-readable reason fragment for stderr warnings.
- */
-export function describeFailureKind(kind) {
-    return FAILURE_REASON_BY_KIND[kind];
-}
-/**
- * Fetch one discussion page from inside the browser context so cookies and
- * any site-side request state stay attached to the request.
- *
- * @param page Active browser page.
- * @param symbol Normalized stock symbol.
- * @param pageNumber Internal page counter, starting from 1.
- * @param pageSize Item count per internal request.
- * @returns Structured response for command-side classification.
- */
 export async function fetchCommentsPage(page, symbol, pageNumber, pageSize) {
     const url = new URL('https://xueqiu.com/query/v1/symbol/search/status');
     url.searchParams.set('symbol', symbol);
     url.searchParams.set('count', String(pageSize));
     url.searchParams.set('page', String(pageNumber));
     url.searchParams.set('sort', 'time');
-    return page.evaluate(`
-    (async () => {
-      try {
-        const response = await fetch(${JSON.stringify(url.toString())}, {
-          credentials: 'include',
-          headers: {
-            'accept': 'application/json, text/plain, */*',
-            'x-requested-with': 'XMLHttpRequest',
-          },
-          referrer: ${JSON.stringify(`https://xueqiu.com/S/${symbol}`)},
-          referrerPolicy: 'strict-origin-when-cross-origin',
-        });
-        const contentType = response.headers.get('content-type') || '';
-        const text = await response.text();
-        let json = null;
-        try {
-          json = JSON.parse(text);
-        } catch {
-          json = null;
-        }
-        return {
-          status: response.status,
-          contentType,
-          json,
-          textSnippet: text.slice(0, 2000),
-        };
-      } catch (error) {
-        return {
-          status: 0,
-          contentType: 'text/plain',
-          json: null,
-          textSnippet: error instanceof Error ? error.message : String(error),
-        };
-      }
-    })()
-  `).catch(() => {
-        throw new CommandExecutionError('Xueqiu discussion page request failed (network, CSP or browser context)');
+    return fetchXueqiuResponse(page, url.href, {
+        headers: { accept: 'application/json, text/plain, */*', 'x-requested-with': 'XMLHttpRequest' },
+        referrer: `https://xueqiu.com/S/${symbol}`,
+        referrerPolicy: 'strict-origin-when-cross-origin',
     });
 }
-/**
- * Collect enough stock discussion rows to satisfy the requested limit.
- *
- * This helper owns the internal pagination policy so the public command
- * contract can stay small and expose only `--limit`.
- *
- * @param options Pagination inputs and a page-fetch callback.
- * @returns Deduplicated normalized rows, possibly partial with a warning.
- */
+
 export async function collectCommentRows(options) {
     const warn = options.warn ?? log.warn;
-    let rows = [];
+    const rows = [];
     const seenIds = new Set();
     for (let requestNumber = 1; requestNumber <= options.maxRequests; requestNumber += 1) {
-        const response = await options.fetchPage(requestNumber, options.pageSize);
-        const classified = classifyXueqiuCommentsResponse(response);
-        if (requestNumber === 1 && classified.kind !== 'unknown') {
-            throwFirstPageFailure(classified.kind, options.symbol, response);
-        }
-        else if (classified.kind === 'empty') {
+        let response;
+        try {
+            response = await options.fetchPage(requestNumber, options.pageSize);
+        } catch (err) {
+            if (!rows.length || !(err instanceof CommandExecutionError)) throw err;
+            warn(buildPaginationStopMessage(requestNumber, rows.length, options.limit, 'request failed'));
             break;
         }
-        else if (classified.kind !== 'unknown') {
-            warn(buildPaginationStopMessage(requestNumber, rows.length, options.limit, describeFailureKind(classified.kind)));
+        const { kind, items } = classifyXueqiuCommentsResponse(response);
+        if (kind !== 'ok') {
+            if (!rows.length) throwFirstPageFailure(kind, options.symbol, response);
+            if (kind !== 'empty') warn(buildPaginationStopMessage(requestNumber, rows.length, options.limit, FAILURE_REASON_BY_KIND[kind]));
             break;
         }
-        const rawItems = getCommentItems(response.json);
-        const pageRows = rawItems
-            .map(item => normalizeCommentItem(item))
-            .filter(row => row.id);
-        if (pageRows.length === 0) {
-            if (requestNumber === 1) {
-                throw new CommandExecutionError(`Unexpected response while loading xueqiu comments for ${options.symbol} (${responseSummary(response)})`, 'Inspect /query/v1/symbol/search/status in browser Network; share a sanitized response shape without cookies or tokens.');
-            }
-            if (classified.kind === 'unknown') {
-                warn(buildPaginationStopMessage(requestNumber, rows.length, options.limit, describeFailureKind(classified.kind)));
-            }
+        const pageRows = items.filter(isRecord).map(normalizeCommentItem).filter(row => row.id);
+        if (!pageRows.length) {
+            if (!rows.length) throwFirstPageFailure('incompatible', options.symbol, response);
+            warn(buildPaginationStopMessage(requestNumber, rows.length, options.limit, 'missing post IDs'));
             break;
         }
         let advanced = false;
@@ -283,7 +147,7 @@ export async function collectCommentRows(options) {
         if (rows.length >= options.limit) {
             return rows.slice(0, options.limit);
         }
-        if (rawItems.length < options.pageSize) {
+        if (items.length < options.pageSize) {
             break;
         }
         if (!advanced) {
@@ -314,7 +178,7 @@ cli({
         },
         { name: 'limit', type: 'int', default: 20, help: 'Number of discussion posts to return' },
     ],
-    columns: ['author', 'text', 'likes', 'replies', 'retweets', 'created_at', 'url'],
+    columns: ['author', 'text', 'likes', 'replies', 'retweets', 'created_at', 'url', 'id'],
     func: async (page, args) => {
         const symbol = normalizeSymbolInput(args.symbol);
         const limit = Number(args.limit);
@@ -326,7 +190,7 @@ cli({
         }
         const pageSize = Math.min(limit, 20);
         await page.goto('https://xueqiu.com');
-        const rows = await collectCommentRows({
+        return collectCommentRows({
             symbol,
             limit,
             pageSize,
@@ -334,7 +198,6 @@ cli({
             fetchPage: (pageNumber, currentPageSize) => fetchCommentsPage(page, symbol, pageNumber, currentPageSize),
             warn: log.warn,
         });
-        return rows.map(row => toCommentOutputRow(row));
     },
 });
 /**

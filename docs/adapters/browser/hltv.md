@@ -45,7 +45,7 @@ opencli hltv match-series https://www.hltv.org/stats/matches/126993/spirit-vs-fa
 opencli hltv match-map "https://www.hltv.org/stats/matches/mapstatsid/231594/falcons-vs-natus-vincere" -f json
 
 # Team and event views
-opencli hltv team-matches 6667/falcons --limit 10
+opencli hltv team-matches 6667/falcons --period 2024 --limit 10
 opencli hltv team-map-pool 11283/falcons
 opencli hltv event-matches 8301 --limit 10
 ```
@@ -70,6 +70,9 @@ opencli hltv event-matches 8301 --limit 10
 ## Notes
 
 - The adapter is read-only and does not require HLTV login.
+- `team-matches` returns one row per map on the requested stats page. Pass
+  `details.matchUrl` to `match-map` for that map or to `match-series` for its series.
+  `matchStatsId` identifies the map, even when several maps have the same opponent and date.
 - Heavy match or duel commands may load multiple HLTV pages and can take longer
   than search or summary commands.
 - Use `--window foreground --keep-tab true` when debugging HLTV page structure
