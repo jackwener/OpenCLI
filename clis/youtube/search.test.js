@@ -316,7 +316,41 @@ describe('youtube search', () => {
             duration: 'CHANNEL',
             published: '',
             url: 'https://www.youtube.com/@OpenAI',
+            // Ids and numeric counts alongside the display text.
+            channel_id: 'channel-id',
+            handle: '@OpenAI',
+            subscribers: '2M subscribers',
+            subscribers_count: 2000000,
+            video_count: null,
+            description: null,
         }]);
+    });
+
+    it('does not copy videoCountText into subscribers when subscriberCountText holds the handle', async () => {
+        const item = {
+            channelRenderer: {
+                channelId: 'UCvideoonly',
+                title: { simpleText: 'Handle Channel' },
+                subscriberCountText: { simpleText: '@handle' },
+                videoCountText: { simpleText: '345 videos' },
+                navigationEndpoint: {
+                    browseEndpoint: { browseId: 'UCvideoonly', canonicalBaseUrl: '/@handle' },
+                    commandMetadata: { webCommandMetadata: { url: '/@handle' } },
+                },
+            },
+        };
+        const page = makePage({ initialData: payload([item]) });
+        const [row] = await getRegistry().get('youtube/search').func(page, {
+            query: 'handle', type: 'channel', limit: 1,
+        });
+        expect(row).toMatchObject({
+            channel_id: 'UCvideoonly',
+            handle: '@handle',
+            subscribers: null,
+            subscribers_count: null,
+            video_count: 345,
+            views: '345 videos',
+        });
     });
 
     it('normalizes current playlist lockup results', async () => {
