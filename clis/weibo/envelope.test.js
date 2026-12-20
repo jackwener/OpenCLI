@@ -39,9 +39,18 @@ describe('weibo read adapters Browser Bridge envelopes', () => {
     )).resolves.toHaveLength(1);
 
     await expect(getRegistry().get('weibo/hot').func(
-      makePage([envelope([{ rank: 1, word: 'opencli', hot_value: 1, category: '', label: '', url: 'https://s.weibo.com/weibo?q=opencli' }])]),
+      makePage([envelope([{ realpos: 1, word: 'opencli', num: 42, category: '科技', label_name: '热' }])]),
       { limit: 1 },
-    )).resolves.toHaveLength(1);
+    )).resolves.toEqual([
+      {
+        rank: 1,
+        word: 'opencli',
+        hot_value: 42,
+        category: '科技',
+        label: '热',
+        url: 'https://s.weibo.com/weibo?q=' + encodeURIComponent('#opencli#'),
+      },
+    ]);
 
     await expect(getRegistry().get('weibo/search').func(
       makePage([envelope([{ id: 'm1', title: 'OpenCLI', author: 'a', time: '', url: 'https://weibo.com/1/m1' }])]),

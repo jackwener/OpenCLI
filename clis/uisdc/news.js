@@ -25,7 +25,7 @@ function buildExtractUisdcNewsJs() {
     return `
       (() => {
         const cards = Array.from(document.querySelectorAll(
-          '.news-list > .news-item:first-child > .item-content > .dubao-items > .dubao-item'
+          '.news-list > :first-child .dubao-item'
         ));
         if (cards.length === 0) {
           return {
@@ -36,7 +36,7 @@ function buildExtractUisdcNewsJs() {
           };
         }
         const rows = cards.map((el, index) => {
-          const anchor = el.querySelector('a[href]');
+          const anchor = el.querySelector('.dubao-content a[href], .dubao-title a[href]') || el.querySelector('a[href]');
           return {
             rank: index + 1,
             title: el.querySelector('.dubao-title')?.textContent || '',

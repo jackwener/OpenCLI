@@ -10,6 +10,8 @@
 | `opencli bilibili search` | |
 | `opencli bilibili me` | |
 | `opencli bilibili favorite` | Read your first favorite folder, or a specific folder with `--fid` |
+| `opencli bilibili watch-later` | List the signed-in account’s Watch Later queue (`--limit` defaults to 50) |
+| `opencli bilibili watch-later-add <video>` | Save a BVID or video URL and verify membership. Returns `already-saved` for an existing entry. |
 | `opencli bilibili history` | |
 | `opencli bilibili feed` | Read the following feed, or a specific user's dynamics by uid/name |
 | `opencli bilibili feed-detail` | Read one dynamic in detail, including exclusive content |
@@ -51,6 +53,10 @@ opencli bilibili favorite --limit 10
 
 # Read a specific favorite folder
 opencli bilibili favorite --fid 123456789 --limit 10
+
+# List or add videos in your Watch Later queue
+opencli bilibili watch-later --limit 20
+opencli bilibili watch-later-add BV1xx411c7mD
 
 # Read following feed
 opencli bilibili feed --limit 10
