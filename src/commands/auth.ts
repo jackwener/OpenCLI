@@ -7,12 +7,14 @@ import { getOpenCliConfigDir } from '../config-paths.js';
 import { AuthRequiredError, CommandExecutionError, CliError, getErrorMessage } from '../errors.js';
 import {
   type BrowserCliCommand,
+  type BrowserCommandFunc,
   type CliCommand,
   type SiteSessionMode,
   fullName,
   getRegistry,
 } from '../registry.js';
 import { render as renderOutput } from '../output.js';
+import type { BrowserCookie, IPage } from '../types.js';
 
 type AuthStatus = 'logged_in' | 'not_logged_in' | 'unknown' | 'error';
 type AuthStatusMode = 'quick' | 'full';
@@ -49,7 +51,13 @@ export interface AuthRefreshRow {
   error: string;
   /** Command that recovers a not_logged_in row, when the site registers a login command. */
   recovery?: string;
+  /** Latest session cookie expiry before the refresh, when the site declares its session cookies. */
+  cookie_expiry_before?: string;
+  /** Latest session cookie expiry after the refresh, when the site declares its session cookies. */
+  cookie_expiry_after?: string;
 }
+
+type CookieExpiryFields = Pick<AuthRefreshRow, 'cookie_expiry_before' | 'cookie_expiry_after'>;
 
 interface AuthRefreshOptions {
   sites?: string;
@@ -224,15 +232,96 @@ function rowForError(site: string, checked: AuthStatusMode, error: unknown, prof
   };
 }
 
+function siteUrl(domain: string): string {
+  return domain.startsWith('http://') || domain.startsWith('https://') ? domain : `https://${domain}`;
+}
+
+function declaredSessionCookies(cmd: CliCommand): Set<string> | null {
+  const names = cmd.authStatus?.sessionCookies;
+  if (!Array.isArray(names)) return null;
+  const valid = names.filter((name): name is string => typeof name === 'string' && name.length > 0);
+  return valid.length > 0 ? new Set(valid) : null;
+}
+
+/** Latest positive expiry (epoch seconds) per named session cookie. */
+async function sessionCookieExpiry(page: IPage, url: string, names: Set<string>): Promise<Map<string, number>> {
+  let cookies: unknown;
+  try {
+    cookies = await page.getCookies({ url });
+  } catch {
+    // Expiry is a diagnostic. Not being able to read it must not turn a
+    // successful touch into an error; the row stays `touched` without fields.
+    return new Map();
+  }
+  if (!Array.isArray(cookies)) return new Map();
+  const expiries = new Map<string, number>();
+  for (const cookie of cookies as BrowserCookie[]) {
+    if (!cookie || typeof cookie !== 'object' || !names.has(cookie.name)) continue;
+    const expiry = cookie.expirationDate;
+    // CDP reports -1 for session-only cookies; ignore non-positive or unrepresentable values.
+    if (typeof expiry !== 'number' || !Number.isFinite(expiry) || expiry <= 0) continue;
+    if (Number.isNaN(new Date(expiry * 1000).getTime())) continue;
+    const current = expiries.get(cookie.name);
+    if (current === undefined || expiry > current) expiries.set(cookie.name, expiry);
+  }
+  return expiries;
+}
+
+function latestExpiry(expiries: ReadonlyMap<string, number>): number | null {
+  let latest: number | null = null;
+  for (const expiry of expiries.values()) {
+    if (latest === null || expiry > latest) latest = expiry;
+  }
+  return latest;
+}
+
+function hasExtendedCookieExpiry(
+  before: ReadonlyMap<string, number>,
+  after: ReadonlyMap<string, number>,
+): boolean {
+  for (const [name, afterExpiry] of after) {
+    const beforeExpiry = before.get(name);
+    if (beforeExpiry !== undefined && afterExpiry > beforeExpiry) return true;
+  }
+  return false;
+}
+
+function expiryIso(epochSeconds: number | null): string | undefined {
+  if (epochSeconds === null) return undefined;
+  const date = new Date(epochSeconds * 1000);
+  return Number.isNaN(date.getTime()) ? undefined : date.toISOString();
+}
+
+/**
+ * Reads the declared session cookies' expiry around the refresh so the result
+ * can show whether the session was actually extended. Only cookie names and
+ * expiry timestamps are read; values never leave the browser.
+ */
+function withSessionCookieExpiry(refreshFunc: BrowserCommandFunc, url: string, names: Set<string>): BrowserCommandFunc {
+  return async (page, kwargs, debug) => {
+    const beforeExpiries = await sessionCookieExpiry(page, url, names);
+    const result = await refreshFunc(page, kwargs, debug);
+    const afterExpiries = await sessionCookieExpiry(page, url, names);
+    const before = expiryIso(latestExpiry(beforeExpiries));
+    const after = expiryIso(latestExpiry(afterExpiries));
+    if (before === undefined && after === undefined) return result;
+    const base = result && typeof result === 'object' && !Array.isArray(result) ? result as Record<string, unknown> : {};
+    return {
+      ...base,
+      cookie_expiry_extended: hasExtendedCookieExpiry(beforeExpiries, afterExpiries),
+      ...(before !== undefined ? { cookie_expiry_before: before } : {}),
+      ...(after !== undefined ? { cookie_expiry_after: after } : {}),
+    };
+  };
+}
+
 function refreshCommand(cmd: CliCommand, timeoutSeconds: number): BrowserCliCommand | null {
   if (cmd.browser !== true) return null;
   let refreshFunc = cmd.authStatus?.refresh;
   if (typeof refreshFunc !== 'function') {
     const quickCheck = cmd.authStatus?.quickCheck;
     if (typeof quickCheck !== 'function' || !cmd.domain) return null;
-    const refreshUrl = cmd.domain.startsWith('http://') || cmd.domain.startsWith('https://')
-      ? cmd.domain
-      : `https://${cmd.domain}`;
+    const refreshUrl = siteUrl(cmd.domain);
     refreshFunc = async (page, kwargs, debug) => {
       await page.goto(refreshUrl);
       await page.wait(1);
@@ -244,6 +333,10 @@ function refreshCommand(cmd: CliCommand, timeoutSeconds: number): BrowserCliComm
       return { status: 'touched' };
     };
   }
+  const sessionCookies = declaredSessionCookies(cmd);
+  if (sessionCookies && cmd.domain) {
+    refreshFunc = withSessionCookieExpiry(refreshFunc, siteUrl(cmd.domain), sessionCookies);
+  }
   return withTimeoutArg({
     ...cmd,
     func: refreshFunc,
@@ -253,10 +346,32 @@ function refreshCommand(cmd: CliCommand, timeoutSeconds: number): BrowserCliComm
   }, timeoutSeconds) as BrowserCliCommand;
 }
 
-function normalizeRefreshStatus(result: unknown): 'refreshed' | 'touched' {
+function cookieExpiryFields(result: unknown): CookieExpiryFields {
+  if (!result || typeof result !== 'object' || Array.isArray(result)) return {};
+  const row = result as Record<string, unknown>;
+  const fields: CookieExpiryFields = {};
+  // Re-serialize so only well-formed timestamps reach the output.
+  for (const key of ['cookie_expiry_before', 'cookie_expiry_after'] as const) {
+    const value = row[key];
+    const parsed = typeof value === 'string' ? Date.parse(value) : Number.NaN;
+    if (Number.isFinite(parsed)) fields[key] = new Date(parsed).toISOString();
+  }
+  return fields;
+}
+
+function normalizeRefreshStatus(result: unknown, expiry: CookieExpiryFields): 'refreshed' | 'touched' {
   if (result && typeof result === 'object' && !Array.isArray(result)) {
     const row = result as Record<string, unknown>;
     if (row.status === 'refreshed' || row.refreshed === true) return 'refreshed';
+    if (typeof row.cookie_expiry_extended === 'boolean') {
+      return row.cookie_expiry_extended ? 'refreshed' : 'touched';
+    }
+  }
+  // A later session expiry after the touch is visible evidence of a refresh.
+  // Unknown or unchanged expiry stays the best-effort `touched`.
+  if (expiry.cookie_expiry_before && expiry.cookie_expiry_after
+    && Date.parse(expiry.cookie_expiry_after) > Date.parse(expiry.cookie_expiry_before)) {
+    return 'refreshed';
   }
   return 'touched';
 }
@@ -409,7 +524,8 @@ async function runRefresh(cmd: CliCommand, opts: ProbeOptions & {
     }
 
     const result = await opts.execute(refreshCmd);
-    const status = normalizeRefreshStatus(result);
+    const expiry = cookieExpiryFields(result);
+    const status = normalizeRefreshStatus(result, expiry);
     opts.state.sites[stateKey] = {
       ...existing,
       last_attempt_at: attemptAt,
@@ -422,6 +538,7 @@ async function runRefresh(cmd: CliCommand, opts: ProbeOptions & {
       last_touched_at: attemptAt,
       next_refresh_at: new Date(opts.now.getTime() + AUTH_REFRESH_INTERVAL_MS).toISOString(),
       error: '',
+      ...expiry,
     };
   } catch (error) {
     const status: AuthRefreshStatus = error instanceof AuthRequiredError ? 'not_logged_in' : 'error';

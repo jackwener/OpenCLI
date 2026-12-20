@@ -3038,13 +3038,38 @@ async function reconcileTargetLeaseRegistry() {
   await persistRuntimeState();
 }
 async function handleBind(cmd, leaseKey) {
-  const existing = automationSessions.get(leaseKey);
-  if (existing?.owned) {
-    await releaseLease(leaseKey);
+  let boundTab;
+  if (cmd.page || cmd.url) {
+    let named = [];
+    if (cmd.page) {
+      try {
+        const resolvedTabId = await resolveTabId$1(cmd.page);
+        const tab = await chrome.tabs.get(resolvedTabId);
+        if (tab && (!cmd.url || isTargetUrl(tab.url, cmd.url))) {
+          named = [tab];
+        }
+      } catch {
+        named = [];
+      }
+    } else {
+      named = (await chrome.tabs.query({})).filter((tab) => isTargetUrl(tab.url, cmd.url));
+    }
+    if (named.length !== 1 || !isDebuggableUrl(named[0].url)) {
+      const error = named.length > 1 ? `${named.length} tabs match ${cmd.url}` : cmd.page && cmd.url ? `The named tab ${cmd.page} is missing, not debuggable, or does not match ${cmd.url}` : "The named tab is missing or not debuggable";
+      return {
+        id: cmd.id,
+        ok: false,
+        errorCode: "bound_tab_not_found",
+        error,
+        errorHint: "Name exactly one debuggable tab by page (targetId) or exact URL."
+      };
+    }
+    boundTab = named[0];
+  } else {
+    const activeTabs = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+    const fallbackTabs = await chrome.tabs.query({ lastFocusedWindow: true });
+    boundTab = activeTabs.find((tab) => isDebuggableUrl(tab.url)) ?? fallbackTabs.find((tab) => isDebuggableUrl(tab.url));
   }
-  const activeTabs = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
-  const fallbackTabs = await chrome.tabs.query({ lastFocusedWindow: true });
-  const boundTab = activeTabs.find((tab) => isDebuggableUrl(tab.url)) ?? fallbackTabs.find((tab) => isDebuggableUrl(tab.url));
   if (!boundTab?.id) {
     return {
       id: cmd.id,
@@ -3053,6 +3078,10 @@ async function handleBind(cmd, leaseKey) {
       error: "No debuggable tab found in the current window",
       errorHint: "Focus the target Chrome tab/window, then retry bind."
     };
+  }
+  const existing = automationSessions.get(leaseKey);
+  if (existing?.owned) {
+    await releaseLease(leaseKey);
   }
   const current = automationSessions.get(leaseKey);
   if (current && !current.owned && current.preferredTabId !== null && current.preferredTabId !== boundTab.id) {

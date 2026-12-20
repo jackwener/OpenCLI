@@ -509,6 +509,9 @@ export async function sendCommandFull(
   return { data: result.data, page: result.page };
 }
 
-export async function bindTab(session: string, opts: { contextId?: string } = {}): Promise<unknown> {
+export async function bindTab(
+  session: string,
+  opts: { contextId?: string; page?: string; url?: string } = {},
+): Promise<unknown> {
   return sendCommand('bind', { session, surface: 'browser', ...opts });
 }
