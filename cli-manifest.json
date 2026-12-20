@@ -954,7 +954,7 @@
     "description": "获取36氪文章正文内容",
     "access": "read",
     "domain": "www.36kr.com",
-    "strategy": "intercept",
+    "strategy": "ui",
     "browser": true,
     "args": [
       {
@@ -1656,6 +1656,7 @@
     "name": "episodes",
     "description": "List recent episodes of an Apple Podcast (use ID from search)",
     "access": "read",
+    "domain": "podcasts.apple.com",
     "strategy": "public",
     "browser": false,
     "args": [
@@ -1688,6 +1689,7 @@
     "name": "search",
     "description": "Search Apple Podcasts",
     "access": "read",
+    "domain": "podcasts.apple.com",
     "strategy": "public",
     "browser": false,
     "args": [
@@ -1723,6 +1725,7 @@
     "name": "top",
     "description": "Top podcasts chart on Apple Podcasts",
     "access": "read",
+    "domain": "podcasts.apple.com",
     "strategy": "public",
     "browser": false,
     "args": [
@@ -1920,6 +1923,7 @@
     "name": "author",
     "description": "List arXiv papers by a given author (newest first)",
     "access": "read",
+    "domain": "arxiv.org",
     "strategy": "public",
     "browser": false,
     "args": [
@@ -1955,6 +1959,7 @@
     "name": "paper",
     "description": "Get arXiv paper details by ID",
     "access": "read",
+    "domain": "arxiv.org",
     "strategy": "public",
     "browser": false,
     "args": [
@@ -1988,6 +1993,7 @@
     "name": "recent",
     "description": "List recent arXiv submissions in a category",
     "access": "read",
+    "domain": "arxiv.org",
     "strategy": "public",
     "browser": false,
     "args": [
@@ -2023,6 +2029,7 @@
     "name": "search",
     "description": "Search arXiv papers",
     "access": "read",
+    "domain": "arxiv.org",
     "strategy": "public",
     "browser": false,
     "args": [
@@ -2061,6 +2068,7 @@
     ],
     "description": "汽车之家按品牌列出全部车系 + 厂商指导价（免登录）",
     "access": "read",
+    "domain": "autohome.com.cn",
     "strategy": "public",
     "browser": false,
     "args": [
@@ -2098,6 +2106,7 @@
     ],
     "description": "汽车之家车系口碑评分（总分 + 各维度 + 故障率PPH + 竞品对比，免登录）",
     "access": "read",
+    "domain": "autohome.com.cn",
     "strategy": "public",
     "browser": false,
     "args": [
@@ -3185,7 +3194,11 @@
         "type": "str",
         "default": "video",
         "required": false,
-        "help": "video or user"
+        "help": "video or user",
+        "choices": [
+          "video",
+          "user"
+        ]
       },
       {
         "name": "page",
@@ -3200,6 +3213,13 @@
         "default": 20,
         "required": false,
         "help": "Number of results"
+      },
+      {
+        "name": "within-days",
+        "type": "int",
+        "default": 0,
+        "required": false,
+        "help": "Video search only: keep videos published in the last N days (0 = no limit); results stay in relevance order"
       }
     ],
     "columns": [
@@ -3207,6 +3227,7 @@
       "title",
       "author",
       "mid",
+      "bvid",
       "score",
       "plays",
       "likes",
@@ -3245,12 +3266,14 @@
         "name": "lang",
         "type": "str",
         "required": false,
+        "valueRequired": true,
         "help": "字幕语言代码 (如 zh-CN, en-US, ai-zh)，默认取第一个"
       },
       {
         "name": "page",
         "type": "str",
         "required": false,
+        "valueRequired": true,
         "help": "分P 选集序号（从 1 开始）。多 P 视频取该集字幕；缺省取默认 P1"
       }
     ],
@@ -3387,6 +3410,7 @@
     "name": "video",
     "description": "Get Bilibili video metadata (title, author, duration, stats, etc.)",
     "access": "read",
+    "domain": "www.bilibili.com",
     "strategy": "cookie",
     "browser": true,
     "args": [
@@ -5971,7 +5995,9 @@
     ],
     "columns": [
       "Status",
-      "InjectedText"
+      "InjectedText",
+      "conversation_id",
+      "conversation_url"
     ],
     "type": "js",
     "modulePath": "chatgpt/send.js",
@@ -7586,6 +7612,7 @@
     "name": "hotel-suggest",
     "description": "搜索携程酒店上下文联想：城市、商圈、单酒店匹配",
     "access": "read",
+    "domain": "ctrip.com",
     "strategy": "public",
     "browser": false,
     "args": [
@@ -7701,6 +7728,7 @@
     "name": "search",
     "description": "搜索携程目的地、景区、火车站和地标联想结果",
     "access": "read",
+    "domain": "ctrip.com",
     "strategy": "public",
     "browser": false,
     "args": [
@@ -8174,7 +8202,7 @@
     "site": "deepseek",
     "name": "new",
     "description": "Start a new conversation in DeepSeek",
-    "access": "read",
+    "access": "write",
     "domain": "chat.deepseek.com",
     "strategy": "cookie",
     "browser": true,
@@ -8861,6 +8889,7 @@
     ],
     "description": "懂车帝车系口碑/车主评价（评分 / 购车款型 / 点赞 / 评论 / 正文摘要）",
     "access": "read",
+    "domain": "dongchedi.com",
     "strategy": "public",
     "browser": false,
     "args": [
@@ -8901,6 +8930,7 @@
     ],
     "description": "懂车帝车系款型列表（car_id / 名称 / 年款 / 指导价 / 经销商价 / 车主成交价）",
     "access": "read",
+    "domain": "dongchedi.com",
     "strategy": "public",
     "browser": false,
     "args": [
@@ -8939,6 +8969,7 @@
     ],
     "description": "懂车帝车系评分（懂车分 8 维度 + 同级车均值对比）",
     "access": "read",
+    "domain": "dongchedi.com",
     "strategy": "public",
     "browser": false,
     "args": [
@@ -8964,6 +8995,7 @@
     "name": "search",
     "description": "懂车帝车系搜索（按关键词，返回车系 + 指导价/经销商价）",
     "access": "read",
+    "domain": "dongchedi.com",
     "strategy": "public",
     "browser": false,
     "args": [
@@ -9004,6 +9036,7 @@
     ],
     "description": "懂车帝车系概览（品牌 / 指导价 / 二手价 / 懂车分 / 销量排名 / 在售款型数）",
     "access": "read",
+    "domain": "dongchedi.com",
     "strategy": "public",
     "browser": false,
     "args": [
@@ -9031,6 +9064,7 @@
     ],
     "description": "懂车帝车系配置概览（尺寸 / 动力 / 发动机 / 变速箱 / 四驱 / 悬挂 / 气囊）",
     "access": "read",
+    "domain": "dongchedi.com",
     "strategy": "public",
     "browser": false,
     "args": [
@@ -9498,7 +9532,7 @@
   {
     "site": "doubao",
     "name": "ask",
-    "description": "Send a prompt and wait for the Doubao response",
+    "description": "Send a prompt in the selected Doubao mode and wait for a completed response",
     "access": "write",
     "domain": "www.doubao.com",
     "strategy": "cookie",
@@ -9516,7 +9550,19 @@
         "type": "int",
         "default": 60,
         "required": false,
-        "help": "Max seconds to wait (default: 60)"
+        "help": "Max seconds to wait for the response (default: 60)"
+      },
+      {
+        "name": "mode",
+        "type": "str",
+        "default": "current",
+        "required": false,
+        "help": "Keep the current mode, or select fast/expert through the page menu",
+        "choices": [
+          "current",
+          "fast",
+          "expert"
+        ]
       }
     ],
     "columns": [
@@ -9527,7 +9573,8 @@
     "modulePath": "doubao/ask.js",
     "sourceFile": "doubao/ask.js",
     "navigateBefore": false,
-    "siteSession": "persistent"
+    "siteSession": "persistent",
+    "defaultWindowMode": "foreground"
   },
   {
     "site": "doubao",
@@ -9748,7 +9795,8 @@
     "modulePath": "doubao/send.js",
     "sourceFile": "doubao/send.js",
     "navigateBefore": false,
-    "siteSession": "persistent"
+    "siteSession": "persistent",
+    "defaultWindowMode": "foreground"
   },
   {
     "site": "doubao",
@@ -12177,7 +12225,7 @@
         "type": "str",
         "default": null,
         "required": false,
-        "help": "Thinking level: standard or extended (omitted = leave unchanged)"
+        "help": "Thinking level: low, medium, high, standard or extended (omitted = leave unchanged)"
       }
     ],
     "columns": [
@@ -13693,6 +13741,7 @@
     "name": "news",
     "description": "Get Google News headlines",
     "access": "read",
+    "domain": "google.com",
     "strategy": "public",
     "browser": false,
     "args": [
@@ -13764,12 +13813,26 @@
         "default": "en",
         "required": false,
         "help": "Language short code (e.g. en, zh)"
+      },
+      {
+        "name": "tbs",
+        "type": "str",
+        "required": false,
+        "valueRequired": true,
+        "help": "Time range filter: d (past day), w (past week), m (past month), y (past year)",
+        "choices": [
+          "d",
+          "w",
+          "m",
+          "y"
+        ]
       }
     ],
     "columns": [
       "type",
       "title",
       "url",
+      "date",
       "snippet"
     ],
     "type": "js",
@@ -13781,6 +13844,7 @@
     "name": "suggest",
     "description": "Get Google search suggestions",
     "access": "read",
+    "domain": "google.com",
     "strategy": "public",
     "browser": false,
     "args": [
@@ -13811,6 +13875,7 @@
     "name": "trends",
     "description": "Get Google Trends daily trending searches",
     "access": "read",
+    "domain": "google.com",
     "strategy": "public",
     "browser": false,
     "args": [
@@ -14687,6 +14752,7 @@
     ],
     "description": "瓜子二手车在售车源列表（按城市，含售价/首付/里程/年份）",
     "access": "read",
+    "domain": "guazi.com",
     "strategy": "public",
     "browser": false,
     "args": [
@@ -14728,6 +14794,7 @@
     ],
     "description": "瓜子二手车车源详情（售价 / 上牌 / 里程 / 过户 / 配置 / 车况）",
     "access": "read",
+    "domain": "guazi.com",
     "strategy": "public",
     "browser": false,
     "args": [
@@ -17383,7 +17450,7 @@
   {
     "site": "instagram",
     "name": "download",
-    "description": "Download images and videos from Instagram posts and reels",
+    "description": "Download images and videos from Instagram posts, reels, and stories",
     "access": "read",
     "domain": "www.instagram.com",
     "strategy": "cookie",
@@ -17394,7 +17461,7 @@
         "type": "str",
         "required": true,
         "positional": true,
-        "help": "Instagram post / reel / tv URL"
+        "help": "Instagram post / reel / tv / story URL"
       },
       {
         "name": "path",
@@ -17684,7 +17751,7 @@
     "description": "Get Instagram user profile info",
     "access": "read",
     "domain": "www.instagram.com",
-    "strategy": "cookie",
+    "strategy": "intercept",
     "browser": true,
     "args": [
       {
@@ -17827,7 +17894,7 @@
     "description": "Search Instagram users",
     "access": "read",
     "domain": "www.instagram.com",
-    "strategy": "cookie",
+    "strategy": "intercept",
     "browser": true,
     "args": [
       {
@@ -17842,7 +17909,7 @@
         "type": "int",
         "default": 10,
         "required": false,
-        "help": "Number of results"
+        "help": "Number of results (the search box returns about 5)"
       }
     ],
     "columns": [
@@ -17990,10 +18057,10 @@
   {
     "site": "instagram",
     "name": "user",
-    "description": "Get recent posts from an Instagram user",
+    "description": "Get visible posts in Instagram profile grid order",
     "access": "read",
     "domain": "www.instagram.com",
-    "strategy": "cookie",
+    "strategy": "intercept",
     "browser": true,
     "args": [
       {
@@ -18008,7 +18075,7 @@
         "type": "int",
         "default": 12,
         "required": false,
-        "help": "Number of posts"
+        "help": "Maximum number of posts, across up to five grid pages"
       }
     ],
     "columns": [
@@ -18017,7 +18084,9 @@
       "likes",
       "comments",
       "type",
-      "date"
+      "date",
+      "id",
+      "url"
     ],
     "type": "js",
     "modulePath": "instagram/user.js",
@@ -18165,7 +18234,9 @@
       "shop",
       "specs",
       "mainImages",
-      "detailImages"
+      "detailImages",
+      "totalImages",
+      "pageState"
     ],
     "type": "js",
     "modulePath": "jd/item.js",
@@ -18806,7 +18877,7 @@
   {
     "site": "jimeng",
     "name": "generate",
-    "description": "即梦AI 文生图 — 输入 prompt 生成图片",
+    "description": "即梦AI 文生图 — 使用页面当前模型生成图片",
     "access": "write",
     "domain": "jimeng.jianying.com",
     "strategy": "cookie",
@@ -18822,9 +18893,8 @@
       {
         "name": "model",
         "type": "string",
-        "default": "high_aes_general_v50",
         "required": false,
-        "help": "模型: high_aes_general_v50 (5.0 Lite), high_aes_general_v42 (4.6), high_aes_general_v40 (4.0)"
+        "help": "暂不支持切换模型，请在页面中选择后省略此参数"
       },
       {
         "name": "wait",
@@ -18843,7 +18913,7 @@
     "type": "js",
     "modulePath": "jimeng/generate.js",
     "sourceFile": "jimeng/generate.js",
-    "navigateBefore": "https://jimeng.jianying.com"
+    "navigateBefore": "https://jimeng.jianying.com/ai-tool/generate?type=image&workspace=0"
   },
   {
     "site": "jimeng",
@@ -21173,7 +21243,7 @@
         "type": "string",
         "required": true,
         "positional": true,
-        "help": "Exact LinkedIn job URL, e.g. https://www.linkedin.com/jobs/view/123/"
+        "help": "LinkedIn job ID or URL, e.g. https://www.linkedin.com/jobs/view/123/"
       }
     ],
     "columns": [
@@ -21192,7 +21262,7 @@
     "type": "js",
     "modulePath": "linkedin/job-detail.js",
     "sourceFile": "linkedin/job-detail.js",
-    "navigateBefore": "https://www.linkedin.com"
+    "navigateBefore": false
   },
   {
     "site": "linkedin",
@@ -21506,7 +21576,7 @@
     "type": "js",
     "modulePath": "linkedin/profile-read.js",
     "sourceFile": "linkedin/profile-read.js",
-    "navigateBefore": "https://www.linkedin.com"
+    "navigateBefore": false
   },
   {
     "site": "linkedin",
@@ -21573,7 +21643,7 @@
     "type": "js",
     "modulePath": "linkedin/safe-send.js",
     "sourceFile": "linkedin/safe-send.js",
-    "navigateBefore": true
+    "navigateBefore": false
   },
   {
     "site": "linkedin",
@@ -21860,7 +21930,10 @@
       "location",
       "listed",
       "salary",
-      "url"
+      "url",
+      "description",
+      "apply_url",
+      "detail_error"
     ],
     "type": "js",
     "modulePath": "linkedin/search.js",
@@ -22310,8 +22383,8 @@
       "url"
     ],
     "type": "js",
-    "modulePath": "linux-do/categories.js",
-    "sourceFile": "linux-do/categories.js",
+    "modulePath": "linux-do/feed.js",
+    "sourceFile": "linux-do/feed.js",
     "navigateBefore": "https://linux.do"
   },
   {
@@ -22404,6 +22477,7 @@
       "rank",
       "name",
       "slug",
+      "id",
       "count",
       "url"
     ],
@@ -23568,6 +23642,7 @@
     "description": "Validate Mercury reimbursement inputs and print the draft plan without opening a browser",
     "access": "read",
     "example": "opencli mercury reimbursement-plan --receipt /tmp/receipt.png --amount 140.00 --currency CNY --date 2026-06-26 --merchant \"Example Merchant\" --category \"Marketing & Advertising\" --notes \"Example business purpose.\" -f json",
+    "domain": "app.mercury.com",
     "strategy": "local",
     "browser": false,
     "args": [
@@ -26094,6 +26169,165 @@
     "sourceFile": "oeis/sequence.js"
   },
   {
+    "site": "ohpm",
+    "name": "dependents",
+    "description": "List packages that depend on an OHPM package",
+    "access": "read",
+    "domain": "ohpm.openharmony.cn",
+    "strategy": "public",
+    "browser": false,
+    "args": [
+      {
+        "name": "name",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "OHPM package name (e.g. \"@ohos/axios\")"
+      },
+      {
+        "name": "version",
+        "type": "string",
+        "required": false,
+        "help": "Package version; omit for latest"
+      },
+      {
+        "name": "limit",
+        "type": "int",
+        "default": 20,
+        "required": false,
+        "help": "Max dependents (1-50)"
+      }
+    ],
+    "columns": [
+      "rank",
+      "name",
+      "version",
+      "dependent",
+      "total",
+      "truncated",
+      "url"
+    ],
+    "type": "js",
+    "modulePath": "ohpm/dependents.js",
+    "sourceFile": "ohpm/dependents.js"
+  },
+  {
+    "site": "ohpm",
+    "name": "keywords",
+    "description": "List hot OHPM search keywords",
+    "access": "read",
+    "domain": "ohpm.openharmony.cn",
+    "strategy": "public",
+    "browser": false,
+    "args": [],
+    "columns": [
+      "rank",
+      "keyword"
+    ],
+    "type": "js",
+    "modulePath": "ohpm/keywords.js",
+    "sourceFile": "ohpm/keywords.js"
+  },
+  {
+    "site": "ohpm",
+    "name": "package",
+    "description": "Single OHPM package metadata (version, downloads, license, repository)",
+    "access": "read",
+    "domain": "ohpm.openharmony.cn",
+    "strategy": "public",
+    "browser": false,
+    "args": [
+      {
+        "name": "name",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "OHPM package name (e.g. \"@ohos/axios\")"
+      },
+      {
+        "name": "version",
+        "type": "string",
+        "required": false,
+        "help": "Package version; omit for latest"
+      }
+    ],
+    "columns": [
+      "name",
+      "version",
+      "description",
+      "license",
+      "downloads",
+      "likes",
+      "points",
+      "popularity",
+      "file_size",
+      "file_count",
+      "repository",
+      "keywords",
+      "publisher",
+      "org",
+      "dependencies",
+      "dev_dependencies",
+      "dependents",
+      "versions",
+      "published",
+      "url"
+    ],
+    "type": "js",
+    "modulePath": "ohpm/package.js",
+    "sourceFile": "ohpm/package.js"
+  },
+  {
+    "site": "ohpm",
+    "name": "search",
+    "description": "Search OpenHarmony OHPM third-party packages by keyword",
+    "access": "read",
+    "domain": "ohpm.openharmony.cn",
+    "strategy": "public",
+    "browser": false,
+    "args": [
+      {
+        "name": "query",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "Package keyword (e.g. \"axios\", \"json\")"
+      },
+      {
+        "name": "limit",
+        "type": "int",
+        "default": 20,
+        "required": false,
+        "help": "Max results (1-50)"
+      },
+      {
+        "name": "sort",
+        "type": "string",
+        "default": "relevancy",
+        "required": false,
+        "help": "Sort: relevancy, likes, latest"
+      }
+    ],
+    "columns": [
+      "rank",
+      "name",
+      "latest_version",
+      "description",
+      "license",
+      "keywords",
+      "likes",
+      "points",
+      "popularity",
+      "publisher",
+      "org",
+      "published",
+      "url"
+    ],
+    "type": "js",
+    "modulePath": "ohpm/search.js",
+    "sourceFile": "ohpm/search.js"
+  },
+  {
     "site": "ones",
     "name": "login",
     "description": "ONES Project API — login via Chrome Bridge (POST auth/login); stderr prints export hints for ONES_USER_ID / TOKEN",
@@ -28601,7 +28835,7 @@
     "description": "Best products in a Product Hunt category",
     "access": "read",
     "domain": "www.producthunt.com",
-    "strategy": "intercept",
+    "strategy": "ui",
     "browser": true,
     "args": [
       {
@@ -28637,7 +28871,7 @@
     "description": "Today's top Product Hunt launches with vote counts",
     "access": "read",
     "domain": "www.producthunt.com",
-    "strategy": "intercept",
+    "strategy": "ui",
     "browser": true,
     "args": [
       {
@@ -30216,7 +30450,7 @@
     "name": "frontpage",
     "description": "Reddit Frontpage / r/all",
     "access": "read",
-    "domain": "reddit.com",
+    "domain": "www.reddit.com",
     "strategy": "cookie",
     "browser": true,
     "args": [
@@ -30243,7 +30477,7 @@
     "type": "js",
     "modulePath": "reddit/frontpage.js",
     "sourceFile": "reddit/frontpage.js",
-    "navigateBefore": "https://reddit.com"
+    "navigateBefore": false
   },
   {
     "site": "reddit",
@@ -30302,7 +30536,7 @@
         "type": "int",
         "default": 20,
         "required": false,
-        "help": "Number of posts"
+        "help": "Number of posts (1-100)"
       }
     ],
     "columns": [
@@ -30322,7 +30556,7 @@
     "type": "js",
     "modulePath": "reddit/hot.js",
     "sourceFile": "reddit/hot.js",
-    "navigateBefore": "https://www.reddit.com"
+    "navigateBefore": false
   },
   {
     "site": "reddit",
@@ -30360,7 +30594,7 @@
     "name": "popular",
     "description": "Reddit Popular posts (/r/popular)",
     "access": "read",
-    "domain": "reddit.com",
+    "domain": "www.reddit.com",
     "strategy": "cookie",
     "browser": true,
     "args": [
@@ -30391,7 +30625,7 @@
     "type": "js",
     "modulePath": "reddit/popular.js",
     "sourceFile": "reddit/popular.js",
-    "navigateBefore": "https://reddit.com"
+    "navigateBefore": false
   },
   {
     "site": "reddit",
@@ -30999,6 +31233,8 @@
     "columns": [
       "rank",
       "author",
+      "userId",
+      "profileUrl",
       "text",
       "likes",
       "time",
@@ -31187,6 +31423,16 @@
         "help": "Search keyword"
       },
       {
+        "name": "sort",
+        "type": "str",
+        "required": false,
+        "help": "Select latest or popular (comprehensive). Omit to keep the page order.",
+        "choices": [
+          "latest",
+          "popular"
+        ]
+      },
+      {
         "name": "limit",
         "type": "int",
         "default": 20,
@@ -31229,7 +31475,14 @@
         "type": "int",
         "default": 15,
         "required": false,
-        "help": "Number of notes to return"
+        "help": "Number of notes to return (1-1000)"
+      },
+      {
+        "name": "timeout",
+        "type": "int",
+        "default": 300,
+        "required": false,
+        "help": "Maximum loading time in seconds (1-1800)"
       }
     ],
     "columns": [
@@ -33710,6 +33963,7 @@
     "name": "auth",
     "description": "Authenticate with Spotify (OAuth — run once)",
     "access": "write",
+    "domain": "spotify.com",
     "strategy": "public",
     "browser": false,
     "args": [],
@@ -33725,6 +33979,7 @@
     "name": "next",
     "description": "Skip to next track",
     "access": "write",
+    "domain": "spotify.com",
     "strategy": "public",
     "browser": false,
     "args": [],
@@ -33740,6 +33995,7 @@
     "name": "pause",
     "description": "Pause playback",
     "access": "write",
+    "domain": "spotify.com",
     "strategy": "public",
     "browser": false,
     "args": [],
@@ -33755,6 +34011,7 @@
     "name": "play",
     "description": "Resume playback or search and play a track/artist",
     "access": "write",
+    "domain": "spotify.com",
     "strategy": "public",
     "browser": false,
     "args": [
@@ -33781,6 +34038,7 @@
     "name": "prev",
     "description": "Skip to previous track",
     "access": "write",
+    "domain": "spotify.com",
     "strategy": "public",
     "browser": false,
     "args": [],
@@ -33796,6 +34054,7 @@
     "name": "queue",
     "description": "Add a track to the playback queue",
     "access": "write",
+    "domain": "spotify.com",
     "strategy": "public",
     "browser": false,
     "args": [
@@ -33821,6 +34080,7 @@
     "name": "repeat",
     "description": "Set repeat mode (off / track / context)",
     "access": "write",
+    "domain": "spotify.com",
     "strategy": "public",
     "browser": false,
     "args": [
@@ -33850,6 +34110,7 @@
     "name": "search",
     "description": "Search for tracks",
     "access": "read",
+    "domain": "spotify.com",
     "strategy": "public",
     "browser": false,
     "args": [
@@ -33883,6 +34144,7 @@
     "name": "shuffle",
     "description": "Toggle shuffle on/off",
     "access": "write",
+    "domain": "spotify.com",
     "strategy": "public",
     "browser": false,
     "args": [
@@ -33911,6 +34173,7 @@
     "name": "status",
     "description": "Show current playback status",
     "access": "read",
+    "domain": "spotify.com",
     "strategy": "public",
     "browser": false,
     "args": [],
@@ -33930,6 +34193,7 @@
     "name": "volume",
     "description": "Set playback volume (0-100)",
     "access": "write",
+    "domain": "spotify.com",
     "strategy": "public",
     "browser": false,
     "args": [
@@ -35006,6 +35270,37 @@
     "type": "js",
     "modulePath": "taobao/search.js",
     "sourceFile": "taobao/search.js",
+    "navigateBefore": false
+  },
+  {
+    "site": "taobao",
+    "name": "sku",
+    "description": "淘宝商品规格、价格与库存",
+    "access": "read",
+    "domain": "item.taobao.com",
+    "strategy": "cookie",
+    "browser": true,
+    "args": [
+      {
+        "name": "id",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "商品 ID"
+      }
+    ],
+    "columns": [
+      "item_id",
+      "sku_id",
+      "spec",
+      "price",
+      "sub_price",
+      "stock",
+      "saleable"
+    ],
+    "type": "js",
+    "modulePath": "taobao/sku.js",
+    "sourceFile": "taobao/sku.js",
     "navigateBefore": false
   },
   {
@@ -37129,6 +37424,13 @@
         "default": 50,
         "required": false,
         "help": "Maximum number of follower rows to return (default 50). Must be a positive integer."
+      },
+      {
+        "name": "verified",
+        "type": "boolean",
+        "default": false,
+        "required": false,
+        "help": "Read the Verified Followers tab instead: only followers with X Premium or legacy verification."
       }
     ],
     "columns": [
@@ -37624,6 +37926,13 @@
         "help": ""
       },
       {
+        "name": "coverage",
+        "type": "bool",
+        "default": false,
+        "required": false,
+        "help": "Return posts and a bounded pagination receipt. Exhaustion is specific to the feed X served."
+      },
+      {
         "name": "top-by-engagement",
         "type": "int",
         "default": 0,
@@ -37634,6 +37943,7 @@
     "columns": [
       "id",
       "author",
+      "name",
       "author_avatar",
       "bio",
       "text",
@@ -37774,7 +38084,7 @@
   {
     "site": "twitter",
     "name": "post",
-    "description": "Post a new tweet/thread",
+    "description": "Publish a single post, optionally with up to four local images",
     "access": "write",
     "domain": "x.com",
     "strategy": "ui",
@@ -37804,7 +38114,63 @@
     "type": "js",
     "modulePath": "twitter/post.js",
     "sourceFile": "twitter/post.js",
-    "navigateBefore": true
+    "navigateBefore": false
+  },
+  {
+    "site": "twitter",
+    "name": "post-thread",
+    "description": "Publish one thread by replying to each verified post in order",
+    "access": "write",
+    "domain": "x.com",
+    "strategy": "ui",
+    "browser": true,
+    "args": [
+      {
+        "name": "text",
+        "type": "string",
+        "required": false,
+        "positional": true,
+        "help": "Separate posts with a line containing only \"---\". Blank lines stay inside a post."
+      },
+      {
+        "name": "file",
+        "type": "string",
+        "required": false,
+        "help": "UTF-8 thread file instead of text"
+      },
+      {
+        "name": "dry-run",
+        "type": "bool",
+        "default": false,
+        "required": false,
+        "help": "Show the ordered segments without opening the composer or posting"
+      },
+      {
+        "name": "delay",
+        "type": "int",
+        "default": 3000,
+        "required": false,
+        "help": "Milliseconds between confirmed posts (0 to 60000)"
+      },
+      {
+        "name": "timeout",
+        "type": "int",
+        "default": 600,
+        "required": false,
+        "help": "Total thread budget in seconds"
+      }
+    ],
+    "columns": [
+      "status",
+      "index",
+      "id",
+      "url",
+      "text"
+    ],
+    "type": "js",
+    "modulePath": "twitter/post-thread.js",
+    "sourceFile": "twitter/post-thread.js",
+    "navigateBefore": false
   },
   {
     "site": "twitter",
@@ -37880,17 +38246,21 @@
     "columns": [
       "status",
       "message",
-      "text"
+      "text",
+      "id",
+      "url",
+      "image",
+      "image_url"
     ],
     "type": "js",
     "modulePath": "twitter/quote.js",
     "sourceFile": "twitter/quote.js",
-    "navigateBefore": true
+    "navigateBefore": false
   },
   {
     "site": "twitter",
     "name": "reply",
-    "description": "Reply to a specific tweet, optionally with a local or remote image",
+    "description": "Reply to a specific tweet, optionally with up to four local images or one remote image",
     "access": "write",
     "domain": "x.com",
     "strategy": "ui",
@@ -37917,6 +38287,12 @@
         "help": "Optional local image path to attach to the reply"
       },
       {
+        "name": "images",
+        "type": "string",
+        "required": false,
+        "help": "One to four comma-separated local image paths (jpg/png/gif/webp)"
+      },
+      {
         "name": "image-url",
         "type": "str",
         "required": false,
@@ -37927,12 +38303,16 @@
       "status",
       "message",
       "text",
-      "url"
+      "url",
+      "id",
+      "image",
+      "images",
+      "image_url"
     ],
     "type": "js",
     "modulePath": "twitter/reply.js",
     "sourceFile": "twitter/reply.js",
-    "navigateBefore": true
+    "navigateBefore": false
   },
   {
     "site": "twitter",
@@ -38087,6 +38467,13 @@
         "help": "Maximum number of tweets to return (default 15). Result count after server-side filtering."
       },
       {
+        "name": "coverage",
+        "type": "bool",
+        "default": false,
+        "required": false,
+        "help": "Return posts and a bounded pagination receipt. Exhaustion is specific to the feed X served."
+      },
+      {
         "name": "top-by-engagement",
         "type": "int",
         "default": 0,
@@ -38122,7 +38509,7 @@
   {
     "site": "twitter",
     "name": "thread",
-    "description": "Get a tweet thread (original + all replies)",
+    "description": "Read a conversation as served by X, up to a bounded page limit",
     "access": "read",
     "domain": "x.com",
     "strategy": "cookie",
@@ -38141,6 +38528,24 @@
         "default": 50,
         "required": false,
         "help": ""
+      },
+      {
+        "name": "sort",
+        "type": "string",
+        "default": "recency",
+        "required": false,
+        "help": "Reply ranking served by X. Relevance may expose additional reply pages.",
+        "choices": [
+          "relevance",
+          "recency"
+        ]
+      },
+      {
+        "name": "coverage",
+        "type": "bool",
+        "default": false,
+        "required": false,
+        "help": "Return posts and a bounded pagination receipt. Exhaustion is specific to the feed X served."
       },
       {
         "name": "top-by-engagement",
@@ -38166,7 +38571,11 @@
       "media_durations",
       "card",
       "quoted_tweet",
-      "author_verified"
+      "author_verified",
+      "created_at",
+      "in_reply_to",
+      "replies",
+      "bookmarks"
     ],
     "type": "js",
     "modulePath": "twitter/thread.js",
@@ -38199,6 +38608,13 @@
         "default": 20,
         "required": false,
         "help": "Maximum number of tweets to return (default 20)."
+      },
+      {
+        "name": "coverage",
+        "type": "bool",
+        "default": false,
+        "required": false,
+        "help": "Return posts and a bounded pagination receipt. Exhaustion is specific to the feed X served."
       },
       {
         "name": "top-by-engagement",
@@ -38290,6 +38706,13 @@
         "help": "Seconds to wait between paginated timeline requests to reduce rate-limit risk. Use 0 to disable."
       },
       {
+        "name": "coverage",
+        "type": "bool",
+        "default": false,
+        "required": false,
+        "help": "Return posts and a bounded pagination receipt. Exhaustion is specific to the feed X served."
+      },
+      {
         "name": "top-by-engagement",
         "type": "int",
         "default": 0,
@@ -38300,6 +38723,7 @@
     "columns": [
       "id",
       "author",
+      "name",
       "created_at",
       "is_retweet",
       "text",
@@ -39903,6 +40327,52 @@
   },
   {
     "site": "weixin",
+    "name": "create-sticker",
+    "description": "创建微信公众号贴图草稿（支持多图，描述按换行分段）",
+    "access": "write",
+    "example": "opencli weixin create-sticker \"描述\" --images a.png,b.png --title 标题",
+    "domain": "mp.weixin.qq.com",
+    "strategy": "cookie",
+    "browser": true,
+    "args": [
+      {
+        "name": "content",
+        "type": "str",
+        "required": false,
+        "positional": true,
+        "help": "贴图描述 (最多1000字)"
+      },
+      {
+        "name": "images",
+        "type": "str",
+        "required": true,
+        "help": "贴图图片路径，逗号分隔，按顺序上传 (bmp/gif/jpg/png/webp)"
+      },
+      {
+        "name": "title",
+        "type": "str",
+        "required": false,
+        "help": "贴图标题 (最多20字，选填)"
+      },
+      {
+        "name": "timeout",
+        "type": "int",
+        "default": 180,
+        "required": false,
+        "help": "Max seconds for the overall command (default: 180)"
+      }
+    ],
+    "columns": [
+      "status",
+      "detail"
+    ],
+    "type": "js",
+    "modulePath": "weixin/create-sticker.js",
+    "sourceFile": "weixin/create-sticker.js",
+    "navigateBefore": false
+  },
+  {
+    "site": "weixin",
     "name": "download",
     "description": "下载微信公众号文章为 Markdown 格式",
     "access": "read",
@@ -39990,7 +40460,7 @@
     "name": "search",
     "description": "使用搜狗微信搜索公众号文章；如需导出正文 Markdown，请使用 weixin download 处理公众号文章链接",
     "access": "read",
-    "domain": "weixin.sogou.com",
+    "domain": "www.sogou.com",
     "strategy": "public",
     "browser": true,
     "args": [
@@ -40905,6 +41375,7 @@
     "name": "random",
     "description": "Get a random Wikipedia article",
     "access": "read",
+    "domain": "wikipedia.org",
     "strategy": "public",
     "browser": false,
     "args": [
@@ -40931,6 +41402,7 @@
     "name": "search",
     "description": "Search Wikipedia articles",
     "access": "read",
+    "domain": "wikipedia.org",
     "strategy": "public",
     "browser": false,
     "args": [
@@ -40970,6 +41442,7 @@
     "name": "summary",
     "description": "Get Wikipedia article summary",
     "access": "read",
+    "domain": "wikipedia.org",
     "strategy": "public",
     "browser": false,
     "args": [
@@ -41003,6 +41476,7 @@
     "name": "trending",
     "description": "Most-read Wikipedia articles (yesterday)",
     "access": "read",
+    "domain": "wikipedia.org",
     "strategy": "public",
     "browser": false,
     "args": [
@@ -41961,8 +42435,8 @@
       "url"
     ],
     "type": "js",
-    "modulePath": "xiaohongshu/creator-notes-summary.js",
-    "sourceFile": "xiaohongshu/creator-notes-summary.js",
+    "modulePath": "xiaohongshu/creator-notes.js",
+    "sourceFile": "xiaohongshu/creator-notes.js",
     "navigateBefore": false
   },
   {
@@ -41993,6 +42467,7 @@
       "rank",
       "id",
       "title",
+      "published_at",
       "views",
       "likes",
       "collects",
@@ -42001,7 +42476,9 @@
       "avg_view_time",
       "rise_fans",
       "top_source",
+      "top_source_pct",
       "top_interest",
+      "top_interest_pct",
       "url"
     ],
     "type": "js",
@@ -42653,8 +43130,11 @@
       "title",
       "author",
       "likes",
+      "collects",
+      "comments",
       "published_at",
-      "url"
+      "url",
+      "author_url"
     ],
     "type": "js",
     "modulePath": "xiaohongshu/search.js",
@@ -43011,7 +43491,8 @@
       "replies",
       "retweets",
       "created_at",
-      "url"
+      "url",
+      "id"
     ],
     "type": "js",
     "modulePath": "xueqiu/comments.js",
@@ -43729,6 +44210,7 @@
     "name": "models",
     "description": "List available Yollomi AI models (image, video, tools)",
     "access": "read",
+    "domain": "yollomi.com",
     "strategy": "public",
     "browser": false,
     "args": [
@@ -44442,6 +44924,13 @@
         "default": "",
         "required": false,
         "help": "Sort by: relevance, date, views, rating"
+      },
+      {
+        "name": "partial",
+        "type": "boolean",
+        "default": false,
+        "required": false,
+        "help": "Keep available rows at the continuation cap or on a repeated cursor"
       }
     ],
     "columns": [

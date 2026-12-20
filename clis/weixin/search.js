@@ -1,7 +1,8 @@
+import { pageReadError } from '../_shared/browser-errors.js';
 import { ArgumentError, CommandExecutionError, EmptyResultError } from '@jackwener/opencli/errors';
 import { cli, Strategy } from '@jackwener/opencli/registry';
 
-const SOGOU_WEIXIN_DOMAIN = 'weixin.sogou.com';
+const SOGOU_WEIXIN_DOMAIN = 'www.sogou.com';
 const DEFAULT_PAGE = 1;
 const DEFAULT_LIMIT = 10;
 const MAX_LIMIT = 10;
@@ -21,7 +22,7 @@ function normalizePositiveInteger(value, name, defaultValue, maxValue) {
 }
 
 function normalizePage(page) {
-    return normalizePositiveInteger(page, 'page', DEFAULT_PAGE);
+    return normalizePositiveInteger(page, 'page', DEFAULT_PAGE, Math.floor(Number.MAX_SAFE_INTEGER / MAX_LIMIT));
 }
 
 function normalizeLimit(limit) {
@@ -29,15 +30,17 @@ function normalizeLimit(limit) {
 }
 
 function buildSearchUrl(query, pageNo) {
-    const searchUrl = new URL('https://weixin.sogou.com/weixin');
+    const searchUrl = new URL(`https://${SOGOU_WEIXIN_DOMAIN}/iweixin`);
+    searchUrl.searchParams.set('tab', 'weixin_vertical');
+    searchUrl.searchParams.set('s_from', 'result_up');
     searchUrl.searchParams.set('query', query);
-    searchUrl.searchParams.set('type', '2');
-    searchUrl.searchParams.set('page', String(pageNo));
-    searchUrl.searchParams.set('ie', 'utf8');
+    if (pageNo > 1) {
+        searchUrl.searchParams.set('page', String(pageNo));
+    }
     return searchUrl.toString();
 }
 
-function buildExtractSearchResultsEvaluate() {
+function buildExtractSearchResultsEvaluate(query, pageNo) {
     return String.raw`(() => {
         const clean = (value) => {
             return (value || '')
@@ -47,40 +50,65 @@ function buildExtractSearchResultsEvaluate() {
                 .trim();
         };
 
-        const absolutize = (href) => {
-            if (!href) return '';
+        const articleUrl = (anchor) => {
             try {
-                return new URL(href, window.location.origin).toString();
-            } catch {
-                return href;
-            }
+                const url = new URL(anchor.getAttribute('href'), window.location.origin);
+                if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password || url.port) return '';
+                if (url.hostname === 'mp.weixin.qq.com' && /^\/s(?:\/|$)/.test(url.pathname)) return url.href;
+                if (['www.sogou.com', 'weixin.sogou.com'].includes(url.hostname)
+                    && url.pathname === '/link' && url.searchParams.get('url')) return url.href;
+            } catch {}
+            return '';
         };
 
-        const bodyText = clean(document.body && document.body.innerText);
-        const blocked = /验证码|安全验证|异常访问|访问过于频繁|请输入验证码/.test(bodyText);
+        // Use outer cards once. Inner CSS-module class suffixes rotate.
+        let cards = document.querySelectorAll('ol.results li.result-card-wrap, li.js-result-card-data.result-card-wrap');
+        if (!cards.length) cards = document.querySelectorAll('article.result-card');
+        const modern = cards.length > 0;
+        if (!modern) cards = document.querySelectorAll('.news-list li');
+
+        const bodyText = cards.length ? '' : clean(document.body?.innerText || document.body?.textContent);
+        const blocked = /^\/(?:captcha|antispider)(?:\/|$)/i.test(window.location.pathname)
+            || /验证码|安全验证|异常访问|访问过于频繁/.test(bodyText);
         const empty = /没有找到相关的微信文章|未找到相关|暂无相关|没有找到/.test(bodyText)
             || Boolean(document.querySelector('.no-result, .no_result, .s-noresult'));
-        const cards = Array.from(document.querySelectorAll('.news-list li'));
-        const extracted = cards.map((item) => {
-            const linkEl = item.querySelector('h3 a[href]');
-            const summaryEl = item.querySelector('p.txt-info');
-            const timeEl = item.querySelector('.s-p .s2');
-            return {
-                title: clean(linkEl && linkEl.textContent),
-                url: absolutize(linkEl && linkEl.getAttribute('href')),
-                summary: clean(summaryEl && summaryEl.textContent),
-                publish_time: clean(timeEl && timeEl.textContent),
-            };
-        });
-        const rows = extracted.filter((row) => row.title && row.url);
-
-        return {
-            blocked,
-            empty,
-            cardCount: cards.length,
-            invalidCount: extracted.length - rows.length,
-            rows,
-        };
+        const expected = ${JSON.stringify(query ?? null)};
+        const url = new URL(location.href);
+        const route = (url.origin === 'https://www.sogou.com' && url.pathname === '/iweixin')
+            || (url.origin === 'https://weixin.sogou.com' && url.pathname === '/weixin');
+        if (!blocked && expected != null && (!route || url.searchParams.get('query') !== expected
+            || (url.searchParams.get('page') ?? '1') !== ${JSON.stringify(String(pageNo))})) return { changed: true };
+        const rows = [];
+        const seen = new Set();
+        let invalidCount = 0;
+        for (const card of cards) {
+            let link;
+            for (const anchor of card.querySelectorAll('a[href]')) {
+                const title = clean(anchor.textContent);
+                const url = title && articleUrl(anchor);
+                if (!url) continue;
+                const heading = anchor.closest('h1,h2,h3,h4');
+                if (!link || heading) link = { title, url };
+                if (heading) break;
+            }
+            if (!link) {
+                invalidCount++;
+                continue;
+            }
+            if (seen.has(link.url)) continue;
+            seen.add(link.url);
+            const summary = clean(card.querySelector('p.txt-info, [class*="summary"], [class*="abstract"], [class*="snippet"], p')?.textContent);
+            const time = clean(card.querySelector('time, .s-p .s2, [class*="time"], [class*="date"]')?.textContent);
+            const meta = clean(card.querySelector('[class*="meta"]')?.textContent);
+            const date = meta.match(/(?:\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2}日?|\d+\s*(?:分钟|小时|天)前|昨天|前天)/);
+            rows.push({
+                title: link.title,
+                url: link.url,
+                summary: summary === link.title ? '' : summary,
+                publish_time: time || date?.[0] || '',
+            });
+        }
+        return { layout: modern ? 'iweixin' : 'legacy', blocked, empty, cardCount: cards.length, invalidCount, rows };
     })()`;
 }
 
@@ -112,18 +140,20 @@ cli({
         try {
             await page.goto(searchUrl);
             await page.wait(2);
-            payload = await page.evaluate(buildExtractSearchResultsEvaluate());
+            payload = await page.evaluate(buildExtractSearchResultsEvaluate(query, pageNo));
         }
         catch (error) {
-            const detail = error instanceof Error ? error.message : String(error);
-            throw new CommandExecutionError('weixin search failed while loading Sogou results', detail);
+            throw pageReadError(error, 'weixin search failed while loading Sogou results', 'Check the selected page in Sogou and retry.');
         }
 
+        if (payload?.changed) {
+            throw new CommandExecutionError('Sogou did not open the requested Weixin results.', 'Verify the search query and page number in Sogou.');
+        }
         if (!payload || typeof payload !== 'object' || !Array.isArray(payload.rows)) {
             throw new CommandExecutionError('weixin search returned an unreadable browser payload', 'Sogou Weixin may have changed its result page structure.');
         }
         if (payload.blocked) {
-            throw new CommandExecutionError('Sogou Weixin blocked this search request', 'Open weixin.sogou.com in Chrome and complete any verification before retrying.');
+            throw new CommandExecutionError('Sogou Weixin blocked this search request', 'Open https://www.sogou.com/iweixin in Chrome and complete any verification before retrying.');
         }
         if (payload.invalidCount > 0) {
             throw new CommandExecutionError('Sogou Weixin returned article cards without required title or URL', 'The result page structure may have changed; refusing to return a partial result set.');
@@ -138,7 +168,7 @@ cli({
         }
 
         return rows.slice(0, limit).map((row, index) => ({
-            rank: (pageNo - 1) * 10 + index + 1,
+            rank: (pageNo - 1) * MAX_LIMIT + index + 1,
             page: pageNo,
             title: row.title,
             url: row.url,

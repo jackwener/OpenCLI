@@ -2,7 +2,7 @@
  * BOSS直聘 recommend — view recommended candidates (新招呼/greet sort list).
  */
 import { cli, Strategy } from '@jackwener/opencli/registry';
-import { requirePage, navigateToChat, bossFetch, fetchRecommendList, verbose } from './utils.js';
+import { requirePage, navigateToChat, bossRead, fetchRecommendList, verbose } from './utils.js';
 cli({
     site: 'boss',
     name: 'recommend',
@@ -21,7 +21,7 @@ cli({
         verbose('Fetching recommended candidates...');
         await navigateToChat(page);
         // Get label definitions for mapping
-        const labelData = await bossFetch(page, 'https://www.zhipin.com/wapi/zprelation/friend/label/get', {
+        const labelData = await bossRead(page, 'https://www.zhipin.com/wapi/zprelation/friend/label/get', {
             allowNonZero: true,
         });
         const labelMap = {};
