@@ -1192,6 +1192,7 @@ describe('browser tab targeting commands', () => {
       startNetworkCapture: vi.fn().mockResolvedValue(true),
       getCookies: vi.fn().mockResolvedValue([]),
       evaluate: vi.fn().mockResolvedValue({ ok: true }),
+      evaluateWithoutDebugger: vi.fn().mockResolvedValue('no-debugger-result'),
       snapshot: vi.fn().mockResolvedValue('snapshot'),
       tabs: vi.fn().mockResolvedValue([
         { index: 0, page: 'tab-1', url: 'https://one.example', title: 'one', active: true },
@@ -1886,6 +1887,28 @@ describe('browser tab targeting commands', () => {
     expect(browserState.page?.evaluateInFrame).toHaveBeenCalledWith('document.title', 0);
     expect(browserState.page?.evaluate).not.toHaveBeenCalled();
     expect(consoleLogSpy.mock.calls.flat().join('\n')).toContain('inside frame');
+  });
+
+  it('routes browser eval --no-debugger through evaluateWithoutDebugger', async () => {
+    const program = createProgram('', '');
+
+    await program.parseAsync(['node', 'opencli', 'browser', '--session', 'test', 'eval', '--no-debugger', 'document.title']);
+
+    expect(browserState.page?.evaluateWithoutDebugger).toHaveBeenCalledWith('document.title');
+    expect(browserState.page?.evaluate).not.toHaveBeenCalled();
+    expect(consoleLogSpy.mock.calls.flat().join('\n')).toContain('no-debugger-result');
+  });
+
+  it('rejects combining browser eval --no-debugger with --frame', async () => {
+    const program = createProgram('', '');
+
+    await program.parseAsync(['node', 'opencli', 'browser', '--session', 'test', 'eval', '--no-debugger', '--frame', '0', 'document.title']);
+
+    expect(browserState.page?.evaluateWithoutDebugger).not.toHaveBeenCalled();
+    expect(browserState.page?.evaluateInFrame).not.toHaveBeenCalled();
+    expect(browserState.page?.evaluate).not.toHaveBeenCalled();
+    expect(lastJsonLog().error).toMatchObject({ code: 'usage_error' });
+    expect(process.exitCode).toBe(2);
   });
 
   it('does not promote a newly created tab to the persisted default target', async () => {

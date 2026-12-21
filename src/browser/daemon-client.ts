@@ -326,6 +326,8 @@ export interface DaemonCommand extends Partial<SlotPolicy> {
   idleTimeout?: number;
   /** Frame index for cross-frame operations (0-based, from 'frames' action) */
   frameIndex?: number;
+  /** Evaluate via chrome.scripting.executeScript without attaching chrome.debugger (exec action) */
+  noDebugger?: boolean;
   /** Browser profile/context REQUIRED for this command (--profile / OPENCLI_PROFILE). Fails loud when offline. */
   contextId?: string;
   /**

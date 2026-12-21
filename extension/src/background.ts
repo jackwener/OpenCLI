@@ -1864,6 +1864,17 @@ async function handleExec(cmd: Command, leaseKey: string): Promise<Result> {
     }
     const tabId = await resolveTabId(cmdTabId, leaseKey, undefined, cmd);
     const aggressive = getSurfaceFromKey(leaseKey) === 'browser';
+    if (cmd.noDebugger === true) {
+      if (cmd.frameIndex != null) {
+        return errorResult(cmd.id, new CommandFailure(
+          'invalid_arguments',
+          '--frame is not supported with --no-debugger.',
+          'Omit --no-debugger to evaluate inside cross-origin iframes via CDP.',
+        ));
+      }
+      const data = await executor.evaluateWithoutDebugger(tabId, cmd.code, commandBudgetMs(cmd));
+      return pageScopedResult(cmd.id, tabId, data);
+    }
     if (cmd.frameIndex != null) {
       const tree = await executor.getFrameTree(tabId);
       const frames = await withFrameTargets(tabId, tree, enumerateCrossOriginFrames(tree));
