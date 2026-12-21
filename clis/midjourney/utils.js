@@ -980,6 +980,10 @@ export async function openImagePanel(page) {
   const markInput = async () => unwrapEvaluateResult(await page.evaluate(() => {
     document.querySelectorAll('[data-opencli-image-input]').forEach((node) => node.removeAttribute('data-opencli-image-input'));
     const inputs = [...document.querySelectorAll('input[type="file"][accept*="image"]')];
+    if (!inputs.length) return false;
+    // Prefer an input with a rendered drop zone around it. The current panel
+    // keeps its input permanently hidden until the OS picker opens, so a
+    // hidden input is still markable: setting files does not need it visible.
     const active = inputs.find((input) => {
       let root = input.parentElement;
       for (let depth = 0; depth < 8 && root; depth += 1, root = root.parentElement) {
@@ -987,40 +991,56 @@ export async function openImagePanel(page) {
         if (rect.width > 100 && rect.height > 40) return true;
       }
       return false;
-    });
-    if (!active) return false;
+    }) || inputs[0];
     active.setAttribute('data-opencli-image-input', '1');
     return true;
   }));
   if (!await markInput()) {
     await clickVisibleControl(page, 'Add Images');
-    await page.wait({ selector: 'input[type="file"][accept*="image"]', timeout: 10 });
-    if (!await markInput()) throw new CommandExecutionError('Midjourney image upload input did not become active');
+    let opened = false;
+    for (let attempt = 0; attempt < 10 && !opened; attempt += 1) {
+      await page.wait(0.5);
+      opened = await markInput();
+    }
+    if (!opened) throw new CommandExecutionError('Midjourney image upload input did not become active');
   }
 }
 
 export async function clearImagePrompts(page) {
   await openImagePanel(page);
   const clearVisible = unwrapEvaluateResult(await page.evaluate(() => {
-    const button = document.querySelector('button[title="Clear Image Prompts"]');
-    if (!button) return false;
-    const rect = button.getBoundingClientRect();
-    return rect.width > 0 && rect.height > 0;
+    const norm = (value) => String(value || '').trim().replace(/\s+/g, ' ').toLowerCase();
+    const isVisible = (node) => {
+      const rect = node.getBoundingClientRect();
+      return rect.width > 0 && rect.height > 0 && getComputedStyle(node).display !== 'none';
+    };
+    return [...document.querySelectorAll('button')].some((button) => (
+      isVisible(button)
+      && !button.disabled
+      && [button.textContent, button.title, button.getAttribute('aria-label')]
+        .some((value) => norm(value) === 'clear image prompts')
+    ));
   }));
   if (clearVisible) await clickVisibleControl(page, 'Clear Image Prompts');
 }
 
 export async function closeImagePanel(page) {
-  const visible = Boolean(unwrapEvaluateResult(await page.evaluate(() => {
+  const visible = Boolean(unwrapEvaluateResult(await page.evaluate((panelHeadings) => {
+    const norm = (value) => String(value || '').trim().replace(/\s+/g, ' ').toLowerCase();
     const isVisible = (node) => {
       const rect = node.getBoundingClientRect();
       return rect.width > 0 && rect.height > 0 && getComputedStyle(node).display !== 'none';
     };
-    const clear = document.querySelector('button[title="Clear Image Prompts"]');
+    const wantedHeadings = panelHeadings.map(norm);
+    const clear = [...document.querySelectorAll('button')].find((button) => (
+      isVisible(button)
+      && [button.textContent, button.title, button.getAttribute('aria-label')]
+        .some((value) => norm(value) === 'clear image prompts')
+    ));
     const slot = [...document.querySelectorAll('div,span')]
-      .find((node) => node.children.length === 0 && node.textContent?.trim() === 'Image Prompts' && isVisible(node));
-    return Boolean((clear && isVisible(clear)) || slot);
-  })));
+      .find((node) => node.children.length === 0 && wantedHeadings.includes(norm(node.textContent)) && isVisible(node));
+    return Boolean(clear || slot);
+  }, ALL_PANEL_HEADINGS)));
   if (!visible) return;
   await clickVisibleControl(page, 'Add Images');
   await page.wait(0.25);
@@ -1093,14 +1113,29 @@ async function injectImagesFallback(page, localPaths) {
   }
 }
 
-async function markReferenceTarget(page, sourceUrl, slotLabel) {
-  const result = unwrapEvaluateResult(await page.evaluate((url, label) => {
+// Panel headings drift between releases ("Style References" became "Style
+// reference", and Omni Reference has left the panel), so slots are matched by
+// any known heading, case-insensitively.
+export const SLOT_HEADINGS = {
+  image: ['Image Prompts'],
+  style: ['Style References', 'Style reference'],
+  omni: ['Omni Reference'],
+  end: ['End Frame'],
+  attach: ['Attach to prompt'],
+};
+const ALL_PANEL_HEADINGS = ['Image Prompts', 'Style References', 'Style reference', 'Omni Reference', 'Attach to prompt'];
+
+async function markReferenceTarget(page, sourceUrl, slotHeadings) {
+  const slotLabel = slotHeadings[0];
+  const result = unwrapEvaluateResult(await page.evaluate((url, headings) => {
     document.querySelectorAll('[data-opencli-ref-source],[data-opencli-ref-target]').forEach((el) => {
       el.removeAttribute('data-opencli-ref-source');
       el.removeAttribute('data-opencli-ref-target');
     });
     const source = [...document.querySelectorAll('img[src]')].find((img) => img.src === url);
-    const labelNode = [...document.querySelectorAll('div,span')].find((node) => node.children.length === 0 && node.textContent?.trim() === label);
+    const wanted = headings.map((heading) => heading.toLowerCase());
+    const labelNode = [...document.querySelectorAll('div,span')]
+      .find((node) => node.children.length === 0 && wanted.includes(node.textContent?.trim().toLowerCase()));
     if (!source || !labelNode) return { ok: false, source: Boolean(source), target: Boolean(labelNode) };
     let target = labelNode.parentElement;
     while (target && target.parentElement) {
@@ -1112,28 +1147,168 @@ async function markReferenceTarget(page, sourceUrl, slotLabel) {
     source.setAttribute('data-opencli-ref-source', '1');
     target.setAttribute('data-opencli-ref-target', '1');
     return { ok: true };
-  }, sourceUrl, slotLabel));
+  }, sourceUrl, slotHeadings));
   if (!result?.ok) throw new CommandExecutionError(`Could not locate Midjourney ${slotLabel} slot after upload`);
 }
 
-async function verifyReferenceTarget(page, slotLabel) {
-  const assigned = unwrapEvaluateResult(await page.evaluate((label) => {
+// Slot thumbnails can be resized variants of the library image
+// (`..._<size>_N.png`), so comparisons use the base form of the URL.
+function refUrlBase(url) {
+  return String(url).split(/[?#]/, 1)[0].replace(/_\d+_N(?=\.[a-z]+$)/i, '').toLowerCase();
+}
+
+// Reads one reference-panel slot. Returns null when the heading is absent,
+// `{ urls: [], empty: true }` when the slot shows its empty-state hint, or
+// `{ urls, empty: false }` with the visible thumbnail URLs.
+async function readSlotState(page, slotHeadings) {
+  const state = unwrapEvaluateResult(await page.evaluate((headings, allHeadings) => {
+    const wanted = headings.map((heading) => heading.toLowerCase());
     const labelNode = [...document.querySelectorAll('div,span')]
-      .find((node) => node.children.length === 0 && node.textContent?.trim() === label);
-    if (!labelNode) return false;
-    const peerLabels = ['Image Prompts', 'Style References', 'Omni Reference'].filter((item) => item !== label);
+      .find((node) => node.children.length === 0 && wanted.includes(node.textContent?.trim().toLowerCase()));
+    if (!labelNode) return null;
+    const peerLabels = allHeadings.map((item) => item.toLowerCase()).filter((item) => !wanted.includes(item));
+    const visible = (element) => {
+      const rect = element.getBoundingClientRect();
+      return rect.width > 0 && rect.height > 0 && getComputedStyle(element).display !== 'none';
+    };
     let target = labelNode;
     for (let depth = 0; depth < 8 && target?.parentElement; depth += 1) {
       target = target.parentElement;
-      const text = target.textContent || '';
+      const text = (target.textContent || '').toLowerCase();
       if (peerLabels.some((peer) => text.includes(peer))) break;
+      // The current panel wraps the hint across lines ("Select\nimages\nbelow").
       const empty = [...target.querySelectorAll('div')]
-        .some((node) => /^Select images? below$/i.test(node.textContent?.trim() || ''));
-      if (!empty && target.querySelector('button,img')) return true;
+        .some((node) => visible(node) && /^select images? below$/i.test((node.textContent || '').replace(/\s+/g, ' ').trim()));
+      if (empty) return { urls: [], empty: true };
+      if (target.querySelector('button,img')) {
+        // A filled slot shows each reference as a thumbnail: an <img> in older
+        // layouts, a CSS background image in the current one.
+        const urls = [];
+        for (const element of target.querySelectorAll('*')) {
+          if (!visible(element)) continue;
+          if (element.tagName === 'IMG' && element.src && !urls.includes(element.src)) urls.push(element.src);
+          const background = /url\(["']?([^"')]+)["']?\)/.exec(getComputedStyle(element).backgroundImage || '');
+          if (background && !urls.includes(background[1])) urls.push(background[1]);
+        }
+        return { urls, empty: false };
+      }
     }
-    return false;
-  }, slotLabel));
-  if (!assigned) throw new CommandExecutionError(`Midjourney ${slotLabel} reference assignment was not verified`);
+    return null;
+  }, slotHeadings, ALL_PANEL_HEADINGS));
+  return state && Array.isArray(state.urls) ? state : null;
+}
+
+// Reads the thumbnail URLs shown in one reference-panel slot. Returns null
+// when the heading is absent, an empty array when the slot holds no thumbnail.
+async function readSlotThumbnails(page, slotHeadings) {
+  const state = await readSlotState(page, slotHeadings);
+  return state ? state.urls : null;
+}
+
+export async function verifyReferenceTarget(page, slotHeadings, { requireThumbnail = true, expectedCount = null, sourceUrl = null } = {}) {
+  const slotLabel = slotHeadings[0];
+  const state = await readSlotState(page, slotHeadings);
+  if (state === null) throw new CommandExecutionError(`Midjourney ${slotLabel} reference assignment was not verified: the slot was not found`);
+  if (!requireThumbnail) {
+    if (state.empty) throw new CommandExecutionError(`Midjourney ${slotLabel} reference assignment was not verified: the slot is still empty`);
+    return;
+  }
+  const { urls } = state;
+  if (expectedCount != null && urls.length !== expectedCount) {
+    throw new CommandExecutionError(
+      `Midjourney ${slotLabel} reference assignment was not verified: expected ${expectedCount} thumbnail(s), the slot shows ${urls.length}`,
+      urls.length < expectedCount
+        ? 'A drag-and-drop may have failed; the dropped reference is missing from the slot.'
+        : 'The slot held references this command did not upload; nothing was submitted.',
+    );
+  }
+  if (sourceUrl && !urls.some((url) => refUrlBase(url) === refUrlBase(sourceUrl))) {
+    throw new CommandExecutionError(`Midjourney ${slotLabel} reference assignment was not verified: the dropped image is not shown in the slot`);
+  }
+  if (expectedCount == null && !urls.length) {
+    throw new CommandExecutionError(`Midjourney ${slotLabel} reference assignment was not verified: the slot shows no thumbnail`);
+  }
+}
+
+// Uploading a local reference also pins it under the panel's "Attach to
+// prompt" heading. Before the paid submit, every pinned image must be one this
+// command uploaded; anything else is stale composer state that would ride
+// along into the submission. When uploads exist but the section cannot be
+// read at all, the accounting is not possible and the submission stops.
+export async function verifyPromptAttachments(page, uploadedUrls) {
+  if (!uploadedUrls.length) return;
+  const pinned = await readSlotThumbnails(page, SLOT_HEADINGS.attach);
+  if (pinned === null) {
+    throw new CommandExecutionError(
+      'Midjourney prompt attachments could not be read before submitting',
+      'The Attach to prompt section was not found while local references were uploaded; refusing to submit unaccounted attachments. Re-run the command.',
+    );
+  }
+  if (!pinned.length) return;
+  const uploaded = new Set(uploadedUrls.map(refUrlBase));
+  const unaccounted = pinned.filter((url) => !uploaded.has(refUrlBase(url)));
+  if (unaccounted.length) {
+    throw new CommandExecutionError(
+      'Midjourney prompt attachments contain images this command did not upload',
+      `${unaccounted.length} pinned image(s) predate this command and would be submitted with the prompt. Re-run the command; it clears pinned references before uploading.`,
+    );
+  }
+}
+
+// Verifies, from the submitted jobs' own full_command, that the local
+// references made it into the paid submission. Midjourney serializes dropped
+// references as https://s.mj.run/<code> short links — not the CDN storage URLs
+// the panel shows — so the check counts the short links across the submitted
+// jobs' commands. Best-effort: when the jobs cannot be found in recent
+// history the check is skipped (the pre-submit slot and attachment
+// verification already gated the paid click); a real shortfall is reported
+// with the job ids so the spent submission can be identified.
+export async function verifySubmittedReferences(page, userId, uploadedUrls, jobIds = [], remoteReferenceCount = 0) {
+  if (!uploadedUrls.length || !jobIds.length) return;
+  let jobs;
+  try {
+    jobs = await fetchHistory(page, userId, Math.max(20, jobIds.length * 2));
+  } catch {
+    log.warn('Midjourney reference submission could not be verified: history is unavailable for the submitted job(s).');
+    return;
+  }
+  const wanted = new Set(jobIds.map((id) => String(id).toLowerCase()));
+  const commands = (Array.isArray(jobs) ? jobs : [])
+    .filter((job) => wanted.has(String(job?.id || '').toLowerCase()))
+    .map((job) => String(job?.full_command || ''));
+  if (commands.length < jobIds.length) {
+    log.warn('Midjourney reference submission could not be verified: the submitted job(s) are not in recent history yet.');
+    return;
+  }
+  const perJob = commands.map((command) => (command.match(/https:\/\/s\.mj\.run\/\S+/g) || []).length);
+  // Every submitted job repeats the full reference set. Remote HTTPS
+  // references the caller embedded can themselves be s.mj.run links, so the
+  // expected count per job includes them.
+  const expected = uploadedUrls.length + remoteReferenceCount;
+  if (perJob.every((count) => count >= expected)) return;
+  throw new CommandExecutionError(
+    'Midjourney submitted without the requested local reference(s)',
+    `The submitted job(s) ${jobIds.join(', ')} carry ${Math.min(...perJob)} reference link(s) each for ${expected} requested image(s). Cancel or re-edit them in the web app.`,
+  );
+}
+
+// A freshly dropped thumbnail can take longer than one wait to render; retry
+// a short while, but only while the slot shows FEWER thumbnails than expected.
+// More than expected, a foreign image, or a missing slot fails immediately.
+export async function verifyDropSettled(page, slotHeadings, options) {
+  const deadline = Date.now() + 6000;
+  for (;;) {
+    try {
+      await verifyReferenceTarget(page, slotHeadings, options);
+      return;
+    } catch (error) {
+      const message = error instanceof CommandExecutionError ? error.message : '';
+      const shown = Number(/the slot shows (\d+)/.exec(message)?.[1] ?? Number.NaN);
+      const stillRendering = Number.isInteger(shown) && shown < options.expectedCount;
+      if (!(stillRendering && Date.now() < deadline)) throw error;
+      await page.wait(0.8);
+    }
+  }
 }
 
 export async function uploadReferenceLibrary(page, localPaths) {
@@ -1158,7 +1333,10 @@ export async function uploadReferenceLibrary(page, localPaths) {
       uploaded = true;
     } catch (error) {
       const message = errorMessage(error);
-      if (!/Unknown action|not supported|Not allowed|No element found/i.test(message)) throw error;
+      // The current panel keeps its input hidden and never raises the
+      // intercepted file chooser, so that failure must fall through to the
+      // in-page injection fallback below instead of aborting the upload.
+      if (!/Unknown action|not supported|Not allowed|No element found|fileChooserOpened|file chooser/i.test(message)) throw error;
     }
   }
   if (!uploaded) await injectImagesFallback(page, localPaths);
@@ -1222,20 +1400,24 @@ export async function uploadReferencesToSlot(page, localPaths, slot) {
     await openImagePanel(page);
   }
 
-  const label = slot === 'style'
-    ? 'Style References'
-    : slot === 'end'
-      ? 'End Frame'
-      : slot === 'image'
-        ? 'Image Prompts'
-        : 'Omni Reference';
+  const label = SLOT_HEADINGS[slot];
   if (slot === 'omni' && selected.length !== 1) throw new ArgumentError('Omni Reference accepts exactly one local image');
   if (typeof page.drag !== 'function') throw new CommandExecutionError('Browser Bridge does not support Reference drag-and-drop');
-  for (const url of selected) {
+  for (const [index, url] of selected.entries()) {
     await markReferenceTarget(page, url, label);
     await page.drag('[data-opencli-ref-source="1"]', '[data-opencli-ref-target="1"]');
     await page.wait(0.8);
-    await verifyReferenceTarget(page, label);
+    // The End Frame slot lives in the video composer, whose layout was not
+    // re-checked, so only the re-checked image slots assert thumbnails. Each
+    // successful drop adds exactly one thumbnail: counting them (and seeing
+    // this drop's image among them) fails a submission whose earlier drop
+    // silently missed — the leftover thumbnail of a prior success would
+    // otherwise verify the slot.
+    await verifyDropSettled(page, label, {
+      requireThumbnail: slot !== 'end',
+      expectedCount: slot === 'end' ? null : index + 1,
+      sourceUrl: url,
+    });
   }
   return selected;
 }
@@ -1275,11 +1457,10 @@ export async function clickVisibleControl(page, label) {
       const rect = element.getBoundingClientRect();
       return rect.width > 0 && rect.height > 0 && getComputedStyle(element).display !== 'none';
     };
-    const button = [...document.querySelectorAll('button')].find((node) => visible(node) && (
-      node.textContent?.trim().replace(/\s+/g, ' ') === wanted
-      || node.title === wanted
-      || node.getAttribute('aria-label') === wanted
-    ));
+    // The site changes label case between releases ("Add Images" became "Add images").
+    const norm = (value) => String(value || '').trim().replace(/\s+/g, ' ').toLowerCase();
+    const button = [...document.querySelectorAll('button')].find((node) => visible(node)
+      && [node.textContent, node.title, node.getAttribute('aria-label')].some((value) => norm(value) === norm(wanted)));
     if (!button || button.disabled) return null;
     const rect = button.getBoundingClientRect();
     return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
@@ -1319,52 +1500,6 @@ export async function clickComposerSubmit(page) {
   await page.click('[data-opencli-composer-submit="1"]');
 }
 
-export async function toggleSettingsPanel(page) {
-  let target = unwrapEvaluateResult(await page.evaluate(() => {
-    const visible = (element) => {
-      const rect = element.getBoundingClientRect();
-      return rect.width > 0 && rect.height > 0 && getComputedStyle(element).display !== 'none';
-    };
-    const labeled = [...document.querySelectorAll('button')].find((node) => visible(node) && (
-      node.textContent?.trim().replace(/\s+/g, ' ') === 'Settings'
-      || node.title === 'Settings'
-      || node.getAttribute('aria-label') === 'Settings'
-    ));
-    if (labeled) {
-      const rect = labeled.getBoundingClientRect();
-      return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
-    }
-    const input = document.querySelector('#desktop_input_bar');
-    let root = input?.parentElement;
-    for (let depth = 0; depth < 4 && root; depth += 1, root = root.parentElement) {
-      const buttons = [...root.querySelectorAll('button')].filter(visible);
-      const nonImage = buttons.filter((button) => button.getAttribute('aria-label') !== 'Add Images');
-      if (buttons.some((button) => button.getAttribute('aria-label') === 'Add Images') && nonImage.length) {
-        const button = nonImage.at(-1);
-        const rect = button.getBoundingClientRect();
-        return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
-      }
-    }
-    return null;
-  }));
-  if (!target) throw new CommandExecutionError('Visible Midjourney Settings control was not found');
-  if (typeof page.nativeClick !== 'function') throw new CommandExecutionError('Browser Bridge native click support is required');
-  await page.nativeClick(target.x, target.y);
-  await page.wait(0.4);
-}
-
-export async function isSettingsPanelVisible(page) {
-  return Boolean(unwrapEvaluateResult(await page.evaluate(() => {
-    const visible = (element) => {
-      const rect = element.getBoundingClientRect();
-      return rect.width > 0 && rect.height > 0 && getComputedStyle(element).display !== 'none';
-    };
-    const label = document.querySelector('a[href*="GPU-Speed"]');
-    const fast = [...document.querySelectorAll('button')].find((node) => node.textContent?.trim() === 'Fast' && visible(node));
-    return Boolean((label && visible(label)) || fast);
-  })));
-}
-
 export async function ensureImageComposer(page) {
   const composerMode = async () => unwrapEvaluateResult(await page.evaluate(() => {
     const visible = (button) => Boolean(button && button.getBoundingClientRect().width > 0);
@@ -1383,108 +1518,540 @@ export async function ensureImageComposer(page) {
   }
 }
 
-export async function readSiteSettings(page) {
-  const settingsVisible = await isSettingsPanelVisible(page);
-  if (!settingsVisible) {
-    await toggleSettingsPanel(page);
+// The redesigned imagine page keeps the settings surface in a popover opened
+// from the composer's Settings icon button. The button may carry no stable
+// text or aria-label — its SVG icon id is the primary handle, with classic
+// label and composer-button fallbacks — and a DOM click only opens it
+// intermittently, so the physical click is retried until the settings surface
+// appears. Selected segmented options are detected via ARIA/active-class state
+// (classic drawer) or red text (rgb(242, 51, 13) on the redesigned popover).
+
+export async function isSettingsPanelVisible(page) {
+  return Boolean(unwrapEvaluateResult(await page.evaluate(() => {
+    const visible = (element) => {
+      if (!element) return false;
+      const rect = element.getBoundingClientRect();
+      const style = getComputedStyle(element);
+      return rect.width > 0 && rect.height > 0 && style.display !== 'none' && style.visibility !== 'hidden';
+    };
+    const modelTrigger = [...document.querySelectorAll('[aria-haspopup="menu"]')]
+      .filter(visible)
+      .find((node) => /^(?:niji\s*|v\s*)?\d+(?:\.\d+)?(?:\s*(?:\([^)]*\)|alpha|beta|▾|▼))?$/i.test(node.textContent?.trim() || ''));
+    if (modelTrigger) return true;
+    const speedLink = document.querySelector('a[href*="GPU-Speed"]');
+    if (speedLink && visible(speedLink)) return true;
+    const versionLink = document.querySelector('a[href*="Version"]');
+    if (versionLink && visible(versionLink)) return true;
+    const fast = [...document.querySelectorAll('button')]
+      .find((node) => node.textContent?.trim() === 'Fast' && visible(node));
+    return Boolean(fast);
+  })));
+}
+
+async function settingsButtonCenter(page) {
+  return unwrapEvaluateResult(await page.evaluate(() => {
+    const visible = (element) => {
+      if (!element) return false;
+      const rect = element.getBoundingClientRect();
+      const style = getComputedStyle(element);
+      return rect.width > 0 && rect.height > 0 && style.display !== 'none' && style.visibility !== 'hidden';
+    };
+    const centerOf = (button) => {
+      const rect = button.getBoundingClientRect();
+      return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+    };
+    const norm = (value) => String(value || '').trim().replace(/\s+/g, ' ').toLowerCase();
+    const buttons = [...document.querySelectorAll('button')].filter(visible);
+
+    // Primary: redesigned composer Settings icon button identified by SVG id.
+    const svgSettings = buttons.find((node) => {
+      const ids = [...node.querySelectorAll('svg[id], svg [id]')].map((icon) => icon.id || '');
+      return ids.some((id) => /settings/i.test(id));
+    });
+    if (svgSettings) return centerOf(svgSettings);
+
+    // Fallback 1: classic or explicitly labeled Settings button.
+    const labeled = buttons.find((node) => (
+      norm(node.textContent) === 'settings'
+      || norm(node.title) === 'settings'
+      || norm(node.getAttribute('aria-label')) === 'settings'
+    ));
+    if (labeled) return centerOf(labeled);
+
+    // Fallback 2: classic composer trailing button alongside "Add Images".
+    const input = document.querySelector('#desktop_input_bar');
+    let root = input?.parentElement;
+    for (let depth = 0; depth < 4 && root; depth += 1, root = root.parentElement) {
+      const scoped = [...root.querySelectorAll('button')].filter(visible);
+      const isAddImages = (button) => norm(button.getAttribute('aria-label')) === 'add images';
+      const nonImage = scoped.filter((button) => !isAddImages(button));
+      if (scoped.some(isAddImages) && nonImage.length) {
+        return centerOf(nonImage.at(-1));
+      }
+    }
+    return null;
+  }));
+}
+
+async function dismissSettingsSurface(page) {
+  await page.evaluate(() => {
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    return true;
+  }).catch(() => {});
+  await page.wait(0.4);
+}
+
+export async function openSettingsSurface(page) {
+  if (await isSettingsPanelVisible(page)) return;
+  if (typeof page.nativeClick !== 'function') throw new CommandExecutionError('Browser Bridge native click support is required');
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    await dismissSettingsSurface(page);
+    const target = await settingsButtonCenter(page);
+    if (!target) throw new CommandExecutionError('Visible Midjourney Settings control was not found');
+    await page.nativeClick(target.x, target.y);
+    await page.wait(1.6);
+    if (await isSettingsPanelVisible(page)) return;
   }
+  throw new CommandExecutionError('Midjourney settings popover did not open');
+}
+
+export async function toggleSettingsPanel(page) {
+  if (await isSettingsPanelVisible(page)) {
+    await dismissSettingsSurface(page);
+    if (!await isSettingsPanelVisible(page)) return;
+    const target = await settingsButtonCenter(page);
+    if (target && typeof page.nativeClick === 'function') {
+      await page.nativeClick(target.x, target.y);
+      await page.wait(0.4);
+    }
+    return;
+  }
+  await openSettingsSurface(page);
+}
+
+export async function readSiteSettings(page, { requireImageSettings = false } = {}) {
+  await openSettingsSurface(page);
+  // The popover keeps its scroll position between opens; reset it so the
+  // primary rows (model, resolution, raw, speed) are rendered and measurable.
+  await page.evaluate(() => {
+    const visible = (element) => {
+      if (!element) return false;
+      const rect = element.getBoundingClientRect();
+      const style = getComputedStyle(element);
+      return rect.width > 0 && rect.height > 0 && style.display !== 'none' && style.visibility !== 'hidden';
+    };
+    const trigger = [...document.querySelectorAll('[aria-haspopup="menu"]')]
+      .filter(visible)
+      .find((node) => /^(?:niji\s*|v\s*)?\d+(?:\.\d+)?(?:\s*(?:\([^)]*\)|alpha|beta|▾|▼))?$/i.test(node.textContent?.trim() || ''));
+    let scope = trigger;
+    for (
+      let depth = 0;
+      depth < 8 && scope?.parentElement && scope.parentElement !== document.body && scope.parentElement !== document.documentElement;
+      depth += 1
+    ) {
+      scope = scope.parentElement;
+    }
+    for (const scroller of scope ? [scope, ...scope.querySelectorAll('*')] : []) {
+      if (scroller.scrollHeight > scroller.clientHeight + 8) scroller.scrollTop = 0;
+    }
+    return true;
+  }).catch(() => {});
   const result = unwrapEvaluateResult(await page.evaluate(() => {
     const visible = (element) => {
+      if (!element) return false;
       const rect = element.getBoundingClientRect();
-      return rect.width > 0 && rect.height > 0 && getComputedStyle(element).display !== 'none';
+      const style = getComputedStyle(element);
+      return rect.width > 0 && rect.height > 0 && style.display !== 'none' && style.visibility !== 'hidden';
     };
-    const exactNode = (text) => [...document.querySelectorAll('h2,a,div,span')]
-      .filter((node) => node.textContent?.trim() === text && visible(node))
-      .sort((left, right) => left.children.length - right.children.length)[0] || null;
-    const isSelected = (button) => button.getAttribute('aria-pressed') === 'true'
-      || button.getAttribute('aria-checked') === 'true'
-      || ['active', 'checked', 'on'].includes(button.getAttribute('data-state'))
-      || String(button.className).includes('text-splash');
-    const selectedNear = (anchorText, candidates) => {
-      let anchor = exactNode(anchorText);
-      if (!anchor) return null;
-      for (let depth = 0; depth < 7 && anchor; depth += 1, anchor = anchor.parentElement) {
-        const buttons = [...anchor.querySelectorAll('button')].filter(visible);
-        const matching = buttons.filter((button) => candidates.includes(button.textContent?.trim()));
-        if (matching.length >= Math.min(2, candidates.length)) {
-          const selected = matching.find(isSelected);
-          return selected?.textContent?.trim() || null;
-        }
+    const normalize = (value) => String(value || '').toLowerCase().replace(/\s+/g, '');
+    const hasVisibleSwitch = (label) => [...document.querySelectorAll('button')].some((button) => {
+      if (!visible(button)) return false;
+      return [button.title, button.getAttribute('aria-label'), button.textContent]
+        .some((text) => String(text || '').trim().replace(/\s+/g, ' ').toLowerCase() === label);
+    });
+    const composerMode = hasVisibleSwitch('switch to image')
+      ? 'video'
+      : hasVisibleSwitch('switch to video')
+        ? 'image'
+        : 'unknown';
+
+    // Support both classic ARIA/class selection states and the redesigned
+    // popover's red-text selection indicator.
+    const hasSelectedMarker = (element) => {
+      if (element.getAttribute?.('aria-pressed') === 'true'
+        || element.getAttribute?.('aria-checked') === 'true'
+        || element.getAttribute?.('aria-selected') === 'true'
+        || ['active', 'checked', 'on', 'selected'].includes(String(element.getAttribute?.('data-state') || '').toLowerCase())
+        || element.getAttribute?.('data-selected') === 'true'
+        || element.getAttribute?.('data-active') === 'true') {
+        return true;
       }
-      return null;
+      const rawClass = typeof element.className === 'string'
+        ? element.className
+        : (element.getAttribute?.('class') || '');
+      const classTokens = String(rawClass).trim().split(/\s+/).filter(Boolean);
+      if (classTokens.some((token) => {
+        if (/^(?:hover|focus|focus-visible|focus-within|group-hover|disabled):/i.test(token)) return false;
+        const base = token.replace(/^(?:dark|light):/i, '');
+        return /^(?:active|is-active|selected|is-selected)$/i.test(base)
+          || /^(?:text|bg|border)-splash(?:-\d+)?$/i.test(base);
+      })) {
+        return true;
+      }
+      const color = getComputedStyle(element).color || '';
+      const channels = /rgba?\(\s*(\d+)[\s,]+(\d+)[\s,]+(\d+)/i.exec(color);
+      return Boolean(channels && Number(channels[1]) > 180 && Number(channels[2]) < 120 && Number(channels[3]) < 120);
     };
+    const isSelected = (button) => {
+      if (hasSelectedMarker(button)) return true;
+      const label = (button.textContent || '').trim();
+      if (!label) return false;
+      return [...button.querySelectorAll('*')].some((child) => (
+        child.tagName?.toLowerCase() !== 'svg'
+        && (child.textContent || '').trim() === label
+        && hasSelectedMarker(child)
+      ));
+    };
+
+    const parseModelText = (text) => {
+      const trimmed = String(text || '').trim();
+      const niji = /^niji\s*(\d+(?:\.\d+)?)(?:\s*(?:\([^)]*\)|alpha|beta|▾|▼))?$/i.exec(trimmed);
+      if (niji) return `niji${niji[1]}`;
+      const version = /^v?\s*(\d+(?:\.\d+)?)(?:\s*(?:\([^)]*\)|alpha|beta|▾|▼))?$/i.exec(trimmed);
+      return version ? `v${version[1]}` : null;
+    };
+    let model = null;
     const versionLink = [...document.querySelectorAll('a[href*="Version"]')].find(visible);
-    let version = null;
     let versionRoot = versionLink;
-    for (let depth = 0; depth < 6 && versionRoot; depth += 1, versionRoot = versionRoot.parentElement) {
-      const menu = versionRoot.querySelector('[aria-haspopup="menu"]');
-      if (menu && /^\d+(?:\.\d+)?$/.test(menu.textContent?.trim() || '')) {
-        version = menu.textContent.trim();
+    for (
+      let depth = 0;
+      depth < 6 && versionRoot && versionRoot !== document.body && versionRoot !== document.documentElement;
+      depth += 1, versionRoot = versionRoot.parentElement
+    ) {
+      const menu = [...versionRoot.querySelectorAll('[aria-haspopup="menu"]')]
+        .filter(visible)
+        .find((node) => parseModelText(node.textContent));
+      if (menu) {
+        model = parseModelText(menu.textContent);
         break;
       }
     }
-    const imageResolution = selectedNear('Version', ['Standard', 'HD']);
-    const personalization = selectedNear('Personalize', ['On', 'Off']);
-    const raw = selectedNear('Raw', ['Standard', 'Raw']);
+    if (!model) {
+      const trigger = [...document.querySelectorAll('[aria-haspopup="menu"]')]
+        .filter(visible)
+        .map((node) => parseModelText(node.textContent))
+        .find(Boolean) || null;
+      model = trigger;
+    }
+
+    const optionButtons = (root, values) => [...root.querySelectorAll('button')]
+      .filter(visible)
+      .filter((button) => values.includes((button.textContent || '').trim()))
+      .filter((button) => !button.querySelector('button'));
+
+    const findRowButtons = (needles, values, { allowUnlabeled = false } = {}) => {
+      const minDistinct = Math.min(2, values.length);
+      const allCandidates = optionButtons(document, values);
+      if (allCandidates.length < minDistinct) return [];
+
+      const byContainer = new Map();
+      for (const button of allCandidates) {
+        let ancestor = button.parentElement;
+        for (
+          let depth = 0;
+          depth < 7 && ancestor && ancestor !== document.body && ancestor !== document.documentElement;
+          depth += 1, ancestor = ancestor.parentElement
+        ) {
+          const matching = optionButtons(ancestor, values);
+          const distinct = new Set(matching.map((item) => (item.textContent || '').trim()));
+          if (distinct.size < minDistinct || matching.length !== distinct.size) continue;
+          const rowText = normalize(ancestor.textContent);
+          if (rowText.length > 240) break;
+          const needleIndex = needles.findIndex((needle) => rowText.includes(needle));
+          if (needleIndex !== -1) {
+            const prev = byContainer.get(ancestor);
+            if (!prev || depth < prev.depth) {
+              const totalButtons = [...ancestor.querySelectorAll('button')].filter(visible).length;
+              byContainer.set(ancestor, {
+                container: ancestor,
+                buttons: matching,
+                needleIndex,
+                depth,
+                totalButtons,
+                textLength: rowText.length,
+              });
+            }
+            break;
+          }
+        }
+      }
+
+      const candidates = [...byContainer.values()];
+      if (candidates.length) {
+        const innermost = candidates.filter((entry) => !candidates.some(
+          (other) => other.container !== entry.container && entry.container.contains(other.container),
+        ));
+        innermost.sort((left, right) => (
+          left.needleIndex - right.needleIndex
+          || left.totalButtons - right.totalButtons
+          || left.textLength - right.textLength
+          || left.depth - right.depth
+        ));
+        return innermost[0].buttons;
+      }
+
+      const anchors = [...document.querySelectorAll('h2,h3,a,div,span,label,p')]
+        .filter((node) => visible(node) && needles.includes(normalize(node.textContent)))
+        .sort((left, right) => left.children.length - right.children.length);
+      for (const anchor of anchors) {
+        let root = anchor;
+        for (
+          let depth = 0;
+          depth < 7 && root && root !== document.body && root !== document.documentElement;
+          depth += 1, root = root.parentElement
+        ) {
+          const matching = optionButtons(root, values);
+          const distinct = new Set(matching.map((item) => (item.textContent || '').trim()));
+          if (distinct.size >= minDistinct && matching.length === distinct.size) return matching;
+        }
+      }
+
+      if (allowUnlabeled) {
+        const unlabeled = new Map();
+        for (const button of allCandidates) {
+          let ancestor = button.parentElement;
+          for (
+            let depth = 0;
+            depth < 4 && ancestor && ancestor !== document.body && ancestor !== document.documentElement;
+            depth += 1, ancestor = ancestor.parentElement
+          ) {
+            const matching = optionButtons(ancestor, values);
+            const distinct = new Set(matching.map((item) => (item.textContent || '').trim()));
+            if (distinct.size < minDistinct || matching.length !== distinct.size) continue;
+            const rowText = normalize(ancestor.textContent);
+            const totalButtons = [...ancestor.querySelectorAll('button')].filter(visible).length;
+            if (rowText.length <= 80 && totalButtons <= values.length + 2) {
+              if (!unlabeled.has(ancestor)) {
+                unlabeled.set(ancestor, {
+                  container: ancestor,
+                  buttons: matching,
+                  totalButtons,
+                  textLength: rowText.length,
+                  depth,
+                });
+              }
+              break;
+            }
+          }
+        }
+        const groups = [...unlabeled.values()];
+        if (groups.length) {
+          const innermost = groups.filter((entry) => !groups.some(
+            (other) => other.container !== entry.container && entry.container.contains(other.container),
+          ));
+          innermost.sort((left, right) => (
+            left.totalButtons - right.totalButtons
+            || left.textLength - right.textLength
+            || left.depth - right.depth
+          ));
+          return innermost[0].buttons;
+        }
+      }
+
+      return [];
+    };
+
+    const pick = (needles, values, options) => {
+      const buttons = findRowButtons(needles, values, options);
+      const selected = buttons.find(isSelected);
+      return selected ? (selected.textContent || '').trim() : null;
+    };
+
+    const imageResolution = pick(['imageresolution', 'version', 'resolution'], ['Standard', 'HD'], { allowUnlabeled: true });
+    const personalization = pick(['personalize', 'personalization'], ['On', 'Off']);
+    const raw = pick(['raw', 'mode'], ['Standard', 'Raw'], { allowUnlabeled: true });
+    const speed = pick(['speed', 'gpuspeed'], ['Relax', 'Fast', 'Turbo'], { allowUnlabeled: true });
+    const videoResolution = pick(['videoresolution'], ['SD', 'HD']);
+    const videoBatchSize = pick(['videobatchsize', 'batchsize'], ['1', '2', '4']);
     return {
-      model: version ? `v${version}` : null,
+      model,
       imageResolution: imageResolution ? imageResolution.toLowerCase().replace('standard', 'sd') : null,
       personalization: personalization ? personalization === 'On' : null,
       raw: raw ? raw === 'Raw' : null,
-      speed: (selectedNear('Speed', ['Relax', 'Fast', 'Turbo']) || '').toLowerCase() || null,
-      videoResolution: (selectedNear('Video Resolution', ['SD', 'HD']) || '').toLowerCase() || null,
-      videoBatchSize: Number(selectedNear('Video Batch Size', ['1', '2', '4'])) || null,
+      speed: speed ? speed.toLowerCase() : null,
+      videoResolution: videoResolution ? videoResolution.toLowerCase() : null,
+      videoBatchSize: videoBatchSize ? Number(videoBatchSize) || null : null,
+      composerMode,
     };
   }));
-  if (!result || typeof result !== 'object') throw new CommandExecutionError('Midjourney settings panel returned an unexpected shape');
-  const missing = ['model', 'imageResolution', 'speed'].filter((key) => result[key] == null);
+  if (!result || typeof result !== 'object') {
+    throw new CommandExecutionError('Midjourney settings panel returned an unexpected shape');
+  }
+  const { composerMode, ...settings } = result;
+  const requiredFields = (requireImageSettings || composerMode !== 'video')
+    ? ['model', 'imageResolution', 'speed']
+    : ['model'];
+  const missing = requiredFields.filter((key) => settings[key] == null);
   if (missing.length) {
     throw new CommandExecutionError(`Midjourney settings panel is missing required field(s): ${missing.join(', ')}`);
   }
-  return result;
+  return settings;
 }
 
 export async function selectSiteSetting(page, anchorText, candidates, targetText) {
-  await readSiteSettings(page);
+  await openSettingsSurface(page);
   const target = unwrapEvaluateResult(await page.evaluate((anchorLabel, values, wanted) => {
     const visible = (element) => {
+      if (!element) return false;
       const rect = element.getBoundingClientRect();
-      return rect.width > 0 && rect.height > 0 && getComputedStyle(element).display !== 'none';
+      const style = getComputedStyle(element);
+      return rect.width > 0 && rect.height > 0 && style.display !== 'none' && style.visibility !== 'hidden';
     };
     document.querySelectorAll('[data-opencli-setting-target]').forEach((node) => node.removeAttribute('data-opencli-setting-target'));
-    const anchors = [...document.querySelectorAll('h2,a,div,span')]
-      .filter((node) => node.textContent?.trim() === anchorLabel && visible(node))
-      .sort((left, right) => left.children.length - right.children.length);
-    let root = anchors[0] || null;
-    for (let depth = 0; depth < 7 && root; depth += 1, root = root.parentElement) {
-      const buttons = [...root.querySelectorAll('button')].filter(visible);
-      const matching = buttons.filter((button) => values.includes(button.textContent?.trim()));
-      if (matching.length >= Math.min(2, values.length)) {
-        const button = matching.find((item) => item.textContent?.trim() === wanted);
-        if (!button) return { ok: false, reason: `${wanted} option not found` };
-        if (button.disabled) return { ok: false, reason: `${wanted} option is disabled` };
-        const selected = button.getAttribute('aria-pressed') === 'true'
-          || button.getAttribute('aria-checked') === 'true'
-          || ['active', 'checked', 'on'].includes(button.getAttribute('data-state'))
-          || String(button.className).includes('text-splash');
-        if (selected) return { ok: true, changed: false };
-        button.setAttribute('data-opencli-setting-target', '1');
-        return { ok: true, changed: true };
+    const normalize = (value) => String(value || '').toLowerCase().replace(/\s+/g, '');
+    const normalizedAnchor = normalize(anchorLabel);
+    const needles = [normalizedAnchor];
+    if (normalizedAnchor === 'videobatchsize') needles.push('batchsize');
+    else if (normalizedAnchor === 'imageresolution') needles.push('version', 'resolution');
+
+    const hasSelectedMarker = (element) => {
+      if (element.getAttribute?.('aria-pressed') === 'true'
+        || element.getAttribute?.('aria-checked') === 'true'
+        || element.getAttribute?.('aria-selected') === 'true'
+        || ['active', 'checked', 'on', 'selected'].includes(String(element.getAttribute?.('data-state') || '').toLowerCase())
+        || element.getAttribute?.('data-selected') === 'true'
+        || element.getAttribute?.('data-active') === 'true') {
+        return true;
+      }
+      const rawClass = typeof element.className === 'string'
+        ? element.className
+        : (element.getAttribute?.('class') || '');
+      const classTokens = String(rawClass).trim().split(/\s+/).filter(Boolean);
+      if (classTokens.some((token) => {
+        if (/^(?:hover|focus|focus-visible|focus-within|group-hover|disabled):/i.test(token)) return false;
+        const base = token.replace(/^(?:dark|light):/i, '');
+        return /^(?:active|is-active|selected|is-selected)$/i.test(base)
+          || /^(?:text|bg|border)-splash(?:-\d+)?$/i.test(base);
+      })) {
+        return true;
+      }
+      const color = getComputedStyle(element).color || '';
+      const channels = /rgba?\(\s*(\d+)[\s,]+(\d+)[\s,]+(\d+)/i.exec(color);
+      return Boolean(channels && Number(channels[1]) > 180 && Number(channels[2]) < 120 && Number(channels[3]) < 120);
+    };
+    const isSelected = (button) => {
+      if (hasSelectedMarker(button)) return true;
+      const label = (button.textContent || '').trim();
+      if (!label) return false;
+      return [...button.querySelectorAll('*')].some((child) => (
+        child.tagName?.toLowerCase() !== 'svg'
+        && (child.textContent || '').trim() === label
+        && hasSelectedMarker(child)
+      ));
+    };
+
+    const optionButtons = (root) => [...root.querySelectorAll('button')]
+      .filter(visible)
+      .filter((button) => values.includes((button.textContent || '').trim()))
+      .filter((button) => !button.querySelector('button'));
+
+    const minDistinct = Math.min(2, values.length);
+    const allCandidates = optionButtons(document);
+    const byContainer = new Map();
+    for (const button of allCandidates) {
+      let ancestor = button.parentElement;
+      for (
+        let depth = 0;
+        depth < 7 && ancestor && ancestor !== document.body && ancestor !== document.documentElement;
+        depth += 1, ancestor = ancestor.parentElement
+      ) {
+        const matching = optionButtons(ancestor);
+        const distinct = new Set(matching.map((item) => (item.textContent || '').trim()));
+        if (distinct.size < minDistinct || matching.length !== distinct.size) continue;
+        const rowText = normalize(ancestor.textContent);
+        if (rowText.length > 240) break;
+        const needleIndex = needles.findIndex((needle) => rowText.includes(needle));
+        if (needleIndex !== -1) {
+          const prev = byContainer.get(ancestor);
+          if (!prev || depth < prev.depth) {
+            const totalButtons = [...ancestor.querySelectorAll('button')].filter(visible).length;
+            byContainer.set(ancestor, {
+              container: ancestor,
+              buttons: matching,
+              needleIndex,
+              depth,
+              totalButtons,
+              textLength: rowText.length,
+            });
+          }
+          break;
+        }
       }
     }
-    return { ok: false, reason: `${anchorLabel} setting group not found` };
+
+    let scope = [];
+    const matchedContainers = [...byContainer.values()];
+    if (matchedContainers.length) {
+      const innermost = matchedContainers.filter((entry) => !matchedContainers.some(
+        (other) => other.container !== entry.container && entry.container.contains(other.container),
+      ));
+      innermost.sort((left, right) => (
+        left.needleIndex - right.needleIndex
+        || left.totalButtons - right.totalButtons
+        || left.textLength - right.textLength
+        || left.depth - right.depth
+      ));
+      scope = innermost[0].buttons;
+    } else {
+      const anchors = [...document.querySelectorAll('h2,h3,a,div,span,label,p')]
+        .filter((node) => visible(node) && needles.includes(normalize(node.textContent)))
+        .sort((left, right) => left.children.length - right.children.length);
+      for (const anchor of anchors) {
+        let root = anchor;
+        for (
+          let depth = 0;
+          depth < 7 && root && root !== document.body && root !== document.documentElement;
+          depth += 1, root = root.parentElement
+        ) {
+          const matching = optionButtons(root);
+          const distinct = new Set(matching.map((item) => (item.textContent || '').trim()));
+          if (distinct.size >= minDistinct && matching.length === distinct.size) {
+            scope = matching;
+            break;
+          }
+        }
+        if (scope.length) break;
+      }
+    }
+
+    if (!scope.length) return { ok: false, reason: `${anchorLabel} setting group not found` };
+    const match = scope.find((button) => (button.textContent || '').trim() === wanted);
+    if (!match) return { ok: false, reason: `${wanted} option not found` };
+    if (match.disabled) return { ok: false, reason: `${wanted} option is disabled` };
+    if (isSelected(match)) return { ok: true, changed: false };
+    match.setAttribute('data-opencli-setting-target', '1');
+    return { ok: true, changed: true };
   }, anchorText, candidates, targetText));
   if (!target?.ok) throw new CommandExecutionError(`Could not set Midjourney ${anchorText}: ${target?.reason || targetText}`);
   if (target.changed) {
     await page.click('[data-opencli-setting-target="1"]');
     await page.wait(0.4);
     const verified = await readSiteSettings(page);
-    const selected = anchorText === 'Video Resolution'
+    const normalizedAnchor = String(anchorText || '').toLowerCase().replace(/\s+/g, '');
+    const selected = normalizedAnchor === 'videoresolution'
       ? String(verified.videoResolution || '').toUpperCase()
-      : anchorText === 'Video Batch Size'
+      : (normalizedAnchor === 'videobatchsize' || normalizedAnchor === 'batchsize')
         ? String(verified.videoBatchSize || '')
-        : null;
-    if (selected !== targetText) {
+        : normalizedAnchor === 'speed'
+          ? String(verified.speed || '')
+          : normalizedAnchor === 'raw'
+            ? (verified.raw == null ? '' : verified.raw ? 'raw' : 'standard')
+            : (normalizedAnchor === 'version' || normalizedAnchor === 'imageresolution')
+              ? (verified.imageResolution === 'sd' ? 'standard' : String(verified.imageResolution || ''))
+              : (normalizedAnchor === 'personalize' || normalizedAnchor === 'personalization')
+                ? (verified.personalization == null ? '' : verified.personalization ? 'on' : 'off')
+                : null;
+    if (selected == null || selected.toLowerCase() !== String(targetText).toLowerCase()) {
       throw new CommandExecutionError(
         `Could not verify Midjourney ${anchorText}: expected ${targetText}, found ${selected || 'unknown'}`,
       );

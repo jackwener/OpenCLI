@@ -183,7 +183,7 @@ describe('twitter reply fallback DOM', () => {
 
 describe('twitter image helpers (utils.js)', () => {
     it('rejects invalid image paths early', () => {
-        expect(() => utilsTest.resolveImagePath('/tmp/does-not-exist.png'))
+        expect(() => utilsTest.resolveImagePath(path.join(os.tmpdir(), `opencli-twitter-does-not-exist-${process.pid}.png`)))
             .toThrow(ArgumentError);
     });
     it('prefers content-type when resolving remote image extensions', () => {
@@ -214,7 +214,7 @@ describe('twitter image helpers (utils.js)', () => {
         const interrupted = Object.assign(new Error('Unknown action: setFileInput'), { code: 'cdp_timeout' });
         for (const error of [missing, interrupted]) {
             const page = createPageMock([], { setFileInput: vi.fn().mockRejectedValue(error) });
-            await expect(utilsTest.attachComposerImages(page, ['/fixture.png'])).rejects.toBe(error);
+            await expect(utilsTest.attachComposerImages(page, [path.join(os.tmpdir(), 'fixture.png')])).rejects.toBe(error);
             expect(page.evaluate).not.toHaveBeenCalled();
         }
     });
@@ -257,17 +257,18 @@ describe('twitter image helpers (utils.js)', () => {
     it('rejects --images with more than 4 images or mixed with --image', async () => {
         const cmd = getRegistry().get('twitter/reply');
         const page = createPageMock([]);
+        const tmpImg = (n) => path.join(os.tmpdir(), `${n}.png`);
         await expect(cmd.func(page, {
             url: 'https://x.com/_kop6/status/2040254679301718161',
             text: 'too many',
-            images: '/tmp/1.png,/tmp/2.png,/tmp/3.png,/tmp/4.png,/tmp/5.png',
+            images: [1, 2, 3, 4, 5].map(tmpImg).join(','),
         })).rejects.toThrow(ArgumentError);
 
         await expect(cmd.func(page, {
             url: 'https://x.com/_kop6/status/2040254679301718161',
             text: 'mixed',
-            image: '/tmp/1.png',
-            images: '/tmp/2.png,/tmp/3.png',
+            image: tmpImg(1),
+            images: [2, 3].map(tmpImg).join(','),
         })).rejects.toThrow(ArgumentError);
     });
 

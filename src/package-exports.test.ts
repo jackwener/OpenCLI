@@ -101,6 +101,7 @@ const KNOWN_PAGE_METHODS = new Set([
   'focus',
   'setChecked',
   'uploadFiles',
+  'pasteFiles',
   'drag',
   'typeText',
   'fillText',

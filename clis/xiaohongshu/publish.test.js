@@ -2,7 +2,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { JSDOM } from 'jsdom';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { CommandExecutionError, ArgumentError } from '@jackwener/opencli/errors';
 import { getRegistry } from '@jackwener/opencli/registry';
 import { topicLineCountScript } from './publish.js';
@@ -645,15 +645,28 @@ describe('xiaohongshu publish', () => {
             draft: false,
         })).rejects.toThrow(CommandExecutionError);
     });
-    function createTopicsPublishFixture({ topicLineCount = 1 } = {}) {
+});
+
+describe('xiaohongshu publish topics', () => {
+    const getCmd = () => getRegistry().get('xiaohongshu/publish');
+    const runPublish = (page, topics) => {
         const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-xhs-publish-'));
         const imagePath = path.join(tempDir, 'demo.jpg');
         fs.writeFileSync(imagePath, Buffer.from([0xff, 0xd8, 0xff, 0xd9]));
-        const insertText = vi.fn().mockResolvedValue(undefined);
-        const pressKey = vi.fn().mockResolvedValue(undefined);
-        const focusCalls = [];
-        let markerChecks = 0;
-        const setFileInput = vi.fn().mockResolvedValue(undefined);
+        return getCmd().func(page, {
+            title: '带话题的标题',
+            content: '带话题的正文',
+            images: imagePath,
+            topics,
+            draft: false,
+        }).finally(() => {
+            fs.rmSync(tempDir, { recursive: true, force: true });
+        });
+    };
+    // Upload-mode page with every non-topic step stubbed; `topicEvaluate`
+    // answers the topic-step scripts (return undefined to fall through).
+    function createTopicFlowPage(topicEvaluate, overrides = {}) {
+        const state = { published: false };
         const page = createConditionalPageMock((code) => {
             if (code.includes('location.href'))
                 return 'https://creator.xiaohongshu.com/publish/publish?from=menu_left';
@@ -661,116 +674,197 @@ describe('xiaohongshu publish', () => {
                 return { ok: true, target: '上传图文', text: '上传图文' };
             if (code.includes('hasTitleInput') && code.includes('hasVideoSurface'))
                 return { state: 'editor_ready', hasTitleInput: true, hasImageInput: true, hasVideoSurface: false };
-            if (code.includes('document.querySelector(sels)')) {
-                return 'input[type="file"][accept*="image"]';
-            }
-            if (code.includes('const images =') && code.includes('dt.items.add(new File)'))
+            if (code.includes('document.querySelector(sels)'))
+                return IMAGE_INPUT_SELECTOR_RESULT;
+            if (code.includes('const images =') && code.includes('dt.items.add(new File'))
                 return { ok: true, count: 1 };
             if (code.includes('[class*="upload"][class*="progress"]'))
                 return false;
             if (code.includes('const sels =') && code.includes('for (const sel of sels)'))
                 return true;
-            if (code.includes('node.isContentEditable') && code.includes('selectNodeContents')) {
-                focusCalls.push(true);
-                return true;
+            if (code.includes('__opencli_xhs_fill_phase') && code.includes('"locate"')) {
+                return code.includes('[contenteditable="true"][placeholder*="标题"]')
+                    ? { ok: true, sel: '[contenteditable="true"][placeholder*="标题"]', kind: 'contenteditable' }
+                    : { ok: true, sel: '.tiptap.ProseMirror', kind: 'contenteditable' };
             }
+            if (code.includes('__opencli_xhs_fill_phase'))
+                return { ok: true, actual: '' };
+            const topicResult = topicEvaluate(code);
+            if (topicResult !== undefined)
+                return topicResult;
+            // Body-editor focus helper.
+            if (code.includes('node.isContentEditable') && code.includes('selectNodeContents'))
+                return true;
+            if (code.includes('xhs-publish-btn')) {
+                state.published = true;
+                return { ok: true, via: 'click', text: '发布' };
+            }
+            if (code.includes('labels.some'))
+                return false;
+            if (code.includes('for (const el of document.querySelectorAll'))
+                return '发布成功';
+            throw new Error(`Unhandled evaluate call: ${code.slice(0, 120)}`);
+        }, {
+            insertText: vi.fn().mockResolvedValue(undefined),
+            ...overrides,
+            ...(overrides.evaluateOnce
+                ? {
+                    evaluateOnce: vi.fn(async (code) => {
+                        if (String(code).includes('__opencli_xhs_topic_suggestion')) {
+                            return overrides.evaluateOnce(code);
+                        }
+                        return page.evaluate(code);
+                    }),
+                }
+                : {}),
+        });
+        return { page, state };
+    }
+    const openDoms = [];
+    afterEach(() => {
+        while (openDoms.length > 0) {
+            openDoms.pop().window.close();
+        }
+    });
+    /**
+     * JSDOM stand-in for the creator-center tiptap editor and its tippy topic
+     * dropdown, mirroring the live DOM: typing "#<q>" opens an "无结果"
+     * placeholder, results appear only after a few polls (debounce + search
+     * request), and clicking an item swaps the query for a topic entity.
+     * Key presses are ignored, as Chrome drops CDP key events in hidden tabs.
+     */
+    function createTopicEditorDom(resultNames) {
+        const dom = new JSDOM(`<!doctype html><html><body>
+          <div class="tiptap ProseMirror" contenteditable="true"><p>带话题的正文</p></div>
+        </body></html>`, {
+            url: 'https://creator.xiaohongshu.com/publish/publish?from=menu_left',
+            runScripts: 'outside-only',
+        });
+        openDoms.push(dom);
+        const { window } = dom;
+        const { document } = window;
+        // JSDOM has no layout: report every connected element as rendered.
+        Object.defineProperty(window.HTMLElement.prototype, 'offsetParent', {
+            configurable: true,
+            get() { return this.isConnected ? document.body : null; },
+        });
+        window.HTMLElement.prototype.getBoundingClientRect = () => ({ left: 0, top: 0, width: 120, height: 24 });
+        Object.defineProperty(window.HTMLElement.prototype, 'isContentEditable', {
+            configurable: true,
+            get() { return this.getAttribute('contenteditable') === 'true'; },
+        });
+        const editor = document.querySelector('.tiptap');
+        const clicked = [];
+        let query = null;
+        let polls = 0;
+        const renderDropdown = () => {
+            document.querySelector('[data-tippy-root]')?.remove();
+            const names = polls > 2 ? resultNames(query) : [];
+            const root = document.createElement('div');
+            root.setAttribute('data-tippy-root', '');
+            root.innerHTML = '<div class="tippy-box" data-state="visible"><div class="tippy-content">'
+                + '<div id="creator-editor-topic-container" class="items">'
+                + (names.length
+                    ? names.map((name) => `<div class="item"><span class="name">${name}</span><span class="num">1万浏览</span></div>`).join('')
+                    : '<div class="empty"><div>无结果</div></div>')
+                + '</div></div></div>';
+            for (const item of root.querySelectorAll('.item')) {
+                item.addEventListener('click', () => {
+                    const name = item.querySelector('.name').textContent.replace(/^#/, '');
+                    clicked.push(name);
+                    editor.querySelector('.suggestion').outerHTML = `<a class="tiptap-topic" data-topic='${JSON.stringify({ id: 'x', name })}' contenteditable="false">#${name}<span class="content-hide">[话题]#</span></a>&nbsp;`;
+                    root.remove();
+                });
+            }
+            document.body.appendChild(root);
+        };
+        const insertText = vi.fn(async (text) => {
+            if (text === ' ') {
+                editor.lastElementChild.insertAdjacentText('beforeend', ' ');
+                return;
+            }
+            if (!text.startsWith('#'))
+                return; // title / body fills are stubbed elsewhere
+            query = text.slice(1);
+            polls = 0;
+            editor.lastElementChild.insertAdjacentHTML('beforeend', `<span class="suggestion">${text}</span>`);
+            renderDropdown();
+        });
+        const evaluate = (code) => {
+            if (code.includes('__opencli_xhs_topic_suggestion')) {
+                polls += 1;
+                if (document.querySelector('[data-tippy-root]'))
+                    renderDropdown();
+                return window.eval(code);
+            }
+            if (code.includes('__opencli_xhs_topic_marker_count')
+                || code.includes('__opencli_xhs_topic_line_count')
+                || (code.includes('node.isContentEditable') && code.includes('selectNodeContents')))
+                return window.eval(code);
+            return undefined;
+        };
+        const evaluateOnce = vi.fn(async (code) => {
+            if (code.includes('__opencli_xhs_topic_suggestion')) {
+                return window.eval(code);
+            }
+            throw new Error(`Unexpected evaluateOnce call: ${code.slice(0, 120)}`);
+        });
+        const topicNames = () => Array.from(editor.querySelectorAll('[data-topic]'))
+            .map((node) => JSON.parse(node.getAttribute('data-topic')).name);
+        return { evaluate, evaluateOnce, insertText, clicked, topicNames, editor, close: () => dom.window.close() };
+    }
+    it('polls dropdown read-only, clicks exact suggestion via evaluateOnce, and keeps topics on one line', async () => {
+        // Prefix and zero-width look-alikes are listed before the exact topic.
+        const fake = createTopicEditorDom((q) => [`#${q}知识`, `#${q}﻿﻿`, `#${q}`]);
+        const pressKey = vi.fn().mockResolvedValue(undefined);
+        const { page, state } = createTopicFlowPage(fake.evaluate, {
+            insertText: fake.insertText,
+            pressKey,
+            evaluateOnce: fake.evaluateOnce,
+        });
+        const result = await runPublish(page, '家庭教育,未成年人保护');
+        expect(fake.insertText).toHaveBeenCalledWith('#家庭教育');
+        expect(fake.insertText).toHaveBeenCalledWith('#未成年人保护');
+        expect(fake.clicked).toEqual(['家庭教育', '未成年人保护']);
+        expect(fake.topicNames()).toEqual(['家庭教育', '未成年人保护']);
+        expect(fake.editor.textContent).toContain('#家庭教育[话题]#');
+        // Polling uses read-only evaluate; only the matched click uses evaluateOnce.
+        const pollCalls = page.evaluate.mock.calls.filter(([code]) => String(code).includes('__opencli_xhs_topic_suggestion'));
+        expect(pollCalls.length).toBeGreaterThan(2);
+        expect(pollCalls.every(([code]) => String(code).includes('__opencli_xhs_topic_suggestion_click = false'))).toBe(true);
+        expect(fake.evaluateOnce).toHaveBeenCalledTimes(2);
+        expect(fake.evaluateOnce.mock.calls.every(([code]) => String(code).includes('__opencli_xhs_topic_suggestion_click = true'))).toBe(true);
+        expect(page.evaluateOnce.mock.calls.filter(([code]) => String(code).includes('xhs-publish-btn'))).toHaveLength(1);
+        // Enter starts the topic line before the first topic only; later
+        // topics follow on the same line after a space.
+        expect(pressKey.mock.calls).toEqual([['Enter']]);
+        const typed = fake.insertText.mock.calls.map(([arg]) => arg);
+        expect(typed.slice(typed.indexOf('#家庭教育'))).toEqual(['#家庭教育', ' ', '#未成年人保护']);
+        expect(state.published).toBe(true);
+        expect(result).toEqual([
+            {
+                status: '✅ 发布成功',
+                detail: '"带话题的标题" · 1张图片 · 话题: 家庭教育 未成年人保护 · 发布成功',
+            },
+        ]);
+    });
+    it('fails typed when attached topics end up on more than one line', async () => {
+        let markerChecks = 0;
+        const { page, state } = createTopicFlowPage((code) => {
+            if (code.includes('__opencli_xhs_topic_suggestion'))
+                return { container: true, count: 1, names: ['#AI'], placeholder: '', clicked: true, name: '#AI', index: 0 };
             if (code.includes('__opencli_xhs_topic_marker_count')) {
                 markerChecks += 1;
                 return markerChecks % 2 === 1 ? 0 : 1;
             }
             if (code.includes('__opencli_xhs_topic_line_count'))
-                return topicLineCount;
-            if (code.includes('__opencli_xhs_fill_phase') && code.includes('"locate"')) {
-                return code.includes('[contenteditable="true"][placeholder*="标题"]')
-                    ? { ok: true, sel: '[contenteditable="true"][placeholder*="标题"]', kind: 'contenteditable' }
-                    : { ok: true, sel: '[contenteditable="true"][class*="content"]', kind: 'contenteditable' };
-            }
-            if (code.includes('__opencli_xhs_fill_phase') && code.includes('"prepare"'))
-                return { ok: true };
-            if (code.includes('__opencli_xhs_fill_phase') && code.includes('"verify"')) {
-                return code.includes('[contenteditable="true"][placeholder*="标题"]')
-                    ? { ok: true, actual: '带话题的标题' }
-                    : { ok: true, actual: '带话题的正文' };
-            }
-            if (code.includes('(function(selectors, text)')) {
-                return code.includes('[contenteditable="true"][placeholder*="标题"]')
-                    ? { ok: true, sel: '[contenteditable="true"][placeholder*="标题"]', kind: 'contenteditable', actual: '带话题的标题' }
-                    : { ok: true, sel: '[contenteditable="true"][class*="content"]', kind: 'contenteditable', actual: '带话题的正文' };
-            }
-            if (code.includes('labels.some'))
-                return { ok: true, via: 'click', text: '发布' };
-            if (code.includes('for (const el of document.querySelectorAll'))
-                return '发布成功';
-            throw new Error(`Unhandled evaluate call: ${code.slice(0, 120)}`);
-        }, {
-            insertText,
-            pressKey,
-            setFileInput,
+                return 2;
+            return undefined;
         });
-        return {
-            page,
-            imagePath,
-            insertText,
-            pressKey,
-            focusCalls,
-            getMarkerChecks: () => markerChecks,
-            cleanup: () => fs.rmSync(tempDir, { recursive: true, force: true }),
-        };
-    }
-    it('attaches topics via Enter to accept the inline suggestion (shadow-DOM dropdown)', async () => {
-        const cmd = getRegistry().get('xiaohongshu/publish');
-        expect(cmd?.func).toBeTypeOf('function');
-        const fixture = createTopicsPublishFixture({ topicLineCount: 1 });
-        try {
-            const result = await cmd.func(fixture.page, {
-                title: '带话题的标题',
-                content: '带话题的正文',
-                images: fixture.imagePath,
-                topics: 'AI,效率提升',
-                draft: false,
-            });
-            // Each topic is typed as "#<topic>" via page.insertText.
-            expect(fixture.insertText).toHaveBeenCalledWith('#AI');
-            expect(fixture.insertText).toHaveBeenCalledWith('#效率提升');
-            // Body editor was focused once per topic before typing.
-            expect(fixture.focusCalls.length).toBe(2);
-            // Enter starts the topic line once, then accepts each suggestion;
-            // later topics are separated by a space so they stay on one line.
-            const enterCount = fixture.pressKey.mock.calls.filter(args => args[0] === 'Enter').length;
-            expect(enterCount).toBe(3);
-            const typed = fixture.insertText.mock.calls.map(args => args[0]);
-            expect(typed.slice(typed.indexOf('#AI'))).toEqual(['#AI', ' ', '#效率提升']);
-            // Chip-marker postcondition checked before and after each topic.
-            expect(fixture.getMarkerChecks()).toBe(4);
-            expect(result).toEqual([
-                {
-                    status: '✅ 发布成功',
-                    detail: '"带话题的标题" · 1张图片 · 话题: AI 效率提升 · 发布成功',
-                },
-            ]);
-        }
-        finally {
-            fixture.cleanup();
-        }
+        await expect(runPublish(page, 'AI,效率提升')).rejects.toThrow('not on a single line (found on 2 lines)');
+        expect(state.published).toBe(false);
     });
-    it('fails typed when attached topics end up on more than one line', async () => {
-        const cmd = getRegistry().get('xiaohongshu/publish');
-        expect(cmd?.func).toBeTypeOf('function');
-        const fixture = createTopicsPublishFixture({ topicLineCount: 2 });
-        try {
-            await expect(cmd.func(fixture.page, {
-                title: '带话题的标题',
-                content: '带话题的正文',
-                images: fixture.imagePath,
-                topics: 'AI,效率提升',
-                draft: false,
-            })).rejects.toThrow('not on a single line (found on 2 lines)');
-        }
-        finally {
-            fixture.cleanup();
-        }
-    });
-    it('validates topicLineCountScript against real DOM text including body mentions', () => {
+    it('validates topicLineCountScript against real DOM text including body mentions and hidden suffixes', () => {
         const evalLineCount = (editorText, topics) => {
             const dom = new JSDOM(`<div class="ql-editor" contenteditable="true"></div>`);
             try {
@@ -788,134 +882,155 @@ describe('xiaohongshu publish', () => {
         expect(evalLineCount('正文第一段\n#AI[话题] #效率提升[话题]\n', ['AI', '效率提升'])).toBe(1);
         expect(evalLineCount('正文里提到了 #AI[话题] 的玩法\n#AI[话题] #效率提升[话题]', ['AI', '效率提升'])).toBe(1);
         expect(evalLineCount('正文第一段\n#AI[话题]\n#效率提升[话题]', ['AI', '效率提升'])).toBe(2);
-    });
-    it('fails typed when XHS does not render the topic chip marker after Enter', async () => {
-        const cmd = getRegistry().get('xiaohongshu/publish');
-        expect(cmd?.func).toBeTypeOf('function');
-        const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-xhs-publish-'));
-        const imagePath = path.join(tempDir, 'demo.jpg');
-        fs.writeFileSync(imagePath, Buffer.from([0xff, 0xd8, 0xff, 0xd9]));
-        const insertText = vi.fn().mockResolvedValue(undefined);
-        const pressKey = vi.fn().mockResolvedValue(undefined);
-        const page = createConditionalPageMock((code) => {
-            if (code.includes('location.href'))
-                return 'https://creator.xiaohongshu.com/publish/publish?from=menu_left';
-            if (code.includes("const targets = ['上传图文', '图文', '图片']"))
-                return { ok: true, target: '上传图文', text: '上传图文' };
-            if (code.includes('hasTitleInput') && code.includes('hasVideoSurface'))
-                return { state: 'editor_ready', hasTitleInput: true, hasImageInput: true, hasVideoSurface: false };
-            // Base64 fallback (no setFileInput in the test page).
-            if (code.includes('const images =') && code.includes('for (const img of images)'))
-                return { ok: true, count: 1 };
-            if (code.includes('[class*="upload"][class*="progress"]'))
-                return false;
-            if (code.includes('const sels =') && code.includes('for (const sel of sels)'))
-                return true;
-            if (code.includes('node.isContentEditable') && code.includes('selectNodeContents'))
-                return true;
-            // Chip marker count does not increase → topic attachment failed.
-            if (code.includes('__opencli_xhs_topic_marker_count')) {
-                return 0;
-            }
-            if (code.includes('__opencli_xhs_fill_phase') && code.includes('"locate"')) {
-                return code.includes('[contenteditable="true"][placeholder*="标题"]')
-                    ? { ok: true, sel: '[contenteditable="true"][placeholder*="标题"]', kind: 'contenteditable' }
-                    : { ok: true, sel: '[contenteditable="true"][class*="content"]', kind: 'contenteditable' };
-            }
-            if (code.includes('__opencli_xhs_fill_phase') && code.includes('"prepare"'))
-                return { ok: true };
-            if (code.includes('__opencli_xhs_fill_phase') && code.includes('"verify"')) {
-                return code.includes('[contenteditable="true"][placeholder*="标题"]')
-                    ? { ok: true, actual: '话题失败标题' }
-                    : { ok: true, actual: '话题失败正文' };
-            }
-            if (code.includes('(function(selectors, text)')) {
-                return code.includes('[contenteditable="true"][placeholder*="标题"]')
-                    ? { ok: true, sel: '[contenteditable="true"][placeholder*="标题"]', kind: 'contenteditable', actual: '话题失败标题' }
-                    : { ok: true, sel: '[contenteditable="true"][class*="content"]', kind: 'contenteditable', actual: '话题失败正文' };
-            }
-            if (code.includes('labels.some')) {
-                throw new Error('publish button should not be clicked after topic postcondition failure');
-            }
-            throw new Error(`Unhandled evaluate call: ${code.slice(0, 120)}`);
-        }, {
-            insertText,
-            pressKey,
-        });
 
-        await expect(cmd.func(page, {
-            title: '话题失败标题',
-            content: '话题失败正文',
-            images: imagePath,
-            topics: '不存在的话题',
-            draft: false,
-        })).rejects.toBeInstanceOf(CommandExecutionError);
-        // We still typed and accepted the suggestion, but the postcondition
-        // check rejected the result before the publish button was clicked.
-        expect(insertText).toHaveBeenCalledWith('#不存在的话题');
-        expect(pressKey).toHaveBeenCalledWith('Enter');
+        const evalHiddenSuffix = (html, innerText, topics) => {
+            const dom = new JSDOM(`<div class="tiptap ProseMirror" contenteditable="true">${html}</div>`);
+            try {
+                const editor = dom.window.document.querySelector('.tiptap');
+                Object.defineProperty(editor, 'offsetParent', { value: dom.window.document.body });
+                Object.defineProperty(editor, 'isContentEditable', { value: true });
+                Object.defineProperty(editor, 'innerText', { value: innerText });
+                const script = topicLineCountScript(topics, ['.tiptap.ProseMirror']);
+                return new Function('document', `return (${script})`)(dom.window.document);
+            }
+            finally {
+                dom.window.close();
+            }
+        };
+        expect(evalHiddenSuffix(
+            '<p>正文</p><p><a>#AI<span class="content-hide">[话题]#</span></a> <a>#效率提升<span class="content-hide">[话题]#</span></a></p>',
+            '正文\n#AI #效率提升',
+            ['AI', '效率提升'],
+        )).toBe(1);
+        expect(evalHiddenSuffix(
+            '<p>正文</p><p><a>#AI<span class="content-hide">[话题]#</span></a></p><p><a>#效率提升<span class="content-hide">[话题]#</span></a></p>',
+            '正文\n#AI\n#效率提升',
+            ['AI', '效率提升'],
+        )).toBe(2);
+    });
+    it('strips zero-width characters in topicLineCountScript for multi-topic look-alikes (1 line vs 2 lines)', async () => {
+        const evalLineCount = (editorText, topics) => {
+            const dom = new JSDOM(`<div class="ql-editor" contenteditable="true"></div>`);
+            try {
+                const editor = dom.window.document.querySelector('.ql-editor');
+                Object.defineProperty(editor, 'offsetParent', { value: dom.window.document.body });
+                Object.defineProperty(editor, 'isContentEditable', { value: true });
+                editor.innerText = editorText;
+                const script = topicLineCountScript(topics, ['.ql-editor']);
+                return new Function('document', `return (${script})`)(dom.window.document);
+            }
+            finally {
+                dom.window.close();
+            }
+        };
+        expect(evalLineCount('正文\n#家庭教育\ufeff[话题] #未成年人保护\u200b[话题]\n', ['家庭教育', '未成年人保护'])).toBe(1);
+        expect(evalLineCount('正文\n#家庭教育\ufeff[话题]\n#未成年人保护\u200b[话题]', ['家庭教育', '未成年人保护'])).toBe(2);
+
+        const evalHiddenSuffix = (html, innerText, topics) => {
+            const dom = new JSDOM(`<div class="tiptap ProseMirror" contenteditable="true">${html}</div>`);
+            try {
+                const editor = dom.window.document.querySelector('.tiptap');
+                Object.defineProperty(editor, 'offsetParent', { value: dom.window.document.body });
+                Object.defineProperty(editor, 'isContentEditable', { value: true });
+                Object.defineProperty(editor, 'innerText', { value: innerText });
+                const script = topicLineCountScript(topics, ['.tiptap.ProseMirror']);
+                return new Function('document', `return (${script})`)(dom.window.document);
+            }
+            finally {
+                dom.window.close();
+            }
+        };
+        expect(evalHiddenSuffix(
+            '<p>正文</p><p><a>#家庭教育\ufeff<span class="content-hide">[话题]#</span></a> <a>#未成年人保护\u200b<span class="content-hide">[话题]#</span></a></p>',
+            '正文\n#家庭教育\ufeff #未成年人保护\u200b',
+            ['家庭教育', '未成年人保护'],
+        )).toBe(1);
+        expect(evalHiddenSuffix(
+            '<p>正文</p><p><a>#家庭教育\ufeff<span class="content-hide">[话题]#</span></a></p><p><a>#未成年人保护\u200b<span class="content-hide">[话题]#</span></a></p>',
+            '正文\n#家庭教育\ufeff\n#未成年人保护\u200b',
+            ['家庭教育', '未成年人保护'],
+        )).toBe(2);
+
+        // End-to-end multi-topic flow where every matched suggestion is a zero-width look-alike.
+        const fake = createTopicEditorDom((q) => [`#${q}经验`, `#${q}\ufeff`]);
+        const { page, state } = createTopicFlowPage(fake.evaluate, {
+            insertText: fake.insertText,
+            evaluateOnce: fake.evaluateOnce,
+        });
+        await runPublish(page, '家庭教育,未成年人保护');
+        expect(fake.clicked).toEqual(['家庭教育\ufeff', '未成年人保护\ufeff']);
+        expect(state.published).toBe(true);
+    });
+    it('accepts a zero-width padded look-alike when no literal match is listed', async () => {
+        const fake = createTopicEditorDom((q) => [`#${q}经验`, `#${q}﻿`]);
+        const { page, state } = createTopicFlowPage(fake.evaluate, { insertText: fake.insertText });
+        await runPublish(page, '家庭教育');
+        expect(fake.clicked).toEqual(['家庭教育﻿']);
+        expect(state.published).toBe(true);
+    });
+    it('fails with the seen suggestions instead of attaching a different topic', async () => {
+        const fake = createTopicEditorDom((q) => [`#${q}绘画`, `#${q}工具`]);
+        const pressKey = vi.fn().mockResolvedValue(undefined);
+        const { page, state } = createTopicFlowPage(fake.evaluate, { insertText: fake.insertText, pressKey });
+        const err = await runPublish(page, 'AI').catch((e) => e);
+        expect(err).toBeInstanceOf(CommandExecutionError);
+        expect(err.message).toContain('no suggestion named "#AI" (saw: #AI绘画 #AI工具)');
+        expect(fake.clicked).toEqual([]);
+        expect(pressKey).toHaveBeenCalledTimes(1); // separator only, never "accept"
+        expect(state.published).toBe(false);
+    });
+    it('falls back to Enter when no suggestion dropdown is visible to DOM queries', async () => {
+        // Editor variant whose dropdown lives in a closed shadow root.
+        let suggestionPolls = 0;
+        const pressKey = vi.fn().mockResolvedValue(undefined);
+        const { page, state } = createTopicFlowPage((code) => {
+            if (code.includes('__opencli_xhs_topic_suggestion')) {
+                suggestionPolls += 1;
+                return { container: false, count: 0, names: [], placeholder: '', clicked: false };
+            }
+            // Separator + accept: the second Enter attaches the topic.
+            if (code.includes('__opencli_xhs_topic_marker_count'))
+                return pressKey.mock.calls.length >= 2 ? 1 : 0;
+            return undefined;
+        }, { pressKey });
+        const result = await runPublish(page, 'AI');
+        // Gives up on the dropdown after ~2.5s instead of the full 8s budget.
+        expect(suggestionPolls).toBe(10);
+        expect(pressKey.mock.calls).toEqual([['Enter'], ['Enter']]);
+        expect(state.published).toBe(true);
+        expect(result[0].detail).toContain('话题: AI');
+    });
+    it('reports the dropdown status when suggestions never load', async () => {
+        let suggestionPolls = 0;
+        const { page, state } = createTopicFlowPage((code) => {
+            if (code.includes('__opencli_xhs_topic_suggestion')) {
+                suggestionPolls += 1;
+                return { container: true, count: 0, names: [], placeholder: '无结果', clicked: false };
+            }
+            if (code.includes('__opencli_xhs_topic_marker_count'))
+                return 0;
+            return undefined;
+        });
+        const err = await runPublish(page, '不存在的话题').catch((e) => e);
+        expect(err).toBeInstanceOf(CommandExecutionError);
+        expect(err.message).toBe('Could not attach topic "不存在的话题": no real topic entity appeared after selection '
+            + '(suggestions did not load within 8s; dropdown: 无结果)');
+        expect(suggestionPolls).toBe(32);
+        expect(state.published).toBe(false);
     });
     it('does not accept a pre-existing topic marker as proof of a new attached topic', async () => {
-        const cmd = getRegistry().get('xiaohongshu/publish');
-        expect(cmd?.func).toBeTypeOf('function');
-        const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-xhs-publish-'));
-        const imagePath = path.join(tempDir, 'demo.jpg');
-        fs.writeFileSync(imagePath, Buffer.from([0xff, 0xd8, 0xff, 0xd9]));
-        const insertText = vi.fn().mockResolvedValue(undefined);
-        const pressKey = vi.fn().mockResolvedValue(undefined);
-        const page = createConditionalPageMock((code) => {
-            if (code.includes('location.href'))
-                return 'https://creator.xiaohongshu.com/publish/publish?from=menu_left';
-            if (code.includes("const targets = ['上传图文', '图文', '图片']"))
-                return { ok: true, target: '上传图文', text: '上传图文' };
-            if (code.includes('hasTitleInput') && code.includes('hasVideoSurface'))
-                return { state: 'editor_ready', hasTitleInput: true, hasImageInput: true, hasVideoSurface: false };
-            if (code.includes('const images =') && code.includes('for (const img of images)'))
-                return { ok: true, count: 1 };
-            if (code.includes('[class*="upload"][class*="progress"]'))
-                return false;
-            if (code.includes('const sels =') && code.includes('for (const sel of sels)'))
-                return true;
-            if (code.includes('node.isContentEditable') && code.includes('selectNodeContents'))
-                return true;
-            // Existing marker before selection, but Enter does not attach a new
-            // entity; count remains unchanged and must fail.
-            if (code.includes('__opencli_xhs_topic_marker_count')) {
+        const { page, state } = createTopicFlowPage((code) => {
+            if (code.includes('__opencli_xhs_topic_suggestion'))
+                return { container: true, count: 1, names: ['#AI'], placeholder: '', clicked: true, name: '#AI', index: 0 };
+            // The body already carries one AI topic; the click adds nothing.
+            if (code.includes('__opencli_xhs_topic_marker_count'))
                 return 1;
-            }
-            if (code.includes('__opencli_xhs_fill_phase') && code.includes('"locate"')) {
-                return code.includes('[contenteditable="true"][placeholder*="标题"]')
-                    ? { ok: true, sel: '[contenteditable="true"][placeholder*="标题"]', kind: 'contenteditable' }
-                    : { ok: true, sel: '[contenteditable="true"][class*="content"]', kind: 'contenteditable' };
-            }
-            if (code.includes('__opencli_xhs_fill_phase') && code.includes('"prepare"'))
-                return { ok: true };
-            if (code.includes('__opencli_xhs_fill_phase') && code.includes('"verify"')) {
-                return code.includes('[contenteditable="true"][placeholder*="标题"]')
-                    ? { ok: true, actual: '已有话题标题' }
-                    : { ok: true, actual: '已有话题正文 #AI[话题]' };
-            }
-            if (code.includes('(function(selectors, text)')) {
-                return code.includes('[contenteditable="true"][placeholder*="标题"]')
-                    ? { ok: true, sel: '[contenteditable="true"][placeholder*="标题"]', kind: 'contenteditable', actual: '已有话题标题' }
-                    : { ok: true, sel: '[contenteditable="true"][class*="content"]', kind: 'contenteditable', actual: '已有话题正文 #AI[话题]' };
-            }
-            if (code.includes('labels.some')) {
-                throw new Error('publish button should not be clicked after topic postcondition failure');
-            }
-            throw new Error(`Unhandled evaluate call: ${code.slice(0, 120)}`);
-        }, {
-            insertText,
-            pressKey,
+            return undefined;
         });
-
-        await expect(cmd.func(page, {
-            title: '已有话题标题',
-            content: '已有话题正文 #AI[话题]',
-            images: imagePath,
-            topics: 'AI',
-            draft: false,
-        })).rejects.toBeInstanceOf(CommandExecutionError);
+        const err = await runPublish(page, 'AI').catch((e) => e);
+        expect(err).toBeInstanceOf(CommandExecutionError);
+        expect(err.message).toBe('Could not attach topic "AI": no real topic entity appeared after selection');
+        expect(state.published).toBe(false);
     });
 });
 
@@ -1252,10 +1367,15 @@ describe('xiaohongshu publish 文字配图 flow', () => {
                     url: 'https://creator.xiaohongshu.com/publish/publish?from=menu_left',
                     runScripts: 'outside-only',
                 });
-                const logo = dom.window.document.querySelector('#site-logo');
-                Object.defineProperty(logo, 'offsetParent', { configurable: true, value: dom.window.document.body });
-                logo.getBoundingClientRect = () => ({ left: 1, top: 1, width: 128, height: 128 });
-                return dom.window.eval(code);
+                try {
+                    const logo = dom.window.document.querySelector('#site-logo');
+                    Object.defineProperty(logo, 'offsetParent', { configurable: true, value: dom.window.document.body });
+                    logo.getBoundingClientRect = () => ({ left: 1, top: 1, width: 128, height: 128 });
+                    return dom.window.eval(code);
+                }
+                finally {
+                    dom.window.close();
+                }
             }
             if (code.includes('const sels =') && code.includes('for (const sel of sels)')) return true;
             return null;

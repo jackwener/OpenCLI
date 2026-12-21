@@ -851,7 +851,7 @@ describe('daemon-client', () => {
     });
     expect(finishRes).toEqual({ finished: true, mode: 'handoff', handedOffPages: ['target-1'], closedPages: [] });
 
-    await bindTab('work', { bindTabId: 42, bindUrl: 'example.com/app' });
+    await bindTab('work', { page: 'target-42', bindTabId: 42, url: 'https://example.com/app' });
 
     const bodies = fetchMock.mock.calls.map(([, init]) => JSON.parse(String(init?.body)));
     expect(bodies[0]).toMatchObject({
@@ -869,8 +869,9 @@ describe('daemon-client', () => {
       action: 'bind',
       session: 'work',
       surface: 'browser',
+      page: 'target-42',
       bindTabId: 42,
-      bindUrl: 'example.com/app',
+      url: 'https://example.com/app',
     });
   });
 });

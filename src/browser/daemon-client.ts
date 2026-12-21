@@ -604,7 +604,7 @@ export async function sendCommandFull(
 
 export async function bindTab(
   session: string,
-  opts: { contextId?: string; bindTabId?: number; bindUrl?: string } = {},
+  opts: { contextId?: string; page?: string; bindTabId?: number; url?: string; bindUrl?: string } = {},
 ): Promise<unknown> {
   return sendCommand('bind', { session, surface: 'browser', ...opts });
 }

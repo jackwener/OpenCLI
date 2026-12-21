@@ -342,6 +342,110 @@ describe('background tab isolation', () => {
     ]);
   });
 
+  it('appends out-of-process iframe targets the page frame tree cannot see (#2223)', async () => {
+    const { chrome } = createChromeMock();
+    chrome.debugger.sendCommand = vi.fn(async (_target: unknown, method: string) => {
+      if (method === 'Page.getFrameTree') {
+        // A genuine OOPIF never appears in the parent target's frame tree.
+        return { frameTree: { frame: { id: 'root', url: 'http://localhost:8000/oopif.html' } } };
+      }
+      return {};
+    });
+    // chrome.debugger.getTargets lists OOPIFs as type "other"; the tab's own
+    // page target, root/local frame ids, devtools targets, tab-level root-URL
+    // "other" targets, and other tabs' frames must not leak in.
+    (chrome.debugger.getTargets as ReturnType<typeof vi.fn>).mockResolvedValue([
+      { id: 'target-1', type: 'page', url: 'http://localhost:8000/oopif.html', tabId: 1 },
+      { id: 'root', type: 'other', url: 'https://should-be-excluded-by-tree-id.example/', tabId: 1 },
+      { id: 'tab-target-other', type: 'other', url: 'http://localhost:8000/oopif.html', tabId: 1 },
+      { id: 'devtools-target', type: 'other', url: 'devtools://devtools/bundled/inspector.html', tabId: 1 },
+      { id: 'oopif-abc', type: 'other', url: 'https://example.com/', title: 'Example Domain', tabId: 1 },
+      { id: 'oopif-other-tab', type: 'other', url: 'https://elsewhere.test/', tabId: 2 },
+    ]);
+    vi.stubGlobal('chrome', chrome);
+
+    const mod = await import('./background');
+    mod.__test__.setAutomationWindowId(adapterKey('twitter'), 1);
+
+    const result = await mod.__test__.handleCommand({ id: 'frames', action: 'frames', session: 'twitter', surface: 'adapter' });
+
+    expect(result.ok).toBe(true);
+    expect(result.data).toEqual([
+      { index: 0, frameId: 'oopif-abc', url: 'https://example.com/', name: 'Example Domain' },
+    ]);
+  });
+
+  it('orders appended OOPIF targets deterministically by target id (#2223)', async () => {
+    const { chrome } = createChromeMock();
+    chrome.debugger.sendCommand = vi.fn(async (_target: unknown, method: string) => {
+      if (method === 'Page.getFrameTree') {
+        return { frameTree: { frame: { id: 'root', url: 'https://main.example/' } } };
+      }
+      return {};
+    });
+    (chrome.debugger.getTargets as ReturnType<typeof vi.fn>).mockResolvedValue([
+      { id: 'zzz-frame', type: 'other', url: 'https://z.example/', tabId: 1 },
+      { id: 'aaa-frame', type: 'other', url: 'https://a.example/', tabId: 1 },
+    ]);
+    vi.stubGlobal('chrome', chrome);
+
+    const mod = await import('./background');
+    mod.__test__.setAutomationWindowId(adapterKey('twitter'), 1);
+
+    const first = await mod.__test__.handleCommand({ id: 'frames-1', action: 'frames', session: 'twitter', surface: 'adapter' });
+    const second = await mod.__test__.handleCommand({ id: 'frames-2', action: 'frames', session: 'twitter', surface: 'adapter' });
+
+    expect(first.data).toEqual(second.data);
+    expect((first.data as Array<{ frameId: string }>).map((frame) => frame.frameId)).toEqual(['aaa-frame', 'zzz-frame']);
+  });
+
+  it('routes exec frameIndex into an out-of-process iframe target by exact id (#2223)', async () => {
+    const { chrome } = createChromeMock();
+    vi.stubGlobal('chrome', chrome);
+
+    const evaluateInFrame = vi.fn(async () => 'oopif-result');
+    vi.doMock('./cdp', () => ({
+      registerListeners: vi.fn(),
+      getIframeTargets: vi.fn(async () => [
+        { targetId: 'oopif-abc', url: 'https://example.com/', name: 'Example Domain' },
+      ]),
+      registerFrameTracking: vi.fn(),
+      hasActiveNetworkCapture: vi.fn(() => false),
+      detach: vi.fn(async () => {}),
+      evaluateAsync: vi.fn(async () => 'main-result'),
+      evaluateInFrame,
+      getFrameTree: vi.fn(async () => ({
+        frameTree: { frame: { id: 'root', url: 'http://localhost:8000/oopif.html' } },
+      })),
+      screenshot: vi.fn(),
+      setFileInputFiles: vi.fn(),
+      insertText: vi.fn(),
+      startNetworkCapture: vi.fn(),
+      readNetworkCapture: vi.fn(async () => []),
+      ensureAttached: vi.fn(),
+    }));
+
+    const mod = await import('./background');
+    mod.__test__.setAutomationWindowId(adapterKey('twitter'), 1);
+
+    const listResult = await mod.__test__.handleCommand({ id: 'frames', action: 'frames', session: 'twitter', surface: 'adapter' });
+    const execResult = await mod.__test__.handleCommand({
+      id: 'exec-in-oopif',
+      action: 'exec',
+      code: 'location.href',
+      frameIndex: 0,
+      session: 'twitter',
+      surface: 'adapter',
+    });
+
+    expect(listResult.ok).toBe(true);
+    expect(listResult.data).toEqual([
+      { index: 0, frameId: 'oopif-abc', url: 'https://example.com/', name: 'Example Domain' },
+    ]);
+    expect(execResult.ok).toBe(true);
+    expect(evaluateInFrame).toHaveBeenCalledWith(1, 'location.href', 'oopif-abc', false, undefined);
+  });
+
   it('does not parse lease-key separators from command session fields', async () => {
     const { chrome } = createChromeMock();
     vi.stubGlobal('chrome', chrome);
@@ -443,6 +547,7 @@ describe('background tab isolation', () => {
     const sendCommandInFrameTarget = vi.fn(async () => ({ nodes: [] }));
     vi.doMock('./cdp', () => ({
       registerListeners: vi.fn(),
+      getIframeTargets: vi.fn(async () => []),
       registerFrameTracking: vi.fn(),
       hasActiveNetworkCapture: vi.fn(() => false),
       detach: vi.fn(async () => {}),
@@ -488,6 +593,7 @@ describe('background tab isolation', () => {
     }));
     vi.doMock('./cdp', () => ({
       registerListeners: vi.fn(),
+      getIframeTargets: vi.fn(async () => []),
       registerFrameTracking: vi.fn(),
       hasActiveNetworkCapture: vi.fn(() => false),
       detach: vi.fn(async () => {}),
@@ -586,6 +692,7 @@ describe('background tab isolation', () => {
     const evaluateInFrame = vi.fn(async () => 'frame-result');
     vi.doMock('./cdp', () => ({
       registerListeners: vi.fn(),
+      getIframeTargets: vi.fn(async () => []),
       registerFrameTracking: vi.fn(),
       hasActiveNetworkCapture: vi.fn(() => false),
       detach: vi.fn(async () => {}),
@@ -645,6 +752,7 @@ describe('background tab isolation', () => {
     const evaluateAsync = vi.fn(async () => 'main-result');
     vi.doMock('./cdp', () => ({
       registerListeners: vi.fn(),
+      getIframeTargets: vi.fn(async () => []),
       registerFrameTracking: vi.fn(),
       hasActiveNetworkCapture: vi.fn(() => false),
       detach: vi.fn(async () => {}),
@@ -1274,6 +1382,7 @@ describe('background tab isolation', () => {
     const detachMock = vi.fn(async () => {});
     vi.doMock('./cdp', () => ({
       registerListeners: vi.fn(),
+      getIframeTargets: vi.fn(async () => []),
       hasActiveNetworkCapture: vi.fn(() => true),
       detach: detachMock,
     }));
@@ -1580,6 +1689,7 @@ describe('background tab isolation', () => {
     let maxInFlight = 0;
     vi.doMock('./cdp', () => ({
       registerListeners: vi.fn(),
+      getIframeTargets: vi.fn(async () => []),
       evaluateAsync: vi.fn(async (tabId: number, code: string) => {
         inFlight++;
         maxInFlight = Math.max(maxInFlight, inFlight);
@@ -1618,6 +1728,7 @@ describe('background tab isolation', () => {
     let maxInFlight = 0;
     vi.doMock('./cdp', () => ({
       registerListeners: vi.fn(),
+      getIframeTargets: vi.fn(async () => []),
       evaluateAsync: vi.fn(async (tabId: number, code: string) => {
         inFlight++;
         maxInFlight = Math.max(maxInFlight, inFlight);
@@ -2831,6 +2942,104 @@ describe('background tab isolation', () => {
     expect(chrome.windows.create).not.toHaveBeenCalled();
   });
 
+  it('bind attaches a named background tab by page without activating or focusing it', async () => {
+    const { chrome, tabs } = createChromeMock();
+    tabs.push({ id: 4, windowId: 1, url: 'https://background.example', title: 'background', active: false, status: 'complete', groupId: -1 });
+    vi.stubGlobal('chrome', chrome);
+
+    const mod = await import('./background');
+
+    const bound = await mod.__test__.handleBind({
+      id: 'bind-page',
+      action: 'bind',
+      session: 'default',
+      page: 'target-4',
+    }, browserKey('default'));
+
+    expect(bound).toEqual(expect.objectContaining({
+      ok: true,
+      page: 'target-4',
+      data: expect.objectContaining({
+        session: 'default',
+        url: 'https://background.example',
+        identity: expect.objectContaining({ tabId: 4, origin: 'https://background.example' }),
+      }),
+    }));
+    expect(mod.__test__.getSession(browserKey('default'))).toEqual(expect.objectContaining({
+      windowId: 1,
+      owned: false,
+      kind: 'bound',
+      preferredTabId: 4,
+      bindIdentity: expect.objectContaining({ tabId: 4, origin: 'https://background.example' }),
+    }));
+    expect(chrome.tabs.update).not.toHaveBeenCalled();
+    expect(chrome.windows.create).not.toHaveBeenCalled();
+    expect(tabs.find((tab) => tab.id === 2)?.active).toBe(true);
+    expect(tabs.find((tab) => tab.id === 4)?.active).toBe(false);
+  });
+
+  it('bind by exact url binds the one matching tab and refuses missing, ambiguous, mismatched, or non-debuggable targets without releasing an owned lease', async () => {
+    const { chrome, tabs } = createChromeMock();
+    vi.stubGlobal('chrome', chrome);
+
+    const mod = await import('./background');
+
+    const one = await mod.__test__.handleBind({
+      id: 'bind-url',
+      action: 'bind',
+      session: 'by-url',
+      url: 'https://automation.example/',
+    }, browserKey('by-url'));
+    expect(one).toEqual(expect.objectContaining({ ok: true, page: 'target-1' }));
+    expect(mod.__test__.getSession(browserKey('by-url'))).toEqual(expect.objectContaining({ preferredTabId: 1, windowId: 1 }));
+
+    tabs.push({ id: 5, windowId: 2, url: 'https://automation.example', title: 'twin', active: false, status: 'complete', groupId: -1 });
+    const several = await mod.__test__.handleBind({
+      id: 'bind-url-ambiguous',
+      action: 'bind',
+      session: 'ambiguous',
+      url: 'https://automation.example',
+    }, browserKey('ambiguous'));
+    expect(several).toEqual(expect.objectContaining({
+      ok: false,
+      errorCode: 'bound_tab_not_found',
+      error: expect.stringContaining('2 tabs match'),
+    }));
+    expect(mod.__test__.getSession(browserKey('ambiguous'))).toBeNull();
+
+    const internal = await mod.__test__.handleBind({
+      id: 'bind-page-internal',
+      action: 'bind',
+      session: 'internal',
+      page: 'target-3',
+    }, browserKey('internal'));
+    expect(internal).toEqual(expect.objectContaining({ ok: false, errorCode: 'bound_tab_not_found' }));
+    expect(mod.__test__.getSession(browserKey('internal'))).toBeNull();
+    expect(chrome.tabs.update).not.toHaveBeenCalled();
+
+    // Missing page targetId returns typed bound_tab_not_found and preserves an existing owned lease.
+    mod.__test__.setAutomationWindowId(browserKey('keep-owned'), 1);
+    const missing = await mod.__test__.handleBind({
+      id: 'bind-page-missing',
+      action: 'bind',
+      session: 'keep-owned',
+      page: 'target-does-not-exist',
+    }, browserKey('keep-owned'));
+    expect(missing).toEqual(expect.objectContaining({ ok: false, errorCode: 'bound_tab_not_found' }));
+    expect(mod.__test__.getSession(browserKey('keep-owned'))).toEqual(expect.objectContaining({ owned: true, windowId: 1 }));
+
+    // Mismatched page + url fails closed and preserves the existing owned lease.
+    const mismatch = await mod.__test__.handleBind({
+      id: 'bind-page-url-mismatch',
+      action: 'bind',
+      session: 'keep-owned',
+      page: 'target-1',
+      url: 'https://different.example/',
+    }, browserKey('keep-owned'));
+    expect(mismatch).toEqual(expect.objectContaining({ ok: false, errorCode: 'bound_tab_not_found' }));
+    expect(mod.__test__.getSession(browserKey('keep-owned'))).toEqual(expect.objectContaining({ owned: true, windowId: 1 }));
+  });
+
   it('refuses a bound tab whose origin no longer matches the bind snapshot', async () => {
     const { chrome, tabs } = createChromeMock();
     vi.stubGlobal('chrome', chrome);
@@ -3199,6 +3408,7 @@ describe('background tab isolation', () => {
     vi.stubGlobal('chrome', chrome);
     vi.doMock('./cdp', () => ({
       registerListeners: vi.fn(),
+      getIframeTargets: vi.fn(async () => []),
       registerFrameTracking: vi.fn(),
       hasActiveNetworkCapture: vi.fn(() => false),
       detach: vi.fn(async () => {}),
@@ -4150,32 +4360,36 @@ describe('background tab isolation', () => {
     expect(mod.__test__.getSession(boundKey)).toBeNull();
   });
 
-  it('supports explicit bindTabId and bindUrl without manual window focus while preserving fail-closed bind_identity_mismatch', async () => {
+  it('supports explicit bindTabId and exact url without manual window focus while preserving fail-closed bind_identity_mismatch', async () => {
     const { chrome, tabs } = createChromeMock();
     tabs.push(
       { id: 41, windowId: 9, url: 'https://dashboard.example/billing', title: 'Billing', active: false, status: 'complete', groupId: -1 },
-      { id: 42, windowId: 9, url: 'https://dup.example/a', title: 'Dup A', active: false, status: 'complete', groupId: -1 },
-      { id: 43, windowId: 9, url: 'https://dup.example/b', title: 'Dup B', active: false, status: 'complete', groupId: -1 },
+      { id: 42, windowId: 9, url: 'https://dup.example/same', title: 'Dup A', active: false, status: 'complete', groupId: -1 },
+      { id: 43, windowId: 9, url: 'https://dup.example/same', title: 'Dup B', active: false, status: 'complete', groupId: -1 },
     );
     vi.stubGlobal('chrome', chrome);
 
     const mod = await import('./background');
 
-    // Ambiguous bindUrl fails closed with matching tab previews
+    // Ambiguous exact URL fails closed with bound_tab_not_found
     const ambig = await mod.__test__.handleBind(
-      { id: 'b-ambig', action: 'bind', bindUrl: 'dup.example', session: 'b1' },
+      { id: 'b-ambig', action: 'bind', url: 'https://dup.example/same', session: 'b1' },
       browserKey('b1'),
     );
-    expect(ambig).toMatchObject({ ok: false, errorCode: 'bound_tab_ambiguous' });
+    expect(ambig).toMatchObject({
+      ok: false,
+      errorCode: 'bound_tab_not_found',
+      error: expect.stringContaining('2 tabs match'),
+    });
 
-    // Unique bindUrl binds background window 9 tab 41 directly
+    // Unique exact URL binds background window 9 tab 41 directly
     const byUrl = await mod.__test__.handleBind(
-      { id: 'b-url', action: 'bind', bindUrl: 'dashboard.example/billing', session: 'b1' },
+      { id: 'b-url', action: 'bind', url: 'https://dashboard.example/billing', session: 'b1' },
       browserKey('b1'),
     );
     expect(byUrl).toMatchObject({ ok: true, page: 'target-41' });
 
-    // Explicit bindTabId binds tab 42 directly and snapshots origin
+    // Explicit bindTabId binds tab 42 directly without focus and snapshots origin
     const byId = await mod.__test__.handleBind(
       { id: 'b-id', action: 'bind', bindTabId: 42, session: 'b2' },
       browserKey('b2'),
@@ -4207,6 +4421,11 @@ describe('background tab isolation', () => {
 
     let checkedState = false;
     let triggerDialogOnNextPress = false;
+    const baseTargets = await chrome.debugger.getTargets();
+    (chrome.debugger.getTargets as ReturnType<typeof vi.fn>).mockResolvedValue([
+      ...baseTargets,
+      { id: 'oopif-1', type: 'other', tabId: 2, url: 'https://embed.example/form', title: 'embed' },
+    ]);
     vi.mocked(chrome.debugger.sendCommand).mockImplementation(async (_target: any, method: string, params?: any) => {
       if (triggerDialogOnNextPress && method === 'Input.dispatchMouseEvent' && params?.type === 'mousePressed') {
         triggerDialogOnNextPress = false;
@@ -4223,9 +4442,6 @@ describe('background tab isolation', () => {
             childFrames: [{ frame: { id: 'oopif-1', url: 'https://embed.example/form', name: 'embed' } }],
           },
         };
-      }
-      if (method === 'Target.getTargets') {
-        return { targetInfos: [{ targetId: 'oopif-1', type: 'iframe', url: 'https://embed.example/form' }] };
       }
       if (method === 'DOM.getFrameOwner') return { backendNodeId: 77 };
       if (method === 'DOM.getBoxModel') return { model: { content: [100, 200, 400, 200, 400, 500, 100, 500] } };

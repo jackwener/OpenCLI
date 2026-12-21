@@ -40,7 +40,7 @@ opencli browser click 'role=button[name="Save"][exact]' --session research
    - Child frames and open Shadow DOM are traversed inline. `--source ax` uses the CDP AX
      tree; `--diagnostics` adds title, URL, and SSR state globals (`__NEXT_DATA__`, etc.).
 2. **Target & act atomically** (`click`, `dblclick`, `hover`, `focus`, `fill`, `clear`,
-   `type`, `press`, `select`, `check`, `uncheck`, `upload`, `drag`, `scroll-to`):
+   `type`, `press`, `select`, `check`, `uncheck`, `upload`, `paste`, `drag`, `scroll-to`):
    - **Snapshot refs**: `e12`, `[ref=e12]`, `aria-ref=e12`, or `12` (persisted across CLI
      calls for both `dom` and `ax` snapshots; unrelated to `eval` array indices).
    - **Playwright selector strings**: `'role=button[name="Save"][exact]'`,
@@ -104,9 +104,10 @@ opencli browser run-code 'async (page, arg) => {
   tabs in the session lease (`targetId` strings differ from numeric Chrome tab IDs).
   `open <url> --fresh` creates and pins a clean tab without reusing prior state.
 - **Fail-closed user tab borrowing**:
-  `opencli browser bind [--tab-id <chromeTabId> | --url <pattern>] --session <name>`
-  pins `{ tabId, origin }` (refuses cross-origin drift with `bind_identity_mismatch`,
-  blocks tab creation/closure, and has no idle close timer). `unbind` detaches cleanly.
+  `opencli browser bind [--page <targetId> | --tab-id <chromeTabId>] [--url <url>] --session <name>`
+  pins `{ tabId, origin }` without focusing background tabs when named (refuses cross-origin
+  drift with `bind_identity_mismatch`, blocks tab creation/closure, and has no idle close
+  timer). `unbind` detaches cleanly.
 - **Session completion (`finish` vs `close`)**:
   - **Deliverable handoff**: `opencli browser finish --handoff --session <name>` detaches
     `chrome.debugger`, ungroups the tab from `OpenCLI Browser`, and cancels the 10-minute

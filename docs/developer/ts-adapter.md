@@ -244,7 +244,7 @@ const treeYaml = await page.ariaSnapshot({ maxDepth: 6, maxChars: 20000 });
 - `page.goto(url)` — Navigate to a URL
 - `page.evaluate(fn, ...args)` — Execute a serializable function in the page context with JSON-serializable arguments (prefer over raw JS strings; functions cannot close over Node variables)
 - `page.fill(selector, value)` / `page.clear(selector)` / `page.type(selector, text)` / `page.press(selector, key)` (or 1-arg `page.press('Enter')`)
-- `page.click(selector)` / `page.dblclick(selector)` / `page.check(selector)` / `page.uncheck(selector)` / `page.selectOption(selector, values)` / `page.setInputFiles(selector, files)`
+- `page.click(selector)` / `page.dblclick(selector)` / `page.check(selector)` / `page.uncheck(selector)` / `page.selectOption(selector, values)` / `page.setInputFiles(selector, files)` / `page.pasteFiles(files, opts?)`
 - `page.ariaSnapshot(opts?)`, `page.title()`, `page.url()`, `page.content()`, `page.keyboard`, `page.mouse`
 
 ### Timeout Unit Boundary: Milliseconds vs. Legacy Seconds
@@ -260,6 +260,24 @@ const treeYaml = await page.ariaSnapshot({ maxDepth: 6, maxChars: 20000 });
 - **Seconds (`s`, `0..30`) — Legacy `page.wait` / `page.sleep`**:
   - `await page.wait({ selector: '.ready', timeout: 15 })` or `await page.wait(2)` / `await page.sleep(2)`
   - Passing bare strings (`page.wait('networkidle')`), multi-arg selector calls, conditionless `{ timeout }` objects, or numeric literals `> 30` throws `ArgumentError` at runtime and fails the CI AST gate in `src/package-exports.test.ts`.
+
+## Cross-origin Signed APIs (Uploads)
+
+Some sites give the page short-lived cloud credentials (STS) and then talk to a
+separate cloud OpenAPI host directly, typically for image, video or object
+uploads. Calling that host from the page with
+`page.evaluate(fetch(url, { credentials: 'include' }))` does not work: the host
+is another origin, cookies are not what authorizes the request, and the request
+is unsigned. The browser reports only an opaque `TypeError: Failed to fetch`.
+
+- Fetch the credentials in the page (same origin), then make the OpenAPI call
+  from Node and sign it there. `clis/douyin/_shared/vod-upload.js` exports
+  `computeAws4Headers`, which takes the signing `service`.
+- Take service or space identifiers from the site's own uploader config instead
+  of hard-coding a value seen once. They change when the site's frontend does;
+  name the constant and say where it came from.
+- Check the response body as well as the HTTP status: upload hosts often answer
+  200 with an error code in the JSON.
 
 ## Short options
 

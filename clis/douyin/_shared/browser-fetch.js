@@ -1,4 +1,4 @@
-import { evaluateOnce } from '@jackwener/opencli/browser/utils';
+import { evaluateOnce, pageLifetimeCode } from '@jackwener/opencli/browser/utils';
 import { preserveLargeId } from '../../_shared/decimal-id.js';
 import { pageReadError } from '../../_shared/browser-errors.js';
 import { AuthRequiredError, CliError, CommandExecutionError, EXIT_CODES } from '@jackwener/opencli/errors';
@@ -13,53 +13,90 @@ function stripUrlQueries(text) {
 }
 
 /**
- * Execute a fetch() call inside the Chrome browser context via page.evaluate.
+ * Execute a fetch() call inside the Chrome browser context via evaluateOnce.
  * This ensures a_bogus signing and cookies are handled automatically by the browser.
+ *
+ * When Douyin shows a verification (captcha) prompt, its page JS holds signed
+ * requests open and ignores AbortController, so the fetch is also raced against
+ * a stall timer (~1.1x timeoutMs) and fails with SECURITY_BLOCK instead of hanging.
+ *
+ * Writes (POST/non-GET) are never retried. Read-only GET requests may opt into
+ * a single retry on tab detach via `{ retryRead: true }`.
  */
 export async function browserFetch(page, method, url, options = {}) {
     const target = new URL(url);
+    const normalizedMethod = String(method ?? '').toUpperCase();
     const request = `${method} ${target.origin}${target.pathname}`;
+    const timeoutMs = Number(options.timeoutMs ?? 30000);
+    const stallMs = Math.round(timeoutMs * 1.1) + 50;
     const js = `
-    (async () => {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), ${Number(options.timeoutMs ?? 30000)});
-      try {
-        const res = await fetch(${JSON.stringify(url)}, {
-          method: ${JSON.stringify(method)},
-          credentials: 'include',
-          signal: controller.signal,
-          headers: {
-            'Content-Type': 'application/json',
-            ...${JSON.stringify(options.headers ?? {})}
-          },
-          ${options.body ? `body: JSON.stringify(${JSON.stringify(options.body)}),` : ''}
-        });
-        const text = await res.text();
-        const response = { httpStatus: res.status };
-        if (res.status === 429) response.retryAfter = res.headers?.get('Retry-After');
-        if (!text.trim()) return response;
+    (() => {
+      let stallTimer;
+      const stall = new Promise((resolve) => {
+        stallTimer = setTimeout(() => resolve({ failure: 'stalled' }), ${stallMs});
+      });
+      const work = (async () => {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), ${timeoutMs});
         try {
-          return { ...response, data: JSON.parse(text, ${preserveLargeId.toString()}) };
-        } catch {
-          return { ...response, bodyPreview: text.slice(0, 500) };
+          const res = await fetch(${JSON.stringify(url)}, {
+            method: ${JSON.stringify(method)},
+            credentials: 'include',
+            signal: controller.signal,
+            headers: {
+              'Content-Type': 'application/json',
+              ...${JSON.stringify(options.headers ?? {})}
+            },
+            ${options.body ? `body: JSON.stringify(${JSON.stringify(options.body)}),` : ''}
+          });
+          const text = await res.text();
+          const response = { httpStatus: res.status };
+          if (res.status === 429) response.retryAfter = res.headers?.get('Retry-After');
+          if (!text.trim()) return response;
+          try {
+            return { ...response, data: JSON.parse(text, ${preserveLargeId.toString()}) };
+          } catch {
+            return { ...response, bodyPreview: text.slice(0, 500) };
+          }
+        } catch (error) {
+          return { failure: controller.signal.aborted ? 'timeout' : 'network' };
+        } finally {
+          clearTimeout(timer);
         }
-      } catch (error) {
-        return { failure: controller.signal.aborted ? 'timeout' : 'network' };
-      } finally {
-        clearTimeout(timer);
-      }
+      })();
+      return Promise.race([work, stall]).finally(() => clearTimeout(stallTimer));
     })()
   `;
+    const canRetryDetach = options.retryRead === true && normalizedMethod === 'GET';
     let response;
-    try {
-        response = unwrapEvaluateResult(await evaluateOnce(page, js));
-    }
-    catch (error) {
-        if (error instanceof CliError) throw error;
-        throw pageReadError(error, `Douyin API request failed (${request})`, 'Check the active Douyin page and browser connection.');
+    for (let attempt = 1; ; attempt++) {
+        try {
+            response = unwrapEvaluateResult(await evaluateOnce(page, js));
+            break;
+        }
+        catch (error) {
+            const lifetimeCode = pageLifetimeCode(error);
+            const message = error instanceof Error ? error.message : String(error);
+            const isDetach = lifetimeCode === 'detached_mid_command' || (!lifetimeCode && /detached/i.test(message));
+            // Only opt-in read-only GET requests retry once when a tab detaches mid-command.
+            if (attempt === 1 && canRetryDetach && isDetach) {
+                await page.wait?.({ time: 1 });
+                continue;
+            }
+            if (error instanceof CliError) throw error;
+            throw pageReadError(error, `Douyin API request failed (${request})`, 'Check the active Douyin page and browser connection.');
+        }
     }
 
     const { httpStatus, data, bodyPreview, failure } = response ?? {};
+    if (failure === 'stalled') {
+        const error = new CliError(
+            'SECURITY_BLOCK',
+            `Douyin request did not settle within ${Math.round(timeoutMs / 1000)}s (${request})`,
+            'Douyin may be showing a verification (captcha) prompt in your browser. Complete the verification in Chrome before retrying.',
+        );
+        throw Object.assign(error, { details: { reason: 'stalled' } });
+    }
     if (failure === 'timeout' || failure === 'network') {
         const error = new CommandExecutionError(`Douyin API ${failure} failure at ${request}`, 'Check the connection before retrying.');
         throw Object.assign(error, { details: { reason: failure } });

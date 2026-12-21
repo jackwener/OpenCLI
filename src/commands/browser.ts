@@ -26,6 +26,7 @@ import { NETWORK_INTERCEPTOR_JS } from '../browser/network-interceptor.js';
 import { assignKeys } from '../browser/network-key.js';
 import { sanitizeCapturedRequest, sanitizeCapturedUrl, type SafeNetworkRequest } from '../browser/network-request.js';
 import { profileRouteParams, resolveProfileSelection, type ProfileSelection } from '../browser/profile.js';
+import { validatePasteFilePaths } from '../browser/paste-files.js';
 import { DEFAULT_RUN_CODE_MAX_CHARS, runBrowserCode } from '../browser/run-code.js';
 import { parseFilter, shapeMatchesFilter } from '../browser/shape-filter.js';
 import { inferShape } from '../browser/shape.js';
@@ -687,6 +688,7 @@ export function registerBrowserCommands(program: Command): Command {
     session: string;
     contextId?: string;
     command?: Command;
+    opts: Record<string, unknown>;
   };
 
   function browserSessionCommandAction(
@@ -695,6 +697,9 @@ export function registerBrowserCommands(program: Command): Command {
   ) {
     return browserLifecycle(async (optsOrCommand: unknown, maybeCommand?: Command) => {
       const command = optsOrCommand instanceof Command ? optsOrCommand : maybeCommand;
+      const opts = (optsOrCommand instanceof Command || !optsOrCommand || typeof optsOrCommand !== 'object')
+        ? {}
+        : optsOrCommand as Record<string, unknown>;
       try {
         const session = getBrowserSession(command);
         if (validate && !validate(command)) return;
@@ -703,37 +708,53 @@ export function registerBrowserCommands(program: Command): Command {
         const { BrowserBridge } = await import('../browser/index.js');
         const bridge = new BrowserBridge();
         await bridge.connect({ timeout: DEFAULT_BROWSER_CONNECT_TIMEOUT, session, surface: 'browser', ...profileRouteParams(profileSelection) });
-        await fn({ session, contextId, command });
+        await fn({ session, contextId, command, opts });
       } catch (err) { emitFailure(err); }
     });
   }
 
   browser.command('bind')
-    .option('--tab-id <id>', 'Explicit numeric Chrome tab ID to bind without requiring window focus')
-    .option('--url <pattern>', 'Explicit URL or substring pattern to bind without requiring window focus')
-    .description('Bind a Chrome tab/window to the browser session named by --session')
+    .description('Bind the current Chrome tab/window (or a named tab by --page / --tab-id / --url without focusing it) to the browser session named by <session>')
+    .option('--page <targetId>', 'Bind a specific tab by targetId without focusing it')
+    .option('--tab-id <id>', 'Bind a specific tab by numeric Chrome tab ID without focusing it')
+    .option('--url <url>', 'Bind the unique debuggable tab at this exact URL without focusing it')
     .action(browserSessionCommandAction(
-      async ({ session, contextId, command }) => {
-        const opts = command?.opts() as { tabId?: string; url?: string } | undefined;
-        const bindTabId = opts?.tabId !== undefined ? Number.parseInt(String(opts.tabId).trim(), 10) : undefined;
-        const bindUrl = typeof opts?.url === 'string' && opts.url.trim() ? opts.url.trim() : undefined;
+      async ({ session, contextId, opts }) => {
+        const page = typeof opts.page === 'string' && opts.page.trim() ? opts.page.trim() : undefined;
+        const bindTabId = opts.tabId !== undefined ? Number.parseInt(String(opts.tabId).trim(), 10) : undefined;
+        const url = typeof opts.url === 'string' && opts.url.trim() ? opts.url.trim() : undefined;
         const data = await bindTab(session, {
           ...(contextId && { contextId }),
+          ...(page && { page }),
           ...(bindTabId !== undefined && { bindTabId }),
-          ...(bindUrl && { bindUrl }),
+          ...(url && { url }),
         });
         saveBrowserTargetState(undefined, getBrowserScope(session, contextId));
         emitResult({ session, ...((data && typeof data === 'object') ? data as Record<string, unknown> : { data }) });
       },
       (command) => {
-        const opts = command?.opts() as { tabId?: string; url?: string } | undefined;
+        const opts = command?.opts() as { page?: string; tabId?: string; url?: string } | undefined;
+        if (opts?.page !== undefined && opts?.tabId !== undefined) {
+          emitFailure({
+            code: 'usage_error',
+            message: 'Pass either --page <targetId> or --tab-id <chromeTabId>, not both.',
+          }, EXIT_CODES.USAGE_ERROR);
+          return false;
+        }
+        if (opts?.page !== undefined && !String(opts.page).trim()) {
+          emitFailure({
+            code: 'usage_error',
+            message: '--page must be a non-empty targetId.',
+          }, EXIT_CODES.USAGE_ERROR);
+          return false;
+        }
         if (opts?.tabId !== undefined) {
           const parsed = parsePositiveIntFlag(opts.tabId, '--tab-id');
           if (parsed && typeof parsed === 'object' && 'error' in parsed) {
             emitFailure({
               code: 'usage_error',
               message: parsed.error,
-              hint: 'Pass a numeric Chrome tab ID from `opencli browser chrome call tabs.query \'[{}]\'`.',
+              hint: 'Pass a numeric Chrome tab ID from `opencli browser chrome call tabs.query \'[{}]\'`, or use `--page <targetId>`.',
             }, EXIT_CODES.USAGE_ERROR);
             return false;
           }
@@ -741,7 +762,7 @@ export function registerBrowserCommands(program: Command): Command {
         if (opts?.url !== undefined && !String(opts.url).trim()) {
           emitFailure({
             code: 'usage_error',
-            message: '--url must be a non-empty URL or pattern.',
+            message: '--url must be a non-empty URL.',
           }, EXIT_CODES.USAGE_ERROR);
           return false;
         }
@@ -2841,6 +2862,54 @@ export function registerBrowserCommands(program: Command): Command {
       const resolved = await resolveWriteTargetOrPrint(page, target, opts, nth);
       if (!resolved) return;
       const result = await page.uploadFiles(resolved.target, resolvedFiles.files, resolved.resolveOpts);
+      const changes = await resolveActionChanges(page, beforeUrl);
+      emitResult({ ...result, ...(changes ? { changes } : {}) });
+    }));
+
+  addBrowserTabOption(
+    addSemanticLocatorOptions(browser.command('paste'))
+      .argument('[files...]', 'Local file path(s) to paste')
+      .option('--target <target>', 'Snapshot ref, Playwright/CSS selector to focus and paste into (defaults to the currently focused element)')
+      .option('--nth <n>', 'When --target is a multi-match selector, pick the nth match (0-based, or -1 for last)')
+      .description('Paste local file(s) into the focused or targeted element via a ClipboardEvent — JSON envelope {pasted, files, file_names, target, default_prevented}'),
+  )
+    .action(browserAction(async (page, files, opts = {}) => {
+      if (typeof page.pasteFiles !== 'function') throw new Error('browser paste is not supported by this browser backend');
+      const explicitTarget = typeof opts?.target === 'string' && opts.target.trim() ? opts.target.trim() : undefined;
+      const hasSemantic = !!semanticLocatorFromOptions(opts ?? {});
+      if (explicitTarget && hasSemantic) {
+        emitFailure({
+          code: 'usage_error',
+          message: 'Pass either --target or semantic locator flags (--role/--name/--label/etc.), not both.',
+        }, EXIT_CODES.USAGE_ERROR);
+        return;
+      }
+      const nth = parseNthFlag(opts?.nth);
+      if (nth && typeof nth === 'object' && 'error' in nth) {
+        emitFailure({ code: 'usage_error', message: nth.error }, EXIT_CODES.USAGE_ERROR);
+        return;
+      }
+      if (!explicitTarget && !hasSemantic && nth !== null) {
+        emitFailure({
+          code: 'usage_error',
+          message: '--nth requires --target or semantic locator flags.',
+        }, EXIT_CODES.USAGE_ERROR);
+        return;
+      }
+      const validatedFiles = validatePasteFilePaths(files);
+      if ('error' in validatedFiles) {
+        emitFailure(validatedFiles.error, EXIT_CODES.USAGE_ERROR);
+        return;
+      }
+      const beforeUrl = await captureBeforeUrl(page);
+      let resolved: { target: string; resolveOpts: ResolveOptions } | null = null;
+      if (explicitTarget || hasSemantic || hasLoneExactOption(opts ?? {})) {
+        resolved = await resolveWriteTargetOrPrint(page, explicitTarget, opts ?? {}, nth);
+        if (!resolved) return;
+      }
+      const result = await page.pasteFiles(validatedFiles.files, {
+        ...(resolved ? { target: resolved.target, ...resolved.resolveOpts } : {}),
+      });
       const changes = await resolveActionChanges(page, beforeUrl);
       emitResult({ ...result, ...(changes ? { changes } : {}) });
     }));

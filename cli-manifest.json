@@ -1956,6 +1956,37 @@
   },
   {
     "site": "arxiv",
+    "name": "bibtex",
+    "description": "Get the BibTeX citation record for an arXiv paper",
+    "access": "read",
+    "domain": "arxiv.org",
+    "strategy": "public",
+    "browser": false,
+    "args": [
+      {
+        "name": "id",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "arXiv paper ID (e.g. 1706.03762 or 1706.03762v7)"
+      }
+    ],
+    "columns": [
+      "id",
+      "cite_key",
+      "title",
+      "authors",
+      "year",
+      "primary_class",
+      "bibtex",
+      "url"
+    ],
+    "type": "js",
+    "modulePath": "arxiv/bibtex.js",
+    "sourceFile": "arxiv/bibtex.js"
+  },
+  {
+    "site": "arxiv",
     "name": "paper",
     "description": "Get arXiv paper details by ID",
     "access": "read",
@@ -1987,6 +2018,42 @@
     "type": "js",
     "modulePath": "arxiv/paper.js",
     "sourceFile": "arxiv/paper.js"
+  },
+  {
+    "site": "arxiv",
+    "name": "pdf",
+    "description": "Download an arXiv paper PDF (arxiv.org/pdf/<id>)",
+    "access": "read",
+    "domain": "arxiv.org",
+    "strategy": "public",
+    "browser": false,
+    "args": [
+      {
+        "name": "id",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "arXiv paper ID (e.g. 1706.03762 or cs/0701001)"
+      },
+      {
+        "name": "output",
+        "type": "str",
+        "default": "./arxiv-pdfs",
+        "required": false,
+        "help": "Output directory (default ./arxiv-pdfs)"
+      }
+    ],
+    "columns": [
+      "id",
+      "status",
+      "size",
+      "bytes",
+      "path",
+      "url"
+    ],
+    "type": "js",
+    "modulePath": "arxiv/pdf.js",
+    "sourceFile": "arxiv/pdf.js"
   },
   {
     "site": "arxiv",
@@ -2059,6 +2126,60 @@
     "type": "js",
     "modulePath": "arxiv/search.js",
     "sourceFile": "arxiv/search.js"
+  },
+  {
+    "site": "arxiv",
+    "name": "since",
+    "description": "List arXiv submissions in a category within a date window (default: last 7 days, UTC)",
+    "access": "read",
+    "domain": "arxiv.org",
+    "strategy": "public",
+    "browser": false,
+    "args": [
+      {
+        "name": "category",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "arXiv category (e.g. cs.CL, cs.LG, math.PR, q-bio.NC)"
+      },
+      {
+        "name": "days",
+        "type": "int",
+        "required": false,
+        "help": "Look back N days including today (default 7). Cannot be combined with --from/--to."
+      },
+      {
+        "name": "from",
+        "type": "str",
+        "required": false,
+        "help": "Window start, inclusive (YYYY-MM-DD, UTC)"
+      },
+      {
+        "name": "to",
+        "type": "str",
+        "required": false,
+        "help": "Window end, inclusive (YYYY-MM-DD, UTC; default: today)"
+      },
+      {
+        "name": "limit",
+        "type": "int",
+        "default": 50,
+        "required": false,
+        "help": "Max results (max 200)"
+      }
+    ],
+    "columns": [
+      "id",
+      "title",
+      "authors",
+      "published",
+      "primary_category",
+      "url"
+    ],
+    "type": "js",
+    "modulePath": "arxiv/since.js",
+    "sourceFile": "arxiv/since.js"
   },
   {
     "site": "autohome",
@@ -2746,6 +2867,62 @@
   },
   {
     "site": "bilibili",
+    "name": "danmaku",
+    "description": "Read timestamped Bilibili video danmaku",
+    "access": "read",
+    "domain": "www.bilibili.com",
+    "strategy": "cookie",
+    "browser": true,
+    "args": [
+      {
+        "name": "bvid",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "Video BV ID or HTTPS bilibili.com video URL"
+      },
+      {
+        "name": "page",
+        "type": "int",
+        "default": 1,
+        "required": false,
+        "help": "Part number (1-based)"
+      },
+      {
+        "name": "from",
+        "type": "string",
+        "required": false,
+        "help": "Start time in seconds, inclusive"
+      },
+      {
+        "name": "to",
+        "type": "string",
+        "required": false,
+        "help": "End time in seconds, inclusive"
+      },
+      {
+        "name": "limit",
+        "type": "int",
+        "default": 100,
+        "required": false,
+        "help": "Maximum number of comments (1-2000, default 100)"
+      }
+    ],
+    "columns": [
+      "time",
+      "content",
+      "mode",
+      "color",
+      "sent_at",
+      "id"
+    ],
+    "type": "js",
+    "modulePath": "bilibili/danmaku.js",
+    "sourceFile": "bilibili/danmaku.js",
+    "navigateBefore": false
+  },
+  {
+    "site": "bilibili",
     "name": "download",
     "description": "下载B站视频（需要 yt-dlp）",
     "access": "read",
@@ -3239,7 +3416,13 @@
       "url",
       "cover",
       "face",
-      "desc"
+      "desc",
+      "name",
+      "sign",
+      "fans",
+      "videos",
+      "level",
+      "avatar"
     ],
     "type": "js",
     "modulePath": "bilibili/search.js",
@@ -3346,6 +3529,40 @@
   },
   {
     "site": "bilibili",
+    "name": "user-info",
+    "description": "Bilibili 用户信息（昵称 / 签名 / 粉丝 / 关注 / 等级 / 头像）",
+    "access": "read",
+    "domain": "www.bilibili.com",
+    "strategy": "cookie",
+    "browser": true,
+    "args": [
+      {
+        "name": "mid",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "用户 mid、space.bilibili.com/<mid> 链接，或用户名（按搜索首个结果解析）"
+      }
+    ],
+    "columns": [
+      "mid",
+      "name",
+      "sign",
+      "fans",
+      "following",
+      "level",
+      "avatar",
+      "official",
+      "vip",
+      "url"
+    ],
+    "type": "js",
+    "modulePath": "bilibili/user-info.js",
+    "sourceFile": "bilibili/user-info.js",
+    "navigateBefore": "https://www.bilibili.com"
+  },
+  {
+    "site": "bilibili",
     "name": "user-videos",
     "description": "查看指定用户的投稿视频",
     "access": "read",
@@ -3436,6 +3653,60 @@
     "modulePath": "bilibili/video.js",
     "sourceFile": "bilibili/video.js",
     "navigateBefore": true
+  },
+  {
+    "site": "bilibili",
+    "name": "watch-later",
+    "description": "List videos in your Bilibili Watch Later queue (稍后再看)",
+    "access": "read",
+    "domain": "www.bilibili.com",
+    "strategy": "cookie",
+    "browser": true,
+    "args": [
+      {
+        "name": "limit",
+        "type": "int",
+        "default": 50,
+        "required": false,
+        "help": "Maximum number of videos to return (positive integer, default 50)"
+      }
+    ],
+    "columns": [
+      "bvid",
+      "title",
+      "author",
+      "url"
+    ],
+    "type": "js",
+    "modulePath": "bilibili/watch-later.js",
+    "sourceFile": "bilibili/watch-later.js",
+    "navigateBefore": "https://www.bilibili.com"
+  },
+  {
+    "site": "bilibili",
+    "name": "watch-later-add",
+    "description": "Save a video to your Bilibili Watch Later queue (稍后再看)",
+    "access": "write",
+    "domain": "www.bilibili.com",
+    "strategy": "cookie",
+    "browser": true,
+    "args": [
+      {
+        "name": "video",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "BVID or Bilibili video URL"
+      }
+    ],
+    "columns": [
+      "bvid",
+      "status"
+    ],
+    "type": "js",
+    "modulePath": "bilibili/watch-later-add.js",
+    "sourceFile": "bilibili/watch-later-add.js",
+    "navigateBefore": "https://www.bilibili.com"
   },
   {
     "site": "bilibili",
@@ -4618,6 +4889,17 @@
           "boss",
           "geek"
         ]
+      },
+      {
+        "name": "source",
+        "type": "str",
+        "default": "api",
+        "required": false,
+        "help": "Read from the API or the rendered job-seeker inbox (DOM requires --side geek)",
+        "choices": [
+          "api",
+          "dom"
+        ]
       }
     ],
     "columns": [
@@ -4681,6 +4963,66 @@
     "modulePath": "boss/chatmsg.js",
     "sourceFile": "boss/chatmsg.js",
     "navigateBefore": false
+  },
+  {
+    "site": "boss",
+    "name": "chatmsg-dom",
+    "description": "Read the currently loaded BOSS job-seeker conversation by contact and company",
+    "access": "read",
+    "domain": "www.zhipin.com",
+    "strategy": "ui",
+    "browser": true,
+    "args": [
+      {
+        "name": "contact",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "Exact contact name from the inbox"
+      },
+      {
+        "name": "company",
+        "type": "str",
+        "required": true,
+        "help": "Exact company name from the inbox"
+      },
+      {
+        "name": "job",
+        "type": "str",
+        "required": false,
+        "help": "Optional exact job title to disambiguate or verify the conversation header"
+      },
+      {
+        "name": "account",
+        "type": "str",
+        "required": false,
+        "help": "Optional exact name shown for the signed-in job seeker"
+      },
+      {
+        "name": "limit",
+        "type": "int",
+        "default": 20,
+        "required": false,
+        "help": "Maximum number of currently loaded messages"
+      }
+    ],
+    "columns": [
+      "account",
+      "company",
+      "contact",
+      "job",
+      "message_id",
+      "direction",
+      "type",
+      "time",
+      "text",
+      "status"
+    ],
+    "type": "js",
+    "modulePath": "boss/chatmsg-dom.js",
+    "sourceFile": "boss/chatmsg-dom.js",
+    "navigateBefore": false,
+    "defaultWindowMode": "background"
   },
   {
     "site": "boss",
@@ -5649,6 +5991,123 @@
     "type": "js",
     "modulePath": "chatgpt/detail.js",
     "sourceFile": "chatgpt/detail.js",
+    "navigateBefore": false,
+    "siteSession": "persistent"
+  },
+  {
+    "site": "chatgpt",
+    "name": "dot-ask",
+    "description": "Send a message to your ChatGPT dot and wait for its reply",
+    "access": "write",
+    "example": "opencli chatgpt dot-ask \"What is blocked right now?\" --timeout 600",
+    "domain": "chatgpt.com",
+    "strategy": "cookie",
+    "browser": true,
+    "args": [
+      {
+        "name": "prompt",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "Message to send"
+      },
+      {
+        "name": "timeout",
+        "type": "int",
+        "default": 300,
+        "required": false,
+        "help": "Max seconds to wait for the dot reply"
+      },
+      {
+        "name": "stable",
+        "type": "int",
+        "default": 10,
+        "required": false,
+        "help": "Seconds the transcript must stay unchanged after the dot replies"
+      },
+      {
+        "name": "markdown",
+        "type": "boolean",
+        "default": false,
+        "required": false,
+        "help": "Emit the dot reply as markdown"
+      }
+    ],
+    "columns": [
+      "dot",
+      "url",
+      "response"
+    ],
+    "type": "js",
+    "modulePath": "chatgpt/dot-ask.js",
+    "sourceFile": "chatgpt/dot-ask.js",
+    "navigateBefore": false,
+    "siteSession": "persistent"
+  },
+  {
+    "site": "chatgpt",
+    "name": "dot-read",
+    "description": "Read the latest messages in your ChatGPT dot conversation",
+    "access": "read",
+    "example": "opencli chatgpt dot-read --limit 10",
+    "domain": "chatgpt.com",
+    "strategy": "cookie",
+    "browser": true,
+    "args": [
+      {
+        "name": "limit",
+        "type": "int",
+        "default": 20,
+        "required": false,
+        "help": "Max messages to return, oldest first"
+      },
+      {
+        "name": "markdown",
+        "type": "boolean",
+        "default": false,
+        "required": false,
+        "help": "Emit dot messages as markdown"
+      }
+    ],
+    "columns": [
+      "index",
+      "role",
+      "time",
+      "text"
+    ],
+    "type": "js",
+    "modulePath": "chatgpt/dot-read.js",
+    "sourceFile": "chatgpt/dot-read.js",
+    "navigateBefore": false,
+    "siteSession": "persistent"
+  },
+  {
+    "site": "chatgpt",
+    "name": "dot-send",
+    "description": "Send a message to your ChatGPT dot without waiting for the reply",
+    "access": "write",
+    "example": "opencli chatgpt dot-send \"What needs my decision today?\"",
+    "domain": "chatgpt.com",
+    "strategy": "cookie",
+    "browser": true,
+    "args": [
+      {
+        "name": "prompt",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "Message to send"
+      }
+    ],
+    "columns": [
+      "status",
+      "dot",
+      "url",
+      "injected_text"
+    ],
+    "type": "js",
+    "modulePath": "chatgpt/dot-send.js",
+    "sourceFile": "chatgpt/dot-send.js",
     "navigateBefore": false,
     "siteSession": "persistent"
   },
@@ -9888,6 +10347,69 @@
   },
   {
     "site": "douyin",
+    "name": "comments",
+    "description": "单条视频的全部评论（按游标翻到底，可选带回复）",
+    "access": "read",
+    "example": "opencli douyin comments 7697274002573872394 --limit 500 --replies -f json",
+    "domain": "www.douyin.com",
+    "strategy": "cookie",
+    "browser": true,
+    "args": [
+      {
+        "name": "target",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "视频 ID / 视频链接 / 分享短链"
+      },
+      {
+        "name": "limit",
+        "type": "int",
+        "default": 100,
+        "required": false,
+        "help": "Max rows, replies included (1-20000)"
+      },
+      {
+        "name": "replies",
+        "type": "bool",
+        "default": false,
+        "required": false,
+        "help": "Also fetch the replies under each comment (one request per reply page, 5-10 s apart to stay under Douyin's rate limit)"
+      },
+      {
+        "name": "min-replies",
+        "type": "int",
+        "default": 1,
+        "required": false,
+        "help": "With --replies: only open threads whose comment shows at least this many replies (fewer requests, less rate limiting)"
+      },
+      {
+        "name": "timeout",
+        "type": "int",
+        "default": 1800,
+        "required": false,
+        "help": "Max seconds for the whole crawl (default: 1800); --replies needs ~8 s per commented thread"
+      }
+    ],
+    "columns": [
+      "rank",
+      "cid",
+      "parent_cid",
+      "user",
+      "text",
+      "likes",
+      "replies",
+      "time",
+      "ip_label",
+      "aweme_id"
+    ],
+    "type": "js",
+    "modulePath": "douyin/comments.js",
+    "sourceFile": "douyin/comments.js",
+    "navigateBefore": false
+  },
+  {
+    "site": "douyin",
     "name": "delete",
     "description": "删除作品（优先使用创作者后台作品管理；找不到时回退到旧删除接口）",
     "access": "write",
@@ -10159,6 +10681,58 @@
   },
   {
     "site": "douyin",
+    "name": "mix",
+    "description": "合集（短剧分集）里的全部视频，按集数排序",
+    "access": "read",
+    "example": "opencli douyin mix 7697274036942571554 --limit 200 -f json",
+    "domain": "www.douyin.com",
+    "strategy": "cookie",
+    "browser": true,
+    "args": [
+      {
+        "name": "target",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "mix_id / https://www.douyin.com/collection/<mix_id> / 合集内任一视频的链接"
+      },
+      {
+        "name": "limit",
+        "type": "int",
+        "default": 100,
+        "required": false,
+        "help": "Max videos (1-2000)"
+      },
+      {
+        "name": "timeout",
+        "type": "int",
+        "default": 300,
+        "required": false,
+        "help": "Max seconds for the whole crawl (default: 300); raise it for long threads"
+      }
+    ],
+    "columns": [
+      "episode",
+      "aweme_id",
+      "desc",
+      "duration_s",
+      "digg",
+      "comment",
+      "collect",
+      "share",
+      "created",
+      "author",
+      "mix_id",
+      "mix_name",
+      "url"
+    ],
+    "type": "js",
+    "modulePath": "douyin/mix.js",
+    "sourceFile": "douyin/mix.js",
+    "navigateBefore": false
+  },
+  {
+    "site": "douyin",
     "name": "profile",
     "description": "获取账号信息",
     "access": "read",
@@ -10299,6 +10873,155 @@
     "modulePath": "douyin/publish.js",
     "sourceFile": "douyin/publish.js",
     "navigateBefore": "https://creator.douyin.com"
+  },
+  {
+    "site": "douyin",
+    "name": "publish-article",
+    "description": "发布文章（UTF-8纯文本；默认仅预览，--publish 才提交）",
+    "access": "write",
+    "domain": "creator.douyin.com",
+    "strategy": "cookie",
+    "browser": true,
+    "args": [
+      {
+        "name": "body-file",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "UTF-8 纯文本正文文件（≤20000字，保留分段；不解析 HTML/Markdown）"
+      },
+      {
+        "name": "title",
+        "type": "str",
+        "required": true,
+        "help": "文章标题（≤30字）"
+      },
+      {
+        "name": "summary",
+        "type": "str",
+        "default": "",
+        "required": false,
+        "help": "文章摘要（≤30字）"
+      },
+      {
+        "name": "cover",
+        "type": "str",
+        "default": "",
+        "required": false,
+        "help": "封面图片路径；提交或保存草稿时必填"
+      },
+      {
+        "name": "visibility",
+        "type": "str",
+        "default": "private",
+        "required": false,
+        "help": "默认仅自己可见",
+        "choices": [
+          "public",
+          "friends",
+          "private"
+        ]
+      },
+      {
+        "name": "publish",
+        "type": "bool",
+        "default": false,
+        "required": false,
+        "help": "明确授权提交发布；结果未知时不自动重试"
+      },
+      {
+        "name": "save-draft",
+        "type": "bool",
+        "default": false,
+        "required": false,
+        "help": "暂存离开；不能与 --publish 同用"
+      }
+    ],
+    "columns": [
+      "status",
+      "kind",
+      "title",
+      "visibility",
+      "submitted",
+      "verification",
+      "message"
+    ],
+    "type": "js",
+    "modulePath": "douyin/publish-article.js",
+    "sourceFile": "douyin/publish-article.js",
+    "navigateBefore": false,
+    "siteSession": "persistent"
+  },
+  {
+    "site": "douyin",
+    "name": "publish-images",
+    "description": "发布多图图文（默认只填写预览；--publish 才提交，--save-draft 存草稿）",
+    "access": "write",
+    "domain": "creator.douyin.com",
+    "strategy": "cookie",
+    "browser": true,
+    "args": [
+      {
+        "name": "images",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "1–35 张本地图片路径，逗号分隔（jpg/png/webp，单张 ≤50MB）"
+      },
+      {
+        "name": "title",
+        "type": "str",
+        "required": true,
+        "help": "图文标题（≤20字）"
+      },
+      {
+        "name": "caption",
+        "type": "str",
+        "default": "",
+        "required": false,
+        "help": "图文正文（≤1000字；话题实体请在预览中人工确认）"
+      },
+      {
+        "name": "visibility",
+        "type": "str",
+        "default": "private",
+        "required": false,
+        "help": "默认仅自己可见",
+        "choices": [
+          "public",
+          "friends",
+          "private"
+        ]
+      },
+      {
+        "name": "publish",
+        "type": "bool",
+        "default": false,
+        "required": false,
+        "help": "明确授权提交发布；结果未知时不自动重试"
+      },
+      {
+        "name": "save-draft",
+        "type": "bool",
+        "default": false,
+        "required": false,
+        "help": "暂存离开；不能与 --publish 同用"
+      }
+    ],
+    "columns": [
+      "status",
+      "kind",
+      "title",
+      "visibility",
+      "submitted",
+      "verification",
+      "message"
+    ],
+    "type": "js",
+    "modulePath": "douyin/publish-images.js",
+    "sourceFile": "douyin/publish-images.js",
+    "navigateBefore": false,
+    "siteSession": "persistent"
   },
   {
     "site": "douyin",
@@ -11868,6 +12591,92 @@
   },
   {
     "site": "facebook",
+    "name": "marketplace-search",
+    "description": "Search Facebook Marketplace listings for sale (buyer side)",
+    "access": "read",
+    "domain": "www.facebook.com",
+    "strategy": "cookie",
+    "browser": true,
+    "args": [
+      {
+        "name": "query",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "What to search for, e.g. \"road bike\""
+      },
+      {
+        "name": "location",
+        "type": "str",
+        "required": false,
+        "help": "City slug or numeric city id from a Marketplace URL (chicago, nyc, 108659242498155). Defaults to your saved location"
+      },
+      {
+        "name": "limit",
+        "type": "int",
+        "default": 20,
+        "required": false,
+        "help": "Number of listings (1-100); scrolls for more than 24"
+      },
+      {
+        "name": "min-price",
+        "type": "int",
+        "required": false,
+        "help": "Minimum price"
+      },
+      {
+        "name": "max-price",
+        "type": "int",
+        "required": false,
+        "help": "Maximum price"
+      },
+      {
+        "name": "sort",
+        "type": "str",
+        "default": "best",
+        "required": false,
+        "help": "Sort order",
+        "choices": [
+          "best",
+          "newest",
+          "price-asc",
+          "price-desc",
+          "distance"
+        ]
+      },
+      {
+        "name": "days",
+        "type": "int",
+        "required": false,
+        "help": "Only listings posted within the last N days (1, 7, 30)"
+      },
+      {
+        "name": "exact",
+        "type": "boolean",
+        "default": false,
+        "required": false,
+        "help": "Require an exact phrase match"
+      }
+    ],
+    "columns": [
+      "index",
+      "id",
+      "title",
+      "price",
+      "currency",
+      "original_price",
+      "location",
+      "badge",
+      "image",
+      "url"
+    ],
+    "type": "js",
+    "modulePath": "facebook/marketplace-search.js",
+    "sourceFile": "facebook/marketplace-search.js",
+    "navigateBefore": false
+  },
+  {
+    "site": "facebook",
     "name": "memories",
     "description": "Get your Facebook memories (On This Day)",
     "access": "read",
@@ -13047,6 +13856,49 @@
     "sourceFile": "github/auth.js",
     "navigateBefore": false,
     "siteSession": "persistent"
+  },
+  {
+    "site": "github-trending",
+    "name": "developers",
+    "description": "GitHub Trending developers (public, no login). Filter by --language and --since.",
+    "access": "read",
+    "domain": "github.com",
+    "strategy": "public",
+    "browser": false,
+    "args": [
+      {
+        "name": "since",
+        "type": "string",
+        "default": "daily",
+        "required": false,
+        "help": "Time range: daily / weekly / monthly"
+      },
+      {
+        "name": "language",
+        "type": "string",
+        "default": "",
+        "required": false,
+        "help": "Filter by programming language slug, e.g. python, rust, \"c++\""
+      },
+      {
+        "name": "limit",
+        "type": "int",
+        "default": 25,
+        "required": false,
+        "help": "Number of developers to return (max 25)"
+      }
+    ],
+    "columns": [
+      "rank",
+      "username",
+      "name",
+      "popular_repo",
+      "popular_repo_description",
+      "url"
+    ],
+    "type": "js",
+    "modulePath": "github-trending/developers.js",
+    "sourceFile": "github-trending/developers.js"
   },
   {
     "site": "github-trending",
@@ -14264,6 +15116,111 @@
   },
   {
     "site": "grok",
+    "name": "bot-transcript",
+    "description": "Read a Grok bot's whole transcript, including archived history",
+    "access": "read",
+    "example": "opencli grok bot-transcript 0e3b9a52-6d4f-4c1e-8a27-93f5b1c0d6e4 -f json",
+    "domain": "grok.com",
+    "strategy": "cookie",
+    "browser": true,
+    "args": [
+      {
+        "name": "id",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "Bot ID (UUID) or full https://grok.com/bot/<id> URL"
+      },
+      {
+        "name": "timeout",
+        "type": "int",
+        "default": 300,
+        "required": false,
+        "help": "Max seconds for the whole read"
+      }
+    ],
+    "columns": [
+      "index",
+      "id",
+      "kind",
+      "type",
+      "role",
+      "text",
+      "created_at",
+      "request_id",
+      "entry_version",
+      "reply_to",
+      "extras"
+    ],
+    "type": "js",
+    "modulePath": "grok/bot-transcript.js",
+    "sourceFile": "grok/bot-transcript.js",
+    "navigateBefore": false,
+    "siteSession": "persistent"
+  },
+  {
+    "site": "grok",
+    "name": "bots",
+    "description": "List the account's Grok bots (grok.com/bot/<id>)",
+    "access": "read",
+    "example": "opencli grok bots -f json",
+    "domain": "grok.com",
+    "strategy": "cookie",
+    "browser": true,
+    "args": [],
+    "columns": [
+      "index",
+      "id",
+      "name",
+      "description",
+      "is_group",
+      "created_at",
+      "updated_at",
+      "last_activity_at",
+      "url"
+    ],
+    "type": "js",
+    "modulePath": "grok/bots.js",
+    "sourceFile": "grok/bots.js",
+    "navigateBefore": false,
+    "siteSession": "persistent"
+  },
+  {
+    "site": "grok",
+    "name": "conversations",
+    "description": "List every Grok chat in the account through grok.com's own API",
+    "access": "read",
+    "example": "opencli grok conversations -f json",
+    "domain": "grok.com",
+    "strategy": "cookie",
+    "browser": true,
+    "args": [
+      {
+        "name": "limit",
+        "type": "int",
+        "default": 0,
+        "required": false,
+        "help": "Max conversations, in the order grok.com lists them; 0 lists all"
+      }
+    ],
+    "columns": [
+      "index",
+      "id",
+      "title",
+      "created_at",
+      "updated_at",
+      "starred",
+      "temporary",
+      "url"
+    ],
+    "type": "js",
+    "modulePath": "grok/conversations.js",
+    "sourceFile": "grok/conversations.js",
+    "navigateBefore": false,
+    "siteSession": "persistent"
+  },
+  {
+    "site": "grok",
     "name": "delete",
     "description": "Delete a Grok conversation by ID. Grok takes effect immediately with no confirmation dialog — require --yes to actually delete.",
     "access": "write",
@@ -14693,6 +15650,52 @@
     "type": "js",
     "modulePath": "grok/status.js",
     "sourceFile": "grok/status.js",
+    "navigateBefore": false,
+    "siteSession": "persistent"
+  },
+  {
+    "site": "grok",
+    "name": "transcript",
+    "description": "Read a full Grok chat, including edit branches, reasoning steps and tool calls",
+    "access": "read",
+    "example": "opencli grok transcript 7c4197f2-10a1-4ebb-a84a-fea89f4f1d06 -f json",
+    "domain": "grok.com",
+    "strategy": "cookie",
+    "browser": true,
+    "args": [
+      {
+        "name": "id",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "Conversation ID (UUID) or full https://grok.com/c/<id> URL"
+      },
+      {
+        "name": "timeout",
+        "type": "int",
+        "default": 120,
+        "required": false,
+        "help": "Max seconds for the whole read"
+      }
+    ],
+    "columns": [
+      "index",
+      "id",
+      "parent_id",
+      "role",
+      "text",
+      "model",
+      "effort",
+      "created_at",
+      "partial",
+      "thinking_start_time",
+      "thinking_end_time",
+      "steps",
+      "attachments"
+    ],
+    "type": "js",
+    "modulePath": "grok/transcript.js",
+    "sourceFile": "grok/transcript.js",
     "navigateBefore": false,
     "siteSession": "persistent"
   },
@@ -16426,6 +17429,219 @@
     "type": "js",
     "modulePath": "homebrew/popular.js",
     "sourceFile": "homebrew/popular.js"
+  },
+  {
+    "site": "hongguo",
+    "name": "detail",
+    "description": "红果短剧详情（集数 / 演员 / 评分 / 热度 / 点赞收藏 / 简介）",
+    "access": "read",
+    "domain": "hongguoduanju.com",
+    "strategy": "public",
+    "browser": false,
+    "args": [
+      {
+        "name": "series_id",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "Series id (from feed/rank/search), or a /detail?series_id= URL"
+      }
+    ],
+    "columns": [
+      "field",
+      "value"
+    ],
+    "type": "js",
+    "modulePath": "hongguo/detail.js",
+    "sourceFile": "hongguo/detail.js"
+  },
+  {
+    "site": "hongguo",
+    "name": "feed",
+    "description": "红果短剧推荐流（首页「推荐」tab）",
+    "access": "read",
+    "domain": "hongguoduanju.com",
+    "strategy": "public",
+    "browser": false,
+    "args": [
+      {
+        "name": "limit",
+        "type": "int",
+        "default": 10,
+        "required": false,
+        "help": "Number of series (1-50)"
+      }
+    ],
+    "columns": [
+      "rank",
+      "series_id",
+      "title",
+      "episodes",
+      "tags",
+      "intro",
+      "url"
+    ],
+    "type": "js",
+    "modulePath": "hongguo/feed.js",
+    "sourceFile": "hongguo/feed.js"
+  },
+  {
+    "site": "hongguo",
+    "name": "rank",
+    "description": "红果短剧榜单（热播 / 新剧 / 热搜 / 必看 / 口碑 / 追剧 / 预约 / 真人 / 漫剧 / AI 剧）",
+    "access": "read",
+    "domain": "hongguoduanju.com",
+    "strategy": "public",
+    "browser": false,
+    "args": [
+      {
+        "name": "type",
+        "type": "str",
+        "default": "hot",
+        "required": false,
+        "help": "Board: hot, new, hot-search, must-watch, prestige, followed, subscribe, real, comic, ai",
+        "choices": [
+          "hot",
+          "new",
+          "hot-search",
+          "must-watch",
+          "prestige",
+          "followed",
+          "subscribe",
+          "real",
+          "comic",
+          "ai"
+        ]
+      },
+      {
+        "name": "limit",
+        "type": "int",
+        "default": 20,
+        "required": false,
+        "help": "Number of rows (1-100)"
+      }
+    ],
+    "columns": [
+      "rank",
+      "series_id",
+      "title",
+      "metric",
+      "score",
+      "favorites",
+      "likes",
+      "episodes",
+      "tags",
+      "upcoming",
+      "url"
+    ],
+    "type": "js",
+    "modulePath": "hongguo/rank.js",
+    "sourceFile": "hongguo/rank.js"
+  },
+  {
+    "site": "hongguo",
+    "name": "reviews",
+    "description": "红果短剧评论（剧评 + 网页可看各集的评论，网页端能拿到的全部）",
+    "access": "read",
+    "domain": "hongguoduanju.com",
+    "strategy": "public",
+    "browser": false,
+    "args": [
+      {
+        "name": "series_id",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "Series id (from feed/rank/search), or a /detail?series_id= URL"
+      },
+      {
+        "name": "scope",
+        "type": "str",
+        "default": "all",
+        "required": false,
+        "help": "all, series (rated series reviews) or episodes (per-episode comments)",
+        "choices": [
+          "all",
+          "series",
+          "episodes"
+        ]
+      },
+      {
+        "name": "limit",
+        "type": "int",
+        "default": 100,
+        "required": false,
+        "help": "Max reviews (1-200)"
+      },
+      {
+        "name": "rounds",
+        "type": "int",
+        "default": 1,
+        "required": false,
+        "help": "Fetches per episode page (1-5); comments rotate slightly, more rounds collect more"
+      },
+      {
+        "name": "all-episodes",
+        "type": "bool",
+        "default": false,
+        "required": false,
+        "help": "Also read episodes 2+ (/player/<id>/<vid>, disallowed by the site's robots.txt); default is episode 1 only"
+      }
+    ],
+    "columns": [
+      "rank",
+      "scope",
+      "episode",
+      "user",
+      "rating",
+      "likes",
+      "time",
+      "content",
+      "scope_total"
+    ],
+    "type": "js",
+    "modulePath": "hongguo/reviews.js",
+    "sourceFile": "hongguo/reviews.js"
+  },
+  {
+    "site": "hongguo",
+    "name": "search",
+    "description": "搜索红果短剧（剧名 / 演员 / 题材）",
+    "access": "read",
+    "domain": "hongguoduanju.com",
+    "strategy": "public",
+    "browser": false,
+    "args": [
+      {
+        "name": "query",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "Search keyword"
+      },
+      {
+        "name": "limit",
+        "type": "int",
+        "default": 10,
+        "required": false,
+        "help": "Number of results (1-50)"
+      }
+    ],
+    "columns": [
+      "rank",
+      "series_id",
+      "title",
+      "episodes",
+      "heat",
+      "favorites",
+      "likes",
+      "tags",
+      "intro",
+      "url"
+    ],
+    "type": "js",
+    "modulePath": "hongguo/search.js",
+    "sourceFile": "hongguo/search.js"
   },
   {
     "site": "huodongxing",
@@ -27226,7 +28442,7 @@
   {
     "site": "pinterest",
     "name": "board-pins",
-    "description": "List pins inside a Pinterest board",
+    "description": "List pins inside a Pinterest board or board section",
     "access": "read",
     "domain": "www.pinterest.com",
     "strategy": "cookie",
@@ -27244,7 +28460,28 @@
         "type": "int",
         "default": 25,
         "required": false,
-        "help": "Number of pins (max 100)"
+        "help": "Number of pins (max 1000)"
+      },
+      {
+        "name": "bookmark",
+        "type": "string",
+        "default": "",
+        "required": false,
+        "help": "Resume from the nextBookmark of a previous call"
+      },
+      {
+        "name": "section",
+        "type": "string",
+        "default": "",
+        "required": false,
+        "help": "Only list pins in this board section (id or slug)"
+      },
+      {
+        "name": "include-sections",
+        "type": "bool",
+        "default": false,
+        "required": false,
+        "help": "Also list pins filed in sections (default: board root only)"
       }
     ],
     "columns": [
@@ -27253,8 +28490,14 @@
       "description",
       "pinner",
       "board",
+      "link",
+      "domain",
+      "createdAt",
+      "mediaType",
+      "altText",
       "imageUrl",
-      "url"
+      "url",
+      "nextBookmark"
     ],
     "type": "js",
     "modulePath": "pinterest/board-pins.js",
@@ -27375,7 +28618,7 @@
   {
     "site": "pinterest",
     "name": "board-update",
-    "description": "Update the name, description, or privacy of your board",
+    "description": "Update the name, description, or privacy of your board, or archive it",
     "access": "write",
     "domain": "www.pinterest.com",
     "strategy": "cookie",
@@ -27410,12 +28653,27 @@
           "public",
           "secret"
         ]
+      },
+      {
+        "name": "archive",
+        "type": "bool",
+        "default": false,
+        "required": false,
+        "help": "Archive the board (hides it from your profile; pins are kept)"
+      },
+      {
+        "name": "unarchive",
+        "type": "bool",
+        "default": false,
+        "required": false,
+        "help": "Restore an archived board"
       }
     ],
     "columns": [
       "boardId",
       "name",
       "privacy",
+      "archived",
       "url"
     ],
     "type": "js",
@@ -27426,7 +28684,7 @@
   {
     "site": "pinterest",
     "name": "download",
-    "description": "Download a pin's original image to disk",
+    "description": "Download the media of a pin, or of every pin on a board / board section",
     "access": "read",
     "domain": "www.pinterest.com",
     "strategy": "cookie",
@@ -27435,9 +28693,9 @@
       {
         "name": "pin",
         "type": "string",
-        "required": true,
+        "required": false,
         "positional": true,
-        "help": "Pin id or pin URL, e.g. 1234567890123456"
+        "help": "Pin id or pin URL, e.g. 1234567890123456 (omit when using --board)"
       },
       {
         "name": "output",
@@ -27445,13 +28703,51 @@
         "default": "./pinterest-downloads",
         "required": false,
         "help": "Output directory"
+      },
+      {
+        "name": "board",
+        "type": "string",
+        "default": "",
+        "required": false,
+        "help": "Download every pin on this board instead: <username>/<slug>, board URL, or board id"
+      },
+      {
+        "name": "section",
+        "type": "string",
+        "default": "",
+        "required": false,
+        "help": "With --board: only this board section (id or slug)"
+      },
+      {
+        "name": "limit",
+        "type": "int",
+        "default": 25,
+        "required": false,
+        "help": "With --board: number of pins (max 1000)"
+      },
+      {
+        "name": "bookmark",
+        "type": "string",
+        "default": "",
+        "required": false,
+        "help": "With --board: resume from the nextBookmark of a previous call"
+      },
+      {
+        "name": "timeout",
+        "type": "int",
+        "default": 600,
+        "required": false,
+        "help": "Max seconds for the whole download (default 600)"
       }
     ],
     "columns": [
       "pinId",
+      "index",
+      "type",
       "status",
       "size",
-      "path"
+      "path",
+      "nextBookmark"
     ],
     "type": "js",
     "modulePath": "pinterest/download.js",
@@ -27481,10 +28777,20 @@
       "description",
       "pinner",
       "board",
+      "boardId",
+      "boardUrl",
+      "section",
+      "sectionId",
       "saveCount",
       "commentCount",
       "link",
+      "domain",
+      "createdAt",
+      "mediaType",
+      "altText",
+      "isRepin",
       "imageUrl",
+      "videoUrl",
       "url"
     ],
     "type": "js",
@@ -27495,7 +28801,7 @@
   {
     "site": "pinterest",
     "name": "pin-create",
-    "description": "Create a pin from a remote image URL onto a board",
+    "description": "Create a pin from an image URL or a local image file onto a board",
     "access": "write",
     "domain": "www.pinterest.com",
     "strategy": "cookie",
@@ -27506,7 +28812,7 @@
         "type": "string",
         "required": true,
         "positional": true,
-        "help": "Direct image URL Pinterest can fetch (not a page URL), e.g. https://example.com/image.jpg"
+        "help": "Direct image URL Pinterest can fetch (not a page URL), or a local image file path, e.g. https://example.com/image.jpg"
       },
       {
         "name": "board",
@@ -27541,6 +28847,13 @@
         "default": "",
         "required": false,
         "help": "Destination link for the pin"
+      },
+      {
+        "name": "alt-text",
+        "type": "string",
+        "default": "",
+        "required": false,
+        "help": "Alt text describing the image"
       }
     ],
     "columns": [
@@ -27591,8 +28904,43 @@
   },
   {
     "site": "pinterest",
+    "name": "pin-delete-batch",
+    "description": "Delete multiple of your own pins from a comma-separated pin list",
+    "access": "write",
+    "domain": "www.pinterest.com",
+    "strategy": "cookie",
+    "browser": true,
+    "args": [
+      {
+        "name": "pins",
+        "type": "string",
+        "required": true,
+        "positional": true,
+        "help": "Comma-separated pin ids or pin URLs, e.g. 1234567890123456,2345678901234567"
+      },
+      {
+        "name": "confirm",
+        "type": "bool",
+        "default": false,
+        "required": false,
+        "help": "Actually delete — without it nothing is touched"
+      }
+    ],
+    "columns": [
+      "pinId",
+      "deleted",
+      "status",
+      "message"
+    ],
+    "type": "js",
+    "modulePath": "pinterest/pin-delete-batch.js",
+    "sourceFile": "pinterest/pin-delete-batch.js",
+    "navigateBefore": "https://www.pinterest.com"
+  },
+  {
+    "site": "pinterest",
     "name": "pin-update",
-    "description": "Update a pin's title, description, link, or board",
+    "description": "Update a pin's title, description, link, alt text, or board",
     "access": "write",
     "domain": "www.pinterest.com",
     "strategy": "cookie",
@@ -27608,9 +28956,8 @@
       {
         "name": "title",
         "type": "string",
-        "default": "",
         "required": false,
-        "help": "New pin title"
+        "help": "New pin title (pass \"\" to clear)"
       },
       {
         "name": "description",
@@ -27625,18 +28972,23 @@
         "help": "New destination link (pass \"\" to clear)"
       },
       {
+        "name": "alt-text",
+        "type": "string",
+        "required": false,
+        "help": "New alt text (pass \"\" to clear)"
+      },
+      {
         "name": "board",
         "type": "string",
         "default": "",
         "required": false,
-        "help": "Move the pin to this board: <username>/<slug>, board URL, or board id"
+        "help": "Move the pin to this board: <username>/<slug>, board URL, or board id (lands on the board root unless --section is given)"
       },
       {
         "name": "section",
         "type": "string",
-        "default": "",
         "required": false,
-        "help": "Move the pin to this board section id or slug (requires --board)"
+        "help": "With --board: board section id or slug to move the pin into (\"\" = board root)"
       }
     ],
     "columns": [
@@ -27648,6 +29000,73 @@
     "type": "js",
     "modulePath": "pinterest/pin-update.js",
     "sourceFile": "pinterest/pin-update.js",
+    "navigateBefore": "https://www.pinterest.com"
+  },
+  {
+    "site": "pinterest",
+    "name": "pin-update-batch",
+    "description": "Update or move multiple pins from a comma-separated pin list",
+    "access": "write",
+    "domain": "www.pinterest.com",
+    "strategy": "cookie",
+    "browser": true,
+    "args": [
+      {
+        "name": "pins",
+        "type": "string",
+        "required": true,
+        "positional": true,
+        "help": "Comma-separated pin ids or pin URLs, e.g. 1234567890123456,2345678901234567"
+      },
+      {
+        "name": "title",
+        "type": "string",
+        "required": false,
+        "help": "New pin title (pass \"\" to clear)"
+      },
+      {
+        "name": "description",
+        "type": "string",
+        "required": false,
+        "help": "New pin description (pass \"\" to clear)"
+      },
+      {
+        "name": "link",
+        "type": "string",
+        "required": false,
+        "help": "New destination link (pass \"\" to clear)"
+      },
+      {
+        "name": "alt-text",
+        "type": "string",
+        "required": false,
+        "help": "New alt text (pass \"\" to clear)"
+      },
+      {
+        "name": "board",
+        "type": "string",
+        "default": "",
+        "required": false,
+        "help": "Move the pins to this board: <username>/<slug>, board URL, or board id (lands on the board root unless --section is given)"
+      },
+      {
+        "name": "section",
+        "type": "string",
+        "required": false,
+        "help": "With --board: board section id or slug to move the pins into (\"\" = board root)"
+      }
+    ],
+    "columns": [
+      "pinId",
+      "title",
+      "board",
+      "url",
+      "status",
+      "message"
+    ],
+    "type": "js",
+    "modulePath": "pinterest/pin-update-batch.js",
+    "sourceFile": "pinterest/pin-update-batch.js",
     "navigateBefore": "https://www.pinterest.com"
   },
   {
@@ -27693,6 +29112,49 @@
   },
   {
     "site": "pinterest",
+    "name": "save-batch",
+    "description": "Save multiple pins to your profile or a board from a comma-separated pin list",
+    "access": "write",
+    "domain": "www.pinterest.com",
+    "strategy": "cookie",
+    "browser": true,
+    "args": [
+      {
+        "name": "pins",
+        "type": "string",
+        "required": true,
+        "positional": true,
+        "help": "Comma-separated pin ids or pin URLs to repin, e.g. 1234567890123456,2345678901234567"
+      },
+      {
+        "name": "board",
+        "type": "string",
+        "required": false,
+        "help": "Target board: <username>/<slug>, board URL, or board id (omit to save to your profile)"
+      },
+      {
+        "name": "section",
+        "type": "string",
+        "default": "",
+        "required": false,
+        "help": "Optional board section id or slug (requires --board)"
+      }
+    ],
+    "columns": [
+      "sourcePinId",
+      "pinId",
+      "board",
+      "url",
+      "status",
+      "message"
+    ],
+    "type": "js",
+    "modulePath": "pinterest/save-batch.js",
+    "sourceFile": "pinterest/save-batch.js",
+    "navigateBefore": "https://www.pinterest.com"
+  },
+  {
+    "site": "pinterest",
     "name": "search-boards",
     "description": "Search for boards on Pinterest",
     "access": "read",
@@ -27712,7 +29174,7 @@
         "type": "int",
         "default": 25,
         "required": false,
-        "help": "Number of boards (max 100)"
+        "help": "Number of boards (max 500)"
       }
     ],
     "columns": [
@@ -27749,7 +29211,19 @@
         "type": "int",
         "default": 25,
         "required": false,
-        "help": "Number of pins (max 100)"
+        "help": "Number of pins (max 300)"
+      },
+      {
+        "name": "scope",
+        "type": "string",
+        "default": "pins",
+        "required": false,
+        "help": "pins (everything), my_pins (your own pins, needs login), or videos",
+        "choices": [
+          "pins",
+          "my_pins",
+          "videos"
+        ]
       }
     ],
     "columns": [
@@ -27758,6 +29232,11 @@
       "description",
       "pinner",
       "board",
+      "link",
+      "domain",
+      "createdAt",
+      "mediaType",
+      "altText",
       "imageUrl",
       "url"
     ],
@@ -27787,7 +29266,7 @@
         "type": "int",
         "default": 25,
         "required": false,
-        "help": "Number of users (max 100)"
+        "help": "Number of users (max 500)"
       }
     ],
     "columns": [
@@ -27857,7 +29336,14 @@
         "type": "int",
         "default": 25,
         "required": false,
-        "help": "Number of boards (max 250)"
+        "help": "Number of boards (max 500)"
+      },
+      {
+        "name": "bookmark",
+        "type": "string",
+        "default": "",
+        "required": false,
+        "help": "Resume from the nextBookmark of a previous call"
       },
       {
         "name": "sort",
@@ -27870,15 +29356,33 @@
           "alphabetical",
           "custom"
         ]
+      },
+      {
+        "name": "privacy",
+        "type": "string",
+        "default": "all",
+        "required": false,
+        "help": "Only boards with this privacy (secret needs you to be the owner)",
+        "choices": [
+          "all",
+          "public",
+          "secret"
+        ]
       }
     ],
     "columns": [
       "boardId",
       "name",
+      "description",
       "pinCount",
       "sectionCount",
       "privacy",
-      "url"
+      "followerCount",
+      "collaboratorCount",
+      "createdAt",
+      "coverImageUrl",
+      "url",
+      "nextBookmark"
     ],
     "type": "js",
     "modulePath": "pinterest/user-boards.js",
@@ -27906,7 +29410,14 @@
         "type": "int",
         "default": 25,
         "required": false,
-        "help": "Number of pins (max 100)"
+        "help": "Number of pins (max 1000)"
+      },
+      {
+        "name": "bookmark",
+        "type": "string",
+        "default": "",
+        "required": false,
+        "help": "Resume from the nextBookmark of a previous call"
       }
     ],
     "columns": [
@@ -27915,8 +29426,14 @@
       "description",
       "pinner",
       "board",
+      "link",
+      "domain",
+      "createdAt",
+      "mediaType",
+      "altText",
       "imageUrl",
-      "url"
+      "url",
+      "nextBookmark"
     ],
     "type": "js",
     "modulePath": "pinterest/user-pins.js",
@@ -34435,13 +35952,14 @@
         "type": "int",
         "default": 10,
         "required": false,
-        "help": "Number of games"
+        "help": "Number of games (max 100)"
       }
     ],
     "columns": [
       "rank",
       "name",
       "price",
+      "currency",
       "discount",
       "url"
     ],
@@ -34622,7 +36140,7 @@
   {
     "site": "suno",
     "name": "generate",
-    "description": "Generate music with Suno (V5.5 chirp-fenix by default) and download clips locally",
+    "description": "Generate music with Suno v6, v6-wild, or v6-mini and download clips locally",
     "access": "write",
     "domain": "suno.com",
     "strategy": "cookie",
@@ -34670,7 +36188,7 @@
         "name": "model",
         "type": "str",
         "required": false,
-        "help": "Model id: chirp-fenix, chirp-bluejay, chirp-v4, chirp-v3-5. Default: chirp-fenix"
+        "help": "Model: v6, v6-wild, v6-mini. Default: account default (usually v6). Retired chirp-* names still work and map to v6"
       },
       {
         "name": "weirdness",
@@ -34709,6 +36227,13 @@
         "default": false,
         "required": false,
         "help": "Skip download; only print clip ids and Suno URLs"
+      },
+      {
+        "name": "via-ui",
+        "type": "boolean",
+        "default": false,
+        "required": false,
+        "help": "Use Suno Create even when webpage verification is not required"
       },
       {
         "name": "confirm-paid",
@@ -35140,6 +36665,326 @@
     "modulePath": "tdx/hot-rank.js",
     "sourceFile": "tdx/hot-rank.js",
     "navigateBefore": true
+  },
+  {
+    "site": "tencent-map",
+    "name": "address",
+    "description": "腾讯地图正向地理编码：完整地址 → 坐标（可用 --verify 反查该坐标的真实地址）",
+    "access": "read",
+    "domain": "h5gw.map.qq.com",
+    "strategy": "public",
+    "browser": false,
+    "args": [
+      {
+        "name": "address",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "地址文本，需含城市，如「深圳市南山区海天二路33号」"
+      },
+      {
+        "name": "region",
+        "type": "str",
+        "default": "",
+        "required": false,
+        "help": "城市名；当地址里没写城市时作为前缀补充（网关没有独立的 region 参数）"
+      },
+      {
+        "name": "verify",
+        "type": "boolean",
+        "default": false,
+        "required": false,
+        "help": "对解析出的坐标再做一次反查，把该点真实的地址填进 verify_address"
+      }
+    ],
+    "columns": [
+      "query",
+      "title",
+      "address",
+      "lat",
+      "lng",
+      "province",
+      "city",
+      "district",
+      "street",
+      "street_number",
+      "adcode",
+      "similarity",
+      "reliability",
+      "level",
+      "deviation",
+      "verify_address"
+    ],
+    "type": "js",
+    "modulePath": "tencent-map/address.js",
+    "sourceFile": "tencent-map/address.js"
+  },
+  {
+    "site": "tencent-map",
+    "name": "convert",
+    "description": "坐标转换：WGS-84(GPS) / GCJ-02(腾讯·高德) / BD-09(百度) 互转，纯本地计算",
+    "access": "read",
+    "domain": "lbs.qq.com",
+    "strategy": "public",
+    "browser": false,
+    "args": [
+      {
+        "name": "coords",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "一个或多个 \"lat,lng\"，用 ; 分隔；纬度在前"
+      },
+      {
+        "name": "from",
+        "type": "str",
+        "default": "wgs84",
+        "required": false,
+        "help": "源坐标系：wgs84(GPS) / gcj02(腾讯·高德) / bd09(百度)"
+      },
+      {
+        "name": "to",
+        "type": "str",
+        "default": "gcj02",
+        "required": false,
+        "help": "目标坐标系：wgs84 / gcj02 / bd09"
+      }
+    ],
+    "columns": [
+      "input",
+      "from",
+      "to",
+      "lat",
+      "lng",
+      "shift_meters",
+      "inside_china"
+    ],
+    "type": "js",
+    "modulePath": "tencent-map/convert.js",
+    "sourceFile": "tencent-map/convert.js"
+  },
+  {
+    "site": "tencent-map",
+    "name": "locate",
+    "description": "腾讯地图逆地址解析：坐标 → 具体地址 / 行政区划 / 最近 POI",
+    "access": "read",
+    "domain": "h5gw.map.qq.com",
+    "strategy": "public",
+    "browser": false,
+    "args": [
+      {
+        "name": "location",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "坐标，纬度在前：\"lat,lng\"，如 22.522807,113.935338"
+      }
+    ],
+    "columns": [
+      "lat",
+      "lng",
+      "address",
+      "standard_address",
+      "recommend_address",
+      "nation",
+      "province",
+      "city",
+      "district",
+      "street",
+      "street_number",
+      "adcode",
+      "phone_area_code",
+      "nearest_poi",
+      "poi_count"
+    ],
+    "type": "js",
+    "modulePath": "tencent-map/locate.js",
+    "sourceFile": "tencent-map/locate.js"
+  },
+  {
+    "site": "tencent-map",
+    "name": "search",
+    "description": "腾讯地图关键词搜索：候选地点列表（标题 / 地址 / 坐标 / POI ID），--region 限定城市",
+    "access": "read",
+    "domain": "h5gw.map.qq.com",
+    "strategy": "public",
+    "browser": false,
+    "args": [
+      {
+        "name": "keyword",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "关键词，如「腾讯滨海大厦」"
+      },
+      {
+        "name": "region",
+        "type": "str",
+        "default": "",
+        "required": false,
+        "help": "城市名限定范围（如 深圳市）；省略则在全国范围用输入提示接口检索"
+      },
+      {
+        "name": "limit",
+        "type": "int",
+        "default": 10,
+        "required": false,
+        "help": "返回条数 (max 60)"
+      }
+    ],
+    "columns": [
+      "rank",
+      "title",
+      "address",
+      "lat",
+      "lng",
+      "category",
+      "tel",
+      "poi_id",
+      "adcode",
+      "province",
+      "city",
+      "district",
+      "source"
+    ],
+    "type": "js",
+    "modulePath": "tencent-map/search.js",
+    "sourceFile": "tencent-map/search.js"
+  },
+  {
+    "site": "threads",
+    "name": "post",
+    "description": "Read a Threads post and its replies",
+    "access": "read",
+    "domain": "www.threads.com",
+    "strategy": "cookie",
+    "browser": true,
+    "args": [
+      {
+        "name": "target",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "Post URL or shortcode"
+      },
+      {
+        "name": "limit",
+        "type": "int",
+        "default": 30,
+        "required": false,
+        "help": "Maximum number of replies (max 100)"
+      }
+    ],
+    "columns": [
+      "type",
+      "author",
+      "text",
+      "likes",
+      "replies",
+      "published_at",
+      "url"
+    ],
+    "type": "js",
+    "modulePath": "threads/post.js",
+    "sourceFile": "threads/post.js",
+    "navigateBefore": false
+  },
+  {
+    "site": "threads",
+    "name": "search",
+    "description": "Search Threads posts",
+    "access": "read",
+    "domain": "www.threads.com",
+    "strategy": "cookie",
+    "browser": true,
+    "args": [
+      {
+        "name": "query",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "Search keyword"
+      },
+      {
+        "name": "limit",
+        "type": "int",
+        "default": 20,
+        "required": false,
+        "help": "Number of results (max 100)"
+      },
+      {
+        "name": "sort",
+        "type": "string",
+        "default": "top",
+        "required": false,
+        "help": "Top or most recent posts",
+        "choices": [
+          "top",
+          "recent"
+        ]
+      }
+    ],
+    "columns": [
+      "rank",
+      "author",
+      "text",
+      "likes",
+      "replies",
+      "reposts",
+      "published_at",
+      "url"
+    ],
+    "type": "js",
+    "modulePath": "threads/search.js",
+    "sourceFile": "threads/search.js",
+    "navigateBefore": false
+  },
+  {
+    "site": "threads",
+    "name": "user",
+    "description": "List a Threads user's recent public posts",
+    "access": "read",
+    "domain": "www.threads.com",
+    "strategy": "cookie",
+    "browser": true,
+    "args": [
+      {
+        "name": "username",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "Username, with or without @, or a profile URL"
+      },
+      {
+        "name": "limit",
+        "type": "int",
+        "default": 20,
+        "required": false,
+        "help": "Number of posts (max 100)"
+      },
+      {
+        "name": "replies",
+        "type": "boolean",
+        "default": false,
+        "required": false,
+        "help": "Include the user's replies"
+      }
+    ],
+    "columns": [
+      "rank",
+      "author",
+      "text",
+      "likes",
+      "replies",
+      "reposts",
+      "is_reply",
+      "published_at",
+      "url"
+    ],
+    "type": "js",
+    "modulePath": "threads/user.js",
+    "sourceFile": "threads/user.js",
+    "navigateBefore": false
   },
   {
     "site": "ths",
@@ -37211,6 +39056,13 @@
         "default": 50,
         "required": false,
         "help": "Maximum number of follower rows to return (default 50). Must be a positive integer."
+      },
+      {
+        "name": "verified",
+        "type": "boolean",
+        "default": false,
+        "required": false,
+        "help": "Read the Verified Followers tab instead: only followers with X Premium or legacy verification."
       }
     ],
     "columns": [
@@ -37980,7 +39832,9 @@
       "tweets",
       "likes",
       "verified",
-      "created_at"
+      "created_at",
+      "avatar",
+      "user_id"
     ],
     "type": "js",
     "modulePath": "twitter/profile.js",
@@ -38172,7 +40026,7 @@
   {
     "site": "twitter",
     "name": "search",
-    "description": "Search Twitter/X for tweets, with optional --from / --has / --exclude / --product filters mapped to X's search operators",
+    "description": "Search Twitter/X for tweets (or accounts with --type people), with optional --from / --has / --exclude / --product filters mapped to X's search operators",
     "access": "read",
     "domain": "x.com",
     "strategy": "cookie",
@@ -38190,17 +40044,28 @@
         "type": "string",
         "default": "top",
         "required": false,
-        "help": "Legacy alias for --product. Kept for backwards compatibility; if --product is set it wins.",
+        "help": "Legacy alias for --product. Kept for backwards compatibility; if --product is set it wins. Tweet search only (rejected with --type people).",
         "choices": [
           "top",
           "live"
         ]
       },
       {
+        "name": "type",
+        "type": "string",
+        "default": "tweets",
+        "required": false,
+        "help": "tweets (default) returns tweet rows; people reads the People tab and returns account rows {user_id, screen_name, name, bio, followers, verified, url, avatar}.",
+        "choices": [
+          "tweets",
+          "people"
+        ]
+      },
+      {
         "name": "product",
         "type": "string",
         "required": false,
-        "help": "Which X search tab to read: top (default), live (Latest), photos, videos. Maps to the f= URL param.",
+        "help": "Which X search tab to read: top (default), live (Latest), photos, videos. Maps to the f= URL param. Tweet search only (rejected with --type people).",
         "choices": [
           "top",
           "live",
@@ -38212,13 +40077,13 @@
         "name": "from",
         "type": "string",
         "required": false,
-        "help": "Restrict to tweets authored by <user>. Leading @ is stripped. Equivalent to appending `from:<user>` to the query."
+        "help": "Restrict to tweets authored by <user>. Leading @ is stripped. Equivalent to appending `from:<user>` to the query. Tweet search only (rejected with --type people)."
       },
       {
         "name": "has",
         "type": "string",
         "required": false,
-        "help": "Restrict to tweets that have media|images|videos|links|replies. Maps to X's `filter:<has>` operator.",
+        "help": "Restrict to tweets that have media|images|videos|links|replies. Maps to X's `filter:<has>` operator. Tweet search only (rejected with --type people).",
         "choices": [
           "media",
           "images",
@@ -38231,7 +40096,7 @@
         "name": "exclude",
         "type": "string",
         "required": false,
-        "help": "Exclude tweets matching <type>: replies|retweets|media|links. Maps to X's `-filter:<x>` operator (retweets → -filter:nativeretweets).",
+        "help": "Exclude tweets matching <type>: replies|retweets|media|links. Maps to X's `-filter:<x>` operator (retweets → -filter:nativeretweets). Tweet search only (rejected with --type people).",
         "choices": [
           "replies",
           "retweets",
@@ -38244,7 +40109,7 @@
         "type": "int",
         "default": 15,
         "required": false,
-        "help": "Maximum number of tweets to return (default 15). Result count after server-side filtering."
+        "help": "Maximum number of results to return (default 15). Result count after server-side filtering."
       },
       {
         "name": "coverage",
@@ -38258,7 +40123,7 @@
         "type": "int",
         "default": 0,
         "required": false,
-        "help": "When set to N>0, re-rank the results by weighted engagement (likes×1 + retweets×3 + replies×2 + bookmarks×5 + log10(views+1)×0.5) and return the top N. Default 0 keeps X's native ordering."
+        "help": "When set to N>0, re-rank tweet results by weighted engagement (likes×1 + retweets×3 + replies×2 + bookmarks×5 + log10(views+1)×0.5) and return the top N. Default 0 keeps X's native ordering. Tweet search only (rejected with --type people)."
       }
     ],
     "columns": [
@@ -38279,6 +40144,12 @@
       "media_durations",
       "card",
       "quoted_tweet",
+      "user_id",
+      "screen_name",
+      "name",
+      "followers",
+      "verified",
+      "avatar",
       "author_verified"
     ],
     "type": "js",
@@ -38498,6 +40369,13 @@
         "default": 0,
         "required": false,
         "help": "When set to N>0, re-rank the tweets by weighted engagement (likes×1 + retweets×3 + replies×2 + bookmarks×5 + log10(views+1)×0.5) and return the top N. Default 0 keeps the chronological ordering."
+      },
+      {
+        "name": "expand-urls",
+        "type": "bool",
+        "default": false,
+        "required": false,
+        "help": "Replace t.co short links in text (including quoted and retweeted text) with their expanded URLs."
       }
     ],
     "columns": [
@@ -38516,7 +40394,8 @@
       "media_urls",
       "media_posters",
       "media_durations",
-      "quoted_tweet"
+      "quoted_tweet",
+      "retweeted_tweet"
     ],
     "type": "js",
     "modulePath": "twitter/tweets.js",
@@ -38783,6 +40662,78 @@
     "modulePath": "uiverse/preview.js",
     "sourceFile": "uiverse/preview.js",
     "navigateBefore": "https://uiverse.io"
+  },
+  {
+    "site": "unicloud",
+    "name": "renew",
+    "description": "预览或确认 uniCloud 免费空间续期，按到期窗口安全跳过",
+    "access": "write",
+    "domain": "unicloud.dcloud.net.cn",
+    "strategy": "ui",
+    "browser": true,
+    "args": [
+      {
+        "name": "space",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "完整 SpaceID；使用 spaces 命令查询"
+      },
+      {
+        "name": "within-days",
+        "type": "int",
+        "default": 7,
+        "required": false,
+        "help": "仅在到期前多少天内续期，0到30，默认7"
+      },
+      {
+        "name": "confirm",
+        "type": "bool",
+        "default": false,
+        "required": false,
+        "help": "确认执行0元续期；不传时只预览"
+      }
+    ],
+    "columns": [
+      "space_id",
+      "name",
+      "provider",
+      "status",
+      "previous_expires_at",
+      "expires_at",
+      "amount",
+      "months",
+      "notices"
+    ],
+    "type": "js",
+    "modulePath": "unicloud/renew.js",
+    "sourceFile": "unicloud/renew.js",
+    "navigateBefore": false,
+    "siteSession": "persistent"
+  },
+  {
+    "site": "unicloud",
+    "name": "spaces",
+    "description": "列出 uniCloud 服务空间、免费续期条件和到期时间",
+    "access": "read",
+    "domain": "unicloud.dcloud.net.cn",
+    "strategy": "ui",
+    "browser": true,
+    "args": [],
+    "columns": [
+      "space_id",
+      "name",
+      "provider",
+      "plan",
+      "expires_at",
+      "days_remaining",
+      "status",
+      "renewable"
+    ],
+    "type": "js",
+    "modulePath": "unicloud/spaces.js",
+    "sourceFile": "unicloud/spaces.js",
+    "navigateBefore": false
   },
   {
     "site": "upwork",
@@ -42212,6 +44163,12 @@
       "likes",
       "collects",
       "comments",
+      "shares",
+      "impressions",
+      "followers_gained",
+      "avg_watch_sec",
+      "cover_ctr",
+      "cover_url",
       "url"
     ],
     "type": "js",
@@ -42287,7 +44244,7 @@
   {
     "site": "xiaohongshu",
     "name": "creator-stats",
-    "description": "小红书创作者数据总览 (观看/点赞/收藏/评论/分享/涨粉，含每日趋势)",
+    "description": "小红书创作者数据总览 (观看/曝光/完播/互动/涨粉，含每日趋势)",
     "access": "read",
     "domain": "creator.xiaohongshu.com",
     "strategy": "cookie",
@@ -42562,7 +44519,7 @@
   {
     "site": "xiaohongshu",
     "name": "follow",
-    "description": "关注小红书用户 (profile UI automation)",
+    "description": "关注小红书用户（走页面 store 的 toFollow 接口，已关注时返回 already_following=true 而不报错）",
     "access": "write",
     "domain": "www.xiaohongshu.com",
     "strategy": "cookie",
@@ -42577,8 +44534,11 @@
       }
     ],
     "columns": [
-      "status",
+      "ok",
       "user_id",
+      "already_following",
+      "status",
+      "verified",
       "url"
     ],
     "type": "js",
@@ -42622,6 +44582,85 @@
     "modulePath": "xiaohongshu/liked.js",
     "sourceFile": "xiaohongshu/liked.js",
     "navigateBefore": false
+  },
+  {
+    "site": "xiaohongshu",
+    "name": "live-comment-send",
+    "description": "在小红书直播间发送一条评论（发送后以输入框清空 + 评论流出现为后置证据）",
+    "access": "write",
+    "domain": "www.xiaohongshu.com",
+    "strategy": "ui",
+    "browser": true,
+    "args": [
+      {
+        "name": "room-url",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "Live room URL (https://www.xiaohongshu.com/livestream/<room_id>) or bare numeric room id"
+      },
+      {
+        "name": "text",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "Comment text (max 200 chars)"
+      }
+    ],
+    "columns": [
+      "status",
+      "room_id",
+      "msg",
+      "comment_id"
+    ],
+    "type": "js",
+    "modulePath": "xiaohongshu/live-comment-send.js",
+    "sourceFile": "xiaohongshu/live-comment-send.js",
+    "navigateBefore": false,
+    "siteSession": "persistent"
+  },
+  {
+    "site": "xiaohongshu",
+    "name": "live-comments",
+    "description": "采集小红书直播间评论流（页内 MutationObserver 持续捕获，跨调用不丢）",
+    "access": "read",
+    "domain": "www.xiaohongshu.com",
+    "strategy": "cookie",
+    "browser": true,
+    "args": [
+      {
+        "name": "room-url",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "Live room URL (https://www.xiaohongshu.com/livestream/<room_id>) or bare numeric room id"
+      },
+      {
+        "name": "duration",
+        "type": "int",
+        "default": 15,
+        "required": false,
+        "help": "Seconds to collect before draining (0-60; 0 = drain what accumulated since the last call)"
+      },
+      {
+        "name": "limit",
+        "type": "int",
+        "default": 200,
+        "required": false,
+        "help": "Maximum comments to return"
+      }
+    ],
+    "columns": [
+      "seq",
+      "kind",
+      "nickname",
+      "msg"
+    ],
+    "type": "js",
+    "modulePath": "xiaohongshu/live-comments.js",
+    "sourceFile": "xiaohongshu/live-comments.js",
+    "navigateBefore": false,
+    "siteSession": "persistent"
   },
   {
     "site": "xiaohongshu",
@@ -42686,7 +44725,7 @@
     "description": "小红书通知 (mentions/likes/connections)",
     "access": "read",
     "domain": "www.xiaohongshu.com",
-    "strategy": "intercept",
+    "strategy": "cookie",
     "browser": true,
     "args": [
       {
@@ -42694,7 +44733,12 @@
         "type": "str",
         "default": "mentions",
         "required": false,
-        "help": "Notification type: mentions, likes, or connections"
+        "help": "Notification type: mentions, likes, or connections",
+        "choices": [
+          "mentions",
+          "likes",
+          "connections"
+        ]
       },
       {
         "name": "limit",
@@ -42715,7 +44759,7 @@
     "type": "js",
     "modulePath": "xiaohongshu/notifications.js",
     "sourceFile": "xiaohongshu/notifications.js",
-    "navigateBefore": true
+    "navigateBefore": false
   },
   {
     "site": "xiaohongshu",
@@ -42782,6 +44826,69 @@
   },
   {
     "site": "xiaohongshu",
+    "name": "publish-video",
+    "description": "小红书发布视频笔记 (creator center UI automation)",
+    "access": "write",
+    "domain": "creator.xiaohongshu.com",
+    "strategy": "cookie",
+    "browser": true,
+    "args": [
+      {
+        "name": "content",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "笔记正文"
+      },
+      {
+        "name": "title",
+        "type": "str",
+        "required": true,
+        "help": "笔记标题 (最多20字)"
+      },
+      {
+        "name": "video",
+        "type": "str",
+        "required": true,
+        "help": "视频文件路径 (.mp4/.mov，视频内容以文件实际类型校验)"
+      },
+      {
+        "name": "topics",
+        "type": "str",
+        "required": false,
+        "help": "话题标签，逗号分隔，不含 # 号；无法精确匹配时整体失败"
+      },
+      {
+        "name": "cover",
+        "type": "str",
+        "required": false,
+        "help": "自定义封面图片路径 (.png/.jpg)，上传失败即中止发布"
+      },
+      {
+        "name": "declaration",
+        "type": "str",
+        "required": false,
+        "help": "内容类型声明：ai = 笔记含AI合成内容"
+      },
+      {
+        "name": "draft",
+        "type": "bool",
+        "default": false,
+        "required": false,
+        "help": "保存为草稿，不直接发布"
+      }
+    ],
+    "columns": [
+      "status",
+      "detail"
+    ],
+    "type": "js",
+    "modulePath": "xiaohongshu/publish-video.js",
+    "sourceFile": "xiaohongshu/publish-video.js",
+    "navigateBefore": false
+  },
+  {
+    "site": "xiaohongshu",
     "name": "saved",
     "description": "小红书收藏笔记列表",
     "access": "read",
@@ -42820,7 +44927,7 @@
   {
     "site": "xiaohongshu",
     "name": "search",
-    "description": "搜索小红书笔记",
+    "description": "搜索小红书笔记（--type user 时搜索用户）",
     "access": "read",
     "domain": "www.xiaohongshu.com",
     "strategy": "cookie",
@@ -42832,6 +44939,17 @@
         "required": true,
         "positional": true,
         "help": "Search keyword"
+      },
+      {
+        "name": "type",
+        "type": "string",
+        "default": "notes",
+        "required": false,
+        "help": "notes (default) searches notes; user searches accounts and returns user_id/nickname/red_id/avatar/desc/fans/notes_count/url rows",
+        "choices": [
+          "notes",
+          "user"
+        ]
       },
       {
         "name": "limit",
@@ -42914,11 +45032,53 @@
       "comments",
       "published_at",
       "url",
-      "author_url"
+      "author_url",
+      "user_id",
+      "nickname",
+      "red_id",
+      "avatar",
+      "desc",
+      "fans",
+      "notes_count",
+      "followed"
     ],
     "type": "js",
     "modulePath": "xiaohongshu/search.js",
     "sourceFile": "xiaohongshu/search.js",
+    "navigateBefore": false
+  },
+  {
+    "site": "xiaohongshu",
+    "name": "suggest",
+    "description": "搜索联想：结果页的细分标签与“大家都在搜”",
+    "access": "read",
+    "domain": "www.xiaohongshu.com",
+    "strategy": "cookie",
+    "browser": true,
+    "args": [
+      {
+        "name": "query",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "Search keyword"
+      },
+      {
+        "name": "limit",
+        "type": "int",
+        "default": 20,
+        "required": false,
+        "help": "Number of suggestions"
+      }
+    ],
+    "columns": [
+      "rank",
+      "suggestion",
+      "type"
+    ],
+    "type": "js",
+    "modulePath": "xiaohongshu/suggest.js",
+    "sourceFile": "xiaohongshu/suggest.js",
     "navigateBefore": false
   },
   {
@@ -42989,6 +45149,80 @@
     "type": "js",
     "modulePath": "xiaohongshu/user.js",
     "sourceFile": "xiaohongshu/user.js",
+    "navigateBefore": false
+  },
+  {
+    "site": "xiaohongshu",
+    "name": "user-following",
+    "description": "小红书关注列表（仅限当前登录账号；web 端不提供他人的关注列表）",
+    "access": "read",
+    "domain": "www.xiaohongshu.com",
+    "strategy": "cookie",
+    "browser": true,
+    "args": [
+      {
+        "name": "user-id",
+        "type": "string",
+        "required": false,
+        "positional": true,
+        "help": "Optional. Omit for the logged-in user; passing your own ID or profile URL is equivalent. Other users are rejected because the web app has no endpoint for their lists."
+      },
+      {
+        "name": "limit",
+        "type": "int",
+        "default": 200,
+        "required": false,
+        "help": "Maximum rows to return (1-2000)"
+      }
+    ],
+    "columns": [
+      "user_id",
+      "nickname",
+      "desc",
+      "fans",
+      "avatar",
+      "url"
+    ],
+    "type": "js",
+    "modulePath": "xiaohongshu/user-following.js",
+    "sourceFile": "xiaohongshu/user-following.js",
+    "navigateBefore": false
+  },
+  {
+    "site": "xiaohongshu",
+    "name": "user-info",
+    "description": "小红书用户信息（昵称 / 小红书号 / 简介 / 粉丝 / 关注 / 获赞与收藏 / 头像）",
+    "access": "read",
+    "domain": "www.xiaohongshu.com",
+    "strategy": "cookie",
+    "browser": true,
+    "args": [
+      {
+        "name": "user-id",
+        "type": "string",
+        "required": true,
+        "positional": true,
+        "help": "User ID (e.g. 5d8f88dc0000000001005d3a) or profile URL"
+      }
+    ],
+    "columns": [
+      "user_id",
+      "nickname",
+      "red_id",
+      "desc",
+      "fans",
+      "follows",
+      "likes_collects",
+      "notes_count",
+      "following",
+      "follow_status",
+      "ip_location",
+      "avatar",
+      "url"
+    ],
+    "type": "js",
+    "modulePath": "xiaohongshu/user-info.js",
+    "sourceFile": "xiaohongshu/user-info.js",
     "navigateBefore": false
   },
   {
@@ -44427,6 +46661,46 @@
   },
   {
     "site": "youtube",
+    "name": "channel-videos",
+    "description": "List a YouTube channel's uploads (video_id / title / duration / views / published / url)",
+    "access": "read",
+    "domain": "www.youtube.com",
+    "strategy": "cookie",
+    "browser": true,
+    "args": [
+      {
+        "name": "id",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "Channel ID (UCxxxx), @handle, or channel URL"
+      },
+      {
+        "name": "limit",
+        "type": "int",
+        "default": 10,
+        "required": false,
+        "help": "Max videos (1-200)"
+      }
+    ],
+    "columns": [
+      "rank",
+      "video_id",
+      "title",
+      "duration",
+      "views",
+      "views_count",
+      "published",
+      "url",
+      "channel_id"
+    ],
+    "type": "js",
+    "modulePath": "youtube/channel-videos.js",
+    "sourceFile": "youtube/channel-videos.js",
+    "navigateBefore": "https://www.youtube.com"
+  },
+  {
+    "site": "youtube",
     "name": "comment",
     "description": "Post a top-level comment on a YouTube video (requires --execute)",
     "access": "write",
@@ -44722,7 +46996,13 @@
       "views",
       "duration",
       "published",
-      "url"
+      "url",
+      "channel_id",
+      "handle",
+      "subscribers",
+      "subscribers_count",
+      "video_count",
+      "description"
     ],
     "type": "js",
     "modulePath": "youtube/search.js",
@@ -46075,7 +48355,7 @@
     "name": "info",
     "description": "Get book details and available download formats from a Z-Library book page",
     "access": "read",
-    "domain": "z-library.im",
+    "domain": "z-library.sk",
     "strategy": "cookie",
     "browser": true,
     "args": [
@@ -46084,7 +48364,7 @@
         "type": "str",
         "required": true,
         "positional": true,
-        "help": "Z-Library book page URL (e.g. https://z-library.im/book/...)"
+        "help": "Z-Library book page URL (e.g. https://z-library.sk/book/...)"
       }
     ],
     "columns": [
@@ -46101,9 +48381,9 @@
   {
     "site": "zlibrary",
     "name": "search",
-    "description": "Search Z-Library for books by title, author, ISBN, or keyword",
+    "description": "Search Z-Library for books by title, author, ISBN, or keyword (tries official mirrors in order)",
     "access": "read",
-    "domain": "z-library.im",
+    "domain": "z-library.sk",
     "strategy": "cookie",
     "browser": true,
     "args": [
@@ -46120,13 +48400,23 @@
         "default": 10,
         "required": false,
         "help": "Max results (1–25)"
+      },
+      {
+        "name": "mirror",
+        "type": "str",
+        "required": false,
+        "help": "Z-Library mirror host or origin to use instead of the default list"
       }
     ],
     "columns": [
       "rank",
       "title",
       "author",
-      "url"
+      "year",
+      "language",
+      "format",
+      "url",
+      "mirror"
     ],
     "type": "js",
     "modulePath": "zlibrary/search.js",
