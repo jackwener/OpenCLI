@@ -1,6 +1,6 @@
 /**
  * Dynamic registry for pipeline steps.
- * Allows core and third-party plugins to register custom YAML operations.
+ * Registers and resolves pipeline step handlers.
  */
 
 import type { IPage } from '../types.js';
@@ -40,7 +40,7 @@ export function getStep(name: string): StepHandler | undefined {
  *
  * Note: this depends on registerStep() side effects below already having run.
  * Importing this module triggers all core registrations at the bottom of the
- * file, so the returned array reflects every core + plugin step at call time.
+ * file, so the returned array reflects every registered step at call time.
  */
 export function getRegisteredStepNames(): string[] {
   return [..._stepRegistry.keys()];

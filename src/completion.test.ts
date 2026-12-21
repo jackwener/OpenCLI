@@ -16,7 +16,8 @@ describe('getCompletions', () => {
   it('includes top-level built-ins that are registered outside the site registry', () => {
     const completions = getCompletions([], 1);
 
-    expect(completions).toContain('plugin');
+    expect(completions).toContain('adapter');
+    expect(completions).not.toContain('plugin');
     expect(completions).not.toContain('external');
     expect(completions).not.toContain('install');
     expect(completions).not.toContain('register');

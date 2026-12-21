@@ -23,7 +23,7 @@ function readSettings(file: string): Record<string, unknown> {
   return value as Record<string, unknown>;
 }
 
-/** Filter only the built-in source. Local adapters and plugins can use the same site names. */
+/** Filter only the built-in source. Local user adapters can use the same site names. */
 export function loadUserConfig({ configPath = getOpenCliConfigPath(), env = process.env }: {
   configPath?: string;
   env?: NodeJS.ProcessEnv;

@@ -4,9 +4,9 @@ import { getRegisteredStepNames } from './pipeline/registry.js';
 
 /**
  * Pipeline step names — derived from the live pipeline registry on each
- * validate call so a new step registered in src/pipeline/registry.ts (or by
- * a plugin at runtime) is automatically allowlisted here (no parallel
- * hand-maintained list, no stale-snapshot drift).
+ * validate call so a new step registered in src/pipeline/registry.ts is
+ * automatically allowlisted here (no parallel hand-maintained list, no
+ * stale-snapshot drift).
  */
 function getKnownStepNames(): Set<string> {
   return new Set(getRegisteredStepNames());

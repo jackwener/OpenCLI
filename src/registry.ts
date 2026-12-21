@@ -31,7 +31,7 @@ export type CommandArgs = Record<string, any>;
 export type BrowserCommandFunc = (page: IPage, kwargs: CommandArgs, debug?: boolean) => Promise<unknown>;
 export type NonBrowserCommandFunc = (kwargs: CommandArgs, debug?: boolean) => Promise<unknown>;
 export type CommandAccess = 'read' | 'write';
-export type CommandOrigin = 'builtin' | 'user' | 'override' | 'plugin';
+export type CommandOrigin = 'builtin' | 'user' | 'override';
 export type SiteSessionMode = 'ephemeral' | 'persistent';
 
 export interface AuthStatusMetadata {
@@ -58,7 +58,7 @@ interface BaseCliCommand {
   args: Arg[];
   columns?: string[];
   pipeline?: Record<string, unknown>[];
-  /** Origin of this command: 'yaml', 'ts', or plugin name. */
+  /** Source file path of this command definition. */
   source?: string;
   /** Discovery tier for runtime catalogs and desktop UI badges. */
   origin?: CommandOrigin;
@@ -135,8 +135,8 @@ type NonBrowserCliOptions = Partial<Omit<NonBrowserCliCommand, 'args' | 'descrip
 export type CliOptions = BrowserCliOptions | NonBrowserCliOptions;
 
 // Use globalThis to ensure a single shared registry across all module instances.
-// This is critical for TS plugins loaded via npm link / peerDependency — without
-// this, the plugin's import creates a separate module instance with its own Map.
+// This is critical for user adapters loaded via symlinked host packages — without
+// this, an external module resolution could create a separate instance with its own Map.
 declare global {
   var __opencli_registry__: Map<string, CliCommand> | undefined;
   var __opencli_registration_scope__: AsyncLocalStorage<Map<string, CliCommand>> | undefined;
@@ -212,7 +212,7 @@ export function snapshotCanonicalCommands(
 export function stampDiscoveredOrigins(
   registry: ReadonlyMap<string, CliCommand>,
   beforeSnapshot: ReadonlyMap<string, CliCommand>,
-  tier: 'builtin' | 'user' | 'plugin',
+  tier: 'builtin' | 'user',
 ): void {
   for (const [key, cmd] of registry.entries()) {
     if (key !== fullName(cmd)) continue;
@@ -221,11 +221,7 @@ export function stampDiscoveredOrigins(
       continue;
     }
     if (beforeSnapshot.get(key) === cmd) continue;
-    cmd.origin = tier === 'plugin'
-      ? 'plugin'
-      : beforeSnapshot.has(key)
-        ? 'override'
-        : 'user';
+    cmd.origin = beforeSnapshot.has(key) ? 'override' : 'user';
   }
 }
 

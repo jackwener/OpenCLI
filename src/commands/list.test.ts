@@ -12,7 +12,7 @@ import {
 } from '../registry.js';
 
 describe('serializeAdapterCatalog', () => {
-  it('serializes builtin, user, override, and plugin adapters with args, example, and origin', () => {
+  it('serializes builtin, user, and override adapters with args, example, and origin', () => {
     const builtinCmd: CliCommand = {
       site: 'hackernews',
       name: 'top',
@@ -47,31 +47,20 @@ describe('serializeAdapterCatalog', () => {
       origin: 'user',
       args: [{ name: 'count', type: 'int', default: 1, help: 'Ping count' }],
     };
-    const pluginCmd: CliCommand = {
-      site: 'acme',
-      name: 'tickets',
-      description: 'Plugin adapter',
-      access: 'read',
-      browser: false,
-      strategy: Strategy.PUBLIC,
-      origin: 'plugin',
-      args: [],
-    };
 
     // Include duplicate alias reference to verify deduplication.
-    const result = serializeAdapterCatalog([overrideCmd, overrideCmd, userCmd, builtinCmd, pluginCmd]);
-    expect(result).toHaveLength(4);
+    const result = serializeAdapterCatalog([overrideCmd, overrideCmd, userCmd, builtinCmd]);
+    expect(result).toHaveLength(3);
     expect(result.map(r => `${r.site}/${r.name}:${r.origin}`)).toEqual([
-      'acme/tickets:plugin',
       'hackernews/top:builtin',
       'privateprobe/ping:user',
       'wttr/current:override',
     ]);
-    expect(result[1]).toMatchObject({
+    expect(result[0]).toMatchObject({
       example: 'opencli hackernews top --limit 10',
       origin: 'builtin',
     });
-    expect(result[3]).toMatchObject({
+    expect(result[2]).toMatchObject({
       aliases: ['now'],
       example: 'opencli wttr current Tokyo',
       origin: 'override',
@@ -145,25 +134,9 @@ describe('stampDiscoveredOrigins', () => {
     registry.set('guazi/list', userGuazi);
     stampDiscoveredOrigins(registry, builtinCanonical, 'user');
 
-    // Plugin phase
-    const beforePlugins = snapshotCanonicalCommands(registry);
-    const pluginCmd: CliCommand = {
-      site: 'acme',
-      name: 'search',
-      aliases: ['find'],
-      description: 'Plugin search',
-      access: 'read',
-      browser: false,
-      args: [],
-    };
-    registry.set('acme/search', pluginCmd);
-    registry.set('acme/find', pluginCmd);
-    stampDiscoveredOrigins(registry, beforePlugins, 'plugin');
-
     expect(builtinGuazi.origin).toBe('builtin');
     expect(overrideWttr.origin).toBe('override');
     expect(userGuazi.origin).toBe('user');
-    expect(pluginCmd.origin).toBe('plugin');
   });
 });
 

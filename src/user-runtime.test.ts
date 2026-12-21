@@ -2,7 +2,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { linkHostOpencli, resolveHostOpencliRoot } from './plugin-runtime.js';
+import { linkHostOpencli, resolveHostOpencliRoot } from './user-runtime.js';
 
 vi.mock('node:fs', async (importOriginal) => ({ ...await importOriginal<typeof fs>() }));
 
@@ -35,7 +35,7 @@ function windowsRename(before?: (from: fs.PathLike, to: fs.PathLike, call: numbe
   });
 }
 
-describe('plugin host link repair', () => {
+describe('user runtime host link repair', () => {
   it.each(['node_modules', 'node_modules/@jackwener'])('leaves linked dependency parents alone: %s', suffix => {
     const { root } = fixture();
     const parent = path.join(root, suffix);
@@ -53,6 +53,15 @@ describe('plugin host link repair', () => {
     expect(fs.readFileSync(link, 'utf8')).toBe('unrelated');
   });
 
+  it('migrates an outdated npm-installed @jackwener/opencli directory to a host symlink', () => {
+    const { root, link } = fixture();
+    fs.mkdirSync(link);
+    fs.writeFileSync(path.join(link, 'package.json'), JSON.stringify({ name: '@jackwener/opencli', version: '1.0.0' }));
+    expect(linkHostOpencli(root)).toBe(true);
+    expect(fs.lstatSync(link).isSymbolicLink()).toBe(true);
+    expect(fs.realpathSync(link)).toBe(hostRealpath());
+  });
+
   it('keeps the installed copy if publishing a replacement fails', () => {
     const { root, link } = fixture();
     fs.mkdirSync(link);
@@ -67,7 +76,7 @@ describe('plugin host link repair', () => {
     expect(fs.existsSync(manifest)).toBe(true);
   });
 
-  it('does not recreate a plugin removed before host linking', () => {
+  it('does not recreate a runtime root removed before host linking', () => {
     const { root } = fixture();
     fs.rmSync(root, { recursive: true });
     expect(linkHostOpencli(root)).toBe(false);
@@ -112,7 +121,7 @@ describe('plugin host link repair', () => {
   });
 });
 
-describe('plugin host link repair with Windows rename semantics (#2711)', () => {
+describe('user runtime host link repair with Windows rename semantics (#2711)', () => {
   it('leaves a current junction untouched', () => {
     const { root, link } = fixture();
     fs.symlinkSync(resolveHostOpencliRoot(), link, type);

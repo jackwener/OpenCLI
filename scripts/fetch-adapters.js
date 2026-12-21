@@ -267,24 +267,11 @@ export function fetchAdapters() {
     } catch { /* doesn't exist or not a directory */ }
   }
 
-  // 5. Clean up stale .plugins.lock.json.tmp-* files
-  let tmpCleaned = 0;
-  try {
-    for (const entry of readdirSync(OPENCLI_DIR)) {
-      if (entry.startsWith('.plugins.lock.json.tmp-')) {
-        try {
-          unlinkSync(join(OPENCLI_DIR, entry));
-          tmpCleaned++;
-        } catch { /* ignore */ }
-      }
-    }
-  } catch { /* ignore */ }
-
-  if (legacyCleaned > 0 || tmpCleaned > 0) {
-    log(`Cleaned up${legacyCleaned > 0 ? ` ${legacyCleaned} legacy shim files` : ''}${tmpCleaned > 0 ? `${legacyCleaned > 0 ? ',' : ''} ${tmpCleaned} stale tmp files` : ''}`);
+  if (legacyCleaned > 0) {
+    log(`Cleaned up ${legacyCleaned} legacy shim files`);
   }
 
-  // 6. Write updated manifest (with per-file hashes for smart sync)
+  // 5. Write updated manifest (with per-file hashes for smart sync)
   writeFileSync(MANIFEST_PATH, JSON.stringify({
     version: currentVersion,
     files: [...newOfficialFiles].sort(),

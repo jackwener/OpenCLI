@@ -20,7 +20,6 @@ export const BUILTIN_COMMANDS = [
   'auth',
   'browser',
   'doctor',
-  'plugin',
   'completion',
 ];
 

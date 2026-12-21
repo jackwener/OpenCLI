@@ -1,4 +1,4 @@
-/** Plugin runtime paths must resolve package imports against the running host. */
+/** User adapter runtime paths must resolve package imports against the running host. */
 
 import * as fs from 'node:fs';
 import { randomUUID } from 'node:crypto';
@@ -6,7 +6,6 @@ import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getErrorMessage } from './errors.js';
 import { log } from './logger.js';
-import { getMonoreposDir } from './config-paths.js';
 
 export function resolveHostOpencliRoot(startFile = fileURLToPath(import.meta.url)): string {
   let dir = path.dirname(startFile);
@@ -50,7 +49,7 @@ function removeLink(linkPath: string): void {
   }
 }
 
-// Local plugin roots may themselves be links. Never create or replace
+// User runtime roots may themselves be links. Never create or replace
 // anything through a linked dependency parent beneath the selected root.
 export function hostPackagePath(root: string, createParents = false): string {
   let dir = root;
@@ -67,29 +66,12 @@ export function hostPackagePath(root: string, createParents = false): string {
   return path.join(dir, 'opencli');
 }
 
-/** Shared imports resolve from the repo root even after switching OpenCLI installations. */
-export function linkPluginRuntime(pluginDir: string): boolean {
-  try {
-    if (fs.lstatSync(pluginDir).isSymbolicLink() && fs.existsSync(getMonoreposDir())) {
-      const root = fs.realpathSync(getMonoreposDir());
-      const relative = path.relative(root, fs.realpathSync(pluginDir));
-      const [repo, ...subpath] = relative.split(path.sep);
-      if (repo && repo !== '..' && !path.isAbsolute(relative) && subpath.length &&
-          !linkHostOpencli(path.join(root, repo))) return false;
-    }
-    return linkHostOpencli(pluginDir);
-  } catch (err) {
-    log.warn(`Failed to resolve plugin ${pluginDir}: ${getErrorMessage(err)}`);
-    return false;
-  }
-}
-
-export function linkHostOpencli(pluginDir: string): boolean {
+export function linkHostOpencli(baseDir: string): boolean {
   let stagedLink: string | undefined;
   try {
     const hostRoot = resolveHostOpencliRoot();
     const hostRealpath = fs.realpathSync(hostRoot);
-    const targetLink = hostPackagePath(pluginDir, true);
+    const targetLink = hostPackagePath(baseDir, true);
     const resolvesToHost = (): boolean => {
       try {
         return fs.realpathSync(targetLink) === hostRealpath;
@@ -113,14 +95,14 @@ export function linkHostOpencli(pluginDir: string): boolean {
     stagedLink = `${targetLink}.host-${randomUUID()}`;
     fs.symlinkSync(hostRoot, stagedLink, linkType);
     publishHostLink(stagedLink, targetLink, resolvesToHost, current?.isDirectory() ?? false);
-    // Success means the plugin imports this host, not that some link exists.
+    // Success means user adapters import this host, not that some link exists.
     if (!resolvesToHost()) {
       throw new Error(`${targetLink} does not resolve to the running host ${hostRealpath}`);
     }
-    log.debug(`Linked host opencli into plugin: ${targetLink} → ${hostRoot}`);
+    log.debug(`Linked host opencli into user runtime: ${targetLink} → ${hostRoot}`);
     return true;
   } catch (err) {
-    log.warn(`Failed to link host opencli at ${pluginDir}: ${getErrorMessage(err)}`);
+    log.warn(`Failed to link host opencli at ${baseDir}: ${getErrorMessage(err)}`);
     return false;
   } finally {
     if (stagedLink) {

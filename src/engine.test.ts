@@ -1,8 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { discoverClis, discoverCliRoot, discoverPlugins, ensureUserCliCompatShims, ensureUserAdapters, PLUGINS_DIR } from './discovery.js';
+import { discoverClis, discoverCliRoot, ensureUserCliCompatShims, ensureUserAdapters } from './discovery.js';
 import { executeCommand } from './execution.js';
 import { getRegistry, cli, Strategy } from './registry.js';
-import { clearAllHooks, onAfterExecute } from './hooks.js';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -575,15 +574,16 @@ describe('ensureUserAdapters', () => {
   it('creates user clis directory without triggering full copy', async () => {
     const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'opencli-ensure-'));
     const clisDir = path.join(tempDir, 'clis');
+    vi.stubEnv('OPENCLI_CONFIG_DIR', tempDir);
     try {
-      // Patch USER_CLIS_DIR is not easy, so we test the function behavior indirectly:
-      // ensureUserAdapters should not throw and should be very fast (no fetch script)
       const start = Date.now();
       await ensureUserAdapters();
       const elapsed = Date.now() - start;
       // Should complete quickly (< 1s) since it only creates a directory
       expect(elapsed).toBeLessThan(1000);
+      expect(fs.existsSync(clisDir)).toBe(true);
     } finally {
+      vi.unstubAllEnvs();
       await fs.promises.rm(tempDir, { recursive: true, force: true });
     }
   });
@@ -595,110 +595,6 @@ describe('ensureUserAdapters', () => {
       await expect(discoverClis(emptyDir)).resolves.not.toThrow();
     } finally {
       await fs.promises.rm(emptyDir, { recursive: true, force: true });
-    }
-  });
-});
-
-describe('discoverPlugins', () => {
-  const testPluginDir = path.join(PLUGINS_DIR, '__test-plugin__');
-  const yamlPath = path.join(testPluginDir, 'greeting.yaml');
-  const symlinkTargetDir = path.join(os.tmpdir(), '__test-plugin-symlink-target__');
-  const symlinkPluginDir = path.join(PLUGINS_DIR, '__test-plugin-symlink__');
-  const brokenSymlinkDir = path.join(PLUGINS_DIR, '__test-plugin-broken__');
-  const dirSymlinkType: fs.symlink.Type = process.platform === 'win32' ? 'junction' : 'dir';
-
-  afterEach(async () => {
-    try { await fs.promises.rm(testPluginDir, { recursive: true }); } catch {}
-    try { await fs.promises.rm(symlinkPluginDir, { recursive: true, force: true }); } catch {}
-    try { await fs.promises.rm(symlinkTargetDir, { recursive: true, force: true }); } catch {}
-    try { await fs.promises.rm(brokenSymlinkDir, { recursive: true, force: true }); } catch {}
-  });
-
-  it('ignores YAML files in plugin directories (YAML format removed)', async () => {
-    await fs.promises.mkdir(testPluginDir, { recursive: true });
-    await fs.promises.writeFile(yamlPath, `
-site: __test-plugin__
-name: greeting
-description: Test plugin greeting
-strategy: public
-browser: false
-`);
-    await fs.promises.writeFile(path.join(testPluginDir, 'config.yaml'), `
-name: config
-version: 1
-`);
-    await fs.promises.writeFile(path.join(testPluginDir, 'data.yml'), `
-- just
-- data
-`);
-
-    const { writes } = await captureStderr(() => discoverPlugins());
-
-    const registry = getRegistry();
-    const cmd = registry.get('__test-plugin__/greeting');
-    expect(cmd).toBeUndefined();
-    const warnings = writes.filter((line) => line.includes('YAML adapter') && line.includes('plugin __test-plugin__'));
-    expect(warnings).toHaveLength(1);
-    expect(warnings[0]).toContain('greeting.yaml');
-    expect(warnings[0]).not.toContain('config.yaml');
-    expect(warnings[0]).not.toContain('data.yml');
-  });
-
-  it('handles non-existent plugins directory gracefully', async () => {
-    // discoverPlugins should not throw if ~/.opencli/plugins/ does not exist
-    await expect(discoverPlugins()).resolves.not.toThrow();
-  });
-
-  it('ignores YAML files in symlinked plugin directories (YAML format removed)', async () => {
-    await fs.promises.mkdir(PLUGINS_DIR, { recursive: true });
-    await fs.promises.mkdir(symlinkTargetDir, { recursive: true });
-    await fs.promises.writeFile(path.join(symlinkTargetDir, 'hello.yaml'), `
-site: __test-plugin-symlink__
-name: hello
-description: Test plugin greeting via symlink
-strategy: public
-browser: false
-`);
-    await fs.promises.symlink(symlinkTargetDir, symlinkPluginDir, dirSymlinkType);
-    const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
-
-    try {
-      await discoverPlugins();
-    } finally {
-      stderr.mockRestore();
-    }
-
-    const cmd = getRegistry().get('__test-plugin-symlink__/hello');
-    expect(cmd).toBeUndefined();
-  });
-
-  it('skips broken plugin symlinks without throwing', async () => {
-    await fs.promises.mkdir(PLUGINS_DIR, { recursive: true });
-    await fs.promises.symlink(path.join(os.tmpdir(), '__missing-plugin-target__'), brokenSymlinkDir, dirSymlinkType);
-
-    await expect(discoverPlugins()).resolves.not.toThrow();
-    expect(getRegistry().get('__test-plugin-broken__/hello')).toBeUndefined();
-  });
-
-  it('repairs a managed monorepo root and skips unpublished plugin swaps', async () => {
-    const config = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-discovery-'));
-    vi.stubEnv('OPENCLI_CONFIG_DIR', config);
-    try {
-      const pluginRoot = path.join(config, 'plugins');
-      const repo = path.join(config, 'monorepos', 'workspace');
-      const sub = path.join(repo, 'packages', 'demo');
-      const tmp = path.join(pluginRoot, '.demo.tmp-1-1234-abc');
-      fs.mkdirSync(sub, { recursive: true });
-      fs.mkdirSync(tmp, { recursive: true });
-      fs.symlinkSync(sub, path.join(pluginRoot, 'demo'), process.platform === 'win32' ? 'junction' : 'dir');
-      await discoverPlugins(pluginRoot);
-      for (const dir of [repo, sub]) {
-        expect(fs.realpathSync(path.join(dir, 'node_modules', '@jackwener', 'opencli'))).toBe(fs.realpathSync('.'));
-      }
-      expect(fs.existsSync(path.join(tmp, 'node_modules'))).toBe(false);
-    } finally {
-      vi.unstubAllEnvs();
-      fs.rmSync(config, { recursive: true, force: true });
     }
   });
 
@@ -717,85 +613,10 @@ browser: false
       fs.rmSync(config, { recursive: true, force: true });
     }
   });
-
-  it('restores the host package link before loading a plugin', async () => {
-    const pluginRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'opencli-plugin-runtime-'));
-    const pluginDir = path.join(pluginRoot, 'peer-demo');
-    const installedCopy = path.join(pluginDir, 'node_modules', '@jackwener', 'opencli');
-
-    try {
-      await fs.promises.mkdir(installedCopy, { recursive: true });
-      await fs.promises.writeFile(path.join(installedCopy, 'package.json'), JSON.stringify({
-        name: '@jackwener/opencli',
-        version: '1.8.8',
-      }));
-      await fs.promises.writeFile(path.join(pluginDir, 'peer-demo.js'), `
-import { cli, Strategy } from '@jackwener/opencli/registry';
-cli({ site: 'peer-demo', name: 'host-link', description: 'host link test', strategy: Strategy.PUBLIC, browser: false, access: 'read', columns: [], func: async () => [] });
-`);
-
-      await discoverPlugins(pluginRoot);
-
-      expect(fs.lstatSync(installedCopy).isSymbolicLink()).toBe(true);
-      expect(fs.realpathSync(installedCopy)).toBe(fs.realpathSync(path.resolve('')));
-      expect(getRegistry().get('peer-demo/host-link')).toBeDefined();
-    } finally {
-      await fs.promises.rm(pluginRoot, { recursive: true, force: true });
-    }
-  });
-
-  it('skips a plugin removed after the root scan without recreating it or dropping its sibling', async () => {
-    const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'opencli-plugin-race-'));
-    const gone = path.join(root, 'gone');
-    const other = path.join(root, 'other');
-    await fs.promises.mkdir(gone);
-    await fs.promises.mkdir(other);
-    await fs.promises.writeFile(path.join(other, 'hello.js'), `
-import { cli } from '@jackwener/opencli/registry';
-cli({ site: 'race-sibling', name: 'hello', description: 'Surviving plugin', access: 'read', browser: false, func: async () => [{ ok: true }] });
-`);
-    const read = fs.promises.readdir.bind(fs.promises);
-    const scan = vi.spyOn(fs.promises, 'readdir').mockImplementationOnce(async (dir, options) => {
-      const entries = await read(dir, options);
-      await fs.promises.rmdir(gone);
-      return entries;
-    });
-    try {
-      await discoverPlugins(root);
-      expect(fs.existsSync(gone)).toBe(false);
-      expect(getRegistry().get('race-sibling/hello')).toBeDefined();
-    } finally {
-      scan.mockRestore();
-      getRegistry().delete('race-sibling/hello');
-      await fs.promises.rm(root, { recursive: true, force: true });
-    }
-  });
-
-  it('skips plugins when the host package link cannot be created', async () => {
-    const pluginRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'opencli-plugin-link-failure-'));
-    const pluginDir = path.join(pluginRoot, 'peer-demo');
-
-    try {
-      await fs.promises.mkdir(pluginDir, { recursive: true });
-      await fs.promises.writeFile(path.join(pluginDir, 'node_modules'), 'blocks directory creation');
-      await fs.promises.writeFile(path.join(pluginDir, 'peer-demo.js'), `
-import { cli, Strategy } from '@jackwener/opencli/registry';
-cli({ site: 'peer-demo', name: 'link-failure', description: 'link failure test', strategy: Strategy.PUBLIC, browser: false, access: 'read', columns: [], func: async () => [] });
-`);
-
-      const { writes } = await captureStderr(() => discoverPlugins(pluginRoot));
-
-      expect(getRegistry().get('peer-demo/link-failure')).toBeUndefined();
-      expect(writes.join('')).toContain('Skipping plugin peer-demo because its host package could not be linked.');
-    } finally {
-      await fs.promises.rm(pluginRoot, { recursive: true, force: true });
-    }
-  });
 });
 
 describe('executeCommand', () => {
   beforeEach(() => {
-    clearAllHooks();
     vi.unstubAllEnvs();
   });
 
@@ -876,30 +697,4 @@ describe('executeCommand', () => {
     await executeCommand(cmd, {}, true);
     expect(receivedDebug).toBe(true);
   });
-
-  it('fires onAfterExecute even when command execution throws', async () => {
-    const seen: Array<{ error?: unknown; finishedAt?: number }> = [];
-    onAfterExecute((ctx) => {
-      seen.push({ error: ctx.error, finishedAt: ctx.finishedAt });
-    });
-
-    const cmd = cli({
-      site: 'test-engine',
-      name: 'failing-test', access: 'read',
-      description: 'failing command',
-      browser: false,
-      strategy: Strategy.PUBLIC,
-      func: async () => {
-        throw new Error('boom');
-      },
-    });
-
-    await expect(executeCommand(cmd, {})).rejects.toThrow('boom');
-    expect(seen).toHaveLength(1);
-    expect(seen[0].error).toBeInstanceOf(Error);
-    expect((seen[0].error as Error).message).toBe('boom');
-    expect(typeof seen[0].finishedAt).toBe('number');
-  });
-
-
 });
