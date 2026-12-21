@@ -33,7 +33,7 @@
 ## 桌面端（`app/`）、跨平台路径与构建打包
 
 **高频状态轮询与可执行文件探测严禁 spawn `which`/`where.exe` 子进程，Windows 软链/Junction 与归档解压须走跨平台无冲突原生原语。**
-- 桌面端轮询高频拉起 `where.exe`/`which` 造成句柄抖动与关停竞态，改为 `app/src-tauri/src/path_lookup.rs` 进程内 `PATH`/`PATHEXT` 解析 + 全局 `SHUTTING_DOWN` 守卫，并用 `bsdtar`/`.NET ZipFile` 替代易冲突的 PowerShell 解压（`249b403e`）；插件与用户 Adapter 目录在 Windows 下须显式兼容并安全替换陈旧 Junction / 目录符号链接（`025bd3fe`、`a54fa3b7`）。
+- 桌面端轮询高频拉起 `where.exe`/`which` 造成句柄抖动与关停竞态，改为 `app/src-tauri/src/path_lookup.rs` 进程内 `PATH`/`PATHEXT` 解析 + 全局 `SHUTTING_DOWN` 守卫，并用 `bsdtar`/`.NET ZipFile` 替代易冲突的 PowerShell 解压（`249b403e`）；用户运行时与外链 Adapter 目录（`~/.opencli`）在 Windows 下须显式兼容并安全替换陈旧 Junction / 目录符号链接（`025bd3fe`、`a54fa3b7`）。
 - Seen 2× (2026-11-06, 2026-12-10).
 
 ## 已晋升（门禁 / AGENTS.md）

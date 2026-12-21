@@ -116,7 +116,6 @@ Current problems:
 - The directory structure block says `src/clis/`, but adapters live at top-level `clis/`.
 - The architecture diagram is too simplified for the current system and omits important pieces such as:
   - `daemon.ts`
-  - `plugin.ts`
   - update check / diagnostics / runtime detection paths
 - It says “3-tier authentication strategy” but lists `5` strategies.
 
@@ -131,7 +130,6 @@ Recommended fix:
   - command discovery and registry
   - execution
   - browser / daemon bridge
-  - plugin system
   - direct browser CDP path
   - pipeline engine
 - Replace the static tree with a curated module map that matches current filenames.
@@ -188,7 +186,6 @@ Recommended fix:
   - `verify`
   - `browser`
   - `doctor`
-  - `plugin`
   - `adapter`
 
 ## Priority 1 — Inconsistent or incomplete
