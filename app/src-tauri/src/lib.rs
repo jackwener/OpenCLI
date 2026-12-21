@@ -5234,13 +5234,11 @@ fn read_live_opencli_manifest(
 ) -> Result<Vec<OpenCliCommandManifestEntry>, String> {
     let config_dir = opencli_config_dir();
     let user_clis = config_dir.join("clis");
-    let user_plugins = config_dir.join("plugins");
 
     let mut fp_parts = Vec::new();
     dir_fingerprint(&user_clis, &mut fp_parts);
-    dir_fingerprint(&user_plugins, &mut fp_parts);
 
-    // Fast path: when no user adapters or plugins exist, bundled cli-manifest.json is exact.
+    // Fast path: when no user adapters exist, bundled cli-manifest.json is exact.
     if fp_parts.is_empty() {
         return read_opencli_manifest();
     }
@@ -10305,7 +10303,7 @@ Extension update available
 
     #[test]
     fn parse_live_catalog_stdout_accepts_wire_envelope_and_origins() {
-        let envelope = "[INFO] loading plugins\n{\"ok\":true,\"data\":[{\"site\":\"privateprobe\",\"name\":\"ping\",\"description\":\"Custom\",\"access\":\"read\",\"browser\":false,\"args\":[],\"origin\":\"user\"},{\"site\":\"wttr\",\"name\":\"current\",\"description\":\"Override\",\"access\":\"read\",\"browser\":false,\"args\":[],\"origin\":\"override\"}]}";
+        let envelope = "[INFO] loading user adapters\n{\"ok\":true,\"data\":[{\"site\":\"privateprobe\",\"name\":\"ping\",\"description\":\"Custom\",\"access\":\"read\",\"browser\":false,\"args\":[],\"origin\":\"user\"},{\"site\":\"wttr\",\"name\":\"current\",\"description\":\"Override\",\"access\":\"read\",\"browser\":false,\"args\":[],\"origin\":\"override\"}]}";
         let entries = parse_live_catalog_stdout(envelope).unwrap();
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].site, "privateprobe");

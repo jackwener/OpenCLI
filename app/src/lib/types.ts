@@ -182,7 +182,7 @@ export type OpenCLICommandArg = {
   choices?: string[];
 };
 
-export type CommandOrigin = 'builtin' | 'user' | 'override' | 'plugin';
+export type CommandOrigin = 'builtin' | 'user' | 'override';
 
 export type OpenCLICommandCatalogEntry = {
   site: string;
