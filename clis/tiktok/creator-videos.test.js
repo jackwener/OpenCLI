@@ -11,6 +11,7 @@ function makePage(evaluateResults = []) {
     return {
         goto: vi.fn().mockResolvedValue(undefined),
         wait: vi.fn().mockResolvedValue(undefined),
+        sleep: vi.fn().mockResolvedValue(undefined),
         evaluate,
     };
 }
@@ -34,6 +35,21 @@ describe('tiktok/creator-videos', () => {
         ]);
 
         await expect(creatorVideosCommand.func(page, { limit: 51 })).rejects.toBeInstanceOf(ArgumentError);
+    });
+
+    it('paces multi-page cursor pagination with page.sleep(0.25) instead of a 250-second page.wait(250)', async () => {
+        const secondItem = { ...apiItem, item_id: '7350000000000000001' };
+        const page = makePage([
+            { ok: true, data: { item_list: [apiItem], has_more: true, cursor: '50' } },
+            { ok: true, data: { item_list: [secondItem], has_more: false, cursor: '100' } },
+        ]);
+
+        const rows = await creatorVideosCommand.func(page, { limit: 55 });
+
+        expect(rows).toHaveLength(2);
+        expect(page.sleep).toHaveBeenCalledTimes(1);
+        expect(page.sleep).toHaveBeenCalledWith(0.25);
+        expect(page.wait).not.toHaveBeenCalled();
     });
 
     it('extracts username from TikTok media URLs when author fields are absent', () => {

@@ -1,6 +1,11 @@
-import { describe, it, expect } from 'vitest';
+import { afterEach, describe, it, expect } from 'vitest';
 import { JSDOM } from 'jsdom';
 import { autoScrollJs, pressKeyJs, waitForCaptureJs, waitForSelectorJs } from './dom-helpers.js';
+
+const doms: JSDOM[] = [];
+afterEach(() => {
+  for (const d of doms.splice(0)) d.window.close();
+});
 
 describe('autoScrollJs', () => {
   it('returns early without error when document.body is null', async () => {
@@ -9,7 +14,6 @@ describe('autoScrollJs', () => {
     g.document = { body: null, documentElement: {} };
     g.window = g;
     const code = autoScrollJs(3, 500);
-    // Should resolve without throwing
     await expect(eval(code)).resolves.not.toThrow();
     g.document = origDoc;
     delete g.window;
@@ -19,6 +23,7 @@ describe('autoScrollJs', () => {
 describe('pressKeyJs', () => {
   function pressIn(key: string, modifiers: string[] = []) {
     const dom = new JSDOM('<input id="q">', { runScripts: 'outside-only' });
+    doms.push(dom);
     const input = dom.window.document.getElementById('q') as HTMLInputElement;
     input.focus();
     const seen: Array<Record<string, unknown>> = [];
@@ -54,7 +59,7 @@ describe('waitForCaptureJs', () => {
     const g = globalThis as unknown as Record<string, unknown>;
     const captured: unknown[] = [];
     g.__opencli_xhr = captured;
-    g.window = g; // stub window for Node eval
+    g.window = g;
     const code = waitForCaptureJs(1000);
     const promise = eval(code) as Promise<string>;
     captured.push({ data: 'test' });
@@ -67,7 +72,7 @@ describe('waitForCaptureJs', () => {
     const g = globalThis as unknown as Record<string, unknown>;
     g.__opencli_xhr = [];
     g.window = g;
-    const code = waitForCaptureJs(50); // 50ms timeout
+    const code = waitForCaptureJs(50);
     const promise = eval(code) as Promise<string>;
     await expect(promise).resolves.toBe('empty');
     delete g.__opencli_xhr;
@@ -110,7 +115,7 @@ describe('waitForSelectorJs', () => {
     };
     const code = waitForSelectorJs('#app', 1000);
     const promise = eval(code) as Promise<string>;
-    mutationCallback(); // simulate DOM mutation
+    mutationCallback();
     await expect(promise).resolves.toBe('found');
     delete g.document;
     delete g.MutationObserver;
@@ -128,5 +133,49 @@ describe('waitForSelectorJs', () => {
     await expect(eval(code) as Promise<string>).rejects.toThrow('Selector not found: #missing');
     delete g.document;
     delete g.MutationObserver;
+  });
+
+  it('supports visible, hidden, attached, and detached states and pierces open Shadow DOM', async () => {
+    const dom = new JSDOM('<div id="panel" style="display:none">Ready</div><x-host id="host"></x-host>', {
+      runScripts: 'outside-only',
+    });
+    doms.push(dom);
+    dom.window.Element.prototype.getBoundingClientRect = function (this: Element) {
+      const st = (this as HTMLElement).style;
+      if (st?.display === 'none' || st?.visibility === 'hidden') {
+        return new dom.window.DOMRect(0, 0, 0, 0);
+      }
+      return new dom.window.DOMRect(0, 0, 80, 24);
+    };
+
+    const panel = dom.window.document.getElementById('panel')!;
+    // Attached immediately even when display:none
+    await expect(dom.window.eval(waitForSelectorJs('#panel', 200, { state: 'attached' }))).resolves.toBe('found');
+    // Hidden immediately when display:none or absent
+    await expect(dom.window.eval(waitForSelectorJs('#panel', 200, { state: 'hidden' }))).resolves.toBe('found');
+    await expect(dom.window.eval(waitForSelectorJs('#nonexistent', 200, { state: 'hidden' }))).resolves.toBe('found');
+
+    // Visible waits until display:none is cleared
+    const visiblePromise = dom.window.eval(waitForSelectorJs('#panel', 500, { state: 'visible' })) as Promise<string>;
+    setTimeout(() => { panel.style.display = 'block'; }, 30);
+    await expect(visiblePromise).resolves.toBe('found');
+
+    // Detached waits until element leaves DOM (display:none alone is still attached!)
+    panel.style.display = 'none';
+    await expect(dom.window.eval(waitForSelectorJs('#panel', 60, { state: 'detached' }))).rejects.toThrow(/detached/);
+    const detachedPromise = dom.window.eval(waitForSelectorJs('#panel', 500, { state: 'detached' })) as Promise<string>;
+    setTimeout(() => { panel.remove(); }, 30);
+    await expect(detachedPromise).resolves.toBe('found');
+
+    // Open Shadow DOM piercing + Playwright selector support
+    const host = dom.window.document.getElementById('host')!;
+    const shadow = host.attachShadow({ mode: 'open' });
+    const shadowWait = dom.window.eval(
+      waitForSelectorJs('role=button[name="Shadow Action"]', 500, { state: 'visible' }),
+    ) as Promise<string>;
+    setTimeout(() => {
+      shadow.innerHTML = '<button class="s-btn">Shadow Action</button>';
+    }, 30);
+    await expect(shadowWait).resolves.toBe('found');
   });
 });

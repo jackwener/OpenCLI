@@ -50,9 +50,8 @@ cli({
       is_direct_chat = 0,
     } = kwargs;
 
-    // Navigate to the search page
-    await page.goto('https://maimai.cn/ent/talents/discover/search_v2', { waitUntil: 'networkidle' });
-    await page.waitForTimeout(5000);
+    // Navigate to the search page and allow initial SPA/cookie hydration to settle
+    await page.goto('https://maimai.cn/ent/talents/discover/search_v2', { waitUntil: 'load', settleMs: 3000 });
 
     // Generate random session IDs
     const sessionid = 'b92d0fb5-f3fd-1f4b-fcdc-' + Math.random().toString(16).slice(2, 14);
@@ -81,9 +80,19 @@ cli({
       },
     };
 
-    // Read csrftoken directly from the cookie store via CDP — zero page.evaluate round-trip
-    const cookies = await page.getCookies({ url: 'https://maimai.cn' });
-    const csrftokenFromCookie = cookies.find((c) => c.name === 'csrftoken')?.value || '';
+    // Read csrftoken directly from the cookie store via CDP — zero page.evaluate round-trip.
+    // If the cookie has not landed yet, wait for the csrf-token meta tag before re-checking.
+    let cookies = await page.getCookies({ url: 'https://maimai.cn' });
+    let csrftokenFromCookie = cookies.find((c) => c.name === 'csrftoken')?.value || '';
+    if (!csrftokenFromCookie) {
+      try {
+        await page.wait({ selector: 'meta[name="csrf-token"]', timeout: 5 });
+      } catch {
+        // Best-effort readiness wait; API response check below surfaces auth/session errors.
+      }
+      cookies = await page.getCookies({ url: 'https://maimai.cn' });
+      csrftokenFromCookie = cookies.find((c) => c.name === 'csrftoken')?.value || '';
+    }
 
     // Execute the search API call in browser context
     const data = await page.evaluate(`async () => {

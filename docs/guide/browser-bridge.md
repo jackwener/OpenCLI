@@ -53,6 +53,42 @@ Key rules:
 - `tab new` creates a new tab but does not change the default browser target.
 - `tab select <targetId>` makes that tab the default target for later untargeted `opencli browser ...` commands.
 - `tab close <targetId>` removes the tab; if it was the current default target, the stored default is cleared.
+- Owned session leases track every tab opened in the session (`ownedTabIds`, including `tab new` and `target="_blank"` popups) so `tab list` and session cleanup stay consistent across multi-tab flows without touching tabs moved into user windows or groups.
+
+## Snapshots, Playwright Locators & `run-code`
+
+Observe pages with scoped snapshots, act via unified refs or Playwright selectors, and read inline `changes` without redundant round-trips:
+
+```bash
+# Scoped observation (--depth, --max-chars, -i / --interactive, positional [target])
+opencli browser --session demo open https://example.com
+opencli browser --session demo snapshot -i --max-chars 20000
+opencli browser --session demo snapshot "role=main" --depth 5
+
+# Unified target syntax: snapshot refs (e12 / [ref=e12] / 12), Playwright selectors, or semantic flags
+opencli browser --session demo fill e4 "opencli"
+opencli browser --session demo click 'role=button[name="Save"][exact]'
+opencli browser --session demo click --role button --name Delete --nth 0
+```
+
+- **Unified refs & boundaries**: `[ref=e12]` handles (`e12`, `[ref=e12]`, `aria-ref=e12`, or numeric `12`) work across separate CLI invocations for both `--source dom` and `--source ax` snapshots. Snapshots inline child frames and pierce open Shadow DOM roots automatically.
+- **Full atomic `interact` & post-action `changes`**: Interaction verbs (`click`, `dblclick`, `hover`, `focus`, `fill`, `clear`, `type`, `press`, `select`, `check`, `uncheck`, `upload`, `drag`, `scroll-to`) wait atomically in the extension for a visible, enabled, unobstructed match, dispatch trusted CDP input, and return `changes: { url, title, navigated, dialog }`.
+- **Multi-step Playwright `run-code`**: Chain multi-step UI flows in a single turn using Playwright `Locator` idioms instead of spawning many CLI processes or mutating raw DOM state in `eval`:
+  ```bash
+  opencli browser --session demo run-code 'async (page, arg) => {
+    await page.getByPlaceholder("Search").fill(arg.query);
+    await page.getByRole("button", { name: "Search", exact: true }).click();
+    await page.waitForSelector("[data-testid=result]", { state: "visible", timeout: 8000 });
+    return await page.title();
+  }' --arg '{"query":"opencli"}'
+  ```
+  `run-code` supports `--max-chars <n>` (default `30000`) and returns `{ result, logs, changes }`.
+- **Native JavaScript dialogs**: Blocking `alert`, `confirm`, `prompt`, and `beforeunload` dialogs never auto-accept; blocked commands report `javascript_dialog_open` or `changes.dialog`. Inspect or resolve them explicitly:
+  ```bash
+  opencli browser --session demo dialog status
+  opencli browser --session demo dialog accept --prompt "confirmed"
+  opencli browser --session demo dialog dismiss
+  ```
 
 ## Session Lifecycle
 
@@ -60,17 +96,27 @@ Use a stable session name when you want multiple `opencli browser` commands to k
 
 ```bash
 opencli browser --session my-session open https://example.com
-opencli browser --session my-session state
+opencli browser --session my-session snapshot -i
+opencli browser --session my-session extract --selector "main"
+# Positional [target] scoping (or unscoped default <main>/<article>/<body>) also works:
 opencli browser --session my-session extract "main"
 ```
 
-Owned browser sessions use an interactive tab lease with a 10-minute idle timeout. Release it explicitly when done:
+Owned browser sessions use an interactive tab lease with a 10-minute idle timeout. Choose how to end the session based on whether the page is a deliverable for the user or ephemeral automation scratch work:
 
 ```bash
+# Deliverable handoff: detach debugger, ungroup from "OpenCLI Browser", and cancel
+# the 10-minute idle timer so the live page stays open and clean for the user
+opencli browser --session my-session finish --handoff
+
+# Ephemeral cleanup: close owned scratch tabs (optionally handing off specific targetIds via --keep)
+opencli browser --session my-session finish --close
+
+# Release lease and park the reusable container tab for future sessions
 opencli browser --session my-session close
 ```
 
-Use `opencli browser --session <session> bind` when you want to attach OpenCLI to a Chrome tab you already opened manually. Bound sessions do not have the owned-session idle close timer; they stay attached until `unbind`, tab close, window close, or daemon restart. For owned sessions, use `--window foreground` to watch OpenCLI work in a visible automation window, or `--window background` to keep that automation window out of the way. On macOS, new background windows start minimized so they do not take over a fullscreen desktop. Use `--window foreground` if the site needs a visible window to update.
+Use `opencli browser --session <session> bind` (or target a background tab directly with `bind --tab-id <chromeTabId>` / `bind --url <pattern>`) when you want to attach OpenCLI to a Chrome tab you already opened manually. `bind` locks fail-closed identity (`{ tabId, origin }` → `bind_identity_mismatch` on cross-origin drift). Bound sessions do not have the owned-session idle close timer; they stay attached until `unbind`, `finish`, tab close, window close, or daemon restart. For owned sessions, use `--window foreground` to watch OpenCLI work in a visible automation window, or `--window background` to keep that automation window out of the way. On macOS, new background windows start minimized so they do not take over a fullscreen desktop. Use `--window foreground` if the site needs a visible window to update.
 
 Interactive browser sessions use the `OpenCLI Browser` group by default. Turn off **Group browser tabs** in the extension popup to skip future grouping in this profile. Existing groups stay intact. Adapter sessions use a separate, ungrouped background window. On release, the last owned tab in a single-tab window becomes a marked OpenCLI idle page. After a restart or extension update each role can reuse its own window. An old blank page, a duplicated marker, a pending navigation or additional tabs prevent recovery. This mechanism does not restore active sessions or close old windows. New sessions leave other pages in the group alone, including blank tabs. Releasing a session leaves a page used by another session in place.
 

@@ -23,7 +23,7 @@ import { toEnvelope } from '../errors.js';
 import { Page } from './page.js';
 import { stepFetch } from '../pipeline/steps/fetch.js';
 import { stepTap } from '../pipeline/steps/tap.js';
-import { stepEvaluate } from '../pipeline/steps/browser.js';
+import { stepEvaluate, normalizePipelineTarget } from '../pipeline/steps/browser.js';
 
 describe('Page.getCurrentUrl', () => {
   beforeEach(() => {
@@ -46,14 +46,19 @@ describe('Page.getCurrentUrl', () => {
     }));
   });
 
-  it('caches the discovered browser URL for later reads', async () => {
-    sendCommandMock.mockResolvedValueOnce('https://notebooklm.google.com/notebook/nb-live');
+  it('always queries live browser URL to avoid stale cache after SPA navigation while updating synchronous page.url()', async () => {
+    sendCommandMock
+      .mockResolvedValueOnce('https://notebooklm.google.com/notebook/nb-1')
+      .mockResolvedValueOnce('https://notebooklm.google.com/notebook/nb-2');
 
     const page = new Page('notebooklm', undefined, undefined, undefined, 'adapter');
-    expect(await page.getCurrentUrl()).toBe('https://notebooklm.google.com/notebook/nb-live');
-    expect(await page.getCurrentUrl()).toBe('https://notebooklm.google.com/notebook/nb-live');
+    expect(page.url()).toBe('');
+    expect(await page.getCurrentUrl()).toBe('https://notebooklm.google.com/notebook/nb-1');
+    expect(page.url()).toBe('https://notebooklm.google.com/notebook/nb-1');
+    expect(await page.getCurrentUrl()).toBe('https://notebooklm.google.com/notebook/nb-2');
+    expect(page.url()).toBe('https://notebooklm.google.com/notebook/nb-2');
 
-    expect(sendCommandMock).toHaveBeenCalledTimes(1);
+    expect(sendCommandMock).toHaveBeenCalledTimes(2);
   });
 
   it('passes adapter site session lifecycle through daemon commands', async () => {
@@ -842,5 +847,193 @@ describe('input and page continuity', () => {
     const lost = Object.assign(new Error('wrong page'), { code: 'bind_identity_mismatch' });
     sendCommandMock.mockReset().mockRejectedValue(lost);
     await expect(new Page('work').getCurrentUrl()).rejects.toBe(lost);
+  });
+});
+
+describe('Page Wave 2 parity methods & pipeline target normalization', () => {
+  beforeEach(() => {
+    sendCommandMock.mockReset();
+    sendCommandFullMock.mockReset();
+    warnMock.mockReset();
+  });
+
+  it('dispatches atomic locatorInteract and updates tracked url() from pageMeta', async () => {
+    const page = new Page('interact-sess');
+    sendCommandMock.mockResolvedValueOnce({
+      filled: true,
+      matches_n: 1,
+      pageMeta: {
+        url: 'https://example.com/after-fill',
+        title: 'After Fill',
+        dialog: null,
+      },
+    });
+
+    const res = await page.locatorInteract(
+      'fill',
+      { role: 'textbox', name: 'Search' },
+      { value: 'opencli', timeoutMs: 5000, frameIndex: 1 },
+    );
+
+    expect(sendCommandMock).toHaveBeenCalledWith('interact', {
+      op: 'fill',
+      locator: { role: 'textbox', name: 'Search' },
+      value: 'opencli',
+      timeoutMs: 5000,
+      frameIndex: 1,
+      session: 'interact-sess',
+      surface: 'browser',
+    });
+    expect(res.pageMeta).toEqual({
+      url: 'https://example.com/after-fill',
+      title: 'After Fill',
+      dialog: null,
+    });
+    expect(page.url()).toBe('https://example.com/after-fill');
+  });
+
+  it('reads consoleMessages via sendCommand("console"), normalizing "all" and unwrapping { messages }', async () => {
+    const page = new Page('console-sess');
+    sendCommandMock
+      .mockResolvedValueOnce({ messages: [{ type: 'log', text: 'ready' }, { type: 'error', text: 'boom' }] })
+      .mockResolvedValueOnce([{ type: 'error', text: 'boom' }]);
+
+    await expect(page.consoleMessages('all')).resolves.toEqual([
+      { type: 'log', text: 'ready' },
+      { type: 'error', text: 'boom' },
+    ]);
+    expect(sendCommandMock).toHaveBeenNthCalledWith(1, 'console', {
+      session: 'console-sess',
+      surface: 'browser',
+    });
+
+    await expect(page.consoleMessages('error')).resolves.toEqual([{ type: 'error', text: 'boom' }]);
+    expect(sendCommandMock).toHaveBeenNthCalledWith(2, 'console', {
+      level: 'error',
+      session: 'console-sess',
+      surface: 'browser',
+    });
+  });
+
+  it('surfaces an actionable reload hint when an outdated extension lacks console/dialog/finish', async () => {
+    const page = new Page('legacy-ext');
+    sendCommandMock
+      .mockRejectedValueOnce(new Error('Unknown action: console'))
+      .mockRejectedValueOnce(new Error('Unknown action: dialog'))
+      .mockRejectedValueOnce(new Error('Unknown action: finish'));
+
+    await expect(page.consoleMessages()).rejects.toMatchObject({
+      code: 'COMMAND_EXEC',
+      hint: expect.stringContaining('Update or reload the Browser Bridge extension'),
+    });
+    await expect(page.handleDialog('status')).rejects.toMatchObject({
+      code: 'COMMAND_EXEC',
+      hint: expect.stringContaining('Update or reload the Browser Bridge extension'),
+    });
+    await expect(page.finishSession()).rejects.toMatchObject({
+      code: 'COMMAND_EXEC',
+      hint: expect.stringContaining('Update or reload the Browser Bridge extension'),
+    });
+  });
+
+  it('handles JavaScript dialogs via sendCommand("dialog") and validates dialogAction', async () => {
+    const page = new Page('dialog-sess');
+    sendCommandMock
+      .mockResolvedValueOnce({
+        open: true,
+        dialog: { type: 'prompt', message: 'Enter code', url: 'https://example.com', openedAt: 100 },
+      })
+      .mockResolvedValueOnce({
+        open: false,
+        handled: 'accept',
+        dialog: { type: 'prompt', message: 'Enter code', url: 'https://example.com', openedAt: 100 },
+      });
+
+    await expect(page.handleDialog('status')).resolves.toEqual({
+      open: true,
+      dialog: { type: 'prompt', message: 'Enter code', url: 'https://example.com', openedAt: 100 },
+    });
+    await expect(page.handleDialog('accept', '4242')).resolves.toEqual({
+      open: false,
+      handled: 'accept',
+      dialog: { type: 'prompt', message: 'Enter code', url: 'https://example.com', openedAt: 100 },
+    });
+    expect(sendCommandMock).toHaveBeenNthCalledWith(2, 'dialog', {
+      dialogAction: 'accept',
+      promptText: '4242',
+      session: 'dialog-sess',
+      surface: 'browser',
+    });
+
+    await expect(page.handleDialog('nope' as 'status')).rejects.toMatchObject({
+      code: 'ARGUMENT',
+    });
+  });
+
+  it('finishes sessions with handoff/close modes and resets local active page state', async () => {
+    const page = new Page('finish-sess');
+    sendCommandFullMock.mockResolvedValueOnce({
+      data: 'https://example.com/work',
+      page: 'tab-9',
+    });
+    await page.goto('https://example.com/work', { waitUntil: 'none' });
+    expect(page.url()).toBe('https://example.com/work');
+
+    sendCommandMock.mockResolvedValueOnce({
+      finished: true,
+      session: 'finish-sess',
+      mode: 'handoff',
+      ownership: 'owned',
+      handedOffPages: ['tab-9'],
+      closedPages: [],
+    });
+
+    const res = await page.finishSession({ mode: 'handoff', keepPages: ['tab-9'] });
+    expect(sendCommandMock).toHaveBeenCalledWith('finish', {
+      finishMode: 'handoff',
+      keepPages: ['tab-9'],
+      session: 'finish-sess',
+      surface: 'browser',
+    });
+    expect(res).toEqual({
+      finished: true,
+      session: 'finish-sess',
+      mode: 'handoff',
+      ownership: 'owned',
+      handedOffPages: ['tab-9'],
+      closedPages: [],
+    });
+    expect(page.url()).toBe('');
+
+    await expect(page.finishSession({ mode: 'invalid' as 'close' })).rejects.toMatchObject({
+      code: 'ARGUMENT',
+    });
+  });
+
+  it('supports serialized function + args overload on evaluateInFrame and validates frameIndex', async () => {
+    const page = new Page('frame-sess');
+    sendCommandMock.mockResolvedValueOnce('hello:7');
+
+    const out = await page.evaluateInFrame((prefix: string, n: number) => `${prefix}:${n}`, 2, 'hello', 7);
+    expect(out).toBe('hello:7');
+    expect(sendCommandMock).toHaveBeenCalledWith('exec', expect.objectContaining({
+      frameIndex: 2,
+      session: 'frame-sess',
+      code: expect.stringContaining('"hello"'),
+    }));
+
+    await expect(page.evaluateInFrame('1+1', -1)).rejects.toMatchObject({ code: 'ARGUMENT' });
+    await expect(page.evaluateInFrame('1+1', 1.5)).rejects.toMatchObject({ code: 'ARGUMENT' });
+  });
+
+  it('normalizes canonical and legacy ref tokens in pipeline browser steps', () => {
+    expect(normalizePipelineTarget('@5')).toBe('5');
+    expect(normalizePipelineTarget('e12')).toBe('12');
+    expect(normalizePipelineTarget('[ref=e12]')).toBe('12');
+    expect(normalizePipelineTarget('ax7')).toBe('ax7');
+    expect(normalizePipelineTarget('[ref=ax7]')).toBe('ax7');
+    expect(normalizePipelineTarget('role=button[name="Save"]')).toBe('role=button[name="Save"]');
+    expect(normalizePipelineTarget('css=#submit')).toBe('css=#submit');
+    expect(normalizePipelineTarget('@more')).toBe('more');
   });
 });

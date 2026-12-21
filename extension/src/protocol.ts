@@ -23,7 +23,54 @@ export type Action =
   | 'wait-download'
   | 'cdp'
   | 'frames'
-  | 'interact';
+  | 'interact'
+  | 'console'
+  | 'dialog'
+  | 'finish';
+
+export type TabsOp = 'list' | 'new' | 'new-fresh' | 'close' | 'select';
+
+export type InteractOp =
+  | 'click'
+  | 'hover'
+  | 'dblclick'
+  | 'resolve'
+  | 'focus'
+  | 'fill'
+  | 'type'
+  | 'press'
+  | 'check'
+  | 'uncheck'
+  | 'select-option'
+  | 'wait';
+
+export type WaitState = 'visible' | 'hidden' | 'attached' | 'detached';
+
+export interface ProtocolLocator {
+  css?: string;
+  role?: string;
+  name?: string;
+  label?: string;
+  text?: string;
+  testid?: string;
+  placeholder?: string;
+  alt?: string;
+  title?: string;
+  exact?: boolean;
+  nth?: number;
+  ref?: string;
+  hasText?: string;
+  hasNotText?: string;
+  nameRegex?: { source: string; flags: string };
+  textRegex?: { source: string; flags: string };
+  chain?: Array<Record<string, unknown>>;
+}
+
+export interface PageMeta {
+  url?: string;
+  title?: string;
+  dialog?: { type: string; open: true; message?: string } | null;
+}
 
 export interface Command {
   /** Unique request ID */
@@ -48,8 +95,8 @@ export interface Command {
   siteSession?: 'ephemeral' | 'persistent';
   /** URL to navigate to (navigate action), or of the one tab to bind (bind action) */
   url?: string;
-  /** Sub-operation for tabs or interact: list/new/new-fresh/close/select or click/hover/dblclick/resolve */
-  op?: 'list' | 'new' | 'new-fresh' | 'close' | 'select' | 'click' | 'hover' | 'dblclick' | 'resolve';
+  /** Sub-operation for tabs, interact, or console */
+  op?: TabsOp | InteractOp;
   /** Tab index for tabs select/close */
   index?: number;
   /** Cookie domain filter */
@@ -70,9 +117,33 @@ export interface Command {
   selector?: string;
   /** Raw text payload for insert-text action */
   text?: string;
+  /** Single value payload for interact fill / type / select-option */
+  value?: string;
+  /** Multi-value payload for interact select-option */
+  values?: string[];
+  /** Key or chord name for interact press (e.g. 'Enter', 'Control+a') */
+  key?: string;
+  /** Inter-keystroke delay in ms for interact type */
+  delayMs?: number;
+  /** Target wait state for interact wait */
+  state?: WaitState;
+  /** Dialog sub-action for action: 'dialog' */
+  dialogAction?: 'status' | 'accept' | 'dismiss';
+  /** Optional prompt text when accepting a prompt() dialog */
+  promptText?: string;
+  /** Console message level filter for action: 'console' */
+  level?: string;
+  /** Session completion mode for action: 'finish' */
+  finishMode?: 'close' | 'handoff';
+  /** Page targetIds to keep via handoff when finishMode === 'close' */
+  keepPages?: string[];
+  /** Explicit Chrome tabId to bind without window focus */
+  bindTabId?: number;
+  /** Explicit URL or substring pattern to bind without window focus */
+  bindUrl?: string;
   /** URL substring filter pattern for network capture actions */
   pattern?: string;
-  /** Download wait timeout in milliseconds */
+  /** Download / locator wait timeout in milliseconds */
   timeoutMs?: number;
   /** CDP method name for 'cdp' action (e.g. 'Accessibility.getFullAXTree') */
   cdpMethod?: string;
@@ -84,15 +155,8 @@ export interface Command {
   idleTimeout?: number;
   /** Frame index for cross-frame operations (0-based, from 'frames' action) */
   frameIndex?: number;
-  /** Structured locator for `interact` (Codex playwright_locator_* equivalent). */
-  locator?: {
-    css?: string;
-    role?: string;
-    name?: string;
-    label?: string;
-    text?: string;
-    testid?: string;
-  };
+  /** Structured locator for `interact` (Playwright-aligned atomic locator). */
+  locator?: ProtocolLocator;
   /** Browser profile/context REQUIRED by the CLI (--profile / env). Used by the daemon for strict routing. */
   contextId?: string;
   /**
@@ -134,6 +198,8 @@ export interface Result {
   errorHint?: string;
   /** Page identity (targetId) — present only on page-scoped command responses */
   page?: string;
+  /** Compact post-action page metadata on interact responses */
+  pageMeta?: PageMeta;
 }
 
 /** Default daemon port */

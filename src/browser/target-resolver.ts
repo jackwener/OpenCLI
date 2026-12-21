@@ -3,56 +3,39 @@
  *
  * Resolution pipeline:
  *
- * 1. Input classification: all-digit → numeric ref path, otherwise → CSS path.
- *    The CSS path passes the raw string to `querySelectorAll` and lets the
- *    browser parser decide what's valid. No frontend regex whitelist — the
- *    goal is that any selector accepted by `browser find --css` is accepted
- *    by the same selector on `get/click/type/select`.
- * 2. Ref path: cascading match levels (see below), using live nodes
- *    and the fingerprint map populated by snapshot + find.
- * 3. CSS path: querySelectorAll + match-count policy (see ResolveOptions)
- * 4. Structured errors:
- *    - numeric: not_found / stale_ref
- *    - CSS:     invalid_selector / selector_not_found / selector_ambiguous
- *               / selector_nth_out_of_range
- *
- * All JS is generated as strings for page.evaluate() — runs in the browser.
- *
- * ── Cascading stale-ref (browser-use style) ──────────────────────────
- * Strict equality on the fingerprint rejected too many live pages — SPA
- * re-renders swap text / role while keeping id + testId. The resolver
- * now walks three tiers before giving up:
- *
- *   1. EXACT        — tag + strong id (id or testId) agree, ≤1 soft mismatch
- *   2. STABLE       — tag + strong id agree, soft signals drifted (aria-label,
- *                     role, text) — agent gets a warning but the action
- *                     proceeds so dynamic pages don't stall
- *   3. REIDENTIFIED — original ref either missing from the DOM or fully
- *                     mismatched, but the fingerprint uniquely identifies
- *                     a single other live element via id / testId /
- *                     aria-label. Rebind that element to the old ref and
- *                     surface match_level so the caller knows we swapped.
- *
- * Only when all three fail do we emit `stale_ref`. Every success envelope
- * carries `match_level` so downstream CLIs can surface the weakest tier
- * a caller actually traversed.
+ * 1. Input classification via `parseTargetInput(raw)`:
+ *    - Normalized snapshot refs (`12`, `[12]`, `@12`, `[@12]`, `e12`, `@e12`,
+ *      `[e12]`, `ax12`, `ref=e12`, `[ref=e12]`, `aria-ref=e12`, ...) -> ref path
+ *    - Playwright selector strings (`role=button[name="Save"i]`, `text=Sign in`,
+ *      `label=Email`, `placeholder=...`, `testid=...`, `button:has-text("Save")`,
+ *      `dialog >> role=button`, ...) -> unified `LOCATOR_ENGINE_JS` path
+ *    - Plain CSS selectors -> Shadow-DOM-piercing `queryCssDeep` path
+ * 2. Ref path: cascading match levels (`exact` -> `stable` -> `reidentified`),
+ *    supporting same-origin `|iframe|` `frameChain` WeakRefs without DOM mutation.
+ * 3. Locator / CSS path: open Shadow DOM piercing + visible-first disambiguation
+ *    + match-count policy (see `ResolveOptions`).
+ * 4. Geometry & hit-testing (`boundingRectResolvedJs`): cumulative iframe client
+ *    offsets (`frameRect.left + frame.clientLeft`, `frameRect.top + frame.clientTop`)
+ *    and `deepElementFromPoint` Shadow DOM descent.
  */
 
-import { REF_MATCH_JS } from './ref-identity.js';
+import { REF_FRAME_OFFSET_JS, REF_INDEX_JS, REF_MATCH_JS } from './ref-identity.js';
+import { DEEP_DOM_JS, LOCATOR_ENGINE_JS } from './locator-engine.js';
 import { RENDERED_TEXT_JS } from './rendered-text.js';
+import { parseTargetInput, type LocatorSpec } from './target-syntax.js';
 
 export interface ResolveOptions {
   /**
-   * When CSS matches multiple elements, pick the element at this 0-based
-   * index instead of raising `selector_ambiguous`. Raises
-   * `selector_nth_out_of_range` if `nth >= matches.length`.
+   * When CSS or a locator matches multiple elements, pick the element at this
+   * 0-based index (or negative index such as `-1` for last) instead of raising
+   * `selector_ambiguous` / `semantic_ambiguous`. Raises `selector_nth_out_of_range`
+   * if out of bounds.
    */
   nth?: number;
   /**
-   * When CSS matches multiple elements, pick the first match instead of
-   * raising `selector_ambiguous`. Used by read commands (get text / value /
-   * attributes) to deliver a best-effort answer + matches_n in the envelope.
-   * Ignored when `nth` is also set (nth wins).
+   * When CSS or a locator matches multiple elements, pick the first match instead
+   * of raising ambiguity. Used by read commands (get text / value / attributes).
+   * Ignored when `nth` is also set (`nth` wins).
    */
   firstOnMulti?: boolean;
 }
@@ -60,46 +43,84 @@ export interface ResolveOptions {
 /** Tier the resolver traversed to land the target. Callers may surface this to agents. */
 export type TargetMatchLevel = 'exact' | 'stable' | 'reidentified';
 
+/** HTML `<input>` types accepted by `fill` / `prepareNativeTypeResolvedJs`. */
+export const EDITABLE_INPUT_TYPES = [
+  '',
+  'text',
+  'search',
+  'url',
+  'tel',
+  'email',
+  'password',
+  'number',
+  'date',
+  'time',
+  'datetime-local',
+  'month',
+  'week',
+] as const;
+
+function isCssOnlyLocator(spec: LocatorSpec): boolean {
+  if (spec.chain) return spec.chain.every(isCssOnlyLocator);
+  return Boolean(
+    spec.css
+    && !spec.role
+    && !spec.name
+    && !spec.nameRegex
+    && !spec.label
+    && !spec.labelRegex
+    && !spec.text
+    && !spec.textRegex
+    && !spec.placeholder
+    && !spec.placeholderRegex
+    && !spec.alt
+    && !spec.altRegex
+    && !spec.title
+    && !spec.titleRegex
+    && !spec.testid
+    && !spec.testidRegex
+    && !spec.ref,
+  );
+}
+
 /**
  * Generate JS that resolves a target to a single DOM element.
  *
  * Returns a JS expression that evaluates to:
  *   { ok: true, matches_n, match_level }            — success (el stored in `__resolved`)
- *   { ok: false, code, message, hint, candidates, matches_n? }  — structured error
- *
- * `match_level` is always set on success:
- *   - CSS path → 'exact'
- *   - numeric ref path → whichever tier matched ('exact' / 'stable' / 'reidentified')
- *
- * The resolved element is stored in `window.__resolved` for downstream helpers.
+ *   { ok: false, code, message, hint, candidates?, matches_n? } — structured error
  */
-export function resolveTargetJs(ref: string, opts: ResolveOptions = {}): string {
-  const safeRef = JSON.stringify(ref);
+export function resolveTargetJs(rawTarget: string, opts: ResolveOptions = {}): string {
+  const parsed = parseTargetInput(rawTarget);
+  const safeRaw = JSON.stringify(rawTarget);
   const nthJs = opts.nth !== undefined ? String(opts.nth | 0) : 'null';
   const firstOnMulti = opts.firstOnMulti === true ? 'true' : 'false';
-  return `
-    (() => {
-      const ref = ${safeRef};
-      const nth = ${nthJs};
-      const firstOnMulti = ${firstOnMulti};
-      window.__resolved = null;
-      const identity = window.__opencli_ref_identity || {};
 
-      // ── Classify input ──
-      // Numeric = snapshot ref. Everything else is handed to querySelectorAll
-      // and whatever the browser parser accepts is a valid selector. No regex
-      // shortlist up front: \`find --css\` and \`get/click/type/select\` must agree
-      // on the same selector surface (see contract note at the top of this file).
-      const isNumeric = /^\\d+$/.test(ref);
-
-      if (isNumeric) {
+  if (parsed.kind === 'ref') {
+    const safeRef = JSON.stringify(parsed.ref);
+    return `
+      (() => {
+        const rawRef = ${safeRaw};
+        const ref = ${safeRef};
+        window.__resolved = null;
+        window.__resolved_frames = [];
+        const identity = window.__opencli_ref_identity || {};
         ${REF_MATCH_JS}
+        ${DEEP_DOM_JS}
+
+        function cssEsc(v) {
+          try {
+            if (typeof CSS !== 'undefined' && typeof CSS.escape === 'function') return CSS.escape(v);
+          } catch (_) {}
+          return String(v).replace(/(["\\\\])/g, '\\\\$1');
+        }
+
         const fp = identity[ref];
         let el = liveElement(fp);
         // A detached binding cannot be reclaimed by a matching page attribute.
         if (!fp?.element) {
-          let tagged = document.querySelectorAll('[data-opencli-ref="' + ref + '"]');
-          if (!tagged.length) tagged = document.querySelectorAll('[data-ref="' + ref + '"]');
+          let tagged = queryCssDeep(document, '[data-opencli-ref="' + cssEsc(ref) + '"]', false);
+          if (!tagged.length) tagged = queryCssDeep(document, '[data-ref="' + cssEsc(ref) + '"]', false);
           if (tagged.length > 1) {
             return {
               ok: false, code: 'stale_ref', matches_n: tagged.length,
@@ -107,26 +128,37 @@ export function resolveTargetJs(ref: string, opts: ResolveOptions = {}): string 
               hint: 'Re-run opencli browser state to refresh the page references.',
             };
           }
-          el = tagged[0];
+          el = tagged[0] || null;
         }
         if (el) {
-          // Older snapshots can carry a unique ref without a fingerprint.
           const level = fp ? classifyMatch(fp, fingerprintOf(el)) : 'exact';
           if (level !== 'mismatch') {
             window.__resolved = el;
+            window.__resolved_frames = liveFrameChain(el, fp);
             return { ok: true, matches_n: 1, match_level: level };
           }
         }
 
-        // A re-mounted component can lose its ref annotation. Only inspect
-        // candidates with the strongest available identifier and require
-        // uniqueness even for HTML IDs. Page values never enter a selector.
+        function targetDocForReidentify() {
+          if (Array.isArray(fp?.frameChain) && fp.frameChain.length > 0) {
+            for (const fRef of fp.frameChain) {
+              const f = fRef?.deref?.();
+              if (!f || !f.isConnected) return null;
+            }
+            const leaf = fp.frameChain[fp.frameChain.length - 1]?.deref?.();
+            return leaf?.contentDocument || null;
+          }
+          return document;
+        }
+
         function reidentify() {
           if (!fp) return null;
           const selector = fp.id ? '[id]' : fp.testId ? '[data-testid], [data-test]' : fp.ariaLabel ? '[aria-label]' : '';
           if (!selector) return null;
+          const searchDoc = targetDocForReidentify();
+          if (!searchDoc) return null;
           let match = null;
-          for (const node of document.querySelectorAll(selector)) {
+          for (const node of queryCssDeep(searchDoc, selector, false)) {
             if (fp.id && node.id !== fp.id) continue;
             if (fp.testId && (node.getAttribute('data-testid') || node.getAttribute('data-test')) !== fp.testId) continue;
             if (!fp.id && !fp.testId && node.getAttribute('aria-label') !== fp.ariaLabel) continue;
@@ -136,84 +168,227 @@ export function resolveTargetJs(ref: string, opts: ResolveOptions = {}): string 
           }
           return match;
         }
+
         const recovered = reidentify();
         if (recovered) {
-          identity[ref] = bindRef(recovered);
+          const frames = Array.isArray(fp?.frameChain)
+            ? fp.frameChain.map(r => r?.deref?.()).filter(Boolean)
+            : null;
+          identity[ref] = bindRef(recovered, undefined, frames);
           window.__resolved = recovered;
+          window.__resolved_frames = liveFrameChain(recovered, identity[ref]);
           return { ok: true, matches_n: 1, match_level: 'reidentified' };
         }
         return {
           ok: false,
           code: fp ? 'stale_ref' : 'not_found',
-          message: fp ? 'ref=' + ref + ' no longer identifies the original <' + fp.tag + '> element.'
-            : 'ref=' + ref + ' not found in DOM',
+          message: fp ? 'ref=' + rawRef + ' no longer identifies the original <' + fp.tag + '> element.'
+            : 'ref=' + rawRef + ' not found in DOM',
           hint: 'The page may have changed. Re-run opencli browser state to get a fresh snapshot.',
         };
-      }
+      })()
+    `;
+  }
 
-      // ── CSS selector path (any non-numeric input) ──
-      {
-        let matches;
-        try {
-          matches = document.querySelectorAll(ref);
-        } catch (e) {
+  if (parsed.kind === 'locator') {
+    const spec = parsed.locator;
+    const isCssLike = isCssOnlyLocator(spec);
+    const hasExplicitOptNth = opts.nth !== undefined;
+    // Defer outer nth application to resolver so out-of-range produces structured `selector_nth_out_of_range`
+    const specNth = !hasExplicitOptNth && spec.nth !== undefined ? spec.nth : null;
+    const specWithoutOuterNth: LocatorSpec = specNth !== null ? { ...spec, nth: undefined } : spec;
+    const effectiveNthJs = hasExplicitOptNth
+      ? String(opts.nth! | 0)
+      : (specNth !== null ? String(specNth | 0) : 'null');
+
+    return `
+      (() => {
+        const rawTarget = ${safeRaw};
+        const SPEC = ${JSON.stringify(specWithoutOuterNth)};
+        const nth = ${effectiveNthJs};
+        const firstOnMulti = ${firstOnMulti};
+        const IS_CSS_LIKE = ${JSON.stringify(isCssLike)};
+        window.__resolved = null;
+        window.__resolved_frames = [];
+
+        ${REF_INDEX_JS}
+        ${LOCATOR_ENGINE_JS}
+
+        const identity = window.__opencli_ref_identity || {};
+        const refs = liveRefs(identity);
+
+        function resolveRefById(id) {
+          const fp = identity[id];
+          const el = liveElement(fp);
+          if (el && (!fp || classifyMatch(fp, fingerprintOf(el)) !== 'mismatch')) return el;
+          if (!fp?.element) {
+            const tagged = queryCssDeep(document, '[data-opencli-ref="' + cssEscapeSafe(id) + '"], [data-ref="' + cssEscapeSafe(id) + '"]', false);
+            if (tagged.length === 1) return tagged[0];
+          }
+          return null;
+        }
+
+        const evaluated = evaluateLocatorSpec(SPEC, document, {
+          resolveRefFn: resolveRefById,
+          applyNth: nth === null,
+        });
+        if (evaluated.error) {
           return {
             ok: false,
-            code: 'invalid_selector',
-            message: 'Invalid CSS selector: ' + ref + ' (' + ((e && e.message) || String(e)) + ')',
-            hint: 'Check the selector syntax. Use ref numbers from snapshot for reliable targeting.',
+            code: evaluated.error.code,
+            message: evaluated.error.message,
+            hint: evaluated.error.hint || 'Check the selector syntax.',
           };
         }
 
+        if (evaluated.nthOutOfRange) {
+          const total = evaluated.totalBeforeNth || 0;
+          return {
+            ok: false,
+            code: 'selector_nth_out_of_range',
+            message: 'Locator "' + rawTarget + '" matched ' + total + ' elements, but nth=' + evaluated.requestedNth + ' is out of range',
+            hint: total > 0
+              ? 'Use --nth between 0 and ' + (total - 1) + ' (or -1 for the last match).'
+              : 'Locator matched 0 elements.',
+            matches_n: total,
+          };
+        }
+
+        const matches = evaluated.matches || [];
         if (matches.length === 0) {
           return {
             ok: false,
-            code: 'selector_not_found',
-            message: 'CSS selector "' + ref + '" matched 0 elements',
-            hint: 'The element may not exist or may be hidden. Re-run \`opencli browser state\` to check, or use \`opencli browser find --css\` to explore candidates.',
+            code: IS_CSS_LIKE ? 'selector_not_found' : 'semantic_not_found',
+            message: 'Locator "' + rawTarget + '" matched 0 elements',
+            hint: 'The element may not exist or may not have rendered yet. Run \`opencli browser state\` or \`opencli browser find\` to inspect candidates.',
             matches_n: 0,
           };
         }
 
         if (nth !== null) {
-          if (nth < 0 || nth >= matches.length) {
+          const idx = nth < 0 ? matches.length + nth : nth;
+          if (idx < 0 || idx >= matches.length) {
             return {
               ok: false,
               code: 'selector_nth_out_of_range',
-              message: 'CSS selector "' + ref + '" matched ' + matches.length + ' elements, but --nth=' + nth + ' is out of range',
-              hint: 'Use --nth between 0 and ' + (matches.length - 1) + ', or omit --nth to target the first match (read ops) or require explicit disambiguation (write ops).',
+              message: 'Locator "' + rawTarget + '" matched ' + matches.length + ' elements, but --nth=' + nth + ' is out of range',
+              hint: 'Use --nth between 0 and ' + (matches.length - 1) + ' (or -1 for last).',
               matches_n: matches.length,
             };
           }
-          window.__resolved = matches[nth];
+          const chosen = matches[idx];
+          window.__resolved = chosen;
+          window.__resolved_frames = liveFrameChain(chosen, refs.has(chosen) ? identity[refs.get(chosen)] : null);
           return { ok: true, matches_n: matches.length, match_level: 'exact' };
         }
 
         if (matches.length > 1 && !firstOnMulti) {
-          ${RENDERED_TEXT_JS}
-          const candidates = [];
-          const limit = Math.min(matches.length, 5);
-          for (let i = 0; i < limit; i++) {
-            const m = matches[i];
-            const tag = m.tagName.toLowerCase();
-            const text = renderedText(m).slice(0, 40);
-            const id = m.id ? '#' + m.id : '';
-            candidates.push('<' + tag + id + '>' + (text ? ' "' + text + '"' : ''));
+          const active = disambiguateVisibleFirst(matches);
+          if (active.length === 1) {
+            const chosen = active[0];
+            window.__resolved = chosen;
+            window.__resolved_frames = liveFrameChain(chosen, refs.has(chosen) ? identity[refs.get(chosen)] : null);
+            return { ok: true, matches_n: 1, match_level: 'exact' };
           }
+          const candidates = formatAmbiguousCandidates(active, el => refs.get(el));
           return {
             ok: false,
-            code: 'selector_ambiguous',
-            message: 'CSS selector "' + ref + '" matched ' + matches.length + ' elements',
-            hint: 'Pass --nth <n> (0-based) to pick one, or use a more specific selector. Use \`opencli browser find --css\` to list all candidates.',
-            candidates: candidates,
-            matches_n: matches.length,
+            code: IS_CSS_LIKE ? 'selector_ambiguous' : 'semantic_ambiguous',
+            message: 'Locator "' + rawTarget + '" matched ' + active.length + ' elements',
+            hint: buildAmbiguousHint(candidates),
+            candidates,
+            matches_n: active.length,
           };
         }
 
-        // Single match, OR multi-match with firstOnMulti (read path)
-        window.__resolved = matches[0];
+        const chosen = matches[0];
+        window.__resolved = chosen;
+        window.__resolved_frames = liveFrameChain(chosen, refs.has(chosen) ? identity[refs.get(chosen)] : null);
+        return { ok: true, matches_n: matches.length, match_level: 'exact' };
+      })()
+    `;
+  }
+
+  // ── Plain CSS selector path (pierces open Shadow DOMs) ──
+  return `
+    (() => {
+      const ref = ${safeRaw};
+      const nth = ${nthJs};
+      const firstOnMulti = ${firstOnMulti};
+      window.__resolved = null;
+      window.__resolved_frames = [];
+
+      ${LOCATOR_ENGINE_JS}
+      ${REF_MATCH_JS}
+
+      let matches;
+      try {
+        matches = queryCssDeep(document, ref, false);
+      } catch (e) {
+        return {
+          ok: false,
+          code: 'invalid_selector',
+          message: 'Invalid CSS selector: ' + ref + ' (' + ((e && e.message) || String(e)) + ')',
+          hint: 'Check the selector syntax. Use ref numbers from snapshot for reliable targeting.',
+        };
+      }
+
+      if (matches.length === 0) {
+        return {
+          ok: false,
+          code: 'selector_not_found',
+          message: 'CSS selector "' + ref + '" matched 0 elements',
+          hint: 'The element may not exist or may be hidden. Re-run \`opencli browser state\` to check, or use \`opencli browser find --css\` to explore candidates.',
+          matches_n: 0,
+        };
+      }
+
+      if (nth !== null) {
+        const idx = nth < 0 ? matches.length + nth : nth;
+        if (idx < 0 || idx >= matches.length) {
+          return {
+            ok: false,
+            code: 'selector_nth_out_of_range',
+            message: 'CSS selector "' + ref + '" matched ' + matches.length + ' elements, but --nth=' + nth + ' is out of range',
+            hint: 'Use --nth between 0 and ' + (matches.length - 1) + ', or omit --nth to target the first match (read ops) or require explicit disambiguation (write ops).',
+            matches_n: matches.length,
+          };
+        }
+        window.__resolved = matches[idx];
+        window.__resolved_frames = liveFrameChain(matches[idx], null);
         return { ok: true, matches_n: matches.length, match_level: 'exact' };
       }
+
+      if (matches.length > 1 && !firstOnMulti) {
+        const active = disambiguateVisibleFirst(matches);
+        if (active.length === 1) {
+          window.__resolved = active[0];
+          window.__resolved_frames = liveFrameChain(active[0], null);
+          return { ok: true, matches_n: 1, match_level: 'exact' };
+        }
+        const candidates = [];
+        const limit = Math.min(active.length, 5);
+        for (let i = 0; i < limit; i++) {
+          const m = active[i];
+          const tag = m.tagName.toLowerCase();
+          const text = renderedText(m).slice(0, 40);
+          const id = m.id ? '#' + m.id : '';
+          candidates.push('<' + tag + id + '>' + (text ? ' "' + text + '"' : ''));
+        }
+        return {
+          ok: false,
+          code: 'selector_ambiguous',
+          message: 'CSS selector "' + ref + '" matched ' + active.length + ' elements',
+          hint: 'Pass --nth <n> (0-based) to pick one, or use a more specific selector. Use \`opencli browser find --css\` to list all candidates.',
+          candidates: candidates,
+          matches_n: active.length,
+        };
+      }
+
+      // Single match, OR multi-match with firstOnMulti (read path)
+      window.__resolved = matches[0];
+      window.__resolved_frames = liveFrameChain(matches[0], null);
+      return { ok: true, matches_n: matches.length, match_level: 'exact' };
     })()
   `;
 }
@@ -226,9 +401,9 @@ export const CHECK_CLICK_TARGET_JS = `
 /**
  * Generate JS that scrolls + measures `__resolved` without clicking.
  *
- * Generic click prefers CDP `Input.dispatchMouseEvent`, which fires the full
- * pointer/mouse chain that Radix/MUI/shadcn dropdowns rely on. Keep measurement
- * separate so the CDP-primary path does not call DOM `el.click()` first.
+ * Adds cumulative same-origin `|iframe|` client offsets (`frameRect.left + frame.clientLeft`,
+ * `frameRect.top + frame.clientTop`) for top-frame CDP coordinates, and descends open
+ * `shadowRoot.elementFromPoint(x, y)` during hit-testing.
  */
 export function boundingRectResolvedJs(opts: { skipScroll?: boolean; forClick?: boolean } = {}): string {
   const shouldScroll = opts.skipScroll ? 'false' : 'true';
@@ -239,25 +414,47 @@ export function boundingRectResolvedJs(opts: { skipScroll?: boolean; forClick?: 
       if (!el) throw new Error('No resolved element');
       if (${shouldScroll}) el.scrollIntoView({ behavior: 'instant', block: 'center' });
 
+      ${REF_FRAME_OFFSET_JS}
+
+      const frames = (() => {
+        if (Array.isArray(window.__resolved_frames) && window.__resolved_frames.length > 0) {
+          const leaf = window.__resolved_frames[window.__resolved_frames.length - 1];
+          if (!leaf?.contentDocument || el.ownerDocument === leaf.contentDocument) {
+            return window.__resolved_frames;
+          }
+        }
+        const derived = [];
+        let doc = el.ownerDocument;
+        while (doc && typeof document !== 'undefined' && doc !== document) {
+          const f = doc.defaultView && doc.defaultView.frameElement;
+          if (!f) break;
+          derived.unshift(f);
+          doc = f.ownerDocument;
+        }
+        return derived;
+      })();
+      const frameOffset = frameOffsetOf(frames);
+
       const FOR_CLICK = ${forClick};
       if (FOR_CLICK) { ${CHECK_CLICK_TARGET_JS} }
-      // hover()/dblClick() want the plain element centre — the retarget + hit-test
-      // below are click-only so those actions keep their original behaviour.
+      // hover()/dblClick() want the plain element centre (offset into top-frame coordinates).
       if (!FOR_CLICK) {
         const r0 = el.getBoundingClientRect();
         return {
-          x: Math.round(r0.left + r0.width / 2),
-          y: Math.round(r0.top + r0.height / 2),
+          x: Math.round(r0.left + frameOffset.x + r0.width / 2),
+          y: Math.round(r0.top + frameOffset.y + r0.height / 2),
           w: Math.round(r0.width),
           h: Math.round(r0.height),
           visible: Math.round(r0.width) > 0 && Math.round(r0.height) > 0,
         };
       }
 
-      // Does this node OWN a click handler? Deliberately excludes cursor:pointer,
-      // which is an *inherited* CSS property — an <svg> icon inside a clickable
-      // <div> inherits the pointer cursor but owns no handler, so cursor can't
-      // decide whether a node is the real click target. See issue #2071.
+      const getStyle = (node) => {
+        const view = (node && node.ownerDocument && node.ownerDocument.defaultView) || window;
+        return view.getComputedStyle(node);
+      };
+
+      // Does this node OWN a click handler? Deliberately excludes cursor:pointer (#2071).
       const ownsClickHandler = (node) => {
         if (!node || node.nodeType !== 1) return false;
         const tag = node.tagName.toLowerCase();
@@ -276,35 +473,31 @@ export function boundingRectResolvedJs(opts: { skipScroll?: boolean; forClick?: 
         } catch (e) {}
         return false;
       };
-      // A retarget destination just needs to look clickable; here cursor:pointer
-      // IS a useful signal (the ancestor is where it was set).
       const isClickableAncestor = (node) => {
         if (ownsClickHandler(node)) return true;
-        try { return window.getComputedStyle(node).cursor === 'pointer'; } catch (e) { return false; }
+        try { return getStyle(node).cursor === 'pointer'; } catch (e) { return false; }
       };
 
-      // #2071: if the resolved node owns no click handler but a nearby ancestor
-      // is clickable, aim at that ancestor so the handler fires.
+      const nextParent = (node) => {
+        if (!node) return null;
+        if (node.parentElement) return node.parentElement;
+        const root = typeof node.getRootNode === 'function' ? node.getRootNode() : null;
+        return root && root.host ? root.host : null;
+      };
+
       let target = el;
       let retargeted = false;
       if (!ownsClickHandler(el)) {
-        let a = el.parentElement, hops = 0;
+        let a = nextParent(el), hops = 0;
         while (a && hops < 4) {
           if (isClickableAncestor(a)) { target = a; retargeted = true; break; }
-          a = a.parentElement; hops++;
+          a = nextParent(a); hops++;
         }
       }
 
       const rect = target.getBoundingClientRect();
       const w = Math.round(rect.width);
       const h = Math.round(rect.height);
-      // #2674: a retargeted ancestor usually spans sibling rows or padding, so
-      // its centre can be empty space where a trusted click hits the container
-      // background while the hit-test still answers with the container itself —
-      // the click reports success without activating what was resolved. Aim
-      // inside the resolved element's own box instead; events there still
-      // bubble to the ancestor's handler, so #2071 keeps working. A resolved
-      // element with no measurable box keeps the ancestor centre.
       const selfRect = retargeted ? el.getBoundingClientRect() : rect;
       const aim = (selfRect.width > 0 && selfRect.height > 0) ? selfRect : rect;
       const hitTarget = aim === selfRect ? el : target;
@@ -312,32 +505,57 @@ export function boundingRectResolvedJs(opts: { skipScroll?: boolean; forClick?: 
       let y = aim.top + aim.height / 2;
       const visible = w > 0 && h > 0;
 
-      // #2076: verify the click point actually lands on the target. A trusted
-      // CDP click hit-tests at (x,y) and delivers the event to whatever is
-      // topmost there — an overlay/sibling can silently swallow it. Classify:
-      //   'target'   — the point is the target or a light-DOM descendant.
-      //   'ancestor' — the point is an ANCESTOR of the target. This is the
-      //                open-shadow-DOM case (elementFromPoint returns the shadow
-      //                *host*, not the shadow content) and the "point sits over
-      //                the target's own wrapper background" case. In both a CDP
-      //                click at (x,y) still reaches the target — CDP hit-testing
-      //                pierces shadow roots, and light-DOM clicks bubble up — so
-      //                it is trustworthy, unlike an unrelated overlay.
-      //   'other'    — an unrelated element covers the point (the real overlay
-      //                bug); the caller then dispatches a direct DOM click.
+      const deepAt = (doc, px, py) => {
+        if (!doc || typeof doc.elementFromPoint !== 'function') return null;
+        let cur = doc.elementFromPoint(px, py);
+        const seen = new Set();
+        while (
+          cur
+          && cur.shadowRoot
+          && typeof cur.shadowRoot.elementFromPoint === 'function'
+          && !seen.has(cur)
+        ) {
+          seen.add(cur);
+          const inner = cur.shadowRoot.elementFromPoint(px, py);
+          if (!inner || inner === cur) break;
+          cur = inner;
+        }
+        return cur;
+      };
+
+      const containsDeep = (container, node) => {
+        if (!container || !node) return false;
+        if (container === node) return true;
+        if (typeof container.contains === 'function' && container.contains(node)) return true;
+        let cur = node;
+        let guard = 0;
+        while (cur && guard++ < 128) {
+          if (cur === container) return true;
+          cur = nextParent(cur);
+        }
+        return false;
+      };
+
+      const hitDoc = el.ownerDocument || document;
       const hitClass = (px, py) => {
         let at = null;
-        try { at = document.elementFromPoint(px, py); } catch (e) { return 'none'; }
+        try { at = deepAt(hitDoc, px, py); } catch (e) { return 'none'; }
         if (!at) return 'none';
-        if (at === hitTarget || hitTarget.contains(at)) return 'target';
-        if (at.contains && at.contains(hitTarget)) return 'ancestor';
+        if (frames.length > 0 && typeof document !== 'undefined' && hitDoc !== document && typeof document.elementFromPoint === 'function') {
+          try {
+            const topAt = deepAt(document, px + frameOffset.x, py + frameOffset.y);
+            if (topAt && topAt !== frames[0] && !containsDeep(frames[0], topAt) && !containsDeep(topAt, frames[0])) {
+              return 'other';
+            }
+          } catch (_) {}
+        }
+        if (at === hitTarget || containsDeep(hitTarget, at)) return 'target';
+        if (containsDeep(at, hitTarget)) return 'ancestor';
         return 'other';
       };
+
       let hit = visible ? hitClass(x, y) : 'none';
       if (visible && hit !== 'target' && hit !== 'ancestor') {
-        // Probe inside the aim box, not the retargeted ancestor's: an ancestor
-        // probe can land on a sibling or empty gap and activate the wrong
-        // thing. See #2674.
         const cands = [
           [aim.left + aim.width * 0.5, aim.top + aim.height * 0.25],
           [aim.left + aim.width * 0.25, aim.top + aim.height * 0.5],
@@ -352,7 +570,15 @@ export function boundingRectResolvedJs(opts: { skipScroll?: boolean; forClick?: 
           if (hc === 'target' || hc === 'ancestor') { x = px; y = py; hit = hc; break; }
         }
       }
-      return { x, y, w, h, visible, hit, retargeted };
+      return {
+        x: x + frameOffset.x,
+        y: y + frameOffset.y,
+        w,
+        h,
+        visible,
+        hit,
+        retargeted,
+      };
     })()
   `;
 }
@@ -360,10 +586,6 @@ export function boundingRectResolvedJs(opts: { skipScroll?: boolean; forClick?: 
 /**
  * Generate JS for click that uses the unified resolver.
  * Assumes resolveTargetJs has been called and __resolved is set.
- *
- * This is the JS fallback path. BasePage.click uses boundingRectResolvedJs for
- * the CDP-primary path and only reaches this when native click is unavailable
- * or the target has no usable rect.
  */
 export function clickResolvedJs(opts: { skipScroll?: boolean } = {}): string {
   const shouldScroll = opts.skipScroll ? 'false' : 'true';
@@ -380,7 +602,8 @@ export function clickResolvedJs(opts: { skipScroll?: boolean } = {}): string {
 }
 
 /**
- * Generate JS for type that uses the unified resolver.
+ * Generate JS for type / DOM fill fallback that uses the unified resolver.
+ * Supports empty-string clear (`""`), cross-frame prototype setters, and contenteditable.
  */
 export function typeResolvedJs(text: string): string {
   const safeText = JSON.stringify(text);
@@ -388,28 +611,44 @@ export function typeResolvedJs(text: string): string {
     (() => {
       const el = window.__resolved;
       if (!el) throw new Error('No resolved element');
+      const doc = el.ownerDocument || document;
+      const view = doc.defaultView || window;
       el.focus();
       if (el.isContentEditable) {
-        const sel = window.getSelection();
-        const range = document.createRange();
+        const sel = view.getSelection ? view.getSelection() : window.getSelection();
+        const range = doc.createRange();
         range.selectNodeContents(el);
-        sel.removeAllRanges();
-        sel.addRange(range);
-        document.execCommand('delete', false);
-        document.execCommand('insertText', false, ${safeText});
-        el.dispatchEvent(new Event('input', { bubbles: true }));
+        if (sel) {
+          sel.removeAllRanges();
+          sel.addRange(range);
+        }
+        if (typeof doc.execCommand === 'function') {
+          doc.execCommand('delete', false);
+          if (${safeText}) doc.execCommand('insertText', false, ${safeText});
+        } else if (typeof document.execCommand === 'function') {
+          document.execCommand('delete', false);
+          if (${safeText}) document.execCommand('insertText', false, ${safeText});
+        } else {
+          range.deleteContents();
+          if (${safeText}) el.textContent = ${safeText};
+        }
+        if (${safeText} === '' && (el.innerText || el.textContent)) {
+          el.textContent = '';
+        }
+        el.dispatchEvent(new view.Event('input', { bubbles: true }));
       } else {
-        const proto = el instanceof HTMLTextAreaElement
-          ? HTMLTextAreaElement.prototype
-          : HTMLInputElement.prototype;
+        const tag = el.tagName ? el.tagName.toLowerCase() : '';
+        const proto = tag === 'textarea'
+          ? (view.HTMLTextAreaElement || HTMLTextAreaElement).prototype
+          : (view.HTMLInputElement || HTMLInputElement).prototype;
         const nativeSetter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
         if (nativeSetter) {
           nativeSetter.call(el, ${safeText});
         } else {
           el.value = ${safeText};
         }
-        el.dispatchEvent(new Event('input', { bubbles: true }));
-        el.dispatchEvent(new Event('change', { bubbles: true }));
+        el.dispatchEvent(new view.Event('input', { bubbles: true }));
+        el.dispatchEvent(new view.Event('change', { bubbles: true }));
       }
       return 'typed';
     })()
@@ -424,13 +663,18 @@ export type FillResolvedResult =
 /**
  * Prepare the resolved element for native CDP Input.insertText.
  *
- * This preserves `browser type`'s existing "replace current text" semantics:
- * focus the editable target, select its current contents, then let CDP insert
- * real browser text input so rich editors can update their internal state.
+ * Focuses the editable target, clears any existing value/selection so both
+ * non-empty `insertText(text)` AND empty-string `fill(ref, '')` leave the
+ * exact requested value, and supports `number` / `date` / `time` /
+ * `datetime-local` / `month` / `week` inputs where `setSelectionRange` throws.
  */
-export function prepareNativeTypeResolvedJs(opts: { skipScroll?: boolean; skipFocus?: boolean } = {}): string {
+export function prepareNativeTypeResolvedJs(
+  opts: { skipScroll?: boolean; skipFocus?: boolean; clear?: boolean } = {},
+): string {
   const shouldScroll = opts.skipScroll ? 'false' : 'true';
   const shouldFocus = opts.skipFocus ? 'false' : 'true';
+  const shouldClear = opts.clear === false ? 'false' : 'true';
+  const allowedTypes = JSON.stringify(EDITABLE_INPUT_TYPES);
   return `
     (() => {
       const original = window.__resolved;
@@ -439,29 +683,52 @@ export function prepareNativeTypeResolvedJs(opts: { skipScroll?: boolean; skipFo
       function nearestContentEditableHost(el) {
         let current = el;
         while (current && current.nodeType === 1) {
-          if (current.hasAttribute && current.hasAttribute('contenteditable')) return current;
+          if (current.hasAttribute && current.hasAttribute('contenteditable')) {
+            return current.getAttribute('contenteditable') === 'false' ? null : current;
+          }
           current = current.parentElement;
         }
         return el.isContentEditable ? el : null;
       }
 
-      const editableHost = original.isContentEditable ? nearestContentEditableHost(original) : null;
-      const inputTypes = new Set(['', 'text', 'search', 'url', 'tel', 'email', 'password']);
-      const isInput = original instanceof HTMLInputElement;
-      const isTextarea = original instanceof HTMLTextAreaElement;
-      const isTextControl = isTextarea || (isInput && inputTypes.has((original.getAttribute('type') || original.type || '').toLowerCase()));
+      const ceAttr = original.getAttribute ? original.getAttribute('contenteditable') : null;
+      const isCe = original.isContentEditable || (ceAttr !== null && ceAttr.toLowerCase() !== 'false');
+      const rawHost = isCe ? nearestContentEditableHost(original) : null;
+      const editableHost = rawHost
+        && rawHost.getAttribute?.('aria-readonly') !== 'true'
+        && !rawHost.closest?.(':disabled, [aria-disabled="true"], [inert]')
+        ? rawHost
+        : null;
+      const inputTypes = new Set(${allowedTypes});
+      const origTag = original.tagName ? original.tagName.toLowerCase() : '';
+      const isInput = origTag === 'input';
+      const isTextarea = origTag === 'textarea';
+      const inputType = isInput ? (original.getAttribute('type') || original.type || '').toLowerCase() : '';
+      const isBlockedControl = Boolean(
+        original.disabled
+        || original.readOnly
+        || original.hasAttribute?.('disabled')
+        || original.hasAttribute?.('readonly')
+        || original.getAttribute?.('aria-readonly') === 'true'
+        || original.closest?.(':disabled, [aria-disabled="true"], [inert]'),
+      );
+      const isTextControl = (isTextarea || (isInput && inputTypes.has(inputType))) && !isBlockedControl;
       const el = editableHost || (isTextControl ? original : null);
 
       if (!el) {
         return {
           ok: false,
           reason: 'not_editable',
-          tag: original.tagName ? original.tagName.toLowerCase() : '',
+          tag: origTag,
+          ...(isInput ? { type: inputType } : {}),
         };
       }
 
+      const doc = el.ownerDocument || document;
+      const view = doc.defaultView || window;
+
       window.__resolved = el;
-      if (${shouldScroll}) el.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'nearest' });
+      if (${shouldScroll}) el.scrollIntoView?.({ behavior: 'instant', block: 'center', inline: 'nearest' });
       if (${shouldFocus}) {
         try {
           el.focus({ preventScroll: true });
@@ -471,12 +738,24 @@ export function prepareNativeTypeResolvedJs(opts: { skipScroll?: boolean; skipFo
       }
 
       if (editableHost) {
-        const sel = window.getSelection();
+        const sel = view.getSelection ? view.getSelection() : window.getSelection();
         if (!sel) return { ok: false, reason: 'selection_unavailable', mode: 'contenteditable' };
-        const range = document.createRange();
+        const range = doc.createRange();
         range.selectNodeContents(el);
         sel.removeAllRanges();
         sel.addRange(range);
+        if (${shouldClear} && (el.innerText || el.textContent)) {
+          let deleted = false;
+          try {
+            if (typeof doc.execCommand === 'function') {
+              deleted = doc.execCommand('delete', false);
+            }
+          } catch (_) {}
+          if (!deleted || (typeof el.innerText === 'string' ? el.innerText : (el.textContent || '')) !== '') {
+            range.deleteContents();
+            el.dispatchEvent(new view.Event('input', { bubbles: true }));
+          }
+        }
         return { ok: true, mode: 'contenteditable' };
       }
 
@@ -494,7 +773,24 @@ export function prepareNativeTypeResolvedJs(opts: { skipScroll?: boolean; skipFo
         }
       } catch (_) {}
 
-      return selected
+      let cleared = false;
+      if (${shouldClear}) {
+        try {
+          if (String(el.value || '') !== '') {
+            const proto = isTextarea
+              ? (view.HTMLTextAreaElement || HTMLTextAreaElement).prototype
+              : (view.HTMLInputElement || HTMLInputElement).prototype;
+            const nativeSetter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+            if (nativeSetter) nativeSetter.call(el, '');
+            else el.value = '';
+            el.dispatchEvent(new view.Event('input', { bubbles: true }));
+            el.dispatchEvent(new view.Event('change', { bubbles: true }));
+          }
+          cleared = String(el.value || '') === '';
+        } catch (_) {}
+      }
+
+      return (selected || cleared)
         ? { ok: true, mode: isTextarea ? 'textarea' : 'input' }
         : { ok: false, reason: 'selection_unavailable', mode: isTextarea ? 'textarea' : 'input' };
     })()
@@ -503,8 +799,6 @@ export function prepareNativeTypeResolvedJs(opts: { skipScroll?: boolean; skipFo
 
 /**
  * Verify the exact value/text currently held by the resolved editable target.
- * Assumes resolveTargetJs and prepareNativeTypeResolvedJs have already set
- * `window.__resolved` to the normalized editable host.
  */
 export function verifyFilledResolvedJs(expected: string): string {
   const safeText = JSON.stringify(expected);
@@ -514,9 +808,11 @@ export function verifyFilledResolvedJs(expected: string): string {
       if (!el) return { ok: false, reason: 'no_resolved_element' };
 
       const tag = el.tagName ? el.tagName.toLowerCase() : '';
-      const isInput = el instanceof HTMLInputElement;
-      const isTextarea = el instanceof HTMLTextAreaElement;
-      const mode = el.isContentEditable
+      const ceAttr = el.getAttribute ? el.getAttribute('contenteditable') : null;
+      const isCe = el.isContentEditable || (ceAttr !== null && ceAttr.toLowerCase() !== 'false');
+      const isInput = tag === 'input';
+      const isTextarea = tag === 'textarea';
+      const mode = isCe
         ? 'contenteditable'
         : isTextarea
           ? 'textarea'
@@ -533,7 +829,9 @@ export function verifyFilledResolvedJs(expected: string): string {
         };
       }
 
-      const actual = mode === 'contenteditable' ? (el.innerText || '') : String(el.value || '');
+      const actual = mode === 'contenteditable'
+        ? (typeof el.innerText === 'string' ? el.innerText : (el.textContent || ''))
+        : String(el.value ?? '');
       return {
         ok: actual === ${safeText},
         actual,
@@ -547,7 +845,6 @@ export function verifyFilledResolvedJs(expected: string): string {
 
 /**
  * Generate JS for scrollTo that uses the unified resolver.
- * Assumes resolveTargetJs has been called and __resolved is set.
  */
 export function scrollResolvedJs(opts: { skipScroll?: boolean } = {}): string {
   const shouldScroll = opts.skipScroll ? 'false' : 'true';
@@ -608,13 +905,16 @@ export function selectResolvedJs(option: string): string {
     (() => {
       const el = window.__resolved;
       if (!el) throw new Error('No resolved element');
-      if (el.tagName !== 'SELECT') return { error: 'Not a <select>' };
+      if (!el.tagName || el.tagName.toUpperCase() !== 'SELECT') return { error: 'Not a <select>' };
+      const doc = el.ownerDocument || document;
+      const view = doc.defaultView || window;
       const match = Array.from(el.options).find(o => o.text.trim() === ${safeOption} || o.value === ${safeOption});
       if (!match) return { error: 'Option not found', available: Array.from(el.options).map(o => o.text.trim()) };
-      const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')?.set;
+      const proto = (view.HTMLSelectElement || HTMLSelectElement).prototype;
+      const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
       if (setter) setter.call(el, match.value); else el.value = match.value;
-      el.dispatchEvent(new Event('input', { bubbles: true }));
-      el.dispatchEvent(new Event('change', { bubbles: true }));
+      el.dispatchEvent(new view.Event('input', { bubbles: true }));
+      el.dispatchEvent(new view.Event('change', { bubbles: true }));
       return { selected: match.text };
     })()
   `;

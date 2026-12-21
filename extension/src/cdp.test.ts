@@ -851,3 +851,131 @@ describe('frame dispatch boundaries', () => {
       expect.objectContaining({ expression: 'submit()' }));
   });
 });
+
+describe('OOPIF dialog tracking, handleJavaScriptDialog, and console ring buffer', () => {
+  beforeEach(() => vi.resetModules());
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it('maps OOPIF frameTarget dialog events back to parent tabId, aborts in-flight frame eval immediately, and never leaks defaultPrompt', async () => {
+    const { chrome, debuggerApi, debuggerEventListeners } = createChromeMock();
+    let resolveHangingEval: (() => void) | undefined;
+    debuggerApi.getTargets = vi.fn(async () => [
+      { id: 'oopif-dialog-target', type: 'other', tabId: 1, url: 'https://frame.example/pay' },
+    ]);
+    debuggerApi.sendCommand = vi.fn(async (target: any, method: string, params?: any): Promise<any> => {
+      if (target?.targetId === 'oopif-dialog-target' && method === 'Runtime.evaluate' && params?.expression === 'triggerConfirm()') {
+        return new Promise<any>((resolve) => {
+          resolveHangingEval = () => resolve({});
+          setTimeout(() => {
+            for (const fn of debuggerEventListeners) {
+              // Chrome fires OOPIF dialog event with source.targetId and NO source.tabId!
+              (fn as any)(
+                { targetId: 'oopif-dialog-target' },
+                'Page.javascriptDialogOpening',
+                {
+                  type: 'prompt',
+                  message: 'Enter verification code',
+                  url: 'https://frame.example/pay',
+                  defaultPrompt: 'SUPER_SECRET_DEFAULT_PROMPT',
+                },
+              );
+            }
+          }, 10);
+        });
+      }
+      if (method === 'Runtime.evaluate') return { result: { value: 'resumed-ok' } };
+      return {};
+    });
+    vi.stubGlobal('chrome', chrome);
+
+    const mod = await import('./cdp');
+    mod.registerListeners();
+    mod.registerFrameTracking();
+
+    // In-flight OOPIF evaluation aborts immediately instead of hanging 60s
+    await expect(mod.evaluateInFrame(1, 'triggerConfirm()', 'oopif-dialog-target')).rejects.toMatchObject({
+      code: 'command_result_unknown',
+    });
+    resolveHangingEval?.();
+
+    // Subsequent evaluate on parent tab is blocked with exact #2725 message (no defaultPrompt leak!)
+    await expect(mod.evaluate(1, 'document.title')).rejects.toThrow(/^JavaScript dialog is open on tab 1\.$/);
+
+    // Status exposes { type, message, url, openedAt } without defaultPrompt
+    const status = await mod.handleJavaScriptDialog(1, 'status');
+    expect(status.open).toBe(true);
+    expect(status.dialog).toMatchObject({
+      type: 'prompt',
+      message: 'Enter verification code',
+      url: 'https://frame.example/pay',
+    });
+    expect(status.dialog).not.toHaveProperty('defaultPrompt');
+    expect(JSON.stringify(status)).not.toContain('SUPER_SECRET_DEFAULT_PROMPT');
+
+    // Accepting routes Page.handleJavaScriptDialog to the OOPIF targetId and unblocks tab 1 immediately
+    const accepted = await mod.handleJavaScriptDialog(1, 'accept', '123456');
+    expect(accepted).toMatchObject({ open: false, handled: 'accept' });
+    expect(debuggerApi.sendCommand).toHaveBeenCalledWith(
+      { targetId: 'oopif-dialog-target' },
+      'Page.handleJavaScriptDialog',
+      { accept: true, promptText: '123456' },
+    );
+    await expect(mod.evaluate(1, 'document.title')).resolves.toBe('resumed-ok');
+  });
+
+  it('buffers Runtime.consoleAPICalled & Runtime.exceptionThrown up to 200 entries per tab and filters by level', async () => {
+    const { chrome, debuggerEventListeners } = createChromeMock();
+    vi.stubGlobal('chrome', chrome);
+
+    const mod = await import('./cdp');
+    mod.registerListeners();
+    await mod.ensureAttached(1);
+
+    const emit = (method: string, params: Record<string, unknown>) => {
+      for (const fn of debuggerEventListeners) fn({ tabId: 1 }, method, params);
+    };
+
+    for (let i = 0; i < 205; i++) {
+      emit('Runtime.consoleAPICalled', {
+        type: i === 203 ? 'warning' : 'log',
+        args: [{ type: 'string', value: `msg-${i}` }],
+        timestamp: 1_760_000_000_000 + i,
+        stackTrace: { callFrames: [{ url: 'https://x.com/app.js', lineNumber: i }] },
+      });
+    }
+    emit('Runtime.exceptionThrown', {
+      timestamp: 1_760_000_000_999,
+      exceptionDetails: {
+        text: 'Uncaught',
+        url: 'https://x.com/crash.js',
+        lineNumber: 42,
+        exception: { description: 'TypeError: boom' },
+      },
+    });
+
+    // Ring buffer capped at 200 (entries 0..5 evicted)
+    const all = mod.readConsoleMessages(1);
+    expect(all).toHaveLength(200);
+    expect(all[0].text).toBe('msg-6');
+    expect(all.at(-1)).toMatchObject({
+      type: 'exception',
+      text: 'TypeError: boom',
+      url: 'https://x.com/crash.js',
+      lineNumber: 42,
+    });
+
+    const warnings = mod.readConsoleMessages(1, { level: 'warn' });
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0].text).toBe('msg-203');
+
+    const errors = mod.readConsoleMessages(1, { level: 'error' });
+    expect(errors).toHaveLength(1);
+    expect(errors[0].text).toBe('TypeError: boom');
+
+    await mod.detach(1);
+    expect(mod.readConsoleMessages(1)).toEqual([]);
+  });
+});

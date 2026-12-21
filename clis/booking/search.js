@@ -262,7 +262,7 @@ cli({
 
     // Booking lazy-loads price cells; wait for at least the first card price to settle.
     try {
-      await page.wait('selector', '[data-testid=property-card]', { timeoutMs: 20000 });
+      await page.wait({ selector: '[data-testid=property-card]', timeout: 20 });
     } catch (_) {
       // selector wait is best-effort — extractor handles empty case explicitly
     }
