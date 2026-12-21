@@ -6,9 +6,9 @@
 
 import { release } from 'node:os';
 import { DEFAULT_DAEMON_PORT, OFFICIAL_EXTENSION_ID } from './constants.js';
-import { MIN_JOURNAL_EXTENSION_VERSION, sendCommand, setDaemonCommandTimeoutSeconds, supportsCommandJournal } from './browser/daemon-client.js';
+import { BrowserCommandError, MIN_JOURNAL_EXTENSION_VERSION, sendCommand, setDaemonCommandTimeoutSeconds, supportsCommandJournal } from './browser/daemon-client.js';
 import { getDaemonHealth } from './browser/daemon-transport.js';
-import { getErrorMessage } from './errors.js';
+import { BrowserConnectError, getErrorMessage } from './errors.js';
 import { getRuntimeLabel } from './runtime-detect.js';
 import { getCachedLatestExtensionVersion, isAppManagedRuntime } from './update-check.js';
 import type { BrowserProfileStatus } from './browser/daemon-transport.js';
@@ -51,12 +51,16 @@ function satisfiesRange(version: string, range: string): boolean {
 export type DoctorOptions = {
   yes?: boolean;
   cliVersion?: string;
+  /** Profile alias or contextId from the global --profile flag. */
+  profile?: string;
 };
 
 export type ConnectivityResult = {
   ok: boolean;
   error?: string;
   durationMs: number;
+  /** The probe was rejected only because no single browser profile could be selected. */
+  blockedByProfileSelection?: boolean;
 };
 
 
@@ -71,6 +75,8 @@ export type DoctorReport = {
   extensionConnected: boolean;
   extensionFlaky?: boolean;
   extensionId?: string;
+  /** Several profiles are connected and none was selected, so unscoped commands cannot route. */
+  profileRequired?: boolean;
   extensionVersion?: string;
   extensionOutdated?: boolean;
   latestExtensionVersion?: string;
@@ -85,7 +91,11 @@ export type DoctorReport = {
  * Test connectivity with a daemon-to-extension command that does not resolve a
  * page or create a Browser Bridge container window.
  */
-export async function checkConnectivity(opts?: { timeout?: number }): Promise<ConnectivityResult> {
+export async function checkConnectivity(opts?: {
+  timeout?: number;
+  contextId?: string;
+  preferredContextId?: string;
+}): Promise<ConnectivityResult> {
   const start = Date.now();
   const timeoutSeconds = opts?.timeout ?? DOCTOR_LIVE_TIMEOUT_SECONDS;
   // This is a health probe: shrink the transport's per-command deadline so a
@@ -96,10 +106,19 @@ export async function checkConnectivity(opts?: { timeout?: number }): Promise<Co
       domain: 'opencli-probe.invalid',
       session: DOCTOR_SESSION,
       surface: 'browser',
+      ...(opts?.contextId ? { contextId: opts.contextId } : {}),
+      ...(opts?.preferredContextId ? { preferredContextId: opts.preferredContextId } : {}),
     });
     return { ok: true, durationMs: Date.now() - start };
   } catch (err) {
-    return { ok: false, error: getErrorMessage(err), durationMs: Date.now() - start };
+    const blockedByProfileSelection = (err instanceof BrowserCommandError && err.code === 'profile_required')
+      || (err instanceof BrowserConnectError && err.kind === 'profile-required');
+    return {
+      ok: false,
+      error: getErrorMessage(err),
+      durationMs: Date.now() - start,
+      ...(blockedByProfileSelection ? { blockedByProfileSelection: true } : {}),
+    };
   } finally {
     setDaemonCommandTimeoutSeconds(null);
   }
@@ -112,16 +131,22 @@ function isWslEnvironment(): boolean {
 }
 
 export async function runBrowserDoctor(opts: DoctorOptions = {}): Promise<DoctorReport> {
+  // Resolve the profile the same way command dispatch does: --profile, then
+  // OPENCLI_PROFILE, then the configured default (#2259).
+  const selection = resolveProfileSelection(opts.profile);
+  const route = profileRouteParams(selection);
+
   // Live connectivity is the core of doctor. The command transport doubles as
   // daemon auto-start and validates end-to-end Browser Bridge health.
-  const connectivity = await checkConnectivity();
+  const connectivity = await checkConnectivity(route);
 
-  // Single status read *after* connectivity side-effects settle. Threads the
-  // profile selection like command dispatch does, so a configured default is
-  // arbitrated instead of read as multi-profile ambiguity (#2259).
-  const health = await getDaemonHealth(profileRouteParams(resolveProfileSelection()));
+  // Single status read *after* connectivity side-effects settle, routed to the
+  // same profile so a selection is arbitrated instead of read as multi-profile
+  // ambiguity.
+  const health = await getDaemonHealth(route);
   const daemonRunning = health.state !== 'stopped';
   const extensionConnected = health.state === 'ready';
+  const profileRequired = health.state === 'profile-required';
   const daemonFlaky = connectivity.ok && !daemonRunning;
   const extensionFlaky = connectivity.ok && health.state === 'no-extension';
   const daemonStale = isDaemonStale(health.status, opts.cliVersion);
@@ -131,6 +156,14 @@ export async function runBrowserDoctor(opts: DoctorOptions = {}): Promise<Doctor
   const allowedExtensionIds = health.status?.allowedExtensionIds;
   let extensionOutdated = false;
   const adapterShadows = findShadowedUserAdapters();
+
+  // A persisted default profile routinely outlives the extension instance it
+  // names (reinstalls regenerate the contextId). An explicitly selected
+  // profile does not use the default, so it is not checked there.
+  const profileConfig = loadProfileConfig();
+  const defaultContextId = profileConfig.defaultContextId;
+  const staleDefault = selection?.source !== 'explicit' && !!defaultContextId && !!profiles?.length
+    && !profiles.some((p) => p.contextId === defaultContextId);
 
   const issues: string[] = [];
   if (daemonFlaky) {
@@ -152,7 +185,9 @@ export async function runBrowserDoctor(opts: DoctorOptions = {}): Promise<Doctor
   } else if (daemonRunning && !extensionConnected) {
     if (health.state === 'profile-required') {
       issues.push(
-        'Multiple Chrome profiles are connected to the daemon, but no default profile was selected.\n' +
+        (staleDefault
+          ? 'Multiple Chrome profiles are connected to the daemon and the default profile is not connected, so no profile could be selected.\n'
+          : 'Multiple Chrome profiles are connected to the daemon, but no default profile is set.\n') +
         '  Run opencli profile list, then opencli profile use <name>, or pass --profile <name>.',
       );
     } else if (health.state === 'profile-disconnected') {
@@ -190,23 +225,22 @@ export async function runBrowserDoctor(opts: DoctorOptions = {}): Promise<Doctor
       '  Reload or reinstall the extension from: https://github.com/jackwener/opencli/releases',
     );
   }
-  if (!connectivity.ok) {
+  // A probe rejected only for lack of a profile selection fails for the reason
+  // already reported above. Any other probe failure is reported as such.
+  if (!connectivity.ok && !(profileRequired && connectivity.blockedByProfileSelection)) {
     issues.push(`Browser connectivity test failed: ${connectivity.error ?? 'unknown'}`);
   }
-  // Stale default detection: a persisted default profile routinely outlives
-  // the extension instance it names (reinstalls regenerate the contextId).
-  // Commands keep working via the daemon's single-profile fallback, but the
-  // user should refresh the default so multi-profile setups stay predictable.
-  const profileConfig = loadProfileConfig();
-  const staleDefault = profileConfig.defaultContextId;
-  if (staleDefault && profiles?.length && !profiles.some((p) => p.contextId === staleDefault)) {
-    const alias = aliasForContextId(profileConfig, staleDefault);
-    const label = alias ? `${alias} (${staleDefault})` : staleDefault;
+  // With one profile online, commands keep working via the daemon's
+  // single-profile fallback, but the user should refresh the default so
+  // multi-profile setups stay predictable.
+  if (staleDefault && defaultContextId && profiles?.length) {
+    const alias = aliasForContextId(profileConfig, defaultContextId);
+    const label = alias ? `${alias} (${defaultContextId})` : defaultContextId;
     const fallbackNote = profiles.length === 1
       ? `Commands currently fall back to the only connected profile: ${profiles[0].contextId}.`
       : 'Multiple profiles are connected, so commands will ask you to choose.';
     issues.push(
-      `Default browser profile is stale: ${label} is not connected (the extension instance it names no longer exists).\n` +
+      `Default browser profile is stale: ${label} is not currently connected (its extension instance may have been closed or reinstalled).\n` +
       `  ${fallbackNote}\n` +
       '  Refresh it with: opencli profile list, then opencli profile use <name>.',
     );
@@ -270,6 +304,7 @@ export async function runBrowserDoctor(opts: DoctorOptions = {}): Promise<Doctor
     extensionConnected,
     extensionFlaky,
     extensionId,
+    ...(profileRequired ? { profileRequired: true } : {}),
     extensionVersion,
     extensionOutdated,
     latestExtensionVersion,
@@ -279,6 +314,11 @@ export async function runBrowserDoctor(opts: DoctorOptions = {}): Promise<Doctor
     adapterShadows,
     issues,
   };
+}
+
+function defaultProfileStale(report: DoctorReport): boolean {
+  const defaultContextId = loadProfileConfig().defaultContextId;
+  return !!defaultContextId && !report.profiles?.some((p) => p.contextId === defaultContextId);
 }
 
 export function renderBrowserDoctorReport(report: DoctorReport): string {
@@ -299,8 +339,11 @@ export function renderBrowserDoctorReport(report: DoctorReport): string {
       : 'not running';
   lines.push(`${daemonIcon} Daemon: ${daemonLabel}`);
 
-  // Extension status
-  const extIcon = report.extensionFlaky || report.extensionOutdated || (report.extensionConnected && !report.extensionVersion)
+  // Extension status. With several profiles online, "not connected" only
+  // means no single profile was resolved, so say which case applies.
+  const connectedProfileCount = report.profiles?.filter((p) => p.extensionConnected).length ?? 0;
+  const otherProfilesConnected = !report.extensionConnected && !report.extensionFlaky && connectedProfileCount > 0;
+  const extIcon = report.extensionFlaky || report.extensionOutdated || (report.extensionConnected && !report.extensionVersion) || otherProfilesConnected
     ? '[WARN]'
     : report.extensionConnected ? '[OK]' : '[MISSING]';
   const extUpdateHint = report.extensionVersion && report.latestExtensionVersion && isNewerVersion(report.latestExtensionVersion, report.extensionVersion)
@@ -313,7 +356,15 @@ export function renderBrowserDoctorReport(report: DoctorReport): string {
       : ' (version unknown)';
   const extLabel = report.extensionFlaky
     ? 'unstable (connected during live check, then disconnected)'
-    : report.extensionConnected ? 'connected' : 'not connected';
+    : report.extensionConnected
+      ? 'connected'
+      : !otherProfilesConnected
+        ? 'not connected'
+        : report.profileRequired
+          ? `${connectedProfileCount} profiles connected (${defaultProfileStale(report)
+            ? 'default profile not connected'
+            : 'no default profile set'}; profile selection required)`
+          : `selected profile not connected (${connectedProfileCount} other ${connectedProfileCount === 1 ? 'profile' : 'profiles'} connected)`;
   lines.push(`${extIcon} Extension: ${extLabel}${extVersion}`);
 
   if (report.allowedExtensionIds?.length) {
@@ -337,10 +388,13 @@ export function renderBrowserDoctorReport(report: DoctorReport): string {
 
   // Connectivity
   if (report.connectivity) {
-    const connIcon = report.connectivity.ok ? '[OK]' : '[FAIL]';
+    const blocked = report.profileRequired && !report.connectivity.ok && report.connectivity.blockedByProfileSelection;
+    const connIcon = report.connectivity.ok ? '[OK]' : blocked ? '[WARN]' : '[FAIL]';
     const detail = report.connectivity.ok
       ? `connected in ${(report.connectivity.durationMs / 1000).toFixed(1)}s`
-      : `failed (${report.connectivity.error ?? 'unknown'})`;
+      : blocked
+        ? 'blocked (select a profile with --profile <name> or opencli profile use <name>)'
+        : `failed (${report.connectivity.error ?? 'unknown'})`;
     lines.push(`${connIcon} Connectivity: ${detail}`);
   }
 
