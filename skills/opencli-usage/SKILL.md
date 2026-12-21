@@ -62,9 +62,9 @@ See `opencli-adapter-author` for implementation. `adapter eject` makes an offici
 site editable locally; `adapter reset` removes that local override. Adapter tests
 execute real commands and can perform writes.
 
-`plugin list|install|update|uninstall|create` manages plugin packages. `auth status`
-reports website login facts; `auth refresh` touches sessions. `daemon status|restart|stop`
-manages the bridge process. Read help for the selected capability.
+`auth status` reports website login facts; `auth refresh` touches sessions.
+`daemon status|restart|stop` manages the bridge process. Read help for the selected
+capability.
 
 Bundled skill content is available through `skills list` and
 `skills read opencli-browser -f plain` (omit `-f plain` for JSON).

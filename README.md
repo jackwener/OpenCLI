@@ -146,14 +146,14 @@ Use OpenCLI directly when you want a reliable command instead of a live browser 
 
 ## Extending OpenCLI
 
-If you want to add your own commands, start with the [Extending OpenCLI guide](./docs/guide/extending-opencli.md). README keeps this short; the guide covers the directory layout, source-control model, and install commands.
+If you want to automate new workflows or add your own commands, start with the [Extending OpenCLI guide](./docs/guide/extending-opencli.md). README keeps this short; the guide covers the directory layout, Git workflow, verification fixtures, and agent skills.
 
 | Need | Recommended path |
 |------|------------------|
-| Keep personal website commands in your own Git repo | `opencli plugin create` + `opencli plugin install file://...` |
+| Prototype or run ad-hoc browser flows without an adapter | `opencli browser` + `opencli browser run-code` |
 | Quickly draft a private local adapter | `opencli adapter init <site>/<command>` in `~/.opencli/clis/` |
+| Keep or share custom adapters in your own Git repo | Symlink your repo's `<site>/` folder into `~/.opencli/clis/<site>` |
 | Modify an official adapter locally | `opencli adapter eject <site>` + `opencli adapter reset <site>` |
-| Publish or install third-party commands | `opencli plugin install github:user/repo` |
 
 ### Close temporary browser tabs after use
 
@@ -355,35 +355,6 @@ opencli bilibili hot -v         # Verbose: show pipeline debug steps
 ## Exit Codes
 
 opencli follows Unix `sysexits.h` so CI / scripts can branch on failure mode: `0` success, `66` empty result, `69` Browser Bridge down, `75` timeout, `77` auth required, `78` config error, `130` Ctrl-C. Full reference: [docs/guide/exit-codes.md](./docs/guide/exit-codes.md).
-
-## Plugins
-
-Extend OpenCLI with community-contributed adapters:
-
-```bash
-opencli plugin install github:user/opencli-plugin-my-tool
-opencli plugin list
-opencli plugin update --all
-opencli plugin uninstall my-tool
-```
-
-Albato, Goofish and Taobao use local adapter-subdirectory installation; see the [installation notes](./docs/guide/plugins.md#community-adapter-bundles).
-
-| Plugin | Type | Description |
-|--------|------|-------------|
-| [opencli-plugin-aistudio](https://github.com/a179-sanae/opencli-plugin-aistudio) | JS | Google AI Studio text/multimodal prompts, Nano Banana 3 image generation, TTS audio, Omni/Veo video, and live model discovery |
-| [opencli-plugin-albato](https://github.com/vecyang1/opencli-plugin-albato) | JS | Albato automation workflow management: scenario inspection, start/pause, failure diagnosis, and retry |
-| [opencli-plugin-amap](https://github.com/vecyang1/opencli-plugin-amap) | JS | AutoNavi / 高德地图 spot & route extraction, coordinate decoders (GCJ-02 & WGS-84), and SSR search |
-| [opencli-plugin-claspo](https://github.com/vecyang1/opencli-plugin-claspo) | JS | Claspo widget automation: multi-step appearance extraction, surgical text patching, and live publishing |
-| [opencli-plugin-github-trending](https://github.com/ByteYue/opencli-plugin-github-trending) | JS | GitHub Trending repositories |
-| [opencli-plugin-goofish](https://github.com/vecyang1/opencli-plugin-goofish) | JS | Goofish / 闲鱼 buyer orders, favorites, IM chat, profile, item search, and fulfillment stats |
-| [opencli-plugin-hot-digest](https://github.com/ByteYue/opencli-plugin-hot-digest) | JS | Multi-platform trending aggregator |
-| [opencli-plugin-juejin](https://github.com/Astro-Han/opencli-plugin-juejin) | JS | 稀土掘金 (Juejin) hot articles |
-| [opencli-plugin-taobao](https://github.com/vecyang1/opencli-plugin-taobao) | JS | Taobao buyer chat history, order history, bought shops, favorites, and keyword-based chat summaries |
-| [opencli-plugin-vk](https://github.com/flobo3/opencli-plugin-vk) | JS | VK (VKontakte) wall, feed, and search |
-| [opencli-plugin-x-article-publisher](https://github.com/genoooool/opencli-plugin-x-article-publisher) | JS | Publish Markdown with local images as X long-form Articles via OpenCLI and xPoster |
-
-See [Plugins Guide](./docs/guide/plugins.md) for creating your own plugin.
 
 ## Testing
 

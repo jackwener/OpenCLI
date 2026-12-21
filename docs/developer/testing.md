@@ -10,7 +10,7 @@
 | `extension` | `extension/src/**/*.test.ts` | 使用 mocked Chrome APIs 的 extension 行为 |
 | `adapter` | `clis/**/*.test.{ts,js}` | 站点解析、数据归一化、站点特有错误与 command wiring |
 | `e2e-fixed-port` | `tests/e2e/browser-tabs.test.ts`、`daemon-transport.test.ts` | 真实 daemon 与模拟 extension 的协议；串行运行 |
-| `e2e` | `tests/e2e/` 中配置启用的文件 | 默认只跑离线 CLI、管理命令与 auth contract；真实站点和 GitHub plugin 测试需显式启用 |
+| `e2e` | `tests/e2e/` 中配置启用的文件 | 默认只跑离线 CLI、管理命令与 auth contract；真实站点与文章下载测试需显式启用 |
 | `smoke` | `tests/smoke/` | 公开 API 与命令注册健康检查，无需 Chrome |
 
 ## 本地验证
@@ -63,7 +63,7 @@ Auth 的确定性 CLI contract 在 `auth-contract.test.ts`，站点特有判断�
 可选测试通过环境变量启用：
 
 ```bash
-# 手动运行真实站点、文章下载与 GitHub plugin 测试
+# 手动运行真实站点与文章下载 E2E 测试
 OPENCLI_E2E=1 npm run test:e2e
 
 # 真实 Chrome + extension contract
