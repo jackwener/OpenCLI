@@ -1143,6 +1143,14 @@ describe('executeCommand — site slot pool (OPENCLI_SITE_SLOTS)', () => {
     expect(page.selectTab).not.toHaveBeenCalled();
   });
 
+  it('rejects external backend slots before loading a provider', async () => {
+    vi.stubEnv('OPENCLI_SITE_SLOTS', 'test-slots:1');
+    vi.stubEnv('OPENCLI_BACKEND_MODULE', 'not-loaded');
+    const acquireSpy = vi.spyOn(daemonClient, 'acquireSiteSlot');
+    await expect(executeCommand(pooledCmd('read'), {})).rejects.toThrow(/OPENCLI_SITE_SLOTS.*ephemeral.*external/);
+    expect(acquireSpy).not.toHaveBeenCalled();
+  });
+
   it('rejects pooled direct-CDP execution before acquiring a daemon slot', async () => {
     vi.stubEnv('OPENCLI_SITE_SLOTS', 'test-slots:1');
     vi.stubEnv('OPENCLI_CDP_ENDPOINT', 'http://127.0.0.1:9222');

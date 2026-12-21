@@ -22,7 +22,7 @@ import { getAttributesResolvedJs, getTextResolvedJs, getValueResolvedJs, isAutoc
 import { CliError, EXIT_CODES, getErrorMessage } from '../errors.js';
 import { installCommanderNamespaceStructuredHelp } from '../help.js';
 import { log } from '../logger.js';
-import { requireBrowserBridge } from '../browser/backend.js';
+import { backendModule, checkBackendConflict, requireBrowserBridge } from '../browser/backend.js';
 import type { BrowserWindowMode, IBrowserFactory } from '../runtime.js';
 import type { BrowserDownloadWaitResult, IPage, ScreenshotOptions } from '../types.js';
 
@@ -366,7 +366,7 @@ async function resolveBrowserTargetInSession(
 
 function getBrowserScope(session: string, contextId?: string): string {
   const scope = contextId ? `${contextId}:${session}` : session;
-  const backend = process.env.OPENCLI_BACKEND_MODULE;
+  const backend = backendModule();
   return backend ? `external-${createHash('sha256').update(JSON.stringify([backend, scope])).digest('hex')}` : scope;
 }
 
@@ -639,6 +639,11 @@ export function registerBrowserCommands(program: Command): Command {
       await emitHook('onBeforeExecute', context);
       try {
         await captureCommandOutput(output, async () => {
+          try {
+            checkBackendConflict();
+          } catch (error) {
+            return emitFailure(error);
+          }
           if (process.env.OPENCLI_CDP_ENDPOINT) {
             return emitFailure(new CliError(
               'cdp_endpoint_unsupported',

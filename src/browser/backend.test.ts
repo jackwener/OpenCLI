@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -19,6 +20,7 @@ beforeEach(() => {
   vi.stubEnv('OPENCLI_BACKEND_MODULE', file);
   writeFileSync(file, `
     export default class Fixture {
+      static apiVersion = 1;
       static events = [];
       async connect({ session, surface }) {
         Fixture.events.push(surface);
@@ -48,11 +50,46 @@ async function run(...args: string[]) {
 }
 
 describe('external browser backend', () => {
-  it('checks the module without connecting in doctor', async () => {
+  it('diagnoses the file without executing module code', async () => {
+    writeFileSync(file, 'throw new Error("unexpected import")');
     expect(await run('doctor', '--strict')).toMatchObject({
-      ok: true, data: { backend: 'external', provider: 'Fixture', check: 'module-load' },
+      ok: true, data: {
+        backend: 'external', check: 'file-only', ok: true, cliVersion: expect.any(String),
+        daemonRunning: false, extensionConnected: false, issues: [],
+      },
     });
-    expect(await resolveBrowserFactory()).toHaveProperty('events', []);
+    await expect(resolveBrowserFactory()).rejects.toThrow(/unexpected import/);
+  });
+
+  it('normalizes paths and ignores whitespace-only selection', async () => {
+    vi.stubEnv('OPENCLI_BACKEND_MODULE', '  ' + file + '  ');
+    expect(await resolveBrowserFactory()).toHaveProperty('name', 'Fixture');
+    vi.stubEnv('OPENCLI_BACKEND_MODULE', '   ');
+    expect(await resolveBrowserFactory()).toHaveProperty('name', 'BrowserBridge');
+  });
+
+  it('prioritizes conflicting configuration over unsupported CDP commands', async () => {
+    vi.stubEnv('OPENCLI_CDP_ENDPOINT', 'http://localhost:9222');
+    expect(await run('browser', '--session', 'demo', 'state')).toMatchObject({
+      ok: false, error: { code: 'CONFIG', message: expect.stringContaining('conflicts') },
+    });
+  });
+
+  it.skipIf(process.platform === 'win32')('rejects FIFOs before attempting an import', async () => {
+    const pipe = join(home, 'pipe.mjs');
+    execFileSync('mkfifo', [pipe]);
+    vi.stubEnv('OPENCLI_BACKEND_MODULE', pipe);
+    await expect(resolveBrowserFactory()).rejects.toThrow(/regular file/);
+  });
+
+  it('rejects directories', async () => {
+    vi.stubEnv('OPENCLI_BACKEND_MODULE', home);
+    await expect(resolveBrowserFactory()).rejects.toThrow(/regular file/);
+  });
+
+  it.each(['undefined', '2'])('rejects apiVersion %s', async version => {
+    writeFileSync(file, `export default class Provider { static apiVersion = ${version}; connect() {} close() {} }`);
+    await expect(resolveBrowserFactory()).rejects.toThrow(/apiVersion/);
   });
 
   it('disconnects after browser commands without releasing the named session', async () => {
@@ -92,7 +129,16 @@ describe('external browser backend', () => {
 
   it('reports a missing backend instead of probing the default browser', async () => {
     vi.stubEnv('OPENCLI_BACKEND_MODULE', join(home, 'missing.mjs'));
-    expect(await run('doctor')).toMatchObject({ ok: false, error: { code: 'CONFIG' } });
+    expect(await run('doctor')).toMatchObject({
+      ok: true, data: { ok: false, issues: [expect.stringContaining('regular file')] },
+    });
+  });
+
+  it('uses the standard strict diagnostic error envelope', async () => {
+    vi.stubEnv('OPENCLI_BACKEND_MODULE', home);
+    expect(await run('doctor', '--strict')).toMatchObject({
+      ok: false, error: { code: 'doctor_issues', details: { backend: 'external', ok: false } },
+    });
   });
 
   it.each([['bind'], ['unbind'], ['session', 'list'], ['chrome', 'describe']])(

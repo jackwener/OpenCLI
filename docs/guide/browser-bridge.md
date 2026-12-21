@@ -162,7 +162,7 @@ verification that the application completed the requested action.
 ## External browser backends (experimental)
 
 To use a browser SDK instead of the extension, explicitly select a trusted provider.
-The module runs with your user privileges, including when you run `doctor`.
+The module runs with your user privileges, when a command loads it.
 Only use an absolute path you control. Unset `OPENCLI_BACKEND_MODULE` to restore
 normal routing. Do not combine it with `OPENCLI_CDP_ENDPOINT`.
 
@@ -174,10 +174,11 @@ opencli browser --session demo close
 ```
 
 The module must default-export a class with asynchronous prototype methods
-`connect(options)` and `close()`. Import the types `IBrowserFactory` and `IPage`
-from `@jackwener/opencli/browser/backend`. Pin the OpenCLI version while this API
-is experimental. No discovery or installation step runs. Doctor checks the
-module contract only and does not open a browser.
+`connect(options)` and `close()`. Declare `static apiVersion = 1` on the class.
+The runtime checks this version after import. Internal page and factory types
+are experimental and have no public package export. Pin the OpenCLI version.
+Doctor only checks configuration and regular-file metadata. It never imports
+the module or tests connectivity.
 
 - Each command creates a factory. `connect` returns a page for the requested
   `surface` and `session`. Reject unsupported options such as explicit profile

@@ -1,4 +1,4 @@
-import { loadBrowserBackend, type BrowserBackend } from './browser/backend.js';
+import { backendModule, loadBrowserBackend, type BrowserBackend } from './browser/backend.js';
 import { BrowserBridge, CDPBridge } from './browser/index.js';
 import type { IPage } from './types.js';
 import { TimeoutError } from './errors.js';
@@ -16,7 +16,7 @@ export function getBrowserFactory(): new () => IBrowserFactory {
 }
 
 export async function resolveBrowserFactory(): Promise<BrowserBackend> {
-  const file = process.env.OPENCLI_BACKEND_MODULE;
+  const file = backendModule();
   return file ? loadBrowserBackend(file) : getBrowserFactory();
 }
 

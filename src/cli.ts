@@ -138,19 +138,6 @@ export function createProgram(BUILTIN_CLIS: string, USER_CLIS: string): Command 
     .option('-v, --verbose', 'Debug output')
     .action(async (opts) => {
       applyVerbose(opts);
-      const file = process.env.OPENCLI_BACKEND_MODULE;
-      if (file) {
-        const { loadBrowserBackend } = await import('./browser/backend.js');
-        try {
-          const provider = await loadBrowserBackend(file);
-          const report = { ok: true, backend: 'external', provider: provider.name, check: 'module-load' };
-          if (opts.format === 'plain') console.log(`External browser backend: ${provider.name} (module loaded, connectivity untested)`);
-          else renderOutput(report, { fmt: opts.format });
-        } catch (error) {
-          emitFailure(error);
-        }
-        return;
-      }
       const { runBrowserDoctor, renderBrowserDoctorReport } = await import('./doctor.js');
       const report = await runBrowserDoctor({ cliVersion: PKG_VERSION });
       if (opts.strict && !report.ok) {

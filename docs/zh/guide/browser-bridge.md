@@ -86,8 +86,8 @@ Daemon 为常驻模式，会一直运行直到你显式停止（`opencli daemon 
 
 ## 外部浏览器后端（实验性）
 
-可显式指定一个可信的本地模块来接入其他浏览器 SDK。模块以当前用户的权限执行，
-运行 `doctor` 时也会加载。只使用自己控制的绝对路径。取消设置
+可显式指定一个可信的本地模块来接入其他浏览器 SDK。命令加载模块时会以当前用户的权限执行。
+只使用自己控制的绝对路径。取消设置
 `OPENCLI_BACKEND_MODULE` 即可恢复默认行为。此选项与 `OPENCLI_CDP_ENDPOINT` 互斥。
 
 ```sh
@@ -98,9 +98,9 @@ opencli browser --session demo close
 ```
 
 模块默认导出一个类，在原型上实现异步方法 `connect(options)` 和 `close()`。
-从 `@jackwener/opencli/browser/backend` 导入类型 `IBrowserFactory` 和 `IPage`。
+在类中声明 `static apiVersion = 1`，导入后校验版本。页面和工厂类型为内部实现，
 实验期间建议固定 OpenCLI 版本。OpenCLI 不自动发现或安装模块。
-`doctor` 仅检查模块能否加载和方法是否存在，不连接浏览器。
+`doctor` 只检查配置及常规文件元数据，不导入模块，也不连接浏览器。
 
 - 每条命令创建一个工厂实例。`connect` 按 `surface` 和 `session` 返回页面。
   遇到不支持的选项（如显式指定 Profile）时，应在打开页面前拒绝。
