@@ -19,7 +19,7 @@ import { registerProfileCommands } from './commands/profile.js';
 import { printCompletionScript } from './completion.js';
 import { CliError, EXIT_CODES } from './errors.js';
 import { formatRootAdapterHelpText, installCommanderNamespaceStructuredHelp, installStructuredHelp, rootHelpData, type RootAdapterGroups } from './help.js';
-import { normalizeOutputFormat, OUTPUT_FORMAT_HELP } from './output-format.js';
+import { createOutputFormatParser, normalizeOutputFormat, OUTPUT_FORMAT_HELP } from './output-format.js';
 import { render as renderOutput } from './output.js';
 import { findPackageRoot } from './package-paths.js';
 import { listOpenCliSkills, readOpenCliSkill } from './skills.js';
@@ -98,12 +98,13 @@ export function createProgram(BUILTIN_CLIS: string, USER_CLIS: string): Command 
 
   const authCmd = registerAuthCommands(program);
 
+  const auditFormats = ['table', 'plain', 'json', 'jsonl', 'yaml'] as const;
   program
     .command('convention-audit')
     .description('Scan adapters for agent-native convention violations')
     .argument('[target]', 'site or site/name')
     .option('--site <site>', 'Limit audit to one site')
-    .option('-f, --format <fmt>', 'Output format: table, json, jsonl, yaml', normalizeOutputFormat, 'json')
+    .option('-f, --format <fmt>', `Output format: ${auditFormats.join(', ')}`, createOutputFormatParser(auditFormats), 'json')
     .option('--strict', 'Exit non-zero when violations are found', false)
     .action(async (target, opts) => {
       const { runConventionAudit, renderConventionAuditText } = await import('./convention-audit.js');
