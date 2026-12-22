@@ -115,7 +115,9 @@ OpenCLI merges commands from multiple places into one registry:
 The user sees one unified command tree through `opencli list`.
 `OPENCLI_CONFIG_DIR` selects the config root (default `~/.opencli`).
 `config.json` can omit all built-in adapters (`disableBuiltins`) or named
-sites (`disabledSites`). Filtering happens on the built-in source before
+sites (`disabledSites`), and can optionally pin the Browser Bridge daemon to
+explicit 32-character Chromium extension IDs (`allowedExtensionIds` /
+`OPENCLI_ALLOWED_EXTENSION_IDS`). Filtering happens on the built-in source before
 registration or filesystem import. Local user adapters remain eligible.
 Each manifest is validated as a batch before it can replace a command or
 retire aliases. An invalid manifest falls back to filesystem discovery without
@@ -150,6 +152,12 @@ This path is used for:
 - cookie-backed websites
 - browser automation primitives
 - interactive browser verification
+
+The daemon `/ext` WebSocket endpoint requires a syntactically valid Chromium
+extension `Origin` (`chrome-extension://<32 lowercase a-p chars>`), rejects
+missing or malformed origins, enforces `allowedExtensionIds` when configured,
+and binds each active `contextId` to its owning `(origin, contextId)` pair so
+another extension cannot evict an active profile or settle its pending commands.
 
 The command executor owns one-shot page cleanup across both pre-navigation and adapter execution. It releases the page once after a settled outcome. Persistent sessions, `--keep-tab`, busy sessions, pending dialogs, interrupted navigation and in-flight work retain their page. Closing the transport only drops its local reference.
 

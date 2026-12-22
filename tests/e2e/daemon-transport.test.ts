@@ -22,6 +22,7 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { createServer } from 'node:net';
+import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { installTestBridge, type TestBridge } from './bridge-install.js';
 import WebSocket from 'ws';
@@ -40,6 +41,9 @@ type WireResult = {
   errorHint?: string;
 };
 
+const FAKE_EXT_ID_A = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+const FAKE_EXT_ID_B = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+
 /** Scripted stand-in for the Browser Bridge extension. */
 class FakeExtension {
   private ws: WebSocket | null = null;
@@ -51,9 +55,9 @@ class FakeExtension {
     data: { echo: cmd.action },
   });
 
-  async connect(contextId: string, version = '1.0.22', host = '127.0.0.1'): Promise<void> {
+  async connect(contextId: string, version = '1.0.22', host = '127.0.0.1', extensionId = FAKE_EXT_ID_A): Promise<void> {
     const ws = new WebSocket(`ws://${host}:${install.port}/ext`, {
-      headers: { origin: 'chrome-extension://e2e-fake-extension' },
+      headers: { origin: `chrome-extension://${extensionId}` },
     });
     this.ws = ws;
     await new Promise<void>((resolve, reject) => {
@@ -444,6 +448,96 @@ describe('daemon transport contracts (real daemon)', () => {
     }
   });
 
+  it('rejects /ext upgrades without Origin or with malformed/web Origin (#395)', async () => {
+    const expectUpgradeRejected = async (headers?: Record<string, string>): Promise<void> => {
+      const rejected = await new Promise<boolean>((resolve) => {
+        const ws = new WebSocket(`ws://127.0.0.1:${install.port}/ext`, headers ? { headers } : undefined);
+        ws.once('open', () => { ws.close(); resolve(false); });
+        ws.once('unexpected-response', () => resolve(true));
+        ws.once('error', () => resolve(true));
+      });
+      expect(rejected).toBe(true);
+    };
+
+    await expectUpgradeRejected(undefined);
+    await expectUpgradeRejected({ origin: '' });
+    await expectUpgradeRejected({ origin: 'https://evil.example' });
+    await expectUpgradeRejected({ origin: 'chrome-extension://short-invalid-id' });
+  });
+
+  it('prevents a different extension origin from evicting an active contextId or spoofing its results', async () => {
+    const owner = new FakeExtension();
+    let release: (() => void) | null = null;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    owner.onCommand = (cmd) => {
+      void held.then(() => owner.send({ id: String(cmd.id), ok: true, data: 'from-owner' }));
+      return null;
+    };
+    await owner.connect('ctx-owned', '1.0.28', '127.0.0.1', FAKE_EXT_ID_A);
+
+    // 1. Different extension claiming the same contextId must be rejected with 1008.
+    const hijackClose = await new Promise<{ code: number; reason: string }>((resolve, reject) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${install.port}/ext`, {
+        headers: { origin: `chrome-extension://${FAKE_EXT_ID_B}` },
+      });
+      ws.once('open', () => {
+        ws.send(JSON.stringify({ type: 'hello', contextId: 'ctx-owned', version: '1.0.28', compatRange: '>=1.0.0' }));
+      });
+      ws.once('close', (code, reason) => resolve({ code, reason: reason.toString() }));
+      ws.once('error', reject);
+    });
+    expect(hijackClose.code).toBe(1008);
+
+    // 2. Owner remains connected and another extension under its own contextId cannot spoof owner's command result.
+    const bystander = new FakeExtension();
+    await bystander.connect('ctx-bystander', '1.0.28', '127.0.0.1', FAKE_EXT_ID_B);
+    try {
+      const id = cmdId();
+      const inflight = postCommand({ id, action: 'exec', code: '1', session: 's', surface: 'browser', contextId: 'ctx-owned' });
+      await waitFor(() => owner.dispatchCountFor(id) === 1, 5_000, 'command not dispatched to owner');
+
+      // Bystander attempts to settle owner's pending command id — must be ignored.
+      bystander.send({ id, ok: true, data: 'spoofed' });
+      await new Promise((resolve) => setTimeout(resolve, 150));
+
+      release!();
+      const { status, result } = await inflight;
+      expect(status).toBe(200);
+      expect(result.ok).toBe(true);
+      expect(result.data).toBe('from-owner');
+
+      const statusPayload = await getStatus('?contextId=ctx-owned');
+      expect(statusPayload?.extensionId).toBe(FAKE_EXT_ID_A);
+    } finally {
+      bystander.close();
+      owner.close();
+    }
+  });
+
+  it('allows the same extension origin to reconnect and replace its own contextId socket', async () => {
+    const first = new FakeExtension();
+    await first.connect('ctx-reconnect', '1.0.28', '127.0.0.1', FAKE_EXT_ID_A);
+    const second = new FakeExtension();
+    second.onCommand = (cmd) => ({ id: String(cmd.id), ok: true, data: 'from-reconnected' });
+    await second.connect('ctx-reconnect', '1.0.28', '127.0.0.1', FAKE_EXT_ID_A);
+    try {
+      const { status, result } = await postCommand({
+        id: cmdId(),
+        action: 'exec',
+        code: '1',
+        session: 's',
+        surface: 'browser',
+        contextId: 'ctx-reconnect',
+      });
+      expect(status).toBe(200);
+      expect(result.ok).toBe(true);
+      expect(result.data).toBe('from-reconnected');
+    } finally {
+      first.close();
+      second.close();
+    }
+  });
+
   it('flushes a structured daemon_shutting_down 503 to in-flight dispatched commands on shutdown', async () => {
     const ext = new FakeExtension();
     ext.onCommand = () => null;
@@ -470,4 +564,129 @@ describe('daemon transport contracts (real daemon)', () => {
     daemon = null; // afterAll: nothing left to stop
     ext.close();
   });
+});
+
+describe('daemon opt-in extension ID allowlist (real daemon)', () => {
+  it('fails closed with exit code 78 on invalid OPENCLI_ALLOWED_EXTENSION_IDS', async () => {
+    const badInstall = await installTestBridge();
+    const child = spawn(process.execPath, [path.join(badInstall.app, 'dist/src/daemon.js')], {
+      env: {
+        ...process.env,
+        ...badInstall.env,
+        OPENCLI_ALLOWED_EXTENSION_IDS: 'not-a-valid-id',
+      },
+      stdio: ['ignore', 'ignore', 'pipe'],
+    });
+    let stderr = '';
+    child.stderr?.on('data', (chunk) => { stderr += chunk.toString(); });
+    try {
+      const code = await new Promise<number | null>((resolve) => {
+        const timer = setTimeout(() => { child.kill('SIGKILL'); resolve(null); }, 5_000);
+        child.once('exit', (exitCode) => { clearTimeout(timer); resolve(exitCode); });
+      });
+      expect(code).toBe(78);
+      expect(stderr).toContain('Invalid extension ID');
+    } finally {
+      badInstall.cleanup();
+    }
+  });
+
+  it('accepts listed extension IDs from config.json and rejects unlisted valid IDs on /ext, /ping, and HTTP', async () => {
+    const pinnedInstall = await installTestBridge();
+    const pinnedBase = `http://127.0.0.1:${pinnedInstall.port}`;
+    fs.mkdirSync(pinnedInstall.env.OPENCLI_CONFIG_DIR, { recursive: true });
+    fs.writeFileSync(
+      path.join(pinnedInstall.env.OPENCLI_CONFIG_DIR, 'config.json'),
+      JSON.stringify({ allowedExtensionIds: [FAKE_EXT_ID_A] }),
+      'utf-8',
+    );
+    const child = spawn(process.execPath, [path.join(pinnedInstall.app, 'dist/src/daemon.js')], {
+      env: {
+        ...process.env,
+        ...pinnedInstall.env,
+      },
+      stdio: ['ignore', 'ignore', 'pipe'],
+    });
+    let stderr = '';
+    child.stderr?.on('data', (chunk) => { stderr += chunk.toString(); });
+    try {
+      await waitFor(async () => {
+        try {
+          const res = await fetch(`${pinnedBase}/status`, { headers: HEADERS, signal: AbortSignal.timeout(1_000) });
+          if (!res.ok) return false;
+          const body = await res.json() as { pid?: number };
+          return body.pid === child.pid;
+        } catch {
+          return false;
+        }
+      }, 10_000, `pinned daemon did not start\n${stderr}`);
+
+      // Listed extension: /ping returns ACAO and /ext connects cleanly.
+      const pingAllowed = await fetch(`${pinnedBase}/ping`, {
+        headers: { Origin: `chrome-extension://${FAKE_EXT_ID_A}` },
+        signal: AbortSignal.timeout(2_000),
+      });
+      expect(pingAllowed.status).toBe(200);
+      expect(pingAllowed.headers.get('access-control-allow-origin')).toBe(`chrome-extension://${FAKE_EXT_ID_A}`);
+
+      // Unlisted valid 32-char extension: HTTP /ping returns 403 and /ext upgrade is rejected.
+      const pingBlocked = await fetch(`${pinnedBase}/ping`, {
+        headers: { Origin: `chrome-extension://${FAKE_EXT_ID_B}` },
+        signal: AbortSignal.timeout(2_000),
+      });
+      expect(pingBlocked.status).toBe(403);
+      expect(pingBlocked.headers.get('access-control-allow-origin')).toBeNull();
+
+      const blockedUpgrade = await new Promise<boolean>((resolve) => {
+        const ws = new WebSocket(`ws://127.0.0.1:${pinnedInstall.port}/ext`, {
+          headers: { origin: `chrome-extension://${FAKE_EXT_ID_B}` },
+        });
+        ws.once('open', () => { ws.close(); resolve(false); });
+        ws.once('unexpected-response', () => resolve(true));
+        ws.once('error', () => resolve(true));
+      });
+      expect(blockedUpgrade).toBe(true);
+
+      // Listed extension connects and surfaces extensionId + allowedExtensionIds in /status.
+      const allowedWs = new WebSocket(`ws://127.0.0.1:${pinnedInstall.port}/ext`, {
+        headers: { origin: `chrome-extension://${FAKE_EXT_ID_A}` },
+      });
+      await new Promise<void>((resolve, reject) => {
+        allowedWs.once('open', () => {
+          allowedWs.send(JSON.stringify({ type: 'hello', contextId: 'ctx-pinned', version: '1.0.28', compatRange: '>=1.0.0' }));
+          resolve();
+        });
+        allowedWs.once('error', reject);
+      });
+      try {
+        await waitFor(async () => {
+          const res = await fetch(`${pinnedBase}/status`, { headers: HEADERS, signal: AbortSignal.timeout(2_000) });
+          if (!res.ok) return false;
+          const body = await res.json() as { extensionConnected?: boolean };
+          return body.extensionConnected === true;
+        }, 5_000, 'listed extension did not register');
+
+        const statusRes = await fetch(`${pinnedBase}/status`, { headers: HEADERS, signal: AbortSignal.timeout(2_000) });
+        const statusBody = await statusRes.json() as {
+          extensionId?: string;
+          allowedExtensionIds?: string[];
+          profiles?: Array<{ contextId: string; extensionId?: string }>;
+        };
+        expect(statusBody.extensionId).toBe(FAKE_EXT_ID_A);
+        expect(statusBody.allowedExtensionIds).toEqual([FAKE_EXT_ID_A]);
+        expect(statusBody.profiles?.[0]?.extensionId).toBe(FAKE_EXT_ID_A);
+      } finally {
+        allowedWs.close();
+      }
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) {
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(() => child.kill('SIGKILL'), 3_000);
+          child.once('exit', () => { clearTimeout(timer); resolve(); });
+          child.kill();
+        });
+      }
+      pinnedInstall.cleanup();
+    }
+  }, 30_000);
 });

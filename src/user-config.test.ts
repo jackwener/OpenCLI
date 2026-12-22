@@ -109,4 +109,48 @@ describe('loadUserConfig (#1423)', () => {
       env: { OPENCLI_DISABLE_BUILTINS: 'maybe' },
     })).toThrow(ConfigError);
   });
+
+  it('reads and merges normalized allowedExtensionIds from config.json and OPENCLI_ALLOWED_EXTENSION_IDS', () => {
+    const dir = makeTempDir();
+    const configPath = path.join(dir, 'config.json');
+    const official = 'ildkmabpimmkaediidaifkhjpohdnifk';
+    const localDev = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+    fs.writeFileSync(configPath, JSON.stringify({
+      allowedExtensionIds: [`  ${official.toUpperCase()}  `],
+    }), 'utf-8');
+
+    const fromFileOnly = loadUserConfig({ configPath, env: {} });
+    expect([...fromFileOnly.allowedExtensionIds]).toEqual([official]);
+
+    const merged = loadUserConfig({
+      configPath,
+      env: { OPENCLI_ALLOWED_EXTENSION_IDS: `${localDev}, ${official}` },
+    });
+    expect([...merged.allowedExtensionIds].sort()).toEqual([localDev, official]);
+
+    const emptyDefault = loadUserConfig({ configPath: path.join(dir, 'missing.json'), env: { OPENCLI_ALLOWED_EXTENSION_IDS: '' } });
+    expect([...emptyDefault.allowedExtensionIds]).toEqual([]);
+  });
+
+  it('rejects malformed allowedExtensionIds in config.json or OPENCLI_ALLOWED_EXTENSION_IDS', () => {
+    const dir = makeTempDir();
+
+    const notArray = path.join(dir, 'bad-ext-type.json');
+    fs.writeFileSync(notArray, JSON.stringify({ allowedExtensionIds: 'ildkmabpimmkaediidaifkhjpohdnifk' }), 'utf-8');
+    expect(() => loadUserConfig({ configPath: notArray, env: {} })).toThrow(ConfigError);
+
+    const badId = path.join(dir, 'bad-ext-id.json');
+    fs.writeFileSync(badId, JSON.stringify({ allowedExtensionIds: ['not-a-valid-extension-id'] }), 'utf-8');
+    expect(() => loadUserConfig({ configPath: badId, env: {} })).toThrow(ConfigError);
+
+    expect(() => loadUserConfig({
+      configPath: path.join(dir, 'missing.json'),
+      env: { OPENCLI_ALLOWED_EXTENSION_IDS: 'ildkmabpimmkaediidaifkhjpohdnifk,bad' },
+    })).toThrow(ConfigError);
+
+    expect(() => loadUserConfig({
+      configPath: path.join(dir, 'missing.json'),
+      env: { OPENCLI_ALLOWED_EXTENSION_IDS: ' , ' },
+    })).toThrow(ConfigError);
+  });
 });

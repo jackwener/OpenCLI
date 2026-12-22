@@ -1,3 +1,5 @@
+import { CHROME_EXTENSION_ID_RE } from './constants.js';
+
 export const COMMAND_RESULT_UNKNOWN_CODE = 'command_result_unknown';
 
 export const COMMAND_RESULT_UNKNOWN_HINT =
@@ -117,11 +119,52 @@ export function buildCommandDispatchFailure(contextId: string): DaemonFailureCon
   };
 }
 
-export function getResponseCorsHeaders(pathname: string, origin?: string): Record<string, string> | undefined {
+export interface ParsedExtensionOrigin {
+  origin: string;
+  extensionId: string;
+}
+
+const CHROME_EXTENSION_ORIGIN_PREFIX = 'chrome-extension://';
+
+/**
+ * Parse and strictly validate a Chromium extension Origin header
+ * (`chrome-extension://<32 lowercase a-p chars>`). Returns null for missing,
+ * non-extension, or malformed origins.
+ */
+export function parseChromeExtensionOrigin(origin?: string): ParsedExtensionOrigin | null {
+  if (typeof origin !== 'string') return null;
+  if (!origin.startsWith(CHROME_EXTENSION_ORIGIN_PREFIX)) return null;
+  const extensionId = origin.slice(CHROME_EXTENSION_ORIGIN_PREFIX.length);
+  if (!CHROME_EXTENSION_ID_RE.test(extensionId)) return null;
+  return { origin, extensionId };
+}
+
+/**
+ * Check whether an Origin header belongs to an allowed Chromium extension.
+ * When `allowedExtensionIds` is omitted or empty, any syntactically valid
+ * Chromium extension origin is accepted (preserving unpacked local builds).
+ */
+export function isAllowedExtensionOrigin(
+  origin?: string,
+  allowedExtensionIds?: ReadonlySet<string>,
+): boolean {
+  const parsed = parseChromeExtensionOrigin(origin);
+  if (!parsed) return false;
+  if (allowedExtensionIds && allowedExtensionIds.size > 0) {
+    return allowedExtensionIds.has(parsed.extensionId);
+  }
+  return true;
+}
+
+export function getResponseCorsHeaders(
+  pathname: string,
+  origin?: string,
+  allowedExtensionIds?: ReadonlySet<string>,
+): Record<string, string> | undefined {
   if (pathname !== '/ping') return undefined;
-  if (!origin || !origin.startsWith('chrome-extension://')) return undefined;
+  if (!isAllowedExtensionOrigin(origin, allowedExtensionIds)) return undefined;
   return {
-    'Access-Control-Allow-Origin': origin,
+    'Access-Control-Allow-Origin': origin!,
     Vary: 'Origin',
   };
 }
