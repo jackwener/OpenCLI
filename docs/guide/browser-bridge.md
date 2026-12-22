@@ -189,6 +189,20 @@ opencli daemon stop      # Graceful shutdown
 
 The daemon is persistent — it stays alive until you explicitly stop it (`opencli daemon stop`) or uninstall the package.
 
+## Extension ID Allowlist (Optional)
+
+By default, the local daemon requires a valid Chromium extension `Origin` (`chrome-extension://<32-char-id>`), rejects connections with a missing or malformed `Origin`, and binds each active profile `contextId` to its owning extension origin.
+
+If you install from the Chrome Web Store and want to restrict the daemon strictly to the official extension ID (`ildkmabpimmkaediidaifkhjpohdnifk`), configure `allowedExtensionIds` in `~/.opencli/config.json`:
+
+```json
+{
+  "allowedExtensionIds": ["ildkmabpimmkaediidaifkhjpohdnifk"]
+}
+```
+
+Or pass `OPENCLI_ALLOWED_EXTENSION_IDS=ildkmabpimmkaediidaifkhjpohdnifk` in the environment, then run `opencli daemon restart`. You can inspect each connected profile's extension ID with `opencli doctor`.
+
 ## Running OpenCLI from a remote machine
 
 If you need to run `opencli` on a remote server (CI runner, agent host) but keep the browser session on your local machine, see [Remote Orchestration](/guide/remote-orchestration). It walks through the SSH reverse-tunnel pattern so the daemon never leaves localhost.

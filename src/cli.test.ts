@@ -739,11 +739,11 @@ describe('resolveBrowserVerifyInvocation', () => {
     });
   });
 
-  it('falls back to the local tsx binary in source checkouts on Windows', () => {
+  it('falls back to the local tsx JS entrypoint via Node in source checkouts on Windows without shell', () => {
     const projectRoot = path.join('repo-root');
     const exists = new Set([
       path.join(projectRoot, 'src', 'main.ts'),
-      path.join(projectRoot, 'node_modules', '.bin', 'tsx.cmd'),
+      path.join(projectRoot, 'node_modules', 'tsx', 'dist', 'cli.mjs'),
     ]);
 
     expect(resolveBrowserVerifyInvocation({
@@ -751,14 +751,13 @@ describe('resolveBrowserVerifyInvocation', () => {
       platform: 'win32',
       fileExists: (candidate) => exists.has(candidate),
     })).toEqual({
-      binary: path.join(projectRoot, 'node_modules', '.bin', 'tsx.cmd'),
-      args: [path.join(projectRoot, 'src', 'main.ts')],
+      binary: process.execPath,
+      args: [path.join(projectRoot, 'node_modules', 'tsx', 'dist', 'cli.mjs'), path.join(projectRoot, 'src', 'main.ts')],
       cwd: projectRoot,
-      shell: true,
     });
   });
 
-  it('falls back to npx tsx when local tsx is unavailable', () => {
+  it('falls back to Node --import tsx/esm when local tsx CLI is unavailable', () => {
     const projectRoot = path.join('repo-root');
     const exists = new Set([
       path.join(projectRoot, 'src', 'main.ts'),
@@ -766,11 +765,11 @@ describe('resolveBrowserVerifyInvocation', () => {
 
     expect(resolveBrowserVerifyInvocation({
       projectRoot,
-      platform: 'linux',
+      platform: 'win32',
       fileExists: (candidate) => exists.has(candidate),
     })).toEqual({
-      binary: 'npx',
-      args: ['tsx', path.join(projectRoot, 'src', 'main.ts')],
+      binary: process.execPath,
+      args: ['--import', 'tsx/esm', path.join(projectRoot, 'src', 'main.ts')],
       cwd: projectRoot,
     });
   });

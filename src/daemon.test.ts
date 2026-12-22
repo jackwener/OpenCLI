@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
+import { OFFICIAL_EXTENSION_ID } from './constants.js';
 import {
   COMMAND_RESULT_UNKNOWN_CODE,
   COMMAND_RESULT_UNKNOWN_HINT,
@@ -8,19 +9,70 @@ import {
   buildExtensionDisconnectFailure,
   commandResultUnknownMessage,
   getResponseCorsHeaders,
+  isAllowedExtensionOrigin,
+  parseChromeExtensionOrigin,
   resolveProfileRoute,
 } from './daemon-utils.js';
 
+const OFFICIAL_ORIGIN = `chrome-extension://${OFFICIAL_EXTENSION_ID}`;
+const OTHER_EXTENSION_ID = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+const OTHER_ORIGIN = `chrome-extension://${OTHER_EXTENSION_ID}`;
+
+describe('extension origin validation', () => {
+  it('parses valid 32-character a-p Chromium extension origins', () => {
+    expect(parseChromeExtensionOrigin(OFFICIAL_ORIGIN)).toEqual({
+      origin: OFFICIAL_ORIGIN,
+      extensionId: OFFICIAL_EXTENSION_ID,
+    });
+  });
+
+  it.each([
+    undefined,
+    '',
+    'null',
+    'https://example.com',
+    'chrome-extension://',
+    'chrome-extension://abc123',
+    'chrome-extension://ildkmabpimmkaediidaifkhjpohdnifk/',
+    'chrome-extension://ILDKMABPIMMKAEDIIDAIFKHJPOHDNIFK',
+    'chrome-extension://zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz',
+    'chrome-extension://ildkmabpimmkaediidaifkhjpohdnifk/page.html',
+  ])('rejects missing or malformed origin: %s', (origin) => {
+    expect(parseChromeExtensionOrigin(origin)).toBeNull();
+    expect(isAllowedExtensionOrigin(origin)).toBe(false);
+  });
+
+  it('allows any valid extension origin when no allowlist is configured, and enforces opt-in allowlists', () => {
+    expect(isAllowedExtensionOrigin(OFFICIAL_ORIGIN)).toBe(true);
+    expect(isAllowedExtensionOrigin(OTHER_ORIGIN)).toBe(true);
+    expect(isAllowedExtensionOrigin(OTHER_ORIGIN, new Set())).toBe(true);
+
+    const pinned = new Set([OFFICIAL_EXTENSION_ID]);
+    expect(isAllowedExtensionOrigin(OFFICIAL_ORIGIN, pinned)).toBe(true);
+    expect(isAllowedExtensionOrigin(OTHER_ORIGIN, pinned)).toBe(false);
+  });
+});
+
 describe('getResponseCorsHeaders', () => {
-  it('allows the Browser Bridge extension origin to read /ping', () => {
-    expect(getResponseCorsHeaders('/ping', 'chrome-extension://abc123')).toEqual({
-      'Access-Control-Allow-Origin': 'chrome-extension://abc123',
+  it('allows a valid Browser Bridge extension origin to read /ping', () => {
+    expect(getResponseCorsHeaders('/ping', OFFICIAL_ORIGIN)).toEqual({
+      'Access-Control-Allow-Origin': OFFICIAL_ORIGIN,
       Vary: 'Origin',
     });
   });
 
-  it('does not add CORS headers for ordinary web origins', () => {
+  it('enforces allowedExtensionIds on /ping CORS headers when configured', () => {
+    const pinned = new Set([OFFICIAL_EXTENSION_ID]);
+    expect(getResponseCorsHeaders('/ping', OFFICIAL_ORIGIN, pinned)).toEqual({
+      'Access-Control-Allow-Origin': OFFICIAL_ORIGIN,
+      Vary: 'Origin',
+    });
+    expect(getResponseCorsHeaders('/ping', OTHER_ORIGIN, pinned)).toBeUndefined();
+  });
+
+  it('does not add CORS headers for ordinary web or malformed extension origins', () => {
     expect(getResponseCorsHeaders('/ping', 'https://example.com')).toBeUndefined();
+    expect(getResponseCorsHeaders('/ping', 'chrome-extension://abc123')).toBeUndefined();
   });
 
   it('does not add CORS headers when origin is absent', () => {
@@ -28,7 +80,7 @@ describe('getResponseCorsHeaders', () => {
   });
 
   it('does not add CORS headers for command endpoints even from the extension origin', () => {
-    expect(getResponseCorsHeaders('/command', 'chrome-extension://abc123')).toBeUndefined();
+    expect(getResponseCorsHeaders('/command', OFFICIAL_ORIGIN)).toBeUndefined();
   });
 });
 

@@ -52,6 +52,7 @@ export async function installTestBridge(withExtension = false) {
       HOME: home, USERPROFILE: home, OPENCLI_CONFIG_DIR: path.join(home, '.opencli'),
       OPENCLI_CACHE_DIR: path.join(temp, 'cache'), OPENCLI_NO_UPDATE_CHECK: '1',
       OPENCLI_CDP_ENDPOINT: '', OPENCLI_DAEMON_PORT: '', OPENCLI_PROFILE: '', OPENCLI_NO_DAEMON: '',
+      OPENCLI_ALLOWED_EXTENSION_IDS: '',
     };
     return { temp, app, extension, port, env, cleanup };
   } catch (error) {
