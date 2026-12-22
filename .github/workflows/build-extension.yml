@@ -31,7 +31,7 @@ jobs:
           cache-dependency-path: extension/package-lock.json
 
       - name: Install extension dependencies
-        run: npm ci
+        run: npm ci --prefer-offline --no-audit --no-fund
         working-directory: extension
 
       - name: Build extension

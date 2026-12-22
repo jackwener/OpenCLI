@@ -112,34 +112,40 @@ describe('douyin publish upload identifier handling', () => {
   });
 
   it('retries a typed empty pre-check before accepting a positive poll', async () => {
-    const video = path.join(tmpDir, 'video.mp4');
-    fs.writeFileSync(video, Buffer.from('fake-video'));
-    mocks.browserFetch.mockImplementation(async (_page, method, url) => {
-      if (method === 'POST' && String(url).includes('/post_assistant/fast_detect/pre_check')) {
-        throw Object.assign(new Error('wording changed'), { code: 'COMMAND_EXEC', details: { reason: 'empty', httpStatus: 200 } });
-      }
-      if (method === 'POST' && String(url).includes('/post_assistant/fast_detect/poll')) return { status: -1, has_done: true, detect_result: { reason_code: 0 }, detect_list: [] };
-      if (method === 'POST' && String(url).includes('/aweme/create_v2/')) return { item_id: '1900000000000000002' };
-      return { status_code: 0 };
-    });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    try {
+      const video = path.join(tmpDir, 'video.mp4');
+      fs.writeFileSync(video, Buffer.from('fake-video'));
+      mocks.browserFetch.mockImplementation(async (_page, method, url) => {
+        if (method === 'POST' && String(url).includes('/post_assistant/fast_detect/pre_check')) {
+          throw Object.assign(new Error('wording changed'), { code: 'COMMAND_EXEC', details: { reason: 'empty', httpStatus: 200 } });
+        }
+        if (method === 'POST' && String(url).includes('/post_assistant/fast_detect/poll')) return { status: -1, has_done: true, detect_result: { reason_code: 0 }, detect_list: [] };
+        if (method === 'POST' && String(url).includes('/aweme/create_v2/')) return { item_id: '1900000000000000002' };
+        return { status_code: 0 };
+      });
 
-    const { getRegistry } = await import('@jackwener/opencli/registry');
-    getRegistry().delete('douyin/publish');
-    await import('./publish.js');
-    const cmd = getRegistry().get('douyin/publish');
-    if (!cmd) throw new Error('douyin publish command not registered');
+      const { getRegistry } = await import('@jackwener/opencli/registry');
+      getRegistry().delete('douyin/publish');
+      await import('./publish.js');
+      const cmd = getRegistry().get('douyin/publish');
+      if (!cmd) throw new Error('douyin publish command not registered');
 
-    await cmd.func({}, {
-      video,
-      title: 'OpenCLI自测',
-      schedule: new Date(Date.now() + 3 * 60 * 60 * 1000).toISOString(),
-      visibility: 'public',
-      caption: 'caption',
-      no_safety_check: false,
-    });
+      const done = cmd.func({}, {
+        video,
+        title: 'OpenCLI自测',
+        schedule: new Date(Date.now() + 3 * 60 * 60 * 1000).toISOString(),
+        visibility: 'public',
+        caption: 'caption',
+        no_safety_check: false,
+      });
+      await Promise.all([done, vi.runAllTimersAsync()]);
 
-    expect(mocks.browserFetch.mock.calls.filter((call) => String(call[2]).endsWith('/fast_detect/pre_check'))).toHaveLength(3);
-    expect(mocks.browserFetch.mock.calls.some((call) => String(call[2]).includes('/aweme/create_v2/'))).toBe(true);
+      expect(mocks.browserFetch.mock.calls.filter((call) => String(call[2]).endsWith('/fast_detect/pre_check'))).toHaveLength(3);
+      expect(mocks.browserFetch.mock.calls.some((call) => String(call[2]).includes('/aweme/create_v2/'))).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it.each([

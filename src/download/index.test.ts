@@ -260,7 +260,7 @@ describe('download helpers', { retry: process.platform === 'win32' ? 2 : 0 }, ()
       res.writeHead(200, { 'Content-Type': 'application/octet-stream' });
       res.write('partial');
       // Bound the pre-fix failure: without a body timeout this completes successfully.
-      const finish = setTimeout(() => res.end('late'), 2000);
+      const finish = setTimeout(() => res.end('late'), 600);
       res.once('close', () => clearTimeout(finish));
     });
     const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'opencli-dl-timeout-'));
@@ -270,11 +270,11 @@ describe('download helpers', { retry: process.platform === 'win32' ? 2 : 0 }, ()
     let received = 0;
 
     const result = await httpDownload(`${baseUrl}/stalled`, destPath, {
-      timeout: 500,
+      timeout: 80,
       onProgress: (size) => { received = size; },
     });
 
-    expect(result).toMatchObject({ success: false, size: 0, error: 'Download idle for 500 ms' });
+    expect(result).toMatchObject({ success: false, size: 0, error: 'Download idle for 80 ms' });
     expect(received).toBeGreaterThan(0);
     expect(fs.readdirSync(tempDir)).toEqual(existing ? ['file.bin'] : []);
     if (existing) expect(fs.readFileSync(destPath, 'utf8')).toBe('original');
@@ -288,14 +288,14 @@ describe('download helpers', { retry: process.platform === 'win32' ? 2 : 0 }, ()
       const send = setInterval(() => {
         if (++chunks === 8) res.end('end');
         else res.write('.');
-      }, 100);
+      }, 25);
       res.once('close', () => clearInterval(send));
     });
     const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'opencli-dl-progress-'));
     tempDirs.push(dir);
     const dest = path.join(dir, 'file.bin');
 
-    const result = await httpDownload(`${baseUrl}/steady`, dest, { timeout: 500 });
+    const result = await httpDownload(`${baseUrl}/steady`, dest, { timeout: 100 });
 
     expect(result).toEqual({ success: true, size: 15 });
     expect(fs.readFileSync(dest, 'utf8')).toBe('start.......end');

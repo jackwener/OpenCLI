@@ -2,7 +2,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 
-if (!fs.existsSync(path.join(process.cwd(), 'src'))) {
+if (process.env.OPENCLI_SKIP_PREPARE === '1' || !fs.existsSync(path.join(process.cwd(), 'src'))) {
   process.exit(0);
 }
 

@@ -59,13 +59,13 @@ async function runWithSite(args: string[], payload: unknown, status = 200) {
 }
 
 describe('CLI auth contract end to end', () => {
-  it('returns current Ctrip membership without legacy cookies', async () => {
+  it.concurrent('returns current Ctrip membership without legacy cookies', async () => {
     const result = await runWithSite(['ctrip', 'whoami', '-f', 'json'], member);
     expect(result.code, result.stderr).toBe(0);
     expect(JSON.parse(result.stdout).data).toMatchObject({ logged_in: true, user_id: '', name: '', vip_grade: '30' });
     expect(result.requests).toEqual(['https://m.ctrip.com/restapi/soa2/15201/getMemberSummaryInfo']);
   }, 20_000);
-  it.each([
+  it.concurrent.each([
     ['expired session', anonymous, 200, 'AUTH_REQUIRED'],
     ['service outage', {}, 503, 'COMMAND_EXEC'],
   ])('returns the correct typed failure for %s', async (_name, payload, status, errorCode) => {
@@ -73,12 +73,12 @@ describe('CLI auth contract end to end', () => {
     expect(result.code).not.toBe(0);
     expect(result.stdout + result.stderr).toContain(errorCode);
   }, 20_000);
-  it('preserves service errors through full auth status', async () => {
+  it.concurrent('preserves service errors through full auth status', async () => {
     const result = await runWithSite(['auth', 'status', '--site', 'ctrip', '--full', '-f', 'json'], {}, 503);
     expect(result.code, result.stderr).toBe(0);
     expect(JSON.parse(result.stdout).data[0].status).toBe('error');
   }, 20_000);
-  it('reports quick status as unknown without opening a browser or guessing from cookies', async () => {
+  it.concurrent('reports quick status as unknown without opening a browser or guessing from cookies', async () => {
     const result = await runWithSite(['auth', 'status', '--site', 'ctrip', '-f', 'json'], member);
     expect(result.code, result.stderr).toBe(0);
     expect(JSON.parse(result.stdout).data[0].status).toBe('unknown');
