@@ -1092,7 +1092,10 @@ async function createOwnedTabLeaseUnlocked(leaseKey: string, initialUrl?: string
     tab = initial;
     if (!isTargetUrl(tab.url, targetUrl)) {
       tab = await chromeMutation('tabs.update', () => chrome.tabs.update(initialTabId, { url: targetUrl }), cmd);
-      await new Promise(resolve => setTimeout(resolve, 300));
+      const settleMs = (globalThis as { __opencliTestInitialTabSettleMs?: number }).__opencliTestInitialTabSettleMs ?? 300;
+      if (settleMs > 0) {
+        await new Promise(resolve => setTimeout(resolve, settleMs));
+      }
       tab = await chrome.tabs.get(initialTabId);
     }
   } else {

@@ -3,14 +3,19 @@ name: Doc Check
 on:
   pull_request:
     branches: [main, dev]
+    paths:
+      - 'docs/**'
+      - 'package.json'
+      - 'package-lock.json'
+      - '.github/workflows/doc-check.yml'
 
 concurrency:
   group: doc-check-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  # ── Adapter doc coverage ──
-  doc-coverage:
+  # ── Adapter doc coverage + VitePress build validation ──
+  docs-build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -18,19 +23,15 @@ jobs:
       - name: Check adapter doc coverage
         run: bash scripts/check-doc-coverage.sh --strict
 
-  # ── VitePress build validation ──
-  docs-build:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v6
-
       - uses: actions/setup-node@v6
         with:
           node-version: '22'
           cache: 'npm'
 
       - name: Install dependencies
-        run: npm ci
+        env:
+          OPENCLI_SKIP_PREPARE: '1'
+        run: npm ci --prefer-offline --no-audit --no-fund
 
       - name: Build docs (catches broken links & sidebar refs)
         run: npm run docs:build

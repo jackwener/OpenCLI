@@ -353,9 +353,14 @@ async function runAskScriptAgainstFakeRuntime({ moduleId, answer = '答案正文
         webpackChunkxhs_pc_web: { push: ([, , cb]) => cb(webpackRequire) },
     };
     globalThis.location = { href: 'https://www.xiaohongshu.com/ai_chat' };
+    vi.useFakeTimers();
     try {
-        return await (0, eval)(buildAskEvaluateJs('测试问题', 5, 5));
+        const pending = Promise.resolve().then(() => (0, eval)(buildAskEvaluateJs('测试问题', 5, 5)));
+        pending.catch(() => {});
+        await vi.runAllTimersAsync();
+        return await pending;
     } finally {
+        vi.useRealTimers();
         globalThis.window = priorWindow;
         globalThis.location = priorLocation;
     }

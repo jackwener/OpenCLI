@@ -5,7 +5,7 @@ import * as path from 'node:path';
 import { parseJsonOutput, runCli } from './helpers.js';
 
 describe('offline adapter CLI contracts', () => {
-  it('paperreview submit dry-run validates a local PDF without remote upload', async () => {
+  it.concurrent('paperreview submit dry-run validates a local PDF without remote upload', async () => {
     const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opencli-paperreview-'));
     try {
       const pdfPath = path.join(tempDir, 'sample.pdf');
@@ -38,7 +38,7 @@ describe('offline adapter CLI contracts', () => {
     }
   }, 30_000);
 
-  it('yollomi models returns model list with all types', async () => {
+  it.concurrent('yollomi models returns model list with all types', async () => {
     const { stdout, code } = await runCli(['yollomi', 'models', '-f', 'json']);
     expect(code).toBe(0);
     const data = parseJsonOutput(stdout);
@@ -54,7 +54,7 @@ describe('offline adapter CLI contracts', () => {
     expect(types.has('tool')).toBe(true);
   }, 30_000);
 
-  it('yollomi models --type image filters correctly', async () => {
+  it.concurrent('yollomi models --type image filters correctly', async () => {
     const { stdout, code } = await runCli(['yollomi', 'models', '--type', 'image', '-f', 'json']);
     expect(code).toBe(0);
     const data = parseJsonOutput(stdout);

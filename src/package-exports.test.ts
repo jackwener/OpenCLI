@@ -202,10 +202,10 @@ const FORBIDDEN_PATTERNS = [
 const VALID_WAIT_KEYS = new Set(['text', 'selector', 'state', 'time', 'timeout']);
 const WAIT_CONDITION_KEYS = new Set(['text', 'selector', 'time']);
 
-function findPageWaitViolations(source: string, relPath: string, fileForKind = relPath): string[] {
+function findPageWaitViolations(source: string, relPath: string, fileForKind = relPath, parsed?: ts.SourceFile): string[] {
   if (!source.includes('wait')) return [];
   const violations: string[] = [];
-  const module = parseAdapterSource(fileForKind, source);
+  const module = parsed ?? parseAdapterSource(fileForKind, source);
   const visit = (node: ts.Node) => {
     if (
       ts.isCallExpression(node)
@@ -267,10 +267,10 @@ function findPageWaitViolations(source: string, relPath: string, fileForKind = r
   return violations;
 }
 
-function findUnknownPageMethodViolations(source: string, relPath: string, fileForKind = relPath): string[] {
+function findUnknownPageMethodViolations(source: string, relPath: string, fileForKind = relPath, parsed?: ts.SourceFile): string[] {
   if (!source.includes('page')) return [];
   const violations: string[] = [];
-  const module = parseAdapterSource(fileForKind, source);
+  const module = parsed ?? parseAdapterSource(fileForKind, source);
   const visit = (node: ts.Node) => {
     if (ts.isCallExpression(node)) {
       let method: string | null = null;
@@ -297,6 +297,21 @@ function findUnknownPageMethodViolations(source: string, relPath: string, fileFo
 describe('adapter use of public APIs', () => {
   const adapterFiles = collectAdapterFiles(CLIS_DIR);
   const runtimeAdapterFiles = collectAdapterFiles(CLIS_DIR, { excludeTests: true });
+  let parsedRuntimeAdapters: Array<{ file: string; relPath: string; source: string; ast: ts.SourceFile }> | null = null;
+  const getParsedRuntimeAdapters = () => {
+    if (!parsedRuntimeAdapters) {
+      parsedRuntimeAdapters = runtimeAdapterFiles.map((file) => {
+        const source = fs.readFileSync(file, 'utf-8');
+        return {
+          file,
+          relPath: path.relative(ROOT, file),
+          source,
+          ast: parseAdapterSource(file, source),
+        };
+      });
+    }
+    return parsedRuntimeAdapters;
+  };
 
   it('found adapter files to check', () => {
     expect(adapterFiles.length).toBeGreaterThan(100);
@@ -319,18 +334,16 @@ describe('adapter use of public APIs', () => {
 
   it('uses seconds and a real wait condition in adapter page.wait calls', () => {
     const violations: string[] = [];
-    for (const file of runtimeAdapterFiles) {
-      const source = fs.readFileSync(file, 'utf-8');
-      violations.push(...findPageWaitViolations(source, path.relative(ROOT, file), file));
+    for (const { file, relPath, source, ast } of getParsedRuntimeAdapters()) {
+      violations.push(...findPageWaitViolations(source, relPath, file, ast));
     }
     expect(violations).toEqual([]);
   });
 
   it('only calls known Page / IPage methods on adapter page instances', () => {
     const violations: string[] = [];
-    for (const file of runtimeAdapterFiles) {
-      const source = fs.readFileSync(file, 'utf-8');
-      violations.push(...findUnknownPageMethodViolations(source, path.relative(ROOT, file), file));
+    for (const { file, relPath, source, ast } of getParsedRuntimeAdapters()) {
+      violations.push(...findUnknownPageMethodViolations(source, relPath, file, ast));
     }
     expect(violations).toEqual([]);
   });
@@ -382,16 +395,13 @@ describe('adapter use of public APIs', () => {
   it('non-test adapters only import node builtins, relative modules, or opencli public APIs', () => {
     const violations: Array<{ file: string; specifier: string }> = [];
 
-    for (const file of runtimeAdapterFiles) {
-      const source = fs.readFileSync(file, 'utf-8');
-      const module = parseAdapterSource(file, source);
-
+    for (const { relPath, ast: module } of getParsedRuntimeAdapters()) {
       for (const stmt of module.statements) {
         if (!ts.isImportDeclaration(stmt) && !ts.isExportDeclaration(stmt)) continue;
         const specifier = stmt.moduleSpecifier?.getText(module).slice(1, -1);
         if (specifier && !isAllowedImport(specifier)) {
           violations.push({
-            file: path.relative(ROOT, file),
+            file: relPath,
             specifier,
           });
         }

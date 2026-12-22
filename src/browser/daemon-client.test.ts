@@ -417,27 +417,33 @@ describe('daemon-client', () => {
   });
 
   it('sendCommand retries executor-transient errors ONCE with a NEW id (re-execution is a new logical attempt)', async () => {
-    const fetchMock = vi.mocked(fetch);
-    fetchMock
-      .mockResolvedValueOnce({
-        ok: false,
-        status: 200,
-        json: () => Promise.resolve({ id: 'server', ok: false, error: 'attach failed: interference', errorCode: 'attach_failed' }),
-      } as Response)
-      .mockResolvedValueOnce({
-        ok: true,
-        status: 200,
-        json: () => Promise.resolve({ id: 'server', ok: true, data: 42 }),
-      } as Response);
+    vi.useFakeTimers();
+    try {
+      const fetchMock = vi.mocked(fetch);
+      fetchMock
+        .mockResolvedValueOnce({
+          ok: false,
+          status: 200,
+          json: () => Promise.resolve({ id: 'server', ok: false, error: 'attach failed: interference', errorCode: 'attach_failed' }),
+        } as Response)
+        .mockResolvedValueOnce({
+          ok: true,
+          status: 200,
+          json: () => Promise.resolve({ id: 'server', ok: true, data: 42 }),
+        } as Response);
 
-    await expect(sendCommand('exec', { code: '6 * 7' })).resolves.toBe(42);
-    expect(fetchMock).toHaveBeenCalledTimes(2);
+      const settled = expect(sendCommand('exec', { code: '6 * 7' })).resolves.toBe(42);
+      await Promise.all([settled, vi.runAllTimersAsync()]);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
 
-    const ids = fetchMock.mock.calls.map(([, init]) => {
-      const body = JSON.parse(String(init?.body)) as { id: string };
-      return body.id;
-    });
-    expect(ids[0]).not.toBe(ids[1]);
+      const ids = fetchMock.mock.calls.map(([, init]) => {
+        const body = JSON.parse(String(init?.body)) as { id: string };
+        return body.id;
+      });
+      expect(ids[0]).not.toBe(ids[1]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('sendCommand does NOT retry mid-execution failures (detached_mid_command) — outcome is unknown', async () => {
