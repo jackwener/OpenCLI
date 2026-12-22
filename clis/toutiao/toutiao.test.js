@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { getRegistry } from '@jackwener/opencli/registry';
-import { ArgumentError, CommandExecutionError } from '@jackwener/opencli/errors';
+import { ArgumentError, AuthRequiredError, CommandExecutionError, EmptyResultError } from '@jackwener/opencli/errors';
 
 import { RECOMMEND_CATEGORIES, mapHotRow, mapRecommendRow, looksToutiaoAuthWallText, parseArticlesPage, parseHotLimit, parseRecommendCategory, parseRecommendLimit, parseToutiaoArticlesText } from './utils.js';
 
@@ -315,5 +315,49 @@ describe('toutiao mapRecommendRow', () => {
             .toThrow(CommandExecutionError);
         expect(() => mapRecommendRow({ group_id: '1', title: 'T', source_url: '/group/2/' }, 0))
             .toThrow(CommandExecutionError);
+    });
+});
+
+describe('toutiao/articles command execution', () => {
+    it('uses valid numeric DOM-stable wait (no string "networkidle" no-op) and parses rendered rows', async () => {
+        const articles = getRegistry().get('toutiao/articles');
+        const page = {
+            goto: vi.fn().mockResolvedValue(undefined),
+            wait: vi.fn().mockResolvedValue(undefined),
+            evaluate: vi.fn().mockResolvedValue([
+                '第一篇文章',
+                '04-20 20:30',
+                '已发布',
+                '展现 100 阅读 50 点赞 5 评论 1',
+            ].join('\n')),
+        };
+
+        const rows = await articles.func(page, { page: 2 });
+
+        expect(page.goto).toHaveBeenCalledWith(
+            'https://mp.toutiao.com/profile_v4/manage/content/all?page=2',
+            { waitUntil: 'load', settleMs: 3000 },
+        );
+        expect(page.wait).toHaveBeenCalledTimes(1);
+        expect(page.wait).toHaveBeenCalledWith(3);
+        expect(rows).toHaveLength(1);
+        expect(rows[0].title).toBe('第一篇文章');
+    });
+
+    it('throws AuthRequiredError on login wall text and EmptyResultError when no articles rendered', async () => {
+        const articles = getRegistry().get('toutiao/articles');
+        const authPage = {
+            goto: vi.fn().mockResolvedValue(undefined),
+            wait: vi.fn().mockResolvedValue(undefined),
+            evaluate: vi.fn().mockResolvedValue('扫码登录 账号登录'),
+        };
+        await expect(articles.func(authPage, { page: 1 })).rejects.toBeInstanceOf(AuthRequiredError);
+
+        const emptyPage = {
+            goto: vi.fn().mockResolvedValue(undefined),
+            wait: vi.fn().mockResolvedValue(undefined),
+            evaluate: vi.fn().mockResolvedValue('暂无内容'),
+        };
+        await expect(articles.func(emptyPage, { page: 1 })).rejects.toBeInstanceOf(EmptyResultError);
     });
 });

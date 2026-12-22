@@ -1,14 +1,21 @@
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { JSDOM } from 'jsdom';
 import { afterEach, expect, it, vi } from 'vitest';
+import { getRegistry } from '@jackwener/opencli/registry';
 import {
   cancelMidjourneyJob,
+  clearImagePrompts,
+  clickVisibleControl,
+  closeImagePanel,
   creditsToFastMinutes,
   downloadOriginals,
   downloadRawVideo,
   downloadRenderedVideo,
+  isSettingsPanelVisible,
   normalizePositiveInt,
+  openSettingsSurface,
   originalImageUrl,
   parseImageIndices,
   parseJobId,
@@ -17,20 +24,34 @@ import {
   promptFromFullCommand,
   promptKeySignature,
   jobStatusRow,
+  readSiteSettings,
   selectSiteSetting,
+  SLOT_HEADINGS,
+  toggleSettingsPanel,
   waitForCompletedJob,
   waitForDerivedJob,
   waitForSubmittedJobsAfter,
   submittedJobIdsFromCaptures,
   uploadedStorageUrlsFromCaptures,
+  verifyPromptAttachments,
+  verifyDropSettled,
+  verifyReferenceTarget,
+  verifySubmittedReferences,
 } from './utils.js';
+import './generate.js';
 
 const JOB = 'd5664250-5f1f-4cd0-9637-2ce0153dd30a';
 const tempDirs = [];
+const openDoms = [];
 
 afterEach(async () => {
   vi.restoreAllMocks();
+  for (const dom of openDoms.splice(0)) dom.window.close();
   delete globalThis.window;
+  delete globalThis.document;
+  delete globalThis.getComputedStyle;
+  delete globalThis.KeyboardEvent;
+  delete globalThis.Node;
   await Promise.all(tempDirs.splice(0).map((dir) => fs.rm(dir, { recursive: true, force: true })));
 });
 
@@ -297,11 +318,13 @@ it('setting mutation verifies the selected account-wide value after clicking', a
     videoResolution: 'hd',
     videoBatchSize: 4,
   };
+  // Evaluate order: popover-visible probe, option scan, then after the click
+  // the verifying read (visible probe + read).
   const page = {
     evaluate: vi.fn()
       .mockResolvedValueOnce(true)
-      .mockResolvedValueOnce(settings)
       .mockResolvedValueOnce({ ok: true, changed: true })
+      .mockResolvedValueOnce(true)
       .mockResolvedValueOnce(true)
       .mockResolvedValueOnce({ ...settings, videoResolution: 'sd' }),
     click: vi.fn(),
@@ -324,8 +347,8 @@ it('setting mutation verifies the selected video batch size after clicking', asy
   const page = {
     evaluate: vi.fn()
       .mockResolvedValueOnce(true)
-      .mockResolvedValueOnce(settings)
       .mockResolvedValueOnce({ ok: true, changed: true })
+      .mockResolvedValueOnce(true)
       .mockResolvedValueOnce(true)
       .mockResolvedValueOnce({ ...settings, videoBatchSize: 1 }),
     click: vi.fn(),
@@ -347,8 +370,8 @@ it('setting mutation fails closed when the click does not change the account-wid
   const page = {
     evaluate: vi.fn()
       .mockResolvedValueOnce(true)
-      .mockResolvedValueOnce(settings)
       .mockResolvedValueOnce({ ok: true, changed: true })
+      .mockResolvedValueOnce(true)
       .mockResolvedValueOnce(true)
       .mockResolvedValueOnce(settings),
     click: vi.fn(),
@@ -592,4 +615,731 @@ it('image originals unwrap Browser Bridge result envelopes', async () => {
   expect((await fs.stat(file.filePath)).size).toBe(PNG_BYTES.length);
   expect(page.state.gotos).toHaveLength(1);
   expect(page.state.buffers.size).toBe(0);
+});
+
+// A minimal DOM for the in-page reference-panel logic. It models the current
+// panel: three slot cells side by side, each with a heading, a hint and a
+// button that is present whether or not the slot is filled (that button is why
+// the old "has a button or img" assertion passed on empty slots).
+function node(tag, { text = '', bg = 'none', attrs = {}, kids = [] } = {}) {
+  const self = {
+    tagName: tag.toUpperCase(), ownText: text, bg, attrs, children: [], parentElement: null, disabled: false,
+    title: attrs.title || '', src: attrs.src || '',
+    get textContent() { return self.ownText + self.children.map((child) => child.textContent).join(''); },
+    getAttribute: (name) => self.attrs[name] ?? null,
+    getBoundingClientRect: () => ({ width: 100, height: 40, left: 10, top: 20 }),
+    descendants() { return self.children.flatMap((child) => [child, ...child.descendants()]); },
+    querySelectorAll(selector) {
+      const tags = selector === '*' ? null : selector.split(',').map((item) => item.trim().toUpperCase());
+      return self.descendants().filter((item) => !tags || tags.includes(item.tagName));
+    },
+    querySelector(selector) { return self.querySelectorAll(selector)[0] || null; },
+  };
+  for (const kid of kids) { kid.parentElement = self; self.children.push(kid); }
+  return self;
+}
+
+const THUMB_A = 'https://cdn.midjourney.com/u/11111111-2222-3333-4444-555555555555/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.png';
+const THUMB_B = 'https://cdn.midjourney.com/u/11111111-2222-3333-4444-555555555555/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.png';
+
+function slotCell(heading, hint, { thumb, urls = [THUMB_A] } = {}) {
+  return node('div', { kids: [
+    node('button'),
+    node('div', { text: heading }),
+    node('div', { text: hint }),
+    ...(thumb === 'bg' ? urls.map((url) => node('div', { bg: `url("${url}")` })) : []),
+    ...(thumb === 'img' ? urls.map((url) => node('img', { attrs: { src: url } })) : []),
+  ] });
+}
+
+function panelPage(cells, buttons = []) {
+  const root = node('div', { kids: [node('div', { kids: cells }), ...buttons] });
+  globalThis.document = { querySelectorAll: (selector) => root.querySelectorAll(selector) };
+  globalThis.getComputedStyle = (item) => ({ display: 'block', backgroundImage: item.bg });
+  const clicks = [];
+  return { clicks, evaluate: async (fn, ...args) => fn(...args), nativeClick: async (x, y) => { clicks.push([x, y]); } };
+}
+
+const attachCell = (opts) => slotCell('Attach to prompt', 'Edit or combine images, like "make this car red"', opts);
+const styleCell = (opts) => slotCell('Style reference', 'Use the style of an image', opts);
+const imageCell = (opts) => slotCell('Image Prompts', 'Use the elements of an image', opts);
+
+it('clickVisibleControl matches a control whatever its label case', async () => {
+  const page = panelPage([], [node('button', { text: 'Add images', attrs: { 'aria-label': 'Add images' } })]);
+  await clickVisibleControl(page, 'Add Images');
+  expect(page.clicks).toEqual([[60, 40]]);
+  await expect(clickVisibleControl(panelPage([], []), 'Add Images')).rejects.toThrow(/"Add Images" was not found/);
+});
+
+it('reference assertion rejects empty slots, which the old button-or-img test let through', async () => {
+  const page = panelPage([attachCell(), styleCell(), imageCell()]);
+  await expect(verifyReferenceTarget(page, SLOT_HEADINGS.image)).rejects.toThrow(/not verified/);
+  await expect(verifyReferenceTarget(page, SLOT_HEADINGS.style)).rejects.toThrow(/not verified/);
+});
+
+it('reference assertion accepts a background-image thumbnail in the matching slot only', async () => {
+  const page = panelPage([attachCell({ thumb: 'bg' }), styleCell(), imageCell({ thumb: 'bg' })]);
+  await verifyReferenceTarget(page, SLOT_HEADINGS.image);
+  await expect(verifyReferenceTarget(page, SLOT_HEADINGS.style)).rejects.toThrow(/not verified/);
+});
+
+it('reference assertion knows the singular Style reference heading and the older img thumbnails', async () => {
+  await verifyReferenceTarget(panelPage([attachCell(), styleCell({ thumb: 'bg' }), imageCell()]), SLOT_HEADINGS.style);
+  await verifyReferenceTarget(panelPage([slotCell('Style References', 'x', { thumb: 'img' }), imageCell()]), SLOT_HEADINGS.style);
+});
+
+it('a thumbnail in a neighbouring slot does not satisfy this slot', async () => {
+  const page = panelPage([attachCell({ thumb: 'bg' }), styleCell(), imageCell()]);
+  await expect(verifyReferenceTarget(page, SLOT_HEADINGS.image)).rejects.toThrow(/not verified/);
+});
+
+it('a failed second drop fails verification: one leftover thumbnail is not two', async () => {
+  // The first reference landed; the second drag silently missed. The slot
+  // still shows the first thumbnail, which used to satisfy "has a thumbnail".
+  const page = panelPage([attachCell({ thumb: 'bg', urls: [THUMB_A] }), styleCell({ thumb: 'bg', urls: [THUMB_A] }), imageCell()]);
+  await expect(verifyReferenceTarget(page, SLOT_HEADINGS.style, {
+    expectedCount: 2,
+    sourceUrl: THUMB_B,
+  })).rejects.toThrow(/expected 2 thumbnail\(s\), the slot shows 1/);
+});
+
+it('a late-rendering drop verifies after bounded retries, extra thumbnails do not', async () => {
+  panelPage([attachCell(), styleCell(), imageCell()]); // installs getComputedStyle
+  const emptyDoc = globalThis.document;
+  panelPage([attachCell(), styleCell(), slotCell('Image Prompts', 'Select\nimages\nbelow')]);
+  const emptyWithHint = globalThis.document;
+  panelPage([attachCell(), styleCell(), imageCell({ thumb: 'bg' })]);
+  const filledDoc = globalThis.document;
+  const docs = [emptyDoc, emptyWithHint, filledDoc];
+  let phase = 0;
+  const wait = vi.fn(async () => {});
+  const latePage = {
+    wait,
+    evaluate: async (fn, ...args) => {
+      globalThis.document = docs[Math.min(phase, docs.length - 1)];
+      phase += 1;
+      return fn(...args);
+    },
+  };
+  await verifyDropSettled(latePage, SLOT_HEADINGS.image, { requireThumbnail: true, expectedCount: 1, sourceUrl: THUMB_A });
+  expect(phase).toBe(3);
+  expect(wait).toHaveBeenCalledTimes(2);
+  // More thumbnails than expected is bad state, not rendering lag: no retry.
+  const extra = panelPage([attachCell(), styleCell({ thumb: 'bg', urls: [THUMB_A, THUMB_B] }), imageCell()]);
+  const noRetryWait = vi.fn(async () => {});
+  await expect(verifyDropSettled({ wait: noRetryWait, evaluate: extra.evaluate }, SLOT_HEADINGS.style, {
+    requireThumbnail: true, expectedCount: 1, sourceUrl: THUMB_A,
+  })).rejects.toThrow(/the slot shows 2/);
+  expect(noRetryWait).not.toHaveBeenCalled();
+});
+
+it('empty-state "Select images below" hint reports 0 thumbnails instead of slot not found', async () => {
+  const emptyHintPage = panelPage([
+    slotCell('Attach to prompt', 'Select images below'),
+    slotCell('Style reference', 'Select\nimages\nbelow'),
+    slotCell('Image Prompts', 'Select\nimage\nbelow'),
+  ]);
+  // verifyPromptAttachments treats an empty-hint Attach to prompt section as empty (0 pins), not unreadable.
+  await verifyPromptAttachments(emptyHintPage, [THUMB_A]);
+  // verifyReferenceTarget reports "the slot shows 0" rather than "the slot was not found".
+  await expect(verifyReferenceTarget(emptyHintPage, SLOT_HEADINGS.style, {
+    expectedCount: 1,
+    sourceUrl: THUMB_A,
+  })).rejects.toThrow(/expected 1 thumbnail\(s\), the slot shows 0/);
+  // End Frame still fails closed when showing its empty-state hint, and passes once filled.
+  const emptyEndFrame = panelPage([slotCell('End Frame', 'Select image below')]);
+  await expect(verifyReferenceTarget(emptyEndFrame, SLOT_HEADINGS.end, { requireThumbnail: false }))
+    .rejects.toThrow(/not verified/);
+  const filledEndFrame = panelPage([slotCell('End Frame', 'Loaded')]);
+  await verifyReferenceTarget(filledEndFrame, SLOT_HEADINGS.end, { requireThumbnail: false });
+});
+
+it('clearImagePrompts and closeImagePanel match controls and headings case-insensitively', async () => {
+  const input = node('input', { attrs: { type: 'file', accept: 'image/*' } });
+  const clearBtn = node('button', { attrs: { title: 'clear image prompts' } });
+  const addBtn = node('button', { attrs: { 'aria-label': 'add images' } });
+  const heading = node('div', { text: 'image prompts' });
+  const root = node('div', { kids: [node('div', { kids: [input, heading] }), clearBtn, addBtn] });
+  globalThis.document = {
+    querySelectorAll: (selector) => {
+      if (selector === '[data-opencli-image-input]') return [];
+      if (selector === 'input[type="file"][accept*="image"]') return [input];
+      return root.querySelectorAll(selector);
+    },
+    querySelector: () => null,
+  };
+  globalThis.getComputedStyle = () => ({ display: 'block', backgroundImage: 'none' });
+  input.setAttribute = (name, val) => { input.attrs[name] = val; };
+  input.removeAttribute = (name) => { delete input.attrs[name]; };
+  const clicks = [];
+  const page = {
+    evaluate: async (fn, ...args) => fn(...args),
+    nativeClick: async (x, y) => { clicks.push([x, y]); },
+    wait: async () => {},
+  };
+  await clearImagePrompts(page);
+  expect(clicks).toHaveLength(1);
+  await closeImagePanel(page);
+  expect(clicks).toHaveLength(2);
+});
+
+it('a slot holding more than the dropped references fails closed', async () => {
+  const page = panelPage([attachCell(), styleCell({ thumb: 'bg', urls: [THUMB_A, THUMB_B] }), imageCell()]);
+  await expect(verifyReferenceTarget(page, SLOT_HEADINGS.style, {
+    expectedCount: 1,
+    sourceUrl: THUMB_A,
+  })).rejects.toThrow(/expected 1 thumbnail\(s\), the slot shows 2/);
+});
+
+it('the dropped image must be among the slot thumbnails, size variants match', async () => {
+  const variant = THUMB_B.replace('.png', '_384_N.png');
+  const page = panelPage([attachCell(), styleCell({ thumb: 'bg', urls: [THUMB_A, variant] }), imageCell()]);
+  await verifyReferenceTarget(page, SLOT_HEADINGS.style, { expectedCount: 2, sourceUrl: THUMB_B });
+  const wrongImage = panelPage([attachCell(), styleCell({ thumb: 'bg', urls: [THUMB_A] }), imageCell()]);
+  await expect(verifyReferenceTarget(wrongImage, SLOT_HEADINGS.style, {
+    expectedCount: 1,
+    sourceUrl: THUMB_B,
+  })).rejects.toThrow(/dropped image is not shown/);
+});
+
+it('prompt attachments accounted for before the paid submit', async () => {
+  const uploaded = [THUMB_A, THUMB_B];
+  const pinned = panelPage([attachCell({ thumb: 'bg', urls: uploaded }), styleCell(), imageCell()]);
+  await verifyPromptAttachments(pinned, uploaded);
+  const stale = panelPage([attachCell({ thumb: 'bg', urls: [THUMB_A, 'https://cdn.midjourney.com/u/other.png'] }), styleCell(), imageCell()]);
+  await expect(verifyPromptAttachments(stale, uploaded)).rejects.toThrow(/images this command did not upload/);
+  // An empty section carries nothing; fine.
+  await verifyPromptAttachments(panelPage([attachCell(), styleCell(), imageCell()]), uploaded);
+  // But with local uploads an unreadable section must stop the submission.
+  await expect(verifyPromptAttachments(panelPage([styleCell(), imageCell()]), uploaded))
+    .rejects.toThrow(/attachments could not be read/);
+});
+
+it('submitted jobs must carry a reference short link per uploaded image', async () => {
+  const history = [
+    { id: JOB, full_command: 'https://s.mj.run/ZHJlk7NyOEg https://s.mj.run/FpKVv6BBWRk a card --ar 1:1' },
+  ];
+  const page = { fetchJson: vi.fn(async () => ({ data: history })) };
+  await verifySubmittedReferences(page, 'user-1', [THUMB_A, THUMB_B], [JOB]);
+  // Remote s.mj.run references embedded in the prompt are not local-upload evidence.
+  await verifySubmittedReferences(page, 'user-1', [THUMB_A], [JOB], 1);
+  // Fewer short links than expected is a real shortfall.
+  const short = [{ id: JOB, full_command: 'https://s.mj.run/ZHJlk7NyOEg a card' }];
+  await expect(verifySubmittedReferences({ fetchJson: vi.fn(async () => ({ data: short })) }, 'user-1', [THUMB_A, THUMB_B], [JOB]))
+    .rejects.toThrow(/without the requested local reference/);
+  // A repeated job carrying fewer links than the full reference set is a shortfall.
+  const second = 'bbbbbbbb-cccc-4ddd-8eee-ffffffffffff';
+  const split = [
+    { id: JOB, full_command: 'https://s.mj.run/ZHJlk7NyOEg https://s.mj.run/FpKVv6BBWRk a card' },
+    { id: second, full_command: 'https://s.mj.run/ZHJlk7NyOEg a card' },
+  ];
+  await expect(verifySubmittedReferences({ fetchJson: vi.fn(async () => ({ data: split })) }, 'user-1', [THUMB_A, THUMB_B], [JOB, second]))
+    .rejects.toThrow(/without the requested local reference/);
+  // Jobs absent from history (or history failing) cannot verify; warns, must not fail.
+  await verifySubmittedReferences({ fetchJson: vi.fn(async () => ({ data: [] })) }, 'user-1', [THUMB_A], [JOB]);
+  await verifySubmittedReferences({ fetchJson: vi.fn(async () => { throw new Error('HTTP 503'); }) }, 'user-1', [THUMB_A], [JOB]);
+});
+
+function setupSettingsDom(html, {
+  panelId = 'settings-popover',
+  initiallyOpen = true,
+  closeOnEscape = true,
+  openOnAttempt = 1,
+  onClickButton = null,
+} = {}) {
+  const dom = new JSDOM(`<!doctype html><html><body>${html}</body></html>`, {
+    url: 'https://www.midjourney.com/imagine',
+  });
+  openDoms.push(dom);
+  const { window } = dom;
+  const { document } = window;
+  globalThis.window = window;
+  globalThis.document = document;
+  globalThis.getComputedStyle = window.getComputedStyle.bind(window);
+  globalThis.KeyboardEvent = window.KeyboardEvent;
+  globalThis.Node = window.Node;
+
+  const isDisplayed = (el) => {
+    let cur = el;
+    while (cur && cur.nodeType === 1) {
+      const style = window.getComputedStyle(cur);
+      if (style.display === 'none' || style.visibility === 'hidden') return false;
+      cur = cur.parentElement;
+    }
+    return true;
+  };
+  Object.defineProperty(window.HTMLElement.prototype, 'getBoundingClientRect', {
+    configurable: true,
+    value() {
+      if (!isDisplayed(this)) return { width: 0, height: 0, left: 0, top: 0, right: 0, bottom: 0 };
+      const left = Number(this.getAttribute('data-left') || 20);
+      const top = Number(this.getAttribute('data-top') || 30);
+      return { width: 80, height: 32, left, top, right: left + 80, bottom: top + 32 };
+    },
+  });
+
+  const panel = document.getElementById(panelId);
+  if (panel && !initiallyOpen) panel.style.display = 'none';
+
+  if (closeOnEscape) {
+    document.addEventListener('keydown', (event) => {
+      if (event.key === 'Escape' && panel) panel.style.display = 'none';
+    });
+  }
+
+  let openClicks = 0;
+  const nativeClicks = [];
+  const clickedTargets = [];
+  const page = {
+    nativeClicks,
+    clickedTargets,
+    async evaluate(fn, ...args) { return fn(...args); },
+    async wait() {},
+    async nativeClick(x, y) {
+      nativeClicks.push([x, y]);
+      const settingsBtn = document.querySelector('[data-test-settings-btn]');
+      if (settingsBtn && panel) {
+        const rect = settingsBtn.getBoundingClientRect();
+        const cx = rect.left + rect.width / 2;
+        const cy = rect.top + rect.height / 2;
+        if (Math.abs(x - cx) < 1 && Math.abs(y - cy) < 1) {
+          if (panel.style.display === 'none') {
+            openClicks += 1;
+            if (openClicks >= openOnAttempt) panel.style.display = 'block';
+          } else {
+            panel.style.display = 'none';
+          }
+        }
+      }
+    },
+    async click(selector) {
+      const el = document.querySelector(selector);
+      if (!el) throw new Error(`Element not found: ${selector}`);
+      clickedTargets.push(el);
+      if (onClickButton) onClickButton(el, document);
+      el.click();
+    },
+  };
+  return { dom, document, panel, page };
+}
+
+function selectRedButton(el) {
+  const group = el.parentElement;
+  for (const sibling of group.querySelectorAll('button')) {
+    sibling.style.color = sibling === el ? 'rgb(242, 51, 13)' : 'rgb(140, 140, 140)';
+  }
+}
+
+it('redesigned settings popover opens via SVG icon retry, reads values, and sets segmented options in JSDOM', async () => {
+  const { document, page } = setupSettingsDom(`
+    <div id="composer">
+      <textarea id="desktop_input_bar"></textarea>
+      <button title="Switch to Video">Video</button>
+      <button data-test-settings-btn data-left="400" data-top="10">
+        <svg><g id="settings-slider-icon"><path d="M0 0"></path></g></svg>
+      </button>
+    </div>
+    <div id="settings-popover">
+      <div class="row">
+        <div><span>Version</span></div>
+        <button aria-haspopup="menu">8.2</button>
+        <div class="seg">
+          <button style="color: rgb(242, 51, 13)">Standard</button>
+          <button style="color: rgb(140, 140, 140)">HD</button>
+        </div>
+      </div>
+      <div class="row">
+        <div><span>Raw</span></div>
+        <div class="seg">
+          <button style="color: rgb(140, 140, 140)">Standard</button>
+          <button style="color: rgb(242, 51, 13)">Raw</button>
+        </div>
+      </div>
+      <div class="row">
+        <div><span>Speed</span></div>
+        <div class="seg">
+          <button style="color: rgb(242, 51, 13)">Relax</button>
+          <button style="color: rgb(140, 140, 140)">Fast</button>
+          <button style="color: rgb(140, 140, 140)">Turbo</button>
+        </div>
+      </div>
+      <div class="row" id="video-res-row">
+        <div><span>Video</span> <span>resolution</span></div>
+        <div class="seg">
+          <button id="video-sd" style="color: rgb(140, 140, 140)">SD</button>
+          <button id="video-hd" style="color: rgb(242, 51, 13)">HD</button>
+        </div>
+      </div>
+      <div class="row" id="batch-row">
+        <div><span>Batch</span> <span>Size</span></div>
+        <div class="seg">
+          <button id="batch-1" style="color: rgb(140, 140, 140)"><span>1</span></button>
+          <button id="batch-2" style="color: rgb(140, 140, 140)"><span>2</span></button>
+          <button id="batch-4" style="color: rgb(242, 51, 13)"><span>4</span></button>
+        </div>
+      </div>
+    </div>
+  `, { initiallyOpen: false, openOnAttempt: 2, onClickButton: selectRedButton });
+
+  expect(await isSettingsPanelVisible(page)).toBe(false);
+  const settings = await readSiteSettings(page);
+  expect(page.nativeClicks).toEqual([[440, 26], [440, 26]]);
+  expect(settings).toEqual({
+    model: 'v8.2',
+    imageResolution: 'sd',
+    personalization: null,
+    raw: true,
+    speed: 'relax',
+    videoResolution: 'hd',
+    videoBatchSize: 4,
+  });
+
+  // Setting Video Resolution to SD must click the video row button (even with whitespace "SD HD" > 4 chars).
+  await expect(selectSiteSetting(page, 'Video Resolution', ['SD', 'HD'], 'SD')).resolves.toBe(true);
+  expect(page.clickedTargets.at(-1)).toBe(document.getElementById('video-sd'));
+  // Already selected returns false without clicking again.
+  await expect(selectSiteSetting(page, 'Video Resolution', ['SD', 'HD'], 'SD')).resolves.toBe(false);
+
+  // Switching back to HD must target Video Resolution's HD button, NOT Image Resolution's HD button.
+  await expect(selectSiteSetting(page, 'Video Resolution', ['SD', 'HD'], 'HD')).resolves.toBe(true);
+  expect(page.clickedTargets.at(-1)).toBe(document.getElementById('video-hd'));
+
+  // Closing via Escape dismisses the redesigned popover.
+  await toggleSettingsPanel(page);
+  expect(await isSettingsPanelVisible(page)).toBe(false);
+});
+
+it('selectSiteSetting climbs past option wrappers and matches "Batch Size" for "Video Batch Size"', async () => {
+  const { document, page } = setupSettingsDom(`
+    <div id="settings-popover">
+      <div class="row">
+        <span>Version</span>
+        <button aria-haspopup="menu">Niji 7</button>
+        <div class="outer-wrap"><div class="inner-wrap">
+          <button style="color: rgb(242, 51, 13)">Standard</button>
+          <button style="color: rgb(140, 140, 140)">HD</button>
+        </div></div>
+      </div>
+      <div class="row">
+        <span>Speed</span>
+        <div class="outer-wrap"><div class="inner-wrap">
+          <button style="color: rgb(140, 140, 140)">Relax</button>
+          <button style="color: rgb(242, 51, 13)">Fast</button>
+          <button style="color: rgb(140, 140, 140)">Turbo</button>
+        </div></div>
+      </div>
+      <div class="row" id="batch-row">
+        <div class="row-label"><span>Batch</span> <span>Size</span></div>
+        <div class="seg-outer">
+          <div class="seg-inner">
+            <button id="batch-1" style="color: rgb(140, 140, 140)">1</button>
+            <button id="batch-2" style="color: rgb(140, 140, 140)">2</button>
+            <button id="batch-4" style="color: rgb(242, 51, 13)">4</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  `, { onClickButton: selectRedButton });
+
+  const initial = await readSiteSettings(page);
+  expect(initial).toMatchObject({
+    model: 'niji7',
+    imageResolution: 'sd',
+    speed: 'fast',
+    videoBatchSize: 4,
+  });
+
+  await expect(selectSiteSetting(page, 'Video Batch Size', ['1', '2', '4'], '1')).resolves.toBe(true);
+  expect(page.clickedTargets.at(-1)).toBe(document.getElementById('batch-1'));
+  await expect(selectSiteSetting(page, 'Video Batch Size', ['1', '2', '4'], '1')).resolves.toBe(false);
+});
+
+it('classic drawer preserves ARIA/class selection detection and Settings-button fallbacks in JSDOM', async () => {
+  const { document, page } = setupSettingsDom(`
+    <div id="composer">
+      <button aria-label="add images">Add</button>
+      <textarea id="desktop_input_bar"></textarea>
+      <button data-test-settings-btn data-left="320" data-top="15">Icon</button>
+    </div>
+    <div id="settings-popover">
+      <div class="group">
+        <a href="https://docs.midjourney.com/Version">Version</a>
+        <button aria-haspopup="menu">8.1</button>
+        <div>
+          <button class="btn hover:text-splash inactive" aria-pressed="false" style="color: rgb(40, 40, 40)">Standard</button>
+          <button class="btn" aria-pressed="true" style="color: rgb(40, 40, 40)">HD</button>
+        </div>
+      </div>
+      <div class="group">
+        <span>Personalize</span>
+        <div>
+          <button class="btn" aria-checked="true" style="color: rgb(40, 40, 40)">On</button>
+          <button class="btn unselected" aria-checked="false" style="color: rgb(40, 40, 40)">Off</button>
+        </div>
+      </div>
+      <div class="group">
+        <span>Raw</span>
+        <div>
+          <button class="btn" aria-selected="false" style="color: rgb(40, 40, 40)">Standard</button>
+          <button class="btn" aria-selected="true" style="color: rgb(40, 40, 40)">Raw</button>
+        </div>
+      </div>
+      <div class="group">
+        <a href="https://docs.midjourney.com/GPU-Speed">Speed</a>
+        <div>
+          <button class="btn" style="color: rgb(40, 40, 40)">Relax</button>
+          <button class="btn text-splash" style="color: rgb(40, 40, 40)">Fast</button>
+          <button class="btn" style="color: rgb(40, 40, 40)">Turbo</button>
+        </div>
+      </div>
+      <div class="group">
+        <span>Video Resolution</span>
+        <div>
+          <button id="classic-sd" class="btn selected" style="color: rgb(40, 40, 40)">SD</button>
+          <button id="classic-hd" class="btn" style="color: rgb(40, 40, 40)">HD</button>
+        </div>
+      </div>
+      <div class="group">
+        <span>Video Batch Size</span>
+        <div>
+          <button id="classic-b1" class="btn" style="color: rgb(40, 40, 40)">1</button>
+          <button id="classic-b2" class="btn active" style="color: rgb(40, 40, 40)">2</button>
+          <button id="classic-b4" class="btn" style="color: rgb(40, 40, 40)">4</button>
+        </div>
+      </div>
+    </div>
+  `, {
+    initiallyOpen: false,
+    closeOnEscape: false,
+    onClickButton(el) {
+      for (const sibling of el.parentElement.querySelectorAll('button')) {
+        sibling.className = sibling === el ? 'btn selected' : 'btn';
+      }
+    },
+  });
+
+  // Opens via composer trailing button fallback (next to case-insensitive "add images") without SVG id or "Settings" text.
+  await openSettingsSurface(page);
+  expect(page.nativeClicks).toEqual([[360, 31]]);
+  expect(await isSettingsPanelVisible(page)).toBe(true);
+
+  const settings = await readSiteSettings(page);
+  expect(settings).toEqual({
+    model: 'v8.1',
+    imageResolution: 'hd',
+    personalization: true,
+    raw: true,
+    speed: 'fast',
+    videoResolution: 'sd',
+    videoBatchSize: 2,
+  });
+
+  // Selecting an already-selected ARIA/class option does not click; selecting another updates class and verifies.
+  await expect(selectSiteSetting(page, 'Video Resolution', ['SD', 'HD'], 'SD')).resolves.toBe(false);
+  await expect(selectSiteSetting(page, 'Video Resolution', ['SD', 'HD'], 'HD')).resolves.toBe(true);
+  expect(page.clickedTargets.at(-1)).toBe(document.getElementById('classic-hd'));
+
+  // Closing classic drawer falls back to clicking Settings toggle button when Escape does not dismiss it.
+  await toggleSettingsPanel(page);
+  expect(await isSettingsPanelVisible(page)).toBe(false);
+  expect(page.nativeClicks).toHaveLength(2);
+});
+
+it('readSiteSettings and generate fail closed when imageResolution or speed is missing in image mode', async () => {
+  // Missing imageResolution in image mode must fail closed.
+  const missingResolution = setupSettingsDom(`
+    <button title="Switch to Video">Video</button>
+    <div id="settings-popover">
+      <div class="row">
+        <span>Version</span>
+        <button aria-haspopup="menu">8.2</button>
+        <div>
+          <button style="color: rgb(140, 140, 140)">Standard</button>
+          <button style="color: rgb(140, 140, 140)">HD</button>
+        </div>
+      </div>
+      <div class="row">
+        <span>Speed</span>
+        <div>
+          <button style="color: rgb(140, 140, 140)">Relax</button>
+          <button style="color: rgb(242, 51, 13)">Fast</button>
+          <button style="color: rgb(140, 140, 140)">Turbo</button>
+        </div>
+      </div>
+    </div>
+  `);
+  await expect(readSiteSettings(missingResolution.page))
+    .rejects.toThrow(/missing required field\(s\): imageResolution/);
+
+  // Missing speed in image mode must fail closed.
+  const missingSpeed = setupSettingsDom(`
+    <button title="Switch to Video">Video</button>
+    <div id="settings-popover">
+      <div class="row">
+        <span>Version</span>
+        <button aria-haspopup="menu">8.2</button>
+        <div>
+          <button style="color: rgb(242, 51, 13)">Standard</button>
+          <button style="color: rgb(140, 140, 140)">HD</button>
+        </div>
+      </div>
+      <div class="row">
+        <span>Speed</span>
+        <div>
+          <button style="color: rgb(140, 140, 140)">Relax</button>
+          <button style="color: rgb(140, 140, 140)">Fast</button>
+          <button style="color: rgb(140, 140, 140)">Turbo</button>
+        </div>
+      </div>
+    </div>
+  `);
+  await expect(readSiteSettings(missingSpeed.page))
+    .rejects.toThrow(/missing required field\(s\): speed/);
+
+  // Video composer mode allows null image rows when reading settings directly,
+  // but requireImageSettings: true (used by generate) still fails closed.
+  const videoMode = setupSettingsDom(`
+    <button title="Switch to Image">Image</button>
+    <div id="settings-popover">
+      <div class="row">
+        <span>Version</span>
+        <button aria-haspopup="menu">8.2</button>
+      </div>
+      <div class="row">
+        <span>Video resolution</span>
+        <div>
+          <button style="color: rgb(242, 51, 13)">SD</button>
+          <button style="color: rgb(140, 140, 140)">HD</button>
+        </div>
+      </div>
+      <div class="row">
+        <span>Batch Size</span>
+        <div>
+          <button style="color: rgb(242, 51, 13)">1</button>
+          <button style="color: rgb(140, 140, 140)">2</button>
+          <button style="color: rgb(140, 140, 140)">4</button>
+        </div>
+      </div>
+    </div>
+  `);
+  await expect(readSiteSettings(videoMode.page)).resolves.toMatchObject({
+    model: 'v8.2',
+    imageResolution: null,
+    speed: null,
+    videoResolution: 'sd',
+    videoBatchSize: 1,
+  });
+  await expect(readSiteSettings(videoMode.page, { requireImageSettings: true }))
+    .rejects.toThrow(/missing required field\(s\): imageResolution, speed/);
+
+  // generate --dry-run must also fail closed when imageResolution/speed cannot be read in image mode.
+  const generateCmd = [...getRegistry().values()].find((cmd) => cmd.site === 'midjourney' && cmd.name === 'generate');
+  const standardAccount = {
+    user_id: 'user-1',
+    status: 'active',
+    plan: { type: 'standard' },
+    total_credits: 12_000_000,
+    abilities: { can_relax: true, can_turbo: true, can_private: true, fast_jobs: 3 },
+  };
+  const generateDom = setupSettingsDom(`
+    <button title="Switch to Video">Video</button>
+    <div id="settings-popover">
+      <div class="row">
+        <span>Version</span>
+        <button aria-haspopup="menu">8.2</button>
+      </div>
+    </div>
+  `);
+  const generatePage = {
+    ...generateDom.page,
+    async fetchJson(endpoint) {
+      if (endpoint === '/api/subscriptions-check') return standardAccount;
+      throw new Error(`Unexpected endpoint: ${endpoint}`);
+    },
+  };
+  await expect(generateCmd.func(generatePage, {
+    prompt: 'a ceramic teapot --ar 1:1',
+    model: 'auto',
+    resolution: 'auto',
+    speed: 'auto',
+    'dry-run': true,
+    timeout: 300,
+    'max-minutes': 2,
+    'reserve-minutes': 0,
+  })).rejects.toThrow(/missing required field\(s\): imageResolution, speed/);
+
+  // When redesigned image-mode settings ARE readable, generate --dry-run honors them (hd + relax -> 0 Fast GPU minutes).
+  const readableDom = setupSettingsDom(`
+    <button title="Switch to Video">Video</button>
+    <div id="settings-popover">
+      <div class="row">
+        <span>Model</span>
+        <button aria-haspopup="menu">8.2</button>
+      </div>
+      <div class="seg">
+        <button style="color: rgb(140, 140, 140)">Standard</button>
+        <button style="color: rgb(242, 51, 13)">HD</button>
+      </div>
+      <div class="seg">
+        <button style="color: rgb(242, 51, 13)">Relax</button>
+        <button style="color: rgb(140, 140, 140)">Fast</button>
+        <button style="color: rgb(140, 140, 140)">Turbo</button>
+      </div>
+    </div>
+  `);
+  const readablePage = {
+    ...readableDom.page,
+    async fetchJson(endpoint) {
+      if (endpoint === '/api/subscriptions-check') return standardAccount;
+      throw new Error(`Unexpected endpoint: ${endpoint}`);
+    },
+  };
+  const [planned] = await generateCmd.func(readablePage, {
+    prompt: 'a ceramic teapot --ar 1:1',
+    model: 'auto',
+    resolution: 'auto',
+    speed: 'auto',
+    'dry-run': true,
+    timeout: 300,
+    'max-minutes': 2,
+    'reserve-minutes': 0,
+  });
+  expect(planned).toMatchObject({
+    status: 'planned',
+    effective_model: 'v8.2',
+    estimated_minutes: 0,
+  });
+});
+
+it('explicit Settings-button fallback works and selectSiteSetting never crosses into Image Resolution HD', async () => {
+  const { page } = setupSettingsDom(`
+    <div id="toolbar">
+      <button data-test-settings-btn aria-label="Settings" data-left="100" data-top="10">Gear</button>
+    </div>
+    <div id="settings-popover">
+      <div class="row">
+        <span>Version</span>
+        <button aria-haspopup="menu">v8.2</button>
+        <div class="seg">
+          <button style="color: rgb(242, 51, 13)">Standard</button>
+          <button style="color: rgb(140, 140, 140)">HD</button>
+        </div>
+      </div>
+      <div class="row">
+        <a href="https://docs.midjourney.com/GPU-Speed">Speed</a>
+        <div class="seg">
+          <button style="color: rgb(140, 140, 140)">Relax</button>
+          <button style="color: rgb(242, 51, 13)">Fast</button>
+          <button style="color: rgb(140, 140, 140)">Turbo</button>
+        </div>
+      </div>
+    </div>
+  `, { initiallyOpen: false });
+
+  await openSettingsSurface(page);
+  expect(page.nativeClicks).toEqual([[140, 26]]);
+  // Video Resolution row is absent: must fail closed rather than touching Image Resolution's HD button.
+  await expect(selectSiteSetting(page, 'Video Resolution', ['SD', 'HD'], 'HD'))
+    .rejects.toThrow(/Video Resolution setting group not found/);
+  expect(page.clickedTargets).toHaveLength(0);
 });

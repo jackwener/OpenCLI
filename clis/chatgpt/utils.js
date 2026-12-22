@@ -3,7 +3,7 @@
  * Cross-platform: works on Linux/macOS/Windows via OpenCLI's CDP browser automation.
  */
 
-import { cookieHeaderForUrl, evaluateOnce, tryNativeInput } from '@jackwener/opencli/browser/utils';
+import { cookieHeaderForUrl, evaluateOnce, pageLifetimeCode, tryNativeInput } from '@jackwener/opencli/browser/utils';
 import { matchesPromptExpression } from '../_shared/composer.js';
 import { htmlToMarkdown } from '@jackwener/opencli/utils';
 import { ArgumentError, AuthRequiredError, CliError, CommandExecutionError, TimeoutError } from '@jackwener/opencli/errors';
@@ -122,11 +122,56 @@ const CLOSE_SIDEBAR_LABELS = [
     '关闭边栏',
 ];
 
+const LOCAL_CHATGPT_CONVERSATION_PATH_RE = /^(\/g\/g-p-[^/]+)?\/c\/local-chatgpt(?::|%3[aA])([A-Za-z0-9_-]{8,})$/;
+const PERSISTED_CHATGPT_CONVERSATION_PATH_RE = /^(\/g\/g-p-[^/]+)?\/c\/([A-Za-z0-9_-]{8,})$/;
+
+function parseChatGPTConversationRoute(url) {
+    try {
+        const parsed = new URL(String(url || ''));
+        if (parsed.protocol !== 'https:' || parsed.hostname !== CHATGPT_DOMAIN
+            || parsed.port || parsed.username || parsed.password) {
+            return null;
+        }
+        const localMatch = parsed.pathname.match(LOCAL_CHATGPT_CONVERSATION_PATH_RE);
+        if (localMatch) {
+            return {
+                origin: parsed.origin,
+                projectPrefix: localMatch[1] || '',
+                id: localMatch[2],
+                isLocal: true,
+            };
+        }
+        const persistedMatch = parsed.pathname.match(PERSISTED_CHATGPT_CONVERSATION_PATH_RE);
+        if (persistedMatch) {
+            if (/^local-chatgpt/i.test(persistedMatch[2])) return null;
+            return {
+                origin: parsed.origin,
+                projectPrefix: persistedMatch[1] || '',
+                id: persistedMatch[2],
+                isLocal: false,
+            };
+        }
+        return null;
+    } catch {
+        return null;
+    }
+}
+
 function isSameChatGPTConversation(currentUrl, expectedUrl) {
     if (!currentUrl || !expectedUrl) return false;
-    return currentUrl === expectedUrl
+    if (currentUrl === expectedUrl
         || currentUrl.startsWith(`${expectedUrl}?`)
-        || currentUrl.startsWith(`${expectedUrl}#`);
+        || currentUrl.startsWith(`${expectedUrl}#`)) return true;
+    const expected = parseChatGPTConversationRoute(expectedUrl);
+    if (!expected?.isLocal) return false;
+    const current = parseChatGPTConversationRoute(currentUrl);
+    if (!current || current.origin !== expected.origin || current.projectPrefix !== expected.projectPrefix) {
+        return false;
+    }
+    if (current.isLocal) return current.id === expected.id;
+    // Instant chats start on a local-chatgpt(:|%3A)<id> route and later
+    // migrate to a persisted non-local /c/<id> conversation URL.
+    return true;
 }
 
 function buildComposerLocatorScript() {
@@ -1361,27 +1406,43 @@ async function submitChatGPTMessage(page, text, route) {
     return false;
 }
 
+function isTransientNavigationEvalError(error) {
+    const lifetimeCode = pageLifetimeCode(error);
+    if (lifetimeCode) return lifetimeCode === 'target_navigated';
+    if (error && typeof error === 'object' && typeof error.code === 'string' && error.code) {
+        return false;
+    }
+    const message = error instanceof Error ? error.message : String(error ?? '');
+    return /Inspected target navigated or closed|Execution context was destroyed|Cannot find (?:default execution )?context(?:\b| with specified id)/i.test(message)
+        || (message.includes('-32000') && /target|context/i.test(message));
+}
+
 async function confirmSubmission(page, state, before) {
     let pinned = before.route.includes('/c/') ? before.route : null;
     const project = projectIdFromPathname(before.route);
-    for (let attempt = 0; attempt < 20; attempt++) {
+    for (let attempt = 0; attempt < 60; attempt++) {
         let after;
         try {
             after = unwrapEvaluateResult(await page.evaluate(state));
-        } catch {
-            throw unknownSubmission();
+        } catch (error) {
+            if (!isTransientNavigationEvalError(error)) throw unknownSubmission();
+            await page.wait(0.5);
+            continue;
         }
         if (!after?.route || !Array.isArray(after.ids)) break;
-        if (pinned && after.route !== pinned) break;
+        if (pinned && after.route !== pinned) {
+            if (!isSameChatGPTConversation(CHATGPT_URL + after.route, CHATGPT_URL + pinned)) break;
+            pinned = after.route;
+        }
         if (after.route !== before.route) {
             if (!after.route.includes('/c/') || projectIdFromPathname(after.route) !== project) break;
-            pinned = after.route;
+            if (!pinned) pinned = after.route;
         }
         const lastId = after.ids.at(-1);
         if (after.matches && after.ids.length === before.ids.length + 1
             && (!lastId || !before.ids.includes(lastId))
             && before.ids.every((id, i) => id === after.ids[i])) {
-            const match = after.route.match(/^\/(?:g\/g-p-[^/]+\/)?c\/([A-Za-z0-9_-]{8,})$/);
+            const match = after.route.match(/^\/(?:g\/g-p-[^/]+\/)?c\/((?:local-chatgpt(?::|%3[aA]))?[A-Za-z0-9_-]{8,})$/);
             if (match) return { conversationId: match[1], conversationUrl: CHATGPT_URL + after.route };
         }
         await page.wait(0.5);
@@ -2367,16 +2428,22 @@ export async function waitForChatGPTResponse(page, baselineCount, prompt, timeou
     let lastText = '';
     let stableCount = 0;
     const baselinePairCounts = normalizeBaselinePairCounts(options);
+    let expectedConversationUrl = options.conversationUrl || '';
 
     while (Date.now() - startTime < timeoutSeconds * 1000) {
         await page.sleep(3);
-        if (options.conversationUrl) {
+        if (expectedConversationUrl) {
             const currentUrl = await currentChatGPTUrl(page);
-            if (!isSameChatGPTConversation(currentUrl, options.conversationUrl)) {
+            if (!isSameChatGPTConversation(currentUrl, expectedConversationUrl)) {
                 throw new CommandExecutionError(
                     'ChatGPT navigated away from the target conversation or its URL could not be verified.',
                     'Check the intended conversation before sending again.',
                 );
+            }
+            const expectedRoute = parseChatGPTConversationRoute(expectedConversationUrl);
+            const currentRoute = parseChatGPTConversationRoute(currentUrl);
+            if (expectedRoute?.isLocal && currentRoute && !currentRoute.isLocal) {
+                expectedConversationUrl = `${currentRoute.origin}${currentRoute.projectPrefix}/c/${currentRoute.id}`;
             }
         }
         if (await isGenerating(page)) {
@@ -2693,10 +2760,32 @@ export async function uploadChatGPTFiles(page, filePaths, route) {
             return !accept.length || fileTypes.every(file => accept.some(type => type === '*/*' || type === file.ext || type === file.mime || type.endsWith('/*') && file.mime.startsWith(type.slice(0, -1))));
         };
         const local = Array.from(scope.querySelectorAll('input[type="file"]')).filter(acceptsFiles);
-        const inputs = local.length ? local : Array.from(document.querySelectorAll('input[type="file"]'))
-            .filter(node => acceptsFiles(node) && !node.closest('form, [role="dialog"], [data-project-home-sources-surface]'));
-        if (inputs.length !== 1) return { ok: false, reason: 'file input is missing or ambiguous' };
-        inputs[0].setAttribute('data-opencli-file-input', '1');
+        let chosen = null;
+        if (local.length === 1) {
+            chosen = local[0];
+        } else if (local.length > 1) {
+            // ChatGPT mounts several local file inputs (image/video/general). Prefer the
+            // uniquely most specific accept list covering every file, then multiple; reject ties.
+            const scoreInput = node => {
+                const accept = (node.getAttribute('accept') || '').toLowerCase().split(',').map(v => v.trim()).filter(Boolean);
+                const specific = accept.length > 0 && !accept.includes('*/*');
+                let score = specific ? Math.max(10, 1000 - accept.length * 10) : 0;
+                if (node.multiple) score += 5;
+                if (fileTypes.every(f => f.mime.startsWith('image/')) && accept.includes('image/*')) score += 20;
+                return score;
+            };
+            const scored = local.map(node => ({ node, score: scoreInput(node) })).sort((a, b) => b.score - a.score);
+            if (scored[0].score === scored[1].score) {
+                return { ok: false, reason: 'file input is missing or ambiguous' };
+            }
+            chosen = scored[0].node;
+        } else {
+            const portal = Array.from(document.querySelectorAll('input[type="file"]'))
+                .filter(node => acceptsFiles(node) && !node.closest('form, [role="dialog"], [data-project-home-sources-surface]'));
+            if (portal.length !== 1) return { ok: false, reason: 'file input is missing or ambiguous' };
+            chosen = portal[0];
+        }
+        chosen.setAttribute('data-opencli-file-input', '1');
         ${CHATGPT_ATTACHMENT_CARD_JS}
         scope.querySelectorAll('[role="group"][aria-label], [data-composer-attachments] button[aria-label], [data-composer-attachments] [role="button"][aria-label]').forEach(node => attachmentCard(node, scope).setAttribute('data-opencli-existing-file', '1'));
         return { ok: true };
@@ -2744,7 +2833,7 @@ export async function uploadChatGPTFiles(page, filePaths, route) {
                 const ext = dot > 0 ? name.slice(dot) : '';
                 if (!label.startsWith(base) || !label.endsWith(ext)) return false;
                 const suffix = label.slice(base.length, ext ? -ext.length : undefined).trim();
-                return /^\\(\\d+\\)$/.test(suffix);
+                return /^\\(\\d+(?:-\\d+)?\\)$/.test(suffix);
             };
             const assign = (nameIndex, seen) => {
                 const name = names[nameIndex];

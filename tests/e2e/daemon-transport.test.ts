@@ -34,6 +34,7 @@ type WireResult = {
   id?: string;
   ok: boolean;
   data?: unknown;
+  pageMeta?: Record<string, unknown>;
   error?: string;
   errorCode?: string;
   errorHint?: string;
@@ -314,6 +315,130 @@ describe('daemon transport contracts (real daemon)', () => {
       const { status, result } = await postCommand({ id: cmdId(), action: 'exec', code: '1', session: 's', surface: 'browser', contextId: 'ctx-ipv6' });
       expect(status).toBe(200);
       expect(result.ok).toBe(true);
+    } finally {
+      ext.close();
+    }
+  });
+
+  it('forwards interact/dialog/console/bind/finish wire fields and evicts sessionActivity on finish', async () => {
+    const ext = new FakeExtension();
+    ext.onCommand = (cmd) => ({
+      id: String(cmd.id),
+      ok: true,
+      data: { action: cmd.action },
+      ...(cmd.action === 'interact'
+        ? { pageMeta: { url: 'https://example.com/done', title: 'Done', dialog: null } }
+        : {}),
+    });
+    await ext.connect('ctx-protocol');
+    const session = 'sess-finish';
+    const expectedActivityKey = `ctx-protocol\u241fbrowser\u241f${session}`;
+    try {
+      const interactId = cmdId();
+      const interactLocator = { role: 'button', name: 'Save', exact: true };
+      const interactRes = await postCommand({
+        id: interactId,
+        action: 'interact',
+        op: 'fill',
+        locator: interactLocator,
+        value: 'hello',
+        session,
+        surface: 'browser',
+        contextId: 'ctx-protocol',
+      });
+      expect(interactRes.status).toBe(200);
+      expect(interactRes.result.ok).toBe(true);
+      expect(interactRes.result.pageMeta).toEqual({
+        url: 'https://example.com/done',
+        title: 'Done',
+        dialog: null,
+      });
+
+      const statusAfterInteract = await getStatus('?contextId=ctx-protocol');
+      expect(statusAfterInteract?.sessionActivity).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ key: expectedActivityKey, command: 'interact' }),
+        ]),
+      );
+
+      const dialogId = cmdId();
+      const dialogRes = await postCommand({
+        id: dialogId,
+        action: 'dialog',
+        dialogAction: 'accept',
+        promptText: 'confirmed',
+        session,
+        surface: 'browser',
+        contextId: 'ctx-protocol',
+      });
+      expect(dialogRes.result.ok).toBe(true);
+
+      const consoleId = cmdId();
+      const consoleRes = await postCommand({
+        id: consoleId,
+        action: 'console',
+        level: 'error',
+        session,
+        surface: 'browser',
+        contextId: 'ctx-protocol',
+      });
+      expect(consoleRes.result.ok).toBe(true);
+
+      const bindId = cmdId();
+      const bindRes = await postCommand({
+        id: bindId,
+        action: 'bind',
+        bindTabId: 42,
+        bindUrl: 'https://example.com/app',
+        session,
+        surface: 'browser',
+        contextId: 'ctx-protocol',
+      });
+      expect(bindRes.result.ok).toBe(true);
+
+      const finishId = cmdId();
+      const finishRes = await postCommand({
+        id: finishId,
+        action: 'finish',
+        finishMode: 'close',
+        keepPages: ['target-keep-1'],
+        session,
+        surface: 'browser',
+        contextId: 'ctx-protocol',
+      });
+      expect(finishRes.result.ok).toBe(true);
+
+      const byId = new Map(ext.received.map((cmd) => [String(cmd.id), cmd]));
+      expect(byId.get(interactId)).toMatchObject({
+        action: 'interact',
+        op: 'fill',
+        locator: interactLocator,
+        value: 'hello',
+      });
+      expect(byId.get(dialogId)).toMatchObject({
+        action: 'dialog',
+        dialogAction: 'accept',
+        promptText: 'confirmed',
+      });
+      expect(byId.get(consoleId)).toMatchObject({
+        action: 'console',
+        level: 'error',
+      });
+      expect(byId.get(bindId)).toMatchObject({
+        action: 'bind',
+        bindTabId: 42,
+        bindUrl: 'https://example.com/app',
+      });
+      expect(byId.get(finishId)).toMatchObject({
+        action: 'finish',
+        finishMode: 'close',
+        keepPages: ['target-keep-1'],
+      });
+
+      const statusAfterFinish = await getStatus('?contextId=ctx-protocol');
+      expect(
+        (statusAfterFinish?.sessionActivity ?? []).some((entry: any) => entry.key === expectedActivityKey),
+      ).toBe(false);
     } finally {
       ext.close();
     }

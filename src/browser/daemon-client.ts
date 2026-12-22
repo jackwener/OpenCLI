@@ -183,9 +183,79 @@ function isPreConnectFetchError(err: unknown): boolean {
   return false;
 }
 
+export type DaemonCommandOp =
+  | 'list'
+  | 'new'
+  | 'new-fresh'
+  | 'close'
+  | 'select'
+  | 'click'
+  | 'hover'
+  | 'dblclick'
+  | 'resolve'
+  | 'focus'
+  | 'fill'
+  | 'type'
+  | 'press'
+  | 'check'
+  | 'uncheck'
+  | 'select-option'
+  | 'wait'
+  | (string & {});
+
+export interface DaemonLocatorSpec {
+  css?: string;
+  role?: string;
+  name?: string;
+  label?: string;
+  text?: string;
+  testid?: string;
+  placeholder?: string;
+  alt?: string;
+  title?: string;
+  exact?: boolean;
+  nth?: number;
+  ref?: string;
+  hasText?: string;
+  hasNotText?: string;
+  nameRegex?: { source: string; flags: string };
+  textRegex?: { source: string; flags: string };
+  chain?: Array<Record<string, unknown>>;
+}
+
+export interface PageMeta {
+  url?: string;
+  title?: string;
+  dialog?: { type: string; open: true; message?: string } | null;
+}
+
 export interface DaemonCommand extends Partial<SlotPolicy> {
   id: string;
-  action: 'chrome-call' | 'chrome-describe' | 'exec' | 'navigate' | 'tabs' | 'cookies' | 'screenshot' | 'close-window' | 'close-owned-tab' | 'sessions' | 'set-file-input' | 'insert-text' | 'bind' | 'network-capture-start' | 'network-capture-read' | 'wait-download' | 'cdp' | 'frames' | 'lease-release' | 'slot-acquire' | 'interact';
+  action:
+    | 'chrome-call'
+    | 'chrome-describe'
+    | 'exec'
+    | 'navigate'
+    | 'tabs'
+    | 'cookies'
+    | 'screenshot'
+    | 'close-window'
+    | 'close-owned-tab'
+    | 'sessions'
+    | 'set-file-input'
+    | 'insert-text'
+    | 'bind'
+    | 'network-capture-start'
+    | 'network-capture-read'
+    | 'wait-download'
+    | 'cdp'
+    | 'frames'
+    | 'lease-release'
+    | 'slot-acquire'
+    | 'interact'
+    | 'console'
+    | 'dialog'
+    | 'finish';
   retainIncomplete?: boolean;
   /** slot-acquire: pooled site and queue wait budget (policy fields via SlotPolicy). */
   site?: string;
@@ -202,7 +272,7 @@ export interface DaemonCommand extends Partial<SlotPolicy> {
   /** Adapter site session lifecycle. Persistent site sessions do not idle-expire. */
   siteSession?: 'ephemeral' | 'persistent';
   url?: string;
-  op?: string;
+  op?: DaemonCommandOp;
   index?: number;
   domain?: string;
   format?: 'png' | 'jpeg';
@@ -219,18 +289,35 @@ export interface DaemonCommand extends Partial<SlotPolicy> {
   selector?: string;
   /** Raw text payload for insert-text action */
   text?: string;
+  /** Single value payload for interact fill / type / select-option */
+  value?: string;
+  /** Multi-value payload for interact select-option */
+  values?: string[];
+  /** Key or chord name for interact press */
+  key?: string;
+  /** Inter-keystroke delay in milliseconds for interact type */
+  delayMs?: number;
+  /** Wait state for interact wait */
+  state?: 'visible' | 'hidden' | 'attached' | 'detached';
+  /** Dialog sub-action for action: 'dialog' */
+  dialogAction?: 'status' | 'accept' | 'dismiss';
+  /** Prompt input value when accepting a prompt() dialog */
+  promptText?: string;
+  /** Console message level filter for action: 'console' */
+  level?: string;
+  /** Session completion mode for action: 'finish' */
+  finishMode?: 'close' | 'handoff';
+  /** Page targetIds to keep via handoff when finishMode === 'close' */
+  keepPages?: string[];
+  /** Explicit Chrome tabId to bind without requiring window focus */
+  bindTabId?: number;
+  /** Explicit URL or substring pattern to bind without requiring window focus */
+  bindUrl?: string;
   /** URL substring filter pattern for network capture */
   pattern?: string;
-  /** Download wait timeout in milliseconds */
+  /** Download / locator wait timeout in milliseconds */
   timeoutMs?: number;
-  locator?: {
-    css?: string;
-    role?: string;
-    name?: string;
-    label?: string;
-    text?: string;
-    testid?: string;
-  };
+  locator?: DaemonLocatorSpec;
   cdpMethod?: string;
   cdpParams?: Record<string, unknown>;
   /** Window foreground/background policy for owned Browser Bridge containers. */
@@ -282,6 +369,8 @@ export interface DaemonResult {
   errorHint?: string;
   /** Page identity (targetId) — present on page-scoped command responses */
   page?: string;
+  /** Compact post-action page metadata on interact responses */
+  pageMeta?: PageMeta;
 }
 
 export class BrowserCommandError extends Error {
@@ -504,11 +593,18 @@ export async function sendCommand(
 export async function sendCommandFull(
   action: DaemonCommand['action'],
   params: Omit<DaemonCommand, 'id' | 'action'> = {},
-): Promise<{ data: unknown; page?: string }> {
+): Promise<{ data: unknown; page?: string; pageMeta?: PageMeta }> {
   const result = await sendCommandRaw(action, params);
-  return { data: result.data, page: result.page };
+  return {
+    data: result.data,
+    page: result.page,
+    ...(result.pageMeta !== undefined ? { pageMeta: result.pageMeta } : {}),
+  };
 }
 
-export async function bindTab(session: string, opts: { contextId?: string } = {}): Promise<unknown> {
+export async function bindTab(
+  session: string,
+  opts: { contextId?: string; page?: string; bindTabId?: number; url?: string; bindUrl?: string } = {},
+): Promise<unknown> {
   return sendCommand('bind', { session, surface: 'browser', ...opts });
 }

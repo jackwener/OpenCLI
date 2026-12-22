@@ -12,11 +12,94 @@ import { CommandFailure } from './protocol';
 // the dialog text nor the URL. A fresh signal resumes work after dismissal.
 const attached = new Map<number, AbortController>();
 
+export type DialogInfo = {
+  type: string;
+  message: string;
+  url: string;
+  openedAt: number;
+};
+
+type TrackedDialogState = DialogInfo & {
+  /** Present when the dialog opened inside an attached OOPIF target. */
+  targetId?: string;
+};
+
+export type ConsoleMessageEntry = {
+  type: string;
+  text: string;
+  timestamp: number;
+  url?: string;
+  lineNumber?: number;
+};
+
+const CONSOLE_BUFFER_LIMIT = 200;
+const openDialogs = new Map<number, TrackedDialogState>();
+const consoleBuffers = new Map<number, ConsoleMessageEntry[]>();
 
 const tabFrameContexts = new Map<number, Map<string, number>>();
 const frameTargets = new Map<string, string>();
 const frameTargetKeys = new Map<string, string>();
 let frameTargetCleanupRegistered = false;
+
+function resolveTabIdFromDebuggee(source: chrome.debugger.Debuggee): number | undefined {
+  if (typeof source.tabId === 'number') return source.tabId;
+  const targetId = (source as { targetId?: unknown }).targetId;
+  if (typeof targetId === 'string' && targetId) {
+    const key = frameTargetKeys.get(targetId);
+    if (key) {
+      const colon = key.indexOf(':');
+      const parsed = Number(colon >= 0 ? key.slice(0, colon) : key);
+      if (Number.isFinite(parsed) && parsed > 0) return parsed;
+    }
+  }
+  return undefined;
+}
+
+function normalizeCdpTimestamp(raw: unknown): number {
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+    return raw < 1e12 ? Math.round(raw * 1000) : Math.round(raw);
+  }
+  return Date.now();
+}
+
+function formatRemoteObject(arg: Record<string, unknown> | null | undefined): string {
+  if (!arg || typeof arg !== 'object') return '';
+  if (typeof arg.value === 'string') return arg.value;
+  if (arg.value !== undefined) {
+    if (arg.value === null) return 'null';
+    if (typeof arg.value === 'object') {
+      try { return JSON.stringify(arg.value); } catch { return String(arg.value); }
+    }
+    return String(arg.value);
+  }
+  if (typeof arg.unserializableValue === 'string') return arg.unserializableValue;
+  const preview = arg.preview as {
+    subtype?: string;
+    description?: string;
+    properties?: Array<{ name?: string; value?: string }>;
+  } | undefined;
+  if (preview && Array.isArray(preview.properties) && preview.properties.length > 0) {
+    if (preview.subtype === 'array') {
+      return `[${preview.properties.map((p) => p.value ?? '').join(', ')}]`;
+    }
+    return `{${preview.properties.map((p) => `${p.name ?? ''}: ${p.value ?? ''}`).join(', ')}}`;
+  }
+  if (typeof arg.description === 'string') return arg.description;
+  if (arg.type === 'undefined') return 'undefined';
+  return '';
+}
+
+function pushConsoleMessage(tabId: number, entry: ConsoleMessageEntry): void {
+  let buf = consoleBuffers.get(tabId);
+  if (!buf) {
+    buf = [];
+    consoleBuffers.set(tabId, buf);
+  }
+  buf.push(entry);
+  if (buf.length > CONSOLE_BUFFER_LIMIT) {
+    buf.splice(0, buf.length - CONSOLE_BUFFER_LIMIT);
+  }
+}
 
 // Large cap so agents stop hitting silent JSON.parse failures on real API bodies.
 // See src/browser/cdp.ts CDP_RESPONSE_BODY_CAPTURE_LIMIT for the matching constant
@@ -90,7 +173,7 @@ export async function sendDebuggerCommand<T = unknown>(
   params?: Record<string, unknown>,
   timeoutMs: number = CDP_COMMAND_TIMEOUT_MS,
 ): Promise<T> {
-  const tabId = target.tabId;
+  const tabId = resolveTabIdFromDebuggee(target);
   const needsPage = method === 'Runtime.evaluate' || method === 'Runtime.callFunctionOn'
     || method === 'DOM.setFileInputFiles' || method === 'Page.captureScreenshot' || method.startsWith('Input.');
   const signal = tabId && needsPage ? attached.get(tabId)?.signal : undefined;
@@ -187,6 +270,7 @@ export async function ensureAttached(tabId: number, aggressiveRetry: boolean = f
   // failure during SPA navigation or third-party debugger interference) leaves
   // network-capture-read returning [] even though requests fired.
   const preservedNetworkCapture = networkCaptures.get(tabId);
+  const preservedConsoleBuffer = consoleBuffers.get(tabId);
 
   for (let attempt = 1; attempt <= MAX_ATTACH_RETRIES; attempt++) {
     try {
@@ -216,6 +300,15 @@ export async function ensureAttached(tabId: number, aggressiveRetry: boolean = f
     await sendDebuggerCommand({ tabId }, 'Runtime.enable');
   } catch {
     // Some pages may not need explicit enable
+  }
+
+  if (preservedConsoleBuffer) {
+    const fresh = consoleBuffers.get(tabId) ?? [];
+    const combined = [...preservedConsoleBuffer, ...fresh];
+    consoleBuffers.set(
+      tabId,
+      combined.length > CONSOLE_BUFFER_LIMIT ? combined.slice(combined.length - CONSOLE_BUFFER_LIMIT) : combined,
+    );
   }
 
   // Restore network capture that the re-attach (detach + onDetach) tore down.
@@ -557,8 +650,36 @@ function registerFrameTargetCleanup(): void {
 function clearFrameTarget(targetId: string): void {
   if (!targetId) return;
   const key = frameTargetKeys.get(targetId);
-  if (key) frameTargets.delete(key);
+  if (key) {
+    frameTargets.delete(key);
+    const colon = key.indexOf(':');
+    const parentTabId = Number(colon >= 0 ? key.slice(0, colon) : key);
+    if (Number.isFinite(parentTabId) && openDialogs.get(parentTabId)?.targetId === targetId) {
+      openDialogs.delete(parentTabId);
+      if (attached.get(parentTabId)?.signal.aborted) attached.set(parentTabId, new AbortController());
+    }
+  }
   frameTargetKeys.delete(targetId);
+}
+
+/**
+ * List frame targets for one tab via the chrome.debugger API.
+ *
+ * CDP `Target.getTargets` is rejected for extension clients (the handler runs
+ * auto-attach-only), but `chrome.debugger.getTargets()` does list OOPIF frame
+ * targets — surfaced as `type: "other"`, because `type: "iframe"` is not a
+ * chrome.debugger TargetInfo value at all. See issue #2223.
+ */
+export async function getIframeTargets(tabId: number): Promise<Array<{ targetId: string; url: string; name: string }>> {
+  const targets = await chrome.debugger.getTargets();
+  return targets
+    .filter((candidate) => candidate.tabId === tabId && (candidate.type === 'iframe' || candidate.type === 'other'))
+    .map((candidate) => ({
+      targetId: String(candidate.id || ''),
+      url: String(candidate.url || ''),
+      name: String(candidate.title || ''),
+    }))
+    .filter((candidate) => candidate.targetId);
 }
 
 async function ensureFrameTarget(
@@ -573,13 +694,6 @@ async function ensureFrameTarget(
   const existing = frameTargets.get(key);
   if (existing) return existing;
 
-  await sendDebuggerCommand({ tabId }, 'Target.setDiscoverTargets', { discover: true }).catch(() => {});
-  await sendDebuggerCommand({ tabId }, 'Target.setAutoAttach', {
-    autoAttach: true,
-    waitForDebuggerOnStart: false,
-    flatten: true,
-    filter: [{ type: 'iframe', exclude: false }],
-  }).catch(() => {});
   const targetId = await resolveFrameTargetId(tabId, frameId, targetUrl);
   try {
     await chrome.debugger.attach({ targetId } as chrome.debugger.Debuggee, '1.3');
@@ -589,27 +703,21 @@ async function ensureFrameTarget(
   }
   frameTargets.set(key, targetId);
   frameTargetKeys.set(targetId, key);
+  await sendDebuggerCommand({ targetId } as chrome.debugger.Debuggee, 'Page.enable', undefined, CDP_PROBE_TIMEOUT_MS).catch(() => {});
   return targetId;
 }
 
 async function resolveFrameTargetId(tabId: number, frameId: string, targetUrl?: string): Promise<string> {
-  const result = await sendDebuggerCommand({ tabId }, 'Target.getTargets').catch(() => null) as
-    | { targetInfos?: Array<{ targetId?: string; id?: string; type?: string; url?: string }> }
-    | null;
-  const targets = result?.targetInfos ?? [];
-  const frameTarget = targets.find((candidate) => {
-    const candidateId = candidate.targetId || candidate.id;
-    return candidate.type === 'iframe'
-      && (
-        candidateId === frameId
-        || (!!targetUrl && candidate.url === targetUrl)
-      );
-  });
-  const targetId = frameTarget?.targetId || frameTarget?.id;
-  if (targetId) return targetId;
+  const targets = await getIframeTargets(tabId);
+  // Exact id only: for ordinary RenderFrame OOPIF targets the DOM owner's
+  // frameId and the target id derive from the same DevTools frame token, so
+  // they are equal. Never fall back by URL — a same-src sibling frame in this
+  // tab would make a URL match ambiguous, and a stale frame must not be
+  // silently reidentified. See issue #2223.
+  const match = targets.find((candidate) => candidate.targetId === frameId);
+  if (match) return match.targetId;
   const candidates = targets
-    .filter((target) => target.type === 'iframe')
-    .map((target) => `${target.targetId || target.id || '?'} ${target.url || ''}`)
+    .map((target) => `${target.targetId} ${target.url}`)
     .join('; ');
   throw new Error(`No iframe target found for frame ${frameId}${targetUrl ? ` (${targetUrl})` : ''}. Candidates: ${candidates || 'none'}`);
 }
@@ -850,8 +958,101 @@ function clearFrameTargetsForTab(tabId: number): void {
   }
 }
 
+export function getDialogState(tabId: number): DialogInfo | null {
+  const state = openDialogs.get(tabId);
+  if (!state) return null;
+  return {
+    type: state.type,
+    message: state.message,
+    url: state.url,
+    openedAt: state.openedAt,
+  };
+}
+
+export async function handleJavaScriptDialog(
+  tabId: number,
+  dialogAction: 'status' | 'accept' | 'dismiss' = 'status',
+  promptText?: string,
+  aggressiveRetry = false,
+  timeoutMs: number = CDP_COMMAND_TIMEOUT_MS,
+): Promise<{
+  open: boolean;
+  handled?: 'accept' | 'dismiss';
+  dialog: DialogInfo | null;
+}> {
+  await ensureAttached(tabId, aggressiveRetry);
+  const current = openDialogs.get(tabId);
+  const snapshot: DialogInfo | null = current
+    ? { type: current.type, message: current.message, url: current.url, openedAt: current.openedAt }
+    : null;
+
+  if (dialogAction === 'status') {
+    return { open: snapshot !== null, dialog: snapshot };
+  }
+  if (dialogAction !== 'accept' && dialogAction !== 'dismiss') {
+    throw new CommandFailure('invalid_dialog_action', 'Expected dialogAction "status", "accept", or "dismiss".');
+  }
+
+  const accept = dialogAction === 'accept';
+  const params: Record<string, unknown> = {
+    accept,
+    ...(accept && promptText !== undefined ? { promptText } : {}),
+  };
+  const target: chrome.debugger.Debuggee = current?.targetId
+    ? ({ targetId: current.targetId } as chrome.debugger.Debuggee)
+    : { tabId };
+
+  try {
+    await sendDebuggerCommand(target, 'Page.handleJavaScriptDialog', params, timeoutMs);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (/No dialog is showing/i.test(msg)) {
+      openDialogs.delete(tabId);
+      if (attached.get(tabId)?.signal.aborted) attached.set(tabId, new AbortController());
+      throw new CommandFailure(
+        'no_dialog_open',
+        `No JavaScript dialog is open on tab ${tabId}.`,
+        'Check dialog status with browser dialog status before accepting or dismissing.',
+      );
+    }
+    throw err;
+  }
+
+  openDialogs.delete(tabId);
+  if (attached.get(tabId)?.signal.aborted) attached.set(tabId, new AbortController());
+  return {
+    open: false,
+    handled: dialogAction,
+    dialog: snapshot,
+  };
+}
+
+export function readConsoleMessages(
+  tabId: number,
+  opts: { level?: string; clear?: boolean } = {},
+): ConsoleMessageEntry[] {
+  const entries = consoleBuffers.get(tabId) ?? [];
+  const level = opts.level?.trim().toLowerCase();
+  const filtered = !level
+    ? entries.map((e) => ({ ...e }))
+    : entries
+      .filter((e) => {
+        const t = e.type.toLowerCase();
+        if (level === 'error') return t === 'error' || t === 'exception' || t === 'assert';
+        if (level === 'warn' || level === 'warning') return t === 'warn' || t === 'warning';
+        return t === level;
+      })
+      .map((e) => ({ ...e }));
+  if (opts.clear) {
+    consoleBuffers.delete(tabId);
+  }
+  return filtered;
+}
+
 export async function detach(tabId: number): Promise<void> {
   clearFrameTargetsForTab(tabId);
+  openDialogs.delete(tabId);
+  consoleBuffers.delete(tabId);
   if (!attached.has(tabId)) return;
   attached.delete(tabId);
   networkCaptures.delete(tabId);
@@ -862,6 +1063,8 @@ export async function detach(tabId: number): Promise<void> {
 export function registerListeners(): void {
   chrome.tabs.onRemoved.addListener((tabId) => {
     attached.delete(tabId);
+    openDialogs.delete(tabId);
+    consoleBuffers.delete(tabId);
     networkCaptures.delete(tabId);
     tabFrameContexts.delete(tabId);
     clearFrameTargetsForTab(tabId);
@@ -869,6 +1072,8 @@ export function registerListeners(): void {
   chrome.debugger.onDetach.addListener((source) => {
     if (source.tabId) {
       attached.delete(source.tabId);
+      openDialogs.delete(source.tabId);
+      consoleBuffers.delete(source.tabId);
       networkCaptures.delete(source.tabId);
       tabFrameContexts.delete(source.tabId);
       clearFrameTargetsForTab(source.tabId);
@@ -883,19 +1088,72 @@ export function registerListeners(): void {
     }
   });
   chrome.debugger.onEvent.addListener(async (source, method, params) => {
-    const tabId = source.tabId;
+    const tabId = resolveTabIdFromDebuggee(source);
     if (!tabId) return;
+    const eventParams = params as Record<string, any> | undefined;
     if (method === 'Page.javascriptDialogOpening') {
+      // Never store or expose defaultPrompt (#2725).
+      openDialogs.set(tabId, {
+        type: typeof eventParams?.type === 'string' && eventParams.type ? eventParams.type : 'alert',
+        message: typeof eventParams?.message === 'string' ? eventParams.message : '',
+        url: typeof eventParams?.url === 'string' ? eventParams.url : '',
+        openedAt: Date.now(),
+        ...(typeof (source as { targetId?: unknown }).targetId === 'string'
+          ? { targetId: (source as { targetId: string }).targetId }
+          : {}),
+      });
       attached.get(tabId)?.abort();
       return;
     }
     if (method === 'Page.javascriptDialogClosed') {
+      openDialogs.delete(tabId);
       if (attached.get(tabId)?.signal.aborted) attached.set(tabId, new AbortController());
+      return;
+    }
+    if (method === 'Runtime.consoleAPICalled') {
+      const type = typeof eventParams?.type === 'string' && eventParams.type ? eventParams.type : 'log';
+      const args = Array.isArray(eventParams?.args) ? eventParams.args as Array<Record<string, unknown>> : [];
+      const text = args.map((arg) => formatRemoteObject(arg)).join(' ');
+      const topFrame = eventParams?.stackTrace?.callFrames?.[0] as { url?: unknown; lineNumber?: unknown } | undefined;
+      pushConsoleMessage(tabId, {
+        type,
+        text,
+        timestamp: normalizeCdpTimestamp(eventParams?.timestamp),
+        ...(typeof topFrame?.url === 'string' && topFrame.url ? { url: topFrame.url } : {}),
+        ...(typeof topFrame?.lineNumber === 'number' ? { lineNumber: topFrame.lineNumber } : {}),
+      });
+      return;
+    }
+    if (method === 'Runtime.exceptionThrown') {
+      const details = eventParams?.exceptionDetails as {
+        text?: unknown;
+        url?: unknown;
+        lineNumber?: unknown;
+        exception?: { description?: unknown; value?: unknown };
+        stackTrace?: { callFrames?: Array<{ url?: unknown; lineNumber?: unknown }> };
+      } | undefined;
+      const topFrame = details?.stackTrace?.callFrames?.[0];
+      const text = (typeof details?.exception?.description === 'string' && details.exception.description)
+        || (details?.exception?.value !== undefined ? String(details.exception.value) : '')
+        || (typeof details?.text === 'string' && details.text)
+        || 'Uncaught exception';
+      const url = (typeof details?.url === 'string' && details.url)
+        || (typeof topFrame?.url === 'string' && topFrame.url)
+        || undefined;
+      const lineNumber = typeof details?.lineNumber === 'number'
+        ? details.lineNumber
+        : (typeof topFrame?.lineNumber === 'number' ? topFrame.lineNumber : undefined);
+      pushConsoleMessage(tabId, {
+        type: 'exception',
+        text,
+        timestamp: normalizeCdpTimestamp(eventParams?.timestamp),
+        ...(url ? { url } : {}),
+        ...(lineNumber !== undefined ? { lineNumber } : {}),
+      });
       return;
     }
     const state = networkCaptures.get(tabId);
     if (!state) return;
-    const eventParams = params as Record<string, any> | undefined;
 
     if (method === 'Network.requestWillBeSent') {
       const requestId = String(eventParams?.requestId || '');

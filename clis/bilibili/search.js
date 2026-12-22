@@ -10,7 +10,7 @@ cli({
         { name: 'limit', type: 'int', default: 20, help: 'Number of results' },
         { name: 'within-days', type: 'int', default: 0, help: 'Video search only: keep videos published in the last N days (0 = no limit); results stay in relevance order' },
     ],
-    columns: ['rank', 'title', 'author', 'mid', 'bvid', 'score', 'plays', 'likes', 'danmaku', 'favorites', 'duration', 'duration_sec', 'pubdate_ts', 'url', 'cover', 'face', 'desc'],
+    columns: ['rank', 'title', 'author', 'mid', 'bvid', 'score', 'plays', 'likes', 'danmaku', 'favorites', 'duration', 'duration_sec', 'pubdate_ts', 'url', 'cover', 'face', 'desc', 'name', 'sign', 'fans', 'videos', 'level', 'avatar'],
     func: async (page, kwargs) => {
         const { query: keyword, type = 'video', page: pageNum = 1, limit = 20 } = kwargs;
         if (typeof keyword !== 'string' || !keyword.trim()) throw new ArgumentError('A search query is required.');
@@ -43,14 +43,27 @@ cli({
             const mid = item?.mid == null ? '' : String(readApiPositiveInteger(item.mid, 'user ID'));
             if (searchType === 'bili_user') {
                 if (!mid || typeof item?.uname !== 'string') throw new CommandExecutionError('Bilibili returned an invalid user result.');
+                // title / author / score / face 是历史列名，保留；name / sign / fans /
+                // videos / level / avatar 是同一批数据的语义化列名，数字保持数字类型，缺失为 null。
+                const name = stripHtml(item.uname ?? '');
+                const sign = (item.usign ?? '').trim();
+                const fans = parseCountText(item.fans, null);
+                const videos = parseCountText(item.videos, null);
+                const face = httpsUrl(item.upic);
                 return {
                     rank: i + 1,
-                    title: stripHtml(item.uname ?? ''),
-                    author: (item.usign ?? '').trim(),
+                    title: name,
+                    author: sign,
                     mid,
-                    score: parseCountText(item.fans, null),
+                    score: fans,
+                    name,
+                    sign,
+                    fans,
+                    videos,
+                    level: parseCountText(item.level, null),
                     url: `https://space.bilibili.com/${mid}`,
-                    face: httpsUrl(item.upic),
+                    face,
+                    avatar: face,
                 };
             }
             if (!isBvid(item?.bvid) || typeof item.title !== 'string') {

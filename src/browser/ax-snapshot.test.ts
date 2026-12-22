@@ -96,4 +96,88 @@ describe('AX snapshot prototype', () => {
       frame: { frameId: 'frame-1', url: 'https://app.example/embed' },
     });
   });
+
+  it('splices child frames inline underneath parent Iframe AX nodes in document order', () => {
+    const result = buildAxSnapshotFromTrees([
+      {
+        tree: {
+          nodes: [
+            { nodeId: '1', role: { value: 'RootWebArea' }, childIds: ['2', '3', '4'] },
+            { nodeId: '2', role: { value: 'button' }, name: { value: 'Before Frame' }, backendDOMNodeId: 10 },
+            { nodeId: '3', role: { value: 'Iframe' }, name: { value: 'Payment Widget' }, backendDOMNodeId: 11 },
+            { nodeId: '4', role: { value: 'button' }, name: { value: 'After Frame' }, backendDOMNodeId: 12 },
+          ],
+        },
+      },
+      {
+        frame: { frameId: 'pay-frame', url: 'https://pay.example/checkout' },
+        tree: {
+          nodes: [
+            { nodeId: 'f1', role: { value: 'RootWebArea' }, childIds: ['f2'] },
+            { nodeId: 'f2', role: { value: 'button' }, name: { value: 'Pay $10' }, backendDOMNodeId: 99 },
+          ],
+        },
+      },
+    ]);
+
+    // Refs are numbered in inline visual/tree order: 1 (Before) -> 2 (Pay $10 inside Iframe) -> 3 (After)
+    const idxBefore = result.text.indexOf('[1]button "Before Frame"');
+    const idxIframe = result.text.indexOf('Iframe "Payment Widget" src="https://pay.example/checkout"');
+    const idxInside = result.text.indexOf('    [2]button "Pay $10"');
+    const idxAfter = result.text.indexOf('[3]button "After Frame"');
+
+    expect(idxBefore).toBeGreaterThan(-1);
+    expect(idxIframe).toBeGreaterThan(idxBefore);
+    expect(idxInside).toBeGreaterThan(idxIframe);
+    expect(idxAfter).toBeGreaterThan(idxInside);
+    expect(result.text).not.toContain('frame "https://pay.example/checkout":');
+    expect(result.refs.get('2')).toEqual({
+      ref: '2',
+      backendNodeId: 99,
+      role: 'button',
+      name: 'Pay $10',
+      frame: { frameId: 'pay-frame', url: 'https://pay.example/checkout' },
+    });
+  });
+
+  it('supports target subtree scoping and maxChars truncation metadata', () => {
+    const tree = {
+      nodes: [
+        { nodeId: '1', role: { value: 'RootWebArea' }, childIds: ['2', '4'] },
+        { nodeId: '2', role: { value: 'navigation' }, name: { value: 'Sidebar' }, backendDOMNodeId: 20, childIds: ['3'] },
+        { nodeId: '3', role: { value: 'link' }, name: { value: 'Home' }, backendDOMNodeId: 21 },
+        { nodeId: '4', role: { value: 'dialog' }, name: { value: 'Confirm Delete' }, backendDOMNodeId: 40, childIds: ['5', '6'] },
+        { nodeId: '5', role: { value: 'button' }, name: { value: 'Cancel' }, backendDOMNodeId: 41 },
+        { nodeId: '6', role: { value: 'button' }, name: { value: 'Confirm' }, backendDOMNodeId: 42 },
+      ],
+    };
+
+    const scoped = buildAxSnapshot(tree, { target: 'role=dialog[name="Confirm Delete"]' });
+    expect(scoped.text).toContain('target: role=dialog[name="Confirm Delete"]');
+    expect(scoped.text).toContain('dialog "Confirm Delete"');
+    expect(scoped.text).toContain('[1]button "Cancel"');
+    expect(scoped.text).toContain('[2]button "Confirm"');
+    expect(scoped.text).not.toContain('Sidebar');
+    expect(scoped.text).not.toContain('Home');
+
+    // Scoping by ref token ("e1" -> Sidebar navigation)
+    const scopedByRef = buildAxSnapshot(tree, { target: 'e1' });
+    expect(scopedByRef.text).toContain('navigation "Sidebar"');
+    expect(scopedByRef.text).toContain('link "Home"');
+    expect(scopedByRef.text).not.toContain('Confirm Delete');
+
+    // Missing target throws structured TargetError
+    expect(() => buildAxSnapshot(tree, { target: 'role=dialog[name="Missing"]' })).toThrow(/matched 0 accessibility nodes/);
+
+    // maxChars budgeting
+    const full = buildAxSnapshot(tree);
+    const capped = buildAxSnapshot(tree, { maxChars: 90 });
+    expect(capped.truncated).toBe(true);
+    expect(capped.totalChars).toBe(full.text.length);
+    expect(capped.text.length).toBeLessThanOrEqual(90);
+
+    const uncapped = buildAxSnapshot(tree, { maxChars: 5000 });
+    expect(uncapped.truncated).toBe(false);
+    expect(uncapped.totalChars).toBe(full.text.length);
+  });
 });

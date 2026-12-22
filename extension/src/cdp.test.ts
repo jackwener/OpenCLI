@@ -16,6 +16,7 @@ function createChromeMock() {
   const debuggerApi = {
     attach: vi.fn(async () => {}),
     detach: vi.fn(async () => {}),
+    getTargets: vi.fn(async () => [] as Array<{ id: string; type: string; url: string; title?: string; tabId?: number }>),
     sendCommand: vi.fn(async (_target: unknown, method: string) => {
       if (method === 'Runtime.evaluate') return { result: { value: 'ok' } };
       return {};
@@ -121,10 +122,10 @@ describe('cdp attach recovery', () => {
 
   it('falls back to a frame target when no same-target execution context exists', async () => {
     const { chrome, debuggerApi, debuggerEventListeners } = createChromeMock();
+    debuggerApi.getTargets = vi.fn(async () => [
+      { id: 'oopif-frame', type: 'other', url: 'https://frame.test', tabId: 1 },
+    ]);
     debuggerApi.sendCommand = vi.fn(async (target: any, method: string, _params?: any) => {
-      if (method === 'Target.setDiscoverTargets') return {};
-      if (method === 'Target.setAutoAttach') return {};
-      if (method === 'Target.getTargets') return { targetInfos: [{ targetId: 'oopif-frame', type: 'iframe', url: 'https://frame.test' }] };
       if (target?.targetId === 'oopif-frame' && method === 'Runtime.enable') return {};
       if (target?.targetId === 'oopif-frame' && method === 'Runtime.evaluate') {
         return { result: { value: 'frame-ok' } };
@@ -145,6 +146,53 @@ describe('cdp attach recovery', () => {
       { targetId: 'oopif-frame' },
       'Runtime.evaluate',
       expect.any(Object),
+    );
+    // CDP Target.getTargets is forbidden for extension clients — it must not be called.
+    expect(debuggerApi.sendCommand).not.toHaveBeenCalledWith(
+      expect.objectContaining({ tabId: 1 }),
+      'Target.getTargets',
+      expect.anything(),
+    );
+  });
+
+  it('does not fall back by URL when a same-src frame has a different target id (#2223)', async () => {
+    const { chrome, debuggerApi } = createChromeMock();
+    debuggerApi.getTargets = vi.fn(async () => [
+      { id: 'other-frame', type: 'other', url: 'https://frame.test', tabId: 1 },
+    ]);
+    vi.stubGlobal('chrome', chrome);
+
+    const mod = await import('./cdp');
+    mod.registerFrameTracking();
+
+    await expect(mod.evaluateInFrame(1, 'document.title', 'wanted-frame'))
+      .rejects.toThrow(/No iframe target found for frame wanted-frame.*other-frame https:\/\/frame\.test/);
+    // tab-level attach is legitimate; no frame target may be attached
+    expect(debuggerApi.attach).not.toHaveBeenCalledWith(
+      expect.objectContaining({ targetId: expect.anything() }),
+      expect.anything(),
+    );
+  });
+
+  it('resolves a frame only inside its own tab and only for frame-like target types', async () => {
+    const { chrome, debuggerApi } = createChromeMock();
+    debuggerApi.getTargets = vi.fn(async () => [
+      // exact id match, but the target belongs to another tab — must not resolve
+      { id: 'frame-1', type: 'other', url: 'https://elsewhere.test', tabId: 2 },
+      // exact id match, but page/service_worker targets are not frames
+      { id: 'frame-1', type: 'page', url: 'https://page.test', tabId: 1 },
+      { id: 'frame-1', type: 'service_worker', url: 'chrome-extension://x/sw.js', tabId: 1 },
+    ]);
+    vi.stubGlobal('chrome', chrome);
+
+    const mod = await import('./cdp');
+    mod.registerFrameTracking();
+
+    await expect(mod.evaluateInFrame(1, 'document.title', 'frame-1'))
+      .rejects.toThrow(/No iframe target found for frame frame-1/);
+    expect(debuggerApi.attach).not.toHaveBeenCalledWith(
+      expect.objectContaining({ targetId: expect.anything() }),
+      expect.anything(),
     );
   });
 
@@ -673,16 +721,14 @@ describe('cdp evaluateInFrame stale context fallback', () => {
     const debuggerApi = {
       attach: vi.fn(async () => {}),
       detach: vi.fn(async () => {}),
+      getTargets: vi.fn(async () => [
+        { id: 'stale-frame', type: 'other', url: 'https://frame.test', tabId: 1 },
+      ]),
       sendCommand: vi.fn(async (target, method, params) => {
         if (method === 'Runtime.enable') return {};
         // The cached context id is stale after the frame navigated: CDP rejects.
         if (method === 'Runtime.evaluate' && params?.contextId === 99) {
           throw new Error('Cannot find context with specified id');
-        }
-        if (method === 'Target.setDiscoverTargets') return {};
-        if (method === 'Target.setAutoAttach') return {};
-        if (method === 'Target.getTargets') {
-          return { targetInfos: [{ targetId: 'stale-frame', type: 'iframe', url: 'https://frame.test' }] };
         }
         if (target?.targetId === 'stale-frame' && method === 'Runtime.evaluate') {
           return { result: { value: 'frame-ok' } };
@@ -771,8 +817,8 @@ describe('frame dispatch boundaries', () => {
   it('does not evaluate again when a running frame context is destroyed', async () => {
     const { chrome, debuggerApi, debuggerEventListeners } = createChromeMock();
     const evaluations = vi.fn();
+    debuggerApi.getTargets = vi.fn(async () => [{ id: 'checkout', type: 'other', tabId: 1, url: 'https://pay.example/' }]);
     debuggerApi.sendCommand = vi.fn(async (_target: unknown, method: string, params?: any) => {
-      if (method === 'Target.getTargets') return { targetInfos: [{ targetId: 'checkout', type: 'iframe' }] };
       if (method === 'Runtime.evaluate' && params?.expression === 'submit()') {
         evaluations();
         if (params.contextId) throw new Error('Execution context was destroyed.');
@@ -793,17 +839,143 @@ describe('frame dispatch boundaries', () => {
   it('does not dispatch after frame resolution consumed the command budget', async () => {
     vi.useFakeTimers();
     const { chrome, debuggerApi } = createChromeMock();
-    debuggerApi.sendCommand = vi.fn(async (_target: unknown, method: string) => {
-      if (method === 'Target.getTargets') {
-        vi.setSystemTime(Date.now() + 1000);
-        return { targetInfos: [{ targetId: 'checkout', type: 'iframe' }] };
-      }
-      return { result: { value: 'ok' } };
+    debuggerApi.getTargets = vi.fn(async () => {
+      vi.setSystemTime(Date.now() + 1000);
+      return [{ id: 'checkout', type: 'other', tabId: 1, url: 'https://pay.example/' }];
     });
+    debuggerApi.sendCommand = vi.fn(async () => ({ result: { value: 'ok' } }));
     vi.stubGlobal('chrome', chrome);
     const mod = await import('./cdp');
     await expect(mod.evaluateInFrame(1, 'submit()', 'checkout', false, 500)).rejects.toMatchObject({ code: 'command_expired' });
     expect(debuggerApi.sendCommand).not.toHaveBeenCalledWith(expect.anything(), 'Runtime.evaluate',
       expect.objectContaining({ expression: 'submit()' }));
+  });
+});
+
+describe('OOPIF dialog tracking, handleJavaScriptDialog, and console ring buffer', () => {
+  beforeEach(() => vi.resetModules());
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it('maps OOPIF frameTarget dialog events back to parent tabId, aborts in-flight frame eval immediately, and never leaks defaultPrompt', async () => {
+    const { chrome, debuggerApi, debuggerEventListeners } = createChromeMock();
+    let resolveHangingEval: (() => void) | undefined;
+    debuggerApi.getTargets = vi.fn(async () => [
+      { id: 'oopif-dialog-target', type: 'other', tabId: 1, url: 'https://frame.example/pay' },
+    ]);
+    debuggerApi.sendCommand = vi.fn(async (target: any, method: string, params?: any): Promise<any> => {
+      if (target?.targetId === 'oopif-dialog-target' && method === 'Runtime.evaluate' && params?.expression === 'triggerConfirm()') {
+        return new Promise<any>((resolve) => {
+          resolveHangingEval = () => resolve({});
+          setTimeout(() => {
+            for (const fn of debuggerEventListeners) {
+              // Chrome fires OOPIF dialog event with source.targetId and NO source.tabId!
+              (fn as any)(
+                { targetId: 'oopif-dialog-target' },
+                'Page.javascriptDialogOpening',
+                {
+                  type: 'prompt',
+                  message: 'Enter verification code',
+                  url: 'https://frame.example/pay',
+                  defaultPrompt: 'SUPER_SECRET_DEFAULT_PROMPT',
+                },
+              );
+            }
+          }, 10);
+        });
+      }
+      if (method === 'Runtime.evaluate') return { result: { value: 'resumed-ok' } };
+      return {};
+    });
+    vi.stubGlobal('chrome', chrome);
+
+    const mod = await import('./cdp');
+    mod.registerListeners();
+    mod.registerFrameTracking();
+
+    // In-flight OOPIF evaluation aborts immediately instead of hanging 60s
+    await expect(mod.evaluateInFrame(1, 'triggerConfirm()', 'oopif-dialog-target')).rejects.toMatchObject({
+      code: 'command_result_unknown',
+    });
+    resolveHangingEval?.();
+
+    // Subsequent evaluate on parent tab is blocked with exact #2725 message (no defaultPrompt leak!)
+    await expect(mod.evaluate(1, 'document.title')).rejects.toThrow(/^JavaScript dialog is open on tab 1\.$/);
+
+    // Status exposes { type, message, url, openedAt } without defaultPrompt
+    const status = await mod.handleJavaScriptDialog(1, 'status');
+    expect(status.open).toBe(true);
+    expect(status.dialog).toMatchObject({
+      type: 'prompt',
+      message: 'Enter verification code',
+      url: 'https://frame.example/pay',
+    });
+    expect(status.dialog).not.toHaveProperty('defaultPrompt');
+    expect(JSON.stringify(status)).not.toContain('SUPER_SECRET_DEFAULT_PROMPT');
+
+    // Accepting routes Page.handleJavaScriptDialog to the OOPIF targetId and unblocks tab 1 immediately
+    const accepted = await mod.handleJavaScriptDialog(1, 'accept', '123456');
+    expect(accepted).toMatchObject({ open: false, handled: 'accept' });
+    expect(debuggerApi.sendCommand).toHaveBeenCalledWith(
+      { targetId: 'oopif-dialog-target' },
+      'Page.handleJavaScriptDialog',
+      { accept: true, promptText: '123456' },
+    );
+    await expect(mod.evaluate(1, 'document.title')).resolves.toBe('resumed-ok');
+  });
+
+  it('buffers Runtime.consoleAPICalled & Runtime.exceptionThrown up to 200 entries per tab and filters by level', async () => {
+    const { chrome, debuggerEventListeners } = createChromeMock();
+    vi.stubGlobal('chrome', chrome);
+
+    const mod = await import('./cdp');
+    mod.registerListeners();
+    await mod.ensureAttached(1);
+
+    const emit = (method: string, params: Record<string, unknown>) => {
+      for (const fn of debuggerEventListeners) fn({ tabId: 1 }, method, params);
+    };
+
+    for (let i = 0; i < 205; i++) {
+      emit('Runtime.consoleAPICalled', {
+        type: i === 203 ? 'warning' : 'log',
+        args: [{ type: 'string', value: `msg-${i}` }],
+        timestamp: 1_760_000_000_000 + i,
+        stackTrace: { callFrames: [{ url: 'https://x.com/app.js', lineNumber: i }] },
+      });
+    }
+    emit('Runtime.exceptionThrown', {
+      timestamp: 1_760_000_000_999,
+      exceptionDetails: {
+        text: 'Uncaught',
+        url: 'https://x.com/crash.js',
+        lineNumber: 42,
+        exception: { description: 'TypeError: boom' },
+      },
+    });
+
+    // Ring buffer capped at 200 (entries 0..5 evicted)
+    const all = mod.readConsoleMessages(1);
+    expect(all).toHaveLength(200);
+    expect(all[0].text).toBe('msg-6');
+    expect(all.at(-1)).toMatchObject({
+      type: 'exception',
+      text: 'TypeError: boom',
+      url: 'https://x.com/crash.js',
+      lineNumber: 42,
+    });
+
+    const warnings = mod.readConsoleMessages(1, { level: 'warn' });
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0].text).toBe('msg-203');
+
+    const errors = mod.readConsoleMessages(1, { level: 'error' });
+    expect(errors).toHaveLength(1);
+    expect(errors[0].text).toBe('TypeError: boom');
+
+    await mod.detach(1);
+    expect(mod.readConsoleMessages(1)).toEqual([]);
   });
 });

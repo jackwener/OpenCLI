@@ -1,38 +1,42 @@
-# What OpenCLI took from the ChatGPT Chrome plugin
+# What OpenCLI took from Codex & 2026 Playwright Agents
 
-The ChatGPT/Codex Chrome extension drives the user's Chrome with `chrome.debugger` 1.3, the same as OpenCLI. The useful gap was never attach — it was **where locator wait and tab identity live**.
+Browser agents driving a user's logged-in Chrome via `chrome.debugger` 1.3 succeed or fail on three boundaries: **where actionability wait lives**, **how Playwright pretraining maps onto RPCs**, and **how real-browser tab leases end**.
 
-## Locator wait belongs in the extension
+## 1. Full atomic `interact` & unified locator engine
 
-Codex REPL locators (`getByRole`, `getByLabel`, `getByText`, `getByTestId`) compile to Playwright-internal selectors (`internal:role=button[name="Save"]`) and ride inbound JSON-RPC:
+Codex REPL locators (`getByRole`, `getByLabel`, `getByText`, `getByTestId`) compile to structured selectors and execute wait + input inside the extension on a single debugger attach.
 
-- `playwright_locator_wait_for` `{ selector, state, timeout_ms }`
-- `playwright_locator_click` `{ selector, button?, force?, timeout_ms? }`
-- `playwright_locator_fill` / `press` / `select_option` / `set_checked`
+OpenCLI originally split CLI `--role/--name` lookup (`exec` JS) from a second click command, racing React hydration, and its first step (`page.locatorClick`) covered clicks only.
 
-The Node SDK does not hold a CDP session. The extension waits and clicks on the same debugger attach.
+In 2026, OpenCLI unifies target parsing (`src/browser/target-syntax.ts`) and W3C ACCNAME 1.2 + HTML-AAM role + open Shadow DOM + inline frame offset evaluation (`src/browser/locator-engine.ts` and `extension/src/locator.ts`) across the full atomic `action: "interact"` verb set:
 
-OpenCLI already exposed `--role/--name/--label/--text/--testid` on the CLI, but resolution was a one-shot `exec` of generated JS, then a second click. That races React hydration (the bell disappears between poll and click).
+- **Operations**: `click`, `dblclick`, `hover`, `focus`, `fill`, `type`, `press`, `check`, `uncheck`, `select-option`, `wait`, `resolve`
+- **Targets**: unified snapshot refs (`e12`, `[ref=e12]`, `12` across DOM and AX snapshots), Playwright selector strings (`role=button[name="Save"][exact]`, `dialog >> text="Confirm"`), and semantic options (`exact`, regex, `placeholder`, `alt`, `title`, `nth`)
+- **Receipts & state delta**: the extension waits until a visible, enabled, unobstructed target settles across animation frames, dispatches trusted CDP input, and returns positive receipts (`clicked: true` / `inserted: true`) plus compact `pageMeta` / `changes` (`{ url, title, navigated, dialog }`) so agents do not burn an extra snapshot turn after every action. Direct CDP (`CDPPage`) runs the same locator engine and atomic input contracts.
 
-Now:
+## 2. Thin lazy Node `Locator` chains + `browser run-code`
 
+OpenCLI previously avoided Node locator objects under the assumption that REPL locators required bundling `playwright-core` or holding a persistent CDP socket in Node.
+
+That tradeoff disappears with **thin lazy `Locator` descriptors** (`src/browser/locator.ts`):
+
+```ts
+await page.getByRole('dialog').getByRole('button', { name: 'Save', exact: true }).click();
 ```
-opencli browser click --role button --name Save
-page.locatorClick({ css: 'button._btnWidgetIcon', timeoutMs: 10000 })
-```
 
-send `action: "interact"` to the extension. The service worker waits until one visible, enabled match has a reachable click point, then `Input.dispatchMouseEvent`. Foreground sessions also drop a non-interactive cursor overlay at the click point.
+- `page.locator(...)`, `page.getByRole(...)`, `page.getByLabel(...)`, `page.frameLocator(...)`, `.filter(...)`, `.first()`, and `.nth(i)` are zero-dependency immutable descriptors in Node.
+- Nothing touches the browser until a terminal action or query (`.click()`, `.fill()`, `.press()`, `.selectOption()`, `.waitFor()`, `.innerText()`), which serializes the entire chain into **one atomic `interact` RPC** (or Direct CDP evaluation).
+- Paired with `opencli browser run-code` (`src/browser/run-code.ts`), agents execute multi-step Playwright scripts in a single CLI turn—capturing `logs` and post-run `changes` with trusted input instead of spawning N CLI processes or falling back to untrusted raw DOM `eval` (`el.value = ...`, `el.click()`).
 
-## Bind is fail-closed identity
+## 3. Fail-closed `bind`, multi-tab leases, and `finish --handoff`
 
-Codex `claimTab` requires `providerTabId + title + url` equality and never silently binds a same-domain neighbor. After Chrome restart, numeric tab ids recycle.
+- **Fail-closed `bind` identity**: Chrome recycles numeric tab IDs across restarts. `opencli browser bind` (by focused tab, `--tab-id`, or `--url`) records `{ tabId, url, title, origin }` and refuses commands with `bind_identity_mismatch` if cross-origin drift occurs, while permitting same-origin navigation.
+- **Multi-tab `ownedTabIds` & blocking dialogs**: Owned session leases track every tab opened via `open`, `tab new`, or `target="_blank"` popups (`hasOwnedPlacement` prevents closing tabs moved into user windows/groups). Native `alert`/`confirm`/`prompt` dialogs never auto-accept; they abort wedged evaluations immediately into structured dialog metadata for `opencli browser dialog status|accept|dismiss`.
+- **Deliverable `finish --handoff`**: A 10-minute interactive idle timer or `browser close` parking `idle.html` destroys pages an agent prepared for the human. `opencli browser finish --handoff` detaches `chrome.debugger` (removing Chrome's debug banner), ungroups the tab from `OpenCLI Browser`, and drops the lease/timer while leaving the live page open and clean; `finish --close [--keep <targetId...>]` cleans up ephemeral scratch tabs.
 
-OpenCLI `bind` now stores `{ tabId, url, title, origin }`. Later commands on that borrowed lease refuse the tab if its origin no longer matches (`bind_identity_mismatch`). Same-origin navigation (the agent clicking around) is allowed.
+## Still not copied
 
-## Not copied
+- **Bezier-scored virtual mouse**: foreground sessions render a lightweight non-interactive ring at the resolved click point.
+- **Isolated `@Browser` profile**: OpenCLI reuses the user's logged-in Chrome profile (or explicit `--profile`) rather than maintaining a disconnected shadow browser.
 
-- Node REPL locator objects (locks the agent to one runtime)
-- Bezier-scored virtual mouse (P0 overlay is a jump-to-center ring)
-- Computer Use / `@Browser` isolated profile
-
-A click result confirms dispatch only. Check the form or destination separately for the expected outcome. If dispatch is unconfirmed, inspect the current page before any retry. Browser commands cannot use trusted native input on a hidden document.
+Action receipts confirm input dispatch only—verify business state changes (such as a newly created post or saved record) on the target identity before reporting write success. When an action reports `outcome: unknown`, inspect live state before any retry. Trusted native input fails closed (`native_input_hidden`) on hidden or minimized documents.

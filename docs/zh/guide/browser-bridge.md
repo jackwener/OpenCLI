@@ -51,6 +51,42 @@ opencli browser --session baidu tab close <targetId>
 - `tab new` 只会新建 tab，不会改变默认浏览器目标。
 - `tab select <targetId>` 会把该 tab 设为后续未显式指定 target 的 `opencli browser ...` 命令默认目标。
 - `tab close <targetId>` 会关闭该 tab；如果它正好是当前默认目标，会一并清掉这条默认绑定。
+- 自有会话租约会完整追踪该 session 内打开的所有标签页（`ownedTabIds`，包括 `tab new` 与 `target="_blank"` 弹窗），使 `tab list` 与会话清理在多标签页流程下保持一致，且绝不误关被用户移入其他窗口或分组的标签页。
+
+## 页面快照、Playwright 选择器与 `run-code`
+
+通过局部快照按需观测页面，使用统一的引用或 Playwright 选择器执行原子交互，并直接从返回的 `changes` 读取页面状态变化：
+
+```bash
+# 按子树与字符预算观测（支持 [target]、-i / --interactive、--depth、--max-chars）
+opencli browser --session demo open https://example.com
+opencli browser --session demo snapshot -i --max-chars 20000
+opencli browser --session demo snapshot "role=main" --depth 5
+
+# 统一目标语法：快照引用（e12 / [ref=e12] / 12）、Playwright 选择器字符串或语义参数
+opencli browser --session demo fill e4 "opencli"
+opencli browser --session demo click 'role=button[name="Save"][exact]'
+opencli browser --session demo click --role button --name Delete --nth 0
+```
+
+- **统一引用与跨边界穿透**：`[ref=e12]` 引用（支持 `e12`、`[ref=e12]`、`aria-ref=e12` 与数字 `12`）在 `--source dom` 与 `--source ax` 快照下均可跨 CLI 进程持久复用；快照与定位引擎默认内联子 iframe 并穿透开放的 Shadow DOM。
+- **全套原子 `interact` 与 `changes` 状态增量**：交互命令（`click`、`dblclick`、`hover`、`focus`、`fill`、`clear`、`type`、`press`、`select`、`check`、`uncheck`、`upload`、`drag`、`scroll-to`）在扩展内原子等待目标可见、可用且无遮挡后派发原生可信 CDP 输入，并在响应中内联返回 `changes: { url, title, navigated, dialog }`，无需每次点击后再多跑一轮快照。
+- **多步 Playwright `run-code`**：多步交互优先用单次 `run-code` 运行 Playwright `Locator` 链，避免连续拉起多个 CLI 进程或在 `eval` 中手写非受控 DOM 赋值：
+  ```bash
+  opencli browser --session demo run-code 'async (page, arg) => {
+    await page.getByPlaceholder("Search").fill(arg.query);
+    await page.getByRole("button", { name: "Search", exact: true }).click();
+    await page.waitForSelector("[data-testid=result]", { state: "visible", timeout: 8000 });
+    return await page.title();
+  }' --arg '{"query":"opencli"}'
+  ```
+  `run-code` 支持 `--max-chars <n>`（默认 `30000`），返回 `{ result, logs, changes }`。
+- **原生 JavaScript 弹窗**：阻塞式 `alert`、`confirm`、`prompt`、`beforeunload` 绝不自动确认；被拦截命令会返回 `javascript_dialog_open` 或 `changes.dialog`，可通过 `dialog` 显式处理：
+  ```bash
+  opencli browser --session demo dialog status
+  opencli browser --session demo dialog accept --prompt "confirmed"
+  opencli browser --session demo dialog dismiss
+  ```
 
 ## Session 生命周期
 
@@ -58,17 +94,26 @@ opencli browser --session baidu tab close <targetId>
 
 ```bash
 opencli browser --session my-session open https://example.com
-opencli browser --session my-session state
+opencli browser --session my-session snapshot -i
+opencli browser --session my-session extract --selector "main"
+# 也支持位置参数 [target] 限定子树（省略时默认提取 <main>/<article>/<body>）：
 opencli browser --session my-session extract "main"
 ```
 
-OpenCLI 拥有的 browser session 使用交互式 tab lease，默认空闲超时为 10 分钟。完成后可以显式释放：
+OpenCLI 拥有的 browser session 使用交互式 tab lease，默认空闲超时为 10 分钟。任务结束时，按页面用途选择交付或清理方式：
 
 ```bash
+# 交付给用户（handoff）：解绑 debugger、移出 "OpenCLI Browser" 分组并取消 10 分钟空闲计时，保留干净页面供用户继续浏览
+opencli browser --session my-session finish --handoff
+
+# 临时自动化清理：关闭自有临时标签（可用 --keep <targetId...> 保留指定交付页）
+opencli browser --session my-session finish --close
+
+# 释放租约并将容器标签驻留为空闲复用页
 opencli browser --session my-session close
 ```
 
-如果要把 OpenCLI 绑定到你已经手动打开的 Chrome tab，请使用 `opencli browser --session <session> bind`。绑定 session 没有 owned session 的 idle close 计时器，会一直保持到 `unbind`、tab 关闭、窗口关闭或 daemon 重启。对于 OpenCLI 自己创建的 owned session，使用 `--window foreground` 可以在可见自动化窗口里观察 OpenCLI 操作；使用 `--window background` 可以让这个自动化窗口留在后台。
+如果要把 OpenCLI 绑定到你已经手动打开的 Chrome tab，请使用 `opencli browser --session <session> bind`（也可通过 `bind --tab-id <chromeTabId>` 或 `bind --url <pattern>` 免聚焦精准绑定）。`bind` 会按 `{ tabId, origin }` 做 fail-closed 身份校验（跨源漂移拒绝执行并返回 `bind_identity_mismatch`）。绑定 session 没有 owned session 的 idle close 计时器，会一直保持到 `unbind`、`finish`、tab 关闭、窗口关闭或 daemon 重启。对于 OpenCLI 自己创建的 owned session，使用 `--window foreground` 可以在可见自动化窗口里观察 OpenCLI 操作；使用 `--window background` 可以让这个自动化窗口留在后台。
 
 交互会话默认使用 `OpenCLI Browser` 标签组。在扩展弹窗里关闭 **Group browser tabs** 后，当前浏览器配置下的新标签不再自动分组，现有分组保持不变。适配器使用单独的后台窗口，不创建标签组。释放最后一个自有标签时，如果窗口里只有这一个标签，扩展会把它变成带标记的空闲页。浏览器重启或扩展更新后，两类会话各自复用自己的空闲窗口。旧空白页、标记重复、正在跳转或还有其他标签的窗口都会跳过。这一机制不会恢复进行中的会话，也不会批量关闭旧窗口。新会话会保留同组的其他页面，包括空白标签。释放会话时，扩展会保留仍由其他会话使用的页面。
 

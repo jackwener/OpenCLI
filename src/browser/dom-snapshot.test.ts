@@ -222,4 +222,83 @@ describe('interactive tables', () => {
     expect(output).not.toMatch(/private-id|Private action/);
     expect(dom.window.document.querySelector('[data-opencli-ref]')).toBeNull();
   });
+
+  it('resolves same-origin |iframe| refs via WeakRef frameChain without DOM attributes and computes cumulative top-frame offsets', async () => {
+    const { boundingRectResolvedJs, typeResolvedJs, prepareNativeTypeResolvedJs, verifyFilledResolvedJs } = await import('./target-resolver.js');
+    const dom = page('<button id="top-btn">Top</button><iframe id="embed"></iframe>');
+    const { window } = dom;
+    const iframe = window.document.getElementById('embed') as HTMLIFrameElement;
+    const iframeDoc = iframe.contentDocument!;
+    iframeDoc.body.innerHTML = '<input id="frame-input" type="number" value="10" /><button id="frame-save">Frame Save</button>';
+
+    Object.defineProperty(iframe, 'clientLeft', { value: 3 });
+    Object.defineProperty(iframe, 'clientTop', { value: 4 });
+    iframe.getBoundingClientRect = () => new window.DOMRect(120, 80, 300, 200);
+
+    const frameBtn = iframeDoc.getElementById('frame-save')!;
+    const frameInput = iframeDoc.getElementById('frame-input')!;
+    frameBtn.getBoundingClientRect = () => new window.DOMRect(15, 25, 60, 20);
+    frameInput.getBoundingClientRect = () => new window.DOMRect(15, 0, 100, 20);
+    (iframeDoc as any).elementFromPoint = () => frameBtn;
+    (window.document as any).elementFromPoint = () => iframe;
+
+    const output = window.eval(generateSnapshotJs({ paintOrderCheck: false })) as string;
+    expect(output).toContain('|iframe|');
+    expect(output).toContain('Frame Save');
+    expect(output).toContain('interactive: 3 | iframes: 1');
+
+    // #2295 invariant: ZERO persistent data-opencli-ref attributes written in either document
+    expect(window.document.querySelector('[data-opencli-ref]')).toBeNull();
+    expect(iframeDoc.querySelector('[data-opencli-ref]')).toBeNull();
+
+    // Ref 2 (iframe <input type="number">) & Ref 3 (iframe <button>) resolve cleanly across all ref notations
+    expect(window.eval(resolveTargetJs('e2'))).toMatchObject({ ok: true, match_level: 'exact' });
+    expect(window.__resolved).toBe(frameInput);
+    expect(window.eval(prepareNativeTypeResolvedJs({ skipScroll: true }))).toMatchObject({ ok: true, mode: 'input' });
+    expect(window.eval(typeResolvedJs('99'))).toBe('typed');
+    expect(window.eval(verifyFilledResolvedJs('99'))).toMatchObject({ ok: true, actual: '99' });
+
+    expect(window.eval(resolveTargetJs('[ref=e3]'))).toMatchObject({ ok: true, match_level: 'exact' });
+    expect(window.__resolved).toBe(frameBtn);
+    const rect = window.eval(boundingRectResolvedJs({ skipScroll: true, forClick: true })) as { x: number; y: number; hit: string };
+    // Local center = (15 + 30, 25 + 10) = (45, 35); iframe offset = (120 + 3, 80 + 4) = (123, 84) -> (168, 119)
+    expect(rect).toMatchObject({ x: 168, y: 119, hit: 'target' });
+
+    // Removing the iframe invalidates its descendants' refs immediately
+    iframe.remove();
+    expect(window.eval(resolveTargetJs('3'))).toMatchObject({ ok: false, code: 'stale_ref' });
+  });
+
+  it('supports target subtree scoping and maxChars truncation budgeting', () => {
+    const dom = page(`
+      <nav id="nav"><a href="/a">Nav A</a></nav>
+      <main id="content">
+        <button id="b1">Primary Action</button>
+        <button id="b2">Secondary Action</button>
+      </main>
+    `);
+    const { window } = dom;
+
+    const scoped = window.eval(generateSnapshotJs({ target: 'role=main', paintOrderCheck: false })) as string;
+    expect(scoped).toContain('target: role=main');
+    expect(scoped).toContain('Primary Action');
+    expect(scoped).not.toContain('Nav A');
+
+    // Can also scope to a ref from the prior snapshot
+    const scopedToFirstBtn = window.eval(generateSnapshotJs({ target: 'e1', paintOrderCheck: false })) as string;
+    expect(scopedToFirstBtn).toContain('Primary Action');
+    expect(scopedToFirstBtn).not.toContain('Secondary Action');
+
+    // Capped maxChars returns { text, truncated: true, totalChars } metadata with text.length <= maxChars
+    const full = window.eval(generateSnapshotJs({ paintOrderCheck: false })) as string;
+    const capped = window.eval(generateSnapshotJs({ maxChars: 120, paintOrderCheck: false })) as {
+      text: string;
+      truncated: boolean;
+      totalChars: number;
+    };
+    expect(capped.truncated).toBe(true);
+    expect(capped.totalChars).toBe(full.length);
+    expect(capped.text.length).toBeLessThanOrEqual(120);
+    expect(capped.text).toContain('truncated');
+  });
 });

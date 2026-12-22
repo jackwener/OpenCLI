@@ -422,9 +422,9 @@ export async function readConversationMenuLabels(page, conversationId) {
       : { ok: false, reason: 'Context menu did not open for the conversation.', labels: [] };
   })()`);
     try {
-        await page.keys('Escape');
+        await page.pressKey('Escape');
     } catch {
-        // Best-effort cleanup; some fake pages and browser adapters do not expose keys().
+        // Best-effort cleanup; some fake pages and browser adapters do not expose pressKey().
     }
     if (!result || typeof result !== 'object') {
         return { ok: false, reason: 'Malformed context-menu result.', labels: [] };

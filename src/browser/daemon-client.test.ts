@@ -2,12 +2,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
   BrowserCommandError,
+  bindTab,
   clearDaemonRunContext,
   fetchDaemonStatus,
   getDaemonHealth,
   isUnknownOutcomeError,
   requestDaemonShutdown,
   sendCommand,
+  sendCommandFull,
   setDaemonCommandTimeoutSeconds,
   setDaemonRunContext,
 } from './daemon-client.js';
@@ -785,6 +787,92 @@ describe('daemon-client', () => {
 
     expect(ensureSpy).not.toHaveBeenCalled();
     expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('forwards atomic interact, dialog, console, finish, and explicit bind payloads and preserves pageMeta', async () => {
+    const fetchMock = vi.mocked(fetch);
+    const pageMeta = {
+      url: 'https://example.com/done',
+      title: 'Done',
+      dialog: { type: 'confirm', open: true as const, message: 'Continue?' },
+    };
+    fetchMock
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: () => Promise.resolve({
+          id: 'cmd-1',
+          ok: true,
+          page: 'target-1',
+          pageMeta,
+          data: { filled: true, verified: true, actual: 'hello', pageMeta },
+        }),
+      } as Response)
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: () => Promise.resolve({
+          id: 'cmd-2',
+          ok: true,
+          data: { finished: true, mode: 'handoff', handedOffPages: ['target-1'], closedPages: [] },
+        }),
+      } as Response)
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: () => Promise.resolve({
+          id: 'cmd-3',
+          ok: true,
+          data: { session: 'work', url: 'https://example.com/app' },
+        }),
+      } as Response);
+
+    const interactRes = await sendCommandFull('interact', {
+      session: 'work',
+      surface: 'browser',
+      op: 'fill',
+      value: 'hello',
+      locator: {
+        role: 'textbox',
+        placeholder: 'Email',
+        exact: true,
+        nth: 0,
+        chain: [{ hasText: 'Primary' }],
+      },
+    });
+    expect(interactRes.page).toBe('target-1');
+    expect(interactRes.pageMeta).toEqual(pageMeta);
+
+    const finishRes = await sendCommand('finish', {
+      session: 'work',
+      surface: 'browser',
+      finishMode: 'handoff',
+      keepPages: ['target-1'],
+    });
+    expect(finishRes).toEqual({ finished: true, mode: 'handoff', handedOffPages: ['target-1'], closedPages: [] });
+
+    await bindTab('work', { page: 'target-42', bindTabId: 42, url: 'https://example.com/app' });
+
+    const bodies = fetchMock.mock.calls.map(([, init]) => JSON.parse(String(init?.body)));
+    expect(bodies[0]).toMatchObject({
+      action: 'interact',
+      op: 'fill',
+      value: 'hello',
+      locator: { role: 'textbox', placeholder: 'Email', exact: true, nth: 0, chain: [{ hasText: 'Primary' }] },
+    });
+    expect(bodies[1]).toMatchObject({
+      action: 'finish',
+      finishMode: 'handoff',
+      keepPages: ['target-1'],
+    });
+    expect(bodies[2]).toMatchObject({
+      action: 'bind',
+      session: 'work',
+      surface: 'browser',
+      page: 'target-42',
+      bindTabId: 42,
+      url: 'https://example.com/app',
+    });
   });
 });
 
