@@ -371,6 +371,7 @@ Albato, Goofish and Taobao use local adapter-subdirectory installation; see the 
 
 | Plugin | Type | Description |
 |--------|------|-------------|
+| [opencli-ai-chats](https://github.com/maaduukaar/opencli-ai-chats) | JS | Send prompts and attachments to Alice, DeepSeek, GigaChat, Kimi and Qwen International and export replies as Markdown |
 | [opencli-plugin-aistudio](https://github.com/a179-sanae/opencli-plugin-aistudio) | JS | Google AI Studio text/multimodal prompts, Nano Banana 3 image generation, TTS audio, Omni/Veo video, and live model discovery |
 | [opencli-plugin-albato](https://github.com/vecyang1/opencli-plugin-albato) | JS | Albato automation workflow management: scenario inspection, start/pause, failure diagnosis, and retry |
 | [opencli-plugin-amap](https://github.com/vecyang1/opencli-plugin-amap) | JS | AutoNavi / 高德地图 spot & route extraction, coordinate decoders (GCJ-02 & WGS-84), and SSR search |

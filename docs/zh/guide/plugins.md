@@ -186,6 +186,7 @@ cli({
 
 ## 示例 plugins
 
+- [`opencli-ai-chats`](https://github.com/maaduukaar/opencli-ai-chats)：通过浏览器向 Alice、DeepSeek、GigaChat、Kimi 和 Qwen 国际版发送提示词与附件，并将回复导出为 Markdown
 - [`opencli-plugin-aistudio`](https://github.com/a179-sanae/opencli-plugin-aistudio)：Google AI Studio 文本/多模态问答、Nano Banana 3 生图、TTS 语音、Omni/Veo 视频生成与实时模型发现
 - [`opencli-plugin-albato`](https://github.com/vecyang1/opencli-plugin-albato)：Albato 自动化工作流管理：方案查看、启停控制、失败诊断与重试
 - [`opencli-plugin-amap`](https://github.com/vecyang1/opencli-plugin-amap)：高德地图收藏地点与路线导出、坐标转换 (GCJ-02/WGS-84) 与 SSR 搜索
