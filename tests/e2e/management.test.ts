@@ -21,6 +21,20 @@ describe('management commands E2E', () => {
     },
   );
 
+  it.each(['csv', 'md', 'markdown', 'bogus'])('convention-audit rejects unsupported format %s', async format => {
+    const result = await runCli(['convention-audit', '--site', 'arxiv', '-f', format]);
+    expect(result.code).toBe(2);
+    const failure = JSON.parse(result.stdout);
+    expect(failure).toMatchObject({
+      ok: false,
+      error: { code: 'ARGUMENT', exitCode: 2, hint: expect.stringContaining('--format') },
+    });
+    if (format === 'bogus') {
+      expect(failure.error.message).toContain('yaml');
+      expect(failure.error.message).not.toMatch(/\b(csv|md|markdown)\b/);
+    }
+  });
+
   it('returns an early configuration failure as one JSON envelope', async () => {
     const result = await runCli(['list'], { env: { OPENCLI_DAEMON_PORT: '9999' } });
     expect(result.code).not.toBe(0);
