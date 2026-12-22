@@ -14,7 +14,6 @@ import { registerAuthCommands } from './commands/auth.js';
 import { registerBrowserCommands } from './commands/browser.js';
 import { daemonRestart, daemonStatus, daemonStop } from './commands/daemon.js';
 import { registerListCommand } from './commands/list.js';
-import { registerPluginCommands } from './commands/plugin.js';
 import { registerProfileCommands } from './commands/profile.js';
 import { printCompletionScript } from './completion.js';
 import { CliError, EXIT_CODES } from './errors.js';
@@ -159,10 +158,6 @@ export function createProgram(BUILTIN_CLIS: string, USER_CLIS: string): Command 
     .action((shell) => {
       printCompletionScript(shell);
     });
-
-  // ── Plugin management ──────────────────────────────────────────────────────
-
-  const pluginCmd = registerPluginCommands(program);
 
   const adapterCmd = registerAdapterCommands(program, BUILTIN_CLIS, USER_CLIS);
 

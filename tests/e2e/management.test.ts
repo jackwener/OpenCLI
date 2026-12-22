@@ -91,9 +91,14 @@ describe('removed integrations E2E', () => {
   beforeAll(() => {
     home = mkdtempSync(join(tmpdir(), 'opencli-removed-integrations-'));
     env = { HOME: home, USERPROFILE: home, CI: '1' };
-    mkdirSync(join(home, '.opencli'), { recursive: true });
+    mkdirSync(join(home, '.opencli', 'plugins', 'legacy-plugin'), { recursive: true });
     writeFileSync(join(home, '.opencli', 'external-clis.yaml'), '- name: legacy-cli\n  binary: echo\n');
     writeFileSync(join(home, '.opencli', 'apps.yaml'), 'apps:\n  legacy-app:\n    port: 9229\n    processName: Legacy\n');
+    writeFileSync(
+      join(home, '.opencli', 'plugins', 'legacy-plugin', 'hello.js'),
+      "import { cli, Strategy } from '@jackwener/opencli/registry';\n"
+      + "cli({ site: 'legacy-plugin', name: 'hello', access: 'read', description: 'legacy plugin', strategy: Strategy.PUBLIC, browser: false, func: async () => [{ ok: true }] });\n",
+    );
   });
 
   afterAll(() => rmSync(home, { recursive: true, force: true }));
@@ -103,13 +108,13 @@ describe('removed integrations E2E', () => {
     expect(listed.code).toBe(0);
     const sites = parseJsonOutput(listed.stdout).site_adapters.sites;
     expect(sites).toContain('hackernews');
-    for (const site of removedSites) expect(sites).not.toContain(site);
+    for (const site of [...removedSites, 'legacy-plugin']) expect(sites).not.toContain(site);
 
     const completed = await runCli(['--get-completions', '--cursor', '0'], { env });
     expect(completed.code).toBe(0);
     const candidates = completed.stdout.trim().split('\n');
     expect(candidates).toContain('hackernews');
-    for (const name of [...removedSites, 'external', 'legacy-cli', 'legacy-app']) {
+    for (const name of [...removedSites, 'external', 'legacy-cli', 'legacy-app', 'legacy-plugin', 'plugin']) {
       expect(candidates).not.toContain(name);
     }
   });
@@ -131,6 +136,7 @@ describe('removed integrations E2E', () => {
     expect(help).not.toHaveProperty('app_adapters');
     expect(help).not.toHaveProperty('external_clis');
     expect(help.commands.map((entry: { name: string }) => entry.name)).not.toContain('external');
+    expect(help.commands.map((entry: { name: string }) => entry.name)).not.toContain('plugin');
   });
 
   it('clears removed official overrides during upgrade and preserves custom sites', () => {
@@ -158,7 +164,7 @@ describe('removed integrations E2E', () => {
     for (const file of oldFiles) expect(manifest.files).not.toContain(file);
   });
 
-  it.each([...removedSites, 'external', 'gh', 'docker', 'legacy-cli', 'legacy-app', 'sitemap'])(
+  it.each([...removedSites, 'external', 'gh', 'docker', 'legacy-cli', 'legacy-app', 'legacy-plugin', 'sitemap', 'plugin'])(
     'rejects the removed or legacy command %s', async (name) => {
       const result = await runCli([name], { env });
       expect(result.code).toBe(2);

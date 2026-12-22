@@ -2,11 +2,8 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
-  getMonoreposDir,
   getOpenCliCacheDir,
   getOpenCliConfigDir,
-  getPluginLockFilePath,
-  getPluginsDir,
   getUserClisDir,
 } from './config-paths.js';
 import { fixturePath } from './browser/verify-fixture.js';
@@ -19,7 +16,7 @@ describe('OPENCLI_CONFIG_DIR resolution', () => {
     vi.resetModules();
   });
 
-  it('honors OPENCLI_CONFIG_DIR dynamically across config-paths, discovery, plugin, verify, cache, and traces', async () => {
+  it('honors OPENCLI_CONFIG_DIR dynamically across config-paths, discovery, verify, cache, and traces', async () => {
     const rawCustomDir = `  ${path.join(os.tmpdir(), 'opencli-custom-config-dir')}  `;
     const customDir = path.resolve(rawCustomDir.trim());
     vi.stubEnv('OPENCLI_CONFIG_DIR', rawCustomDir);
@@ -27,20 +24,13 @@ describe('OPENCLI_CONFIG_DIR resolution', () => {
     vi.resetModules();
 
     const discovery = await import('./discovery.js');
-    const plugin = await import('./plugin.js');
 
     expect(getOpenCliConfigDir()).toBe(customDir);
     expect(getUserClisDir()).toBe(path.join(customDir, 'clis'));
-    expect(getPluginsDir()).toBe(path.join(customDir, 'plugins'));
-    expect(getPluginLockFilePath()).toBe(path.join(customDir, 'plugins.lock.json'));
-    expect(getMonoreposDir()).toBe(path.join(customDir, 'monorepos'));
     expect(getOpenCliCacheDir()).toBe(path.join(customDir, 'cache'));
 
     expect(discovery.USER_OPENCLI_DIR).toBe(customDir);
     expect(discovery.USER_CLIS_DIR).toBe(path.join(customDir, 'clis'));
-    expect(discovery.PLUGINS_DIR).toBe(path.join(customDir, 'plugins'));
-    expect(plugin.getLockFilePath()).toBe(path.join(customDir, 'plugins.lock.json'));
-    expect(plugin.getMonoreposDir()).toBe(path.join(customDir, 'monorepos'));
 
     expect(fixturePath('twitter', 'search')).toBe(path.join(customDir, 'sites', 'twitter', 'verify', 'search.json'));
     expect(getCachePath('research')).toBe(path.join(customDir, 'cache', 'browser-network', 'research.json'));

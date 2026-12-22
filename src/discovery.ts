@@ -14,23 +14,20 @@ import { pathToFileURL } from 'node:url';
 import yaml from 'js-yaml';
 import { type InternalCliCommand, Strategy, registerCommands } from './registry.js';
 import { getErrorMessage } from './errors.js';
-import { filterDirectoryEntries, isDirectoryEntry, isFileEntry } from './fs-dirent.js';
+import { filterDirectoryEntries, isFileEntry } from './fs-dirent.js';
 import { isSymbolicLinkPath, registerLinkedAdapterRoot } from './linked-adapter-hooks.js';
 import { log } from './logger.js';
 import { parseManifestEntries } from './manifest-types.js';
-import { getOpenCliConfigDir, getPluginsDir, getUserClisDir } from './config-paths.js';
+import { getOpenCliConfigDir, getUserClisDir } from './config-paths.js';
 import { getCliManifestPath } from './package-paths.js';
-import { isPluginSwap } from './plugin-path.js';
-import { linkHostOpencli, linkPluginRuntime } from './plugin-runtime.js';
+import { linkHostOpencli } from './user-runtime.js';
 
 /** User runtime directory: $OPENCLI_CONFIG_DIR or ~/.opencli */
 export const USER_OPENCLI_DIR = getOpenCliConfigDir();
 /** User CLIs directory: $OPENCLI_CONFIG_DIR/clis or ~/.opencli/clis */
 export const USER_CLIS_DIR = getUserClisDir();
-/** Plugins directory: $OPENCLI_CONFIG_DIR/plugins or ~/.opencli/plugins/ */
-export const PLUGINS_DIR = getPluginsDir();
-/** Matches files that register commands via cli() or lifecycle hooks */
-const PLUGIN_MODULE_PATTERN = /\b(?:cli|registerSiteAuthCommands|onStartup|onBeforeExecute|onAfterExecute)\s*\(/;
+/** Matches files that register commands via cli() or shared auth helpers */
+const CLI_MODULE_PATTERN = /\b(?:cli|registerSiteAuthCommands)\s*\(/;
 const YAML_ADAPTER_EXT_RE = /\.ya?ml$/i;
 const warnedYamlAdapterPaths = new Set<string>();
 const cliModuleLoadResults = new Map<string, Promise<boolean>>();
@@ -63,7 +60,7 @@ export async function ensureUserAdapters(): Promise<void> {
   await fs.promises.mkdir(getUserClisDir(), { recursive: true });
 }
 
-/** The per-source exclusion set never applies to user adapters or plugins. */
+/** The per-source exclusion set never applies to user adapters. */
 export async function discoverClis(...dirs: string[]): Promise<void> {
   for (const dir of dirs) await discoverCliRoot(dir);
 }
@@ -197,68 +194,6 @@ async function discoverClisFromFs(
   await Promise.all(sitePromises);
 }
 
-function warnPluginScanError(dir: string, err: unknown): void {
-  const code = (err as NodeJS.ErrnoException).code;
-  if (code !== 'ENOENT' && code !== 'ENOTDIR') {
-    log.warn(`Failed to scan plugin directory ${dir}: ${getErrorMessage(err)}`);
-  }
-}
-
-/** Scan each plugin once so YAML checks and command discovery share a snapshot. */
-export async function discoverPlugins(pluginRoot: string = getPluginsDir()): Promise<void> {
-  const entries = await fs.promises.readdir(pluginRoot, { withFileTypes: true })
-    .catch(err => warnPluginScanError(pluginRoot, err));
-  if (!entries) return;
-
-  const discoverable: Array<{ site: string; pluginDir: string; files: string[] }> = [];
-  for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
-    // Staging and rollback paths are never published plugins.
-    if (isPluginSwap(entry.name)) continue;
-    const pluginDir = path.join(pluginRoot, entry.name);
-    if (!(await isDiscoverablePluginDir(entry, pluginDir))) continue;
-    const files = await fs.promises.readdir(pluginDir).catch(err => warnPluginScanError(pluginDir, err));
-    if (!files) continue;
-    await warnIgnoredYamlAdaptersInFlatDir(pluginDir, { owner: `plugin ${entry.name}`, pluginMode: true, files });
-    discoverable.push({ site: entry.name, pluginDir, files });
-  }
-
-  await Promise.all(discoverable.map(async ({ site, pluginDir, files }) => {
-    if (!linkPluginRuntime(pluginDir)) {
-      log.warn(`Skipping plugin ${site} because its host package could not be linked.`);
-      return;
-    }
-    await discoverPluginDir(pluginDir, site, files);
-  }));
-}
-
-async function discoverPluginDir(dir: string, site: string, files: string[]): Promise<void> {
-  const fileSet = new Set(files);
-  await Promise.all(files.map(async (file) => {
-    const filePath = path.join(dir, file);
-    if (isYamlAdapterFile(file)) {
-      return;
-    }
-    if (file.endsWith('.js') && !file.endsWith('.d.js')) {
-      if (!(await isCliModule(filePath))) return;
-      await import(pathToFileURL(filePath).href).catch((err) => {
-        log.warn(`Plugin ${site}/${file}: ${getErrorMessage(err)}`);
-      });
-    } else if (
-      file.endsWith('.ts') && !file.endsWith('.d.ts') && !file.endsWith('.test.ts')
-    ) {
-      const jsFile = file.replace(/\.ts$/, '.js');
-      // Prefer compiled .js — skip the .ts source file
-      if (fileSet.has(jsFile)) return;
-      // No compiled .js found — cannot import raw .ts in production Node.js.
-      // This typically means esbuild transpilation failed during plugin install.
-      log.warn(
-        `Plugin ${site}/${file}: no compiled .js found. ` +
-        `Run "opencli plugin update ${site}" to re-transpile, or install esbuild.`
-      );
-    }
-  }));
-}
-
 async function warnIgnoredYamlAdaptersInCliRoot(dir: string, manifestFiles?: Set<string>, disabledSites?: ReadonlySet<string>): Promise<void> {
   let entries: fs.Dirent[];
   try {
@@ -278,11 +213,11 @@ async function warnIgnoredYamlAdaptersInCliRoot(dir: string, manifestFiles?: Set
 
 async function warnIgnoredYamlAdaptersInFlatDir(
   dir: string,
-  options: { owner: string; manifestFiles?: Set<string>; pluginMode?: boolean; files?: string[] },
+  options: { owner: string; manifestFiles?: Set<string> },
 ): Promise<void> {
   let files: string[];
   try {
-    files = options.files ?? await fs.promises.readdir(dir);
+    files = await fs.promises.readdir(dir);
   } catch (err) {
     log.warn(`Could not inspect YAML adapters for ${options.owner}: ${getErrorMessage(err)}`);
     return;
@@ -292,7 +227,7 @@ async function warnIgnoredYamlAdaptersInFlatDir(
   const ignored: string[] = [];
   for (const file of files.filter(isYamlAdapterFile).sort()) {
     const filePath = path.join(dir, file);
-    if (!(await isLikelyYamlAdapter(filePath, options.pluginMode === true))) continue;
+    if (!(await isLikelyYamlAdapter(filePath))) continue;
     if (await hasUsableJsReplacement(dir, file, fileSet, options.manifestFiles)) continue;
     const warningKey = await stableWarningKey(filePath);
     if (warnedYamlAdapterPaths.has(warningKey)) continue;
@@ -325,19 +260,19 @@ async function hasUsableJsReplacement(
   return loadCliModule(jsPath);
 }
 
-async function isLikelyYamlAdapter(filePath: string, pluginMode: boolean): Promise<boolean> {
+async function isLikelyYamlAdapter(filePath: string): Promise<boolean> {
   let source: string;
   try {
     source = await fs.promises.readFile(filePath, 'utf-8');
   } catch {
-    return !pluginMode;
+    return true;
   }
 
   let parsed: unknown;
   try {
     parsed = yaml.load(source);
   } catch {
-    return !pluginMode;
+    return true;
   }
 
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
@@ -395,15 +330,9 @@ async function loadCliModule(filePath: string): Promise<boolean> {
 async function isCliModule(filePath: string): Promise<boolean> {
   try {
     const source = await fs.promises.readFile(filePath, 'utf-8');
-    return PLUGIN_MODULE_PATTERN.test(source);
+    return CLI_MODULE_PATTERN.test(source);
   } catch (err) {
     log.warn(`Failed to inspect module ${filePath}: ${getErrorMessage(err)}`);
     return false;
   }
-}
-
-async function isDiscoverablePluginDir(entry: fs.Dirent, pluginDir: string): Promise<boolean> {
-  return isDirectoryEntry(entry, pluginDir, (err) => {
-    log.warn(`Failed to inspect plugin link ${pluginDir}: ${getErrorMessage(err)}`);
-  });
 }

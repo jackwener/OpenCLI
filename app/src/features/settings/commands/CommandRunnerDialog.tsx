@@ -203,9 +203,7 @@ export function CommandRunnerDialog({
       ? t('commandOriginUser')
       : entry?.origin === 'override'
         ? t('commandOriginOverride')
-        : entry?.origin === 'plugin'
-          ? t('commandOriginPlugin')
-          : null;
+        : null;
 
   return (
     <Dialog

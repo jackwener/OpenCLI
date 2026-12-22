@@ -7,7 +7,6 @@
  * 3. Domain pre-navigation for cookie strategies
  * 4. Timeout enforcement
  * 5. Lazy-loading of TS modules from manifest
- * 6. Lifecycle hooks (onBeforeExecute / onAfterExecute)
  */
 
 import {
@@ -30,7 +29,6 @@ import { SLOT_WAIT_DEFAULT_MS, MAX_SLOT_DELAY_MS, parseSlotPolicy, type SlotPoli
 import { browserCommandScope, withBrowserCommand } from './browser/command-scope.js';
 import { isUnknownOutcomeError, recoverProbe, shouldPreservePage } from './browser/errors.js';
 import { acquireSiteSlot, clearDaemonRunContext, generateRunId, releaseSiteSessionLease, setDaemonCommandTimeoutSeconds, setDaemonRunContext } from './browser/daemon-client.js';
-import { emitHook, type HookContext } from './hooks.js';
 import { log } from './logger.js';
 import { ObservationSession, exportObservationSession, type ObservationExportResult, type ObservationExportStatus } from './observation/index.js';
 import { loadLazyCommand } from './adapter-loader.js';
@@ -188,7 +186,7 @@ export async function executeCommand(cmd: CliCommand, rawKwargs: CommandArgs, de
 
 async function executeInScope(cmd: CliCommand, rawKwargs: CommandArgs, debug: boolean, opts: ExecuteOptions): Promise<unknown> {
   if ((cmd as InternalCliCommand)._lazy) cmd = await loadLazyCommand(cmd);
-  // Resolve browser-only configuration before argument hooks or any browser
+  // Resolve browser-only configuration before argument validation or any browser
   // lifecycle setup. Non-browser commands must not be affected by browser
   // environment defaults, even when those defaults are invalid.
   const resolvedSiteSession = shouldUseBrowserSession(cmd)
@@ -219,204 +217,184 @@ async function executeInScope(cmd: CliCommand, rawKwargs: CommandArgs, debug: bo
   setDaemonCommandTimeoutSeconds(userTimeoutSec);
   const traceMode = normalizeTraceMode(opts.trace);
 
-  const hookCtx: HookContext = {
-    command: fullName(cmd),
-    args: kwargs,
-    startedAt: Date.now(),
-  };
-  await emitHook('onBeforeExecute', hookCtx);
-
-  let result: unknown;
-  try {
-    if (siteSession !== null) {
-      const BrowserFactory = getBrowserFactory();
-      // Requirement vs preference: --profile / OPENCLI_PROFILE route strictly;
-      // the config default is a soft preference the daemon arbitrates.
-      const profileSelection = resolveProfileSelection(opts.profile);
-      const profileRouting = profileRouteParams(profileSelection);
-      const contextId = profileSelection?.contextId;
-      const internal = cmd as InternalCliCommand;
-      let session = resolveAdapterBrowserSession(cmd, siteSession);
-      const keepTab = resolveKeepTab(siteSession, opts.keepTab);
-      const windowMode = resolveBrowserWindowMode(cmd.defaultWindowMode ?? 'background', opts.windowMode);
-      // Persistent-session write commands take a logical lease on the site
-      // session so a concurrent retry fails fast instead of driving the same
-      // Chrome tab. The runId flows to the daemon on every command (acquire +
-      // heartbeat); we release it explicitly when the command settles. Read and
-      // ephemeral commands are never leased.
-      let leaseRun = siteSession === 'persistent' && cmd.access === 'write'
-        ? { runId: generateRunId(), session }
-        : null;
-      let slotWaitedSec = 0;
-      if (slotPolicy) {
-        // A pooled site borrows one slot (= one persistent session = one warm
-        // tab) for the whole run, reads included. Every exec carries the
-        // runId so the daemon keeps the slot alive; the finally below returns it.
-        const runId = leaseRun?.runId ?? generateRunId();
-        setDaemonRunContext({ runId, command: fullName(cmd), access: cmd.access });
-        try {
-          // A user --timeout budgets queue wait + run together; without one the
-          // queue has its own default and the run keeps its usual ceiling.
-          const waitMs = userTimeoutSec !== null ? Math.min(MAX_SLOT_DELAY_MS, userTimeoutSec * 1000) : SLOT_WAIT_DEFAULT_MS;
-          const slotStartedAt = Date.now();
-          const grant = await acquireSiteSlot({ site: cmd.site, ...slotPolicy, waitMs, ...profileRouting });
-          session = grant.session;
-          slotWaitedSec = Math.max(grant.waitedMs / 1000, (Date.now() - slotStartedAt) / 1000);
-        } catch (err) {
-          setDaemonRunContext(null);
-          throw err;
-        }
-        leaseRun = { runId, session };
-      } else if (leaseRun) {
-        setDaemonRunContext({ runId: leaseRun.runId, command: fullName(cmd), access: 'write' });
-      }
-      let browserRunError: unknown;
-      // `as` casts defeat literal narrowing: both are assigned only inside the
-      // browserSession callback, which TS's flow analysis does not see from the
-      // finally block below.
-      let adapterStillRunning = false as boolean;
-      let adapterRun = null as Promise<unknown> | null;
+  if (siteSession !== null) {
+    const BrowserFactory = getBrowserFactory();
+    // Requirement vs preference: --profile / OPENCLI_PROFILE route strictly;
+    // the config default is a soft preference the daemon arbitrates.
+    const profileSelection = resolveProfileSelection(opts.profile);
+    const profileRouting = profileRouteParams(profileSelection);
+    const contextId = profileSelection?.contextId;
+    const internal = cmd as InternalCliCommand;
+    let session = resolveAdapterBrowserSession(cmd, siteSession);
+    const keepTab = resolveKeepTab(siteSession, opts.keepTab);
+    const windowMode = resolveBrowserWindowMode(cmd.defaultWindowMode ?? 'background', opts.windowMode);
+    // Persistent-session write commands take a logical lease on the site
+    // session so a concurrent retry fails fast instead of driving the same
+    // Chrome tab. The runId flows to the daemon on every command (acquire +
+    // heartbeat); we release it explicitly when the command settles. Read and
+    // ephemeral commands are never leased.
+    let leaseRun = siteSession === 'persistent' && cmd.access === 'write'
+      ? { runId: generateRunId(), session }
+      : null;
+    let slotWaitedSec = 0;
+    if (slotPolicy) {
+      // A pooled site borrows one slot (= one persistent session = one warm
+      // tab) for the whole run, reads included. Every exec carries the
+      // runId so the daemon keeps the slot alive; the finally below returns it.
+      const runId = leaseRun?.runId ?? generateRunId();
+      setDaemonRunContext({ runId, command: fullName(cmd), access: cmd.access });
       try {
-        result = await browserSession(BrowserFactory, async (page) => {
-          const observation = traceMode === 'off'
-            ? null
-            : new ObservationSession({
-              scope: {
-                contextId,
-                session,
-                target: page.getActivePage?.(),
-                site: cmd.site,
-                command: fullName(cmd),
-                adapterSourcePath: resolveAdapterSourcePath(internal),
-              },
-            });
+        // A user --timeout budgets queue wait + run together; without one the
+        // queue has its own default and the run keeps its usual ceiling.
+        const waitMs = userTimeoutSec !== null ? Math.min(MAX_SLOT_DELAY_MS, userTimeoutSec * 1000) : SLOT_WAIT_DEFAULT_MS;
+        const slotStartedAt = Date.now();
+        const grant = await acquireSiteSlot({ site: cmd.site, ...slotPolicy, waitMs, ...profileRouting });
+        session = grant.session;
+        slotWaitedSec = Math.max(grant.waitedMs / 1000, (Date.now() - slotStartedAt) / 1000);
+      } catch (err) {
+        setDaemonRunContext(null);
+        throw err;
+      }
+      leaseRun = { runId, session };
+    } else if (leaseRun) {
+      setDaemonRunContext({ runId: leaseRun.runId, command: fullName(cmd), access: 'write' });
+    }
+    let browserRunError: unknown;
+    // `as` casts defeat literal narrowing: both are assigned only inside the
+    // browserSession callback, which TS's flow analysis does not see from the
+    // finally block below.
+    let adapterStillRunning = false as boolean;
+    let adapterRun = null as Promise<unknown> | null;
+    try {
+      return await browserSession(BrowserFactory, async (page) => {
+        const observation = traceMode === 'off'
+          ? null
+          : new ObservationSession({
+            scope: {
+              contextId,
+              session,
+              target: page.getActivePage?.(),
+              site: cmd.site,
+              command: fullName(cmd),
+              adapterSourcePath: resolveAdapterSourcePath(internal),
+            },
+          });
+        if (observation) {
+          observation.record({
+            stream: 'action',
+            name: 'command',
+            phase: 'start',
+            data: { args: kwargs },
+          });
+        }
+        let preservePage = false;
+        let commandSettled = true;
+        try {
+          if (observation) await page.startNetworkCapture?.().catch(recoverProbe);
+          if (slotPolicy) await activateSlotTab(page);
+          const url = resolvePreNav(cmd);
+          if (url && await shouldRunPreNav(cmd, page, siteSession, url)) {
+            await preNavigate(page, url, observation);
+          }
+
+          const browserTimeout = userTimeoutSec !== null
+            ? Math.max(1, userTimeoutSec - slotWaitedSec) + RUNTIME_TIMEOUT_PADDING_SECONDS
+            : DEFAULT_BROWSER_COMMAND_TIMEOUT;
+          const commandRun = runCommand(cmd, page, kwargs, debug);
+          adapterRun = commandRun;
+          // A CLI timeout races the adapter without cancelling it.
+          commandSettled = false;
+          commandRun.then(() => { commandSettled = true; }, () => { commandSettled = true; });
+          const result = await runWithTimeout(commandRun, {
+            timeout: browserTimeout,
+            label: fullName(cmd),
+            ...(cmd.access === 'write' && { hint: 'The action may already have taken effect. Inspect the page before retrying.' }),
+          });
+          observation?.record({
+            stream: 'action',
+            name: 'command',
+            phase: 'end',
+          });
+          if (observation && traceMode === 'on') {
+            await collectObservationEvidence(observation, page).catch(() => {});
+            exportTraceArtifact(observation, 'success', undefined, opts.onTraceExport);
+          }
+          return result;
+        } catch (err) {
+          adapterStillRunning = !commandSettled;
+          if (adapterStillRunning) {
+            browserCommandScope().expired = true;
+            if (err instanceof TimeoutError) Object.assign(err, { outcome: 'unknown' });
+          }
+          preservePage = adapterStillRunning || err instanceof SessionBusyError || shouldPreservePage(err);
+          if (err instanceof SessionBusyError) throw err;
           if (observation) {
             observation.record({
               stream: 'action',
               name: 'command',
-              phase: 'start',
-              data: { args: kwargs },
+              phase: 'error',
+              data: { error: err instanceof Error ? err.message : String(err) },
             });
+            observation.record({
+              stream: 'error',
+              message: err instanceof Error ? err.message : String(err),
+              stack: err instanceof Error ? err.stack : undefined,
+              ...(err instanceof CommandExecutionError && { code: err.code, hint: err.hint }),
+            });
+            if (traceMode === 'on' || traceMode === 'retain-on-failure') {
+              if (!preservePage) await collectObservationEvidence(observation, page).catch(() => {});
+              exportTraceArtifact(observation, 'failure', err, opts.onTraceExport);
+            }
           }
-          let preservePage = false;
-          let commandSettled = true;
-          try {
-            if (observation) await page.startNetworkCapture?.().catch(recoverProbe);
-            if (slotPolicy) await activateSlotTab(page);
-            const url = resolvePreNav(cmd);
-            if (url && await shouldRunPreNav(cmd, page, siteSession, url)) {
-              await preNavigate(page, url, observation);
+          throw err;
+        } finally {
+          if (!keepTab && !preservePage) await page.closeWindow?.().catch(() => {});
+        }
+      }, { session, ...profileRouting, windowMode, surface: 'adapter', siteSession });
+    } catch (err) {
+      browserRunError = err;
+      throw err;
+    } finally {
+      // Expiry blocks new work, but a request already in flight may still own
+      // the page. Wait for settlement before releasing. Unknown outcomes leave
+      // the lease to the daemon TTL, including late failures after a timeout.
+      if (leaseRun) {
+        if (adapterStillRunning && adapterRun) {
+          const runId = leaseRun.runId;
+          const session = leaseRun.session;
+          const settle = (err?: unknown) => {
+            clearDaemonRunContext(runId);
+            // Same rule as the immediate path below: an unknown-outcome
+            // ending means the browser side may still be busy — skip the
+            // explicit release and leave the lease to TTL reclamation.
+            if (!isUnknownOutcomeError(err)) {
+              void releaseSiteSessionLease({ runId, session, surface: 'adapter' });
             }
-
-            const browserTimeout = userTimeoutSec !== null
-              ? Math.max(1, userTimeoutSec - slotWaitedSec) + RUNTIME_TIMEOUT_PADDING_SECONDS
-              : DEFAULT_BROWSER_COMMAND_TIMEOUT;
-            const commandRun = runCommand(cmd, page, kwargs, debug);
-            adapterRun = commandRun;
-            // A CLI timeout races the adapter without cancelling it.
-            commandSettled = false;
-            commandRun.then(() => { commandSettled = true; }, () => { commandSettled = true; });
-            const result = await runWithTimeout(commandRun, {
-              timeout: browserTimeout,
-              label: fullName(cmd),
-              ...(cmd.access === 'write' && { hint: 'The action may already have taken effect. Inspect the page before retrying.' }),
-            });
-            observation?.record({
-              stream: 'action',
-              name: 'command',
-              phase: 'end',
-            });
-            if (observation && traceMode === 'on') {
-              await collectObservationEvidence(observation, page).catch(() => {});
-              exportTraceArtifact(observation, 'success', undefined, opts.onTraceExport);
-            }
-            return result;
-          } catch (err) {
-            adapterStillRunning = !commandSettled;
-            if (adapterStillRunning) {
-              browserCommandScope().expired = true;
-              if (err instanceof TimeoutError) Object.assign(err, { outcome: 'unknown' });
-            }
-            preservePage = adapterStillRunning || err instanceof SessionBusyError || shouldPreservePage(err);
-            if (err instanceof SessionBusyError) throw err;
-            if (observation) {
-              observation.record({
-                stream: 'action',
-                name: 'command',
-                phase: 'error',
-                data: { error: err instanceof Error ? err.message : String(err) },
-              });
-              observation.record({
-                stream: 'error',
-                message: err instanceof Error ? err.message : String(err),
-                stack: err instanceof Error ? err.stack : undefined,
-                ...(err instanceof CommandExecutionError && { code: err.code, hint: err.hint }),
-              });
-              if (traceMode === 'on' || traceMode === 'retain-on-failure') {
-                if (!preservePage) await collectObservationEvidence(observation, page).catch(() => {});
-                exportTraceArtifact(observation, 'failure', err, opts.onTraceExport);
-              }
-            }
-            throw err;
-          } finally {
-            if (!keepTab && !preservePage) await page.closeWindow?.().catch(() => {});
-          }
-        }, { session, ...profileRouting, windowMode, surface: 'adapter', siteSession });
-      } catch (err) {
-        browserRunError = err;
-        throw err;
-      } finally {
-        // Expiry blocks new work, but a request already in flight may still own
-        // the page. Wait for settlement before releasing. Unknown outcomes leave
-        // the lease to the daemon TTL, including late failures after a timeout.
-        if (leaseRun) {
-          if (adapterStillRunning && adapterRun) {
-            const runId = leaseRun.runId;
-            const session = leaseRun.session;
-            const settle = (err?: unknown) => {
-              clearDaemonRunContext(runId);
-              // Same rule as the immediate path below: an unknown-outcome
-              // ending means the browser side may still be busy — skip the
-              // explicit release and leave the lease to TTL reclamation.
-              if (!isUnknownOutcomeError(err)) {
-                void releaseSiteSessionLease({ runId, session, surface: 'adapter' });
-              }
-            };
-            adapterRun.then(() => settle(), (err) => settle(err));
-          } else {
-            setDaemonRunContext(null);
-            if (!isUnknownOutcomeError(browserRunError)) {
-              await releaseSiteSessionLease({ runId: leaseRun.runId, session: leaseRun.session, surface: 'adapter' });
-            }
+          };
+          adapterRun.then(() => settle(), (err) => settle(err));
+        } else {
+          setDaemonRunContext(null);
+          if (!isUnknownOutcomeError(browserRunError)) {
+            await releaseSiteSessionLease({ runId: leaseRun.runId, session: leaseRun.session, surface: 'adapter' });
           }
         }
       }
-    } else {
-      // Non-browser commands: enforce a timeout only when the command exposes
-      // a `--timeout` arg (and the resolved value is positive). Without that
-      // arg there is no meaningful default — non-browser cmds are diverse
-      // enough that a hard cap would do more harm than good.
-      if (userTimeoutSec !== null) {
-        const ceiling = userTimeoutSec + RUNTIME_TIMEOUT_PADDING_SECONDS;
-        result = await runWithTimeout(runCommand(cmd, null, kwargs, debug), {
-          timeout: ceiling,
-          label: fullName(cmd),
-          hint: `Pass a higher --timeout value (currently ${userTimeoutSec}s)`,
-        });
-      } else {
-        result = await runCommand(cmd, null, kwargs, debug);
-      }
     }
-  } catch (err) {
-    hookCtx.error = err;
-    hookCtx.finishedAt = Date.now();
-    await emitHook('onAfterExecute', hookCtx);
-    throw err;
   }
 
-  hookCtx.finishedAt = Date.now();
-  await emitHook('onAfterExecute', hookCtx, result);
-  return result;
+  // Non-browser commands: enforce a timeout only when the command exposes
+  // a `--timeout` arg (and the resolved value is positive). Without that
+  // arg there is no meaningful default — non-browser cmds are diverse
+  // enough that a hard cap would do more harm than good.
+  if (userTimeoutSec !== null) {
+    const ceiling = userTimeoutSec + RUNTIME_TIMEOUT_PADDING_SECONDS;
+    return await runWithTimeout(runCommand(cmd, null, kwargs, debug), {
+      timeout: ceiling,
+      label: fullName(cmd),
+      hint: `Pass a higher --timeout value (currently ${userTimeoutSec}s)`,
+    });
+  }
+  return await runCommand(cmd, null, kwargs, debug);
 }
 
 async function collectObservationEvidence(session: ObservationSession, page: IPage): Promise<void> {

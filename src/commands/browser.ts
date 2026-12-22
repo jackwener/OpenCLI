@@ -41,9 +41,8 @@ import type { BrowserWindowMode } from '../runtime.js';
 import type { BrowserDialogInfo, BrowserDownloadWaitResult, IPage, ScreenshotOptions, SnapshotOptions } from '../types.js';
 
 
-import { emitHook, type HookContext } from '../hooks.js';
 import { getSessionLeaseKey, parseSessionLeaseKey, type SessionLeaseHolder } from '../session-lease.js';
-import { captureCommandOutput, type CommandOutputCapture, emitFailure, emitResult } from '../command-output.js';
+import { emitFailure, emitResult } from '../command-output.js';
 const BROWSER_TAB_OPTION_DESCRIPTION = 'Target tab/page identity returned by "browser open", "browser tab new", or "browser tab list"';
 const FOLLOW_POLL_MS = 1_000;
 
@@ -617,37 +616,17 @@ export function registerBrowserCommands(program: Command): Command {
   }
 
   function browserLifecycle<Args extends unknown[]>(action: (...args: Args) => Promise<unknown>) {
-    return async (...args: Args) => {
-      const command = args.at(-1) instanceof Command ? args.at(-1) as Command : undefined;
-      const names: string[] = [];
-      for (let node = command; node && node !== browser; node = node.parent ?? undefined) names.unshift(node.name());
-      const hookArgs: Record<string, unknown> = { ...command?.optsWithGlobals() };
-      command?.registeredArguments.forEach((argument, index) => {
-        hookArgs[argument.name()] = command.processedArgs[index];
-      });
-      const context: HookContext = { command: ['browser', ...names].join('/'), args: hookArgs, startedAt: Date.now() };
-      const output: CommandOutputCapture = {};
-      await emitHook('onBeforeExecute', context);
-      try {
-        await captureCommandOutput(output, async () => {
-          if (process.env.OPENCLI_CDP_ENDPOINT) {
-            return emitFailure(new CliError(
-              'cdp_endpoint_unsupported',
-              'The browser command group requires Browser Bridge and cannot target OPENCLI_CDP_ENDPOINT.',
-              'Use a site command for direct CDP, or unset OPENCLI_CDP_ENDPOINT to explicitly use the extension browser.',
-              EXIT_CODES.CONFIG_ERROR,
-            ));
-          }
-          return withBrowserCommand(() => action(...args));
-        });
-      } catch (error) {
-        context.error = error;
-        throw error;
-      } finally {
-        context.error ??= output.error;
-        context.finishedAt = Date.now();
-        await emitHook('onAfterExecute', context, output.result);
+    return async (...args: Args): Promise<void> => {
+      if (process.env.OPENCLI_CDP_ENDPOINT) {
+        emitFailure(new CliError(
+          'cdp_endpoint_unsupported',
+          'The browser command group requires Browser Bridge and cannot target OPENCLI_CDP_ENDPOINT.',
+          'Use a site command for direct CDP, or unset OPENCLI_CDP_ENDPOINT to explicitly use the extension browser.',
+          EXIT_CODES.CONFIG_ERROR,
+        ));
+        return;
       }
+      await withBrowserCommand(() => action(...args));
     };
   }
 

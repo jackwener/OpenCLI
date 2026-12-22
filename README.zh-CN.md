@@ -145,14 +145,14 @@ opencli bilibili hot --limit 5
 
 ## 扩展 OpenCLI
 
-如果你想新增自己的命令，先看 [扩展 OpenCLI](./docs/zh/guide/extending-opencli.md)。README 只保留入口；目录结构、源码管理方式和安装命令放在文档里。
+如果你想自动化新流程或新增自己的命令，先看 [扩展 OpenCLI](./docs/zh/guide/extending-opencli.md)。README 只保留入口；目录结构、Git 管理方式、验证样本和 Agent Skills 放在文档里。
 
 | 需求 | 推荐路径 |
 |------|----------|
-| 把个人网站命令放在自己的 Git repo | `opencli plugin create` + `opencli plugin install file://...` |
+| 无需编写 adapter，直接跑即席浏览器自动化或原型验证 | `opencli browser` + `opencli browser run-code` |
 | 快速写一个本机私人 adapter | `opencli adapter init <site>/<command>`，放在 `~/.opencli/clis/` |
+| 在自己的 Git 仓库中管理或共享自定义 adapter | 将仓库内的 `<site>/` 目录软链到 `~/.opencli/clis/<site>` |
 | 本地修改官方 adapter | `opencli adapter eject <site>` + `opencli adapter reset <site>` |
-| 发布或安装第三方命令 | `opencli plugin install github:user/repo` |
 
 ## 给 AI Agent
 
@@ -376,38 +376,6 @@ opencli bilibili hot -v         # 详细模式：展示管线执行步骤调试�
 ## 退出码
 
 opencli 遵循 Unix `sysexits.h`，CI / 脚本可按失败模式分支：`0` 成功、`66` 无数据、`69` Browser Bridge 未连接、`75` 超时、`77` 需要认证、`78` 配置错误、`130` Ctrl-C。完整参考：[docs/zh/guide/exit-codes.md](./docs/zh/guide/exit-codes.md)。
-
-## 插件
-
-通过社区贡献的插件扩展 OpenCLI。插件使用与内置命令相同的 JS 格式，启动时自动发现。
-
-```bash
-opencli plugin install github:user/opencli-plugin-my-tool  # 安装
-opencli plugin list                                         # 查看已安装
-opencli plugin update my-tool                               # 更新到最新
-opencli plugin update --all                                 # 更新全部已安装插件
-opencli plugin uninstall my-tool                            # 卸载
-```
-
-当 plugin 的版本被记录到 `~/.opencli/plugins.lock.json` 后，`opencli plugin list` 也会显示对应的短 commit hash。
-
-Albato、Goofish 和 Taobao 需要从本地 adapter 子目录安装，见[安装说明](./docs/zh/guide/plugins.md#社区-adapter-集合)。
-
-| 插件 | 类型 | 描述 |
-|------|------|------|
-| [opencli-plugin-aistudio](https://github.com/a179-sanae/opencli-plugin-aistudio) | JS | Google AI Studio 文本/多模态问答、Nano Banana 3 生图、TTS 语音、Omni/Veo 视频生成与实时模型发现 |
-| [opencli-plugin-albato](https://github.com/vecyang1/opencli-plugin-albato) | JS | Albato 自动化工作流管理：方案查看、启停控制、失败诊断与重试 |
-| [opencli-plugin-amap](https://github.com/vecyang1/opencli-plugin-amap) | JS | 高德地图收藏地点与路线导出、坐标转换 (GCJ-02/WGS-84) 与 SSR 搜索 |
-| [opencli-plugin-claspo](https://github.com/vecyang1/opencli-plugin-claspo) | JS | Claspo 弹窗与小部件自动化：多步骤外观提取、精准文案修改与线上发布 |
-| [opencli-plugin-github-trending](https://github.com/ByteYue/opencli-plugin-github-trending) | JS | GitHub Trending 仓库 |
-| [opencli-plugin-goofish](https://github.com/vecyang1/opencli-plugin-goofish) | JS | 闲鱼买家订单、收藏夹、私信消息、个人资料、商品搜索与交易履约统计 |
-| [opencli-plugin-hot-digest](https://github.com/ByteYue/opencli-plugin-hot-digest) | JS | 多平台热榜聚合 |
-| [opencli-plugin-juejin](https://github.com/Astro-Han/opencli-plugin-juejin) | JS | 稀土掘金热门文章 |
-| [opencli-plugin-taobao](https://github.com/vecyang1/opencli-plugin-taobao) | JS | 淘宝买家聊天记录、历史订单、已购店铺、收藏夹与基于关键词的聊天摘要 |
-| [opencli-plugin-vk](https://github.com/flobo3/opencli-plugin-vk) | JS | VK (VKontakte) 动态、信息流和搜索 |
-| [opencli-plugin-x-article-publisher](https://github.com/genoooool/opencli-plugin-x-article-publisher) | JS | 通过 OpenCLI 与 xPoster 将带本地图片的 Markdown 发布为 X 长文 |
-
-详见 [插件指南](./docs/zh/guide/plugins.md) 了解如何创建自己的插件。
 
 ## 常见问题排查
 
