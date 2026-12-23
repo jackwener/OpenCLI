@@ -1358,6 +1358,116 @@
     "sourceFile": "aibase/news.js"
   },
   {
+    "site": "alice",
+    "name": "ask",
+    "description": "Send one text prompt in the current Yandex Alice mode and wait for its answer",
+    "access": "write",
+    "domain": "alice.yandex.ru",
+    "strategy": "cookie",
+    "browser": true,
+    "args": [
+      {
+        "name": "prompt",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "Text to send"
+      },
+      {
+        "name": "timeout",
+        "type": "int",
+        "default": 120,
+        "required": false,
+        "help": "Seconds to wait for the answer"
+      },
+      {
+        "name": "review",
+        "type": "boolean",
+        "default": false,
+        "required": false,
+        "help": "Preview the destination without filling or sending"
+      }
+    ],
+    "columns": [
+      "submitted",
+      "response",
+      "url"
+    ],
+    "type": "js",
+    "modulePath": "alice/chat.js",
+    "sourceFile": "alice/chat.js",
+    "navigateBefore": false,
+    "siteSession": "persistent",
+    "defaultWindowMode": "foreground"
+  },
+  {
+    "site": "alice",
+    "name": "models",
+    "description": "List the intelligence modes visible in the Alice menu",
+    "access": "read",
+    "domain": "alice.yandex.ru",
+    "strategy": "cookie",
+    "browser": true,
+    "args": [],
+    "columns": [
+      "name",
+      "selected"
+    ],
+    "type": "js",
+    "modulePath": "alice/chat.js",
+    "sourceFile": "alice/chat.js",
+    "navigateBefore": false,
+    "siteSession": "persistent"
+  },
+  {
+    "site": "alice",
+    "name": "read",
+    "description": "Read the latest completed Alice answer in the active chat or a specified chat URL",
+    "access": "read",
+    "domain": "alice.yandex.ru",
+    "strategy": "cookie",
+    "browser": true,
+    "args": [
+      {
+        "name": "url",
+        "type": "str",
+        "required": false,
+        "positional": true,
+        "help": "An https://alice.yandex.ru/chat/... conversation URL"
+      }
+    ],
+    "columns": [
+      "response",
+      "url"
+    ],
+    "type": "js",
+    "modulePath": "alice/chat.js",
+    "sourceFile": "alice/chat.js",
+    "navigateBefore": false,
+    "siteSession": "persistent"
+  },
+  {
+    "site": "alice",
+    "name": "status",
+    "description": "Check Yandex Alice session and composer state without returning account data",
+    "access": "read",
+    "domain": "alice.yandex.ru",
+    "strategy": "cookie",
+    "browser": true,
+    "args": [],
+    "columns": [
+      "logged_in",
+      "mode",
+      "generating",
+      "url"
+    ],
+    "type": "js",
+    "modulePath": "alice/chat.js",
+    "sourceFile": "alice/chat.js",
+    "navigateBefore": false,
+    "siteSession": "persistent"
+  },
+  {
     "site": "amazon",
     "name": "bestsellers",
     "description": "Amazon Best Sellers pages for category candidate discovery",
