@@ -92,6 +92,7 @@ export default defineConfig({
                 { text: 'Gitee', link: '/adapters/browser/gitee' },
                 { text: 'Gemini', link: '/adapters/browser/gemini' },
                 { text: 'Claude', link: '/adapters/browser/claude' },
+                { text: 'Yandex Alice', link: '/adapters/browser/alice' },
                 { text: 'Yuanbao', link: '/adapters/browser/yuanbao' },
                 { text: 'NotebookLM', link: '/adapters/browser/notebooklm' },
                 { text: 'WeRead', link: '/adapters/browser/weread' },
