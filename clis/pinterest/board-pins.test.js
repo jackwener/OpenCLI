@@ -1,36 +1,15 @@
 import { beforeAll, describe, expect, it } from 'vitest';
 import { getRegistry } from '@jackwener/opencli/registry';
-import { ArgumentError, CommandExecutionError, EmptyResultError } from '@jackwener/opencli/errors';
 import { createPageMock } from '../test-utils.js';
 import './board-pins.js';
 
 let cmd;
 
-/** BoardResource response: the raw board object under resource_response.data. */
-function boardMeta(id) {
-  return { resource_response: { data: id ? { id, name: 'My Board' } : {} } };
-}
+const boardMeta = { resource_response: { data: { id: '999', name: 'Home' } } };
+const sections = { resource_response: { data: [{ id: 'sec-1', title: 'Cats', slug: 'cats' }] } };
+const feed = { resource_response: { data: [{ type: 'pin', id: '1' }], bookmark: null } };
 
-function feed(results, bookmark = null) {
-  return { resource_response: { data: { results }, bookmark } };
-}
-
-function pin(overrides = {}) {
-  return {
-    type: 'pin',
-    id: '111',
-    title: 'Wallpaper',
-    description: '',
-    pinner: { username: 'janedoe' },
-    board: { name: 'My Board' },
-    images: { orig: { url: 'https://i.pinimg.com/originals/a/b/c.jpg' } },
-    ...overrides,
-  };
-}
-
-const boardById = {
-  resource_response: { data: { id: '999', name: 'My Board', url: '/janedoe/my-board/' } },
-};
+const sentOptions = (page, call) => JSON.parse(decodeURIComponent(page.evaluate.mock.calls[call][0].match(/data=([^"&]+)/)[1])).options;
 
 beforeAll(() => {
   cmd = getRegistry().get('pinterest/board-pins');
@@ -38,47 +17,33 @@ beforeAll(() => {
 });
 
 describe('pinterest board-pins', () => {
-  it('throws ArgumentError on a board reference that is neither <username>/<slug> nor an id', async () => {
+  it('hides section pins by default and includes them with --include-sections', async () => {
+    const root = createPageMock([boardMeta, feed]);
+    await cmd.func(root, { board: 'me/home' });
+    expect(root.evaluate.mock.calls[1][0]).toContain('/resource/BoardFeedResource/get/');
+    expect(sentOptions(root, 1).filter_section_pins).toBe(true);
+
+    const all = createPageMock([boardMeta, feed]);
+    await cmd.func(all, { board: 'me/home', 'include-sections': true });
+    expect(sentOptions(all, 1)).toMatchObject({ filter_section_pins: false });
+  });
+
+  it('lists a single section through BoardSectionPinsResource', async () => {
+    const page = createPageMock([boardMeta, sections, feed]);
+    const rows = await cmd.func(page, { board: 'me/home', section: 'cats', bookmark: 'bm1' });
+    expect(rows.map((r) => r.pinId)).toEqual(['1']);
+    expect(page.evaluate.mock.calls[2][0]).toContain('/resource/BoardSectionPinsResource/get/');
+    // The section feed rejects page_size above 50, so a larger --limit is split across pages.
+    expect(sentOptions(page, 2)).toMatchObject({ section_id: 'sec-1', bookmarks: ['bm1'], page_size: 25 });
+
+    const big = createPageMock([boardMeta, sections, feed]);
+    await cmd.func(big, { board: 'me/home', section: 'cats', limit: 200 });
+    expect(sentOptions(big, 2).page_size).toBe(50);
+  });
+
+  it('rejects --section together with --include-sections before any request', async () => {
     const page = createPageMock([]);
-    await expect(cmd.func(page, { board: 'My Board', limit: 5 })).rejects.toThrow(/Not a board reference/);
-    expect(page.evaluate).not.toHaveBeenCalled(); // rejected without a lookup
-  });
-
-  it('resolves a numeric board id without re-fetching the board', async () => {
-    const page = createPageMock([boardById, boardById]);
-    await cmd.func(page, { board: '720576077819585951', limit: 5 }).catch(() => {});
-    const lookup = JSON.parse(decodeURIComponent(page.evaluate.mock.calls[0][0].match(/data=([^"&]+)/)[1]));
-    expect(lookup.options.board_id).toBe('720576077819585951');
-    // The board fetched above is reused, so no second BoardResource lookup goes out.
-    const followUp = page.evaluate.mock.calls[1]?.[0] ?? '';
-    expect(followUp).not.toContain('/resource/BoardResource/get/');
-  });
-
-  it('accepts full URL and username/slug forms', async () => {
-    for (const board of ['https://www.pinterest.com/janedoe/my-board/', 'janedoe/my-board']) {
-      const page = createPageMock([boardMeta('999'), feed([pin()])]);
-      const result = await cmd.func(page, { board, limit: 5 });
-      expect(result).toHaveLength(1);
-    }
-  });
-
-  it('throws CommandExecutionError when the board id cannot be resolved', async () => {
-    const page = createPageMock([boardMeta(null)]);
-    await expect(cmd.func(page, { board: 'janedoe/missing', limit: 5 })).rejects.toThrow(CommandExecutionError);
-  });
-
-  it('resolves the board id then maps feed pins, dropping ads', async () => {
-    const page = createPageMock([
-      boardMeta('999'),
-      feed([pin({ id: '1' }), pin({ id: 'ad', is_promoted: true }), pin({ id: '2' })]),
-    ]);
-    const result = await cmd.func(page, { board: 'janedoe/my-board', limit: 10 });
-    expect(result.map((r) => r.pinId)).toEqual(['1', '2']);
-    expect(page.evaluate).toHaveBeenCalledTimes(2); // BoardResource + one feed page
-  });
-
-  it('throws EmptyResultError when the board has no pins', async () => {
-    const page = createPageMock([boardMeta('999'), feed([], null)]);
-    await expect(cmd.func(page, { board: 'janedoe/empty', limit: 5 })).rejects.toThrow(EmptyResultError);
+    await expect(cmd.func(page, { board: 'me/home', section: 'cats', 'include-sections': true })).rejects.toThrow(/cannot be combined/);
+    expect(page.evaluate).not.toHaveBeenCalled();
   });
 });

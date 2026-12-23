@@ -1,0 +1,170 @@
+name: App Validation
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/app-validation.yml"
+      - "app/**"
+  push:
+    branches:
+      - main
+    paths:
+      - ".github/workflows/app-validation.yml"
+      - "app/**"
+      - "package.json"
+      - "package-lock.json"
+      - "scripts/clean-dist.cjs"
+      - "scripts/prepare.cjs"
+      - "src/browser/daemon-version.ts"
+      - "src/build-manifest.ts"
+      - "src/commands/list.ts"
+      - "src/doctor.ts"
+      - "src/main.ts"
+      - "src/manifest-types.ts"
+      - "src/registry.ts"
+      - "src/update-check.ts"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: app-validation-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  macos:
+    name: macOS desktop build and tests
+    runs-on: macos-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Setup Node
+        uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            app/package-lock.json
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "app/src-tauri -> target"
+
+      - name: Install & build monorepo OpenCLI runtime
+        env:
+          OPENCLI_SKIP_PREPARE: '1'
+        run: |
+          npm ci --prefer-offline --no-audit --no-fund
+          npm run build
+
+      - name: Install desktop app dependencies
+        working-directory: app
+        run: npm ci --prefer-offline --no-audit --no-fund
+
+      - name: Audit desktop app dependencies
+        if: github.event_name != 'pull_request'
+        working-directory: app
+        run: npm audit --audit-level=high
+
+      - name: Prepare bundled runtime resources
+        working-directory: app
+        run: npm run prepare:runtime-resources
+
+      - name: Frontend typecheck & web build
+        working-directory: app
+        run: |
+          npm run typecheck
+          npm run build:web
+
+      # Use --release so Cargo shares one dependency graph and rust-cache entry
+      # with `tauri build` instead of compiling every crate twice (debug + release).
+      - name: Rust tests
+        working-directory: app
+        run: cargo test --manifest-path src-tauri/Cargo.toml --release --lib
+
+      # Full .app / .pkg packaging runs on main push and manual dispatch; PRs get
+      # fast runtime + web + Rust test verification above.
+      - name: Build macOS app & pkg installer
+        if: github.event_name != 'pull_request'
+        working-directory: app
+        run: |
+          npx tauri build --features custom-protocol
+          npm run build:pkg
+
+      - name: Validate macOS app & pkg artifacts
+        if: github.event_name != 'pull_request'
+        working-directory: app
+        run: REQUIRE_PKG=1 ./scripts/validate-macos-artifact.sh
+
+  windows:
+    name: Windows desktop build, NSIS install, and smoke
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Setup Node
+        uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            app/package-lock.json
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "app/src-tauri -> target"
+
+      - name: Install & build monorepo OpenCLI runtime
+        env:
+          OPENCLI_SKIP_PREPARE: '1'
+        run: |
+          npm ci --prefer-offline --no-audit --no-fund
+          npm run build
+
+      - name: Install desktop app dependencies
+        working-directory: app
+        run: npm ci --prefer-offline --no-audit --no-fund
+
+      - name: Audit desktop app dependencies
+        if: github.event_name != 'pull_request'
+        working-directory: app
+        run: npm audit --audit-level=high
+
+      - name: Validate bundled runtime, typecheck, and Rust tests (PR fast gate)
+        if: github.event_name == 'pull_request'
+        working-directory: app
+        run: npm run validate:windows -- -SkipNpmCi -SkipInstallerBuild
+
+      - name: Build and validate native Windows artifacts
+        if: github.event_name != 'pull_request'
+        working-directory: app
+        run: npm run validate:windows -- -SkipNpmCi
+
+      - name: Install NSIS and smoke installed app
+        if: github.event_name != 'pull_request'
+        working-directory: app
+        shell: powershell
+        run: ./scripts/smoke-windows-installer.ps1 -DisposableHost -ValidateCliInstallBranches
+
+      - name: Upload Windows installer
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@v7
+        with:
+          name: opencliapp-windows-installer
+          path: app/src-tauri/target/release/bundle/nsis/*.exe
+          if-no-files-found: error

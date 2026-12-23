@@ -1,12 +1,16 @@
 import { describe, expect, it } from 'vitest';
 import { JSDOM } from 'jsdom';
-import { __test__ } from './shared.js';
+import { __test__, parseTwidUserId } from './shared.js';
 import { ArgumentError } from '@jackwener/opencli/errors';
 
 const {
     extractMedia,
+    extractAuthorAvatar,
     extractCard,
     extractQuotedTweet,
+    extractRetweetedTweet,
+    collectTweetUrlMap,
+    expandTweetUrls,
     parseTweetUrl,
     buildTwitterArticleScopeSource,
     buildUserByScreenNameQueryUrl,
@@ -282,6 +286,22 @@ describe('twitter parseTweetUrl', () => {
         });
     });
 
+    it('accepts and normalizes /photo/<n> and /video/<n> suffixes only when allowMediaSuffix is true', () => {
+        expect(parseTweetUrl('https://x.com/alice/status/2040254679301718161/video/1', { allowMediaSuffix: true })).toEqual({
+            id: '2040254679301718161',
+            url: 'https://x.com/alice/status/2040254679301718161',
+        });
+        expect(parseTweetUrl('https://x.com/alice/status/2040254679301718161/photo/2?s=20', { allowMediaSuffix: true })).toEqual({
+            id: '2040254679301718161',
+            url: 'https://x.com/alice/status/2040254679301718161?s=20',
+        });
+        expect(() => parseTweetUrl('https://x.com/alice/status/2040254679301718161/photo/1')).toThrow(ArgumentError);
+        expect(() => parseTweetUrl('https://x.com/alice/status/2040254679301718161/video/1')).toThrow(ArgumentError);
+        expect(() => parseTweetUrl('https://x.com/alice/status/2040254679301718161/analytics', { allowMediaSuffix: true })).toThrow(ArgumentError);
+        expect(() => parseTweetUrl('https://x.com/alice/status/2040254679301718161/photo/abc', { allowMediaSuffix: true })).toThrow(ArgumentError);
+        expect(() => parseTweetUrl('https://x.com/alice/status/2040254679301718161/video/1/extra', { allowMediaSuffix: true })).toThrow(ArgumentError);
+    });
+
     it('rejects non-https, off-domain, host-suffix, embedded, and path-suffix URLs', () => {
         const invalid = [
             'http://x.com/alice/status/2040254679301718161',
@@ -289,6 +309,7 @@ describe('twitter parseTweetUrl', () => {
             'https://x.com.evil.com/alice/status/2040254679301718161',
             'https://evil.com/?next=https://x.com/alice/status/2040254679301718161',
             'https://x.com/alice/status/2040254679301718161/photo/1',
+            'https://x.com/alice/status/2040254679301718161/analytics',
         ];
         for (const url of invalid) {
             expect(() => parseTweetUrl(url)).toThrow(ArgumentError);
@@ -307,7 +328,7 @@ describe('twitter buildTwitterArticleScopeSource', () => {
             'document',
             'window',
             'URL',
-            `${source}\nreturn { findTargetArticle, __twHasLinkToTarget, __twGetStatusIdFromHref };`,
+            `${source}\nreturn { findTargetArticle, __twGetStatusIdFromHref };`,
         );
         return probe(dom.window.document, dom.window, dom.window.URL);
     }
@@ -317,8 +338,8 @@ describe('twitter buildTwitterArticleScopeSource', () => {
 
     it('finds the article whose link exactly matches the requested status id', () => {
         const dom = makeDom(`
-            <article id="a"><a href="https://x.com/alice/status/2040254679301718161">link</a></article>
-            <article id="b"><a href="https://x.com/bob/status/9999999999999999999">link</a></article>
+            <article id="a"><a href="https://x.com/alice/status/2040254679301718161"><time>link</time></a></article>
+            <article id="b"><a href="https://x.com/bob/status/9999999999999999999"><time>link</time></a></article>
         `);
         const helpers = loadHelpers('2040254679301718161', dom);
         const article = helpers.findTargetArticle();
@@ -328,7 +349,7 @@ describe('twitter buildTwitterArticleScopeSource', () => {
     it('rejects substring matches — tweet id 123 must not match /status/1234567', () => {
         // This is the codex-mini0 #1400 catch (substring vulnerability):
         // `/status/123` was accepted as a substring of `/status/1234567`.
-        const dom = makeDom('<article><a href="https://x.com/alice/status/1234567">link</a></article>');
+        const dom = makeDom('<article><a href="https://x.com/alice/status/1234567"><time>link</time></a></article>');
         const helpers = loadHelpers('123', dom);
         expect(helpers.findTargetArticle()).toBeUndefined();
     });
@@ -336,48 +357,36 @@ describe('twitter buildTwitterArticleScopeSource', () => {
     it('rejects path-suffix attack — /status/<id>/photo/1 must not match status <id>', () => {
         // Same regex anchor that parseTweetUrl uses — guards against attached
         // paths like `/photo/1` that would otherwise pass with a loose suffix.
-        const dom = makeDom('<article><a href="https://x.com/alice/status/2040254679301718161/photo/1">link</a></article>');
+        const dom = makeDom('<article><a href="https://x.com/alice/status/2040254679301718161/photo/1"><time>link</time></a></article>');
         const helpers = loadHelpers('2040254679301718161', dom);
         expect(helpers.findTargetArticle()).toBeUndefined();
     });
 
     it('rejects off-domain links even when the path has the requested status id', () => {
-        const dom = makeDom('<article><a href="https://evil.com/alice/status/2040254679301718161">link</a></article>');
+        const dom = makeDom('<article><a href="https://evil.com/alice/status/2040254679301718161"><time>link</time></a></article>');
         const helpers = loadHelpers('2040254679301718161', dom);
         expect(helpers.findTargetArticle()).toBeUndefined();
     });
 
     it('rejects host-suffix and non-https status links', () => {
         const dom = makeDom(`
-            <article id="suffix"><a href="https://x.com.evil.com/alice/status/2040254679301718161">link</a></article>
-            <article id="http"><a href="http://x.com/alice/status/2040254679301718161">link</a></article>
+            <article id="suffix"><a href="https://x.com.evil.com/alice/status/2040254679301718161"><time>link</time></a></article>
+            <article id="http"><a href="http://x.com/alice/status/2040254679301718161"><time>link</time></a></article>
         `);
         const helpers = loadHelpers('2040254679301718161', dom);
         expect(helpers.findTargetArticle()).toBeUndefined();
     });
 
     it('accepts exact Twitter/X status links with query and hash suffixes', () => {
-        const dom = makeDom('<article id="ok"><a href="https://mobile.twitter.com/alice/status/2040254679301718161?s=20#fragment">link</a></article>');
+        const dom = makeDom('<article id="ok"><a href="https://mobile.twitter.com/alice/status/2040254679301718161?s=20#fragment"><time>link</time></a></article>');
         const helpers = loadHelpers('2040254679301718161', dom);
         expect(helpers.findTargetArticle()?.id).toBe('ok');
     });
 
     it('matches /i/status/<id> URL form', () => {
-        const dom = makeDom('<article><a href="https://x.com/i/status/2040318731105313143">link</a></article>');
+        const dom = makeDom('<article><a href="https://x.com/i/status/2040318731105313143"><time>link</time></a></article>');
         const helpers = loadHelpers('2040318731105313143', dom);
         expect(helpers.findTargetArticle()).toBeTruthy();
-    });
-
-    it('__twHasLinkToTarget reports true on any descendant <a> matching tweet id', () => {
-        // Used by quote-card guard in quote.js — the quoted tweet card is not
-        // inside an <article>, but somewhere on the compose page.
-        const dom = makeDom(`
-            <div data-testid="card.wrapper">
-                <a href="https://x.com/alice/status/2040254679301718161">quoted card</a>
-            </div>
-        `);
-        const helpers = loadHelpers('2040254679301718161', dom);
-        expect(helpers.__twHasLinkToTarget(dom.window.document)).toBe(true);
     });
 
     it('__twGetStatusIdFromHref returns null on non-status URLs', () => {
@@ -403,12 +412,13 @@ describe('twitter buildTwitterArticleScopeSource', () => {
 
 describe('twitter extractMedia', () => {
     it('returns false + empty list when legacy has no media', () => {
-        expect(extractMedia({})).toEqual({ has_media: false, media_urls: [], media_posters: [] });
-        expect(extractMedia(undefined)).toEqual({ has_media: false, media_urls: [], media_posters: [] });
+        expect(extractMedia({})).toEqual({ has_media: false, media_urls: [], media_posters: [], media_durations: [] });
+        expect(extractMedia(undefined)).toEqual({ has_media: false, media_urls: [], media_posters: [], media_durations: [] });
         expect(extractMedia({ extended_entities: { media: [] } })).toEqual({
             has_media: false,
             media_urls: [],
             media_posters: [],
+            media_durations: [],
         });
     });
 
@@ -490,6 +500,7 @@ describe('twitter extractMedia', () => {
             has_media: true,
             media_urls: ['https://pbs.twimg.com/media/thumb.jpg'],
             media_posters: ['https://pbs.twimg.com/media/thumb.jpg'],
+            media_durations: [0],
         });
     });
 
@@ -505,7 +516,80 @@ describe('twitter extractMedia', () => {
             has_media: true,
             media_urls: ['https://pbs.twimg.com/media/c.jpg'],
             media_posters: ['https://pbs.twimg.com/media/c.jpg'],
+            media_durations: [0],
         });
+    });
+
+    it('picks the highest-bitrate mp4 variant, not the first one', () => {
+        const result = extractMedia({
+            extended_entities: {
+                media: [
+                    {
+                        type: 'video',
+                        media_url_https: 'https://pbs.twimg.com/media/thumb.jpg',
+                        video_info: {
+                            duration_millis: 30500,
+                            // X returns variants ascending by bitrate; 480x270 comes first.
+                            variants: [
+                                { content_type: 'video/mp4', bitrate: 288000, url: 'https://video.twimg.com/480x270.mp4' },
+                                { content_type: 'video/mp4', bitrate: 832000, url: 'https://video.twimg.com/640x360.mp4' },
+                                { content_type: 'application/x-mpegURL', url: 'https://video.twimg.com/x.m3u8' },
+                                { content_type: 'video/mp4', bitrate: 2176000, url: 'https://video.twimg.com/1280x720.mp4' },
+                            ],
+                        },
+                    },
+                ],
+            },
+        });
+        expect(result.media_urls).toEqual(['https://video.twimg.com/1280x720.mp4']);
+        expect(result.media_durations).toEqual([30500]);
+    });
+
+    it('reports media_durations index-aligned with media_urls (0 for photos)', () => {
+        const result = extractMedia({
+            extended_entities: {
+                media: [
+                    { type: 'photo', media_url_https: 'https://pbs.twimg.com/media/a.jpg' },
+                    {
+                        type: 'video',
+                        media_url_https: 'https://pbs.twimg.com/media/thumb.jpg',
+                        video_info: {
+                            duration_millis: 12345,
+                            variants: [{ content_type: 'video/mp4', bitrate: 832000, url: 'https://video.twimg.com/v.mp4' }],
+                        },
+                    },
+                    {
+                        // Video with no duration_millis: still aligned, reported as 0.
+                        type: 'animated_gif',
+                        media_url_https: 'https://pbs.twimg.com/tweet_video_thumb/g.jpg',
+                        video_info: {
+                            variants: [{ content_type: 'video/mp4', url: 'https://video.twimg.com/g.mp4' }],
+                        },
+                    },
+                ],
+            },
+        });
+        expect(result.media_urls).toHaveLength(3);
+        expect(result.media_durations).toEqual([0, 12345, 0]);
+    });
+});
+
+describe('twitter extractAuthorAvatar', () => {
+    it('upgrades the _normal suffix to _400x400', () => {
+        expect(extractAuthorAvatar({
+            legacy: { profile_image_url_https: 'https://pbs.twimg.com/profile_images/1/abc_normal.jpg' },
+        })).toBe('https://pbs.twimg.com/profile_images/1/abc_400x400.jpg');
+    });
+
+    it('reads the newer avatar.image_url shape', () => {
+        expect(extractAuthorAvatar({
+            avatar: { image_url: 'https://pbs.twimg.com/profile_images/1/abc_normal.png' },
+        })).toBe('https://pbs.twimg.com/profile_images/1/abc_400x400.png');
+    });
+
+    it('returns an empty string when the user object carries no avatar', () => {
+        expect(extractAuthorAvatar({})).toBe('');
+        expect(extractAuthorAvatar(undefined)).toBe('');
     });
 });
 
@@ -787,6 +871,7 @@ describe('twitter extractQuotedTweet', () => {
             has_media: false,
             media_urls: [],
             media_posters: [],
+            media_durations: [],
         });
     });
 
@@ -1031,6 +1116,159 @@ describe('describeTwitterApiError', () => {
             const msg = describeTwitterApiError('SearchTimeline', code);
             expect(msg).toMatch(/^HTTP \d+: /);
             expect(msg).toContain(`HTTP ${code}:`);
+        }
+    });
+});
+
+describe('collectTweetUrlMap / expandTweetUrls', () => {
+    it('maps t.co links from legacy urls, note_tweet entity set and media entities', () => {
+        const map = collectTweetUrlMap({
+            legacy: {
+                entities: {
+                    urls: [{ url: 'https://t.co/a', expanded_url: 'https://example.com/a' }],
+                    media: [{ url: 'https://t.co/m', expanded_url: 'https://x.com/u/status/1/photo/1' }],
+                },
+            },
+            note_tweet: { note_tweet_results: { result: { entity_set: { urls: [{ url: 'https://t.co/n', expanded_url: 'https://example.com/n' }] } } } },
+        });
+        expect([...map.entries()]).toEqual([
+            ['https://t.co/a', 'https://example.com/a'],
+            ['https://t.co/n', 'https://example.com/n'],
+            ['https://t.co/m', 'https://x.com/u/status/1/photo/1'],
+        ]);
+        expect(expandTweetUrls('x https://t.co/a y https://t.co/n z https://t.co/m https://t.co/unknown', map))
+            .toBe('x https://example.com/a y https://example.com/n z https://x.com/u/status/1/photo/1 https://t.co/unknown');
+    });
+
+    it('ignores malformed or non-t.co entities and leaves text untouched when there is nothing to expand', () => {
+        const map = collectTweetUrlMap({
+            legacy: {
+                entities: {
+                    urls: [
+                        { url: 'https://t.co/a' },
+                        null,
+                        { expanded_url: 'https://e.com' },
+                        { url: 'a', expanded_url: 'https://evil.example/' },
+                        { url: 'https://example.com/not-tco', expanded_url: 'https://other.example/' },
+                    ],
+                },
+            },
+        });
+        expect(map.size).toBe(0);
+        expect(expandTweetUrls('keep https://t.co/a', map)).toBe('keep https://t.co/a');
+        expect(expandTweetUrls('', map)).toBe('');
+        expect(expandTweetUrls(undefined, map)).toBeUndefined();
+        expect(collectTweetUrlMap(null).size).toBe(0);
+    });
+
+    it('avoids prefix corruption, double replacement, and dollar-sign replacement bugs', () => {
+        const map = new Map([
+            ['https://t.co/abc', 'https://example.com/?ref=https://t.co/def&price=$&$$1'],
+            ['https://t.co/def', 'https://other.example/d'],
+        ]);
+        // Must not corrupt longer unknown t.co link sharing prefix (`https://t.co/abcdef`)
+        // and must not re-expand `https://t.co/def` inside the replacement of `https://t.co/abc`.
+        expect(expandTweetUrls('one https://t.co/abc two https://t.co/abcdef three https://t.co/def', map))
+            .toBe('one https://example.com/?ref=https://t.co/def&price=$&$$1 two https://t.co/abcdef three https://other.example/d');
+    });
+
+    it('preserves the first photo expanded_url when extended_entities shares one t.co link', () => {
+        const map = collectTweetUrlMap({
+            legacy: {
+                extended_entities: {
+                    media: [
+                        { url: 'https://t.co/pic', expanded_url: 'https://x.com/u/status/1/photo/1' },
+                        { url: 'https://t.co/pic', expanded_url: 'https://x.com/u/status/1/photo/2' },
+                    ],
+                },
+            },
+        });
+        expect(map.get('https://t.co/pic')).toBe('https://x.com/u/status/1/photo/1');
+    });
+});
+
+describe('extractRetweetedTweet', () => {
+    const original = {
+        rest_id: '900',
+        legacy: {
+            full_text: 'original https://t.co/x',
+            favorite_count: 3, retweet_count: 2, reply_count: 1, created_at: 'earlier',
+            entities: { urls: [{ url: 'https://t.co/x', expanded_url: 'https://example.com/x' }] },
+        },
+        views: { count: '77' },
+        core: { user_results: { result: { legacy: { screen_name: 'alice', name: 'Alice' } } } },
+    };
+
+    it('returns null for posts that are not reposts', () => {
+        expect(extractRetweetedTweet({ rest_id: '1', legacy: { full_text: 'mine' } })).toBeNull();
+        expect(extractRetweetedTweet(null)).toBeNull();
+    });
+
+    it('returns null for tombstoned or unavailable originals', () => {
+        expect(extractRetweetedTweet({ legacy: { retweeted_status_result: { result: { __typename: 'TweetTombstone' } } } })).toBeNull();
+        expect(extractRetweetedTweet({ legacy: { retweeted_status_result: { result: { rest_id: '9', legacy: {}, core: {} } } } })).toBeNull();
+        expect(extractRetweetedTweet({
+            legacy: {
+                retweeted_status_result: {
+                    result: {
+                        rest_id: '9',
+                        legacy: {},
+                        core: { user_results: { result: { legacy: { screen_name: 'alice' } } } },
+                    },
+                },
+            },
+        })).toBeNull();
+    });
+
+    it('unwraps TweetWithVisibilityResults, includes media_durations, and keeps t.co links unless expandUrls is set', () => {
+        const repost = { rest_id: '1', legacy: { full_text: 'RT @alice: original…', retweeted_status_result: { result: { __typename: 'TweetWithVisibilityResults', tweet: original } } } };
+        const plain = extractRetweetedTweet(repost);
+        expect(plain).toMatchObject({
+            id: '900',
+            author: 'alice',
+            name: 'Alice',
+            text: 'original https://t.co/x',
+            likes: 3,
+            retweets: 2,
+            replies: 1,
+            views: 77,
+            created_at: 'earlier',
+            url: 'https://x.com/alice/status/900',
+            has_media: false,
+            media_urls: [],
+            media_posters: [],
+            media_durations: [],
+        });
+        expect(plain.quoted_tweet).toBeUndefined();
+        expect(extractRetweetedTweet(repost, { expandUrls: true }).text).toBe('original https://example.com/x');
+    });
+
+    it('carries the original post\'s quoted tweet along and expands its links when expandUrls is true', () => {
+        const withQuote = {
+            ...original,
+            legacy: { ...original.legacy, is_quote_status: true },
+            quoted_status_result: { result: {
+                rest_id: '800',
+                legacy: { full_text: 'quoted https://t.co/q', created_at: 'then', entities: { urls: [{ url: 'https://t.co/q', expanded_url: 'https://example.com/q' }] } },
+                core: { user_results: { result: { legacy: { screen_name: 'bob', name: 'Bob' } } } },
+            } },
+        };
+        const repost = { rest_id: '1', legacy: { full_text: 'RT @alice: …', retweeted_status_result: { result: withQuote } } };
+        expect(extractRetweetedTweet(repost).quoted_tweet).toMatchObject({ id: '800', author: 'bob', text: 'quoted https://t.co/q' });
+        expect(extractRetweetedTweet(repost, { expandUrls: true }).quoted_tweet.text).toBe('quoted https://example.com/q');
+    });
+});
+
+describe('parseTwidUserId', () => {
+    it('reads the rest_id from encoded, decoded and quoted twid values', () => {
+        expect(parseTwidUserId('u%3D1234567890')).toBe('1234567890');
+        expect(parseTwidUserId('u=1234567890')).toBe('1234567890');
+        expect(parseTwidUserId('"u%3D1234567890"')).toBe('1234567890');
+    });
+
+    it('rejects missing or malformed values', () => {
+        for (const value of [undefined, '', 'u%3D', 'u%3Dabc', 'x%3D123', 'u%3D123%26v%3D1', '%E0%A4%A']) {
+            expect(parseTwidUserId(value)).toBe('');
         }
     });
 });

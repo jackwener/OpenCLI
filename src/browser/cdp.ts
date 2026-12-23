@@ -1,24 +1,38 @@
 /**
- * CDP client — implements IPage by connecting directly to a Chrome/Electron CDP WebSocket.
+ * CDP client — implements IPage by connecting directly to a Chrome CDP WebSocket.
  *
- * Fixes applied:
- * - send() now has a 30s timeout guard (P0 #4)
- * - goto() waits for Page.loadEventFired instead of hardcoded 1s sleep (P1 #3)
- * - Implemented scroll, autoScroll, screenshot, networkRequests (P1 #2)
- * - Shared DOM helper methods extracted to reduce duplication with Page (P1 #5)
+ * Full parity with Extension-backed `Page`:
+ * - Shared `CDPBasePage` (`clickWithQuads`, Playwright `Locator` / `FrameLocator`,
+ *   `keyboard` / `mouse`, `waitFor*`, cross-process AX snapshot refs)
+ * - `locatorClick`, `frames()`, `evaluateInFrame(fnOrJs, frameIndex, ...args)`
+ * - Synthetic `{ frameId, sessionId: 'target', targetUrl }` routing-key stripping in `cdp()`
+ * - Pipe-separated multi-pattern `a|b` network capture + `responseHeaders`
+ * - `Page.javascriptDialogOpening` / `Page.javascriptDialogClosed` tracking with
+ *   immediate abort of wedged page evaluations + `handleDialog`
  */
 
 import { WebSocket, type RawData } from 'ws';
 import { request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
-import type { BrowserCookie, BrowserEvaluateFunction, IPage, ScreenshotOptions } from '../types.js';
+import { readFileSync, statSync } from 'node:fs';
+import type {
+  BrowserDialogInfo,
+  BrowserDialogResult,
+  BrowserEvaluateFunction,
+  IPage,
+  ScreenshotOptions,
+} from '../types.js';
 import type { IBrowserFactory } from '../runtime.js';
 import { buildEvaluateExpression } from './utils.js';
 import { generateStealthJs } from './stealth.js';
 import { waitForDomStableJs } from './dom-helpers.js';
 import { isRecord, saveBase64ToFile } from '../utils.js';
-import { getAllElectronApps } from '../electron-apps.js';
+import type { CookieScope } from './cookies.js';
+import { assertBrowserDispatch } from './command-scope.js';
+import { ArgumentError, CliError } from '../errors.js';
 import { CDPBasePage } from './base-page.js';
+import { Locator, type LocatorStep } from './locator.js';
+import type { DaemonLocatorSpec } from './daemon-client.js';
 
 export interface CDPTarget {
   type?: string;
@@ -32,33 +46,117 @@ interface RuntimeEvaluateResult {
     value?: unknown;
   };
   exceptionDetails?: {
+    text?: string;
     exception?: {
       description?: string;
     };
   };
 }
 
+interface CdpFrameNode {
+  frame?: { id?: string; url?: string; unreachableUrl?: string; name?: string };
+  childFrames?: CdpFrameNode[];
+}
+
 const CDP_SEND_TIMEOUT = 30_000;
 
-// Memory guard for in-process capture. The 4k cap we used to apply everywhere
-// silently truncated JSON so `JSON.parse` failed or gave partial objects — the
-// primary agent-facing bug. Now we keep the full body up to a large cap and
-// surface `responseBodyFullSize` + `responseBodyTruncated` so downstream layers
-// can tell the agent what happened instead of lying about the payload.
 export const CDP_RESPONSE_BODY_CAPTURE_LIMIT = 8 * 1024 * 1024;
 export const CDP_REQUEST_BODY_CAPTURE_LIMIT = 1 * 1024 * 1024;
+
+function isPageBlockingCdpMethod(method: string): boolean {
+  return (
+    method === 'Runtime.evaluate'
+    || method === 'Runtime.callFunctionOn'
+    || method === 'DOM.setFileInputFiles'
+    || method === 'Page.captureScreenshot'
+    || method.startsWith('Input.')
+  );
+}
+
+function normalizeCapturePatterns(pattern?: string): string[] {
+  return String(pattern || '')
+    .split('|')
+    .map((part) => part.trim())
+    .filter(Boolean);
+}
+
+function shouldCaptureUrl(url: string | undefined, patterns: string[]): boolean {
+  if (!url) return false;
+  if (patterns.length === 0) return true;
+  return patterns.some((p) => url.includes(p));
+}
+
+function getUrlOrigin(url: string | undefined): string | null {
+  if (!url) return null;
+  try {
+    return new URL(url).origin;
+  } catch {
+    return null;
+  }
+}
+
+export function enumerateCrossOriginFrames(
+  tree: unknown,
+): Array<{ index: number; frameId: string; url: string; name: string }> {
+  const frames: Array<{ index: number; frameId: string; url: string; name: string }> = [];
+  const rootTree = (tree as { frameTree?: CdpFrameNode } | null)?.frameTree;
+  if (!rootTree) return frames;
+
+  function collect(node: CdpFrameNode, accessibleOrigin: string | null): void {
+    for (const child of node.childFrames ?? []) {
+      const frame = child.frame;
+      if (!frame?.id) continue;
+      const frameUrl = frame.url || frame.unreachableUrl || '';
+      const frameOrigin = getUrlOrigin(frameUrl);
+      if (accessibleOrigin && frameOrigin && frameOrigin === accessibleOrigin) {
+        collect(child, frameOrigin);
+        continue;
+      }
+      frames.push({
+        index: frames.length,
+        frameId: frame.id,
+        url: frameUrl,
+        name: frame.name || '',
+      });
+    }
+  }
+
+  const rootUrl = rootTree.frame?.url || rootTree.frame?.unreachableUrl || '';
+  collect(rootTree, getUrlOrigin(rootUrl));
+  return frames;
+}
 
 export class CDPBridge implements IBrowserFactory {
   private _ws: WebSocket | null = null;
   private _idCounter = 0;
-  private _pending = new Map<number, { resolve: (val: unknown) => void; reject: (err: Error) => void; timer: ReturnType<typeof setTimeout> }>();
-  private _eventListeners = new Map<string, Set<(params: unknown) => void>>();
+  private _pending = new Map<number, {
+    resolve: (val: unknown) => void;
+    reject: (err: Error) => void;
+    timer: ReturnType<typeof setTimeout>;
+  }>();
+  private _eventListeners = new Map<string, Set<(params: unknown, sessionId?: string) => void>>();
 
-  async connect(opts?: { timeout?: number; session?: string; cdpEndpoint?: string; contextId?: string; idleTimeout?: number; windowMode?: 'foreground' | 'background'; surface?: 'browser' | 'adapter'; siteSession?: 'ephemeral' | 'persistent' }): Promise<IPage> {
+  async connect(opts?: {
+    timeout?: number;
+    session?: string;
+    cdpEndpoint?: string;
+    contextId?: string;
+    idleTimeout?: number;
+    windowMode?: 'foreground' | 'background';
+    surface?: 'browser' | 'adapter';
+    siteSession?: 'ephemeral' | 'persistent';
+  }): Promise<IPage> {
     if (this._ws) throw new Error('CDPBridge is already connected. Call close() before reconnecting.');
 
     const endpoint = opts?.cdpEndpoint ?? process.env.OPENCLI_CDP_ENDPOINT;
     if (!endpoint) throw new Error('CDP endpoint not provided (pass cdpEndpoint or set OPENCLI_CDP_ENDPOINT)');
+
+    // Validate before connecting: reading a FIFO synchronously could block forever.
+    const initPath = process.env.OPENCLI_CDP_INIT_SCRIPT;
+    if (initPath && !statSync(initPath).isFile()) {
+      throw new Error('OPENCLI_CDP_INIT_SCRIPT must point to a regular JavaScript file');
+    }
+    const initSource = initPath ? readFileSync(initPath, 'utf8') : undefined;
 
     let wsUrl = endpoint;
     if (endpoint.startsWith('http')) {
@@ -85,6 +183,7 @@ export class CDPBridge implements IBrowserFactory {
         try {
           await this.send('Page.enable');
           await this.send('Page.addScriptToEvaluateOnNewDocument', { source: generateStealthJs() });
+          if (initSource !== undefined) await this.send('Page.addScriptToEvaluateOnNewDocument', { source: initSource });
         } catch (err) {
           ws.close();
           reject(err instanceof Error ? err : new Error(String(err)));
@@ -114,7 +213,8 @@ export class CDPBridge implements IBrowserFactory {
           if (msg.method) {
             const listeners = this._eventListeners.get(msg.method);
             if (listeners) {
-              for (const fn of listeners) fn(msg.params);
+              const sessionId = typeof msg.sessionId === 'string' ? msg.sessionId : undefined;
+              for (const fn of listeners) fn(msg.params, sessionId);
             }
           }
         } catch (err) {
@@ -134,13 +234,19 @@ export class CDPBridge implements IBrowserFactory {
     }
     for (const p of this._pending.values()) {
       clearTimeout(p.timer);
-      p.reject(new Error('CDP connection closed'));
+      p.reject(new CliError('command_result_unknown', 'CDP connection closed during a request.', 'Inspect the page before retrying.'));
     }
     this._pending.clear();
     this._eventListeners.clear();
   }
 
-  async send(method: string, params: Record<string, unknown> = {}, timeoutMs: number = CDP_SEND_TIMEOUT): Promise<unknown> {
+  async send(
+    method: string,
+    params: Record<string, unknown> = {},
+    timeoutMs: number = CDP_SEND_TIMEOUT,
+    sessionId?: string,
+  ): Promise<unknown> {
+    assertBrowserDispatch();
     if (!this._ws || this._ws.readyState !== WebSocket.OPEN) {
       throw new Error('CDP connection is not open');
     }
@@ -148,14 +254,14 @@ export class CDPBridge implements IBrowserFactory {
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this._pending.delete(id);
-        reject(new Error(`CDP command '${method}' timed out after ${timeoutMs / 1000}s`));
+        reject(new CliError('cdp_timeout', `CDP command '${method}' timed out after ${timeoutMs / 1000}s`, 'Inspect the page before retrying.'));
       }, timeoutMs);
       this._pending.set(id, { resolve, reject, timer });
-      this._ws!.send(JSON.stringify({ id, method, params }));
+      this._ws!.send(JSON.stringify(sessionId ? { id, method, params, sessionId } : { id, method, params }));
     });
   }
 
-  on(event: string, handler: (params: unknown) => void): void {
+  on(event: string, handler: (params: unknown, sessionId?: string) => void): void {
     let set = this._eventListeners.get(event);
     if (!set) {
       set = new Set();
@@ -164,7 +270,7 @@ export class CDPBridge implements IBrowserFactory {
     set.add(handler);
   }
 
-  off(event: string, handler: (params: unknown) => void): void {
+  off(event: string, handler: (params: unknown, sessionId?: string) => void): void {
     this._eventListeners.get(event)?.delete(handler);
   }
 
@@ -184,32 +290,173 @@ export class CDPBridge implements IBrowserFactory {
   }
 }
 
-class CDPPage extends CDPBasePage {
+export class CDPPage extends CDPBasePage {
   private _pageEnabled = false;
+
+  // Dialog tracking (mirrors extension/src/cdp.ts; never stores defaultPrompt #2725)
+  private _openDialog: (BrowserDialogInfo & { sessionId?: string }) | null = null;
+  private _dialogAbort = new AbortController();
+
+  // Frame execution contexts & flattened OOPIF sessions
+  private _frameContexts = new Map<string, number>();
+  private _frameSessions = new Map<string, string>(); // frameId -> flattened CDP sessionId
+  private _runtimeTrackingRegistered = false;
 
   // Network capture state (mirrors extension/src/cdp.ts NetworkCaptureEntry shape)
   private _networkCapturing = false;
-  private _networkCapturePattern = '';
+  private _networkCapturePatterns: string[] = [];
   private _networkEntries: Array<{
-    url: string; method: string; responseStatus?: number;
+    requestId: string;
+    url: string;
+    method: string;
+    responseStatus?: number;
     requestHeaders?: Record<string, string>;
     requestBodyKind?: string;
     requestBodyPreview?: string;
     requestBodyFullSize?: number;
     requestBodyTruncated?: boolean;
     responseContentType?: string;
+    responseHeaders?: Record<string, string>;
     responsePreview?: string;
     responseBodyFullSize?: number;
     responseBodyTruncated?: boolean;
+    requestBodyPending?: boolean;
+    responseFinished?: boolean;
+    captureComplete?: boolean;
     timestamp: number;
   }> = [];
   private _pendingRequests = new Map<string, number>(); // requestId → index in _networkEntries
-  private _pendingBodyFetches: Set<Promise<void>> = new Set(); // track in-flight getResponseBody calls
+  private _pendingBodyFetches: Set<Promise<void>> = new Set();
   private _consoleMessages: Array<{ type: string; text: string; timestamp: number }> = [];
   private _consoleCapturing = false;
 
   constructor(private bridge: CDPBridge) {
     super();
+    this._registerDialogAndTargetListeners();
+  }
+
+  private _registerDialogAndTargetListeners(): void {
+    this.bridge.on('Page.javascriptDialogOpening', (params: unknown, sessionId?: string) => {
+      const p = isRecord(params) ? params : {};
+      // Never store or expose defaultPrompt (#2725).
+      this._openDialog = {
+        type: typeof p.type === 'string' && p.type ? p.type : 'alert',
+        message: typeof p.message === 'string' ? p.message : '',
+        url: typeof p.url === 'string' ? p.url : (this._lastUrl ?? ''),
+        openedAt: Date.now(),
+        ...(sessionId ? { sessionId } : {}),
+      };
+      this._dialogAbort.abort();
+    });
+
+    this.bridge.on('Page.javascriptDialogClosed', () => {
+      this._clearDialogState();
+    });
+
+    this.bridge.on('Target.attachedToTarget', (params: unknown) => {
+      const p = isRecord(params) ? params : {};
+      const sessionId = typeof p.sessionId === 'string' ? p.sessionId : undefined;
+      const targetInfo = isRecord(p.targetInfo) ? p.targetInfo : undefined;
+      const targetId = typeof targetInfo?.targetId === 'string' ? targetInfo.targetId : undefined;
+      if (sessionId && targetId && targetInfo?.type === 'iframe') {
+        this._frameSessions.set(targetId, sessionId);
+      }
+    });
+
+    this.bridge.on('Target.detachedFromTarget', (params: unknown) => {
+      const p = isRecord(params) ? params : {};
+      const sessionId = typeof p.sessionId === 'string' ? p.sessionId : undefined;
+      const targetId = typeof p.targetId === 'string' ? p.targetId : undefined;
+      if (targetId) this._frameSessions.delete(targetId);
+      if (sessionId) {
+        for (const [fid, sid] of this._frameSessions.entries()) {
+          if (sid === sessionId) this._frameSessions.delete(fid);
+        }
+        if (this._openDialog?.sessionId === sessionId) {
+          this._clearDialogState();
+        }
+      }
+    });
+
+    this.bridge.on('Runtime.executionContextCreated', (params: unknown) => {
+      const p = isRecord(params) ? params : {};
+      const ctx = isRecord(p.context) ? p.context : undefined;
+      const aux = isRecord(ctx?.auxData) ? ctx.auxData : undefined;
+      if (typeof ctx?.id === 'number' && typeof aux?.frameId === 'string' && aux.isDefault === true) {
+        this._frameContexts.set(aux.frameId, ctx.id);
+      }
+    });
+
+    this.bridge.on('Runtime.executionContextDestroyed', (params: unknown) => {
+      const p = isRecord(params) ? params : {};
+      const ctxId = typeof p.executionContextId === 'number' ? p.executionContextId : undefined;
+      if (ctxId !== undefined) {
+        for (const [fid, id] of this._frameContexts.entries()) {
+          if (id === ctxId) {
+            this._frameContexts.delete(fid);
+            break;
+          }
+        }
+      }
+    });
+
+    this.bridge.on('Runtime.executionContextsCleared', () => {
+      this._frameContexts.clear();
+    });
+  }
+
+  private _clearDialogState(): void {
+    this._openDialog = null;
+    if (this._dialogAbort.signal.aborted) {
+      this._dialogAbort = new AbortController();
+    }
+  }
+
+  private async _sendPageAware(
+    method: string,
+    params: Record<string, unknown> = {},
+    sessionId?: string,
+  ): Promise<unknown> {
+    const needsPage = isPageBlockingCdpMethod(method);
+    const signal = needsPage ? this._dialogAbort.signal : undefined;
+
+    if (signal?.aborted) {
+      throw new CliError(
+        'javascript_dialog_open',
+        'JavaScript dialog is open on the page.',
+        'Handle the dialog via `opencli browser dialog accept` / `dismiss` or `page.handleDialog(...)`.',
+      );
+    }
+
+    const dispatch = () => sessionId !== undefined
+      ? this.bridge.send(method, params, CDP_SEND_TIMEOUT, sessionId)
+      : this.bridge.send(method, params);
+
+    if (!signal) {
+      const out = await dispatch();
+      if (method === 'Page.handleJavaScriptDialog') {
+        this._clearDialogState();
+      }
+      return out;
+    }
+
+    let onAbort: (() => void) | undefined;
+    try {
+      return await new Promise<unknown>((resolve, reject) => {
+        onAbort = () => {
+          reject(new CliError(
+            'command_result_unknown',
+            'A native JavaScript dialog interrupted the command. Its outcome is unknown.',
+            'Inspect or resolve the dialog via `page.handleDialog(...)` before retrying.',
+          ));
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+        const pending = dispatch();
+        pending.then(resolve, reject);
+      });
+    } finally {
+      if (onAbort) signal.removeEventListener('abort', onAbort);
+    }
   }
 
   async goto(url: string, options?: { waitUntil?: 'load' | 'none'; settleMs?: number; allowBoundNavigation?: boolean }): Promise<void> {
@@ -231,30 +478,32 @@ class CDPPage extends CDPBasePage {
   async evaluate<Args extends unknown[], T>(fn: BrowserEvaluateFunction<Args, T>, ...args: Args): Promise<Awaited<T>>;
   async evaluate(input: string | BrowserEvaluateFunction<unknown[], unknown>, ...args: unknown[]): Promise<unknown> {
     const expression = buildEvaluateExpression(input, args);
-    const result = await this.bridge.send('Runtime.evaluate', {
+    const result = await this._sendPageAware('Runtime.evaluate', {
       expression,
       returnByValue: true,
       awaitPromise: true,
     }) as RuntimeEvaluateResult;
     if (result.exceptionDetails) {
-      throw new Error('Evaluate error: ' + (result.exceptionDetails.exception?.description || 'Unknown exception'));
+      throw new Error('Evaluate error: ' + (result.exceptionDetails.exception?.description || result.exceptionDetails.text || 'Unknown exception'));
     }
     return result.result?.value;
   }
 
-  async getCookies(opts: { domain?: string; url?: string } = {}): Promise<BrowserCookie[]> {
-    const result = await this.bridge.send('Network.getCookies', opts.url ? { urls: [opts.url] } : {});
-    const cookies = isRecord(result) && Array.isArray(result.cookies) ? result.cookies : [];
-    const domain = opts.domain;
-    return domain
-      ? cookies.filter((cookie): cookie is BrowserCookie => isCookie(cookie) && matchesCookieDomain(cookie.domain, domain))
-      : cookies;
+  /** Direct CDP evaluation has no replay/retry path. */
+  async evaluateOnce<T = unknown>(js: string): Promise<T> {
+    return this.evaluate<T>(js);
+  }
+
+  protected async readCookies(opts: CookieScope): Promise<unknown> {
+    const result = opts.url
+      ? await this.bridge.send('Network.getCookies', { urls: [opts.url] })
+      : await this.bridge.send('Storage.getCookies', {});
+    return isRecord(result) ? result.cookies : undefined;
   }
 
   async screenshot(options: ScreenshotOptions = {}): Promise<string> {
     const fullPage = options.fullPage === true;
     const overrideWidth = options.width && options.width > 0 ? Math.ceil(options.width) : undefined;
-    // height is ignored under fullPage so the captureBeyondViewport path stays unchanged for users who pass --height alongside --full-page.
     const overrideHeight = !fullPage && options.height && options.height > 0 ? Math.ceil(options.height) : undefined;
     const needsOverride = overrideWidth !== undefined || overrideHeight !== undefined;
 
@@ -289,7 +538,7 @@ class CDPPage extends CDPBasePage {
     }
 
     try {
-      const result = await this.bridge.send('Page.captureScreenshot', {
+      const result = await this._sendPageAware('Page.captureScreenshot', {
         format: options.format ?? 'png',
         quality: options.format === 'jpeg' ? (options.quality ?? 80) : undefined,
         captureBeyondViewport: !needsOverride && fullPage,
@@ -307,17 +556,14 @@ class CDPPage extends CDPBasePage {
   }
 
   async startNetworkCapture(pattern: string = ''): Promise<boolean> {
-    // Always update the filter pattern
-    this._networkCapturePattern = pattern;
+    this._networkCapturePatterns = normalizeCapturePatterns(pattern);
 
-    // Reset state only on first start; avoid wiping entries if already capturing
     if (!this._networkCapturing) {
       this._networkEntries = [];
       this._pendingRequests.clear();
       this._pendingBodyFetches.clear();
       await this.bridge.send('Network.enable');
 
-      // Step 1: Record request method/url on requestWillBeSent
       this.bridge.on('Network.requestWillBeSent', (params: unknown) => {
         const p = params as {
           requestId: string;
@@ -330,10 +576,12 @@ class CDPPage extends CDPBasePage {
           };
           timestamp: number;
         };
-        if (!this._networkCapturePattern || p.request.url.includes(this._networkCapturePattern)) {
+        if (this._pendingRequests.has(p.requestId)) return;
+        if (shouldCaptureUrl(p.request.url, this._networkCapturePatterns)) {
           const rawBody = typeof p.request.postData === 'string' ? p.request.postData : '';
           const bodyTruncated = rawBody.length > CDP_REQUEST_BODY_CAPTURE_LIMIT;
-          const idx = this._networkEntries.push({
+          const entry: (typeof this._networkEntries)[number] = {
+            requestId: p.requestId,
             url: p.request.url,
             method: p.request.method,
             requestHeaders: Object.fromEntries(
@@ -344,22 +592,29 @@ class CDPPage extends CDPBasePage {
             requestBodyFullSize: rawBody.length,
             requestBodyTruncated: bodyTruncated,
             timestamp: Date.now(),
-          }) - 1;
+          };
+          const idx = this._networkEntries.push(entry) - 1;
           this._pendingRequests.set(p.requestId, idx);
 
           if (p.request.hasPostData && p.request.postData === undefined) {
+            entry.requestBodyPending = true;
+            const settleComplete = () => {
+              entry.captureComplete = entry.responseFinished === true && entry.requestBodyPending !== true;
+            };
             const requestBodyFetch = this.bridge.send('Network.getRequestPostData', { requestId: p.requestId }).then((result: unknown) => {
               const postData = (result as { postData?: string } | undefined)?.postData;
               if (typeof postData !== 'string') return;
               const truncated = postData.length > CDP_REQUEST_BODY_CAPTURE_LIMIT;
-              this._networkEntries[idx].requestBodyPreview = truncated
+              entry.requestBodyPreview = truncated
                 ? postData.slice(0, CDP_REQUEST_BODY_CAPTURE_LIMIT)
                 : postData;
-              this._networkEntries[idx].requestBodyFullSize = postData.length;
-              this._networkEntries[idx].requestBodyTruncated = truncated;
+              entry.requestBodyFullSize = postData.length;
+              entry.requestBodyTruncated = truncated;
             }).catch(() => {
               // Some request types do not expose post data.
             }).finally(() => {
+              entry.requestBodyPending = false;
+              settleComplete();
               this._pendingBodyFetches.delete(requestBodyFetch);
             });
             this._pendingBodyFetches.add(requestBodyFetch);
@@ -367,41 +622,58 @@ class CDPPage extends CDPBasePage {
         }
       });
 
-      // Step 2: Fill in response metadata on responseReceived
       this.bridge.on('Network.responseReceived', (params: unknown) => {
-        const p = params as { requestId: string; response: { status: number; mimeType?: string } };
+        const p = params as {
+          requestId: string;
+          response: { status: number; mimeType?: string; headers?: Record<string, unknown> };
+        };
         const idx = this._pendingRequests.get(p.requestId);
         if (idx !== undefined) {
           this._networkEntries[idx].responseStatus = p.response.status;
           this._networkEntries[idx].responseContentType = p.response.mimeType || '';
+          this._networkEntries[idx].responseHeaders = Object.fromEntries(
+            Object.entries(p.response.headers ?? {}).map(([name, value]) => [name, String(value)]),
+          );
         }
       });
 
-      // Step 3: Fetch body on loadingFinished (body is only reliably available after this)
       this.bridge.on('Network.loadingFinished', (params: unknown) => {
         const p = params as { requestId: string };
         const idx = this._pendingRequests.get(p.requestId);
         if (idx !== undefined) {
+          const entry = this._networkEntries[idx];
           const bodyFetch = this.bridge.send('Network.getResponseBody', { requestId: p.requestId }).then((result: unknown) => {
             const r = result as { body?: string; base64Encoded?: boolean } | undefined;
             if (typeof r?.body === 'string') {
               const fullSize = r.body.length;
               const truncated = fullSize > CDP_RESPONSE_BODY_CAPTURE_LIMIT;
               const body = truncated ? r.body.slice(0, CDP_RESPONSE_BODY_CAPTURE_LIMIT) : r.body;
-              this._networkEntries[idx].responsePreview = r.base64Encoded ? `base64:${body}` : body;
-              this._networkEntries[idx].responseBodyFullSize = fullSize;
-              this._networkEntries[idx].responseBodyTruncated = truncated;
+              entry.responsePreview = r.base64Encoded ? `base64:${body}` : body;
+              entry.responseBodyFullSize = fullSize;
+              entry.responseBodyTruncated = truncated;
             }
           }).catch((err) => {
-            // Body unavailable for some requests (e.g. uploads) — non-fatal
             if (process.env.OPENCLI_VERBOSE) {
               // eslint-disable-next-line no-console
               console.error(`[cdp] getResponseBody failed for ${p.requestId}:`, err instanceof Error ? err.message : err);
             }
           }).finally(() => {
+            entry.responseFinished = true;
+            entry.captureComplete = entry.requestBodyPending !== true;
             this._pendingBodyFetches.delete(bodyFetch);
           });
           this._pendingBodyFetches.add(bodyFetch);
+          this._pendingRequests.delete(p.requestId);
+        }
+      });
+
+      this.bridge.on('Network.loadingFailed', (params: unknown) => {
+        const p = params as { requestId: string };
+        const idx = this._pendingRequests.get(p.requestId);
+        if (idx !== undefined) {
+          const entry = this._networkEntries[idx];
+          entry.responseFinished = true;
+          entry.captureComplete = entry.requestBodyPending !== true;
           this._pendingRequests.delete(p.requestId);
         }
       });
@@ -411,26 +683,40 @@ class CDPPage extends CDPBasePage {
     return true;
   }
 
-  async readNetworkCapture(): Promise<unknown[]> {
-    // Await all in-flight body fetches so entries have responsePreview populated
-    if (this._pendingBodyFetches.size > 0) {
+  async readNetworkCapture(options: { retainIncomplete?: boolean } = {}): Promise<unknown[]> {
+    if (!options.retainIncomplete && this._pendingBodyFetches.size > 0) {
       await Promise.all([...this._pendingBodyFetches]);
     }
-    const entries = [...this._networkEntries];
-    this._networkEntries = [];
+    const entries = this._networkEntries.map(entry => ({ ...entry }));
+    if (!options.retainIncomplete) {
+      this._networkEntries = [];
+      this._pendingRequests.clear();
+      return entries;
+    }
+    const retained: typeof this._networkEntries = [];
+    const reindexed = new Map<number, number>();
+    this._networkEntries.forEach((entry, index) => {
+      if (!entry.captureComplete) {
+        reindexed.set(index, retained.length);
+        retained.push(entry);
+      }
+    });
+    this._networkEntries = retained;
+    this._pendingRequests = new Map([...this._pendingRequests].flatMap(([id, index]) =>
+      reindexed.has(index) ? [[id, reindexed.get(index)!]] : []));
     return entries;
   }
 
-  async consoleMessages(level: string = 'all'): Promise<Array<{ type: string; text: string; timestamp: number }>> {
+  override async consoleMessages(level: string = 'all'): Promise<Array<{ type: string; text: string; timestamp: number }>> {
     if (!this._consoleCapturing) {
       await this.bridge.send('Runtime.enable');
+      this._runtimeTrackingRegistered = true;
       this.bridge.on('Runtime.consoleAPICalled', (params: unknown) => {
         const p = params as { type: string; args: Array<{ value?: unknown; description?: string }>; timestamp: number };
         const text = (p.args || []).map(a => a.value !== undefined ? String(a.value) : (a.description || '')).join(' ');
         this._consoleMessages.push({ type: p.type, text, timestamp: Date.now() });
         if (this._consoleMessages.length > 500) this._consoleMessages.shift();
       });
-      // Capture uncaught exceptions as error-level messages
       this.bridge.on('Runtime.exceptionThrown', (params: unknown) => {
         const p = params as { timestamp: number; exceptionDetails?: { exception?: { description?: string }; text?: string } };
         const desc = p.exceptionDetails?.exception?.description || p.exceptionDetails?.text || 'Unknown exception';
@@ -439,10 +725,196 @@ class CDPPage extends CDPBasePage {
       });
       this._consoleCapturing = true;
     }
-    if (level === 'all') return [...this._consoleMessages];
-    // 'error' level includes both console.error() and uncaught exceptions
-    if (level === 'error') return this._consoleMessages.filter(m => m.type === 'error');
-    return this._consoleMessages.filter(m => m.type === level);
+    const norm = level.trim().toLowerCase();
+    if (!norm || norm === 'all') return [...this._consoleMessages];
+    if (norm === 'error') return this._consoleMessages.filter(m => m.type === 'error' || m.type === 'exception' || m.type === 'assert');
+    if (norm === 'warn' || norm === 'warning') return this._consoleMessages.filter(m => m.type === 'warn' || m.type === 'warning');
+    return this._consoleMessages.filter(m => m.type.toLowerCase() === norm);
+  }
+
+  async handleDialog(
+    dialogAction: 'status' | 'accept' | 'dismiss' = 'status',
+    promptText?: string,
+  ): Promise<BrowserDialogResult> {
+    if (dialogAction !== 'status' && dialogAction !== 'accept' && dialogAction !== 'dismiss') {
+      throw new ArgumentError(`Invalid dialog action "${String(dialogAction)}". Expected "status", "accept", or "dismiss".`);
+    }
+    const current = this._openDialog;
+    const snapshot: BrowserDialogInfo | null = current
+      ? { type: current.type, message: current.message, url: current.url, openedAt: current.openedAt }
+      : null;
+
+    if (dialogAction === 'status') {
+      return { open: snapshot !== null, dialog: snapshot };
+    }
+
+    const accept = dialogAction === 'accept';
+    const params: Record<string, unknown> = {
+      accept,
+      ...(accept && promptText !== undefined ? { promptText } : {}),
+    };
+
+    try {
+      if (current?.sessionId) {
+        await this.bridge.send('Page.handleJavaScriptDialog', params, CDP_SEND_TIMEOUT, current.sessionId);
+      } else {
+        await this.bridge.send('Page.handleJavaScriptDialog', params);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/No dialog is showing/i.test(msg)) {
+        this._clearDialogState();
+        throw new CliError(
+          'no_dialog_open',
+          'No JavaScript dialog is open on the page.',
+          'Check dialog status with `opencli browser dialog status` before accepting or dismissing.',
+        );
+      }
+      throw err;
+    }
+
+    this._clearDialogState();
+    return {
+      open: false,
+      handled: dialogAction,
+      dialog: snapshot,
+    };
+  }
+
+  async frames(): Promise<Array<{ index: number; frameId: string; url: string; name: string }>> {
+    const tree = await this.bridge.send('Page.getFrameTree', {});
+    return enumerateCrossOriginFrames(tree);
+  }
+
+  private async _attachOopifSession(frameId: string, targetUrl?: string): Promise<string | null> {
+    const cached = this._frameSessions.get(frameId);
+    if (cached) return cached;
+
+    const targetRes = await this.bridge.send('Target.getTargets', {}).catch(() => null) as {
+      targetInfos?: Array<{ targetId?: string; id?: string; type?: string; url?: string }>;
+    } | null;
+    const targets = targetRes?.targetInfos ?? [];
+    const matched = targets.find((t) => {
+      const tid = t.targetId || t.id;
+      return t.type === 'iframe' && (tid === frameId || (Boolean(targetUrl) && t.url === targetUrl));
+    });
+    const targetId = matched?.targetId || matched?.id;
+    if (!targetId) return null;
+
+    const attached = await this.bridge.send('Target.attachToTarget', {
+      targetId,
+      flatten: true,
+    }).catch(() => null) as { sessionId?: string } | null;
+
+    if (typeof attached?.sessionId === 'string' && attached.sessionId) {
+      this._frameSessions.set(frameId, attached.sessionId);
+      await this.bridge.send('Page.enable', {}, CDP_SEND_TIMEOUT, attached.sessionId).catch(() => {});
+      return attached.sessionId;
+    }
+    return null;
+  }
+
+  async evaluateInFrame<T = unknown>(js: string, frameIndex: number): Promise<T>;
+  async evaluateInFrame<Args extends unknown[], T>(
+    fn: BrowserEvaluateFunction<Args, T>,
+    frameIndex: number,
+    ...args: Args
+  ): Promise<Awaited<T>>;
+  async evaluateInFrame(
+    input: string | BrowserEvaluateFunction<unknown[], unknown>,
+    frameIndex: number,
+    ...args: unknown[]
+  ): Promise<unknown> {
+    if (typeof frameIndex !== 'number' || !Number.isInteger(frameIndex) || frameIndex < 0) {
+      throw new ArgumentError(`evaluateInFrame requires a non-negative integer frameIndex, got ${String(frameIndex)}.`);
+    }
+    const expression = buildEvaluateExpression(input, args);
+    const frameList = await this.frames();
+    if (frameIndex >= frameList.length) {
+      throw new CliError(
+        'frame_out_of_range',
+        `Frame index ${frameIndex} out of range (${frameList.length} cross-origin frames available)`,
+        'Run `opencli browser frames` to inspect available cross-origin frame indices.',
+      );
+    }
+    const targetFrame = frameList[frameIndex];
+
+    if (!this._runtimeTrackingRegistered) {
+      this._runtimeTrackingRegistered = true;
+      await this.bridge.send('Runtime.enable', {}).catch(() => {});
+    }
+
+    const cachedContextId = this._frameContexts.get(targetFrame.frameId);
+    if (cachedContextId !== undefined) {
+      try {
+        const res = await this._sendPageAware('Runtime.evaluate', {
+          expression,
+          contextId: cachedContextId,
+          returnByValue: true,
+          awaitPromise: true,
+        }) as RuntimeEvaluateResult;
+        if (res.exceptionDetails) {
+          throw new Error('Evaluate error: ' + (res.exceptionDetails.exception?.description || res.exceptionDetails.text || 'Unknown exception'));
+        }
+        return res.result?.value;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (!/Cannot find context with specified id/i.test(msg)) throw err;
+        this._frameContexts.delete(targetFrame.frameId);
+      }
+    }
+
+    // Try flattened OOPIF target session
+    const sessionId = await this._attachOopifSession(targetFrame.frameId, targetFrame.url);
+    if (sessionId) {
+      await this.bridge.send('Runtime.enable', {}, CDP_SEND_TIMEOUT, sessionId).catch(() => {});
+      const res = await this._sendPageAware('Runtime.evaluate', {
+        expression,
+        returnByValue: true,
+        awaitPromise: true,
+      }, sessionId) as RuntimeEvaluateResult;
+      if (res.exceptionDetails) {
+        throw new Error('Evaluate error: ' + (res.exceptionDetails.exception?.description || res.exceptionDetails.text || 'Unknown exception'));
+      }
+      return res.result?.value;
+    }
+
+    // Fallback for same-process cross-origin / sandboxed frames without separate targetInfos
+    const world = await this.bridge.send('Page.createIsolatedWorld', {
+      frameId: targetFrame.frameId,
+      worldName: 'opencli',
+      grantUniveralAccess: true,
+    }) as { executionContextId?: number } | null;
+
+    if (typeof world?.executionContextId !== 'number') {
+      throw new CliError(
+        'COMMAND_EXEC',
+        `Unable to resolve execution context for cross-origin frame ${frameIndex} (${targetFrame.url || targetFrame.frameId}).`,
+      );
+    }
+    const res = await this._sendPageAware('Runtime.evaluate', {
+      expression,
+      contextId: world.executionContextId,
+      returnByValue: true,
+      awaitPromise: true,
+    }) as RuntimeEvaluateResult;
+    if (res.exceptionDetails) {
+      throw new Error('Evaluate error: ' + (res.exceptionDetails.exception?.description || res.exceptionDetails.text || 'Unknown exception'));
+    }
+    return res.result?.value;
+  }
+
+  async locatorClick(locator: Omit<DaemonLocatorSpec, 'chain'> & { chain?: ReadonlyArray<object>; timeoutMs?: number }): Promise<{
+    matches_n: number;
+    match_level: 'exact' | 'stable' | 'reidentified';
+    click_method?: 'cdp' | 'js' | 'ax';
+  }> {
+    const { timeoutMs, chain, ...rest } = locator;
+    const steps: LocatorStep[] = Array.isArray(chain) && chain.length > 0
+      ? (chain as LocatorStep[])
+      : [rest as LocatorStep];
+    const loc = new Locator(this, steps);
+    return await loc.clickWithReceipt(timeoutMs !== undefined ? { timeout: timeoutMs } : undefined);
   }
 
   async tabs(): Promise<unknown[]> {
@@ -454,7 +926,14 @@ class CDPPage extends CDPBasePage {
   }
 
   async cdp(method: string, params: Record<string, unknown> = {}): Promise<unknown> {
-    return this.bridge.send(method, params);
+    // Strip synthetic `{ frameId, sessionId: 'target', targetUrl }` routing keys
+    // injected by `collectAxFrameRefs` / `axBoxCenter` so raw CDP never fails `-32602 Invalid parameters`.
+    if (params.sessionId === 'target' || 'targetUrl' in params) {
+      const { frameId, sessionId: _syntheticSession, targetUrl: _syntheticUrl, ...cleanParams } = params;
+      const attachedSessionId = typeof frameId === 'string' ? this._frameSessions.get(frameId) : undefined;
+      return this._sendPageAware(method, cleanParams, attachedSessionId);
+    }
+    return this._sendPageAware(method, params);
   }
 
   async insertText(text: string): Promise<void> {
@@ -462,52 +941,12 @@ class CDPPage extends CDPBasePage {
   }
 }
 
-function isCookie(value: unknown): value is BrowserCookie {
-  return isRecord(value)
-    && typeof value.name === 'string'
-    && typeof value.value === 'string'
-    && typeof value.domain === 'string';
-}
-
-function matchesCookieDomain(cookieDomain: string, targetDomain: string): boolean {
-  const normalizedCookieDomain = cookieDomain.replace(/^\./, '').toLowerCase();
-  const normalizedTargetDomain = targetDomain.replace(/^\./, '').toLowerCase();
-  return normalizedTargetDomain === normalizedCookieDomain
-    || normalizedTargetDomain.endsWith(`.${normalizedCookieDomain}`);
-}
-
 function selectCDPTarget(targets: CDPTarget[]): CDPTarget | undefined {
   const preferredPattern = compilePreferredPattern(process.env.OPENCLI_CDP_TARGET);
-
-  const candidates = targets
+  return targets
     .map((target, index) => ({ target, index, score: scoreCDPTarget(target, preferredPattern) }))
-    .filter(({ score }) => Number.isFinite(score));
-
-  // Electron apps route auxiliary windows onto the main document through a
-  // query: Codex ships its avatar overlay as
-  // `app://-/index.html?initialRoute=%2Favatar-overlay`, which answers `/json`
-  // first and scores exactly like the main window, so document order used to
-  // send every command to a surface with no app UI (#2242). Only break that
-  // tie; a routed window that outscores its plain sibling is still the better
-  // target, and on http(s) a query is ordinary page state.
-  const plainDocuments = new Set<string>();
-  for (const { target } of candidates) {
-    const url = parseLocalDocumentUrl(target.url);
-    if (url && !url.search) plainDocuments.add(toDocumentKey(url));
-  }
-
-  const ranked = candidates
-    .map((entry) => {
-      const url = parseLocalDocumentUrl(entry.target.url);
-      return { ...entry, routed: !!url && !!url.search && plainDocuments.has(toDocumentKey(url)) };
-    })
-    .sort((a, b) => {
-      if (b.score !== a.score) return b.score - a.score;
-      if (a.routed !== b.routed) return a.routed ? 1 : -1;
-      return a.index - b.index;
-    });
-
-  return ranked[0]?.target;
+    .filter(({ score }) => Number.isFinite(score))
+    .sort((a, b) => b.score - a.score || a.index - b.index)[0]?.target;
 }
 
 function scoreCDPTarget(target: CDPTarget, preferredPattern?: RegExp): number {
@@ -520,61 +959,22 @@ function scoreCDPTarget(target: CDPTarget, preferredPattern?: RegExp): number {
 
   if (!haystack.trim() && !type) return Number.NEGATIVE_INFINITY;
   if (haystack.includes('devtools')) return Number.NEGATIVE_INFINITY;
+  if (/^chrome(?:-untrusted)?:\/\/[^/]*\.top-chrome(?:\/|$)/.test(url)) return Number.NEGATIVE_INFINITY;
   if (type === 'background_page' || type === 'service_worker') return Number.NEGATIVE_INFINITY;
 
   let score = 0;
 
   if (preferredPattern && preferredPattern.test(haystack)) score += 1000;
 
-  if (type === 'app') score += 120;
-  else if (type === 'webview') score += 100;
-  else if (type === 'page') score += 80;
+  if (type === 'page') score += 80;
   else if (type === 'iframe') score += 20;
 
-  if (url.startsWith('http://localhost') || url.startsWith('https://localhost')) score += 90;
-  if (url.startsWith('file://')) score += 60;
-  if (url.startsWith('http://127.0.0.1') || url.startsWith('https://127.0.0.1')) score += 50;
   if (url.startsWith('about:blank')) score -= 120;
   if (url === '' || url === 'about:blank') score -= 40;
 
   if (title && title !== 'devtools') score += 25;
 
-  // Boost score for known Electron app names from the registry (builtin + user-defined)
-  const appNames = Object.values(getAllElectronApps()).map(a => (a.displayName ?? a.processName).toLowerCase());
-  for (const name of appNames) {
-    if (title.includes(name)) { score += 120; break; }
-  }
-  for (const name of appNames) {
-    if (url.includes(name)) { score += 100; break; }
-  }
-
   return score;
-}
-
-// Keep this explicit: these are the schemes Electron serves a shared local
-// document over, where a query is a window route (#2242). A "not http(s)"
-// check would also sweep in schemes we know nothing about.
-const LOCAL_DOCUMENT_SCHEMES = new Set(['app:', 'file:']);
-
-/**
- * Parse a URL that names a local app document eligible for routed-window
- * demotion (#2242).
- *
- * Only allowlisted schemes qualify: on http(s), and on any scheme we cannot
- * vouch for, a query is ordinary page state, so returning null there keeps
- * plain document-order selection.
- */
-function parseLocalDocumentUrl(raw: string | undefined): URL | null {
-  try {
-    const url = new URL(raw ?? '');
-    return LOCAL_DOCUMENT_SCHEMES.has(url.protocol) ? url : null;
-  } catch {
-    return null;
-  }
-}
-
-function toDocumentKey(url: URL): string {
-  return `${url.protocol}//${url.host}${url.pathname}`;
 }
 
 function compilePreferredPattern(raw: string | undefined): RegExp | undefined {
@@ -590,6 +990,7 @@ function escapeRegExp(value: string): string {
 export const __test__ = {
   selectCDPTarget,
   scoreCDPTarget,
+  enumerateCrossOriginFrames,
 };
 
 function fetchJsonDirect(url: string): Promise<unknown> {

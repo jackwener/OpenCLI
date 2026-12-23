@@ -1,39 +1,56 @@
 # Extending OpenCLI
 
-OpenCLI has five extension paths. Pick the path based on where you want the source code to live and how you want commands to be shared.
+OpenCLI uses a single, unified extension model built around **local JavaScript adapters (`~/.opencli/clis/`)**, **`opencli browser run-code`** for ad-hoc automation, and **Agent Skills** for AI-assisted workflows.
 
 | Goal | Use | Source location | Command surface |
 |------|-----|-----------------|-----------------|
-| Build a personal website command in your own Git repo | Local plugin | Your project directory, symlinked into `~/.opencli/plugins/` | `opencli <plugin> <command>` |
-| Quickly draft a private adapter on this machine | User adapter | `~/.opencli/clis/<site>/<command>.js` | `opencli <site> <command>` |
+| Run ad-hoc browser flows or prototype UI logic without an adapter | `opencli browser` & `run-code` | Live Chrome session (no file needed) | `opencli browser run-code '...' --session <name>` |
+| Draft a private custom adapter on this machine | User JS adapter | `~/.opencli/clis/<site>/<command>.js` | `opencli <site> <command>` |
+| Keep or share custom adapters in your own Git repo | Symlinked user adapter | Your Git repo linked into `~/.opencli/clis/<site>` | `opencli <site> <command>` |
 | Edit an official adapter locally | Adapter override | `~/.opencli/clis/<site>/` | `opencli <site> <command>` |
-| Publish or install third-party commands | Plugin | Git repo, installed into `~/.opencli/plugins/` | `opencli <plugin> <command>` |
-| Wrap an existing local binary | External CLI | `~/.opencli/external-clis.yaml` | `opencli <tool> ...` |
+| Let a coding agent browse, scaffold, or repair adapters | Agent Skills | `skills/opencli-*` (`npx skills add jackwener/opencli`) | Agent invokes `opencli browser` & `opencli adapter` |
 
-## Personal commands in your own Git repo
+## Limit the built-in catalog
 
-Use a local plugin when you want the code to stay in a normal project directory and be managed by Git.
+Use `OPENCLI_CONFIG_DIR` to select a trusted project directory such as
+`"$PWD/.opencli"`. The default is `~/.opencli`. In that directory, create
+`config.json` to hide specific built-in sites.
 
-```bash
-opencli plugin create my-cnn
-cd my-cnn
-git init
-opencli plugin install file://$(pwd)
-opencli my-cnn hello
+```json
+{ "disabledSites": ["arxiv", "hackernews"] }
 ```
 
-`plugin install file://...` creates a symlink under `~/.opencli/plugins/`. Your source files stay in your project directory, so edits and commits happen there.
+Set `"disableBuiltins": true` to keep only local adapters and core
+commands. `OPENCLI_DISABLE_BUILTINS=1` or `0` overrides that switch.
+`OPENCLI_DISABLED_SITES` adds comma-separated sites. A local command can
+still use a disabled site's name. This controls discovery, not access rights.
 
-This is the recommended path for custom commands you own long-term.
+## Ad-hoc automation with `opencli browser run-code`
 
-## Private adapters in `~/.opencli/clis`
-
-Use a user adapter when you want the fastest local adapter loop and do not need a separate project directory.
+When a task is one-off or you are still exploring a page's selectors and APIs, run Playwright-aligned `Locator` chains directly against your logged-in Chrome session without creating an adapter file first:
 
 ```bash
-opencli browser init cnn/top
+opencli browser open https://example.com --session work
+opencli browser run-code 'async (page, arg) => {
+  await page.getByPlaceholder("Search").fill(arg.q);
+  await page.getByRole("button", { name: "Search", exact: true }).click();
+  await page.waitForSelector("[data-testid=result-row]", { state: "visible", timeout: 8000 });
+  return await page.locator("[data-testid=result-row]").allInnerTexts();
+}' --arg '{"q":"opencli"}' --session work
+opencli browser close --session work
+```
+
+Once a workflow becomes recurring, move the same `page` logic into a reusable JS adapter's `func(page, kwargs)` (or replace DOM steps with a declarative `pipeline` if `opencli browser network --session work` reveals a clean JSON endpoint). See the [TypeScript Adapter Guide](/developer/ts-adapter) for the full `cli()` and `page` contract.
+
+## Custom JS adapters in `~/.opencli/clis`
+
+Use a user adapter when you want a deterministic CLI command discovered automatically alongside built-in sites:
+
+```bash
+opencli adapter init cnn/top
 # edit ~/.opencli/clis/cnn/top.js
-opencli browser verify cnn/top
+opencli adapter check cnn/top
+opencli adapter test cnn/top
 opencli cnn top
 ```
 
@@ -43,92 +60,55 @@ User adapters are loaded from:
 ~/.opencli/clis/<site>/<command>.js
 ```
 
-This path is convenient for quick local automation. For code you want to version, review, or share, prefer a plugin.
+`adapter check` validates definitions without executing the adapter and fails with `validation_failed` if no command matches (check registered site and command names with `opencli list`).
 
-If the command takes required positional args and no fixture exists yet, seed the first verify run explicitly:
+`adapter test` executes the real command, so a write adapter can change account data. For a read-only adapter that accepts a URL and a limit, save a verification fixture on the first run:
 
 ```bash
-opencli browser verify instagram/collection-create --write-fixture --seed-args opencli-verify
-opencli browser verify example/detail --write-fixture --seed-args '["https://example.com/item/1", "--limit", 3]'
+opencli adapter check example/detail
+opencli adapter test example/detail --write-fixture --args '["https://example.com/item/1", "--limit", 3]'
+opencli adapter test example/detail
 ```
 
-`--seed-args` is only used when the fixture has no `args`. Once the fixture is written, `opencli browser verify` reads args from `~/.opencli/sites/<site>/verify/<command>.json`.
+Subsequent runs reuse the saved arguments from `~/.opencli/sites/example/verify/detail.json`. Passing `--args` overrides saved arguments for that run. Use `--update-fixture` only when you want to replace the saved arguments and expectations with the new result.
 
-`browser verify` also enforces row shape before fixture checks: each row should
-stay compact (at most 12 top-level keys), avoid nesting deeper than one level,
-and keep id-shaped fields such as `id` / `user_id` at the top level.
+### Keeping or sharing custom adapters in your own Git repo
+
+To version-control custom commands in a normal Git repository (or install a teammate's adapter repository), keep `<site>/<command>.js` in your repository and symlink the site directory into `~/.opencli/clis/<site>`:
+
+```bash
+mkdir -p ~/.opencli/clis
+ln -s /absolute/path/to/my-adapters/cnn ~/.opencli/clis/cnn
+opencli adapter check cnn
+opencli cnn top
+```
+
+OpenCLI automatically resolves `@jackwener/opencli/registry` and `@jackwener/opencli/errors` against the running host package for both files inside `~/.opencli/clis/` and symlinked external directories (including Windows directory junctions), without writing `node_modules` into your repository.
 
 ## Local overrides for official adapters
 
-Use `adapter eject` when you want to customize an existing official adapter.
+A local command in `~/.opencli/clis/<site>/` takes precedence over the bundled command with the same name. To override one command, keep just that file and any local helpers it imports. The other commands continue using the packaged versions with no manifest edit required.
+
+Use `eject` to copy a whole site for local editing, and `status` to inspect which sites have local overrides or custom directories:
 
 ```bash
 opencli adapter eject twitter
-# edit ~/.opencli/clis/twitter/*.js
-opencli adapter reset twitter
+opencli adapter status
 ```
 
-Files in `~/.opencli/clis/<site>/<command>.js` override packaged adapters with the same `site/command` on this machine. `opencli browser verify <site>/<command>` also runs the local override, so a passing local verify does not prove that the packaged adapter was changed.
+`adapter test` runs the active override. Local copies continue shadowing package updates until removed; back up any edits before resetting. `opencli adapter reset twitter` removes the local site directory (or unlinks a symlinked site directory without deleting the external target) and restores the bundled adapter.
 
-The packaged `cli-manifest.json` only describes bundled adapters. User adapters are discovered at runtime and do not need manifest entries.
+## Agent Skills for browser control and adapter authoring
 
-After copying a local fix into the repository for a PR, remove the local copy or run `opencli adapter reset <site>` after merge. Otherwise the local file keeps shadowing future package updates. `opencli doctor` warns when it detects this shadowing.
-
-## Plugins for sharing commands
-
-Plugins are third-party command packages. They can be installed from GitHub, any git-cloneable URL, or a local directory.
+Install OpenCLI's packaged skills so coding agents (Claude Code, Codex, Cursor, etc.) can drive Chrome sessions ad-hoc, author new JS adapters from live network/DOM evidence, and repair broken commands:
 
 ```bash
-opencli plugin install github:user/opencli-plugin-my-tool
-opencli plugin install https://github.com/user/opencli-plugin-my-tool
-opencli plugin install file:///absolute/path/to/plugin
-opencli plugin list
-opencli plugin update --all
-opencli plugin uninstall my-tool
+npx skills add jackwener/opencli
 ```
 
-Each plugin directory is scanned for `.ts` and `.js` command files. TypeScript plugins are transpiled during install.
+- `opencli-browser` — drive logged-in Chrome tabs with snapshots, semantic locators, `run-code`, and network capture
+- `opencli-adapter-author` — end-to-end recon, API discovery, `adapter init`, and `adapter test` verification
+- `opencli-autofix` — diagnose and repair broken adapters from runtime traces
+- `opencli-usage` — discover registered commands, inspect `--help -f json` schemas, and interpret outputs
 
-See [Plugins](./plugins.md) for manifest fields, TypeScript examples, update behavior, and monorepo publishing.
-
-## Multiple custom sites in one repo
-
-For a Git-hosted plugin collection, declare sub-plugins in `opencli-plugin.json` and install from GitHub:
-
-```json
-{
-  "plugins": {
-    "cnn": { "path": "packages/cnn" },
-    "reuters": { "path": "packages/reuters" }
-  }
-}
-```
-
-```bash
-opencli plugin install github:user/opencli-plugins
-opencli plugin install github:user/opencli-plugins/cnn
-```
-
-For local development, install each sub-plugin directory directly:
-
-```bash
-opencli plugin install file:///absolute/path/opencli-plugins/packages/cnn
-opencli plugin install file:///absolute/path/opencli-plugins/packages/reuters
-```
-
-Local `file://` installs expect the target directory itself to be a valid plugin with command files. For a monorepo root, push it to GitHub and install it with the GitHub monorepo flow.
-
-## External CLI passthrough
-
-Use external CLI registration when the command already exists as a binary on your machine and you want it available through `opencli`.
-
-```bash
-opencli external register my-tool \
-  --binary my-tool \
-  --install "npm i -g my-tool" \
-  --desc "My internal CLI"
-
-opencli my-tool --help
-```
-
-External CLIs pass stdio and exit codes through to the underlying binary.
+See [AI Workflow](/developer/ai-workflow) for how these primitives fit together.

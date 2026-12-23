@@ -4,16 +4,18 @@
  * Simplified for the daemon-based architecture.
  */
 
-import { DEFAULT_DAEMON_PORT } from './constants.js';
-import { sendCommand, setDaemonCommandTimeoutSeconds } from './browser/daemon-client.js';
+import { release } from 'node:os';
+import { DEFAULT_DAEMON_PORT, OFFICIAL_EXTENSION_ID } from './constants.js';
+import { MIN_JOURNAL_EXTENSION_VERSION, sendCommand, setDaemonCommandTimeoutSeconds, supportsCommandJournal } from './browser/daemon-client.js';
 import { getDaemonHealth } from './browser/daemon-transport.js';
 import { getErrorMessage } from './errors.js';
 import { getRuntimeLabel } from './runtime-detect.js';
-import { getCachedLatestExtensionVersion } from './update-check.js';
+import { getCachedLatestExtensionVersion, isAppManagedRuntime } from './update-check.js';
 import type { BrowserProfileStatus } from './browser/daemon-transport.js';
 import { aliasForContextId, loadProfileConfig, profileRouteParams, resolveProfileSelection } from './browser/profile.js';
 import { formatDaemonVersion, isDaemonStale, staleDaemonIssue } from './browser/daemon-version.js';
 import { findShadowedUserAdapters, formatAdapterShadowIssue, type AdapterShadow } from './adapter-shadow.js';
+import { loadUserConfig } from './user-config.js';
 
 const DOCTOR_LIVE_TIMEOUT_SECONDS = 8;
 const DOCTOR_SESSION = '__doctor__';
@@ -59,6 +61,8 @@ export type ConnectivityResult = {
 
 
 export type DoctorReport = {
+  /** True when the diagnostics found no issues, including update and configuration warnings. */
+  ok: boolean;
   cliVersion?: string;
   daemonRunning: boolean;
   daemonFlaky?: boolean;
@@ -66,8 +70,11 @@ export type DoctorReport = {
   daemonVersion?: string;
   extensionConnected: boolean;
   extensionFlaky?: boolean;
+  extensionId?: string;
   extensionVersion?: string;
+  extensionOutdated?: boolean;
   latestExtensionVersion?: string;
+  allowedExtensionIds?: string[];
   connectivity?: ConnectivityResult;
   profiles?: BrowserProfileStatus[];
   adapterShadows?: AdapterShadow[];
@@ -98,6 +105,12 @@ export async function checkConnectivity(opts?: { timeout?: number }): Promise<Co
   }
 }
 
+function isWslEnvironment(): boolean {
+  return process.platform === 'linux' && Boolean(
+    process.env.WSL_DISTRO_NAME?.trim() || process.env.WSL_INTEROP?.trim() || /microsoft/i.test(release()),
+  );
+}
+
 export async function runBrowserDoctor(opts: DoctorOptions = {}): Promise<DoctorReport> {
   // Live connectivity is the core of doctor. The command transport doubles as
   // daemon auto-start and validates end-to-end Browser Bridge health.
@@ -110,10 +123,13 @@ export async function runBrowserDoctor(opts: DoctorOptions = {}): Promise<Doctor
   const daemonRunning = health.state !== 'stopped';
   const extensionConnected = health.state === 'ready';
   const daemonFlaky = connectivity.ok && !daemonRunning;
-  const extensionFlaky = connectivity.ok && daemonRunning && !extensionConnected;
+  const extensionFlaky = connectivity.ok && health.state === 'no-extension';
   const daemonStale = isDaemonStale(health.status, opts.cliVersion);
   const profiles = health.status?.profiles;
+  const extensionId = health.status?.extensionId;
   const extensionVersion = health.status?.extensionVersion;
+  const allowedExtensionIds = health.status?.allowedExtensionIds;
+  let extensionOutdated = false;
   const adapterShadows = findShadowedUserAdapters();
 
   const issues: string[] = [];
@@ -145,15 +161,27 @@ export async function runBrowserDoctor(opts: DoctorOptions = {}): Promise<Doctor
         '  Open that Chrome profile and make sure the OpenCLI extension is enabled.',
       );
     } else {
+      const allowlistNote = allowedExtensionIds?.length
+        ? `\nExtension ID allowlist is active: ${allowedExtensionIds.join(', ')}\n`
+          + 'If you loaded a local unpacked extension, add its ID from chrome://extensions/ to '
+          + 'allowedExtensionIds in config.json (or OPENCLI_ALLOWED_EXTENSION_IDS) and run: opencli daemon restart'
+        : '';
       issues.push(
         'Daemon is running but the Chrome/Chromium extension is not connected.\n' +
         'If the extension is already installed, try: opencli daemon restart\n' +
         'If the extension is not installed:\n' +
         '  1. Download from https://github.com/jackwener/opencli/releases\n' +
         '  2. Open chrome://extensions/ → Enable Developer Mode\n' +
-        '  3. Click "Load unpacked" → select the extension folder',
+        '  3. Click "Load unpacked" → select the extension folder' +
+        allowlistNote,
       );
     }
+  }
+  if (health.state === 'no-extension' && isWslEnvironment()) {
+    issues.push(
+      'WSL detected. If Chrome runs on Windows, check the networking mode with wslinfo --networking-mode. '
+      + 'Compare opencli doctor from a native Windows shell to isolate a Windows-to-WSL connection issue.',
+    );
   }
   if (extensionConnected && !extensionVersion) {
     issues.push(
@@ -186,37 +214,54 @@ export async function runBrowserDoctor(opts: DoctorOptions = {}): Promise<Doctor
   const extensionCompatRange = health.status?.extensionCompatRange;
   if (extensionVersion && opts.cliVersion && extensionCompatRange) {
     if (!satisfiesRange(opts.cliVersion, extensionCompatRange)) {
+      const updateHint = isAppManagedRuntime()
+        ? '  Update OpenCLIApp via Settings → System → Check Updates (npm install -g only updates an external CLI)\n'
+        : '  Update the CLI: npm install -g @jackwener/opencli\n';
       issues.push(
         `CLI version incompatible with extension: extension v${extensionVersion} requires CLI ${extensionCompatRange}, but CLI is v${opts.cliVersion}\n` +
-        '  Update the CLI: npm install -g @jackwener/opencli\n' +
+        updateHint +
         '  Or download a compatible extension from: https://github.com/jackwener/opencli/releases',
       );
     }
-  } else if (extensionVersion && opts.cliVersion) {
-    // Fallback for older extensions that don't send compatRange
-    const extMajor = extensionVersion.split('.')[0];
-    const cliMajor = opts.cliVersion.split('.')[0];
-    if (extMajor !== cliMajor) {
-      issues.push(
-        `Extension major version mismatch: extension v${extensionVersion} ≠ CLI v${opts.cliVersion}\n` +
-        '  Download the latest extension from: https://github.com/jackwener/opencli/releases',
-      );
-    }
+  }
+  if (extensionVersion && !supportsCommandJournal(extensionVersion, health.status?.extensionCompatRange)) {
+    extensionOutdated = true;
+    issues.push(
+      `Extension v${extensionVersion} does not report command journal support (introduced in v${MIN_JOURNAL_EXTENSION_VERSION}).\n` +
+      '  Automatic retries are limited; update the extension from: https://github.com/jackwener/opencli/releases',
+    );
   }
 
   // Extension update check (from cached background fetch)
   const latestExtensionVersion = getCachedLatestExtensionVersion();
   if (extensionVersion && latestExtensionVersion && isNewerVersion(latestExtensionVersion, extensionVersion)) {
+    extensionOutdated = true;
     issues.push(
       `Extension update available: v${extensionVersion} → v${latestExtensionVersion}\n` +
       '  Download from: https://github.com/jackwener/opencli/releases',
     );
+  }
+  if (daemonRunning) {
+    const configuredAllowlist = [...loadUserConfig().allowedExtensionIds].sort();
+    if (configuredAllowlist.length > 0) {
+      const activeAllowlist = [...(allowedExtensionIds ?? [])].sort();
+      const matches = configuredAllowlist.length === activeAllowlist.length
+        && configuredAllowlist.every((id, index) => id === activeAllowlist[index]);
+      if (!matches) {
+        const activeLabel = activeAllowlist.length > 0 ? activeAllowlist.join(', ') : 'none';
+        issues.push(
+          `Configured extension ID allowlist (${configuredAllowlist.join(', ')}) does not match the running daemon (${activeLabel}).\n` +
+          '  Run: opencli daemon restart',
+        );
+      }
+    }
   }
   if (adapterShadows.length > 0) {
     issues.push(formatAdapterShadowIssue(adapterShadows));
   }
 
   return {
+    ok: issues.length === 0,
     cliVersion: opts.cliVersion,
     daemonRunning,
     daemonFlaky,
@@ -224,8 +269,11 @@ export async function runBrowserDoctor(opts: DoctorOptions = {}): Promise<Doctor
     daemonVersion: health.status?.daemonVersion,
     extensionConnected,
     extensionFlaky,
+    extensionId,
     extensionVersion,
+    extensionOutdated,
     latestExtensionVersion,
+    allowedExtensionIds,
     connectivity,
     profiles,
     adapterShadows,
@@ -252,7 +300,7 @@ export function renderBrowserDoctorReport(report: DoctorReport): string {
   lines.push(`${daemonIcon} Daemon: ${daemonLabel}`);
 
   // Extension status
-  const extIcon = report.extensionFlaky || (report.extensionConnected && !report.extensionVersion)
+  const extIcon = report.extensionFlaky || report.extensionOutdated || (report.extensionConnected && !report.extensionVersion)
     ? '[WARN]'
     : report.extensionConnected ? '[OK]' : '[MISSING]';
   const extUpdateHint = report.extensionVersion && report.latestExtensionVersion && isNewerVersion(report.latestExtensionVersion, report.extensionVersion)
@@ -268,6 +316,10 @@ export function renderBrowserDoctorReport(report: DoctorReport): string {
     : report.extensionConnected ? 'connected' : 'not connected';
   lines.push(`${extIcon} Extension: ${extLabel}${extVersion}`);
 
+  if (report.allowedExtensionIds?.length) {
+    lines.push(`[OK] Extension allowlist: ${report.allowedExtensionIds.join(', ')}`);
+  }
+
   if (report.profiles && report.profiles.length > 0) {
     const config = loadProfileConfig();
     lines.push('', 'Profiles:');
@@ -276,7 +328,10 @@ export function renderBrowserDoctorReport(report: DoctorReport): string {
       const aliasText = alias ? ` (${alias})` : '';
       const defaultText = config.defaultContextId === profile.contextId ? ', default' : '';
       const version = profile.extensionVersion ? `v${profile.extensionVersion}` : 'version unknown';
-      lines.push(`  • ${profile.contextId}${aliasText}: connected ${version}${defaultText}`);
+      const idText = profile.extensionId
+        ? `, id ${profile.extensionId}${profile.extensionId === OFFICIAL_EXTENSION_ID ? ' (official)' : ' (unpacked)'}`
+        : '';
+      lines.push(`  • ${profile.contextId}${aliasText}: connected ${version}${idText}${defaultText}`);
     }
   }
 

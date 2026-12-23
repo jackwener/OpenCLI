@@ -89,6 +89,17 @@ opencli midjourney generate "quiet reading room" --profile <profile-or-moodboard
 
 Every paid generation clears any manually pinned/stale web-composer references first. This prevents a no-reference CLI call from inheriting hidden browser state.
 
+Local reference files go through the reference panel, matched by heading (`Image Prompts`, `Style reference`), ignoring case. Every drop is verified before anything is submitted:
+
+- The slot must show exactly one new thumbnail per dropped file — the dropped image among them (size variants like `..._384_N.png` match). A drop that silently misses leaves the previous thumbnail behind and fails the command.
+- Uploading also pins the file under the panel's `Attach to prompt` heading. Before the paid submit, every pinned image must be one this command uploaded; stale pinned images stop the submission.
+- After submission, recent history is checked for the submitted jobs' `full_command` and must contain at least one `https://s.mj.run/` reference link per uploaded image (plus any remote `s.mj.run` links in the prompt). A shortfall is reported together with the submitted job ids (best-effort if history is unavailable or lags).
+
+Known limits, observed on the web panel on 2026-09-30 with V8.2 selected:
+
+- The panel has no Omni Reference slot, so a local `--omni-ref` file fails with `Could not locate Midjourney Omni Reference slot after upload`. It was not checked whether the slot returns when V7 is selected.
+- An HTTPS or `/jobs/<uuid>` reference is written into the prompt and does not go through the panel, so the panel verification does not apply to it.
+
 ## Creation Actions and video
 
 Image jobs support:
@@ -117,6 +128,8 @@ opencli midjourney action <returned-video-job> cancel
 
 Video resolution and batch size are account-wide website settings. The adapter requires a readable baseline, applies requested temporary values, and restores the original values even when preparation, submission, or job correlation fails.
 
+Site defaults are read from the redesigned settings popover (opened from the composer's Settings icon, with fallbacks for the classic settings drawer). The model version comes from the version menu trigger, and each segmented row (image resolution, personalization, raw, speed, video resolution, batch size) detects its selected option from ARIA/active-class state or the redesigned popover's red text indicator. Rows hidden in the current composer mode (such as video rows in image mode, or image rows in video mode when running `settings`) are reported as `null`. In image mode (`generate` and image-mode `settings`), `model`, `imageResolution`, and `speed` remain required and fail closed if unreadable so routing and cost guards never silently fall back to defaults.
+
 ## History, status, and downloads
 
 ```bash
@@ -133,7 +146,9 @@ opencli midjourney download <video-job> --kind video-social --index 1
 opencli midjourney download <video-job> --kind gif --index 1
 ```
 
-Downloads use atomic writes and validate media bytes before accepting a file. Existing non-empty files are reused only when their magic bytes match the expected format; use `--force` to redownload.
+Downloads use atomic writes and validate media bytes before accepting a file. Existing non-empty files are reused only when their magic bytes match the expected format (for images, only the `.png` original counts); use `--force` to redownload.
+
+Image originals are PNG. A lower-quality JPEG or WebP is saved only when the PNG is confirmed missing (HTTP 404/410/422), and the command warns when that happens. The CDN sits behind a Cloudflare challenge, so `download` fetches from a tab on `cdn.midjourney.com` and retries a blocked request (HTTP 403, 429, or 5xx) after 2, 5, and 10 seconds. If it is still blocked, the command fails with the HTTP status and the `download` command to re-run; it never falls back to a lower-quality file. Because `generate` downloads after the paid job completes, re-run `download`, not `generate`, after such a failure.
 
 ## Quota interpretation
 

@@ -1,132 +1,112 @@
 # 扩展 OpenCLI
 
-OpenCLI 有五类扩展路径。按源码放在哪里、命令要如何共享来选。
+OpenCLI 采用统一的扩展模型：通过 **`~/.opencli/clis/` 下的本地 JS 适配器** 沉淀可复用命令，通过 **`opencli browser run-code`** 完成即席自动化与原型验证，并配合 **Agent Skills** 让 AI Agent 驱动侦察、编写与修复。
 
 | 目标 | 使用方式 | 源码位置 | 命令入口 |
 |------|----------|----------|----------|
-| 在自己的 Git repo 里写个人网站命令 | 本地 plugin | 你的项目目录，symlink 到 `~/.opencli/plugins/` | `opencli <plugin> <command>` |
-| 快速写一个只在本机用的 adapter | User adapter | `~/.opencli/clis/<site>/<command>.js` | `opencli <site> <command>` |
-| 本地修改官方 adapter | Adapter override | `~/.opencli/clis/<site>/` | `opencli <site> <command>` |
-| 发布或安装第三方命令 | Plugin | Git repo，安装到 `~/.opencli/plugins/` | `opencli <plugin> <command>` |
-| 包装已有本机 binary | External CLI | `~/.opencli/external-clis.yaml` | `opencli <tool> ...` |
+| 无需编写 adapter，直接跑即席浏览器自动化或原型验证 | `opencli browser` 与 `run-code` | 已登录 Chrome 会话（无需落盘文件） | `opencli browser run-code '...' --session <name>` |
+| 快速写一个只在本机用的自定义命令 | User JS adapter | `~/.opencli/clis/<site>/<command>.js` | `opencli <site> <command>` |
+| 在自己的 Git 仓库中维护或共享自定义适配器 | 软链 User adapter | 你的 Git 仓库软链到 `~/.opencli/clis/<site>` | `opencli <site> <command>` |
+| 本地修改官方内置适配器 | Adapter override | `~/.opencli/clis/<site>/` | `opencli <site> <command>` |
+| 让 AI Agent 自动浏览网页、编写或修复适配器 | Agent Skills | `skills/opencli-*`（`npx skills add jackwener/opencli`） | Agent 调用 `opencli browser` 与 `opencli adapter` |
 
-## 把个人命令放在自己的 Git repo
+## 精简内置命令
 
-如果你希望源码留在普通项目目录里，用 Git 管理，使用本地 plugin。
+`OPENCLI_CONFIG_DIR` 可显式指向可信项目目录，例如 `"$PWD/.opencli"`。默认目录为
+`~/.opencli`。在这个目录创建 `config.json` 即可隐藏指定站点的内置命令。
 
-```bash
-opencli plugin create my-cnn
-cd my-cnn
-git init
-opencli plugin install file://$(pwd)
-opencli my-cnn hello
+```json
+{ "disabledSites": ["arxiv", "hackernews"] }
 ```
 
-`plugin install file://...` 会在 `~/.opencli/plugins/` 下创建 symlink。源码仍然留在你的项目目录，编辑和提交都在项目目录完成。
+设置 `"disableBuiltins": true` 可只保留本地适配器和核心命令。
+`OPENCLI_DISABLE_BUILTINS=1` 或 `0` 覆盖这个开关，`OPENCLI_DISABLED_SITES`
+用逗号分隔要追加的站点。同名本地命令仍然可用。此设置仅影响命令发现，不提供权限隔离。
 
-长期维护的自建命令推荐走这条路径。
+## 使用 `opencli browser run-code` 即席自动化与原型验证
 
-## `~/.opencli/clis` 下的私人 adapter
-
-如果你只想快速生成一个本机 adapter，不需要单独项目目录，可以用 user adapter。
+如果只是一次性网页操作，或者正在探索目标页面的选择器与接口，无需先建 adapter 文件，可以直接在已登录的 Chrome 会话上运行兼容 Playwright 的 `Locator` 链：
 
 ```bash
-opencli browser init cnn/top
-# edit ~/.opencli/clis/cnn/top.js
-opencli browser verify cnn/top
+opencli browser open https://example.com --session work
+opencli browser run-code 'async (page, arg) => {
+  await page.getByPlaceholder("Search").fill(arg.q);
+  await page.getByRole("button", { name: "Search", exact: true }).click();
+  await page.waitForSelector("[data-testid=result-row]", { state: "visible", timeout: 8000 });
+  return await page.locator("[data-testid=result-row]").allInnerTexts();
+}' --arg '{"q":"opencli"}' --session work
+opencli browser close --session work
+```
+
+当流程需要反复复用时，可以把同一套 `page` 逻辑迁入 JS 适配器的 `func(page, kwargs)`（如果 `opencli browser network --session work` 发现了清晰的 JSON 接口，优先改写为声明式 `pipeline`）。完整的 `cli()` 与 `page` 接口约定见 [TypeScript Adapter Guide](/developer/ts-adapter)。
+
+## `~/.opencli/clis` 下的自定义 JS 适配器
+
+需要把流程固化为确定性 CLI 命令并随内置站点一起自动发现时，使用本地 JS 适配器：
+
+```bash
+opencli adapter init cnn/top
+# 编辑 ~/.opencli/clis/cnn/top.js
+opencli adapter check cnn/top
+opencli adapter test cnn/top
 opencli cnn top
 ```
 
-User adapter 加载路径是：
+本地适配器的加载路径为：
 
 ```text
 ~/.opencli/clis/<site>/<command>.js
 ```
 
-这条路径适合快速本地自动化。需要版本管理、review、共享的代码推荐做成 plugin。
+`adapter check` 只校验命令定义而不执行代码；找不到匹配命令时会以 `validation_failed` 退出（可用 `opencli list` 核对已注册的站点和命令名）。
 
-如果命令有 required positional args，而且 fixture 还没创建，第一次 verify 时直接传 seed：
+`adapter test` 会真实执行命令，写入型适配器可能更改账号数据。下面以接受网址和条数限制的只读适配器为例，首次运行时保存验证样本：
 
 ```bash
-opencli browser verify instagram/collection-create --write-fixture --seed-args opencli-verify
-opencli browser verify example/detail --write-fixture --seed-args '["https://example.com/item/1", "--limit", 3]'
+opencli adapter check example/detail
+opencli adapter test example/detail --write-fixture --args '["https://example.com/item/1", "--limit", 3]'
+opencli adapter test example/detail
 ```
 
-`--seed-args` 只在 fixture 没有 `args` 时生效。fixture 写出后，`opencli browser verify` 会从 `~/.opencli/sites/<site>/verify/<command>.json` 读取 args。
+后续运行会复用 `~/.opencli/sites/example/verify/detail.json` 里保存的参数。显式传入 `--args` 会覆盖当次运行参数；只有在需要用新参数和结果替换原有样本时，才使用 `--update-fixture`。
 
-`browser verify` 也会先检查 row shape：每行保持紧凑（顶层 key 不超过 12 个）、嵌套深度不超过 1，并且 `id` / `user_id` 这类 id-shaped 字段必须在顶层。
+### 在独立 Git 仓库中管理或共享适配器
 
-## 本地覆盖官方 adapter
+如果你希望源码留在独立的 Git 项目目录中做版本管理或团队共享，把命令保存为仓库内的 `<site>/<command>.js`，再将站点目录软链到 `~/.opencli/clis/<site>`：
 
-如果你想改一个已有官方 adapter，用 `adapter eject`。
+```bash
+mkdir -p ~/.opencli/clis
+ln -s /absolute/path/to/my-adapters/cnn ~/.opencli/clis/cnn
+opencli adapter check cnn
+opencli cnn top
+```
+
+无论是直接放在 `~/.opencli/clis/` 下的文件，还是通过软链（或 Windows 目录 Junction）指向外部仓库的目录，OpenCLI 都会自动将 `@jackwener/opencli/registry` 与 `@jackwener/opencli/errors` 解析到当前运行的宿主包，无需在外部仓库内额外安装 `node_modules`。
+
+## 本地覆盖官方适配器
+
+`~/.opencli/clis/<site>/` 下的本地命令优先于同名内置命令。只想覆盖单个命令时，只保留该命令文件及其依赖的本地辅助模块即可；同站点的其他命令继续使用内置版本，无需修改 manifest。
+
+用 `eject` 复制整个站点到本地编辑，用 `status` 查看哪些站点存在本地覆盖或自定义目录：
 
 ```bash
 opencli adapter eject twitter
-# edit ~/.opencli/clis/twitter/*.js
-opencli adapter reset twitter
+opencli adapter status
 ```
 
-`~/.opencli/clis/<site>/<command>.js` 会在本机覆盖同名 package adapter。`opencli browser verify <site>/<command>` 也会跑本地覆盖版本，所以本地 verify 通过不代表 package 里的 adapter 已经改好。
+`adapter test` 会执行当前生效的本地版本。升级 OpenCLI 后，本地副本仍会优先于包内更新；清理前请先备份改动。`opencli adapter reset twitter` 会移除站点的本地覆盖目录（若为软链则只解除软链，不会删除外部仓库文件），恢复官方内置版本。
 
-Package 里的 `cli-manifest.json` 只描述 bundled adapter。User adapter 是运行时发现的，不需要写 manifest。
+## Agent Skills：浏览器控制与适配器开发
 
-把本地修复复制到仓库发 PR 后，merge 后要删除本地副本，或运行 `opencli adapter reset <site>`。否则本地文件会继续 shadow 后续 package 更新。`opencli doctor` 会在发现这种 shadowing 时给出 warning。
-
-## Plugin：共享命令
-
-Plugin 是第三方命令包。可以从 GitHub、任意 git URL 或本地目录安装。
+安装 OpenCLI 随包分发的 Agent Skills，即可让 Claude Code、Codex、Cursor 等 AI Agent 直接驱动已登录的 Chrome 会话、基于实时网络/DOM 证据编写新 JS 适配器，或根据运行轨迹自动修复失效命令：
 
 ```bash
-opencli plugin install github:user/opencli-plugin-my-tool
-opencli plugin install https://github.com/user/opencli-plugin-my-tool
-opencli plugin install file:///absolute/path/to/plugin
-opencli plugin list
-opencli plugin update --all
-opencli plugin uninstall my-tool
+npx skills add jackwener/opencli
 ```
 
-每个 plugin 目录会扫描 `.ts` 和 `.js` 命令文件。TypeScript plugin 会在安装时 transpile。
+- `opencli-browser` — 通过快照、语义定位器、`run-code` 与网络抓包操作已登录 Chrome
+- `opencli-adapter-author` — 从站点侦察、API 发现、`adapter init` 到 `adapter test` 验证的端到端开发闭环
+- `opencli-autofix` — 基于运行 trace 诊断并修复失效的适配器
+- `opencli-usage` — 检索已注册命令、查看 `--help -f json` 参数结构与解析输出包络
 
-manifest 字段、TypeScript 示例、更新行为和 monorepo 发布方式见 [插件](./plugins.md)。
-
-## 一个 repo 管多个自建站点
-
-Git 托管的 plugin collection 可以在 `opencli-plugin.json` 里声明多个 sub-plugin：
-
-```json
-{
-  "plugins": {
-    "cnn": { "path": "packages/cnn" },
-    "reuters": { "path": "packages/reuters" }
-  }
-}
-```
-
-```bash
-opencli plugin install github:user/opencli-plugins
-opencli plugin install github:user/opencli-plugins/cnn
-```
-
-本地开发时，直接安装每个 sub-plugin 目录：
-
-```bash
-opencli plugin install file:///absolute/path/opencli-plugins/packages/cnn
-opencli plugin install file:///absolute/path/opencli-plugins/packages/reuters
-```
-
-本地 `file://` 安装要求目标目录本身就是一个有效 plugin，并且目录内有命令文件。monorepo root 请推到 GitHub 后走 GitHub monorepo 安装流程。
-
-## External CLI passthrough
-
-如果命令已经是本机 binary，只想统一挂到 `opencli` 下，用 external CLI registration。
-
-```bash
-opencli external register my-tool \
-  --binary my-tool \
-  --install "npm i -g my-tool" \
-  --desc "My internal CLI"
-
-opencli my-tool --help
-```
-
-External CLI 会把 stdio 和 exit code 透传给底层 binary。
+完整协作流程见 [AI Workflow](/developer/ai-workflow)。

@@ -1,26 +1,58 @@
 /**
  * Page abstraction — implements IPage by sending commands to the daemon.
  *
- * All browser operations are ultimately 'exec' (JS evaluation via CDP)
- * plus a few native Chrome Extension APIs (tabs, cookies, navigate).
+ * All browser operations are ultimately 'exec' / 'interact' (CDP via Extension
+ * Bridge) plus native Chrome Extension APIs (tabs, cookies, navigate, dialog,
+ * console, finish).
  *
  * IMPORTANT: After goto(), we remember the page identity (targetId) returned
  * by the navigate action and pass it to all subsequent commands. This ensures
  * page-scoped operations target the correct page without guessing.
  */
 
-import type { BrowserCookie, BrowserDownloadWaitResult, BrowserEvaluateFunction, ScreenshotOptions } from '../types.js';
-import { sendCommand, sendCommandFull } from './daemon-client.js';
-import { buildEvaluateExpression } from './utils.js';
-import { saveBase64ToFile } from '../utils.js';
+import type { CookieScope } from './cookies.js';
+import type {
+  BrowserDialogResult,
+  BrowserDownloadWaitResult,
+  BrowserEvaluateFunction,
+  BrowserFinishResult,
+  ScreenshotOptions,
+} from '../types.js';
+import {
+  sendCommand,
+  sendCommandFull,
+  type DaemonLocatorSpec,
+  type PageMeta,
+} from './daemon-client.js';
+import { buildEvaluateExpression, isUnsupportedBrowserAction } from './utils.js';
+import { isRecord, saveBase64ToFile } from '../utils.js';
 import { generateStealthJs } from './stealth.js';
 import { waitForDomStableJs } from './dom-helpers.js';
-import { CDPBasePage } from './base-page.js';
-import { classifyBrowserError } from './errors.js';
+import { CDPBasePage, unconfirmedInput } from './base-page.js';
+import { classifyBrowserError, recoverProbe } from './errors.js';
+import { ArgumentError, CommandExecutionError } from '../errors.js';
 import { log } from '../logger.js';
+import {
+  FrameLocator,
+  Locator,
+  type LocatorInteractOp,
+  type LocatorInteractPayload,
+} from './locator.js';
+
+export { FrameLocator, Locator };
+
+// Message matching is for old extensions that did not return an error code.
+function legacyErrorMessage(err: unknown): string {
+  if (err && typeof err === 'object' && 'code' in err && err.code != null) return '';
+  return err instanceof Error ? err.message : String(err);
+}
+
+function isLegacyUnsupportedAction(err: unknown, action: string): boolean {
+  return legacyErrorMessage(err).toLowerCase() === `unknown action: ${action.toLowerCase()}`;
+}
 
 function isUnsupportedNetworkCaptureError(err: unknown): boolean {
-  const message = err instanceof Error ? err.message : String(err);
+  const message = legacyErrorMessage(err);
   const normalized = message.toLowerCase();
   return (normalized.includes('unknown action') && normalized.includes('network-capture'))
     || (normalized.includes('network capture') && normalized.includes('not supported'));
@@ -32,8 +64,8 @@ function isUnsupportedNetworkCaptureError(err: unknown): boolean {
 // Detect that signature so goto() can drop the stale id and let resolveTab fall back
 // to the session lease (or create a fresh tab).
 function isStalePageIdentityError(err: unknown): boolean {
-  const message = err instanceof Error ? err.message : String(err);
-  return message.includes('stale page identity') || /^Page not found:\s*\S+\s*$/.test(message);
+  const message = legacyErrorMessage(err);
+  return /^Page not found:\s*\S+(?: — stale page identity)?\s*$/.test(message);
 }
 
 /**
@@ -88,7 +120,7 @@ export class Page extends CDPBasePage {
     };
   }
 
-  async goto(url: string, options?: { waitUntil?: 'load' | 'none'; settleMs?: number }): Promise<void> {
+  async goto(url: string, options?: { waitUntil?: 'load' | 'none'; settleMs?: number; allowStaleRetry?: boolean }): Promise<void> {
     let result: { data: unknown; page?: string };
     try {
       result = await sendCommandFull('navigate', {
@@ -96,25 +128,19 @@ export class Page extends CDPBasePage {
         ...this._cmdOpts(),
       });
     } catch (err) {
-      // If our cached targetId went stale (tab closed externally, identity evicted),
-      // drop the dead id and retry without it — the extension will resolve through the
-      // session lease or open a fresh automation tab. Without this, every subsequent
-      // adapter call in the same process keeps re-sending the same dead targetId and
-      // cascades into "Page not found:" failures across concurrent calls.
-      if (!isStalePageIdentityError(err) || this._page === undefined) throw err;
+      if (options?.allowStaleRetry === false || !isStalePageIdentityError(err) || this._page === undefined) throw err;
       this._page = undefined;
       result = await sendCommandFull('navigate', {
         url,
         ...this._cmdOpts(),
       });
     }
-    // Remember the page identity (targetId) for subsequent calls
     if (result.page) {
       this._page = result.page;
     }
-    this._lastUrl = url;
-    // Inject stealth + settle in a single round-trip instead of two sequential exec calls.
-    // The stealth guard flag prevents double-injection; settle uses DOM stability detection.
+    const navData = isRecord(result.data) ? result.data : undefined;
+    this._lastUrl = typeof navData?.url === 'string' && navData.url ? navData.url : url;
+
     if (options?.waitUntil !== 'none') {
       const maxMs = options?.settleMs ?? 1000;
       const combinedCode = `${generateStealthJs()};\n${waitForDomStableJs(maxMs, Math.min(500, maxMs))}`;
@@ -123,12 +149,11 @@ export class Page extends CDPBasePage {
         ...this._cmdOpts(),
       };
       try {
-        await sendCommand('exec', combinedOpts);
+        const confirmed = Number.isFinite(maxMs) && result.page && result.data && typeof result.data === 'object'
+          && 'timedOut' in result.data && result.data.timedOut === false;
+        await sendCommand('exec', confirmed ? { ...combinedOpts, navigationSettle: true } : combinedOpts);
       } catch (err) {
         const advice = classifyBrowserError(err);
-        // Only settle-retry on target navigation (SPA client-side redirects).
-        // Extension/daemon errors are already retried by sendCommandRaw —
-        // retrying them here would silently swallow real failures.
         if (advice.kind !== 'target-navigation') throw err;
         try {
           await new Promise((r) => setTimeout(r, advice.delayMs));
@@ -138,14 +163,13 @@ export class Page extends CDPBasePage {
         }
       }
     } else {
-      // Even with waitUntil='none', still inject stealth (best-effort)
       try {
         await sendCommand('exec', {
           code: generateStealthJs(),
           ...this._cmdOpts(),
         });
-      } catch {
-        // Non-fatal: stealth is best-effort
+      } catch (err) {
+        recoverProbe(err);
       }
     }
   }
@@ -160,6 +184,7 @@ export class Page extends CDPBasePage {
     this._page = page;
     this._lastUrl = null;
   }
+
   private _markUnsupportedNetworkCapture(): void {
     this._networkCaptureUnsupported = true;
     if (this._networkCaptureWarned) return;
@@ -184,23 +209,74 @@ export class Page extends CDPBasePage {
     }
   }
 
-  async getCookies(opts: { domain?: string; url?: string } = {}): Promise<BrowserCookie[]> {
-    const result = await sendCommand('cookies', { ...this._sessionOpts(), ...opts });
-    return Array.isArray(result) ? result : [];
+  /** Non-idempotent writes must not use evaluate's navigation retry. */
+  async evaluateOnce<T = unknown>(js: string): Promise<T> {
+    return await sendCommand('exec', { code: buildEvaluateExpression(js, []), ...this._cmdOpts() }) as T;
+  }
+
+  protected readCookies(opts: CookieScope): Promise<unknown> {
+    return sendCommand('cookies', { ...this._sessionOpts(), ...opts });
   }
 
   /** Release the current browser session lease in the extension */
   async closeWindow(): Promise<void> {
+    const closeOwnedTab = process.env.OPENCLI_CLOSE_OWNED_TAB === '1';
     try {
-      await sendCommand('close-window', { ...this._sessionOpts() });
-    } catch {
+      const result = await sendCommand(closeOwnedTab ? 'close-owned-tab' : 'close-window', {
+        ...this._sessionOpts(),
+      });
+      const cleanup = result && typeof result === 'object' && 'tabCleanup' in result ? result.tabCleanup : undefined;
+      if (closeOwnedTab && cleanup !== 'closed-owned-tab' && cleanup !== 'no-owned-tab') {
+        throw new CommandExecutionError('Browser Bridge did not acknowledge owned-tab cleanup; update the extension.');
+      }
+    } catch (err) {
+      if (closeOwnedTab) {
+        log.warn(`Owned-tab cleanup failed (session=${this.session}, surface=${this.surface}): ${err instanceof Error ? err.message : String(err)}. Retry cleanup separately or close the remaining tab manually; do not repeat the site action.`);
+        throw err;
+      }
       // Window may already be closed or daemon may be down
-    } finally {
-      this._page = undefined;
-      this._lastUrl = null;
-      this._networkCaptureUnsupported = false;
-      this._networkCaptureWarned = false;
     }
+    this._page = undefined;
+    this._lastUrl = null;
+    this._networkCaptureUnsupported = false;
+    this._networkCaptureWarned = false;
+  }
+
+  async finishSession(opts?: { mode?: 'close' | 'handoff'; keepPages?: string[] }): Promise<BrowserFinishResult> {
+    const finishMode = opts?.mode ?? 'handoff';
+    if (finishMode !== 'close' && finishMode !== 'handoff') {
+      throw new ArgumentError(`Invalid finishSession mode "${String(finishMode)}". Expected "close" or "handoff".`);
+    }
+    let raw: unknown;
+    try {
+      raw = await sendCommand('finish', {
+        finishMode,
+        ...(Array.isArray(opts?.keepPages) && opts.keepPages.length > 0 ? { keepPages: opts.keepPages } : {}),
+        ...this._sessionOpts(),
+      });
+    } catch (err) {
+      if (isLegacyUnsupportedAction(err, 'finish')) {
+        throw new CommandExecutionError(
+          'Browser Bridge extension does not support session finish/handoff.',
+          'Update or reload the Browser Bridge extension, then retry.',
+        );
+      }
+      throw err;
+    }
+    this._page = undefined;
+    this._lastUrl = null;
+    this._networkCaptureUnsupported = false;
+    this._networkCaptureWarned = false;
+
+    const record = isRecord(raw) ? raw : {};
+    return {
+      finished: record.finished !== false,
+      session: typeof record.session === 'string' ? record.session : this.session,
+      mode: record.mode === 'close' ? 'close' : finishMode,
+      ...(record.ownership === 'owned' || record.ownership === 'borrowed' ? { ownership: record.ownership } : {}),
+      handedOffPages: Array.isArray(record.handedOffPages) ? record.handedOffPages.map(String) : [],
+      closedPages: Array.isArray(record.closedPages) ? record.closedPages.map(String) : [],
+    };
   }
 
   async tabs(): Promise<unknown[]> {
@@ -208,12 +284,23 @@ export class Page extends CDPBasePage {
     return Array.isArray(result) ? result : [];
   }
 
-  async newTab(url?: string): Promise<string | undefined> {
-    const result = await sendCommandFull('tabs', {
-      op: 'new',
-      ...(url !== undefined && { url }),
-      ...this._sessionOpts(),
-    });
+  async newTab(url?: string, options?: { fresh?: boolean }): Promise<string | undefined> {
+    let result: { data: unknown; page?: string };
+    try {
+      result = await sendCommandFull('tabs', {
+        op: options?.fresh ? 'new-fresh' : 'new',
+        ...(url !== undefined && { url }),
+        ...this._sessionOpts(),
+      });
+    } catch (err) {
+      if (options?.fresh && /^Unknown tabs op:\s*new-fresh$/i.test(legacyErrorMessage(err))) {
+        throw new CommandExecutionError(
+          'Browser Bridge extension does not support --fresh tabs.',
+          'Update or reload the Browser Bridge extension, then retry.',
+        );
+      }
+      throw err;
+    }
     this._lastUrl = null;
     return result.page;
   }
@@ -278,10 +365,11 @@ export class Page extends CDPBasePage {
     }
   }
 
-  async readNetworkCapture(): Promise<unknown[]> {
+  async readNetworkCapture(options: { retainIncomplete?: boolean } = {}): Promise<unknown[]> {
     if (this._networkCaptureUnsupported) return [];
     try {
       const result = await sendCommand('network-capture-read', {
+        ...options,
         ...this._cmdOpts(),
       });
       return Array.isArray(result) ? result : [];
@@ -290,6 +378,68 @@ export class Page extends CDPBasePage {
       this._markUnsupportedNetworkCapture();
       return [];
     }
+  }
+
+  override async consoleMessages(level?: string): Promise<unknown[]> {
+    const normalized = typeof level === 'string' && level.trim() && level.trim().toLowerCase() !== 'all'
+      ? level.trim()
+      : undefined;
+    try {
+      const result = await sendCommand('console', {
+        ...(normalized ? { level: normalized } : {}),
+        ...this._cmdOpts(),
+      });
+      if (Array.isArray(result)) return result;
+      if (isRecord(result) && Array.isArray(result.messages)) return result.messages;
+      return [];
+    } catch (err) {
+      if (isLegacyUnsupportedAction(err, 'console')) {
+        throw new CommandExecutionError(
+          'Browser Bridge extension does not support console message capture.',
+          'Update or reload the Browser Bridge extension, then retry.',
+        );
+      }
+      throw err;
+    }
+  }
+
+  async handleDialog(
+    dialogAction: 'status' | 'accept' | 'dismiss' = 'status',
+    promptText?: string,
+  ): Promise<BrowserDialogResult> {
+    if (dialogAction !== 'status' && dialogAction !== 'accept' && dialogAction !== 'dismiss') {
+      throw new ArgumentError(`Invalid dialog action "${String(dialogAction)}". Expected "status", "accept", or "dismiss".`);
+    }
+    let raw: unknown;
+    try {
+      raw = await sendCommand('dialog', {
+        dialogAction,
+        ...(promptText !== undefined ? { promptText } : {}),
+        ...this._cmdOpts(),
+      });
+    } catch (err) {
+      if (isLegacyUnsupportedAction(err, 'dialog')) {
+        throw new CommandExecutionError(
+          'Browser Bridge extension does not support JavaScript dialog handling.',
+          'Update or reload the Browser Bridge extension, then retry.',
+        );
+      }
+      throw err;
+    }
+    const record = isRecord(raw) ? raw : {};
+    const dialogRec = isRecord(record.dialog) ? record.dialog : null;
+    return {
+      open: record.open === true,
+      ...(record.handled === 'accept' || record.handled === 'dismiss' ? { handled: record.handled } : {}),
+      dialog: dialogRec
+        ? {
+            type: typeof dialogRec.type === 'string' ? dialogRec.type : 'alert',
+            message: typeof dialogRec.message === 'string' ? dialogRec.message : '',
+            url: typeof dialogRec.url === 'string' ? dialogRec.url : '',
+            openedAt: typeof dialogRec.openedAt === 'number' ? dialogRec.openedAt : Date.now(),
+          }
+        : null,
+    };
   }
 
   async waitForDownload(pattern: string = '', timeoutMs: number = 30_000): Promise<BrowserDownloadWaitResult> {
@@ -303,8 +453,6 @@ export class Page extends CDPBasePage {
 
   /**
    * Set local file paths on a file input element via CDP DOM.setFileInputFiles.
-   * Chrome reads the files directly from the local filesystem, avoiding the
-   * payload size limits of base64-in-evaluate.
    */
   async setFileInput(files: string[], selector?: string): Promise<void> {
     const result = await sendCommand('set-file-input', {
@@ -312,9 +460,7 @@ export class Page extends CDPBasePage {
       selector,
       ...this._cmdOpts(),
     }) as { count?: number };
-    if (!result?.count) {
-      throw new Error('setFileInput returned no count — command may not be supported by the extension');
-    }
+    if (!files.length || result?.count !== files.length) throw unconfirmedInput('file selection');
   }
 
   async insertText(text: string): Promise<void> {
@@ -322,9 +468,7 @@ export class Page extends CDPBasePage {
       text,
       ...this._cmdOpts(),
     }) as { inserted?: boolean };
-    if (!result?.inserted) {
-      throw new Error('insertText returned no inserted flag — command may not be supported by the extension');
-    }
+    if (result?.inserted !== true) throw unconfirmedInput('text insertion');
   }
 
   async frames(): Promise<Array<{ index: number; frameId: string; url: string; name: string }>> {
@@ -332,8 +476,21 @@ export class Page extends CDPBasePage {
     return Array.isArray(result) ? result : [];
   }
 
-  async evaluateInFrame(js: string, frameIndex: number): Promise<unknown> {
-    const code = buildEvaluateExpression(js);
+  async evaluateInFrame<T = unknown>(js: string, frameIndex: number): Promise<T>;
+  async evaluateInFrame<Args extends unknown[], T>(
+    fn: BrowserEvaluateFunction<Args, T>,
+    frameIndex: number,
+    ...args: Args
+  ): Promise<Awaited<T>>;
+  async evaluateInFrame(
+    input: string | BrowserEvaluateFunction<unknown[], unknown>,
+    frameIndex: number,
+    ...args: unknown[]
+  ): Promise<unknown> {
+    if (typeof frameIndex !== 'number' || !Number.isInteger(frameIndex) || frameIndex < 0) {
+      throw new ArgumentError(`evaluateInFrame requires a non-negative integer frameIndex, got ${String(frameIndex)}.`);
+    }
+    const code = buildEvaluateExpression(input, args);
     return sendCommand('exec', { code, frameIndex, ...this._cmdOpts() });
   }
 
@@ -345,66 +502,103 @@ export class Page extends CDPBasePage {
     });
   }
 
-  /** Precise click using DOM.getContentQuads/getBoxModel for inline elements */
-  async clickWithQuads(ref: string): Promise<void> {
-    const safeRef = JSON.stringify(ref);
-    const cssSelector = `[data-opencli-ref="${ref.replace(/"/g, '\\"')}"]`;
-
-    // Scroll element into view first
-    await this.evaluate(`
-      (() => {
-        const el = document.querySelector('[data-opencli-ref="' + ${safeRef} + '"]');
-        if (el) el.scrollIntoView({ behavior: 'instant', block: 'center' });
-        return !!el;
-      })()
-    `);
-
-    try {
-      // Find DOM node via CDP
-      const doc = await this.cdp('DOM.getDocument', {}) as { root: { nodeId: number } };
-      const result = await this.cdp('DOM.querySelectorAll', {
-        nodeId: doc.root.nodeId,
-        selector: cssSelector,
-      }) as { nodeIds: number[] };
-
-      if (!result.nodeIds?.length) throw new Error('DOM node not found');
-
-      const nodeId = result.nodeIds[0];
-
-      // Try getContentQuads first (precise for inline elements)
-      try {
-        const quads = await this.cdp('DOM.getContentQuads', { nodeId }) as { quads: number[][] };
-        if (quads.quads?.length) {
-          const q = quads.quads[0];
-          const cx = (q[0] + q[2] + q[4] + q[6]) / 4;
-          const cy = (q[1] + q[3] + q[5] + q[7]) / 4;
-          await this.nativeClick(Math.round(cx), Math.round(cy));
-          return;
-        }
-      } catch { /* fallthrough */ }
-
-      // Try getBoxModel
-      try {
-        const box = await this.cdp('DOM.getBoxModel', { nodeId }) as { model: { content: number[] } };
-        if (box.model?.content) {
-          const c = box.model.content;
-          const cx = (c[0] + c[2] + c[4] + c[6]) / 4;
-          const cy = (c[1] + c[3] + c[5] + c[7]) / 4;
-          await this.nativeClick(Math.round(cx), Math.round(cy));
-          return;
-        }
-      } catch { /* fallthrough */ }
-    } catch { /* fallthrough */ }
-
-    // Final fallback: regular click
-    await this.evaluate(`
-      (() => {
-        const el = document.querySelector('[data-opencli-ref="' + ${safeRef} + '"]');
-        if (!el) throw new Error('Element not found: ' + ${safeRef});
-        el.click();
-        return 'clicked';
-      })()
-    `);
+  /**
+   * Dispatch an atomic locator interaction (`click`, `fill`, `type`, `press`,
+   * `hover`, `dblclick`, `focus`, `check`, `uncheck`, `select-option`, `wait`, `resolve`)
+   * inside the extension's single debugger round-trip.
+   */
+  async locatorInteract(
+    op: LocatorInteractOp,
+    locator?: DaemonLocatorSpec,
+    payload: LocatorInteractPayload = {},
+  ): Promise<{ data: unknown; pageMeta?: PageMeta }> {
+    const data = await sendCommand('interact', {
+      op,
+      ...(locator ? { locator } : {}),
+      ...(payload.value !== undefined ? { value: payload.value } : {}),
+      ...(payload.values !== undefined ? { values: payload.values } : {}),
+      ...(payload.key !== undefined ? { key: payload.key } : {}),
+      ...(payload.delayMs !== undefined ? { delayMs: payload.delayMs } : {}),
+      ...(payload.state !== undefined ? { state: payload.state } : {}),
+      ...(payload.timeoutMs !== undefined ? { timeoutMs: payload.timeoutMs } : {}),
+      ...(payload.frameIndex !== undefined ? { frameIndex: payload.frameIndex } : {}),
+      ...this._cmdOpts(),
+    });
+    const pageMeta = isRecord(data) && 'pageMeta' in data && (data.pageMeta === null || isRecord(data.pageMeta))
+      ? (data.pageMeta as PageMeta | undefined)
+      : undefined;
+    if (typeof pageMeta?.url === 'string' && pageMeta.url) {
+      this._lastUrl = pageMeta.url;
+    }
+    return {
+      data,
+      ...(pageMeta !== undefined ? { pageMeta } : {}),
+    };
   }
 
+  async locatorClick(locator: Omit<DaemonLocatorSpec, 'chain'> & { chain?: ReadonlyArray<object>; timeoutMs?: number }): Promise<{
+    matches_n: number;
+    match_level: 'exact' | 'stable' | 'reidentified';
+    click_method?: 'cdp' | 'js' | 'ax';
+  }> {
+    const { timeoutMs, ...spec } = locator;
+    const cleanLocator: DaemonLocatorSpec = Object.fromEntries(
+      Object.entries(spec).filter(([, v]) => v !== undefined && v !== ''),
+    );
+    try {
+      const { data: rawData } = await this.locatorInteract(
+        'click',
+        cleanLocator,
+        timeoutMs ? { timeoutMs } : {},
+      );
+      const data = rawData as { clicked?: unknown; matches_n?: unknown; match_level?: unknown; click_method?: unknown } | null;
+      if (data?.clicked !== true || data.matches_n !== 1
+        || (data.match_level !== 'exact' && data.match_level !== 'stable' && data.match_level !== 'reidentified')
+        || (data.click_method !== 'cdp' && data.click_method !== 'js' && data.click_method !== 'ax')) {
+        throw unconfirmedInput('locator click');
+      }
+      return { matches_n: data.matches_n, match_level: data.match_level, click_method: data.click_method };
+    } catch (err) {
+      if (!isUnsupportedBrowserAction(err, 'interact')) throw err;
+      const hasSemantic = Boolean(
+        locator.role
+        || locator.name
+        || locator.nameRegex
+        || locator.label
+        || locator.text
+        || locator.textRegex
+        || locator.testid
+        || locator.placeholder
+        || locator.alt
+        || locator.title
+        || locator.ref
+        || locator.hasText
+        || locator.hasNotText
+        || (locator.chain && locator.chain.length > 0),
+      );
+      if (locator.css && !hasSemantic) {
+        const timeout = Math.max(200, Math.min(timeoutMs ?? 8_000, 120_000));
+        const { waitForSelectorJs } = await import('./dom-helpers.js');
+        const found = await this.evaluate(waitForSelectorJs(locator.css, timeout));
+        if (!found) {
+          throw new Error(`Locator "${locator.css}" did not appear within ${timeout}ms`);
+        }
+        return locator.nth !== undefined
+          ? this.click(locator.css, { nth: locator.nth })
+          : this.click(locator.css);
+      }
+      const { buildSemanticLocatorWaitJs, isFindError } = await import('./find.js');
+      const waited = await this.evaluate(buildSemanticLocatorWaitJs({
+        ...cleanLocator,
+        timeoutMs,
+      } as Parameters<typeof buildSemanticLocatorWaitJs>[0]));
+      if (isFindError(waited) || (waited && typeof waited === 'object' && 'error' in (waited as object))) {
+        const error = (waited as { error: { message?: string } }).error;
+        throw new Error(error?.message ?? 'Locator failed');
+      }
+      const ref = String((waited as { entries?: Array<{ ref: number }> }).entries?.[0]?.ref ?? '');
+      if (!ref) throw new Error('Locator resolved without a ref');
+      return this.click(ref);
+    }
+  }
 }

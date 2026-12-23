@@ -1,4 +1,6 @@
-import { describe, expect, it } from 'vitest';
+import { JSDOM } from 'jsdom';
+import { getRegistry } from '@jackwener/opencli/registry';
+import { describe, expect, it, vi } from 'vitest';
 import { __test__ } from './channel.js';
 
 function tab(title, contents, selected = false) {
@@ -91,9 +93,11 @@ describe('parseVideoItem', () => {
         };
         const result = __test__.parseVideoItem(item);
         expect(result).toEqual({
+            video_id: 'abc123',
             title: 'Test Video',
             duration: '12:34',
             views: '10K views | 2 days ago',
+            published: '2 days ago',
             url: 'https://www.youtube.com/watch?v=abc123',
         });
     });
@@ -114,9 +118,11 @@ describe('parseVideoItem', () => {
         };
         const result = __test__.parseVideoItem(item);
         expect(result).toEqual({
+            video_id: 'xyz789',
             title: 'Legacy Video',
             duration: '5:00',
             views: '1K views | 3 days ago',
+            published: '3 days ago',
             url: 'https://www.youtube.com/watch?v=xyz789',
         });
     });
@@ -279,5 +285,109 @@ describe('parseVideoItem', () => {
             },
         };
         expect(parseVideoItem(item).url).toContain('injected');
+    });
+});
+
+describe('youtube channel row assembly', () => {
+    it('keeps numeric metadata as numbers and stringifies only text values', async () => {
+        const { getRegistry } = await import('@jackwener/opencli/registry');
+        const command = getRegistry().get('youtube/channel');
+        const page = {
+            goto: vi.fn().mockResolvedValue(undefined),
+            wait: vi.fn().mockResolvedValue(undefined),
+            evaluate: vi.fn().mockResolvedValue({
+                name: 'Veritasium',
+                channelId: 'UC1',
+                channel_id: 'UC1',
+                handle: '@veritasium',
+                avatar: 'https://yt3/a.jpg',
+                description: 'desc',
+                subscribers: '2120万位订阅者',
+                subscribers_count: 21200000,
+                video_count: 531,
+                url: 'https://www.youtube.com/channel/UC1',
+                keywords: '',
+                recentVideos: [],
+            }),
+        };
+        const rows = await command.func(page, { id: '@veritasium', limit: 1 });
+        const byField = Object.fromEntries(rows.map((r) => [r.field, r.value]));
+        // Numbers must survive as numbers so JSON consumers do not get "21200000".
+        expect(byField.subscribers_count).toBe(21200000);
+        expect(byField.video_count).toBe(531);
+        expect(byField.subscribers).toBe('2120万位订阅者');
+        expect(byField.channel_id).toBe('UC1');
+    });
+
+    it('emits null (not "null") for metadata the header does not carry', async () => {
+        const { getRegistry } = await import('@jackwener/opencli/registry');
+        const command = getRegistry().get('youtube/channel');
+        const page = {
+            goto: vi.fn().mockResolvedValue(undefined),
+            wait: vi.fn().mockResolvedValue(undefined),
+            evaluate: vi.fn().mockResolvedValue({
+                name: 'X', channelId: 'UC1', channel_id: 'UC1', handle: '', avatar: '',
+                description: '', subscribers: '', subscribers_count: null, video_count: null,
+                url: 'u', keywords: '', recentVideos: [],
+            }),
+        };
+        const rows = await command.func(page, { id: 'UC1', limit: 1 });
+        const byField = Object.fromEntries(rows.map((r) => [r.field, r.value]));
+        expect(byField.subscribers_count).toBeNull();
+        expect(byField.video_count).toBeNull();
+    });
+});
+
+describe('youtube channel handle resolution', () => {
+    const channelId = 'UC' + 'a'.repeat(22);
+    const command = () => getRegistry().get('youtube/channel');
+    function fixture(resolve = { ok: true, json: async () => ({ endpoint: { browseEndpoint: { browseId: channelId } } }) }) {
+        const dom = new JSDOM('', { runScripts: 'outside-only' });
+        dom.window.ytcfg = { data_: { INNERTUBE_API_KEY: 'fixture', INNERTUBE_CONTEXT: { client: {} } } };
+        const requests = [];
+        dom.window.fetch = vi.fn(async (url, options) => {
+            requests.push({ url, body: JSON.parse(options.body) });
+            if (url.includes('resolve_url')) return resolve;
+            return { ok: true, json: async () => ({ metadata: { channelMetadataRenderer: { title: 'Fixture channel', externalId: channelId } } }) };
+        });
+        const page = { goto: vi.fn(), wait: vi.fn(), evaluate: vi.fn(script => dom.window.eval(script)) };
+        return { dom, page, requests };
+    }
+    it.each(['halfbraindev', '@halfbraindev', ' UChello ', '频道测试'])('resolves handle %s before browsing', async (id) => {
+        const { dom, page, requests } = fixture();
+        try {
+            const rows = await command().func(page, { id });
+            expect(requests).toHaveLength(2);
+            expect(requests[0].body.url).toBe('https://www.youtube.com/@' + encodeURIComponent(id.trim().replace(/^@/, '')));
+            expect(requests[1].body.browseId).toBe(channelId);
+            expect(rows).toContainEqual({ field: 'name', value: 'Fixture channel' });
+        } finally { dom.window.close(); }
+    });
+    it('browses a canonical channel ID without a handle-resolution request', async () => {
+        const { dom, page, requests } = fixture();
+        try {
+            await command().func(page, { id: channelId });
+            expect(requests).toHaveLength(1);
+            expect(requests[0].body.browseId).toBe(channelId);
+        } finally { dom.window.close(); }
+    });
+    it.each([
+        { ok: false, status: 404 },
+        { ok: true, json: async () => ({ endpoint: {} }) },
+    ])('never browses an unresolved handle', async (response) => {
+        const { dom, page, requests } = fixture(response);
+        try {
+            await expect(command().func(page, { id: 'missing' })).rejects.toMatchObject({ code: 'COMMAND_EXEC' });
+            expect(requests).toHaveLength(1);
+        } finally { dom.window.close(); }
+    });
+    it('rejects malformed input before navigation', async () => {
+        const { dom, page } = fixture();
+        try {
+            for (const id of ['', '@', 'two words', 'name/videos', 'https://other.example/@name', 'name?query']) {
+                await expect(command().func(page, { id })).rejects.toMatchObject({ code: 'ARGUMENT' });
+            }
+            expect(page.goto).not.toHaveBeenCalled();
+        } finally { dom.window.close(); }
     });
 });

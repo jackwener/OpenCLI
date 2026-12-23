@@ -3,10 +3,19 @@ name: Security Audit
 on:
   push:
     branches: [main, dev]
+    paths:
+      - 'package.json'
+      - 'package-lock.json'
+      - '.github/workflows/security.yml'
   pull_request:
     branches: [main, dev]
+    paths:
+      - 'package.json'
+      - 'package-lock.json'
+      - '.github/workflows/security.yml'
   schedule:
     - cron: '0 9 * * 1'  # Weekly Monday 09:00 UTC
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -24,10 +33,7 @@ jobs:
       - uses: actions/setup-node@v6
         with:
           node-version: '22'
-          cache: 'npm'
 
-      - name: Install dependencies
-        run: npm ci
-
+      # npm audit operates directly on package-lock.json; no npm ci needed.
       - name: npm audit (production)
         run: npm audit --omit=dev --audit-level=high

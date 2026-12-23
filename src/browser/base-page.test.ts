@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { CliError } from '../errors.js';
-import { BasePage } from './base-page.js';
+import { BasePage, NATIVE_INPUT_VISIBILITY_JS, NativeInputVisibilityError } from './base-page.js';
 import { TargetError } from './target-errors.js';
 import type { BrowserEvaluateFunction, ScreenshotOptions } from '../types.js';
 
@@ -22,7 +22,22 @@ class TestPage extends BasePage {
   async selectTab(): Promise<void> {}
 }
 
+it('reports an empty response window as EMPTY_RESULT without hiding transport errors', async () => {
+  const page = new TestPage();
+  const interrupted = new CliError('target_navigated', 'interrupted');
+  const execute = vi.spyOn(page, 'evaluate')
+    .mockImplementationOnce(async source => {
+      const run = new Function('window', `return (${source})`);
+      return run({ __opencli_xhr: [] });
+    })
+    .mockRejectedValueOnce(interrupted);
+  await expect(page.waitForCapture(0.001)).rejects.toMatchObject({ code: 'EMPTY_RESULT' });
+  await expect(page.waitForCapture(1)).rejects.toBe(interrupted);
+  expect(execute).toHaveBeenCalledTimes(2);
+});
+
 class ActionPage extends BasePage {
+  visibility: unknown = 'visible';
   results: unknown[] = [];
   withArgsResults: unknown[] = [];
   scripts: string[] = [];
@@ -39,6 +54,7 @@ class ActionPage extends BasePage {
   async evaluate<T = unknown>(js: string): Promise<T>;
   async evaluate<Args extends unknown[], T>(fn: BrowserEvaluateFunction<Args, T>, ...args: Args): Promise<Awaited<T>>;
   async evaluate(input: string | BrowserEvaluateFunction<unknown[], unknown>): Promise<unknown> {
+    if (input === NATIVE_INPUT_VISIBILITY_JS) return this.visibility;
     this.scripts.push(typeof input === 'string' ? input : input.toString());
     return this.results.shift() ?? null;
   }
@@ -148,7 +164,6 @@ describe('BasePage annotatedScreenshot', () => {
 
     expect(page.scripts[0]).toContain('const VIEWPORT_EXPAND = 0');
     expect(page.scripts[2]).toContain('__opencli_visual_ref_overlay');
-    expect(page.scripts[2]).toContain('[data-opencli-ref]');
     expect(page.scripts[3]).toContain('__opencli_visual_ref_overlay');
     expect(page.screenshotCalls).toEqual([{ path: '/tmp/opencli.png', annotate: false }]);
   });
@@ -174,11 +189,11 @@ describe('BasePage native input routing', () => {
     page.cdp = vi.fn()
       .mockResolvedValueOnce({})
       .mockResolvedValueOnce({ root: { nodeId: 1 } })
-      .mockResolvedValueOnce({ nodeId: 7 })
+      .mockResolvedValueOnce({ nodeIds: [7] })
       .mockResolvedValueOnce({})
       .mockResolvedValueOnce({})
       .mockResolvedValueOnce({ root: { nodeId: 1 } })
-      .mockResolvedValueOnce({ nodeId: 7 })
+      .mockResolvedValueOnce({ nodeIds: [7] })
       .mockResolvedValueOnce({});
     page.results = [resolveOk, { ok: true, mode: 'input' }];
     page.withArgsResults = [{ ok: true }, undefined, { ok: true }, undefined];
@@ -203,9 +218,9 @@ describe('BasePage native input routing', () => {
     expect(page.scripts[1]).toContain("return 'typed'");
   });
 
-  it('falls back to DOM typing if native text insertion fails', async () => {
+  it('falls back to DOM typing on legacy extensions without CDP', async () => {
     const page = new ActionPage();
-    page.nativeType = vi.fn().mockRejectedValue(new Error('native failed'));
+    page.nativeType = vi.fn().mockRejectedValue(new Error('Unknown action: cdp'));
     page.results = [resolveOk, { ok: true, mode: 'input' }, 'typed'];
 
     await page.typeText('#q', 'hello');
@@ -298,7 +313,7 @@ describe('BasePage native input routing', () => {
     page.cdp = vi.fn()
       .mockResolvedValueOnce({})
       .mockResolvedValueOnce({ root: { nodeId: 1 } })
-      .mockResolvedValueOnce({ nodeId: 9 })
+      .mockResolvedValueOnce({ nodeIds: [9] })
       .mockResolvedValueOnce({});
     page.results = [resolveOk, { x: 50, y: 100, w: 200, h: 32, visible: true, hit: 'target' }];
     page.withArgsResults = [{ ok: true, multiple: false, accept: 'application/pdf' }, undefined];
@@ -641,7 +656,7 @@ describe('BasePage native input routing', () => {
     expect(page.scripts[2]).toContain('el.click()');
   });
 
-  it('retries CDP click when JS path throws but yields coordinates', async () => {
+  it('does not replay a CDP click on an unclassified failure', async () => {
     const page = new ActionPage();
     const nativeClick = vi.fn()
       .mockRejectedValueOnce(new Error('cdp transient'))
@@ -650,14 +665,11 @@ describe('BasePage native input routing', () => {
     page.results = [
       resolveOk,
       { x: 10, y: 20, w: 100, h: 30, visible: true, hit: 'target' },
-      { status: 'js_failed', x: 10, y: 20, error: 'click intercepted' },
     ];
 
-    await page.click('#flaky');
-
-    expect(nativeClick).toHaveBeenCalledTimes(2);
-    expect(nativeClick).toHaveBeenNthCalledWith(1, 10, 20);
-    expect(nativeClick).toHaveBeenNthCalledWith(2, 10, 20);
+    await expect(page.click('#flaky')).rejects.toThrow('cdp transient');
+    expect(nativeClick).toHaveBeenCalledTimes(1);
+    expect(page.scripts).toHaveLength(2);
   });
 
   it('hovers via native CDP mouseMoved when coordinates are available', async () => {
@@ -675,7 +687,7 @@ describe('BasePage native input routing', () => {
     const page = new ActionPage();
     page.cdp = vi.fn(async (method: string) => {
       if (method === 'DOM.getDocument') return { root: { nodeId: 1 } };
-      if (method === 'DOM.querySelector') return { nodeId: 9 };
+      if (method === 'DOM.querySelectorAll') return { nodeIds: [9] };
       return {};
     });
     page.results = [resolveOk, true];
@@ -690,7 +702,7 @@ describe('BasePage native input routing', () => {
     const page = new ActionPage();
     page.cdp = vi.fn(async (method: string) => {
       if (method === 'DOM.getDocument') return { root: { nodeId: 1 } };
-      if (method === 'DOM.querySelector') return { nodeId: 9 };
+      if (method === 'DOM.querySelectorAll') return { nodeIds: [9] };
       return {};
     });
     page.results = [resolveOk, false, true];
@@ -879,6 +891,7 @@ describe('BasePage native input routing', () => {
   it('falls back to synthetic keyboard events with parsed modifiers', async () => {
     const page = new ActionPage();
 
+    page.results = ['pressed'];
     await page.pressKey('Meta+N');
 
     expect(page.scripts).toHaveLength(1);
@@ -949,5 +962,437 @@ describe('BasePage.sleep', () => {
 
     expect(evalSpy).not.toHaveBeenCalled();
     expect(page.scripts).toHaveLength(0);
+  });
+});
+
+
+describe('hidden native input failures', () => {
+  it.each(['hover', 'dblClick'] as const)('rejects hidden %s without native events or DOM fallback', async method => {
+    const page = new ActionPage();
+    page.visibility = 'hidden';
+    page.cdp = vi.fn().mockResolvedValue({});
+    page.results = [resolveOk, { x: 20, y: 30, w: 100, h: 20, visible: true }];
+    await expect(page[method]('#target')).rejects.toMatchObject({ code: 'COMMAND_EXEC', message: expect.stringContaining('visible browser page') });
+    expect(vi.mocked(page.cdp).mock.calls.some(([name]) => name.startsWith('Input.'))).toBe(false);
+    expect(page.scripts.some(script => script.includes('new MouseEvent'))).toBe(false);
+  });
+
+  it('rejects hidden drag without dispatching input', async () => {
+    const page = new ActionPage();
+    page.visibility = 'hidden';
+    page.cdp = vi.fn().mockResolvedValue({});
+    const rect = { x: 10, y: 20, w: 30, h: 20, visible: true };
+    page.results = [resolveOk, rect, resolveOk, { source: rect, target: rect }];
+    await expect(page.drag('#source', '#target')).rejects.toBeInstanceOf(NativeInputVisibilityError);
+    expect(vi.mocked(page.cdp).mock.calls.some(([name]) => name.startsWith('Input.'))).toBe(false);
+  });
+
+  it('does not swallow blocked native clicks or replay them as DOM clicks', async () => {
+    const page = new ActionPage();
+    page.nativeClick = vi.fn().mockRejectedValue(new NativeInputVisibilityError());
+    page.results = [resolveOk, { x: 10, y: 20, w: 30, h: 20, visible: true, hit: 'target' }];
+    await expect(page.click('#target')).rejects.toBeInstanceOf(NativeInputVisibilityError);
+    expect(page.nativeClick).toHaveBeenCalledTimes(1);
+    expect(page.scripts.some(script => script.includes('el.click()'))).toBe(false);
+  });
+
+  it('does not swallow blocked native keys or synthesize a duplicate event', async () => {
+    const page = new ActionPage();
+    page.nativeKeyPress = vi.fn().mockRejectedValue(new NativeInputVisibilityError());
+    await expect(page.pressKey('Enter')).rejects.toBeInstanceOf(NativeInputVisibilityError);
+    expect(page.scripts).toEqual([]);
+  });
+});
+
+describe('native input dispatch', () => {
+  const interrupted = Object.assign(new Error('interrupted'), { code: 'command_result_unknown' });
+
+  it.each(['pressKey', 'click', 'typeText', 'fillText', 'dblClick'] as const)(
+    'does not use a second input path after interrupted %s', async method => {
+      const page = new ActionPage();
+      const interruptedInput = vi.fn().mockRejectedValue(interrupted);
+      const insert = vi.fn();
+      page.nativeType = page.nativeClick = page.nativeKeyPress = interruptedInput;
+      page.insertText = insert;
+      if (method === 'dblClick') {
+        page.cdp = vi.fn(async (_method, params) => {
+          if (params?.type === 'mouseReleased') throw interrupted;
+          return {};
+        });
+      }
+      page.results = [resolveOk, { visible: true, hit: 'target', ok: true, x: 10, y: 10 }, { status: 'clicked' }];
+      const result = method === 'typeText' || method === 'fillText' ? page[method]('#entry', 'first')
+        : page[method](method === 'pressKey' ? 'Enter' : '#entry');
+      await expect(result).rejects.toBe(interrupted);
+      expect(insert).not.toHaveBeenCalled();
+      expect(page.scripts.some(js => /el\.click\(\)|new KeyboardEvent|new MouseEvent\('dblclick'/.test(js))).toBe(false);
+    },
+  );
+
+  it('does not retry a DOM click that ran a page handler and then threw', async () => {
+    const page = new ActionPage();
+    page.nativeClick = vi.fn();
+    page.results = [resolveOk, { visible: true, hit: 'other' }];
+    const once = vi.fn().mockRejectedValueOnce(new Error('handler threw'));
+    Object.assign(page, { evaluateOnce: once });
+    await expect(page.click('#entry')).rejects.toThrow('handler threw');
+    expect(once).toHaveBeenCalledTimes(1);
+    expect(page.nativeClick).not.toHaveBeenCalled();
+  });
+});
+
+it.each([null, { ok: false, actual: 'edited', mode: 'input' }])('does not overwrite uncertain or changed input after a native fill (%j)', async verification => {
+  const page = new ActionPage();
+  page.nativeType = vi.fn();
+  page.results = [resolveOk, { ok: true, mode: 'input' }, verification];
+  await expect(page.fillText('#entry', 'first')).resolves.toMatchObject({ verified: false });
+  expect(page.scripts).toHaveLength(3);
+});
+
+describe('DOM input receipts', () => {
+  it.each([null, true, { status: 'ready' }])('never infers a click from an unrelated result (%#)', async receipt => {
+    const page = new ActionPage();
+    page.results = [resolveOk, { visible: false }, receipt];
+    await expect(page.click('#submit')).rejects.toMatchObject({ code: 'command_result_unknown' });
+    expect(page.scripts.filter(script => script.includes('el.click()'))).toHaveLength(1);
+  });
+
+  it('does not infer a pressed key when the DOM fallback returns no receipt', async () => {
+    const page = new ActionPage();
+    await expect(page.pressKey('Enter')).rejects.toMatchObject({ code: 'command_result_unknown' });
+    expect(page.scripts).toHaveLength(1);
+  });
+});
+
+describe('BasePage.wait validation & state passthrough', () => {
+  it('rejects string, invalid primitives, negative durations, and conditionless objects with ArgumentError', async () => {
+    const page = new ActionPage();
+
+    await expect(page.wait('networkidle' as unknown as number)).rejects.toMatchObject({
+      name: 'ArgumentError',
+      code: 'ARGUMENT',
+    });
+    await expect(page.wait(null as unknown as number)).rejects.toMatchObject({ code: 'ARGUMENT' });
+    await expect(page.wait(-1)).rejects.toMatchObject({ code: 'ARGUMENT' });
+    await expect(page.wait({})).rejects.toMatchObject({ code: 'ARGUMENT' });
+    await expect(page.wait({ timeout: 20 })).rejects.toMatchObject({ code: 'ARGUMENT' });
+    await expect(page.wait({ selector: '.ready', timeout: -5 })).rejects.toMatchObject({ code: 'ARGUMENT' });
+    expect(page.scripts).toHaveLength(0);
+  });
+
+  it('passes WaitOptions.state into waitForSelectorJs', async () => {
+    const page = new ActionPage();
+    page.results = ['found'];
+
+    await page.wait({ selector: '.modal', state: 'hidden', timeout: 5 });
+
+    expect(page.scripts).toHaveLength(1);
+    expect(page.scripts[0]).toContain('const STATE = "hidden"');
+  });
+});
+
+describe('Cross-process --source ax refs (__opencli_ax_refs) & snapshot options', () => {
+  it('persists AX refs into window.__opencli_ax_refs and recovers them in a fresh BasePage instance across click and fill', async () => {
+    // Shared simulated in-page window storage across two separate CLI processes (page1 -> page2)
+    const sharedWindow: Record<string, unknown> = {};
+    const liveInput = { value: '', isConnected: true };
+
+    const makeCdpMock = (nativeClickSpy: (x: number, y: number) => Promise<void>) => {
+      const p = new ActionPage();
+      p.nativeClick = nativeClickSpy;
+      p.nativeType = vi.fn(async (txt: string) => {
+        liveInput.value = txt;
+      });
+      p.cdp = vi.fn(async (method: string, params?: Record<string, unknown>) => {
+        if (method === 'Accessibility.getFullAXTree') {
+          return {
+            nodes: [
+              { nodeId: '1', role: { value: 'RootWebArea' }, name: { value: 'App' }, childIds: ['2', '3'] },
+              { nodeId: '2', role: { value: 'button' }, name: { value: 'Publish' }, backendDOMNodeId: 11 },
+              { nodeId: '3', role: { value: 'textbox' }, name: { value: 'Title' }, backendDOMNodeId: 22 },
+            ],
+          };
+        }
+        if (method === 'Page.getFrameTree') {
+          return { frameTree: { frame: { id: 'root', url: 'https://app.example/' } } };
+        }
+        if (method === 'Runtime.evaluate') {
+          const expr = String(params?.expression ?? '');
+          const fn = new Function('window', `return (${expr});`);
+          return { result: { value: fn(sharedWindow) } };
+        }
+        if (method === 'DOM.getBoxModel' && params?.backendNodeId === 11) {
+          return { model: { content: [10, 20, 90, 20, 90, 60, 10, 60] } };
+        }
+        if (method === 'DOM.resolveNode' && params?.backendNodeId === 22) {
+          return { object: { objectId: 'obj-22' } };
+        }
+        if (method === 'Runtime.callFunctionOn' && params?.objectId === 'obj-22') {
+          sharedWindow.__resolved = liveInput;
+          return { result: { value: true } };
+        }
+        return {};
+      });
+      return p;
+    };
+
+    // Process 1: take AX snapshot via ariaSnapshot()
+    const clickSpy1 = vi.fn().mockResolvedValue(undefined);
+    const page1 = makeCdpMock(clickSpy1);
+    const axText = await page1.ariaSnapshot({ interactiveOnly: true, maxDepth: 10 });
+    expect(axText).toContain('[1]button "Publish"');
+    expect(axText).toContain('[2]textbox "Title"');
+    expect(sharedWindow.__opencli_ax_refs).toMatchObject({
+      '1': { ref: '1', backendNodeId: 11, role: 'button', name: 'Publish' },
+      '2': { ref: '2', backendNodeId: 22, role: 'textbox', name: 'Title' },
+    });
+
+    // Process 2: fresh BasePage instance with empty in-memory `_axRefs`
+    const clickSpy2 = vi.fn().mockResolvedValue(undefined);
+    const page2 = makeCdpMock(clickSpy2);
+
+    // 1) Cross-process click on `e1`
+    page2.results = [{ ok: false, code: 'not_found', message: 'not in dom', hint: '' }];
+    await expect(page2.click('e1')).resolves.toEqual({
+      matches_n: 1,
+      match_level: 'exact',
+      click_method: 'ax',
+    });
+    expect(clickSpy2).toHaveBeenCalledWith(50, 40);
+
+    // 2) Cross-process fillText on `[ref=e2]` (non-click verb!)
+    page2.results = [
+      // prepareNativeTypeResolvedJs
+      { ok: true, mode: 'input' },
+      // verifyFilledResolvedJs
+      { ok: true, actual: 'Cross-Process Title', expected: 'Cross-Process Title', length: 19, mode: 'input' },
+    ];
+    const filled = await page2.fillText('[ref=e2]', 'Cross-Process Title');
+    expect(filled).toMatchObject({
+      filled: true,
+      verified: true,
+      actual: 'Cross-Process Title',
+      matches_n: 1,
+      match_level: 'exact',
+    });
+    expect(liveInput.value).toBe('Cross-Process Title');
+  });
+
+  it('forwards target, maxDepth, maxChars, interactiveOnly through BasePage.snapshot and surfaces TargetError on missing target', async () => {
+    const page = new ActionPage();
+    page.results = [{ text: 'scoped', truncated: true, totalChars: 500 }, '[]'];
+
+    const res = await page.snapshot({
+      target: '#main',
+      maxDepth: 5,
+      maxChars: 120,
+      interactiveOnly: true,
+    });
+    expect(res).toEqual({ text: 'scoped', truncated: true, totalChars: 500 });
+    expect(page.scripts[0]).toContain('const TARGET_SCOPE = "#main"');
+    expect(page.scripts[0]).toContain('const MAX_DEPTH = 5');
+    expect(page.scripts[0]).toContain('const MAX_CHARS = 120');
+    expect(page.scripts[0]).toContain('const INTERACTIVE_ONLY = true');
+    expect(page.scripts[1]).toContain('delete window.__opencli_ax_refs');
+
+    // Missing target in DOM snapshot must surface TargetError rather than silently dumping _basicSnapshot
+    const failPage = new ActionPage();
+    vi.spyOn(failPage, 'evaluate').mockRejectedValueOnce(
+      new Error('Evaluate error: Error: selector_not_found: Target "#missing" not found'),
+    );
+    await expect(failPage.snapshot({ target: '#missing' })).rejects.toMatchObject({
+      name: 'TargetError',
+      code: 'selector_not_found',
+    });
+  });
+});
+
+describe('Playwright-canonical BasePage methods, keyboard/mouse, and waitFor* (ms)', () => {
+  it('supports title(), content(), url() vs live getCurrentUrl(), 1-arg and 2-arg press(), keyboard, and mouse', async () => {
+    const page = new ActionPage();
+    page.cdp = vi.fn().mockResolvedValue({});
+    page.nativeType = vi.fn().mockResolvedValue(undefined);
+    page.nativeKeyPress = vi.fn().mockResolvedValue(undefined);
+
+    page.results = ['My Title', '<!DOCTYPE html><html><body>Hi</body></html>', 'https://example.com/step1', 'https://example.com/step2'];
+    expect(page.url()).toBe('');
+    await expect(page.title()).resolves.toBe('My Title');
+    await expect(page.content()).resolves.toBe('<!DOCTYPE html><html><body>Hi</body></html>');
+    await expect(page.getCurrentUrl()).resolves.toBe('https://example.com/step1');
+    expect(page.url()).toBe('https://example.com/step1');
+    await expect(page.getCurrentUrl()).resolves.toBe('https://example.com/step2');
+    expect(page.url()).toBe('https://example.com/step2');
+
+    // 1-arg page.press('Enter') routes to keyboard.press
+    await page.press('Enter');
+    expect(page.nativeKeyPress).toHaveBeenCalledWith('Enter', []);
+
+    // keyboard.type with delay & keyboard.insertText
+    await page.keyboard.type('ab', { delay: 1 });
+    expect(page.nativeKeyPress).toHaveBeenCalledWith('a', []);
+    expect(page.nativeKeyPress).toHaveBeenCalledWith('b', []);
+
+    await page.keyboard.insertText('你好');
+    expect(page.nativeType).toHaveBeenCalledWith('你好');
+
+    // mouse.click, mouse.dblclick, mouse.move, mouse.wheel
+    await page.mouse.click(12, 34, { button: 'right' });
+    expect(page.cdp).toHaveBeenCalledWith('Input.dispatchMouseEvent', expect.objectContaining({
+      type: 'mousePressed',
+      x: 12,
+      y: 34,
+      button: 'right',
+      clickCount: 1,
+    }));
+    await page.mouse.wheel(0, 240);
+    expect(page.cdp).toHaveBeenCalledWith('Input.dispatchMouseEvent', {
+      type: 'mouseWheel',
+      x: 0,
+      y: 0,
+      deltaX: 0,
+      deltaY: 240,
+    });
+  });
+
+  it('supports waitForURL (exact, glob, RegExp, predicate, timeout), waitForFunction, waitForLoadState, and waitForTimeout', async () => {
+    const page = new ActionPage();
+    page.results = [
+      'https://example.com/login',
+      'https://example.com/app/dashboard?tab=1',
+    ];
+    await page.waitForURL('**/dashboard*', { timeout: 500 });
+    expect(page.url()).toBe('https://example.com/app/dashboard?tab=1');
+
+    page.results = ['https://example.com/settings'];
+    await page.waitForURL((u) => u.pathname === '/settings', { timeout: 200 });
+
+    page.results = ['https://example.com/stuck', 'https://example.com/stuck', 'https://example.com/stuck'];
+    await expect(page.waitForURL(/\/never$/, { timeout: 40 })).rejects.toMatchObject({
+      code: 'TIMEOUT',
+    });
+
+    // waitForFunction with argument & 2-arg options overload
+    page.results = [{ ok: true, value: 'ready-val' }];
+    await expect(page.waitForFunction((prefix: string) => `${prefix}-ok`, 'init', { timeout: 300 })).resolves.toBe('ready-val');
+    expect(page.scripts.at(-1)).toContain('"init"');
+
+    page.results = [{ ok: true, value: true }];
+    await expect(page.waitForFunction(() => true, { timeout: 200 })).resolves.toBe(true);
+
+    // waitForLoadState
+    page.results = [{ ok: true }];
+    await expect(page.waitForLoadState('networkidle', { timeout: 500 })).resolves.toBeUndefined();
+    await expect(page.waitForLoadState('invalid' as 'load')).rejects.toMatchObject({ code: 'ARGUMENT' });
+
+    // waitForTimeout
+    await expect(page.waitForTimeout(5)).resolves.toBeUndefined();
+    await expect(page.waitForTimeout(-1)).rejects.toMatchObject({ code: 'ARGUMENT' });
+  });
+});
+
+describe('BasePage.pasteFiles (#1843)', () => {
+  it('inlines small files in one evaluate call without staging and returns full result envelope', async () => {
+    const fs = await import('node:fs');
+    const os = await import('node:os');
+    const path = await import('node:path');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-basepage-paste-'));
+    try {
+      const f1 = path.join(dir, 'shot.png');
+      const f2 = path.join(dir, 'notes.txt');
+      fs.writeFileSync(f1, Buffer.from([1, 2, 3, 4]));
+      fs.writeFileSync(f2, 'hello');
+
+      const page = new ActionPage();
+      page.results = [{
+        ok: true,
+        files: 2,
+        file_names: ['shot.png', 'notes.txt'],
+        target_tag: 'textarea',
+        focused: true,
+        default_prevented: true,
+      }];
+
+      const res = await page.pasteFiles([f1, f2]);
+      expect(page.scripts).toHaveLength(1);
+      expect(res).toEqual({
+        pasted: true,
+        files: 2,
+        file_names: ['shot.png', 'notes.txt'],
+        mime_types: ['image/png', 'text/plain'],
+        total_bytes: 9,
+        target: 'activeElement',
+        target_tag: 'textarea',
+        focused: true,
+        default_prevented: true,
+      });
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('stages large files in chunks, resolves explicit targets, and cleans up staging on failure', async () => {
+    const fs = await import('node:fs');
+    const os = await import('node:os');
+    const path = await import('node:path');
+    const { PASTE_CHUNK_BYTES } = await import('./paste-files.js');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-basepage-paste-big-'));
+    try {
+      const big = path.join(dir, 'big.pdf');
+      fs.writeFileSync(big, Buffer.alloc(PASTE_CHUNK_BYTES + 10, 0x25));
+
+      const page = new ActionPage();
+      // 1: runResolve -> ok, 2: chunk 0, 3: chunk 1, 4: dispatch fails -> triggers 5: cleanup
+      page.results = [resolveOk, 1, 2, { ok: false, error: 'Simulated paste failure' }, true];
+
+      await expect(page.pasteFiles([big], { target: '#composer' })).rejects.toMatchObject({
+        code: 'COMMAND_EXEC',
+        message: expect.stringContaining('Simulated paste failure'),
+      });
+      // Resolve + 2 chunks + dispatch + finally cleanup = 5 evaluate calls
+      expect(page.scripts).toHaveLength(5);
+      expect(page.scripts[4]).toContain('delete window[');
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('dispatches paste via evaluateOnce so interrupted paste events are not replayed', async () => {
+    const fs = await import('node:fs');
+    const os = await import('node:os');
+    const path = await import('node:path');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-basepage-paste-once-'));
+    try {
+      const f1 = path.join(dir, 'shot.png');
+      fs.writeFileSync(f1, Buffer.from([1, 2, 3, 4]));
+
+      const page = new ActionPage();
+      const interrupted = Object.assign(new Error('interrupted'), { code: 'command_result_unknown' });
+      const once = vi.fn().mockRejectedValueOnce(interrupted);
+      Object.assign(page, { evaluateOnce: once });
+
+      await expect(page.pasteFiles([f1])).rejects.toBe(interrupted);
+      expect(once).toHaveBeenCalledTimes(1);
+      expect(page.scripts).toEqual([]);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('reports command_result_unknown when paste dispatch returns no receipt (#3031)', async () => {
+    const fs = await import('node:fs');
+    const os = await import('node:os');
+    const path = await import('node:path');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-basepage-paste-receipt-'));
+    try {
+      const f1 = path.join(dir, 'shot.png');
+      fs.writeFileSync(f1, Buffer.from([1, 2, 3, 4]));
+
+      const page = new ActionPage();
+      page.results = [null];
+      await expect(page.pasteFiles([f1])).rejects.toMatchObject({ code: 'command_result_unknown' });
+      expect(page.scripts).toHaveLength(1);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

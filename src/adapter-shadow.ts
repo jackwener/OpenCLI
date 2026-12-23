@@ -3,6 +3,8 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { ManifestEntry } from './manifest-types.js';
+import { getUserClisDir } from './config-paths.js';
+import { isDirectoryEntrySync, isFileEntrySync } from './fs-dirent.js';
 import { findPackageRoot, getCliManifestPath } from './package-paths.js';
 
 export type AdapterShadow = {
@@ -44,20 +46,21 @@ function loadBuiltinCommandFiles(builtinClisDir: string): Set<string> {
 }
 
 export function findShadowedUserAdapters(opts: AdapterShadowOptions = {}): AdapterShadow[] {
-  const userClisDir = opts.userClisDir ?? path.join(os.homedir(), '.opencli', 'clis');
+  const userClisDir = opts.userClisDir ?? getUserClisDir();
   const builtinClisDir = opts.builtinClisDir ?? defaultBuiltinClisDir();
   const builtinCommandFiles = loadBuiltinCommandFiles(builtinClisDir);
   const shadows: AdapterShadow[] = [];
 
   for (const siteEntry of safeReaddir(userClisDir)) {
-    if (!siteEntry.isDirectory()) continue;
     const site = siteEntry.name;
     const userSiteDir = path.join(userClisDir, site);
+    if (!isDirectoryEntrySync(siteEntry, userSiteDir)) continue;
     const builtinSiteDir = path.join(builtinClisDir, site);
 
     for (const commandEntry of safeReaddir(userSiteDir)) {
-      if (!commandEntry.isFile() || !commandEntry.name.endsWith('.js')) continue;
+      if (!commandEntry.name.endsWith('.js')) continue;
       const userPath = path.join(userSiteDir, commandEntry.name);
+      if (!isFileEntrySync(commandEntry, userPath)) continue;
       const builtinPath = path.join(builtinSiteDir, commandEntry.name);
       const builtinResolved = path.resolve(builtinPath);
       if (!builtinCommandFiles.has(builtinResolved)) continue;

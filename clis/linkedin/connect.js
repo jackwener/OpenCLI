@@ -1,12 +1,6 @@
 import { cli, Strategy } from '@jackwener/opencli/registry';
 import { ArgumentError, AuthRequiredError, CommandExecutionError } from '@jackwener/opencli/errors';
-import { unwrapEvaluateResult } from './shared.js';
-
-const LINKEDIN_DOMAIN = 'www.linkedin.com';
-
-function normalizeWhitespace(value) {
-    return String(value ?? '').replace(/[\u00a0\u202f]/g, ' ').replace(/\s+/g, ' ').trim();
-}
+import { LINKEDIN_DOMAIN, normalizeWhitespace, unwrapEvaluateResult } from './shared.js';
 
 function normalizeName(value) {
     return normalizeWhitespace(value)

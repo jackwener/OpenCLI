@@ -41,17 +41,18 @@ describe('Error type hierarchy', () => {
     expect(err.hint).toContain('https://bilibili.com');
   });
 
-  it('AuthRequiredError accepts custom message', () => {
-    const err = new AuthRequiredError('x.com', 'No ct0 cookie found');
+  it('AuthRequiredError preserves a custom message and recovery hint in the error envelope', () => {
+    const err = new AuthRequiredError('x.com', 'No ct0 cookie found', 'Run opencli x login-api');
     expect(err.message).toBe('No ct0 cookie found');
-    expect(err.hint).toContain('https://x.com');
+    expect(toEnvelope(err).error).toMatchObject({ code: 'AUTH_REQUIRED', help: 'Run opencli x login-api', exitCode: 77 });
   });
 
   it('TimeoutError has correct code and hint', () => {
     const err = new TimeoutError('bilibili/hot', 60);
     expect(err.code).toBe('TIMEOUT');
     expect(err.message).toBe('bilibili/hot timed out after 60s');
-    expect(err.hint).toContain('timeout');
+    expect(err.hint).toContain('OPENCLI_BROWSER_COMMAND_TIMEOUT');
+    expect(err.hint).not.toContain('--timeout');
   });
 
   it('ArgumentError has correct code', () => {
@@ -121,7 +122,7 @@ describe('toEnvelope', () => {
 
 
   it('passes through cross-package CliError copies (duck-typed shape)', () => {
-    // Simulates a CliError thrown by a plugin that resolves its own copy of
+    // Simulates a CliError thrown by a user adapter that resolves its own copy of
     // @jackwener/opencli — different class identity, same shape.
     class ForeignCliError extends Error {
       code = 'INVALID_ARGS';

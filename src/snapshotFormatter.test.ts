@@ -6,7 +6,7 @@
  */
 
 import { describe, it, expect } from 'vitest';
-import { formatSnapshot } from './snapshotFormatter.js';
+import { formatSnapshot, formatSnapshotWithMeta } from './snapshotFormatter.js';
 
 // ---------------------------------------------------------------------------
 // Fixtures: sanitized excerpts from real aria snapshots
@@ -573,6 +573,26 @@ describe('formatSnapshot', () => {
 
       // Depth-limited should be very compact
       expect(resultLines).toBeLessThan(50);
+    });
+  });
+
+  describe('target scoping and maxChars budgeting', () => {
+    it('scopes formatted snapshot to target ref or Playwright role selector and caps maxChars', () => {
+      const scopedByRef = formatSnapshot(GITHUB_NAV, { target: 'e19' });
+      expect(scopedByRef).toContain('navigation "Breadcrumbs"');
+      expect(scopedByRef).toContain('link "Dashboard"');
+      expect(scopedByRef).not.toContain('Skip to content');
+
+      const scopedByRole = formatSnapshot(GITHUB_REPOS, { target: 'role=search[name="Top repositories"]' });
+      expect(scopedByRole).toContain('search "Top repositories"');
+      expect(scopedByRole).toContain('textbox "Find a repository…"');
+      expect(scopedByRole).not.toContain('jackwener/opencli');
+
+      const full = formatSnapshot(GITHUB_REPOS);
+      const budgeted = formatSnapshotWithMeta(GITHUB_REPOS, { maxChars: 110 });
+      expect(budgeted.truncated).toBe(true);
+      expect(budgeted.totalChars).toBe(full.length);
+      expect(budgeted.text.length).toBeLessThanOrEqual(110);
     });
   });
 });

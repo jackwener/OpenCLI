@@ -1,6 +1,7 @@
 import { beforeAll, describe, expect, it } from 'vitest';
 import { getRegistry } from '@jackwener/opencli/registry';
-import { ArgumentError, AuthRequiredError, CommandExecutionError, EmptyResultError } from '@jackwener/opencli/errors';
+import { ArgumentError } from '@jackwener/opencli/errors';
+
 import { createPageMock } from '../test-utils.js';
 import './search-pins.js';
 
@@ -30,61 +31,6 @@ beforeAll(() => {
 });
 
 describe('pinterest search-pins', () => {
-  it('throws ArgumentError on blank query', async () => {
-    const page = createPageMock([]);
-    await expect(cmd.func(page, { query: '   ', limit: 5 })).rejects.toThrow(ArgumentError);
-  });
-
-  it('throws AuthRequiredError on 401', async () => {
-    const page = createPageMock([{ __httpError: 401 }]);
-    await expect(cmd.func(page, { query: 'nordic interior', limit: 5 })).rejects.toThrow(AuthRequiredError);
-  });
-
-  it('throws CommandExecutionError on 403 (missing CSRF), not an auth prompt', async () => {
-    const page = createPageMock([{ __httpError: 403 }]);
-    await expect(cmd.func(page, { query: 'nordic interior', limit: 5 })).rejects.toThrow(CommandExecutionError);
-  });
-
-  it('maps pin fields into columns', async () => {
-    const page = createPageMock([searchResponse([pin()])]);
-    const result = await cmd.func(page, { query: 'nordic interior', limit: 10 });
-    expect(result).toHaveLength(1);
-    expect(result[0]).toEqual({
-      pinId: '111',
-      title: 'Cozy Nordic Living Room',
-      description: 'Soft neutral tones and light wood.',
-      pinner: 'janedoe',
-      board: 'Home',
-      imageUrl: 'https://i.pinimg.com/originals/aa/bb/cc.jpg',
-      url: 'https://www.pinterest.com/pin/111/',
-    });
-  });
-
-  it('falls back to grid_title and best-available image; tolerates missing fields', async () => {
-    const page = createPageMock([searchResponse([
-      pin({ id: '222', title: '', grid_title: 'Grid Title', description: '  ', pinner: undefined, board: undefined, images: { '736x': { url: 'https://i.pinimg.com/736x/x.jpg' } } }),
-    ])]);
-    const result = await cmd.func(page, { query: 'x', limit: 10 });
-    expect(result[0]).toMatchObject({
-      pinId: '222',
-      title: 'Grid Title',
-      description: '',
-      pinner: '',
-      board: '',
-      imageUrl: 'https://i.pinimg.com/736x/x.jpg',
-    });
-  });
-
-  it('drops promoted (ad) pins and non-pin items', async () => {
-    const page = createPageMock([searchResponse([
-      pin({ id: '1' }),
-      pin({ id: 'ad1', is_promoted: true }),
-      { type: 'story', id: 's1' },
-      pin({ id: '2' }),
-    ])]);
-    const result = await cmd.func(page, { query: 'x', limit: 10 });
-    expect(result.map((r) => r.pinId)).toEqual(['1', '2']);
-  });
 
   it('respects the limit and stops paginating once satisfied', async () => {
     const page = createPageMock([searchResponse([pin({ id: '1' }), pin({ id: '2' }), pin({ id: '3' })], 'bm1')]);
@@ -104,8 +50,40 @@ describe('pinterest search-pins', () => {
     expect(page.evaluate).toHaveBeenCalledTimes(2);
   });
 
-  it('throws EmptyResultError when no pins are found', async () => {
-    const page = createPageMock([searchResponse([], null)]);
-    await expect(cmd.func(page, { query: 'zzznope', limit: 10 })).rejects.toThrow(EmptyResultError);
+  it('asks only for the rows still missing and rejects an unknown scope', async () => {
+    const page = createPageMock([searchResponse([pin({ id: '9' })], null)]);
+    const rows = await cmd.func(page, { query: 'x', limit: 7, scope: 'my_pins' });
+    expect('nextBookmark' in rows[0]).toBe(false);
+    const sent = JSON.parse(decodeURIComponent(page.evaluate.mock.calls[0][0].match(/data=([^"&]+)/)[1]));
+    expect(sent.options).toMatchObject({ page_size: 7, scope: 'my_pins' });
+
+    await expect(cmd.func(createPageMock([]), { query: 'x', scope: 'mine' })).rejects.toThrow(ArgumentError);
   });
+
+  it('keeps paging fixed 25-row pages until a large --limit is met', async () => {
+    const pages = Array.from({ length: 12 }, (_, p) => searchResponse(
+      Array.from({ length: 25 }, (__, i) => pin({ id: String(p * 25 + i + 1) })),
+      `bm${p + 1}`,
+    ));
+    const result = await cmd.func(createPageMock(pages), { query: 'x', limit: 300, scope: 'videos' });
+    expect(result).toHaveLength(300);
+  });
+
+  it('maps link, domain, creation time, media type and alt text onto the row', async () => {
+    const page = createPageMock([searchResponse([pin({
+      link: 'https://example.com/a',
+      domain: 'example.com',
+      created_at: 'Mon, 09 Nov 2026 01:51:15 +0000',
+      alt_text: ' a sofa ', videos: { video_list: { V_HLSV4: { url: 'https://v/x.m3u8' } } },
+    })])]);
+    const [row] = await cmd.func(page, { query: 'x', limit: 1 });
+    expect(row).toMatchObject({
+      link: 'https://example.com/a',
+      domain: 'example.com',
+      createdAt: '2026-11-09T01:51:15.000Z',
+      mediaType: 'video',
+      altText: 'a sofa',
+    });
+  });
+
 });

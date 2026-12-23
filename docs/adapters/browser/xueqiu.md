@@ -61,5 +61,6 @@ opencli xueqiu feed -v
 
 - `fund-holdings` exposes both market value and share fields (`volume`, `usableRemainShare`)
 - `fund-snapshot -f json` is the easiest way to persist a full account snapshot for later analysis or diffing
-- `comments` returns stock-scoped discussion posts from the symbol page, not reply threads under one parent post
+- `comments` returns stock-scoped discussion posts with a stable decimal `id`. Post and author IDs are read without rounding. Failed envelopes never supply rows. A missing or invalid count is `null`. A reported zero stays `0`.
+- For `comments`, `hot` and `search`, inspect the failing route’s HTTP status and response shape. A successful `whoami` only confirms that the account page works.
 - If the commands return empty data, first confirm the logged-in browser can directly see the Danjuan asset page

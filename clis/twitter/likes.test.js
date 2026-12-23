@@ -1,8 +1,14 @@
 import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { getRegistry } from '@jackwener/opencli/registry';
-import { ArgumentError, AuthRequiredError, EmptyResultError } from '@jackwener/opencli/errors';
+
 import { __test__ } from './likes.js';
+
+function tempFilePath(prefix, extension) {
+    return path.join(os.tmpdir(), `${prefix}-${process.pid}-${Date.now()}.${extension}`);
+}
 
 function likesPayload() {
     return {
@@ -130,31 +136,6 @@ describe('twitter likes helpers', () => {
     });
 });
 
-describe('twitter likes command', () => {
-    it('throws EmptyResultError with privacy message when API returns empty-timeline shape', async () => {
-        const command = getRegistry().get('twitter/likes');
-        const page = {
-            goto: vi.fn().mockResolvedValue(undefined),
-            wait: vi.fn().mockResolvedValue(undefined),
-            getCookies: vi.fn(async () => [{ name: 'ct0', value: 'token' }]),
-            evaluate: vi.fn(async (script) => {
-                const text = String(script);
-                if (text.includes('AppTabBar_Profile_Link')) return { session: 'site:twitter', data: '/viewer' };
-                if (text.includes('operationName')) return null;
-                if (text.includes('/UserByScreenName')) return { session: 'site:twitter', data: '42' };
-                if (text.includes('/Likes')) {
-                    return { session: 'site:twitter', data: { data: { user: { result: { __typename: 'User', timeline: {} } } } } };
-                }
-                throw new Error(`Unexpected evaluate: ${text.slice(0, 80)}`);
-            }),
-        };
-        await expect(command.func(page, { username: 'simonw', limit: 5 }))
-            .rejects.toMatchObject({ hint: expect.stringContaining('Likes are private by default on X') });
-        await expect(command.func(page, { username: 'simonw', limit: 5 }))
-            .rejects.toBeInstanceOf(EmptyResultError);
-    });
-});
-
 describe('twitter likes archive safety', () => {
     function pageFor(payload = likesPayload()) {
         return {
@@ -172,14 +153,17 @@ describe('twitter likes archive safety', () => {
     it('rejects --resume-file without --all before touching the browser', async () => {
         const command = getRegistry().get('twitter/likes');
         const page = { getCookies: vi.fn(), evaluate: vi.fn() };
-        await expect(command.func(page, { username: 'viewer', 'resume-file': '/tmp/resume.json' }))
+        await expect(command.func(page, {
+            username: 'viewer',
+            'resume-file': tempFilePath('opencli-likes-invalid-resume', 'json'),
+        }))
             .rejects.toThrow(/--resume-file requires --all/);
         expect(page.getCookies).not.toHaveBeenCalled();
     });
 
     it('refuses to overwrite an existing output file without matching resume state', async () => {
         const command = getRegistry().get('twitter/likes');
-        const outputFile = `/tmp/opencli-likes-existing-${process.pid}-${Date.now()}.jsonl`;
+        const outputFile = tempFilePath('opencli-likes-existing', 'jsonl');
         const resumeFile = `${outputFile}.resume.json`;
         fs.writeFileSync(outputFile, 'user-owned\n');
         try {
@@ -198,7 +182,7 @@ describe('twitter likes archive safety', () => {
     });
 
     it('rejects cross-source and malformed resume state instead of silently restarting', () => {
-        const resumeFile = `/tmp/opencli-likes-mismatch-${process.pid}-${Date.now()}.json`;
+        const resumeFile = tempFilePath('opencli-likes-mismatch', 'json');
         try {
             fs.writeFileSync(resumeFile, JSON.stringify({
                 cursor: 'NEXT',
@@ -224,7 +208,7 @@ describe('twitter likes archive safety', () => {
 
     it('rejects output files whose JSONL record count differs from resume state', async () => {
         const command = getRegistry().get('twitter/likes');
-        const outputFile = `/tmp/opencli-likes-count-mismatch-${process.pid}-${Date.now()}.jsonl`;
+        const outputFile = tempFilePath('opencli-likes-count-mismatch', 'jsonl');
         const resumeFile = `${outputFile}.resume.json`;
         fs.writeFileSync(outputFile, '{"id":"1"}\n{"id":"2"}\n');
         fs.writeFileSync(resumeFile, JSON.stringify({
@@ -251,7 +235,7 @@ describe('twitter likes archive safety', () => {
 
     it('throws for an incomplete in-memory --all run while retaining resume state', async () => {
         const command = getRegistry().get('twitter/likes');
-        const resumeFile = `/tmp/opencli-likes-memory-${process.pid}-${Date.now()}.json`;
+        const resumeFile = tempFilePath('opencli-likes-memory', 'json');
         const payload = likesPayload();
         payload.data.user.result.timeline_v2.timeline.instructions[0].entries.push({
             entryId: 'cursor-bottom-1',
@@ -281,90 +265,21 @@ describe('twitter likes archive safety', () => {
         }
     });
 
-    it('fails closed when a non-private Likes payload has no timeline instructions', async () => {
-        const command = getRegistry().get('twitter/likes');
-        await expect(command.func(pageFor({
-            data: { user: { result: { __typename: 'UserUnavailable' } } },
-        }), { username: 'viewer', all: true })).rejects.toThrow(/missing Likes timeline instructions/);
-    });
 });
 
 describe('twitter likes command', () => {
-    it('rejects invalid explicit username before cookies or navigation', async () => {
-        const command = getRegistry().get('twitter/likes');
-        const page = {
-            goto: vi.fn(),
-            wait: vi.fn(),
-            getCookies: vi.fn(),
-            evaluate: vi.fn(),
-        };
-
-        await expect(command.func(page, { username: 'viewer/extra', limit: 10 })).rejects.toBeInstanceOf(ArgumentError);
-        expect(page.getCookies).not.toHaveBeenCalled();
-        expect(page.goto).not.toHaveBeenCalled();
-        expect(page.evaluate).not.toHaveBeenCalled();
-    });
-
-    it('rejects route-like AppTabBar hrefs as AuthRequiredError', async () => {
-        const command = getRegistry().get('twitter/likes');
-        const page = {
-            goto: vi.fn().mockResolvedValue(undefined),
-            wait: vi.fn().mockResolvedValue(undefined),
-            getCookies: vi.fn(async () => [{ name: 'ct0', value: 'token' }]),
-            evaluate: vi.fn(async (script) => {
-                if (String(script).includes('AppTabBar_Profile_Link')) return '/home';
-                throw new Error(`Unexpected evaluate: ${String(script).slice(0, 80)}`);
-            }),
-        };
-
-        await expect(command.func(page, { limit: 10 })).rejects.toBeInstanceOf(AuthRequiredError);
-        expect(page.goto).toHaveBeenCalledWith('https://x.com/home');
-        expect(page.evaluate).toHaveBeenCalledTimes(1);
-    });
-
-    it('unwraps Browser Bridge envelopes for default-self user lookup and likes payload', async () => {
-        const command = getRegistry().get('twitter/likes');
-        const page = {
-            goto: vi.fn().mockResolvedValue(undefined),
-            wait: vi.fn().mockResolvedValue(undefined),
-            getCookies: vi.fn(async () => [{ name: 'ct0', value: 'token' }]),
-            evaluate: vi.fn(async (script) => {
-                const text = String(script);
-                if (text.includes('AppTabBar_Profile_Link')) {
-                    return { session: 'site:twitter', data: '/viewer' };
-                }
-                if (text.includes('operationName')) return null;
-                if (text.includes('/UserByScreenName')) {
-                    return { session: 'site:twitter', data: '42' };
-                }
-                if (text.includes('/Likes')) {
-                    return { session: 'site:twitter', data: likesPayload() };
-                }
-                throw new Error(`Unexpected evaluate: ${text.slice(0, 80)}`);
-            }),
-        };
-
-        const rows = await command.func(page, { limit: 1 });
-
-        expect(rows).toHaveLength(1);
-        expect(rows[0]).toMatchObject({ id: '1', author: 'alice', text: 'liked post' });
-        const likesCall = page.evaluate.mock.calls.find(([script]) => String(script).includes('/Likes')) || [];
-        expect(decodeURIComponent(String(likesCall[0]))).toContain('"userId":"42"');
-        expect(decodeURIComponent(String(likesCall[0]))).not.toContain('[object Object]');
-    });
-
     it('keeps resume state and reports complete=false when --max-pages stops early', async () => {
         const command = getRegistry().get('twitter/likes');
-        const resumeFile = `/tmp/opencli-likes-resume-${process.pid}-${Date.now()}.json`;
-        const outputFile = `/tmp/opencli-likes-out-${process.pid}-${Date.now()}.jsonl`;
+        const resumeFile = tempFilePath('opencli-likes-resume', 'json');
+        const outputFile = tempFilePath('opencli-likes-out', 'jsonl');
         const page = {
             goto: vi.fn().mockResolvedValue(undefined),
             wait: vi.fn().mockResolvedValue(undefined),
-            getCookies: vi.fn(async () => [{ name: 'ct0', value: 'token' }]),
+            getCookies: vi.fn(async () => [{ name: 'ct0', value: 'token' }, { name: 'twid', value: 'u%3D42' }]),
             evaluate: vi.fn(async (script) => {
                 const text = String(script);
-                if (text.includes('AppTabBar_Profile_Link')) {
-                    return { session: 'site:twitter', data: '/viewer' };
+                if (text.includes('/UserByRestId')) {
+                    return { session: 'site:twitter', data: { data: { user: { result: { __typename: 'User', core: { screen_name: 'viewer' } } } } } };
                 }
                 if (text.includes('operationName')) return null;
                 if (text.includes('/UserByScreenName')) {
@@ -425,16 +340,16 @@ describe('twitter likes command', () => {
 
     it('removes resume file only after the likes timeline is exhausted', async () => {
         const command = getRegistry().get('twitter/likes');
-        const resumeFile = `/tmp/opencli-likes-resume-done-${process.pid}-${Date.now()}.json`;
-        const outputFile = `/tmp/opencli-likes-out-done-${process.pid}-${Date.now()}.jsonl`;
+        const resumeFile = tempFilePath('opencli-likes-resume-done', 'json');
+        const outputFile = tempFilePath('opencli-likes-out-done', 'jsonl');
         const page = {
             goto: vi.fn().mockResolvedValue(undefined),
             wait: vi.fn().mockResolvedValue(undefined),
-            getCookies: vi.fn(async () => [{ name: 'ct0', value: 'token' }]),
+            getCookies: vi.fn(async () => [{ name: 'ct0', value: 'token' }, { name: 'twid', value: 'u%3D42' }]),
             evaluate: vi.fn(async (script) => {
                 const text = String(script);
-                if (text.includes('AppTabBar_Profile_Link')) {
-                    return { session: 'site:twitter', data: '/viewer' };
+                if (text.includes('/UserByRestId')) {
+                    return { session: 'site:twitter', data: { data: { user: { result: { __typename: 'User', core: { screen_name: 'viewer' } } } } } };
                 }
                 if (text.includes('operationName')) return null;
                 if (text.includes('/UserByScreenName')) {

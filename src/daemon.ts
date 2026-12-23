@@ -5,25 +5,31 @@
  *   CLI → HTTP POST /command → daemon → WebSocket → Extension
  *   Extension → WebSocket result → daemon → HTTP response → CLI
  *
- * Security (defense-in-depth against browser-based CSRF):
- *   1. Origin check — reject HTTP/WS from non chrome-extension:// origins
+ * Security (defense-in-depth against browser-based CSRF & extension hijacking):
+ *   1. Origin check — reject HTTP/WS from invalid or non-extension origins
+ *      (strict 32-char `chrome-extension://[a-p]{32}`, optional ID allowlist)
  *   2. Custom header — require X-OpenCLI header (browsers can't send it
  *      without CORS preflight, which we deny)
- *   3. No CORS headers on command endpoints — only /ping is readable from the
- *      Browser Bridge extension origin so the extension can probe daemon reachability
+ *   3. No CORS headers on command endpoints — only /ping is readable from an
+ *      allowed Browser Bridge extension origin so the extension can probe
+ *      daemon reachability
  *   4. Body size limit — 1 MB max to prevent OOM
- *   5. WebSocket verifyClient — reject upgrade before connection is established
+ *   5. WebSocket verifyClient — require a valid extension Origin (rejects
+ *      missing Origin and non-extension upgrades before connection opens)
+ *   6. Profile binding isolation — active contextIds are bound to the owning
+ *      extension origin so another extension cannot evict or answer for it
  *
  * Lifecycle:
  *   - Auto-spawned by opencli on first browser command
  *   - Persistent — stays alive until explicit shutdown, SIGTERM, or uninstall
- *   - Listens on localhost:19825
+ *   - Listens on 127.0.0.1:19825 (plus [::1]:19825 for legacy `localhost` clients)
  */
 
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import { createServer as createNetServer } from 'node:net';
 import { WebSocketServer, WebSocket, type RawData } from 'ws';
-import { DEFAULT_DAEMON_PORT, isIgnorableDaemonPortEnv, unsupportedDaemonPortEnvMessage } from './constants.js';
-import { EXIT_CODES } from './errors.js';
+import { DAEMON_HOST, DEFAULT_DAEMON_PORT, isIgnorableDaemonPortEnv, unsupportedDaemonPortEnvMessage } from './constants.js';
+import { ConfigError, EXIT_CODES } from './errors.js';
 import { log } from './logger.js';
 import { PKG_VERSION } from './version.js';
 import { DEFAULT_CONTEXT_ID } from './browser/profile.js';
@@ -34,14 +40,21 @@ import {
   buildCommandTimeoutFailure,
   buildExtensionDisconnectFailure,
   getResponseCorsHeaders,
+  isAllowedExtensionOrigin,
+  parseChromeExtensionOrigin,
   resolveProfileRoute,
+  type ParsedExtensionOrigin,
 } from './daemon-utils.js';
+import { loadUserConfig } from './user-config.js';
 import {
+  SESSION_LEASE_TTL_MS,
   SessionLeaseRegistry,
   buildSessionBusyFailure,
   getSessionLeaseKey,
   isSessionLeaseCommand,
+  parsePidFromCommandId,
 } from './session-lease.js';
+import { SLOT_WAIT_DEFAULT_MS, SiteSlotScheduler, SlotAdmission, parseSlotPolicy, validSlotWaitMs } from './site-slots.js';
 
 const PORT = DEFAULT_DAEMON_PORT;
 if (!isIgnorableDaemonPortEnv(process.env.OPENCLI_DAEMON_PORT)) {
@@ -49,10 +62,25 @@ if (!isIgnorableDaemonPortEnv(process.env.OPENCLI_DAEMON_PORT)) {
   process.exit(EXIT_CODES.USAGE_ERROR);
 }
 
+let allowedExtensionIds: ReadonlySet<string>;
+try {
+  allowedExtensionIds = loadUserConfig().allowedExtensionIds;
+} catch (err) {
+  log.error(`[daemon] ${err instanceof Error ? err.message : String(err)}`);
+  if (err instanceof ConfigError && err.hint) log.error(`[daemon] ${err.hint}`);
+  process.exit(EXIT_CODES.CONFIG_ERROR);
+}
+const allowedExtensionIdList = allowedExtensionIds.size > 0 ? [...allowedExtensionIds].sort() : undefined;
+if (allowedExtensionIdList) {
+  log.info(`[daemon] Extension ID allowlist active: ${allowedExtensionIdList.join(', ')}`);
+}
+
 // ─── State ───────────────────────────────────────────────────────────
 
 type ExtensionProfileConnection = {
   contextId: string;
+  origin: string;
+  extensionId: string;
   ws: WebSocket;
   extensionVersion: string | null;
   extensionCompatRange: string | null;
@@ -66,6 +94,7 @@ type PendingSettler = {
 };
 type PendingEntry = {
   contextId: string;
+  origin: string;
   action: string;
   dispatched: boolean;
   /**
@@ -83,6 +112,7 @@ type PendingEntry = {
    */
   leaseKey?: string;
   runId?: string;
+  activityKey?: string;
 };
 const pending = new Map<string, PendingEntry>();
 
@@ -91,6 +121,52 @@ const pending = new Map<string, PendingEntry>();
 // Chrome tab as a still-running command. Stale leases self-expire (see
 // session-lease.ts).
 const sessionLeases = new SessionLeaseRegistry();
+type TrackedSessionClient = {
+  pid: number | null;
+  command: string;
+  lastActivityAt: number;
+};
+const SESSION_ACTIVITY_TTL_MS = 24 * 60 * 60 * 1000;
+const MAX_SESSION_ACTIVITY_ENTRIES = 500;
+const sessionActivity = new Map<string, TrackedSessionClient>();
+
+function recordSessionActivity(key: string, entry: TrackedSessionClient): void {
+  // Refresh insertion order so eviction always drops the oldest idle entries.
+  sessionActivity.delete(key);
+  sessionActivity.set(key, entry);
+  if (sessionActivity.size <= MAX_SESSION_ACTIVITY_ENTRIES) return;
+  for (const [k, tracked] of sessionActivity) {
+    if (entry.lastActivityAt - tracked.lastActivityAt > SESSION_ACTIVITY_TTL_MS || sessionActivity.size > MAX_SESSION_ACTIVITY_ENTRIES) {
+      sessionActivity.delete(k);
+    }
+    if (sessionActivity.size <= MAX_SESSION_ACTIVITY_ENTRIES) break;
+  }
+}
+
+function listSessionActivity(now: number) {
+  const out: Array<{ key: string; pid: number | null; command: string; lastActivityAt: number; inFlight: boolean }> = [];
+  for (const [key, tracked] of sessionActivity) {
+    if (now - tracked.lastActivityAt > SESSION_ACTIVITY_TTL_MS) {
+      sessionActivity.delete(key);
+      continue;
+    }
+    const inFlight = [...pending.values()].some((entry) => entry.activityKey === key);
+    out.push({ key, ...tracked, inFlight });
+  }
+  return out;
+}
+
+// Per-(contextId, site) slot pools with a cancellable admission queue
+// (site-slots.ts). A queued slot-acquire is an open HTTP request.
+const slotAdmission = new SlotAdmission({
+  scheduler: new SiteSlotScheduler({ ttlMs: SESSION_LEASE_TTL_MS }),
+  routeFailure: (contextId) => {
+    const route = resolveExtensionConnection(contextId, undefined);
+    return route.connection ? null : { errorCode: route.errorCode, error: route.error };
+  },
+  hasPendingWork: (runId) => runHasPendingWork(runId),
+  log: (msg) => pushLog({ level: 'info', msg, ts: Date.now() }),
+});
 
 /** A TTL-stale lease holder with a command still in flight is alive, not dead. */
 function runHasPendingWork(runId: string): boolean {
@@ -106,6 +182,7 @@ function settlePending(id: string, entry: PendingEntry, outcome: { data?: unknow
   // A settling command is proof of holder liveness — restart the TTL clock so
   // an exec that outlived the TTL hands over to normal heartbeats seamlessly.
   if (entry.leaseKey && entry.runId) sessionLeases.heartbeat(entry.leaseKey, entry.runId, Date.now());
+  if (entry.runId) slotAdmission.onWorkSettled(entry.runId);
   for (const settler of entry.settlers) {
     if (outcome.error) settler.reject(outcome.error);
     else settler.resolve(outcome.data);
@@ -172,13 +249,26 @@ function resolveExtensionConnection(contextId?: string, preferredContextId?: str
   };
 }
 
-function registerExtensionConnection(ws: WebSocket, rawContextId: unknown): ExtensionProfileConnection {
+type ExtensionRegistrationResult =
+  | { ok: true; connection: ExtensionProfileConnection }
+  | { ok: false; contextId: string; ownerExtensionId: string };
+
+function registerExtensionConnection(
+  ws: WebSocket,
+  rawContextId: unknown,
+  parsedOrigin: ParsedExtensionOrigin,
+): ExtensionRegistrationResult {
   const contextId = typeof rawContextId === 'string' && rawContextId.trim()
     ? rawContextId.trim()
     : DEFAULT_CONTEXT_ID;
   const previous = extensionProfiles.get(contextId);
   if (previous && previous.ws !== ws) {
-    previous.ws.close();
+    if (previous.ws.readyState !== WebSocket.CLOSED && previous.origin !== parsedOrigin.origin) {
+      return { ok: false, contextId, ownerExtensionId: previous.extensionId };
+    }
+    if (previous.ws.readyState !== WebSocket.CLOSED) {
+      previous.ws.close();
+    }
   }
   const existing = [...extensionProfiles.entries()].find(([, entry]) => entry.ws === ws);
   if (existing && existing[0] !== contextId) extensionProfiles.delete(existing[0]);
@@ -186,13 +276,15 @@ function registerExtensionConnection(ws: WebSocket, rawContextId: unknown): Exte
   const current = extensionProfiles.get(contextId);
   const connection: ExtensionProfileConnection = {
     contextId,
+    origin: parsedOrigin.origin,
+    extensionId: parsedOrigin.extensionId,
     ws,
     extensionVersion: current?.ws === ws ? current.extensionVersion : null,
     extensionCompatRange: current?.ws === ws ? current.extensionCompatRange : null,
     lastSeenAt: Date.now(),
   };
   extensionProfiles.set(contextId, connection);
-  return connection;
+  return { ok: true, connection };
 }
 
 function unregisterExtensionConnection(ws: WebSocket): void {
@@ -251,7 +343,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
   // legitimate CLI requests pass through.  Chrome Extension connects via
   // WebSocket (which bypasses this HTTP handler entirely).
   const origin = req.headers['origin'] as string | undefined;
-  if (origin && !origin.startsWith('chrome-extension://')) {
+  if (origin !== undefined && !isAllowedExtensionOrigin(origin, allowedExtensionIds)) {
     jsonResponse(res, 403, { ok: false, error: 'Forbidden: cross-origin request blocked' });
     return;
   }
@@ -272,11 +364,11 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
   // Used by the extension to silently probe daemon reachability before
   // attempting a WebSocket connection (avoids uncatchable ERR_CONNECTION_REFUSED).
   // Security note: this endpoint is reachable by any client that passes the
-  // origin check above (chrome-extension:// or no Origin header, e.g. curl).
+  // origin check above (allowed chrome-extension:// or no Origin header).
   // Timing side-channels can reveal daemon presence to local processes, which
   // is an accepted risk given the daemon is loopback-only and short-lived.
   if (req.method === 'GET' && pathname === '/ping') {
-    jsonResponse(res, 200, { ok: true }, getResponseCorsHeaders(pathname, origin));
+    jsonResponse(res, 200, { ok: true }, getResponseCorsHeaders(pathname, origin, allowedExtensionIds));
     return;
   }
 
@@ -298,6 +390,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     const route = resolveExtensionConnection(requestedContextId, preferredContextId);
     const profiles = activeProfiles().map((profile) => ({
       contextId: profile.contextId,
+      extensionId: profile.extensionId,
       extensionConnected: true,
       extensionVersion: profile.extensionVersion ?? undefined,
       extensionCompatRange: profile.extensionCompatRange ?? undefined,
@@ -310,14 +403,18 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       uptime,
       daemonVersion: PKG_VERSION,
       extensionConnected: !!route.connection,
+      extensionId: route.connection?.extensionId ?? undefined,
       extensionVersion: route.connection?.extensionVersion ?? undefined,
       extensionCompatRange: route.connection?.extensionCompatRange ?? undefined,
+      allowedExtensionIds: allowedExtensionIdList,
       contextId: route.connection?.contextId ?? requestedContextId,
       profileRequired: route.errorCode === 'profile_required',
       profileDisconnected: route.errorCode === 'profile_disconnected',
       profiles,
       pending: pending.size,
       sessionLeases: sessionLeases.list(Date.now(), runHasPendingWork),
+      sessionActivity: listSessionActivity(Date.now()),
+      siteSlots: slotAdmission.list(),
       commandResultUnknown: commandResultUnknownCount,
       memoryMB: Math.round(mem.rss / 1024 / 1024 * 10) / 10,
       port: PORT,
@@ -360,7 +457,10 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       // runIds are globally unique, and re-resolving the profile route here
       // could fail (the profile may have disconnected since acquire).
       if (body.action === 'lease-release') {
-        if (typeof body.runId === 'string') sessionLeases.releaseByRunId(body.runId);
+        if (typeof body.runId === 'string') {
+          sessionLeases.releaseByRunId(body.runId);
+          slotAdmission.release(body.runId);
+        }
         jsonResponse(res, 200, { id: body.id, ok: true });
         return;
       }
@@ -377,6 +477,40 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
           error: route.error,
           ...(route.errorHint ? { errorHint: route.errorHint } : {}),
         });
+        return;
+      }
+
+      // ─── Site slot pool: admission ───────────────────────────────────
+      // Daemon-local. Runs after profile routing (pools are per profile) and
+      // before anything is dispatched. The request stays open while the run
+      // is queued; a client that goes away is dequeued (site-slots.ts).
+      if (body.action === 'slot-acquire') {
+        const policy = parseSlotPolicy(body);
+        if (typeof body.site !== 'string' || !body.site || typeof body.runId !== 'string' || !body.runId || !policy || (body.waitMs !== undefined && !validSlotWaitMs(body.waitMs))) {
+          jsonResponse(res, 400, { id: body.id, ok: false, error: 'slot-acquire needs site, runId, poolSize' });
+          return;
+        }
+        let replied = false;
+        const cancel = slotAdmission.acquire({
+          contextId: route.connection.contextId,
+          site: body.site,
+          runId: body.runId,
+          policy,
+          waitMs: body.waitMs === undefined ? SLOT_WAIT_DEFAULT_MS : body.waitMs as number,
+          reply: ({ status, body: payload }) => {
+            replied = true;
+            jsonResponse(res, status, { id: body.id, ...payload });
+          },
+        });
+        res.on('close', () => { if (!replied) cancel(); });
+        return;
+      }
+
+      // Slot ownership: a holder's command refreshes its slot; a run that lost
+      // its slot can no longer drive that tab.
+      const slotRejection = slotAdmission.admitCommand({ contextId: route.connection.contextId, session: body.session, runId: body.runId });
+      if (slotRejection) {
+        jsonResponse(res, slotRejection.status, { id: body.id, ...slotRejection.body });
         return;
       }
 
@@ -436,6 +570,32 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
         return;
       }
 
+      let activityKey: string | undefined;
+      if (
+        body.action !== 'sessions' &&
+        typeof body.session === 'string' &&
+        body.session.trim().length > 0
+      ) {
+        const surface = body.surface === 'adapter' ? 'adapter' : 'browser';
+        activityKey = getSessionLeaseKey(route.connection!.contextId, surface, body.session.trim());
+        if (body.action === 'close-window' || body.action === 'close-owned-tab' || body.action === 'finish') {
+          sessionActivity.delete(activityKey);
+          activityKey = undefined;
+        } else {
+          const clientId = typeof body.runId === 'string' && body.runId
+            ? body.runId
+            : (typeof body.id === 'string' ? body.id : '');
+          const commandLabel = typeof body.command === 'string' && body.command
+            ? body.command
+            : (typeof body.action === 'string' ? body.action : 'unknown');
+          recordSessionActivity(activityKey, {
+            pid: clientId ? parsePidFromCommandId(clientId) : null,
+            command: commandLabel,
+            lastActivityAt: Date.now(),
+          });
+        }
+      }
+
       const result = await new Promise<unknown>((resolve, reject) => {
         const timer = setTimeout(() => {
           const entry = pending.get(body.id);
@@ -449,11 +609,15 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
         }, timeoutMs);
         const entry: PendingEntry = {
           contextId: route.connection!.contextId,
+          origin: route.connection!.origin,
           action: typeof body.action === 'string' ? body.action : 'unknown',
           dispatched: false,
           settlers: [{ resolve, reject }],
           timer,
           ...(leaseKey && leaseRunId ? { leaseKey, runId: leaseRunId } : {}),
+          // Slot holders (reads included) stay alive while an exec is in flight.
+          ...(!leaseKey && typeof body.runId === 'string' && body.runId ? { runId: body.runId } : {}),
+          ...(activityKey ? { activityKey } : {}),
         };
         pending.set(body.id, entry);
         const failBeforeDispatch = (err: unknown) => {
@@ -498,17 +662,34 @@ const wss = new WebSocketServer({
   server: httpServer,
   path: '/ext',
   verifyClient: ({ req }: { req: IncomingMessage }) => {
-    // Block browser-originated WebSocket connections.  Browsers don't
-    // enforce CORS on WebSocket, so a malicious webpage could connect to
-    // ws://localhost:19825/ext and impersonate the Extension.  Real Chrome
-    // Extensions send origin chrome-extension://<id>.
+    // Require a valid Chromium extension Origin (`chrome-extension://<32 a-p chars>`).
+    // Rejects browser web pages (which lack CORS enforcement on WebSocket),
+    // local non-extension scripts omitting Origin (#395), and any extension
+    // not listed when an opt-in allowlist is configured.
     const origin = req.headers['origin'] as string | undefined;
-    return !origin || origin.startsWith('chrome-extension://');
+    if (!isAllowedExtensionOrigin(origin, allowedExtensionIds)) {
+      const parsed = parseChromeExtensionOrigin(origin);
+      if (parsed && allowedExtensionIds.size > 0) {
+        log.warn(
+          `[daemon] Rejected /ext WebSocket from unlisted extension ID "${parsed.extensionId}". ` +
+          'Add it to allowedExtensionIds in config.json or OPENCLI_ALLOWED_EXTENSION_IDS if this is a local unpacked build.',
+        );
+      } else {
+        log.warn(`[daemon] Rejected /ext WebSocket with missing or invalid Origin: ${origin ?? '<missing>'}`);
+      }
+      return false;
+    }
+    return true;
   },
 });
 
-wss.on('connection', (ws: WebSocket) => {
-  log.info('[daemon] Extension connected');
+wss.on('connection', (ws: WebSocket, req: IncomingMessage) => {
+  const parsedOrigin = parseChromeExtensionOrigin(req.headers['origin'] as string | undefined);
+  if (!parsedOrigin || !isAllowedExtensionOrigin(parsedOrigin.origin, allowedExtensionIds)) {
+    ws.close(1008, 'Invalid extension origin');
+    return;
+  }
+  log.info(`[daemon] Extension connected (${parsedOrigin.extensionId})`);
 
   // ── Heartbeat: ping every 15s, close if 2 pongs missed ──
   let missedPongs = 0;
@@ -537,12 +718,21 @@ wss.on('connection', (ws: WebSocket) => {
 
       // Handle hello message from extension (version handshake)
       if (msg.type === 'hello') {
-        const connection = registerExtensionConnection(ws, msg.contextId);
+        const registration = registerExtensionConnection(ws, msg.contextId, parsedOrigin);
+        if (!registration.ok) {
+          log.warn(
+            `[daemon] Rejected hello for contextId "${registration.contextId}" from extension ` +
+            `"${parsedOrigin.extensionId}": already bound to extension "${registration.ownerExtensionId}"`,
+          );
+          ws.close(1008, 'Profile contextId already bound to another extension');
+          return;
+        }
+        const { connection } = registration;
         connection.extensionVersion = typeof msg.version === 'string' ? msg.version : null;
         connection.extensionCompatRange = typeof msg.compatRange === 'string' ? msg.compatRange : null;
         connection.lastSeenAt = Date.now();
         if (connection.extensionVersion) recordExtensionVersion(connection.extensionVersion);
-        log.info(`[daemon] Extension profile connected: ${connection.contextId}`);
+        log.info(`[daemon] Extension profile connected: ${connection.contextId} (${connection.extensionId})`);
         return;
       }
 
@@ -559,10 +749,18 @@ wss.on('connection', (ws: WebSocket) => {
       // keeps the MV3 service worker alive; nothing to do here.
       if (msg.type === 'ping') return;
 
-      // Handle command results
+      // Handle command results — only the owning (origin, contextId) socket may settle a command.
       const p = pending.get(msg.id);
       if (p) {
-        settlePending(msg.id, p, { data: msg });
+        const owner = extensionProfiles.get(p.contextId);
+        if (owner?.ws === ws && owner.origin === p.origin) {
+          settlePending(msg.id, p, { data: msg });
+        } else {
+          log.warn(
+            `[daemon] Ignored command result for ${String(msg.id)} from non-owning extension ` +
+            `"${parsedOrigin.extensionId}" (expected context=${p.contextId})`,
+          );
+        }
       }
     } catch (err) {
       // Malformed message from the extension. Surface so protocol drift /
@@ -590,8 +788,24 @@ wss.on('connection', (ws: WebSocket) => {
 
 // ─── Start ───────────────────────────────────────────────────────────
 
-httpServer.listen(PORT, '127.0.0.1', () => {
-  log.info(`[daemon] Listening on http://127.0.0.1:${PORT}`);
+// Browser Bridge extensions up to 1.0.26 dial `ws://localhost`, which
+// IPv6-preferring hosts resolve to ::1 first (#2690). Accept the IPv6 loopback
+// too and hand its sockets to the same HTTP server, so routing, the WebSocket
+// upgrade and the security checks stay single-sourced. Strictly `::1`, never
+// `::` (that would listen on every interface). Best effort: a host without
+// IPv6, or a foreign listener on [::1]:PORT, must not take the daemon down.
+const ipv6LoopbackServer = createNetServer((socket) => httpServer.emit('connection', socket));
+ipv6LoopbackServer.on('error', (err: NodeJS.ErrnoException) => {
+  log.warn(`[daemon] Not listening on [::1]:${PORT} (${err.code ?? err.message}); IPv4 loopback only.`);
+});
+
+httpServer.listen(PORT, DAEMON_HOST, () => {
+  log.info(`[daemon] Listening on http://${DAEMON_HOST}:${PORT}`);
+  // Only after the authoritative IPv4 bind succeeded: if another daemon owns
+  // the port, the EADDRINUSE handler below exits before touching ::1.
+  ipv6LoopbackServer.listen(PORT, '::1', () => {
+    log.info(`[daemon] Also listening on http://[::1]:${PORT}`);
+  });
 });
 
 httpServer.on('error', (err: NodeJS.ErrnoException) => {
@@ -626,6 +840,7 @@ function shutdown(): void {
   }
   pending.clear();
   for (const profile of extensionProfiles.values()) profile.ws.close();
+  if (ipv6LoopbackServer.listening) ipv6LoopbackServer.close();
   // Let the rejection responses flush before exiting — a synchronous
   // process.exit() would kill the queued microtasks that write them.
   httpServer.close(() => process.exit(EXIT_CODES.SUCCESS));

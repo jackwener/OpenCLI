@@ -6,9 +6,27 @@
  * 2. Deduplicate: generic/text parent match, heading+link, nested identical links
  * 3. Prune: empty containers (iterative bottom-up)
  * 4. Collapse: single-child containers
+ *
+ * Also supports optional `target` subtree scoping and `maxChars` budgeting via
+ * `formatSnapshotWithMeta`.
  */
 
 import type { SnapshotOptions } from './types.js';
+import { applySnapshotBudget } from './browser/dom-snapshot.js';
+import { normalizeRefId, parseTargetInput } from './browser/target-syntax.js';
+
+export interface FormatSnapshotOptions extends SnapshotOptions {
+  /** Scope output to the first subtree matching `target` (ref, Playwright selector, or role). */
+  target?: string;
+  /** Cap output to `maxChars` characters. */
+  maxChars?: number;
+}
+
+export interface FormattedSnapshotResult {
+  text: string;
+  truncated: boolean;
+  totalChars: number;
+}
 
 const DEFAULT_MAX_TEXT_LENGTH = 200;
 
@@ -33,7 +51,7 @@ const INTERACTIVE_ROLES = new Set([
 const LANDMARK_ROLES = new Set([
   'main', 'navigation', 'banner', 'heading', 'search',
   'region', 'list', 'listitem', 'article', 'complementary',
-  'group', 'toolbar', 'tablist',
+  'group', 'toolbar', 'tablist', 'dialog', 'iframe',
 ]);
 
 // Container roles eligible for pruning and collapse
@@ -64,8 +82,7 @@ const BOILERPLATE_LABELS = [
  * Handles quoted labels and trailing text after colon correctly,
  * including lines wrapped in single quotes.
  */
-function parseLine(trimmed: string): { role: string; text: string; hasText: boolean; trailingText: string } {
-  // Unwrap outer single quotes if present (snapshot wraps lines with special chars)
+function parseLine(trimmed: string): { role: string; text: string; hasText: boolean; trailingText: string; rawRef?: string } {
   let line = trimmed;
   if (line.startsWith("'") && line.endsWith("':")) {
     line = line.slice(1, -2) + ':';
@@ -73,20 +90,17 @@ function parseLine(trimmed: string): { role: string; text: string; hasText: bool
     line = line.slice(1, -1);
   }
 
-  // Role is the first word
+  const refMatch = line.match(/\[(?:aria-)?ref=([^\]]+)\]/i);
+  const rawRef = refMatch ? (normalizeRefId(refMatch[1])?.ref ?? refMatch[1]) : undefined;
+
   const roleMatch = line.match(/^([a-zA-Z]+)\b/);
   const role = roleMatch ? roleMatch[1].toLowerCase() : '';
 
-  // Extract quoted text content (the semantic label)
   const textMatch = line.match(/"([^"]*)"/);
   const text = textMatch ? textMatch[1] : '';
 
-  // For trailing text: strip annotations and quoted strings first, then check after last colon
-  // This avoids matching colons inside quoted labels like "Account: user@email.com"
   let stripped = line;
-  // Remove all quoted strings
   stripped = stripped.replace(/"[^"]*"/g, '""');
-  // Remove all bracket annotations
   stripped = stripped.replace(/\[[^\]]*\]/g, '');
 
   const colonIdx = stripped.lastIndexOf(':');
@@ -94,7 +108,6 @@ function parseLine(trimmed: string): { role: string; text: string; hasText: bool
   if (colonIdx !== -1) {
     const afterColon = stripped.slice(colonIdx + 1).trim();
     if (afterColon.length > 0) {
-      // Get the actual trailing text from original line at same position
       const origColonIdx = line.lastIndexOf(':');
       if (origColonIdx !== -1) {
         trailingText = line.slice(origColonIdx + 1).trim();
@@ -102,15 +115,13 @@ function parseLine(trimmed: string): { role: string; text: string; hasText: bool
     }
   }
 
-  return { role, text, hasText: text.length > 0 || trailingText.length > 0, trailingText };
+  return { role, text, hasText: text.length > 0 || trailingText.length > 0, trailingText, rawRef };
 }
 
 /**
  * Strip ALL bracket annotations from a content line, preserving quoted strings.
- * Handles both double-quoted and outer single-quoted lines.
  */
 function stripAnnotations(content: string): string {
-  // Unwrap outer single quotes first
   let line = content;
   if (line.startsWith("'") && (line.endsWith("':") || line.endsWith("'"))) {
     if (line.endsWith("':")) {
@@ -120,63 +131,40 @@ function stripAnnotations(content: string): string {
     }
   }
 
-  // Split by double quotes to protect quoted content
   const parts = line.split('"');
   for (let i = 0; i < parts.length; i += 2) {
-    // Only strip annotations from non-quoted parts (even indices)
     parts[i] = parts[i].replace(/\s*\[[^\]]*\]/g, '');
   }
-  let result = parts.join('"').replace(/\s{2,}/g, ' ').trim();
-
-  return result;
+  return parts.join('"').replace(/\s{2,}/g, ' ').trim();
 }
 
-/**
- * Check if a line is a metadata-only line (like /url: ...).
- */
 function isMetadataLine(trimmed: string): boolean {
   return /^\/[a-zA-Z]+:/.test(trimmed);
 }
 
-/**
- * Check if text content is purely decorative (separators, dots, etc.)
- */
 function isDecoratorText(text: string): boolean {
   return DECORATOR_TEXT.has(text.trim());
 }
 
-/**
- * Check if a node is ad-related based on its text content.
- */
 function isAdNode(text: string, trailingText: string): boolean {
   const t = (text + ' ' + trailingText).toLowerCase();
   if (t.includes('sponsored') || t.includes('advertisement')) return true;
   if (t.includes('广告')) return true;
-  // Check for ad tracking URLs in the label
   for (const pattern of AD_URL_PATTERNS) {
     if (text.includes(pattern) || trailingText.includes(pattern)) return true;
   }
   return false;
 }
 
-/**
- * Check if a node is boilerplate UI (back-to-top, etc.)
- */
 function isBoilerplateNode(text: string): boolean {
   const t = text.toLowerCase();
   return BOILERPLATE_LABELS.some(label => t.includes(label));
 }
 
-/**
- * Check if a role is noise that should be filtered.
- */
 function isNoiseNode(role: string, hasText: boolean, text: string, trailingText: string): boolean {
   if (NOISE_ROLES.has(role)) return true;
-  // generic without text is a wrapper
   if (role === 'generic' && !hasText) return true;
-  // img without alt text is noise
   if (role === 'img' && !hasText) return true;
-  // Decorator-only text nodes
   if ((role === 'generic' || role === 'text') && hasText) {
     const content = trailingText || text;
     if (isDecoratorText(content)) return true;
@@ -192,15 +180,67 @@ interface Entry {
   trailingText: string;
   isInteractive: boolean;
   isLandmark: boolean;
+  assignedRef?: string;
+  rawRef?: string;
 }
 
-export function formatSnapshot(raw: string, opts: SnapshotOptions = {}): string {
+function scopeRawSnapshotLines(rawLines: string[], target: string): string[] {
+  const parsedTarget = parseTargetInput(target);
+  for (let i = 0; i < rawLines.length; i++) {
+    const line = rawLines[i];
+    if (!line.trim()) continue;
+    const indent = line.length - line.trimStart().length;
+    let content = line.trimStart();
+    if (content.startsWith('- ')) content = content.slice(2);
+    if (isMetadataLine(content)) continue;
+    const info = parseLine(content);
+
+    let matched = false;
+    if (parsedTarget.kind === 'ref') {
+      matched = info.rawRef === parsedTarget.ref;
+    } else if (parsedTarget.kind === 'locator') {
+      const spec = parsedTarget.locator.chain
+        ? parsedTarget.locator.chain[parsedTarget.locator.chain.length - 1]
+        : parsedTarget.locator;
+      const roleOk = !spec.role || info.role === spec.role.toLowerCase();
+      const label = info.text || info.trailingText;
+      const nameOk = !spec.name || (spec.exact
+        ? label === spec.name
+        : label.toLowerCase().includes(spec.name.toLowerCase()));
+      const textOk = !spec.text || (spec.exact
+        ? label === spec.text
+        : label.toLowerCase().includes(spec.text.toLowerCase()));
+      matched = roleOk && nameOk && textOk;
+    } else {
+      const clean = parsedTarget.selector.trim().toLowerCase();
+      const roleAlias = clean === 'nav' ? 'navigation' : clean === 'header' ? 'banner' : clean === 'aside' ? 'complementary' : clean;
+      matched = info.role === roleAlias;
+    }
+
+    if (matched) {
+      const scoped: string[] = [rawLines[i].slice(indent)];
+      for (let j = i + 1; j < rawLines.length; j++) {
+        const sub = rawLines[j];
+        if (!sub.trim()) continue;
+        const subIndent = sub.length - sub.trimStart().length;
+        if (subIndent <= indent) break;
+        scoped.push(sub.slice(indent));
+      }
+      return scoped;
+    }
+  }
+  return [];
+}
+
+function buildFormattedSnapshot(raw: string, opts: FormatSnapshotOptions = {}): string {
   if (!raw || typeof raw !== 'string') return '';
 
   const maxTextLen = opts.maxTextLength ?? DEFAULT_MAX_TEXT_LENGTH;
-  const lines = raw.split('\n');
+  const allLines = raw.split('\n');
+  const lines = opts.target ? scopeRawSnapshotLines(allLines, opts.target) : allLines;
+  if (lines.length === 0) return '';
 
-  // === Pass 1: Parse, filter, and collect entries (merged with ad/boilerplate subtree skip) ===
+  // === Pass 1: Parse, filter, and collect entries ===
   const parsed: Entry[] = [];
   let refCounter = 0;
   let skipUntilDepth = -1;
@@ -212,7 +252,6 @@ export function formatSnapshot(raw: string, opts: SnapshotOptions = {}): string 
     const indent = line.length - line.trimStart().length;
     const depth = Math.floor(indent / 2);
 
-    // Subtree skip zone (noise roles, ads, boilerplate)
     if (skipUntilDepth >= 0) {
       if (depth > skipUntilDepth) continue;
       skipUntilDepth = -1;
@@ -223,14 +262,10 @@ export function formatSnapshot(raw: string, opts: SnapshotOptions = {}): string 
     if (isMetadataLine(content)) continue;
     if (opts.maxDepth !== undefined && depth > opts.maxDepth) continue;
 
-    const { role, text, hasText, trailingText } = parseLine(content);
+    const { role, text, hasText, trailingText, rawRef } = parseLine(content);
 
     if (isNoiseNode(role, hasText, text, trailingText)) continue;
-
-    // Subtree noise roles (contentinfo footer, etc.)
     if (SUBTREE_NOISE_ROLES.has(role)) { skipUntilDepth = depth; continue; }
-
-    // Ads and boilerplate — skip entire subtree (merged from old Pass 2)
     if (isAdNode(text, trailingText) || isBoilerplateNode(text)) { skipUntilDepth = depth; continue; }
 
     content = stripAnnotations(content);
@@ -245,20 +280,21 @@ export function formatSnapshot(raw: string, opts: SnapshotOptions = {}): string 
     if (maxTextLen > 0 && content.length > maxTextLen) {
       content = content.slice(0, maxTextLen) + '…';
     }
+    let assignedRef: string | undefined;
     if (isInteractive) {
       refCounter++;
-      content = `[@${refCounter}] ${content}`;
+      assignedRef = String(refCounter);
+      content = `[@${assignedRef}] ${content}`;
     }
 
-    parsed.push({ depth, content, role, text, trailingText, isInteractive, isLandmark });
+    parsed.push({ depth, content, role, text, trailingText, isInteractive, isLandmark, assignedRef, rawRef });
   }
 
-  // === Pass 2: Deduplicate (merged: generic/text parent match + heading+link + nested links) ===
+  // === Pass 2: Deduplicate ===
   const deduped: Entry[] = [];
   for (let i = 0; i < parsed.length; i++) {
     const entry = parsed[i];
 
-    // Dedup: generic/text child matching parent label
     if (entry.role === 'generic' || entry.role === 'text') {
       let parent: Entry | undefined;
       for (let j = deduped.length - 1; j >= 0; j--) {
@@ -271,17 +307,15 @@ export function formatSnapshot(raw: string, opts: SnapshotOptions = {}): string 
       }
     }
 
-    // Dedup: heading + child link with identical label
     if (entry.role === 'heading' && entry.text) {
       const next = parsed[i + 1];
       if (next && next.role === 'link' && next.text === entry.text && next.depth === entry.depth + 1) {
         deduped.push(entry);
-        i++; // skip the link, preserve its children
+        i++;
         continue;
       }
     }
 
-    // Dedup: nested identical links (skip parent, keep child)
     if (entry.role === 'link' && entry.text) {
       const next = parsed[i + 1];
       if (next && next.role === 'link' && next.text === entry.text && next.depth === entry.depth + 1) {
@@ -356,4 +390,13 @@ export function formatSnapshot(raw: string, opts: SnapshotOptions = {}): string 
   }
 
   return collapsed.map(e => '  '.repeat(e.depth) + e.content).join('\n');
+}
+
+export function formatSnapshotWithMeta(raw: string, opts: FormatSnapshotOptions = {}): FormattedSnapshotResult {
+  const fullText = buildFormattedSnapshot(raw, opts);
+  return applySnapshotBudget(fullText, opts.maxChars);
+}
+
+export function formatSnapshot(raw: string, opts: FormatSnapshotOptions = {}): string {
+  return formatSnapshotWithMeta(raw, opts).text;
 }

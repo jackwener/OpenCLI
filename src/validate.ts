@@ -4,9 +4,9 @@ import { getRegisteredStepNames } from './pipeline/registry.js';
 
 /**
  * Pipeline step names — derived from the live pipeline registry on each
- * validate call so a new step registered in src/pipeline/registry.ts (or by
- * a plugin at runtime) is automatically allowlisted here (no parallel
- * hand-maintained list, no stale-snapshot drift).
+ * validate call so a new step registered in src/pipeline/registry.ts is
+ * automatically allowlisted here (no parallel hand-maintained list, no
+ * stale-snapshot drift).
  */
 function getKnownStepNames(): Set<string> {
   return new Set(getRegisteredStepNames());
@@ -35,15 +35,6 @@ export function validateClisWithTarget(target?: string): ValidationReport {
   const results: CommandValidationResult[] = [];
   let errors = 0; let warnings = 0;
 
-  if (registry.size === 0) {
-    const r: CommandValidationResult = {
-      label: '(registry)',
-      errors: [],
-      warnings: ['Registry is empty — no commands discovered. Did discoverClis() run?'],
-    };
-    return { ok: true, results: [r], errors: 0, warnings: 1, commands: 0 };
-  }
-
   // Resolve alias target: if target is "site/alias", resolve to canonical "site/name"
   let resolvedTarget = target;
   if (target?.includes('/')) {
@@ -51,17 +42,12 @@ export function validateClisWithTarget(target?: string): ValidationReport {
     if (cmd) resolvedTarget = fullName(cmd);
   }
 
-  // Deduplicate: registry maps both canonical "site/name" and aliases to the same command
-  const seen = new Set<CliCommand>();
-
   for (const [key, cmd] of registry) {
-    if (seen.has(cmd)) continue;
     // Only validate via canonical key to avoid duplicates from aliases
     if (key !== fullName(cmd)) continue;
-    seen.add(cmd);
 
     // Target filter: "site" or "site/name"
-    if (resolvedTarget) {
+    if (resolvedTarget !== undefined) {
       if (resolvedTarget.includes('/')) {
         if (key !== resolvedTarget) continue;
       } else {
@@ -75,6 +61,11 @@ export function validateClisWithTarget(target?: string): ValidationReport {
     warnings += r.warnings.length;
   }
 
+  if (!results.length) {
+    const label = target || '(registry)';
+    const message = target === undefined ? 'No adapter definitions were discovered' : 'No adapter matched the requested target';
+    return { ok: false, results: [{ label, errors: [message], warnings: [] }], errors: 1, warnings: 0, commands: 0 };
+  }
   return { ok: errors === 0, results, errors, warnings, commands: results.length };
 }
 
@@ -135,7 +126,7 @@ function validateCommand(cmd: CliCommand): CommandValidationResult {
 
 export function renderValidationReport(report: ValidationReport): string {
   const lines = [
-    `opencli validate: ${report.ok ? 'PASS' : 'FAIL'}`,
+    `opencli adapter check: ${report.ok ? 'PASS' : 'FAIL'}`,
     `Checked ${report.commands} command(s)`,
     `Errors: ${report.errors}  Warnings: ${report.warnings}`,
   ];

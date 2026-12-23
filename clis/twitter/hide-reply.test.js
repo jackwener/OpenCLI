@@ -33,41 +33,13 @@ function createMultiPageDomPage(pages, initialUrl) {
 }
 
 describe('twitter hide-reply command', () => {
-    it('navigates to the reply URL and reports success when the hide-reply script confirms', async () => {
-        const cmd = getRegistry().get('twitter/hide-reply');
-        expect(cmd?.func).toBeTypeOf('function');
-        const page = createPageMock([
-            { ok: true, message: 'Reply successfully hidden.' },
-        ]);
-        const result = await cmd.func(page, {
-            url: 'https://x.com/alice/status/2040254679301718161',
-        });
-        expect(page.goto).toHaveBeenCalledWith('https://x.com/alice/status/2040254679301718161');
-        expect(page.wait).toHaveBeenNthCalledWith(1, { selector: '[data-testid="primaryColumn"]' });
-        expect(page.wait).toHaveBeenNthCalledWith(2, 2);
-        const script = page.evaluate.mock.calls[0][0];
-        // Article-scoped More menu lookup — without scoping, the bare
-        // [aria-label="More"] selector grabs the parent tweet's More menu and
-        // silently hides the wrong reply (or fails because the parent is not a
-        // reply you authored).
-        expect(script).toContain('moreMenu.click()');
-        expect(script).toContain("new Set(['More', '更多'])");
-        expect(script).toContain('findParentConversationUrl');
-        expect(script).toContain('[role="menuitem"]');
-        expect(script).toContain("'Hide reply'");
-        expect(script).toContain("'hideReply'");
-        expect(script).toContain("'隐藏回复'");
-        expect(script).toContain('hideItem.click()');
-        // Article scoping comes from the shared helper (buildTwitterArticleScopeSource):
-        // emits __twHasLinkToTarget + __twGetStatusIdFromHref + the anchored
-        // tweet-path regex. JSDOM-level coverage lives in shared.test.js.
-        expect(script).toContain('__twHasLinkToTarget');
-        expect(script).toContain('__twGetStatusIdFromHref');
-        expect(script).toContain("document.querySelectorAll('article')");
-        expect(result).toEqual([
-            { status: 'success', message: 'Reply successfully hidden.' },
-        ]);
-    });
+    function attachHide(dom, row) {
+        const doc = dom.window.document;
+        doc.querySelector('#reply button').onclick = () => {
+            doc.body.insertAdjacentHTML('beforeend', row);
+            doc.body.lastElementChild.onclick = () => doc.body.insertAdjacentHTML('beforeend', '<div role="alert">回复已隐藏。</div>');
+        };
+    }
 
     it('retries in the parent conversation when standalone reply page lacks the hide menu item', async () => {
         const cmd = getRegistry().get('twitter/hide-reply');
@@ -78,7 +50,7 @@ describe('twitter hide-reply command', () => {
                 <main data-testid="primaryColumn">
                     <article id="parent"><a href="${parentUrl}"><time datetime="2026-08-23">parent</time></a></article>
                     <article id="reply">
-                        <a href="${replyUrl}">reply</a>
+                        <a href="${replyUrl}"><time>reply</time></a>
                         <button aria-label="更多">menu</button>
                     </article>
                 </main>
@@ -87,20 +59,20 @@ describe('twitter hide-reply command', () => {
                 <main data-testid="primaryColumn">
                     <article id="parent"><a href="${parentUrl}"><time datetime="2026-08-23">parent</time></a></article>
                     <article id="reply">
-                        <a href="${replyUrl}">reply</a>
+                        <a href="${replyUrl}"><time>reply</time></a>
                         <button aria-label="更多">menu</button>
                     </article>
                 </main>
-                <div role="menuitem" data-testid="hideReply">隐藏回复</div>
             `, parentUrl),
         };
+        attachHide(pages[parentUrl], '<div role="menuitem" data-testid="hideReply">隐藏回复</div>');
         const page = createMultiPageDomPage(pages, replyUrl);
 
         const result = await cmd.func(page, { url: replyUrl });
 
         expect(page.goto).toHaveBeenNthCalledWith(1, replyUrl);
         expect(page.goto).toHaveBeenNthCalledWith(2, parentUrl);
-        expect(page.wait).toHaveBeenCalledTimes(3);
+        expect(page.wait).toHaveBeenCalledTimes(2);
         expect(page.evaluate).toHaveBeenCalledTimes(2);
         expect(result).toEqual([
             { status: 'success', message: 'Reply successfully hidden.' },
@@ -120,7 +92,7 @@ describe('twitter hide-reply command', () => {
                         <a href="${parentUrl}"><time datetime="2026-08-23">parent</time></a>
                     </article>
                     <article id="reply">
-                        <a href="${replyUrl}">reply</a>
+                        <a href="${replyUrl}"><time>reply</time></a>
                         <button aria-label="More">menu</button>
                     </article>
                 </main>
@@ -129,13 +101,13 @@ describe('twitter hide-reply command', () => {
                 <main data-testid="primaryColumn">
                     <article id="parent"><a href="${parentUrl}"><time datetime="2026-08-23">parent</time></a></article>
                     <article id="reply">
-                        <a href="${replyUrl}">reply</a>
+                        <a href="${replyUrl}"><time>reply</time></a>
                         <button aria-label="More">menu</button>
                     </article>
                 </main>
-                <div role="menuitem">Hide reply</div>
             `, parentUrl),
         };
+        attachHide(pages[parentUrl], '<div role="menuitem">Hide reply</div>');
         const page = createMultiPageDomPage(pages, replyUrl);
 
         const result = await cmd.func(page, { url: replyUrl });
@@ -157,7 +129,7 @@ describe('twitter hide-reply command', () => {
                 <main data-testid="primaryColumn">
                     <article id="parent"><a href="${crossOriginParentUrl}"><time datetime="2026-08-23">parent</time></a></article>
                     <article id="reply">
-                        <a href="${replyUrl}">reply</a>
+                        <a href="${replyUrl}"><time>reply</time></a>
                         <button aria-label="More">menu</button>
                     </article>
                 </main>
@@ -208,6 +180,58 @@ describe('twitter hide-reply command', () => {
             url: 'https://x.com.evil.com/alice/status/2040254679301718161',
         })).rejects.toThrow(ArgumentError);
         expect(page.goto).not.toHaveBeenCalled();
+        expect(page.evaluate).not.toHaveBeenCalled();
+    });
+});
+
+describe('hide-reply confirmation on the requested post', () => {
+    const url = 'https://x.com/bob/status/222';
+    const menu = '<div role="menuitem" data-testid="hideReply">Hide reply</div>';
+    const receipt = '<div role="alert">Reply hidden.</div>';
+    function scenario(mode) {
+        const dom = makeVisibleDom(`<main data-testid="primaryColumn">
+            <article><a href="${url}"><time>now</time></a>
+            ${mode === 'confirmed' ? '<div data-testid="quoteTweet"><button aria-label="More"></button></div>' : ''}
+            <button data-testid="caret" aria-label="More"></button></article>
+            ${mode === 'stale menu' ? menu : ''}${mode === 'stale alert' ? receipt : ''}
+        </main>`, url);
+        const doc = dom.window.document;
+        const reveal = vi.fn();
+        doc.querySelector('[data-testid="quoteTweet"] button')?.addEventListener('click', reveal);
+        const hide = vi.fn(() => {
+            if (mode === 'confirmed') doc.body.insertAdjacentHTML('beforeend', receipt);
+        });
+        doc.querySelector('[role="menuitem"]')?.addEventListener('click', hide);
+        doc.querySelector('[data-testid="caret"]').onclick = () => {
+            if (mode === 'stale menu') return;
+            if (mode === 'changed target') doc.querySelector('a').href = '/alice/status/111';
+            if (mode === 'changed route') dom.window.history.pushState({}, '', '/alice/status/111');
+            const html = mode === 'inverse' ? '<div role="menuitem">Undo Hide reply</div>' : menu;
+            doc.body.insertAdjacentHTML('beforeend', html);
+            doc.body.lastElementChild.onclick = hide;
+            if (mode === 'duplicate') doc.body.insertAdjacentHTML('beforeend', menu);
+        };
+        const page = createMultiPageDomPage({ [url]: dom }, url);
+        page.evaluateOnce = vi.fn(script => dom.window.eval(script));
+        const result = getRegistry().get('twitter/hide-reply').func(page, { url });
+        return { page, result, reveal, hide };
+    }
+
+    it.each(['changed target', 'changed route', 'stale menu', 'inverse', 'duplicate'])('stops before submitting for %s', async mode => {
+        const { result, hide, reveal } = scenario(mode);
+        await expect(result).rejects.toMatchObject({ code: 'COMMAND_EXEC' });
+        expect(hide).not.toHaveBeenCalled();
+        expect(reveal).not.toHaveBeenCalled();
+    });
+
+    it.each(['missing alert', 'stale alert', 'confirmed'])('checks for a fresh outcome with %s', async mode => {
+        const { page, result, hide, reveal } = scenario(mode);
+        if (mode === 'confirmed') await expect(result).resolves.toEqual([{ status: 'success', message: 'Reply successfully hidden.' }]);
+        else await expect(result).rejects.toMatchObject({ code: 'command_result_unknown' });
+        expect(reveal).not.toHaveBeenCalled();
+        expect(hide).toHaveBeenCalledTimes(1);
+        expect(page.goto).toHaveBeenCalledTimes(1);
+        expect(page.evaluateOnce).toHaveBeenCalledTimes(1);
         expect(page.evaluate).not.toHaveBeenCalled();
     });
 });
