@@ -154,6 +154,7 @@ export default defineConfig({
                 { text: 'Semantic Scholar', link: '/adapters/browser/semanticscholar' },
                 { text: 'paperreview.ai', link: '/adapters/browser/paperreview' },
                 { text: 'Barchart', link: '/adapters/browser/barchart' },
+                { text: 'Nano', link: '/adapters/browser/nano' },
                 { text: 'Hugging Face', link: '/adapters/browser/hf' },
                 { text: 'Sina Finance', link: '/adapters/browser/sinafinance' },
                 { text: 'Spotify', link: '/adapters/browser/spotify' },
