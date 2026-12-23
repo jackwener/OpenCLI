@@ -29,8 +29,34 @@ opencli CLI / OpenCLIApp (app/)
   ├─ pipeline engine (fetch / map / limit / transform / intercept / tap / download)
   └─ browser runtime
        ├─ Browser Bridge mode: CLI ↔ local daemon ↔ MV3 extension ↔ logged-in Chromium
-       └─ Direct CDP mode:     CLI ↔ OPENCLI_CDP_ENDPOINT (remote / headless Chrome)
+       ├─ Direct CDP mode:     CLI ↔ OPENCLI_CDP_ENDPOINT (remote / headless Chrome)
+       └─ Experimental external provider: CLI ↔ OPENCLI_BACKEND_MODULE (trusted local file)
 ```
+
+## Experimental external browser providers
+
+`src/runtime.ts` resolves a factory for ephemeral adapters and named browser
+page commands. With no trimmed `OPENCLI_BACKEND_MODULE`, built-in routing
+is unchanged. A configured module and `OPENCLI_CDP_ENDPOINT` are mutually
+exclusive. Native Chrome operations, tab binding, daemon session listing and
+pooled or persistent adapter sessions require Browser Bridge.
+
+`src/browser/backend.ts` accepts a trusted absolute path to a regular file.
+There is no automatic discovery. Import executes arbitrary code with the
+caller's privileges before export validation. Control both the file and its
+parent directories. The file check prevents accidentally opening devices or
+FIFOs and provides no sandbox. Doctor only checks configuration and metadata.
+Its external report uses `check: "file-only"`, omits connectivity and marks
+the unused daemon and extension flags false.
+
+The default export is a zero-argument class declaring `static apiVersion = 1`.
+OpenCLI checks this value before construction. A version mismatch fails without
+fallback. Each client implements async `connect(options)` and `close()`.
+Preserve named sessions across disconnects. Release owned pages via
+`page.closeWindow()` on explicit close or ephemeral cleanup. Reject unsupported
+options before navigation. The evolving factory options and page interface
+remain internal. Pin providers to a tested OpenCLI revision and increment the
+contract version for incompatible changes.
 
 ## Core Modules
 

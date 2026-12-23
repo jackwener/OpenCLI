@@ -4,6 +4,7 @@
  * Simplified for the daemon-based architecture.
  */
 
+import { backendModule, checkBackendFile } from './browser/backend.js';
 import { release } from 'node:os';
 import { DEFAULT_DAEMON_PORT, OFFICIAL_EXTENSION_ID } from './constants.js';
 import { MIN_JOURNAL_EXTENSION_VERSION, sendCommand, setDaemonCommandTimeoutSeconds, supportsCommandJournal } from './browser/daemon-client.js';
@@ -61,6 +62,8 @@ export type ConnectivityResult = {
 
 
 export type DoctorReport = {
+  backend?: 'external';
+  check?: 'file-only';
   /** True when the diagnostics found no issues, including update and configuration warnings. */
   ok: boolean;
   cliVersion?: string;
@@ -112,6 +115,19 @@ function isWslEnvironment(): boolean {
 }
 
 export async function runBrowserDoctor(opts: DoctorOptions = {}): Promise<DoctorReport> {
+  const file = backendModule();
+  if (file) {
+    const issues: string[] = [];
+    try {
+      checkBackendFile(file);
+    } catch (error) {
+      issues.push(getErrorMessage(error));
+    }
+    return {
+      backend: 'external', check: 'file-only', cliVersion: opts.cliVersion,
+      ok: issues.length === 0, issues, daemonRunning: false, extensionConnected: false,
+    };
+  }
   // Live connectivity is the core of doctor. The command transport doubles as
   // daemon auto-start and validates end-to-end Browser Bridge health.
   const connectivity = await checkConnectivity();
@@ -283,6 +299,12 @@ export async function runBrowserDoctor(opts: DoctorOptions = {}): Promise<Doctor
 
 export function renderBrowserDoctorReport(report: DoctorReport): string {
   const lines = [`opencli v${report.cliVersion ?? 'unknown'} doctor` + ` (${getRuntimeLabel()})`, ''];
+
+  if (report.backend === 'external') {
+    lines.push('External browser backend (file check only, no import or connection)');
+    lines.push(...(report.ok ? ['[OK] Regular file'] : report.issues));
+    return lines.join('\n');
+  }
 
   // Daemon status
   const daemonIcon = report.daemonFlaky
