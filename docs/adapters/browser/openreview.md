@@ -69,7 +69,7 @@ The `id` returned by `search`/`venue`/`author` round-trips into `paper`/`reviews
 
 ## Caveats
 
-- OpenReview indexes a lot of DBLP-mirrored entries (CoRR / journal records). Search results may include those alongside actual OpenReview submissions; only OpenReview-hosted papers have full review threads available via `reviews`.
+- OpenReview indexes a lot of [DBLP](/adapters/browser/dblp)-mirrored entries (CoRR / journal records). Search results may include those alongside actual OpenReview submissions; only OpenReview-hosted papers have full review threads available via `reviews`.
 - The default sort for `search` is the API's relevance-by-term ranking. For a chronological view, use `venue` against the relevant invitation.
 - `pdate` (publication date) falls back to `cdate` (creation date) when missing, formatted as `YYYY-MM-DD`.
 - `venue` accepts either a display name (`"ICLR 2024 oral"`, matched against `content.venue`) or a full invitation id (`"ICLR.cc/2025/Conference/-/Submission"`). The presence of the literal `/-/` segment is what disambiguates the two modes.

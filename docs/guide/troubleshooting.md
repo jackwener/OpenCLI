@@ -4,9 +4,9 @@
 
 ### "Extension not connected"
 
-- Ensure the opencli Browser Bridge extension is installed and **enabled** in `chrome://extensions`.
+- Ensure the opencli [Browser Bridge extension](/guide/browser-bridge) is installed and **enabled** in `chrome://extensions`.
 - Run `opencli doctor` for JSON diagnostics or `opencli doctor -f plain` for a readable report.
-  The default exit code remains zero when the probe completes. Check `data.ok` for health.
+  The [default exit code](/guide/exit-codes) remains zero when the probe completes. Check `data.ok` for health.
   For CI, `opencli doctor --strict` exits 1 on any reported issue, including update and
   configuration warnings. The JSON error code is `doctor_issues` and `error.details`
   contains the full report.
@@ -14,12 +14,12 @@
 ### Empty data or 'Unauthorized' error
 
 - Your login session in Chrome might have expired. Open a normal Chrome tab, navigate to the target site, and log in or refresh the page.
-- Some sites have geographic restrictions (e.g., Bilibili, Zhihu from outside China).
+- Some sites have geographic restrictions (e.g., [Bilibili](/adapters/browser/bilibili), [Zhihu](/adapters/browser/zhihu) from outside China).
 
 ### Browser command opens the page but still cannot read context
 
 - A healthy Browser Bridge connection does not guarantee that the current page target exposes the data your adapter expects.
-- Some browser adapters are sensitive to the active host or page context.
+- Some [browser adapters](/adapters/) are sensitive to the active host or page context.
 - Example: `opencli 1688 item` may fail with `did not expose product context` if the target is too broad.
 - Retry on a real item page, refresh the page in Chrome, and if needed narrow the target, for example:
 

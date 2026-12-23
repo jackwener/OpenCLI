@@ -20,7 +20,7 @@ Treat the daemon port the way you'd treat your unlocked desktop: never put it on
 
 ## The pattern: reverse-tunnel a localhost daemon
 
-Keep Chrome, the extension, and the daemon **all on your local machine**. Use a reverse port forward so the remote process can reach your daemon by connecting to its own `localhost:19825`. The daemon itself never leaves localhost.
+Keep Chrome, [the extension](/guide/browser-bridge), and the daemon **all on your local machine**. Use a reverse port forward so the remote process can reach your daemon by connecting to its own `localhost:19825`. The daemon itself never leaves localhost.
 
 ```
 ┌─ Local ─────────────────────────────────┐    ┌─ Remote ──────────┐
@@ -107,7 +107,7 @@ curl -sf http://127.0.0.1:19825/ping && echo "daemon reachable"
 opencli doctor
 ```
 
-`opencli doctor` from the remote should report the same extension version your local Chrome is running.
+[`opencli doctor`](/guide/troubleshooting) from the remote should report the same extension version your local Chrome is running.
 
 ## Caveats
 

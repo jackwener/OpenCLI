@@ -4,7 +4,7 @@ Run OpenCLI on a server or headless environment by connecting to a remote Chrome
 
 ## Use Cases
 
-- Running CLI commands on a remote server
+- Running CLI commands on a [remote server](/guide/remote-orchestration)
 - CI/CD automation with headed browser
 - Shared team browser sessions
 
@@ -20,7 +20,7 @@ Run OpenCLI on a server or headless environment by connecting to a remote Chrome
 
 ### 2. SSH Tunnel (If Needed)
 
-If the remote Chrome is on a different machine, create an SSH tunnel:
+If the remote Chrome is on a different machine, create an [SSH tunnel](/advanced/cdp):
 
 ```bash
 # On your local machine or server

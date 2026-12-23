@@ -4,8 +4,8 @@ OpenCLI is a local-first AI-native command surface built across five major subsy
 
 1. command discovery, registry, and manifest generation (`src/`)
 2. execution, pipeline runtime, and structured formatting (`src/`, `src/pipeline/`)
-3. browser / daemon / CDP connectivity (`src/browser/`, `src/daemon.ts`, `extension/`)
-4. site adapters, local user overrides, and agent skills (`clis/`, `~/.opencli/clis/`, `skills/opencli-*`)
+3. [browser](/guide/browser-bridge) / daemon / [CDP](/advanced/cdp) connectivity (`src/browser/`, `src/daemon.ts`, `extension/`)
+4. [site adapters](/developer/ts-adapter), [local user overrides](/guide/extending-opencli), and agent skills (`clis/`, `~/.opencli/clis/`, `skills/opencli-*`)
 5. desktop companion and managed runtime (`app/` — OpenCLIApp)
 
 Pin this map and vocabulary to prevent duplicate concepts, parallel abstractions, or contract drift across sessions.

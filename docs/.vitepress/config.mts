@@ -4,6 +4,11 @@ export default defineConfig({
   base: '/docs/',
   title: 'OpenCLI',
   description: 'General-purpose browser automation for AI agents, with reusable site commands.',
+  srcExclude: [
+    'superpowers/**',
+    'development/**',
+    'developer/documentation-audit-*.md',
+  ],
 
   head: [
     ['meta', { property: 'og:title', content: 'OpenCLI Documentation' }],
