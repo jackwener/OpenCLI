@@ -242,11 +242,426 @@ describe('xiaohongshu creator-notes', () => {
         expect(extractCardsFrom(html)).toEqual([expected]);
     });
 
-    it('uses only the top-level noteId from each card impression', () => {
+    it('reads only noteId or noteTarget.value.noteId from each card impression', () => {
         const cards = extractCardsFrom(`
             <div class="note-card" data-impression='{"source":{"noteId":"aaaaaaaaaaaaaaaaaaaaaaaa"}}'></div>
-            <div class="note-card" data-impression='{"noteId": "bbbbbbbbbbbbbbbbbbbbbbbb"}'></div>`);
-        expect(cards.map(card => card.id)).toEqual(['', 'bbbbbbbbbbbbbbbbbbbbbbbb']);
+            <div class="note-card" data-impression='{"noteId": "bbbbbbbbbbbbbbbbbbbbbbbb"}'></div>
+            <div class="note-card" data-impression='{"noteTarget":{"type":"note","value":{"noteId":"6954f5e3000000001f0079f9"}}}'></div>
+            <div class="note-card" data-impression='{"noteId":"6a08ba0b000000000702a893","noteTarget":{"value":{"noteId":"6A08BA0B000000000702A893"}}}'></div>
+            <div class="note-card" data-impression='{"noteTarget":{"value":{"noteId":"not-a-note-id"}}}'></div>`);
+        expect(cards.map(card => card.id)).toEqual([
+            '',
+            'bbbbbbbbbbbbbbbbbbbbbbbb',
+            '6954f5e3000000001f0079f9',
+            '6a08ba0b000000000702a893',
+            '',
+        ]);
+    });
+
+    it('drops the identity when the two impression id fields disagree', () => {
+        const cards = extractCardsFrom(`
+            <div class="note-card" data-impression='{"noteId":"aaaaaaaaaaaaaaaaaaaaaaaa","noteTarget":{"value":{"noteId":"bbbbbbbbbbbbbbbbbbbbbbbb"}}}'></div>`);
+        expect(cards.map(card => card.id)).toEqual(['']);
+    });
+
+    it('backfills empty analyze titles from note-manager cards keyed by noteTarget.value.noteId', async () => {
+        const cmd = getRegistry().get('xiaohongshu/creator-notes');
+        const captureMap = {
+            '/api/galaxy/creator/datacenter/note/analyze/list': {
+                ok: true,
+                body: JSON.stringify({ data: { total: 1, note_infos: [{ id: '6954f5e3000000001f0079f9', title: '', read_count: 3 }] } }),
+            },
+        };
+        const targetImpression = JSON.stringify({ noteTarget: { value: { noteId: '6954f5e3000000001f0079f9' } } }).replace(/"/g, '&quot;');
+        const dom = new JSDOM(`<body>
+            <div class="note-card" data-impression="${targetImpression}">
+              <div class="note-card__title">审核中的新笔记</div>
+              <div class="note-card__time">发布于 2026年01月02日 09:00</div>
+            </div></body>`, { url: 'https://creator.xiaohongshu.com/new/note-manager' });
+        const page = createPageMock(undefined);
+        page.evaluate = vi.fn(async (script) => {
+            const source = String(script);
+            if (source.includes('function observeCreator')) return 'ready';
+            if (source.includes('__opencliCreatorCapture.records')) return captureMap;
+            if (source.includes('function extractNoteManagerCards')) {
+                return Function('document', `return ${source}`)(dom.window.document);
+            }
+            return undefined;
+        });
+        try {
+            const rows = await cmd.func(page, { limit: 1 });
+            expect(page.goto).toHaveBeenLastCalledWith('https://creator.xiaohongshu.com/new/note-manager');
+            expect(rows).toMatchObject([{ id: '6954f5e3000000001f0079f9', title: '审核中的新笔记', views: 3 }]);
+        }
+        finally {
+            dom.window.close();
+        }
+    });
+
+    describe('note-manager card fallback scrolling', () => {
+        const noteId = (n) => n.toString(16).padStart(24, '0');
+        const cardHtml = ({ id, title, date = '发布于 2026年01月01日 10:30', views = 1 }) => `
+          <div class="note-card"${id ? ` data-impression="${impression(id)}"` : ''}>
+            <div class="note-card__title">${title}</div>
+            <div class="note-card__time">${date}</div>
+            <div class="note-card__stats"><span class="note-card__stat">${views}</span></div>
+          </div>`;
+        const rows = (n) => Array.from({ length: n }, (_, i) => ({ id: noteId(i), title: `笔记 ${i}`, views: i }));
+        // A fixed-height virtual list: only the rows intersecting the viewport
+        // are mounted, recomputed from scrollTop on every scroll event.
+        // `onWait` can append a delayed batch, as an infinite-scroll list does.
+        function virtualListPage(initialRows, { rowHeight = 100, viewport = 500, onWait } = {}) {
+            const dom = new JSDOM('<body><div class="content" style="overflow-y: auto"><div class="list"></div></div></body>', {
+                url: 'https://creator.xiaohongshu.com/new/note-manager', runScripts: 'outside-only',
+            });
+            const container = dom.window.document.querySelector('div.content');
+            const list = container.querySelector('.list');
+            const state = { rows: [...initialRows], top: 0, windows: [], extracts: 0 };
+            const maxTop = () => Math.max(0, state.rows.length * rowHeight - viewport);
+            Object.defineProperty(container, 'scrollHeight', { configurable: true, get: () => state.rows.length * rowHeight });
+            Object.defineProperty(container, 'clientHeight', { configurable: true, get: () => viewport });
+            Object.defineProperty(container, 'scrollTop', {
+                configurable: true,
+                get: () => state.top,
+                set: (value) => { state.top = Math.max(0, Math.min(value, maxTop())); },
+            });
+            const render = () => {
+                const first = Math.floor(state.top / rowHeight);
+                const last = Math.min(state.rows.length, Math.ceil((state.top + viewport) / rowHeight));
+                state.windows.push([first, last]);
+                list.innerHTML = state.rows.slice(first, last).map(cardHtml).join('');
+            };
+            container.addEventListener('scroll', render);
+            render();
+            const page = createPageMock(undefined);
+            // Data changes made while waiting are re-rendered, as a framework would.
+            page.wait = vi.fn(async () => {
+                if (onWait?.(state)) render();
+            });
+            page.evaluate = vi.fn(async (script) => {
+                const source = String(script);
+                if (source.includes('function observeCreator')) return 'ready';
+                if (source.includes('__opencliCreatorCapture.records')) return {};
+                if (source.includes('await fetch(')) return { status: 406 };
+                if (source.includes('parseCreatorNotesText')) throw new Error('text fallback must not run when cards rendered');
+                if (source.includes('function extractNoteManagerCards')) state.extracts++;
+                return dom.window.eval(source);
+            });
+            return { page, state, close: () => dom.window.close() };
+        }
+
+        it('walks a virtualized list in overlapping steps without skipping middle rows', async () => {
+            const cmd = getRegistry().get('xiaohongshu/creator-notes');
+            const { page, state, close } = virtualListPage(rows(100));
+            try {
+                const result = await cmd.func(page, { limit: 30 });
+                expect(result.map(row => row.id)).toEqual(rows(30).map(row => row.id));
+                expect(result.map(row => row.rank)).toEqual(Array.from({ length: 30 }, (_, i) => i + 1));
+                expect(result[29]).toEqual({
+                    rank: 30, id: noteId(29), title: '笔记 29', date: '2026年01月01日 10:30',
+                    views: 29, likes: null, collects: null, comments: null, shares: null,
+                    impressions: null, followers_gained: null, avg_watch_sec: null, cover_ctr: null, cover_url: null,
+                    url: `https://creator.xiaohongshu.com/statistics/note-detail?noteId=${noteId(29)}`,
+                });
+                for (let i = 1; i < state.windows.length; i++) {
+                    expect(state.windows[i][0]).toBeLessThanOrEqual(state.windows[i - 1][1]);
+                }
+                expect(page.pressKey).not.toHaveBeenCalled();
+            }
+            finally {
+                close();
+            }
+        });
+
+        it('waits one settle tick at the bottom for a delayed batch', async () => {
+            const cmd = getRegistry().get('xiaohongshu/creator-notes');
+            const all = rows(25);
+            let grown = false;
+            const { page, close } = virtualListPage(all.slice(0, 12), {
+                onWait: (state) => {
+                    if (!grown && state.top > 0 && state.top >= state.rows.length * 100 - 500) {
+                        grown = true;
+                        state.rows.push(...all.slice(12));
+                        return true;
+                    }
+                    return false;
+                },
+            });
+            try {
+                const result = await cmd.func(page, { limit: 25 });
+                expect(result.map(row => row.id)).toEqual(all.map(row => row.id));
+            }
+            finally {
+                close();
+            }
+        });
+
+        it('returns the cards it has once the bottom is reached and the settle tick adds nothing', async () => {
+            const cmd = getRegistry().get('xiaohongshu/creator-notes');
+            const { page, close } = virtualListPage(rows(12));
+            try {
+                const result = await cmd.func(page, { limit: 20 });
+                expect(result).toHaveLength(12);
+                const scrolls = page.evaluate.mock.calls.filter(([source]) => source === __test__.SCROLL_NOTE_MANAGER_LIST_JS);
+                // Two moving steps (400px each, 700px total), then two that do not move.
+                expect(scrolls).toHaveLength(4);
+            }
+            finally {
+                close();
+            }
+        });
+
+        it('keeps distinct id-less cards that share a title and date', async () => {
+            const cmd = getRegistry().get('xiaohongshu/creator-notes');
+            const { page, close } = virtualListPage([
+                { id: '', title: '同名笔记' },
+                { id: '', title: '同名笔记' },
+                { id: noteId(1), title: '其他笔记' },
+            ]);
+            try {
+                const result = await cmd.func(page, { limit: 5 });
+                expect(result.map(row => [row.id, row.title])).toEqual([['', '同名笔记'], ['', '同名笔记'], [noteId(1), '其他笔记']]);
+            }
+            finally {
+                close();
+            }
+        });
+
+        it('walks a 100px viewport in 80px steps without skipping rows', async () => {
+            const cmd = getRegistry().get('xiaohongshu/creator-notes');
+            const { page, state, close } = virtualListPage(rows(30), { viewport: 100 });
+            try {
+                const result = await cmd.func(page, { limit: 30 });
+                expect(result.map(row => row.id)).toEqual(rows(30).map(row => row.id));
+                for (let i = 1; i < state.windows.length; i++) {
+                    expect(state.windows[i][0]).toBeLessThanOrEqual(state.windows[i - 1][1]);
+                }
+            }
+            finally {
+                close();
+            }
+        });
+
+        it('keeps same-title id-less cards from separate windows apart and never gives them another card\'s id', async () => {
+            const cmd = getRegistry().get('xiaohongshu/creator-notes');
+            // Window one mounts rows 0-4 and window two rows 4-8, so only row 4
+            // is proven overlap. Rows 0 and 8 look identical but are different
+            // cards, and row 9 has an id and the same title and date.
+            const list = rows(10).map((row, i) => (i === 0 || i === 8 ? { id: '', title: '同名笔记', views: 7 }
+                : i === 9 ? { ...row, title: '同名笔记', views: 7 } : row));
+            const { page, close } = virtualListPage(list);
+            try {
+                const result = await cmd.func(page, { limit: 10 });
+                expect(result.map(row => [row.id, row.title])).toEqual(list.map(row => [row.id, row.title]));
+                expect(result[0].id).toBe('');
+            }
+            finally {
+                close();
+            }
+        });
+
+        it('does not duplicate an id-less card seen again in the proven overlap', async () => {
+            const cmd = getRegistry().get('xiaohongshu/creator-notes');
+            const list = rows(9).map((row, i) => (i === 4 ? { id: '', title: '无编号', views: 3 } : row));
+            const { page, close } = virtualListPage(list);
+            try {
+                const result = await cmd.func(page, { limit: 20 });
+                expect(result.map(row => [row.id, row.title])).toEqual(list.map(row => [row.id, row.title]));
+            }
+            finally {
+                close();
+            }
+        });
+
+        it('keeps every card of a run of identical id-less cards that spans two windows', async () => {
+            const cmd = getRegistry().get('xiaohongshu/creator-notes');
+            // Window one mounts rows 0-4 and window two rows 4-8. Rows 3-5 look
+            // identical, so the tail [3, 4] also matches the head [4, 5]; only
+            // row 4 is really shared.
+            const list = rows(9).map((row, i) => (i >= 3 && i <= 5 ? { id: '', title: '重复', views: 5 } : row));
+            const { page, close } = virtualListPage(list);
+            try {
+                const result = await cmd.func(page, { limit: 20 });
+                expect(result.map(row => [row.id, row.title])).toEqual(list.map(row => [row.id, row.title]));
+            }
+            finally {
+                close();
+            }
+        });
+
+        it('does not re-append two identical id-less cards on the stationary settle read', async () => {
+            const cmd = getRegistry().get('xiaohongshu/creator-notes');
+            // Two short rows fit in the viewport, so the list never moves and the
+            // settle read sees the same snapshot again.
+            const { page, close } = virtualListPage([{ id: '', title: '同名笔记', views: 2 }, { id: '', title: '同名笔记', views: 2 }]);
+            try {
+                const result = await cmd.func(page, { limit: 5 });
+                expect(result.map(row => [row.id, row.title])).toEqual([['', '同名笔记'], ['', '同名笔记']]);
+                const extracts = page.evaluate.mock.calls.filter(([source]) => String(source).includes('function extractNoteManagerCards'));
+                expect(extracts.length).toBeGreaterThanOrEqual(2);
+            }
+            finally {
+                close();
+            }
+        });
+
+        it('keeps an id-less row instead of guessing when a card later hydrates its id', async () => {
+            const cmd = getRegistry().get('xiaohongshu/creator-notes');
+            const { page, close } = virtualListPage([{ id: '', title: '刚发布' }, ...rows(3).slice(1)], {
+                onWait: (state) => {
+                    if (state.rows[0].id || !state.extracts) return false;
+                    state.rows[0] = { id: noteId(0), title: '刚发布' };
+                    return true;
+                },
+            });
+            try {
+                const result = await cmd.func(page, { limit: 5 });
+                expect(result.map(row => [row.id, row.title])).toEqual([
+                    ['', '刚发布'], [noteId(1), '笔记 1'], [noteId(2), '笔记 2'], [noteId(0), '刚发布'],
+                ]);
+            }
+            finally {
+                close();
+            }
+        });
+
+        it('treats upper- and lower-case spellings of one id as the same card across scrolls', async () => {
+            const cmd = getRegistry().get('xiaohongshu/creator-notes');
+            const upper = 'AAAAAAAAAAAAAAAAAAAAAAAA';
+            let flipped = false;
+            const { page, close } = virtualListPage([{ id: upper, title: '大写' }, { id: noteId(1), title: '笔记 1' }], {
+                onWait: (state) => {
+                    if (flipped || !state.extracts) return false;
+                    flipped = true;
+                    state.rows[0] = { id: upper.toLowerCase(), title: '大写' };
+                    return true;
+                },
+            });
+            try {
+                const result = await cmd.func(page, { limit: 5 });
+                expect(result.map(row => row.id)).toEqual([upper, noteId(1)]);
+            }
+            finally {
+                close();
+            }
+        });
+    });
+
+    it('backfills mixed-case analyze ids and stops once every needed title is found', async () => {
+        const cmd = getRegistry().get('xiaohongshu/creator-notes');
+        const captureMap = {
+            '/api/galaxy/creator/datacenter/note/analyze/list': {
+                ok: true,
+                body: JSON.stringify({ data: { total: 2, note_infos: [
+                    { id: '6A08BA0B000000000702A893', title: '', read_count: 5 },
+                    { id: '6954f5e3000000001f0079f9', title: '已有标题', read_count: 3 },
+                ] } }),
+            },
+        };
+        const targetImpression = JSON.stringify({ noteId: '6a08ba0b000000000702a893' }).replace(/"/g, '&quot;');
+        const dom = new JSDOM(`<body><div class="content" style="overflow-y: auto">
+            <div class="note-card" data-impression="${targetImpression}">
+              <div class="note-card__title">小写卡片</div>
+              <div class="note-card__time">发布于 2026年01月02日 09:00</div>
+            </div></div></body>`, { url: 'https://creator.xiaohongshu.com/new/note-manager' });
+        const page = createPageMock(undefined);
+        page.evaluate = vi.fn(async (script) => {
+            const source = String(script);
+            if (source.includes('function observeCreator')) return 'ready';
+            if (source.includes('__opencliCreatorCapture.records')) return captureMap;
+            if (source.includes('function extractNoteManagerCards')) {
+                return Function('document', `return ${source}`)(dom.window.document);
+            }
+            if (source === __test__.SCROLL_NOTE_MANAGER_LIST_JS) throw new Error('backfill must stop once the needed id is found');
+            return undefined;
+        });
+        try {
+            const result = await cmd.func(page, { limit: 2 });
+            expect(result.map(row => [row.id, row.title])).toEqual([
+                ['6A08BA0B000000000702A893', '小写卡片'],
+                ['6954f5e3000000001f0079f9', '已有标题'],
+            ]);
+        }
+        finally {
+            dom.window.close();
+        }
+    });
+
+    it('fills fields a repeated id lacked and keeps the first spelling and position', () => {
+        const collector = __test__.createCardCollector();
+        const base = { title: '笔记', date: '2026年01月01日 10:30', likes: null, collects: null, comments: null };
+        collector.add([{ ...base, id: 'AAAAAAAAAAAAAAAAAAAAAAAA', views: null }, { ...base, id: '6954f5e3000000001f0079f9', views: 1 }]);
+        collector.add([{ ...base, id: '6954f5e3000000001f0079f9', views: 1 }, { ...base, id: 'bbbbbbbbbbbbbbbbbbbbbbbb', views: 2 }]);
+        collector.add([{ ...base, id: 'aaaaaaaaaaaaaaaaaaaaaaaa', views: 9, likes: 4 }]);
+        expect(collector.values().map(row => [row.id, row.views, row.likes])).toEqual([
+            ['AAAAAAAAAAAAAAAAAAAAAAAA', 9, 4], ['6954f5e3000000001f0079f9', 1, null], ['bbbbbbbbbbbbbbbbbbbbbbbb', 2, null],
+        ]);
+    });
+
+    it('reuses an unchanged snapshot on a stationary read and keeps a delayed batch after it', () => {
+        const collector = __test__.createCardCollector();
+        const twin = { id: '', title: '同名笔记', date: '2026年01月01日 10:30', views: 2, likes: null, collects: null, comments: null };
+        collector.add([twin, { ...twin }]);
+        collector.add([twin, { ...twin }], { stationary: true });
+        expect(collector.size).toBe(2);
+        collector.add([twin, { ...twin }, { ...twin }], { stationary: true });
+        expect(collector.size).toBe(3);
+    });
+
+    describe('SCROLL_NOTE_MANAGER_LIST_JS', () => {
+        function scrollableDom({ scrollHeight, clientHeight, scrollTop = 0 }) {
+            const dom = new JSDOM(`<body><div class="content" style="overflow-y: auto"><div class="list"><div class="note-card" data-impression="{}"></div></div></div></body>`, {
+                url: 'https://creator.xiaohongshu.com/new/note-manager', runScripts: 'outside-only',
+            });
+            const container = dom.window.document.querySelector('div.content');
+            let top = scrollTop;
+            Object.defineProperty(container, 'scrollHeight', { configurable: true, get: () => scrollHeight });
+            Object.defineProperty(container, 'clientHeight', { configurable: true, get: () => clientHeight });
+            Object.defineProperty(container, 'scrollTop', {
+                configurable: true,
+                get: () => top,
+                set: (value) => { top = Math.max(0, Math.min(value, scrollHeight - clientHeight)); },
+            });
+            const events = [];
+            container.addEventListener('scroll', () => events.push('scroll'));
+            return { dom, container, events };
+        }
+
+        it('advances the inner overflow container by 80% of its height and reports movement', () => {
+            const { dom, container, events } = scrollableDom({ scrollHeight: 2000, clientHeight: 600 });
+            try {
+                expect(dom.window.eval(__test__.SCROLL_NOTE_MANAGER_LIST_JS)).toBe(true);
+                expect(container.scrollTop).toBe(480);
+                expect(dom.window.eval(__test__.SCROLL_NOTE_MANAGER_LIST_JS)).toBe(true);
+                expect(dom.window.eval(__test__.SCROLL_NOTE_MANAGER_LIST_JS)).toBe(true);
+                expect(container.scrollTop).toBe(1400);
+                expect(events).toEqual(['scroll', 'scroll', 'scroll']);
+            }
+            finally {
+                dom.window.close();
+            }
+        });
+
+        it('steps less than one viewport in a short container', () => {
+            const { dom, container } = scrollableDom({ scrollHeight: 2000, clientHeight: 100 });
+            try {
+                expect(dom.window.eval(__test__.SCROLL_NOTE_MANAGER_LIST_JS)).toBe(true);
+                expect(container.scrollTop).toBe(80);
+            }
+            finally {
+                dom.window.close();
+            }
+        });
+
+        it('reports no movement once the container is at the bottom', () => {
+            const { dom } = scrollableDom({ scrollHeight: 2000, clientHeight: 600, scrollTop: 1400 });
+            try {
+                expect(dom.window.eval(__test__.SCROLL_NOTE_MANAGER_LIST_JS)).toBe(false);
+            }
+            finally {
+                dom.window.close();
+            }
+        });
     });
 
     it('returns rows from current note-manager cards when capture and direct API both fail', async () => {
