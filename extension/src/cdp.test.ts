@@ -26,7 +26,7 @@ function createChromeMock() {
   };
 
   const scripting = {
-    executeScript: vi.fn(async () => [{ result: { removed: 1 } }]),
+    executeScript: vi.fn(async (_details?: any): Promise<Array<{ result?: unknown; error?: unknown }>> => [{ result: { removed: 1 } }]),
   };
 
   return {
@@ -977,5 +977,102 @@ describe('OOPIF dialog tracking, handleJavaScriptDialog, and console ring buffer
 
     await mod.detach(1);
     expect(mod.readConsoleMessages(1)).toEqual([]);
+  });
+});
+
+describe('cdp evaluateWithoutDebugger', () => {
+  beforeEach(() => {
+    vi.resetModules();
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('evaluates sync and async expressions in MAIN world via chrome.scripting without attaching chrome.debugger', async () => {
+    const { chrome, debuggerApi, scripting } = createChromeMock();
+    scripting.executeScript.mockImplementation(async (details: any) => {
+      const result = await details.func(...(details.args ?? []));
+      return [{ result }];
+    });
+    vi.stubGlobal('chrome', chrome);
+
+    const mod = await import('./cdp');
+    const syncVal = await mod.evaluateWithoutDebugger(1, '20 + 22');
+    const asyncVal = await mod.evaluateWithoutDebugger(1, 'Promise.resolve({ title: "ok" })');
+
+    expect(syncVal).toBe(42);
+    expect(asyncVal).toEqual({ title: 'ok' });
+    expect(debuggerApi.attach).not.toHaveBeenCalled();
+    expect(debuggerApi.sendCommand).not.toHaveBeenCalled();
+    expect(scripting.executeScript).toHaveBeenCalledWith(expect.objectContaining({
+      target: { tabId: 1 },
+      world: 'MAIN',
+      args: ['20 + 22'],
+      func: expect.any(Function),
+    }));
+  });
+
+  it('stops on a discarded tab before invoking chrome.scripting', async () => {
+    const { chrome, debuggerApi, scripting } = createChromeMock();
+    chrome.tabs.get.mockResolvedValue({ id: 1, windowId: 1, url: 'https://x.com/home', discarded: true } as any);
+    vi.stubGlobal('chrome', chrome);
+
+    const mod = await import('./cdp');
+    await expect(mod.evaluateWithoutDebugger(1, '1 + 1')).rejects.toMatchObject({ code: 'tab_discarded' });
+    expect(debuggerApi.attach).not.toHaveBeenCalled();
+    expect(scripting.executeScript).not.toHaveBeenCalled();
+  });
+
+  it('surfaces CSP unsafe-eval blocks with an actionable hint', async () => {
+    const { chrome, scripting } = createChromeMock();
+    scripting.executeScript.mockResolvedValue([{
+      result: {
+        ok: false,
+        code: 'csp_eval_blocked',
+        message: "EvalError: Refused to evaluate a string as JavaScript because 'unsafe-eval' is not an allowed source of script",
+      },
+    }]);
+    vi.stubGlobal('chrome', chrome);
+
+    const mod = await import('./cdp');
+    await expect(mod.evaluateWithoutDebugger(1, 'document.title')).rejects.toMatchObject({
+      code: 'evaluation_failed',
+      hint: expect.stringContaining('Omit --no-debugger'),
+    });
+  });
+
+  it('surfaces DataCloneError / non-cloneable results clearly', async () => {
+    const { chrome, scripting } = createChromeMock();
+    scripting.executeScript.mockRejectedValue(new Error('Could not serialize value: DataCloneError'));
+    vi.stubGlobal('chrome', chrome);
+
+    const mod = await import('./cdp');
+    await expect(mod.evaluateWithoutDebugger(1, 'window')).rejects.toMatchObject({
+      code: 'evaluation_failed',
+      hint: expect.stringContaining('JSON-serializable'),
+    });
+  });
+
+  it('fails cleanly with scripting_unavailable when chrome.scripting is missing', async () => {
+    const { chrome } = createChromeMock();
+    (chrome as any).scripting = undefined;
+    vi.stubGlobal('chrome', chrome);
+
+    const mod = await import('./cdp');
+    await expect(mod.evaluateWithoutDebugger(1, '1')).rejects.toMatchObject({
+      code: 'scripting_unavailable',
+    });
+  });
+
+  it('enforces the command timeout budget on hung evaluations', async () => {
+    const { chrome, scripting } = createChromeMock();
+    scripting.executeScript.mockImplementation(() => new Promise(() => {}));
+    vi.stubGlobal('chrome', chrome);
+
+    const mod = await import('./cdp');
+    await expect(mod.evaluateWithoutDebugger(1, 'new Promise(() => {})', 25)).rejects.toMatchObject({
+      code: 'command_timeout',
+    });
   });
 });

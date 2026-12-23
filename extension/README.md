@@ -7,6 +7,10 @@ commands.
 ## Permission Notes
 
 - `debugger`: sends CDP commands to OpenCLI-controlled or bound tabs.
+- `scripting`: powers opt-in `opencli browser eval --no-debugger` via
+  `chrome.scripting.executeScript` in the target tab's `MAIN` world without
+  attaching `chrome.debugger` (for pages that detect or redirect on debugger
+  attachment).
 - `tabs` / `tabGroups`: manages the dedicated OpenCLI automation container and
   reports selected tab metadata back to the CLI.
 - `cookies`: reads cookies for browser-backed adapters that need authenticated

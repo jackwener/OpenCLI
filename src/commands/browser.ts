@@ -3906,11 +3906,25 @@ export function registerBrowserCommands(program: Command): Command {
     browser.command('eval')
       .argument('<js>', 'JavaScript code')
       .option('--frame <index>', 'Cross-origin iframe index from "browser frames"')
+      .option('--no-debugger', 'Evaluate via extension scripting API without attaching chrome.debugger')
       .description('Execute JS in page context, return result'),
   )
     .action(browserAction(async (page, js, opts) => {
       let result: unknown;
-      if (opts.frame !== undefined) {
+      const noDebugger = opts.debugger === false;
+      if (noDebugger && opts.frame !== undefined) {
+        emitFailure(
+          '--no-debugger cannot be combined with --frame. Omit --no-debugger to evaluate inside cross-origin iframes via CDP.',
+          EXIT_CODES.USAGE_ERROR,
+        );
+        return;
+      }
+      if (noDebugger) {
+        if (!page.evaluateWithoutDebugger) {
+          throw new Error('This browser session does not support --no-debugger evaluation');
+        }
+        result = await page.evaluateWithoutDebugger(js);
+      } else if (opts.frame !== undefined) {
         const frameIndex = Number.parseInt(opts.frame, 10);
         if (!Number.isInteger(frameIndex) || frameIndex < 0) {
           emitFailure(`Invalid frame index "${opts.frame}". Use a 0-based index from "browser frames".`, EXIT_CODES.USAGE_ERROR);

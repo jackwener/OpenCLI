@@ -378,6 +378,113 @@ export async function evaluate(
 export const evaluateAsync = evaluate;
 
 /**
+ * Evaluate JavaScript in the target tab's MAIN world via chrome.scripting.executeScript
+ * without attaching chrome.debugger (for sites that detect or block CDP attachment).
+ *
+ * Unlike CDP Runtime.evaluate, return values must be structured-cloneable and pages
+ * whose Content-Security-Policy forbids 'unsafe-eval' will reject eval().
+ */
+export async function evaluateWithoutDebugger(
+  tabId: number,
+  expression: string,
+  timeoutMs: number = CDP_COMMAND_TIMEOUT_MS,
+): Promise<unknown> {
+  const expiresAt = Date.now() + timeoutMs;
+  await checkAttachTarget(tabId);
+
+  if (typeof chrome.scripting?.executeScript !== 'function') {
+    throw new CommandFailure(
+      'scripting_unavailable',
+      'chrome.scripting.executeScript is unavailable in the loaded Browser Bridge extension.',
+      'Reload or update the OpenCLI Browser Bridge extension with the "scripting" permission enabled.',
+    );
+  }
+
+  const budget = remainingBudget(expiresAt);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let results: Array<{ result?: unknown; error?: unknown }>;
+  try {
+    results = await new Promise((resolve, reject) => {
+      timer = setTimeout(
+        () => reject(new CommandFailure('command_timeout', `Script evaluation timed out after ${budget}ms.`)),
+        budget,
+      );
+      const req = chrome.scripting.executeScript({
+        target: { tabId },
+        world: 'MAIN',
+        args: [expression],
+        func: async (source: string) => {
+          try {
+            const value = await (0, eval)(source);
+            return { ok: true as const, value };
+          } catch (err) {
+            const message = err instanceof Error ? (err.stack || err.message) : String(err);
+            const isCsp = err instanceof EvalError
+              || (err instanceof Error && /unsafe-eval|Content Security Policy/i.test(err.message));
+            return {
+              ok: false as const,
+              code: isCsp ? ('csp_eval_blocked' as const) : ('evaluation_failed' as const),
+              message,
+            };
+          }
+        },
+      });
+      (req as Promise<Array<{ result?: unknown; error?: unknown }>>).then(resolve, reject);
+    });
+  } catch (err) {
+    if (err instanceof CommandFailure) throw err;
+    const msg = err instanceof Error ? err.message : String(err);
+    if (/Could not serialize|could not be cloned|DataCloneError/i.test(msg)) {
+      throw new CommandFailure(
+        'evaluation_failed',
+        `Result is not structured-cloneable under --no-debugger: ${msg}`,
+        'Return a plain JSON-serializable value or omit --no-debugger to evaluate via CDP.',
+      );
+    }
+    if (/Cannot access|ExtensionsSettings|chrome:\/\/|chrome-extension:\/\//i.test(msg)) {
+      throw new CommandFailure(
+        'attach_restricted',
+        msg,
+        'Select a regular web page and verify the extension has access to it.',
+      );
+    }
+    throw new CommandFailure('evaluation_failed', msg);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+
+  const frameResult = results?.[0];
+  if (!frameResult) {
+    throw new CommandFailure('evaluation_failed', 'No script execution result returned from tab.');
+  }
+  if (frameResult.error) {
+    const errMsg = frameResult.error instanceof Error
+      ? frameResult.error.message
+      : String(frameResult.error);
+    throw new CommandFailure('evaluation_failed', errMsg);
+  }
+
+  const payload = frameResult.result as
+    | { ok: true; value: unknown }
+    | { ok: false; code?: string; message?: string }
+    | undefined;
+  if (!payload || typeof payload !== 'object' || !('ok' in payload)) {
+    return frameResult.result;
+  }
+  if (!payload.ok) {
+    if (payload.code === 'csp_eval_blocked') {
+      throw new CommandFailure(
+        'evaluation_failed',
+        payload.message || 'Blocked by page Content-Security-Policy.',
+        'The page CSP blocks eval() under --no-debugger. Omit --no-debugger to evaluate via CDP Runtime.evaluate.',
+      );
+    }
+    throw new CommandFailure('evaluation_failed', payload.message || 'Eval error');
+  }
+  return payload.value;
+}
+
+/**
  * Capture a screenshot via CDP Page.captureScreenshot.
  * Returns base64-encoded image data.
  */

@@ -386,6 +386,91 @@ async function evaluate(tabId, expression, aggressiveRetry = false, timeoutMs = 
   }
 }
 const evaluateAsync = evaluate;
+async function evaluateWithoutDebugger(tabId, expression, timeoutMs = CDP_COMMAND_TIMEOUT_MS) {
+  const expiresAt = Date.now() + timeoutMs;
+  await checkAttachTarget(tabId);
+  if (typeof chrome.scripting?.executeScript !== "function") {
+    throw new CommandFailure(
+      "scripting_unavailable",
+      "chrome.scripting.executeScript is unavailable in the loaded Browser Bridge extension.",
+      'Reload or update the OpenCLI Browser Bridge extension with the "scripting" permission enabled.'
+    );
+  }
+  const budget = remainingBudget(expiresAt);
+  let timer;
+  let results;
+  try {
+    results = await new Promise((resolve, reject) => {
+      timer = setTimeout(
+        () => reject(new CommandFailure("command_timeout", `Script evaluation timed out after ${budget}ms.`)),
+        budget
+      );
+      const req = chrome.scripting.executeScript({
+        target: { tabId },
+        world: "MAIN",
+        args: [expression],
+        func: async (source) => {
+          try {
+            const value = await (0, eval)(source);
+            return { ok: true, value };
+          } catch (err) {
+            const message = err instanceof Error ? err.stack || err.message : String(err);
+            const isCsp = err instanceof EvalError || err instanceof Error && /unsafe-eval|Content Security Policy/i.test(err.message);
+            return {
+              ok: false,
+              code: isCsp ? "csp_eval_blocked" : "evaluation_failed",
+              message
+            };
+          }
+        }
+      });
+      req.then(resolve, reject);
+    });
+  } catch (err) {
+    if (err instanceof CommandFailure) throw err;
+    const msg = err instanceof Error ? err.message : String(err);
+    if (/Could not serialize|could not be cloned|DataCloneError/i.test(msg)) {
+      throw new CommandFailure(
+        "evaluation_failed",
+        `Result is not structured-cloneable under --no-debugger: ${msg}`,
+        "Return a plain JSON-serializable value or omit --no-debugger to evaluate via CDP."
+      );
+    }
+    if (/Cannot access|ExtensionsSettings|chrome:\/\/|chrome-extension:\/\//i.test(msg)) {
+      throw new CommandFailure(
+        "attach_restricted",
+        msg,
+        "Select a regular web page and verify the extension has access to it."
+      );
+    }
+    throw new CommandFailure("evaluation_failed", msg);
+  } finally {
+    if (timer !== void 0) clearTimeout(timer);
+  }
+  const frameResult = results?.[0];
+  if (!frameResult) {
+    throw new CommandFailure("evaluation_failed", "No script execution result returned from tab.");
+  }
+  if (frameResult.error) {
+    const errMsg = frameResult.error instanceof Error ? frameResult.error.message : String(frameResult.error);
+    throw new CommandFailure("evaluation_failed", errMsg);
+  }
+  const payload = frameResult.result;
+  if (!payload || typeof payload !== "object" || !("ok" in payload)) {
+    return frameResult.result;
+  }
+  if (!payload.ok) {
+    if (payload.code === "csp_eval_blocked") {
+      throw new CommandFailure(
+        "evaluation_failed",
+        payload.message || "Blocked by page Content-Security-Policy.",
+        "The page CSP blocks eval() under --no-debugger. Omit --no-debugger to evaluate via CDP Runtime.evaluate."
+      );
+    }
+    throw new CommandFailure("evaluation_failed", payload.message || "Eval error");
+  }
+  return payload.value;
+}
 async function screenshot(tabId, options = {}) {
   await ensureAttached(tabId);
   const format = options.format ?? "png";
@@ -4064,6 +4149,17 @@ async function handleExec(cmd, leaseKey) {
     }
     const tabId = await resolveTabId(cmdTabId, leaseKey, void 0, cmd);
     const aggressive = getSurfaceFromKey(leaseKey) === "browser";
+    if (cmd.noDebugger === true) {
+      if (cmd.frameIndex != null) {
+        return errorResult(cmd.id, new CommandFailure(
+          "invalid_arguments",
+          "--frame is not supported with --no-debugger.",
+          "Omit --no-debugger to evaluate inside cross-origin iframes via CDP."
+        ));
+      }
+      const data2 = await evaluateWithoutDebugger(tabId, cmd.code, commandBudgetMs(cmd));
+      return pageScopedResult(cmd.id, tabId, data2);
+    }
     if (cmd.frameIndex != null) {
       const tree = await getFrameTree(tabId);
       const frames = await withFrameTargets(tabId, tree, enumerateCrossOriginFrames(tree));

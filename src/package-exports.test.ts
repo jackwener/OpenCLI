@@ -136,6 +136,7 @@ const KNOWN_PAGE_METHODS = new Set([
   'handleJavaScriptDialog',
   'frames',
   'evaluateInFrame',
+  'evaluateWithoutDebugger',
   'nativeClick',
   'nativeType',
   'nativeKeyPress',
