@@ -156,6 +156,7 @@ Run `opencli list` for the live registry.
 | **[wikidata](./browser/wikidata.md)**             | `search` `entity`                                                                                                                              | 🌐 Public    |
 | **[chess](./browser/chess.md)**                   | `stats` `games` `game` `analyze`                                                                                                               | 🌐 Public / Browser |
 | **[lichess](./browser/lichess.md)**               | `user` `top`                                                                                                                                   | 🌐 Public    |
+| **[battle-training](./browser/battle-training.md)** | `ladder` `matches`                                                                                                                           | 🌐 Public    |
 | **[rest-countries](./browser/rest-countries.md)** | `country` `region`                                                                                                                             | 🌐 Public    |
 | **[nuget](./browser/nuget.md)**                   | `search` `package`                                                                                                                             | 🌐 Public    |
 | **[flathub](./browser/flathub.md)**               | `search` `app`                                                                                                                                 | 🌐 Public    |

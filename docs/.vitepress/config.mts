@@ -155,6 +155,7 @@ export default defineConfig({
                 { text: 'Jira', link: '/adapters/browser/jira' },
                 { text: 'Confluence', link: '/adapters/browser/confluence' },
                 { text: 'Chess.com', link: '/adapters/browser/chess' },
+                { text: 'battle.training', link: '/adapters/browser/battle-training' },
                 { text: 'Stack Overflow', link: '/adapters/browser/stackoverflow' },
                 { text: 'Wikipedia', link: '/adapters/browser/wikipedia' },
                 { text: 'LessWrong', link: '/adapters/browser/lesswrong' },
