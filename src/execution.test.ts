@@ -11,10 +11,8 @@ import * as runtime from './runtime.js';
 import * as capRouting from './capabilityRouting.js';
 import * as daemonClient from './browser/daemon-client.js';
 import { BrowserCommandError } from './browser/daemon-client.js';
-import { clearAllHooks, onBeforeExecute } from './hooks.js';
 
 afterEach(() => {
-  clearAllHooks();
   vi.unstubAllEnvs();
   vi.restoreAllMocks();
 });
@@ -309,10 +307,8 @@ describe('executeCommand — non-browser timeout', () => {
     }
   });
 
-  it.each(['', ' ', 'Persistent'])('rejects invalid OPENCLI_SITE_SESSION=%j before hooks or browser setup', async (env) => {
-    const beforeHook = vi.fn();
+  it.each(['', ' ', 'Persistent'])('rejects invalid OPENCLI_SITE_SESSION=%j before browser setup or adapter execution', async (env) => {
     const adapter = vi.fn(async () => [{ ok: true }]);
-    onBeforeExecute(beforeHook);
     vi.spyOn(capRouting, 'shouldUseBrowserSession').mockReturnValue(true);
     const browserSessionSpy = vi.spyOn(runtime, 'browserSession');
 
@@ -328,7 +324,6 @@ describe('executeCommand — non-browser timeout', () => {
     });
 
     await expect(executeCommand(cmd, {})).rejects.toMatchObject({ code: 'ARGUMENT' });
-    expect(beforeHook).not.toHaveBeenCalled();
     expect(browserSessionSpy).not.toHaveBeenCalled();
     expect(adapter).not.toHaveBeenCalled();
   });

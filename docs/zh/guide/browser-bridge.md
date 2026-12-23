@@ -154,3 +154,17 @@ opencli browser --session demo close
   不要关闭无关的用户标签页。
 - Adapter 仅支持临时会话，适用时可指定 `--site-session ephemeral`。
   标签页绑定、守护进程会话列表和 Chrome 原生命令依赖扩展，不支持时直接报错。
+
+## 扩展 ID 白名单（可选）
+
+默认情况下，本地 daemon 要求 `/ext` WebSocket 连接携带合法的 Chromium 扩展 `Origin`（`chrome-extension://<32位ID>`），拒绝缺失或畸形 `Origin`，并按 `(origin, contextId)` 隔离绑定，避免其他扩展顶替已有连接。
+
+如果你通过 Chrome Web Store 安装扩展并希望严格锁定为官方扩展 ID（`ildkmabpimmkaediidaifkhjpohdnifk`），可在 `~/.opencli/config.json` 中配置 `allowedExtensionIds`：
+
+```json
+{
+  "allowedExtensionIds": ["ildkmabpimmkaediidaifkhjpohdnifk"]
+}
+```
+
+也可以通过环境变量 `OPENCLI_ALLOWED_EXTENSION_IDS=ildkmabpimmkaediidaifkhjpohdnifk` 指定，修改后执行 `opencli daemon restart` 生效。可通过 `opencli doctor` 查看当前已连接扩展的 ID。

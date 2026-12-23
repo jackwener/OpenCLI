@@ -173,8 +173,7 @@ export function CommandsPage({
   const customCount = useMemo(
     () =>
       tabCommands.filter(
-        (cmd) =>
-          cmd.origin === 'user' || cmd.origin === 'override' || cmd.origin === 'plugin',
+        (cmd) => cmd.origin === 'user' || cmd.origin === 'override',
       ).length,
     [tabCommands],
   );
@@ -193,8 +192,7 @@ export function CommandsPage({
       if (
         filterMode === 'custom' &&
         cmd.origin !== 'user' &&
-        cmd.origin !== 'override' &&
-        cmd.origin !== 'plugin'
+        cmd.origin !== 'override'
       ) {
         return false;
       }
@@ -395,10 +393,7 @@ export function CommandsPage({
                         {siteCommands.length}
                       </Badge>
                       {siteCommands.some(
-                        (c) =>
-                          c.origin === 'user' ||
-                          c.origin === 'override' ||
-                          c.origin === 'plugin',
+                        (c) => c.origin === 'user' || c.origin === 'override',
                       ) && (
                         <Badge variant="accent" className="text-[10.5px]">
                           {t('commandOriginUser')}
@@ -437,9 +432,7 @@ export function CommandsPage({
                             ? t('commandOriginUser')
                             : cmd.origin === 'override'
                               ? t('commandOriginOverride')
-                              : cmd.origin === 'plugin'
-                                ? t('commandOriginPlugin')
-                                : null;
+                              : null;
                         return (
                           <button
                             key={commandKey(cmd)}

@@ -32,9 +32,14 @@ async function runCommandEvaluate(commandName, fetchFn, replacements) {
     if (!hadDocument) {
         globalThis.document = { cookie: 'csrftoken=testtoken' };
     }
+    vi.useFakeTimers();
     try {
-        return await eval(js);
+        const pending = Promise.resolve().then(() => eval(js));
+        pending.catch(() => {});
+        await vi.runAllTimersAsync();
+        return await pending;
     } finally {
+        vi.useRealTimers();
         globalThis.fetch = originalFetch;
         if (hadDocument) {
             globalThis.document = originalDocument;

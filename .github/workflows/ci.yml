@@ -3,10 +3,42 @@ name: CI
 on:
   push:
     branches: [main, dev]
+    paths-ignore:
+      - 'docs/**'
+      - 'designs/**'
+      - 'README.md'
+      - 'README.zh-CN.md'
+      - 'CHANGELOG.md'
+      - 'CONTRIBUTING.md'
+      - 'TESTING.md'
+      - 'LESSONS.md'
+      - 'AGENTS.md'
+      - 'CLAUDE.md'
+      - '**/AGENTS.md'
+      - 'llms.txt'
+      - 'LICENSE'
+      - '.github/ISSUE_TEMPLATE/**'
+      - '.github/FUNDING.yml'
   pull_request:
     branches: [main, dev]
+    paths-ignore:
+      - 'docs/**'
+      - 'designs/**'
+      - 'README.md'
+      - 'README.zh-CN.md'
+      - 'CHANGELOG.md'
+      - 'CONTRIBUTING.md'
+      - 'TESTING.md'
+      - 'LESSONS.md'
+      - 'AGENTS.md'
+      - 'CLAUDE.md'
+      - '**/AGENTS.md'
+      - 'llms.txt'
+      - 'LICENSE'
+      - '.github/ISSUE_TEMPLATE/**'
+      - '.github/FUNDING.yml'
   schedule:
-    - cron: '0 8 * * 1'  # Weekly Monday 08:00 UTC — smoke tests
+    - cron: '0 8 * * 1'  # Weekly Monday 08:00 UTC — cross-OS, Bun, and smoke tests
   workflow_dispatch:
 
 concurrency:
@@ -14,7 +46,7 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # ── Fast gate: typecheck + build ──
+  # ── Fast gate: build, manifest, single-pass convention & doc gates, offline E2E ──
   build:
     runs-on: ${{ matrix.os }}
     strategy:
@@ -29,8 +61,11 @@ jobs:
           node-version: '22'
           cache: 'npm'
 
+      # OPENCLI_SKIP_PREPARE=1 avoids a duplicate `npm run build` inside prepare.cjs.
       - name: Install dependencies
-        run: npm ci
+        env:
+          OPENCLI_SKIP_PREPARE: '1'
+        run: npm ci --prefer-offline --no-audit --no-fund
 
       - name: Build
         run: npm run build
@@ -39,8 +74,6 @@ jobs:
         run: node --test scripts/verify-release.test.mjs
 
       # Guard: committed cli-manifest.json must match the one build regenerates.
-      # Prevents silent drift where unrelated adapter entries vanish or change
-      # across PRs (agent hits unexpected manifest diff → surgical-merge churn).
       - name: Check cli-manifest.json is up-to-date
         if: runner.os == 'Linux'
         shell: bash
@@ -50,27 +83,23 @@ jobs:
             exit 1
           fi
 
-      # Guard: adapter rows must not silently emit keys omitted from `columns`.
-      # Existing findings are tracked in scripts/silent-column-drop-baseline.json;
-      # this gate rejects newly introduced drops while allowing incremental cleanup.
-      - name: Check silent column drops
+      # Single-pass convention gate (silent-column-drop + typed-error-lint baselines).
+      - name: Check convention baselines
         if: runner.os == 'Linux'
-        run: npm run check:silent-column-drop
+        run: npm run check:conventions
 
-      # Guard: adapters should fail with typed errors instead of silently
-      # returning empty arrays, clamping user input, or inventing sentinel data.
-      # Existing findings are tracked in scripts/typed-error-lint-baseline.json.
-      - name: Check typed-error lint baseline
+      # Guard: every built-in site adapter has docs/adapters/browser/<site>.md.
+      - name: Check adapter doc coverage
         if: runner.os == 'Linux'
-        run: npm run check:typed-error-lint
+        run: bash scripts/check-doc-coverage.sh --strict
 
       - name: Verify offline CLI contracts
         if: runner.os == 'Linux'
         run: npx vitest run --project e2e
 
-  # ── Unit tests (vitest shard) ──
-  # Every PR/push runs all offline tests on Linux; scheduled/manual runs
-  # additionally check core behavior on macOS and Windows.
+  # ── Offline test suite (unit + extension + adapter) ──
+  # Every PR/push runs all offline tests on Linux (2 shards); scheduled/manual runs
+  # additionally verify core `unit` tests on macOS and Windows (single job per OS).
   unit-test:
     runs-on: ${{ matrix.os }}
     strategy:
@@ -79,6 +108,11 @@ jobs:
         os: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && fromJSON('["ubuntu-latest","macos-latest","windows-latest"]') || fromJSON('["ubuntu-latest"]') }}
         node-version: [22]
         shard: [1, 2]
+        exclude:
+          - os: macos-latest
+            shard: 2
+          - os: windows-latest
+            shard: 2
     steps:
       - uses: actions/checkout@v6
 
@@ -88,17 +122,24 @@ jobs:
           cache: 'npm'
 
       - name: Install dependencies
-        run: npm ci
+        env:
+          OPENCLI_SKIP_PREPARE: '1'
+        run: npm ci --prefer-offline --no-audit --no-fund
+
+      # Adapter tests import @jackwener/opencli/* exports from dist/.
+      - name: Compile TypeScript exports
+        if: runner.os == 'Linux'
+        run: npx tsc --build
 
       - name: Run all offline tests (Linux, shard ${{ matrix.shard }}/2)
         if: runner.os == 'Linux'
         run: npm test -- --shard=${{ matrix.shard }}/2
 
-      - name: Run cross-platform core tests (shard ${{ matrix.shard }}/2)
+      - name: Run cross-platform core tests
         if: runner.os != 'Linux'
-        run: npx vitest run --project unit --shard=${{ matrix.shard }}/2
+        run: npx vitest run --project unit
 
-  # ── Bun compatibility check ──
+  # ── Bun compatibility check (scheduled / manual only) ──
   bun-test:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
@@ -115,7 +156,9 @@ jobs:
           cache: 'npm'
 
       - name: Install dependencies
-        run: npm ci
+        env:
+          OPENCLI_SKIP_PREPARE: '1'
+        run: npm ci --prefer-offline --no-audit --no-fund
 
       - name: Run unit tests under Bun
         run: bun vitest run --project unit --reporter=verbose
@@ -134,7 +177,9 @@ jobs:
           cache: 'npm'
 
       - name: Install dependencies
-        run: npm ci
+        env:
+          OPENCLI_SKIP_PREPARE: '1'
+        run: npm ci --prefer-offline --no-audit --no-fund
 
       - name: Build
         run: npm run build

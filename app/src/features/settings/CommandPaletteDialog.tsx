@@ -101,7 +101,7 @@ export function CommandPaletteDialog({
         group: 'pages',
         title: t('capabilitiesCommands'),
         subtitle: t('heroCapabilitiesCommands'),
-        keywords: 'commands catalog run cli adapter custom plugin',
+        keywords: 'commands catalog run cli adapter custom override',
         icon: Terminal,
         onSelect: () => onNavigate('capabilities-commands'),
       },

@@ -103,7 +103,7 @@ opencli bilibili [Tab] # Complete commands (hot, search, me, download...)
 
 The completion includes:
 - All available sites and adapters
-- Built-in commands (list, validate, verify, browser, doctor, plugin...)
+- Built-in commands (list, browser, adapter, auth, profile, daemon, skills, doctor...)
 - Command aliases
 - Real-time updates as you add new adapters
 
@@ -111,7 +111,6 @@ The completion includes:
 
 - [Installation details](/guide/installation)
 - [Browser Bridge setup](/guide/browser-bridge)
-- [Extending OpenCLI — custom commands and plugins](/guide/extending-opencli)
-- [Plugins — extend with community adapters](/guide/plugins)
+- [Extending OpenCLI — custom adapters, browser run-code, and skills](/guide/extending-opencli)
 - [All available adapters](/adapters/)
 - [For developers / AI agents](/developer/contributing)

@@ -31,8 +31,10 @@ export interface DaemonStatus {
   uptime: number;
   daemonVersion?: string;
   extensionConnected: boolean;
+  extensionId?: string;
   extensionVersion?: string;
   extensionCompatRange?: string;
+  allowedExtensionIds?: string[];
   contextId?: string;
   profileRequired?: boolean;
   profileDisconnected?: boolean;
@@ -47,6 +49,7 @@ export interface DaemonStatus {
 
 export interface BrowserProfileStatus {
   contextId: string;
+  extensionId?: string;
   extensionConnected: boolean;
   extensionVersion?: string;
   extensionCompatRange?: string;

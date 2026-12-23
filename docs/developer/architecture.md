@@ -5,7 +5,7 @@ OpenCLI is a local-first AI-native command surface built across five major subsy
 1. command discovery, registry, and manifest generation (`src/`)
 2. execution, pipeline runtime, and structured formatting (`src/`, `src/pipeline/`)
 3. browser / daemon / CDP connectivity (`src/browser/`, `src/daemon.ts`, `extension/`)
-4. site adapters, plugins, and agent skills (`clis/`, `skills/opencli-*`)
+4. site adapters, local user overrides, and agent skills (`clis/`, `~/.opencli/clis/`, `skills/opencli-*`)
 5. desktop companion and managed runtime (`app/` — OpenCLIApp)
 
 Pin this map and vocabulary to prevent duplicate concepts, parallel abstractions, or contract drift across sessions.
@@ -24,7 +24,7 @@ Pin this map and vocabulary to prevent duplicate concepts, parallel abstractions
 
 ```text
 opencli CLI / OpenCLIApp (app/)
-  ├─ command discovery / registry ◄── cli-manifest.json + ~/.opencli/{clis,plugins}
+  ├─ command discovery / registry ◄── cli-manifest.json + ~/.opencli/clis
   ├─ execution / output ({ ok, data | error }, stderr logs, sysexits.h codes)
   ├─ pipeline engine (fetch / map / limit / transform / intercept / tap / download)
   └─ browser runtime
@@ -62,17 +62,17 @@ contract version for incompatible changes.
 
 ### CLI Surface, Discovery & Execution
 
-- `src/main.ts` / `src/cli.ts` — process entrypoint and top-level built-in command groups (`list`, `browser`, `adapter`, `auth`, `plugin`, `skills`, `convention-audit`, `doctor`, `validate`)
+- `src/main.ts` / `src/cli.ts` — process entrypoint and top-level built-in command groups (`list`, `browser`, `adapter`, `auth`, `skills`, `profile`, `daemon`, `convention-audit`, `doctor`, `completion`)
 - `src/completion.ts` / `src/completion-fast.ts` — shell completion
 - `src/constants.ts` / `src/config-paths.ts` / `src/browser/config.ts` — single source for loopback endpoint, `OPENCLI_CONFIG_DIR`, and `OPENCLI_BROWSER_COMMAND_TIMEOUT`
 - `src/build-manifest.ts` — regenerates committed `cli-manifest.json` during `npm run build`. Each import uses the same private registration scope as local adapters. Explicit command exports identify the owning module, including when another import has already populated the ESM cache. Keep shared clients free of command registration.
-- `src/discovery.ts` / `src/registry.ts` / `src/registry-api.ts` — discovers built-in adapters (`clis/`), user overrides (`~/.opencli/clis/`), plugins (`~/.opencli/plugins/`), and manifests into the central command registry
+- `src/discovery.ts` / `src/registry.ts` / `src/registry-api.ts` / `src/user-runtime.ts` / `src/linked-adapter-hooks.ts` — discovers built-in adapters (`clis/`), user adapters and overrides (`~/.opencli/clis/`, including symlinked external roots), and manifests into the central command registry
 - `src/adapter-loader.ts` — resolves manifest entries for CLI, direct execution and auth before validation or browser dispatch. A local user module registers into a private map per file revision. Failed imports leave the catalog untouched. The canonical name, access and browser mode must agree with the manifest.
 - `src/execution.ts` — argument validation and command execution. Numeric arguments require a nonblank value. `int` must fit the safe integer range. Use strings for opaque or 64-bit IDs.
-- `src/commanderAdapter.ts` — registers site namespaces after discovery. Commander builds the selected site's leaf parsers at `preSubcommand`. Catalogs and site help read the same metadata without loading the executor. Auth loads the executor once per batch. The registry validates named argument aliases once. Help, Commander and leading-dash positional handling share the registered definitions for built-ins, overrides and plugins. The `--` separator preserves all remaining literal arguments. Only a top-level `--get-completions` invokes shell completion.
+- `src/commanderAdapter.ts` — registers site namespaces after discovery. Commander builds the selected site's leaf parsers at `preSubcommand`. Catalogs and site help read the same metadata without loading the executor. Auth loads the executor once per batch. The registry validates named argument aliases once. Help, Commander and leading-dash positional handling share the registered definitions for built-in and local user adapters. The `--` separator preserves all remaining literal arguments. Only a top-level `--get-completions` invokes shell completion.
 - `src/errors.ts` / `src/output.ts` — typed `CliError` hierarchy and `table`, `plain`, `json`, `jsonl`, `yaml`, `md` and `csv` formatting. Explicit `jsonl` emits one value per result line with no success envelope. An empty list or absent result emits zero lines. Errors retain the standard JSON envelope and nonzero exit status. Human and CSV output encode nested values as JSON. Tables preserve explicit row projections, infer sparse columns across rows and use the keys of a single result object when it shares no fields with the declared row schema.
 - `src/serialization.ts` — registry and manifest serialization helpers
-- `src/node-network.ts` — installs routing before plugin discovery and evaluates proxy settings per request. Direct fetches use the native client. The separate HTTP library loads on demand.
+- `src/node-network.ts` — installs routing before command discovery and evaluates proxy settings per request. Direct fetches use the native client. The separate HTTP library loads on demand.
 
 ### Browser, Daemon & Extension
 
@@ -122,10 +122,10 @@ all read/write actions.
   - `tap` — one timeout in seconds covers the store action and capture. A timeout restores the page hooks but cannot cancel a dispatched action. Check the page before retrying. Missing stores, actions, responses and selection paths fail the step. A captured JSON `null` is still a response.
   - `transform`
 
-### Adapter, Plugin & Desktop Surfaces
+### Adapter & Desktop Surfaces
 
 - `clis/` — built-in site adapters
-- `src/plugin.ts` / `src/plugin-manifest.ts` / `src/plugin-scaffold.ts` — plugin install, metadata and ESM scaffolding. The host links its own registry. Only TypeScript commands missing a JavaScript sibling need the optional compiler.
+- `~/.opencli/clis/` (`src/user-runtime.ts`, `src/linked-adapter-hooks.ts`) — user-authored JS adapters and local overrides; the host links `@jackwener/opencli` into the user runtime directory and resolves symlinked external adapter roots via ESM loader hooks.
 - `app/src/` — `SettingsApp.tsx`, `WizardApp.tsx`, and tray UI on Base UI + shadcn/ui
 - `app/src-tauri/src/` — `lib.rs` (daemon supervision, shim management, `frontend_ready` window reveal), `browsers.rs` (multi-Chromium discovery), `path_lookup.rs` (zero-subprocess `PATH`/`PATHEXT` resolution)
 
@@ -136,14 +136,15 @@ OpenCLI merges commands from multiple places into one registry:
 | Source | Location | Examples |
 |---|---|---|
 | Built-in adapters | `clis/` | `twitter`, `bilibili`, `reddit`, `chatgpt` |
-| Generated / local adapters | `~/.opencli/clis/` | user-authored adapters |
-| Plugins | `~/.opencli/plugins/` | community-contributed commands |
+| Local & override adapters | `~/.opencli/clis/` | user-authored adapters and ejected overrides |
 
 The user sees one unified command tree through `opencli list`.
 `OPENCLI_CONFIG_DIR` selects the config root (default `~/.opencli`).
 `config.json` can omit all built-in adapters (`disableBuiltins`) or named
-sites (`disabledSites`). Filtering happens on the built-in source before
-registration or filesystem import. User and plugin sources remain eligible.
+sites (`disabledSites`), and can optionally pin the Browser Bridge daemon to
+explicit 32-character Chromium extension IDs (`allowedExtensionIds` /
+`OPENCLI_ALLOWED_EXTENSION_IDS`). Filtering happens on the built-in source before
+registration or filesystem import. Local user adapters remain eligible.
 Each manifest is validated as a batch before it can replace a command or
 retire aliases. An invalid manifest falls back to filesystem discovery without
 leaving partially registered entries. Only the built-in catalog alone can use
@@ -177,6 +178,12 @@ This path is used for:
 - cookie-backed websites
 - browser automation primitives
 - interactive browser verification
+
+The daemon `/ext` WebSocket endpoint requires a syntactically valid Chromium
+extension `Origin` (`chrome-extension://<32 lowercase a-p chars>`), rejects
+missing or malformed origins, enforces `allowedExtensionIds` when configured,
+and binds each active `contextId` to its owning `(origin, contextId)` pair so
+another extension cannot evict an active profile or settle its pending commands.
 
 The command executor owns one-shot page cleanup across both pre-navigation and adapter execution. It releases the page once after a settled outcome. Persistent sessions, `--keep-tab`, busy sessions, pending dialogs, interrupted navigation and in-flight work retain their page. Closing the transport only drops its local reference.
 
@@ -292,7 +299,7 @@ Changes in these files affect broad cross-command or cross-process behavior:
 
 - `src/cli.ts`, `src/commanderAdapter.ts`, `src/discovery.ts`, `src/execution.ts`, `src/runtime.ts`
 - `src/daemon.ts`, `src/browser/**`, `extension/src/**`
-- `src/pipeline/**`, `src/plugin.ts`, `src/errors.ts`
+- `src/pipeline/**`, `src/linked-adapter-hooks.ts`, `src/errors.ts`
 - `app/src-tauri/src/**`
 
 Run `npm run check` and targeted offline suites before merging cross-boundary changes; consult [Convention Audit](/conventions/convention-audit) for static AX gates.

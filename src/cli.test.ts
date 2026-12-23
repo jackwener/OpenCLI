@@ -1,4 +1,3 @@
-import { clearAllHooks, onBeforeExecute, onAfterExecute, type HookContext } from './hooks.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
@@ -108,7 +107,7 @@ describe('createProgram root help descriptions', () => {
     expect(descriptionFor(program, 'browser')).not.toContain('verify');
     expect(descriptionFor(program, 'browser')).not.toContain('Browser control');
     expect(descriptionFor(program, 'auth')).toBe('refresh, status');
-    expect(descriptionFor(program, 'plugin')).toBe('create, install, list, uninstall, update');
+    expect(descriptionFor(program, 'plugin')).toBeUndefined();
     expect(descriptionFor(program, 'adapter')).toBe('check, eject, init, reset, status, test');
     expect(descriptionFor(program, 'profile')).toBe('list, rename, use');
     expect(descriptionFor(program, 'daemon')).toBe('restart, status, stop');
@@ -650,34 +649,6 @@ describe('createProgram root help descriptions', () => {
     }
   });
 
-  it('renders plugin namespace structured help with positional + option leaves', () => {
-    const argv = process.argv;
-    try {
-      const program = createProgram('', '');
-      const plugin = program.commands.find(cmd => cmd.name() === 'plugin')!;
-      expect(plugin).toBeTruthy();
-
-      process.argv = ['node', 'opencli', 'plugin', '--help', '-f', 'yaml'];
-      const data = yaml.load(plugin.helpInformation()) as any;
-
-      expect(data).toMatchObject({
-        namespace: 'plugin',
-        command: 'opencli plugin',
-        description: 'Manage OpenCLI plugins',
-        namespace_options: [],
-      });
-      expect(data.commands.map((cmd: any) => cmd.name)).toEqual(['create', 'install', 'list', 'uninstall', 'update']);
-      const update = data.commands.find((cmd: any) => cmd.name === 'update');
-      expect(update).toMatchObject({
-        usage: 'opencli plugin update [name] [options]',
-        positionals: [{ name: 'name' }],
-      });
-      expect(update.command_options.map((option: any) => option.name)).toEqual(['all']);
-    } finally {
-      process.argv = argv;
-    }
-  });
-
   it('renders adapter namespace structured help preserving original description after applyRootSubcommandSummaries', () => {
     const argv = process.argv;
     try {
@@ -768,11 +739,11 @@ describe('resolveBrowserVerifyInvocation', () => {
     });
   });
 
-  it('falls back to the local tsx binary in source checkouts on Windows', () => {
+  it('falls back to the local tsx JS entrypoint via Node in source checkouts on Windows without shell', () => {
     const projectRoot = path.join('repo-root');
     const exists = new Set([
       path.join(projectRoot, 'src', 'main.ts'),
-      path.join(projectRoot, 'node_modules', '.bin', 'tsx.cmd'),
+      path.join(projectRoot, 'node_modules', 'tsx', 'dist', 'cli.mjs'),
     ]);
 
     expect(resolveBrowserVerifyInvocation({
@@ -780,14 +751,13 @@ describe('resolveBrowserVerifyInvocation', () => {
       platform: 'win32',
       fileExists: (candidate) => exists.has(candidate),
     })).toEqual({
-      binary: path.join(projectRoot, 'node_modules', '.bin', 'tsx.cmd'),
-      args: [path.join(projectRoot, 'src', 'main.ts')],
+      binary: process.execPath,
+      args: [path.join(projectRoot, 'node_modules', 'tsx', 'dist', 'cli.mjs'), path.join(projectRoot, 'src', 'main.ts')],
       cwd: projectRoot,
-      shell: true,
     });
   });
 
-  it('falls back to npx tsx when local tsx is unavailable', () => {
+  it('falls back to Node --import tsx/esm when local tsx CLI is unavailable', () => {
     const projectRoot = path.join('repo-root');
     const exists = new Set([
       path.join(projectRoot, 'src', 'main.ts'),
@@ -795,11 +765,11 @@ describe('resolveBrowserVerifyInvocation', () => {
 
     expect(resolveBrowserVerifyInvocation({
       projectRoot,
-      platform: 'linux',
+      platform: 'win32',
       fileExists: (candidate) => exists.has(candidate),
     })).toEqual({
-      binary: 'npx',
-      args: ['tsx', path.join(projectRoot, 'src', 'main.ts')],
+      binary: process.execPath,
+      args: ['--import', 'tsx/esm', path.join(projectRoot, 'src', 'main.ts')],
       cwd: projectRoot,
     });
   });
@@ -1659,71 +1629,6 @@ describe('browser tab targeting commands', () => {
 
     expect(browserState.page?.newTab).toHaveBeenCalledWith('https://three.example');
     expect(consoleLogSpy.mock.calls.flat().join('\n')).toContain('"page":"tab-3"');
-  });
-
-  afterEach(() => clearAllHooks());
-
-  it('awaits browser hooks before connecting and exposes positional URL and final output', async () => {
-    let release!: () => void;
-    let entered!: () => void;
-    const ready = new Promise<void>(resolve => { entered = resolve; });
-    const gate = new Promise<void>(resolve => { release = resolve; });
-    let beforeContext: HookContext | undefined;
-    onBeforeExecute(async context => { beforeContext = context; context.marker = 'shared'; entered(); await gate; });
-    const after = vi.fn(); onAfterExecute(after);
-    const running = createProgram('', '').parseAsync(['node', 'opencli', 'browser', '--session', 'test', 'open', 'https://example.com/path']);
-    await ready;
-    expect(mockBrowserConnect).not.toHaveBeenCalled();
-    expect(beforeContext).toMatchObject({ command: 'browser/open', args: { url: 'https://example.com/path', session: 'test' } });
-    release(); await running;
-    expect(after).toHaveBeenCalledTimes(1);
-    expect(after.mock.calls[0][0]).toBe(beforeContext);
-    expect(after.mock.calls[0][0]).toMatchObject({ marker: 'shared', startedAt: expect.any(Number), finishedAt: expect.any(Number) });
-    expect(after.mock.calls[0][1]).toEqual(lastJsonLog());
-  });
-
-  it.each(['bind', 'unbind'])('emits both lifecycle hooks for session command %s', async name => {
-    const before = vi.fn((_context: HookContext) => { expect(mockBrowserConnect).not.toHaveBeenCalled(); });
-    const after = vi.fn(); onBeforeExecute(before); onAfterExecute(after);
-    await createProgram('', '').parseAsync(['node', 'opencli', 'browser', '--session', 'test', name]);
-    expect(before).toHaveBeenCalledTimes(1);
-    expect(before.mock.calls[0]?.[0]).toMatchObject({ command: `browser/${name}`, args: { session: 'test' } });
-    expect(after).toHaveBeenCalledTimes(1);
-    expect(after.mock.calls[0][1]).toEqual(lastJsonLog());
-  });
-
-  it('emits nested native Chrome command names and positional arguments', async () => {
-    const before = vi.fn(); const after = vi.fn(); onBeforeExecute(before); onAfterExecute(after);
-    await createProgram('', '').parseAsync(['node', 'opencli', 'browser', 'chrome', 'call', 'tabs.query', '[{}]']);
-    expect(before.mock.calls[0][0]).toMatchObject({ command: 'browser/chrome/call', args: { method: 'tabs.query', args: '[{}]' } });
-    expect(after).toHaveBeenCalledTimes(1);
-    expect(after.mock.calls[0][1]).toEqual({ closed: true });
-  });
-
-  it('reports handled native validation failures to the after hook', async () => {
-    const after = vi.fn(); onAfterExecute(after);
-    await createProgram('', '').parseAsync(['node', 'opencli', 'browser', 'chrome', 'call', 'tabs.query', 'invalid-json']);
-    expect(mockSendCommand).not.toHaveBeenCalled();
-    expect(after).toHaveBeenCalledTimes(1);
-    expect(after.mock.calls[0][0]).toMatchObject({ error: { code: 'invalid_args' }, finishedAt: expect.any(Number) });
-  });
-
-  it('reports browser connection failure to the after hook', async () => {
-    mockBrowserConnect.mockRejectedValueOnce(new Error('offline browser'));
-    const after = vi.fn(); onAfterExecute(after);
-    await createProgram('', '').parseAsync(['node', 'opencli', 'browser', '--session', 'test', 'open', 'https://example.com']);
-    expect(after).toHaveBeenCalledTimes(1);
-    expect(after.mock.calls[0][0]).toMatchObject({ error: { message: 'offline browser' } });
-    expect(browserState.page?.goto).not.toHaveBeenCalled();
-  });
-
-  it('preserves the non-blocking contract when a browser hook throws', async () => {
-    onBeforeExecute(() => { throw new Error('plugin failed'); });
-    const after = vi.fn(); onAfterExecute(after);
-    await createProgram('', '').parseAsync(['node', 'opencli', 'browser', '--session', 'test', 'open', 'https://example.com']);
-    expect(browserState.page?.goto).toHaveBeenCalledWith('https://example.com');
-    expect(after).toHaveBeenCalledTimes(1);
-    expect(after.mock.calls[0][0].error).toBeUndefined();
   });
 
   it('prints the resolved target ID when browser open creates or navigates a tab', async () => {

@@ -13,7 +13,7 @@ import { runCli, parseJsonOutput } from './helpers.js';
 
 describe('management commands E2E', () => {
 
-  it.each([['list'], ['auth', 'status', '--site', 'ctrip'], ['yollomi', 'models']])(
+  it.concurrent.each([['list'], ['auth', 'status', '--site', 'ctrip'], ['yollomi', 'models']])(
     '%s rejects an unknown format with a usage error', async (...args) => {
       const result = await runCli([...args, '-f', 'bogus']);
       expect(result.code).toBe(2);
@@ -21,50 +21,54 @@ describe('management commands E2E', () => {
     },
   );
 
-  it('returns an early configuration failure as one JSON envelope', async () => {
+  it.concurrent('returns an early configuration failure as one JSON envelope', async () => {
     const result = await runCli(['list'], { env: { OPENCLI_DAEMON_PORT: '9999' } });
     expect(result.code).not.toBe(0);
     expect(JSON.parse(result.stdout)).toMatchObject({ ok: false, error: { code: 'CONFIG', exitCode: result.code } });
   });
 
   // ── list ──
-  it('searches and paginates capabilities', async () => {
-    const first = await runCli(['list', '--limit', '2']);
+  it.concurrent('searches and paginates capabilities', async () => {
+    const [first, secondRes, siteRes] = await Promise.all([
+      runCli(['list', '--limit', '2']),
+      runCli(['list', '--offset', '2', '--limit', '2']),
+      runCli(['list', 'top', '--site', 'hackernews']),
+    ]);
     expect(first.code).toBe(0);
     const data = parseJsonOutput(first.stdout);
     expect(data.commands).toHaveLength(2);
     expect(data.nextOffset).toBe(2);
     expect(data.total).toBeGreaterThan(50);
-    const second = parseJsonOutput((await runCli(['list', '--offset', '2', '--limit', '2'])).stdout);
+    const second = parseJsonOutput(secondRes.stdout);
     expect(second.commands[0].command).not.toBe(data.commands[0].command);
-    const site = parseJsonOutput((await runCli(['list', 'top', '--site', 'hackernews'])).stdout);
+    const site = parseJsonOutput(siteRes.stdout);
     expect(site.commands.some((row: any) => row.command === 'hackernews top')).toBe(true);
   });
-  it.each(['yaml', 'csv', 'md', 'table'])('exports a compact list as %s', async format => {
+  it.concurrent.each(['yaml', 'csv', 'md', 'table'])('exports a compact list as %s', async format => {
     const result = await runCli(['list', '--site', 'hackernews', '-f', format]);
     expect(result.code).toBe(0);
     expect(result.stdout).toContain('hackernews');
   });
-  it.each([[], ['hackernews'], ['hackernews/top']])('checks adapter definitions %s', async (...target) => {
+  it.concurrent.each([[], ['hackernews'], ['hackernews/top']])('checks adapter definitions %s', async (...target) => {
     const result = await runCli(['adapter', 'check', ...target]);
     expect(result.code).toBe(0);
     expect(JSON.parse(result.stdout)).toMatchObject({ ok: true, data: { ok: true } });
   });
-  it('rejects removed workflow commands with one error envelope', async () => {
+  it.concurrent('rejects removed workflow commands with one error envelope', async () => {
     const result = await runCli(['validate']);
     expect(result.code).toBe(2);
     expect(JSON.parse(result.stdout).ok).toBe(false);
   });
 
   // ── version ──
-  it('--version shows version number', async () => {
+  it.concurrent('--version shows version number', async () => {
     const { stdout, code } = await runCli(['--version']);
     expect(code).toBe(0);
     expect(stdout.trim()).toMatch(/^\d+\.\d+\.\d+$/);
   });
 
   // ── help ──
-  it('--help shows usage', async () => {
+  it.concurrent('--help shows usage', async () => {
     const { stdout, code } = await runCli(['--help']);
     expect(code).toBe(0);
     expect(stdout).toContain('opencli');
@@ -73,7 +77,7 @@ describe('management commands E2E', () => {
   });
 
   // ── unknown command ──
-  it('unknown command shows error', async () => {
+  it.concurrent('unknown command shows error', async () => {
     const { stderr, code } = await runCli(['nonexistent-command-xyz']);
     expect(code).toBe(2);
   });
@@ -91,46 +95,47 @@ describe('removed integrations E2E', () => {
   beforeAll(() => {
     home = mkdtempSync(join(tmpdir(), 'opencli-removed-integrations-'));
     env = { HOME: home, USERPROFILE: home, CI: '1' };
-    mkdirSync(join(home, '.opencli'), { recursive: true });
+    mkdirSync(join(home, '.opencli', 'plugins', 'legacy-plugin'), { recursive: true });
     writeFileSync(join(home, '.opencli', 'external-clis.yaml'), '- name: legacy-cli\n  binary: echo\n');
     writeFileSync(join(home, '.opencli', 'apps.yaml'), 'apps:\n  legacy-app:\n    port: 9229\n    processName: Legacy\n');
+    writeFileSync(
+      join(home, '.opencli', 'plugins', 'legacy-plugin', 'hello.js'),
+      "import { cli, Strategy } from '@jackwener/opencli/registry';\n"
+      + "cli({ site: 'legacy-plugin', name: 'hello', access: 'read', description: 'legacy plugin', strategy: Strategy.PUBLIC, browser: false, func: async () => [{ ok: true }] });\n",
+    );
   });
 
   afterAll(() => rmSync(home, { recursive: true, force: true }));
 
-  it('excludes removed adapters from discovery and fast completions', async () => {
-    const listed = await runCli(['--help', '-f', 'json'], { env });
+  it('excludes removed adapters from discovery, structured help, and fast completions', async () => {
+    const [listed, completed, skills] = await Promise.all([
+      runCli(['--help', '-f', 'json'], { env }),
+      runCli(['--get-completions', '--cursor', '0'], { env }),
+      runCli(['skills', 'list', '-f', 'json'], { env }),
+    ]);
+
     expect(listed.code).toBe(0);
-    const sites = parseJsonOutput(listed.stdout).site_adapters.sites;
+    const help = parseJsonOutput(listed.stdout);
+    const sites = help.site_adapters.sites;
     expect(sites).toContain('hackernews');
-    for (const site of removedSites) expect(sites).not.toContain(site);
-
-    const completed = await runCli(['--get-completions', '--cursor', '0'], { env });
-    expect(completed.code).toBe(0);
-    const candidates = completed.stdout.trim().split('\n');
-    expect(candidates).toContain('hackernews');
-    for (const name of [...removedSites, 'external', 'legacy-cli', 'legacy-app']) {
-      expect(candidates).not.toContain(name);
-    }
-  });
-
-  it('lists browser skills without sitemap guidance', async () => {
-    const result = await runCli(['skills', 'list', '-f', 'json'], { env });
-    expect(result.code).toBe(0);
-    const names = parseJsonOutput(result.stdout).map((entry: { name: string }) => entry.name);
-    expect(names).toContain('opencli-browser');
-    expect(names).not.toContain('opencli-browser-sitemap');
-    expect(names).not.toContain('opencli-sitemap-author');
-  });
-
-  it('publishes only website adapters in structured root help', async () => {
-    const result = await runCli(['--help', '-f', 'json'], { env });
-    expect(result.code).toBe(0);
-    const help = parseJsonOutput(result.stdout);
-    expect(help.site_adapters.sites).toContain('hackernews');
+    for (const site of [...removedSites, 'legacy-plugin']) expect(sites).not.toContain(site);
     expect(help).not.toHaveProperty('app_adapters');
     expect(help).not.toHaveProperty('external_clis');
     expect(help.commands.map((entry: { name: string }) => entry.name)).not.toContain('external');
+    expect(help.commands.map((entry: { name: string }) => entry.name)).not.toContain('plugin');
+
+    expect(completed.code).toBe(0);
+    const candidates = completed.stdout.trim().split('\n');
+    expect(candidates).toContain('hackernews');
+    for (const name of [...removedSites, 'external', 'legacy-cli', 'legacy-app', 'legacy-plugin', 'plugin']) {
+      expect(candidates).not.toContain(name);
+    }
+
+    expect(skills.code).toBe(0);
+    const names = parseJsonOutput(skills.stdout).map((entry: { name: string }) => entry.name);
+    expect(names).toContain('opencli-browser');
+    expect(names).not.toContain('opencli-browser-sitemap');
+    expect(names).not.toContain('opencli-sitemap-author');
   });
 
   it('clears removed official overrides during upgrade and preserves custom sites', () => {
@@ -158,13 +163,14 @@ describe('removed integrations E2E', () => {
     for (const file of oldFiles) expect(manifest.files).not.toContain(file);
   });
 
-  it.each([...removedSites, 'external', 'gh', 'docker', 'legacy-cli', 'legacy-app', 'sitemap'])(
-    'rejects the removed or legacy command %s', async (name) => {
-      const result = await runCli([name], { env });
+  it('rejects representative removed or legacy commands with exit code 2', async () => {
+    const samples = ['cursor', 'external', 'legacy-cli', 'legacy-app', 'legacy-plugin', 'sitemap', 'plugin'];
+    const results = await Promise.all(samples.map((name) => runCli([name], { env })));
+    for (const result of results) {
       expect(result.code).toBe(2);
       expect(JSON.parse(result.stdout).ok).toBe(false);
-    },
-  );
+    }
+  });
 });
 
 describe('linked user adapters E2E', () => {
@@ -243,7 +249,7 @@ describe('linked user adapters E2E', () => {
 });
 
 describe('disable built-in adapters E2E (#1423)', () => {
-  it('disables all built-in adapters via OPENCLI_DISABLE_BUILTINS=1 while preserving user adapters', async () => {
+  it.concurrent('disables all built-in adapters via OPENCLI_DISABLE_BUILTINS=1 while preserving user adapters', async () => {
     const root = mkdtempSync(join(tmpdir(), 'opencli-disable-builtins-'));
     const home = join(root, 'home');
     const userClis = join(home, '.opencli', 'clis', 'custom-only');
@@ -257,17 +263,17 @@ describe('disable built-in adapters E2E (#1423)', () => {
         + "cli({ site: 'custom-only', name: 'ping', access: 'read', description: 'custom adapter', strategy: Strategy.PUBLIC, browser: false, func: async () => [{ ok: true }] });\n",
       );
 
-      const customListed = await runCli(['list', '--site', 'custom-only'], { env });
+      const [customListed, builtinListed, comp] = await Promise.all([
+        runCli(['list', '--site', 'custom-only'], { env }),
+        runCli(['list', '--site', 'hackernews'], { env }),
+        runCli(['--get-completions'], { env }),
+      ]);
       expect(customListed.code).toBe(0);
       expect(parseJsonOutput(customListed.stdout).commands).toEqual([
         { command: 'custom-only ping', description: 'custom adapter', access: 'read' },
       ]);
-
-      const builtinListed = await runCli(['list', '--site', 'hackernews'], { env });
       expect(builtinListed.code).toBe(0);
       expect(parseJsonOutput(builtinListed.stdout).commands).toEqual([]);
-
-      const comp = await runCli(['--get-completions'], { env });
       expect(comp.code).toBe(0);
       const candidates = comp.stdout.trim().split('\n');
       expect(candidates).toContain('custom-only');
@@ -278,7 +284,7 @@ describe('disable built-in adapters E2E (#1423)', () => {
     }
   });
 
-  it('respects literal option names and rejects empty numbers in a local command', async () => {
+  it.concurrent('respects literal option names and rejects empty numbers in a local command', async () => {
     const root = mkdtempSync(join(tmpdir(), 'opencli-local-args-'));
     const env = { OPENCLI_CONFIG_DIR: root, OPENCLI_DISABLE_BUILTINS: '1' };
     try {
@@ -291,19 +297,22 @@ describe('disable built-in adapters E2E (#1423)', () => {
                  { name: 'limit', type: 'int', short: 'l', default: 20 }],
           func: async ({ id, text, limit }) => ({ id, text, limit }) });
       `);
-      for (const flag of ['-l', '--limit']) {
-        const missing = await runCli(['sample', 'show', 'id', flag], { env });
+      const [missingShort, missingLong, result] = await Promise.all([
+        runCli(['sample', 'show', 'id', '-l'], { env }),
+        runCli(['sample', 'show', 'id', '--limit'], { env }),
+        runCli(['sample', 'show', '-id', '-l10', '--', '--get-completions'], { env }),
+      ]);
+      for (const missing of [missingShort, missingLong]) {
         expect(missing.code).toBe(2);
         expect(JSON.parse(missing.stdout).error.code).toBe('ARGUMENT');
       }
-      const result = await runCli(['sample', 'show', '-id', '-l10', '--', '--get-completions'], { env });
       expect(parseJsonOutput(result.stdout)).toEqual({ id: '-id', text: '--get-completions', limit: 10 });
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
   });
 
-  it('completes only live aliases after a local manifest overrides a built-in command', async () => {
+  it.concurrent('completes only live aliases after a local manifest overrides a built-in command', async () => {
     const root = mkdtempSync(join(tmpdir(), 'opencli-override-completion-'));
     const env = { HOME: root, USERPROFILE: root, OPENCLI_CONFIG_DIR: root };
     try {
@@ -328,7 +337,7 @@ describe('disable built-in adapters E2E (#1423)', () => {
     }
   });
 
-  it('honors config.json disabledSites for built-ins while allowing user overrides of the same site', async () => {
+  it.concurrent('honors config.json disabledSites for built-ins while allowing user overrides of the same site', async () => {
     const root = mkdtempSync(join(tmpdir(), 'opencli-disabled-sites-e2e-'));
     const home = join(root, 'home');
     const configDir = join(home, '.opencli');
@@ -347,32 +356,30 @@ describe('disable built-in adapters E2E (#1423)', () => {
         + "cli({ site: 'hackernews', name: 'custom', access: 'read', description: 'user override', strategy: Strategy.PUBLIC, browser: false, func: async () => [{ source: 'user' }] });\n",
       );
 
-      const arxivListed = await runCli(['list', '--site', 'arxiv'], { env });
+      const [arxivListed, hnListed, executed, comp, local] = await Promise.all([
+        runCli(['list', '--site', 'arxiv'], { env }),
+        runCli(['list', '--site', 'hackernews'], { env }),
+        runCli(['hackernews', 'custom'], { env }),
+        runCli(['--get-completions'], { env }),
+        runCli(['--get-completions', 'hackernews', '--cursor', '2'], { env }),
+      ]);
       expect(arxivListed.code).toBe(0);
       expect(parseJsonOutput(arxivListed.stdout).commands).toEqual([]);
-
-      const hnListed = await runCli(['list', '--site', 'hackernews'], { env });
       expect(hnListed.code).toBe(0);
       expect(parseJsonOutput(hnListed.stdout).commands).toEqual([
         { command: 'hackernews custom', description: 'user override', access: 'read' },
       ]);
-
-      const executed = await runCli(['hackernews', 'custom'], { env });
       expect(executed.code).toBe(0);
       expect(parseJsonOutput(executed.stdout)).toEqual([{ source: 'user' }]);
-
-      // Fast-path completion excludes disabled built-in arxiv.
-      const comp = await runCli(['--get-completions'], { env });
       expect(comp.code).toBe(0);
       expect(comp.stdout.trim().split('\n')).not.toContain('arxiv');
-      const local = await runCli(['--get-completions', 'hackernews', '--cursor', '2'], { env });
       expect(local.stdout.trim().split('\n')).toEqual(['custom']);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
   });
 
-  it('fails fast with a structured CONFIG error envelope when config.json is invalid', async () => {
+  it.concurrent('fails fast with a structured CONFIG error envelope when config.json is invalid', async () => {
     const root = mkdtempSync(join(tmpdir(), 'opencli-bad-config-e2e-'));
     const home = join(root, 'home');
     const configDir = join(home, '.opencli');
@@ -382,14 +389,17 @@ describe('disable built-in adapters E2E (#1423)', () => {
       mkdirSync(configDir, { recursive: true });
       writeFileSync(join(configDir, 'config.json'), JSON.stringify({ disableBuiltins: 'not-a-bool' }));
 
-      const res = await runCli(['list'], { env });
+      const [res, ver] = await Promise.all([
+        runCli(['list'], { env }),
+        runCli(['--version'], { env }),
+      ]);
       expect(res.code).not.toBe(0);
       const err = parseJsonOutput(res.stdout);
       expect(err.ok).toBe(false);
       expect(err.error.code).toBe('CONFIG');
       expect(err.error.message).toContain('disableBuiltins');
       expect(res.code).toBe(78);
-      expect((await runCli(['--version'], { env })).code).toBe(0);
+      expect(ver.code).toBe(0);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

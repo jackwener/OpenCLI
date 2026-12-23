@@ -166,12 +166,6 @@ export function selectorError(selector: string, hint?: string): CliError {
   );
 }
 
-export class PluginError extends CliError {
-  constructor(message: string, hint?: string) {
-    super('PLUGIN', message, hint, EXIT_CODES.GENERIC_ERROR);
-  }
-}
-
 /**
  * Thrown when a JSON endpoint returns HTML instead of JSON — typically a login
  * wall, rate-limit page, or WAF challenge. Surfaced as a structured error so
@@ -259,7 +253,7 @@ export function toEnvelope(err: unknown): ErrorEnvelope {
   } : undefined;
   // Duck typing: accept own CliError instances AND cross-package copies that
   // carry the same shape. `instanceof` fails when the throwing module resolves
-  // a different copy of @jackwener/opencli (e.g. a plugin with its own
+  // a different copy of @jackwener/opencli (e.g. a linked user adapter with its own
   // node_modules) — those errors used to degrade to UNKNOWN and lose `hint`.
   //
   // `exitCode` is the discriminator: CliError's constructor always assigns it

@@ -6,7 +6,7 @@
 
 import { backendModule, checkBackendFile } from './browser/backend.js';
 import { release } from 'node:os';
-import { DEFAULT_DAEMON_PORT } from './constants.js';
+import { DEFAULT_DAEMON_PORT, OFFICIAL_EXTENSION_ID } from './constants.js';
 import { MIN_JOURNAL_EXTENSION_VERSION, sendCommand, setDaemonCommandTimeoutSeconds, supportsCommandJournal } from './browser/daemon-client.js';
 import { getDaemonHealth } from './browser/daemon-transport.js';
 import { getErrorMessage } from './errors.js';
@@ -16,6 +16,7 @@ import type { BrowserProfileStatus } from './browser/daemon-transport.js';
 import { aliasForContextId, loadProfileConfig, profileRouteParams, resolveProfileSelection } from './browser/profile.js';
 import { formatDaemonVersion, isDaemonStale, staleDaemonIssue } from './browser/daemon-version.js';
 import { findShadowedUserAdapters, formatAdapterShadowIssue, type AdapterShadow } from './adapter-shadow.js';
+import { loadUserConfig } from './user-config.js';
 
 const DOCTOR_LIVE_TIMEOUT_SECONDS = 8;
 const DOCTOR_SESSION = '__doctor__';
@@ -72,9 +73,11 @@ export type DoctorReport = {
   daemonVersion?: string;
   extensionConnected: boolean;
   extensionFlaky?: boolean;
+  extensionId?: string;
   extensionVersion?: string;
   extensionOutdated?: boolean;
   latestExtensionVersion?: string;
+  allowedExtensionIds?: string[];
   connectivity?: ConnectivityResult;
   profiles?: BrowserProfileStatus[];
   adapterShadows?: AdapterShadow[];
@@ -139,7 +142,9 @@ export async function runBrowserDoctor(opts: DoctorOptions = {}): Promise<Doctor
   const extensionFlaky = connectivity.ok && health.state === 'no-extension';
   const daemonStale = isDaemonStale(health.status, opts.cliVersion);
   const profiles = health.status?.profiles;
+  const extensionId = health.status?.extensionId;
   const extensionVersion = health.status?.extensionVersion;
+  const allowedExtensionIds = health.status?.allowedExtensionIds;
   let extensionOutdated = false;
   const adapterShadows = findShadowedUserAdapters();
 
@@ -172,13 +177,19 @@ export async function runBrowserDoctor(opts: DoctorOptions = {}): Promise<Doctor
         '  Open that Chrome profile and make sure the OpenCLI extension is enabled.',
       );
     } else {
+      const allowlistNote = allowedExtensionIds?.length
+        ? `\nExtension ID allowlist is active: ${allowedExtensionIds.join(', ')}\n`
+          + 'If you loaded a local unpacked extension, add its ID from chrome://extensions/ to '
+          + 'allowedExtensionIds in config.json (or OPENCLI_ALLOWED_EXTENSION_IDS) and run: opencli daemon restart'
+        : '';
       issues.push(
         'Daemon is running but the Chrome/Chromium extension is not connected.\n' +
         'If the extension is already installed, try: opencli daemon restart\n' +
         'If the extension is not installed:\n' +
         '  1. Download from https://github.com/jackwener/opencli/releases\n' +
         '  2. Open chrome://extensions/ → Enable Developer Mode\n' +
-        '  3. Click "Load unpacked" → select the extension folder',
+        '  3. Click "Load unpacked" → select the extension folder' +
+        allowlistNote,
       );
     }
   }
@@ -246,6 +257,21 @@ export async function runBrowserDoctor(opts: DoctorOptions = {}): Promise<Doctor
       '  Download from: https://github.com/jackwener/opencli/releases',
     );
   }
+  if (daemonRunning) {
+    const configuredAllowlist = [...loadUserConfig().allowedExtensionIds].sort();
+    if (configuredAllowlist.length > 0) {
+      const activeAllowlist = [...(allowedExtensionIds ?? [])].sort();
+      const matches = configuredAllowlist.length === activeAllowlist.length
+        && configuredAllowlist.every((id, index) => id === activeAllowlist[index]);
+      if (!matches) {
+        const activeLabel = activeAllowlist.length > 0 ? activeAllowlist.join(', ') : 'none';
+        issues.push(
+          `Configured extension ID allowlist (${configuredAllowlist.join(', ')}) does not match the running daemon (${activeLabel}).\n` +
+          '  Run: opencli daemon restart',
+        );
+      }
+    }
+  }
   if (adapterShadows.length > 0) {
     issues.push(formatAdapterShadowIssue(adapterShadows));
   }
@@ -259,9 +285,11 @@ export async function runBrowserDoctor(opts: DoctorOptions = {}): Promise<Doctor
     daemonVersion: health.status?.daemonVersion,
     extensionConnected,
     extensionFlaky,
+    extensionId,
     extensionVersion,
     extensionOutdated,
     latestExtensionVersion,
+    allowedExtensionIds,
     connectivity,
     profiles,
     adapterShadows,
@@ -310,6 +338,10 @@ export function renderBrowserDoctorReport(report: DoctorReport): string {
     : report.extensionConnected ? 'connected' : 'not connected';
   lines.push(`${extIcon} Extension: ${extLabel}${extVersion}`);
 
+  if (report.allowedExtensionIds?.length) {
+    lines.push(`[OK] Extension allowlist: ${report.allowedExtensionIds.join(', ')}`);
+  }
+
   if (report.profiles && report.profiles.length > 0) {
     const config = loadProfileConfig();
     lines.push('', 'Profiles:');
@@ -318,7 +350,10 @@ export function renderBrowserDoctorReport(report: DoctorReport): string {
       const aliasText = alias ? ` (${alias})` : '';
       const defaultText = config.defaultContextId === profile.contextId ? ', default' : '';
       const version = profile.extensionVersion ? `v${profile.extensionVersion}` : 'version unknown';
-      lines.push(`  • ${profile.contextId}${aliasText}: connected ${version}${defaultText}`);
+      const idText = profile.extensionId
+        ? `, id ${profile.extensionId}${profile.extensionId === OFFICIAL_EXTENSION_ID ? ' (official)' : ' (unpacked)'}`
+        : '';
+      lines.push(`  • ${profile.contextId}${aliasText}: connected ${version}${idText}${defaultText}`);
     }
   }
 

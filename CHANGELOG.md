@@ -1,5 +1,28 @@
 # Changelog
 
+## [2.2.0](https://github.com/jackwener/opencli/compare/v2.1.0...v2.2.0) (2026-12-23)
+
+Includes Chrome extension **1.0.29**. Update the extension for Playwright-aligned atomic interactions, OOPIF frame discovery, non-focusing named tab binding, unified lease-queue/ownership hardening, and minimized macOS background windows.
+
+### Breaking Changes
+
+- Remove the legacy `opencli plugin` and lifecycle `hooks` systems; user adapters live in `~/.opencli/clis/` with automatic host package linking (#3075).
+
+### Features
+
+- Add Playwright-aligned browser locators (`Locator` / `FrameLocator`), `opencli browser run-code`, semantic selectors, atomic bridge interactions, and upgraded wait/dialog/download primitives (#3063).
+- Open-source OpenCLIApp (`app/`) desktop companion with shadcn/ui + Base UI redesign and security, IPC, and packaging hardening (#2944, #2976).
+- Add agent plugin marketplace manifests for OpenCLI skills (#2932).
+- Add and expand site adapters: Threads (#2565), Hongguo (#2837), Tencent Maps (#2525), Xiaohongshu (`suggest`, `user-info`, `user-following`, `live-comments`, `publish-video`, full creator analytics), Douyin (`mix`, `comments`, guarded image-text/article publish), ChatGPT (`dot-read`, `dot-send`, `dot-ask`), Twitter (`search --type people`, `followers --verified`, repost resolution & resumable pagination), Pinterest (multi-media download & batch writes), Bilibili (`danmaku`, `watch-later`, `user-info`), YouTube (`channel-videos`), Arxiv (`since`, `bibtex`, `pdf`), Grok history, GitHub Trending `developers`, Facebook `marketplace-search`, and UniCloud renewal.
+
+### Fixes & Security
+
+- Harden daemon `/ext` origin checks, profile binding, and adapter invocation (#3076).
+- Update `undici` to `7.30.4` (CVE-2026-141997) and `vite` to `6.4.6` (GHSA-p4f5-76q4-ffq7).
+- Isolate overlapping browser commands, require input acknowledgements and reachable targets, discover OOPIF frames via `chrome.debugger.getTargets`, bind named tabs without focusing, and preserve `window.Function` identity.
+- Improve Windows filesystem/proxy portability, Bash completion without `bash-completion`, download/media handling, and site reliability across Weibo, Suno, Midjourney, Boss, Z-Library, Gemini, and ChatGPT.
+- Ablate redundant CI workflows and accelerate offline test suites (~3.5× local / ~2× CI) (#3077).
+
 ## [2.1.0](https://github.com/jackwener/opencli/compare/v2.0.3...v2.1.0) (2026-12-10)
 
 Includes Chrome extension **1.0.28**. Update the extension for extension-side locator interactions (`interact`), fail-closed bound-tab identity checks, session listing, idle placeholder ungrouping, and the popup update.

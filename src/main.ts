@@ -17,7 +17,7 @@ import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getCompletionsFromManifest, printCompletionScriptFast } from './completion-fast.js';
 import { loadUserConfig } from './user-config.js';
-import { getPluginsDir, getUserClisDir } from './config-paths.js';
+import { getUserClisDir } from './config-paths.js';
 import { findPackageRoot, getCliManifestPath } from './package-paths.js';
 import { PKG_VERSION } from './version.js';
 import { EXIT_CODES } from './errors.js';
@@ -83,7 +83,7 @@ try {
   // Only the built-in catalog is known to be compiled without local overrides.
   // Local manifests still need registration, validation and alias replacement.
   if (completion && config && !fs.existsSync(getCliManifestPath(USER_CLIS))
-      && !hasLocalEntries(USER_CLIS) && !hasLocalEntries(getPluginsDir())) {
+      && !hasLocalEntries(USER_CLIS)) {
     const builtin = config.disableBuiltins ? null : getCliManifestPath(BUILTIN_CLIS);
     const candidates = getCompletionsFromManifest(completion.words, completion.cursor, builtin, config.disabledSites);
     if (candidates !== null) {
@@ -92,8 +92,7 @@ try {
     }
   }
 
-  const { discoverClis, discoverCliRoot, discoverPlugins, ensureUserCliCompatShims, ensureUserAdapters } = await import('./discovery.js');
-  const { emitHook } = await import('./hooks.js');
+  const { discoverClis, discoverCliRoot, ensureUserCliCompatShims, ensureUserAdapters } = await import('./discovery.js');
   const { installNodeNetwork } = await import('./node-network.js');
   const { registerUpdateNoticeOnExit, checkForUpdateBackground } = await import('./update-check.js');
 
@@ -106,7 +105,6 @@ try {
   //  - registerCommand() overwrites on name collision (see registry.ts), so
   //    user-CLI discovery MUST run after built-in discovery to preserve the
   //    intended override order (user adapters override built-in ones).
-  //  - discoverPlugins runs last: plugins may override both built-in and user CLIs.
   const { getRegistry, snapshotCanonicalCommands, stampDiscoveredOrigins } = await import('./registry.js');
   if (skipUserDiscovery) {
     await discoverClis(BUILTIN_CLIS);
@@ -123,10 +121,6 @@ try {
 
     if (userRuntimeReady) await discoverClis(USER_CLIS);
     stampDiscoveredOrigins(registry, builtinCanonical, 'user');
-
-    const beforePlugins = snapshotCanonicalCommands(registry);
-    await discoverPlugins();
-    stampDiscoveredOrigins(registry, beforePlugins, 'plugin');
   }
 
   // Register exit hook: notice appears after command output (same as npm/gh/yarn)
@@ -148,7 +142,6 @@ try {
   process.argv.splice(2, process.argv.length - 2,
     ...escapeLeadingDashPositional(process.argv.slice(2), getRegistry()));
 
-  await emitHook('onStartup', { command: '__startup__', args: {} });
   await runCli(BUILTIN_CLIS, USER_CLIS);
 
 } catch (error) {

@@ -1,4 +1,7 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const {
   mockGetDaemonHealth,
@@ -54,15 +57,24 @@ import { renderBrowserDoctorReport, runBrowserDoctor } from './doctor.js';
 
 describe('doctor report rendering', () => {
   const strip = (s: string) => s.replace(/\x1b\[[0-9;]*m/g, '');
+  let isolatedConfigDir: string;
 
   beforeEach(() => {
     vi.clearAllMocks();
+    isolatedConfigDir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-doctor-isolated-'));
+    vi.stubEnv('OPENCLI_CONFIG_DIR', isolatedConfigDir);
+    vi.stubEnv('OPENCLI_ALLOWED_EXTENSION_IDS', '');
     mockFindShadowedUserAdapters.mockReturnValue([]);
     mockGetCachedLatestExtensionVersion.mockReturnValue(undefined);
     mockIsAppManagedRuntime.mockReturnValue(false);
     // Doctor always runs a live daemon-to-extension command. Tests that want
     // connectivity to fail override this result.
     mockSendCommand.mockResolvedValue([]);
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    fs.rmSync(isolatedConfigDir, { recursive: true, force: true });
   });
 
   it('renders OK-style report when daemon and extension connected', () => {
@@ -518,5 +530,72 @@ describe('doctor report rendering', () => {
     expect(cliReport.issues).toEqual(expect.arrayContaining([
       expect.stringContaining('Update the CLI: npm install -g @jackwener/opencli'),
     ]));
+  });
+
+  it('displays official vs unpacked extension IDs and active allowlist diagnostics', async () => {
+    const rendered = strip(renderBrowserDoctorReport({
+      ok: true,
+      cliVersion: '2.1.0',
+      daemonRunning: true,
+      daemonVersion: '2.1.0',
+      extensionConnected: true,
+      extensionId: 'ildkmabpimmkaediidaifkhjpohdnifk',
+      extensionVersion: '1.0.28',
+      allowedExtensionIds: ['ildkmabpimmkaediidaifkhjpohdnifk'],
+      profiles: [
+        {
+          contextId: 'work',
+          extensionId: 'ildkmabpimmkaediidaifkhjpohdnifk',
+          extensionConnected: true,
+          extensionVersion: '1.0.28',
+          pending: 0,
+        },
+        {
+          contextId: 'dev',
+          extensionId: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+          extensionConnected: true,
+          extensionVersion: '1.0.28',
+          pending: 0,
+        },
+      ],
+      issues: [],
+    }));
+    expect(rendered).toContain('[OK] Extension allowlist: ildkmabpimmkaediidaifkhjpohdnifk');
+    expect(rendered).toContain('work: connected v1.0.28, id ildkmabpimmkaediidaifkhjpohdnifk (official)');
+    expect(rendered).toContain('dev: connected v1.0.28, id aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa (unpacked)');
+
+    mockSendCommand.mockRejectedValueOnce(new Error('Extension not connected'));
+    mockGetDaemonHealth.mockResolvedValueOnce({
+      state: 'no-extension',
+      status: {
+        extensionConnected: false,
+        allowedExtensionIds: ['ildkmabpimmkaediidaifkhjpohdnifk'],
+      },
+    });
+    const blockedReport = await runBrowserDoctor({ cliVersion: '2.1.0' });
+    expect(blockedReport.allowedExtensionIds).toEqual(['ildkmabpimmkaediidaifkhjpohdnifk']);
+    expect(blockedReport.issues.join('\n')).toContain('Extension ID allowlist is active: ildkmabpimmkaediidaifkhjpohdnifk');
+    expect(blockedReport.issues.join('\n')).toContain('OPENCLI_ALLOWED_EXTENSION_IDS');
+  });
+
+  it('warns when configured allowedExtensionIds is not yet active on the running daemon', async () => {
+    fs.writeFileSync(
+      path.join(isolatedConfigDir, 'config.json'),
+      JSON.stringify({ allowedExtensionIds: ['ildkmabpimmkaediidaifkhjpohdnifk'] }),
+      'utf-8',
+    );
+    mockGetDaemonHealth.mockResolvedValueOnce({
+      state: 'ready',
+      status: {
+        daemonVersion: '2.1.0',
+        extensionConnected: true,
+        extensionVersion: '1.0.28',
+        extensionCompatRange: '>=1.7.0',
+      },
+    });
+    const report = await runBrowserDoctor({ cliVersion: '2.1.0' });
+    expect(report.ok).toBe(false);
+    expect(report.issues.join('\n')).toContain('Configured extension ID allowlist (ildkmabpimmkaediidaifkhjpohdnifk) does not match the running daemon (none)');
+    expect(report.issues.join('\n')).toContain('opencli daemon restart');
   });
 });

@@ -114,27 +114,45 @@ describe('twitter list-remove registration', () => {
     });
 
     it('does not treat post-delete fetch failure as successful member_count decrease', async () => {
-        const cmd = getRegistry().get('twitter/list-remove');
-        const page = buildRemovePage({ __error: 'HTTP 500' });
+        vi.useFakeTimers();
+        try {
+            const cmd = getRegistry().get('twitter/list-remove');
+            const page = buildRemovePage({ __error: 'HTTP 500' });
 
-        await expect(cmd.func(page, { listId: '123', username: 'alice' }))
-            .rejects.toBeInstanceOf(CommandExecutionError);
+            const settled = expect(cmd.func(page, { listId: '123', username: 'alice' }))
+                .rejects.toBeInstanceOf(CommandExecutionError);
+            await Promise.all([settled, vi.runAllTimersAsync()]);
+        } finally {
+            vi.useRealTimers();
+        }
     });
 
     it('does not treat malformed post-delete payload as successful member_count decrease', async () => {
-        const cmd = getRegistry().get('twitter/list-remove');
-        const page = buildRemovePage({ data: {} });
+        vi.useFakeTimers();
+        try {
+            const cmd = getRegistry().get('twitter/list-remove');
+            const page = buildRemovePage({ data: {} });
 
-        await expect(cmd.func(page, { listId: '123', username: 'alice' }))
-            .rejects.toBeInstanceOf(CommandExecutionError);
+            const settled = expect(cmd.func(page, { listId: '123', username: 'alice' }))
+                .rejects.toBeInstanceOf(CommandExecutionError);
+            await Promise.all([settled, vi.runAllTimersAsync()]);
+        } finally {
+            vi.useRealTimers();
+        }
     });
 
     it('does not treat a missing target list in post-delete payload as success', async () => {
-        const cmd = getRegistry().get('twitter/list-remove');
-        const page = buildRemovePage(buildListsPayload('456', 1));
+        vi.useFakeTimers();
+        try {
+            const cmd = getRegistry().get('twitter/list-remove');
+            const page = buildRemovePage(buildListsPayload('456', 1));
 
-        await expect(cmd.func(page, { listId: '123', username: 'alice' }))
-            .rejects.toBeInstanceOf(CommandExecutionError);
+            const settled = expect(cmd.func(page, { listId: '123', username: 'alice' }))
+                .rejects.toBeInstanceOf(CommandExecutionError);
+            await Promise.all([settled, vi.runAllTimersAsync()]);
+        } finally {
+            vi.useRealTimers();
+        }
     });
 });
 

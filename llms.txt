@@ -37,7 +37,7 @@ Requires Node.js >= 20.
 - **No built-in LLM dependency** — commands do not invoke an LLM; an AI agent orchestrating actions has its own model costs
 - **Account safe** — reuses Chrome's logged-in state, credentials never leave the browser
 - **Deterministic adapters** — site commands provide structured output schemas. Pipeable, CI-friendly
-- **Plugin system** — `opencli plugin install github:user/repo`
+- **Local & custom JS adapters** — extend or override any site under `~/.opencli/clis/` with `opencli adapter init|eject|check|test`
 - **Multiple output formats** — JSON, CSV, Markdown, YAML, table
 
 ## Skills for AI agents
@@ -74,7 +74,6 @@ Full list: https://github.com/jackwener/opencli/blob/main/docs/adapters/index.md
 - npm: https://www.npmjs.com/package/@jackwener/opencli
 - Chrome Extension: https://chromewebstore.google.com/detail/opencli/ildkmabpimmkaediidaifkhjpohdnifk
 - Docs: https://opencli.info
-- Plugins: https://opencli.info/plugins
 
 ## Author
 
@@ -85,4 +84,3 @@ jackwener — https://github.com/jackwener
 - Website llms.txt: https://opencli.info/llms.txt
 - Full adapter docs: https://github.com/jackwener/opencli/blob/main/docs/adapters/index.md
 - Extending guide: https://github.com/jackwener/opencli/blob/main/docs/guide/extending-opencli.md
-- Plugin guide: https://github.com/jackwener/opencli/blob/main/docs/guide/plugins.md
