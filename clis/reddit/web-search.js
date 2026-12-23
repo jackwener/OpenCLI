@@ -23,8 +23,13 @@ export async function fetchRankedRedditSearch(query, subreddit, sort, time, limi
         const link = Array.from(unit.querySelectorAll('a[href*="/comments/"]')).find(a => {
             const href = a.getAttribute('href');
             if (!href.startsWith('/r/') || /[\\\s]/.test(href)) return false;
+            const rawPath = href.split(/[?#]/)[0];
             const path = new URL(href, origin).pathname;
-            return path === href.split(/[?#]/)[0] && (path === prefix || path.startsWith(prefix + '/'));
+            let samePath = path === rawPath;
+            if (!samePath) {
+                try { samePath = decodeURI(path) === decodeURI(rawPath); } catch {}
+            }
+            return samePath && (path === prefix || path.startsWith(prefix + '/'));
         });
         if (!link) return;
         const title = typeof context.post.title === 'string' && context.post.title.trim()
