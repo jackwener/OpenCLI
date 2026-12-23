@@ -135,10 +135,12 @@ export function createProgram(BUILTIN_CLIS: string, USER_CLIS: string): Command 
     .addOption(new Option('-f, --format <fmt>', 'Diagnostic output').choices(['json', 'yaml', 'plain']).default('json'))
     .option('--strict', 'Exit non-zero if the diagnostic report contains issues')
     .option('-v, --verbose', 'Debug output')
-    .action(async (opts) => {
+    .action(async (opts, command: Command) => {
       applyVerbose(opts);
+      const globals = typeof command?.optsWithGlobals === 'function' ? command.optsWithGlobals() as Record<string, unknown> : {};
+      const profile = typeof globals.profile === 'string' && globals.profile.trim() ? globals.profile.trim() : undefined;
       const { runBrowserDoctor, renderBrowserDoctorReport } = await import('./doctor.js');
-      const report = await runBrowserDoctor({ cliVersion: PKG_VERSION });
+      const report = await runBrowserDoctor({ cliVersion: PKG_VERSION, ...(profile ? { profile } : {}) });
       if (opts.strict && !report.ok) {
         emitFailure({ code: 'doctor_issues', message: 'OpenCLI diagnostics found issues.', details: report }, EXIT_CODES.GENERIC_ERROR);
         return;
