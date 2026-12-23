@@ -12,7 +12,7 @@ opencli example search --help -f json
 
 `list` returns compact capabilities with `total` and optional `nextOffset`.
 Default command results use `{ok:true,data:...}`; failures use
-`{ok:false,error:{code,message,hint?,...}}` and a nonzero exit code. Logs go to stderr.
+`{ok:false,error:{code,message,hint?,...}}` and a [nonzero exit code](/guide/exit-codes). Logs go to stderr.
 
 ## Inspect a site
 
@@ -37,7 +37,7 @@ opencli adapter test example/search --args '{"query":"hello"}'
 ```
 
 Write a normal JS file. `cli({...})`, `func(args)` and `func(page,args)` remain the
-adapter contract. Return business data; the CLI adds the JSON envelope.
+[adapter contract](/developer/ts-adapter). Return business data; the CLI adds the JSON envelope.
 `check` validates definitions; `test` executes the real command and optionally
 compares a fixture. Write adapters have real effects when tested.
 

@@ -19,7 +19,7 @@ Android device
   chrome_devtools_remote      ← Chrome's Unix debug socket
 ```
 
-No Chrome extension, no daemon process — just a direct CDP WebSocket connection.
+No [Chrome extension](/guide/browser-bridge), no daemon process — just a direct [CDP WebSocket connection](/advanced/cdp).
 
 ---
 
@@ -32,7 +32,7 @@ No Chrome extension, no daemon process — just a direct CDP WebSocket connectio
 
 **On your machine:**
 - [Android Debug Bridge (ADB)](https://developer.android.com/tools/adb) installed and on `$PATH`
-- OpenCLI installed (`npm install -g opencli`)
+- [OpenCLI installed](/guide/installation) (`npm install -g opencli`)
 
 ---
 
@@ -104,7 +104,7 @@ OPENCLI_CDP_ENDPOINT=ws://localhost:9222/devtools/page/3941 opencli ...
 
 ## Using Login-Required Adapters
 
-Adapters that use the `cookie` strategy (most social/content sites) need you to be logged in on the Android device. The cookies are already in Android Chrome — OpenCLI reads them automatically over CDP.
+[Adapters](/adapters/) that use the `cookie` strategy (most social/content sites) need you to be logged in on the Android device. The cookies are already in Android Chrome — OpenCLI reads them automatically over CDP.
 
 To check whether an adapter requires login:
 

@@ -19,7 +19,7 @@ Android 设备
   chrome_devtools_remote      ← Chrome 的 Unix 调试 Socket
 ```
 
-整个过程不依赖 Chrome 扩展，也不需要启动 Daemon 进程，是一条直接的 CDP WebSocket 连接。
+整个过程不依赖 [Chrome 扩展](/zh/guide/browser-bridge)，也不需要启动 Daemon 进程，是一条直接的 [CDP WebSocket 连接](/zh/advanced/cdp)。
 
 ---
 
@@ -32,7 +32,7 @@ Android 设备
 
 **电脑端：**
 - 已安装 [ADB（Android Debug Bridge）](https://developer.android.com/tools/adb) 并加入 `$PATH`
-- 已安装 OpenCLI（`npm install -g opencli`）
+- [已安装 OpenCLI](/zh/guide/installation)（`npm install -g opencli`）
 
 ---
 
@@ -104,7 +104,7 @@ OPENCLI_CDP_ENDPOINT=ws://localhost:9222/devtools/page/3941 opencli ...
 
 ## 使用需要登录的 Adapter
 
-使用 `cookie` 策略的 adapter（大多数社交和内容类网站）需要在 Android 设备上先完成登录。OpenCLI 会通过 CDP 自动读取手机 Chrome 中的 Cookie，无需任何额外配置。
+使用 `cookie` 策略的 [adapter](/zh/adapters/)（大多数社交和内容类网站）需要在 Android 设备上先完成登录。OpenCLI 会通过 CDP 自动读取手机 Chrome 中的 Cookie，无需任何额外配置。
 
 查看某个 adapter 是否需要登录：
 

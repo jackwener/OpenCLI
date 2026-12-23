@@ -25,13 +25,13 @@ npm link
 
 ## Adding a New Site Adapter
 
-This is the most common type of contribution. All adapters use TypeScript with the `cli()` API.
+This is the most common type of contribution. All adapters use [TypeScript](/developer/ts-adapter) with the `cli()` API.
 
 Before you start:
 
 - Prefer positional args for the command's primary subject (`search <query>`, `topic <id>`, `download <url>`). Reserve named flags for optional modifiers such as `--limit`, `--sort`, `--lang`, and `--output`.
 - Normalize expected adapter failures to `CliError` subclasses instead of raw `Error` whenever possible. Prefer `AuthRequiredError`, `EmptyResultError`, `CommandExecutionError`, `TimeoutError`, and `ArgumentError` so the top-level CLI can render better messages and hints.
-- If you add a new adapter or make a command newly discoverable, update the matching doc page and the user-facing indexes that expose it.
+- If you add a new adapter or make a command newly discoverable, update the [matching doc page](/adapters/) and the user-facing indexes that expose it.
 
 ### Create the Adapter
 
@@ -84,7 +84,7 @@ opencli <site> <command> -v    # Verbose mode for debugging
 - **ES Modules** — use `.js` extensions in imports (TypeScript output).
 - **Naming**: `kebab-case` for files, `camelCase` for variables/functions, `PascalCase` for types/classes.
 - **No default exports** — use named exports.
-- **Errors** — throw `CliError` subclasses for expected adapter failures; avoid raw `Error` for normal adapter control flow.
+- **Errors** — throw `CliError` subclasses for [expected adapter failures](/guide/exit-codes); avoid raw `Error` for normal adapter control flow.
 
 ## Commit Convention
 

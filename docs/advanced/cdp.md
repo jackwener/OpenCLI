@@ -41,13 +41,13 @@ google-chrome \
 
 > **Note**: The `--remote-allow-origins="*"` flag is often required for modern Chrome versions to accept cross-origin CDP WebSocket connections (e.g. from reverse proxies like ngrok).
 
-Once this browser instance opens, **log into the target websites you want to use** (e.g., bilibili.com, zhihu.com) so that the session contains the correct cookies.
+Once this browser instance opens, **log into the target websites you want to use** (e.g., [bilibili.com](/adapters/browser/bilibili), [zhihu.com](/adapters/browser/zhihu)) so that the session contains the correct cookies.
 
 ---
 
 ## Phase 2: Remote Access Methods
 
-Once CDP is running locally on port `9222`, you must securely expose this port to your remote server. Choose one of the two methods below depending on your network conditions.
+Once CDP is running locally on port `9222`, you must securely expose this port to your [remote server](/guide/remote-orchestration). Choose one of the two methods below depending on your network conditions.
 
 ### Method A: SSH Tunnel (Recommended)
 

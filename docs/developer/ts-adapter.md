@@ -202,7 +202,7 @@ A pooled run brings its slot tab to the front when it starts, but another
 command opening a tab during the run (or a second slot of the same site) puts it
 in the background, where rAF and IntersectionObserver-driven lazy loading stall.
 Keep `poolSize` at `1` for render-dependent commands.
-Slot pools require Browser Bridge; direct CDP callers can opt out with
+Slot pools require [Browser Bridge](/guide/browser-bridge); [direct CDP](/advanced/cdp) callers can opt out with
 `--site-session ephemeral`. Pool sizes are limited to 1–32 and intervals/wait
 budgets to 2,147,483,647 ms. Concurrent callers must use the same policy while a
 pool has active runs or waiters. A policy can change after the pool is idle.
@@ -211,7 +211,7 @@ must acquire their own slot and cannot reuse a run identity in another pool.
 
 ## The `page` Object & Playwright `Locator` API
 
-For `Strategy.UI` flows, stateful composers, and DOM interactions, `page` exposes Playwright-aligned `Locator` chains and page methods backed by atomic Browser Bridge / Direct CDP actionability checks (auto-piercing open Shadow DOM and inline frames):
+For `Strategy.UI` flows, stateful composers, and DOM interactions, `page` exposes [Playwright-aligned `Locator` chains](/guide/codex-browser-lessons) and page methods backed by atomic Browser Bridge / Direct CDP actionability checks (auto-piercing open Shadow DOM and inline frames):
 
 ```typescript
 // Semantic & structural locators (prefer structural or multi-locale regex over single-locale labels)

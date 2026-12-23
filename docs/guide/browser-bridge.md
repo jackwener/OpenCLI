@@ -73,7 +73,7 @@ opencli browser --session demo click --role button --name Delete --nth 0
 
 - **Unified refs & boundaries**: `[ref=e12]` handles (`e12`, `[ref=e12]`, `aria-ref=e12`, or numeric `12`) work across separate CLI invocations for both `--source dom` and `--source ax` snapshots. Snapshots inline child frames and pierce open Shadow DOM roots automatically.
 - **Full atomic `interact` & post-action `changes`**: Interaction verbs (`click`, `dblclick`, `hover`, `focus`, `fill`, `clear`, `type`, `press`, `select`, `check`, `uncheck`, `upload`, `drag`, `scroll-to`) wait atomically in the extension for a visible, enabled, unobstructed match, dispatch trusted CDP input, and return `changes: { url, title, navigated, dialog }`.
-- **Multi-step Playwright `run-code`**: Chain multi-step UI flows in a single turn using Playwright `Locator` idioms instead of spawning many CLI processes or mutating raw DOM state in `eval`:
+- **Multi-step Playwright `run-code`**: Chain multi-step UI flows in a single turn using [Playwright `Locator` idioms](/guide/codex-browser-lessons) instead of spawning many CLI processes or mutating raw DOM state in `eval`:
   ```bash
   opencli browser --session demo run-code 'async (page, arg) => {
     await page.getByPlaceholder("Search").fill(arg.query);
@@ -124,7 +124,7 @@ To close the current owned tab on explicit session close or one-shot adapter cle
 
 ## WSL connectivity
 
-If Chrome runs on Windows and `opencli doctor` in WSL reports a disconnected extension, check `wslinfo --networking-mode`. Compare the result with `opencli doctor` in a native Windows shell, running one daemon at a time. A working native connection narrows the investigation to differences between the two environments. For profile selection errors, check `opencli profile list` first.
+If Chrome runs on Windows and `opencli doctor` in WSL reports a [disconnected extension](/guide/troubleshooting), check `wslinfo --networking-mode`. Compare the result with `opencli doctor` in a native Windows shell, running one daemon at a time. A working native connection narrows the investigation to differences between the two environments. For profile selection errors, check `opencli profile list` first.
 
 ## Native Chrome management
 
