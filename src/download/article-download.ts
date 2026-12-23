@@ -225,6 +225,18 @@ function createTurndown(
   return td;
 }
 
+// A fence may open right after a list marker or inside a quote.
+const FENCED_BLOCK_RE = /^[ \t>]*(?:(?:[-*+]|\d+\.)[ \t]+)*(`{3,}|~{3,})[^`\n]*\n[\s\S]*?^[ \t>]*\1[ \t]*$/gm;
+
+function cleanUpProse(md: string): string {
+  // Turndown leaves behind lone dashes / middle dots when list bullets or
+  // decorative separators lose their surrounding inline context.
+  return md.replace(/^[ \t]*[-·][ \t]*$/gm, '')
+    .replace(/^[ \t]+$/gm, '')
+    .replace(/[ \t]+$/gm, '')
+    .replace(/\n{3,}/g, '\n\n');
+}
+
 function convertToMarkdown(
   contentHtml: string,
   codeBlocks: Array<{ lang: string; code: string }>,
@@ -241,16 +253,16 @@ function convertToMarkdown(
     md = md.replace(placeholder, () => fenced);
   });
 
-  // Clean up
+  // Code can hold a lone `-`, blank lines and trailing spaces on purpose, so
+  // only the text between fenced blocks is cleaned up.
   md = md.replace(/\u00a0/g, ' ');
-  // Turndown leaves behind lone dashes / middle dots when list bullets or
-  // decorative separators lose their surrounding inline context.
-  md = md.replace(/^[ \t]*[-·][ \t]*$/gm, '');
-  md = md.replace(/^[ \t]+$/gm, '');
-  md = md.replace(/[ \t]+$/gm, '');
-  md = md.replace(/\n{3,}/g, '\n\n');
-
-  return md;
+  let cleaned = '';
+  let end = 0;
+  for (const fence of md.matchAll(FENCED_BLOCK_RE)) {
+    cleaned += cleanUpProse(md.slice(end, fence.index)) + fence[0];
+    end = fence.index + fence[0].length;
+  }
+  return cleaned + cleanUpProse(md.slice(end));
 }
 
 function replaceImageUrls(md: string, urlMap: Record<string, string>): string {
