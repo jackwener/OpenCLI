@@ -156,23 +156,49 @@ describe('production node network routing', () => {
     await probeWithProcessEnv('http://api.opencli.test', {}, 'direct');
   });
 
-  it('routes ALL_PROXY through an actual SOCKS5 handshake', async () => {
-    const greetings: Buffer[] = [];
-    const socks = createTcpServer(socket => socket.once('data', data => {
-      greetings.push(Buffer.from(data));
-      socket.end(Buffer.from([5, 255]));
+  it('reads host:port as an HTTP proxy', async () => {
+    const { port } = new URL(first);
+    for (const value of [`127.0.0.1:${port}`, `localhost:${port}`, `user:secret@127.0.0.1:${port}`]) {
+      await probeWithProcessEnv('https://api.opencli.test', { HTTPS_PROXY: value }, 'first');
+    }
+    await probeWithProcessEnv('http://api.opencli.test', { ALL_PROXY: `127.0.0.1:${port}` }, 'first');
+  });
+
+  it.each(['socks5', 'socks5h'])('routes ALL_PROXY=%s:// through an actual SOCKS5 handshake', async (scheme) => {
+    const messages: Buffer[] = [];
+    const socks = createTcpServer(socket => socket.on('data', data => {
+      messages.push(Buffer.from(data));
+      // Accept the greeting, then refuse the connection request.
+      if (messages.length === 1) socket.write(Buffer.from([5, 0]));
+      else socket.end(Buffer.from([5, 1, 0, 1, 0, 0, 0, 0, 0, 0]));
     }));
     await new Promise<void>(resolve => socks.listen(0, '127.0.0.1', resolve));
     try {
-      configure({ ALL_PROXY: `socks5://127.0.0.1:${(socks.address() as AddressInfo).port}` });
+      configure({ ALL_PROXY: `${scheme}://127.0.0.1:${(socks.address() as AddressInfo).port}` });
       dispatchers.add(getNetworkDispatcher());
       await expect(fetchWithNodeNetwork('https://api.opencli.test', { signal: AbortSignal.timeout(2000) })).rejects.toThrow();
-      expect(greetings).toHaveLength(1);
-      expect([...greetings[0]]).toEqual([5, 1, 0]);
+      const host = Buffer.from('api.opencli.test');
+      expect(messages.map(message => [...message])).toEqual([
+        [5, 1, 0],
+        // Address type 3: the proxy receives the host name and resolves it.
+        [5, 1, 0, 3, host.length, ...host, 443 >> 8, 443 & 255],
+      ]);
       expect(connections).toEqual([]);
       expect(lookups).toEqual([]);
     } finally {
       await new Promise<void>(resolve => socks.close(() => resolve()));
     }
+  });
+
+  // cmd.exe keeps the quotes of `set HTTPS_PROXY="http://127.0.0.1:7890"` in the value.
+  it.each(['socks4://127.0.0.1:1080', '"http://127.0.0.1:7890"'])('reports the unusable proxy %s and keeps loopback reachable', async (value) => {
+    configure({ HTTPS_PROXY: value });
+    await expect(fetchWithNodeNetwork('https://api.opencli.test')).rejects.toMatchObject({
+      code: 'CONFIG',
+      message: expect.stringContaining('HTTPS_PROXY'),
+    });
+    const response = await fetchWithNodeNetwork(`http://127.0.0.1:${originPort}`, { signal: AbortSignal.timeout(2000) });
+    expect(await response.text()).toBe('origin');
+    expect(lookups).toEqual([]);
   });
 });
