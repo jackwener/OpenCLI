@@ -39,7 +39,10 @@ cli({
         const data = requireOkPayload(payload, 'search');
         const results = data?.result ?? (data?.numResults === 0 ? [] : undefined);
         if (!Array.isArray(results)) throw new CommandExecutionError('Bilibili search did not return a result list.');
-        return results.slice(0, limit).map((item, i) => {
+        // Video search mixes in paid courses (type "ketang", empty bvid). They are not videos:
+        // skip them before slicing so --limit still returns that many videos.
+        const rows = searchType === 'video' ? results.filter(item => item?.type !== 'ketang') : results;
+        return rows.slice(0, limit).map((item, i) => {
             const mid = item?.mid == null ? '' : String(readApiPositiveInteger(item.mid, 'user ID'));
             if (searchType === 'bili_user') {
                 if (!mid || typeof item?.uname !== 'string') throw new CommandExecutionError('Bilibili returned an invalid user result.');
