@@ -1365,8 +1365,7 @@ export function registerBrowserCommands(program: Command): Command {
       }
       // Start session-level capture before navigation (catches initial requests)
       const hasSessionCapture = await page.startNetworkCapture?.() ?? false;
-      await (opts.fresh ? page.goto(url, { allowStaleRetry: false }) : page.goto(url));
-      await page.wait(2);
+      await page.goto(url, { settleMs: 3000, ...(opts.fresh && { allowStaleRetry: false }) });
       // Fallback: inject JS interceptor when session capture is unavailable
       if (!hasSessionCapture) {
         try { await page.evaluate(NETWORK_INTERCEPTOR_JS); } catch { /* non-fatal */ }
