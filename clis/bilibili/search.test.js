@@ -71,6 +71,22 @@ it.each([['video', { bvid: 'bad' }], ['user', { mid: 9007199254740992 }]])('reje
     await expect(command.func({}, { type, query: 'test' })).rejects.toMatchObject({ code: 'COMMAND_EXEC' });
 });
 
+it('skips paid course entries from video search so --limit still returns videos', async () => {
+    mockApiGet.mockResolvedValue({ code: 0, data: { result: [
+        { type: 'video', title: 'one', bvid: 'BV1xx411c7mD', play: 10 },
+        { type: 'ketang', title: 'course', bvid: '', aid: 138307654 },
+        { type: 'video', title: 'two', bvid: 'BV1yy411c7mD', play: 20 },
+    ] } });
+    const rows = await command.func({}, { query: 'test', limit: 2 });
+    expect(rows.map(row => row.bvid)).toEqual(['BV1xx411c7mD', 'BV1yy411c7mD']);
+    expect(rows.map(row => row.rank)).toEqual([1, 2]);
+});
+
+it('still rejects a malformed entry marked as a video', async () => {
+    mockApiGet.mockResolvedValue({ code: 0, data: { result: [{ type: 'video', title: 'test', bvid: '' }] } });
+    await expect(command.func({}, { query: 'test' })).rejects.toMatchObject({ code: 'COMMAND_EXEC' });
+});
+
 it('distinguishes a missing video metric from an explicit zero', async () => {
     mockApiGet.mockResolvedValue({ code: 0, data: { result: [{ title: 'test', bvid: 'BV1xx411c7mD', like: 0 }] } });
     await expect(command.func({}, { query: 'test' })).resolves.toMatchObject([{ plays: null, score: null, likes: 0, pubdate_ts: null }]);
