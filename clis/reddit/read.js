@@ -98,6 +98,86 @@ export function parseExpandRounds(raw) {
     return n;
 }
 
+
+// When /comments/<id>.json is refused (for example by Reddit's network-security
+// page), read the server-rendered post page DOM (<shreddit-post>/<shreddit-comment>).
+async function readRedditPostFromDom(page, postId, opts) {
+    const { limit, maxDepth, maxReplies, maxLength } = opts;
+    await page.goto(`https://www.reddit.com/comments/${postId}/?sort=${encodeURIComponent(opts.sort || 'best')}`);
+    let snapshot = null;
+    for (let i = 0; i < 20; i++) {
+        snapshot = await page.evaluate(`(() => {
+          const p = document.querySelector('shreddit-post');
+          if (!p) return { ready: false, url: location.href, text: (document.body && document.body.innerText || '').slice(0, 200) };
+          const bodyEl = p.querySelector('[slot="text-body"]');
+          const comments = Array.from(document.querySelectorAll('shreddit-comment')).map(c => {
+            const t = c.querySelector(':scope > [slot="comment"]') || c.querySelector('[slot="comment"]');
+            return {
+              id: c.getAttribute('thingid') || '',
+              parent: c.getAttribute('parentid') || '',
+              depth: Number(c.getAttribute('depth') || 0),
+              author: c.getAttribute('author') || '[deleted]',
+              score: Number(c.getAttribute('score') || 0),
+              text: t ? t.innerText.trim() : '',
+            };
+          });
+          return {
+            ready: true,
+            id: p.getAttribute('id') || '',
+            title: p.getAttribute('post-title') || document.title,
+            author: p.getAttribute('author') || '[deleted]',
+            score: Number(p.getAttribute('score') || 0),
+            postType: p.getAttribute('post-type') || '',
+            href: p.getAttribute('content-href') || '',
+            body: bodyEl ? bodyEl.innerText.trim() : '',
+            commentCount: Number(p.getAttribute('comment-count') || 0),
+            comments,
+          };
+        })()`);
+        if (snapshot && typeof snapshot === 'object' && snapshot.ready) break;
+        // A page mock or an unexpected payload has no `ready` flag; don't keep polling.
+        if (!snapshot || typeof snapshot !== 'object' || typeof snapshot.ready !== 'boolean') return null;
+        await new Promise(r => setTimeout(r, 500));
+    }
+    if (!snapshot || !snapshot.ready) return null;
+    if (snapshot.id && snapshot.id !== 't3_' + postId) return null;
+    const clip = (s) => (s.length > maxLength ? s.slice(0, maxLength) + '\n... [truncated]' : s);
+    const rows = [];
+    let body = snapshot.body || '';
+    rows.push({
+        type: 'POST',
+        author: snapshot.author,
+        score: snapshot.score,
+        text: snapshot.title + (body ? '\n\n' + clip(body) : '') + (snapshot.href && snapshot.postType !== 'text' ? '\n' + snapshot.href : ''),
+        post_hint: '',
+        url_overridden_by_dest: snapshot.postType !== 'text' ? snapshot.href : '',
+        preview_image_url: '',
+        gallery_urls: [],
+    });
+    const all = snapshot.comments;
+    const childrenOf = (id) => all.filter(c => c.parent === id);
+    const tops = all.filter(c => c.depth === 0);
+    const blank = { post_hint: '', url_overridden_by_dest: '', preview_image_url: '', gallery_urls: [] };
+    const emit = (c, depth) => {
+        const indent = '  '.repeat(depth);
+        const text = clip(c.text);
+        rows.push({ type: 'L' + depth, author: c.author, score: c.score,
+            text: depth === 0 ? text : text.split('\n').map(l => indent + '> ' + l).join('\n'), ...blank });
+        const kids = childrenOf(c.id);
+        if (depth + 1 >= maxDepth) {
+            if (kids.length) rows.push({ type: 'L' + (depth + 1), author: '', score: '', text: '  '.repeat(depth + 1) + '[+' + kids.length + ' more replies]', ...blank });
+            return;
+        }
+        kids.slice(0, maxReplies).forEach(k => emit(k, depth + 1));
+        if (kids.length > maxReplies) rows.push({ type: 'L' + (depth + 1), author: '', score: '', text: '  '.repeat(depth + 1) + '[+' + (kids.length - maxReplies) + ' more replies]', ...blank });
+    };
+    tops.slice(0, limit).forEach(c => emit(c, 0));
+    const hidden = Math.max(0, tops.length - limit) + Math.max(0, snapshot.commentCount - all.length);
+    if (hidden > 0) rows.push({ type: '', author: '', score: '', text: '[+' + hidden + ' more top-level comments]', ...blank });
+    rows.push({ type: 'NOTICE', author: '', score: '', text: '[fallback: /comments/' + postId + '.json was blocked; read from the post page DOM]', ...blank });
+    return { kind: 'ok', rows };
+}
+
 cli({
     site: 'reddit',
     name: 'read',
@@ -173,7 +253,7 @@ cli({
         // Intermediate keys (`rows` / `detail` / `httpStatus` / `where`)
         // deliberately avoid the declared columns (`type`/`author`/`score`/
         // `text`) to sidestep the silent-column-drop audit (PR #1329).
-        const result = await page.evaluate(`
+        let result = await page.evaluate(`
       (async function() {
         function decodeHtml(s) {
           if (typeof s !== 'string' || !s) return '';
@@ -614,6 +694,12 @@ cli({
 
         if (!result || typeof result !== 'object') {
             throw new CommandExecutionError('Reddit /comments fetch returned no result envelope.');
+        }
+        if (result.kind !== 'ok') {
+            try {
+                const dom = await readRedditPostFromDom(page, postId, { limit, maxDepth, maxReplies, maxLength, sort });
+                if (dom) result = dom;
+            } catch (e) { /* keep original failure */ }
         }
         if (result.kind === 'fetch-failed') {
             throwRedditFetchFailure(result.failure, result.where);
