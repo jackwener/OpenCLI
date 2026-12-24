@@ -25668,6 +25668,151 @@
     "navigateBefore": "https://mubu.com"
   },
   {
+    "site": "nano",
+    "name": "account",
+    "description": "Balance, receivable total and chain state of a Nano (XNO) address",
+    "access": "read",
+    "domain": "node.somenano.com",
+    "strategy": "public",
+    "browser": false,
+    "args": [
+      {
+        "name": "address",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "Nano address (nano_...)"
+      }
+    ],
+    "columns": [
+      "address",
+      "opened",
+      "balance_xno",
+      "receivable_xno",
+      "balance_raw",
+      "receivable_raw",
+      "block_count",
+      "representative",
+      "frontier",
+      "modified_at",
+      "url"
+    ],
+    "type": "js",
+    "modulePath": "nano/account.js",
+    "sourceFile": "nano/account.js"
+  },
+  {
+    "site": "nano",
+    "name": "block",
+    "description": "One Nano (XNO) block by hash (from `nano history` or `nano receivable`)",
+    "access": "read",
+    "domain": "node.somenano.com",
+    "strategy": "public",
+    "browser": false,
+    "args": [
+      {
+        "name": "hash",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "Block hash (64 hex characters)"
+      }
+    ],
+    "columns": [
+      "hash",
+      "account",
+      "subtype",
+      "destination",
+      "source_block",
+      "amount_xno",
+      "amount_raw",
+      "balance_xno",
+      "height",
+      "confirmed",
+      "time",
+      "url"
+    ],
+    "type": "js",
+    "modulePath": "nano/block.js",
+    "sourceFile": "nano/block.js"
+  },
+  {
+    "site": "nano",
+    "name": "history",
+    "description": "Newest send / receive blocks of a Nano (XNO) address, newest first",
+    "access": "read",
+    "domain": "node.somenano.com",
+    "strategy": "public",
+    "browser": false,
+    "args": [
+      {
+        "name": "address",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "Nano address (nano_...)"
+      },
+      {
+        "name": "limit",
+        "type": "int",
+        "default": 20,
+        "required": false,
+        "help": "Number of blocks (1-100)"
+      }
+    ],
+    "columns": [
+      "rank",
+      "hash",
+      "type",
+      "counterparty",
+      "amount_xno",
+      "amount_raw",
+      "height",
+      "confirmed",
+      "time",
+      "url"
+    ],
+    "type": "js",
+    "modulePath": "nano/history.js",
+    "sourceFile": "nano/history.js"
+  },
+  {
+    "site": "nano",
+    "name": "receivable",
+    "description": "Incoming Nano (XNO) payments waiting to be received by an address",
+    "access": "read",
+    "domain": "node.somenano.com",
+    "strategy": "public",
+    "browser": false,
+    "args": [
+      {
+        "name": "address",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "Nano address (nano_...)"
+      },
+      {
+        "name": "limit",
+        "type": "int",
+        "default": 20,
+        "required": false,
+        "help": "Number of blocks (1-100)"
+      }
+    ],
+    "columns": [
+      "rank",
+      "hash",
+      "sender",
+      "amount_xno",
+      "amount_raw",
+      "url"
+    ],
+    "type": "js",
+    "modulePath": "nano/receivable.js",
+    "sourceFile": "nano/receivable.js"
+  },
+  {
     "site": "notebooklm",
     "name": "add-source",
     "description": "Add a URL, text, or local file source to an existing NotebookLM notebook",
