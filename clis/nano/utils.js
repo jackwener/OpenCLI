@@ -14,7 +14,7 @@ export const NANO_RPC_URL = 'https://node.somenano.com/proxy';
 export const NANO_RPC_HOST = 'node.somenano.com';
 export const EXPLORER_BASE = 'https://nanexplorer.com/nano';
 
-// nano_ / xrb_ prefix, then 60 base32 characters ([13] + 52 key + 8 checksum).
+// nano_ / xrb_ prefix, then 60 base32 characters (52 for the public key, the first being 1 or 3, + 8 checksum).
 // The checksum itself is checked by the node, which answers "Bad account number".
 const ADDRESS_RE = /^(?:nano|xrb)_[13][13456789abcdefghijkmnopqrstuwxyz]{59}$/;
 const HASH_RE = /^[0-9A-Fa-f]{64}$/;
