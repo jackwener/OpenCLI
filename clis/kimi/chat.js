@@ -252,7 +252,7 @@ async function isKimiGenerating(page) {
     if (activeControl && isVisible(activeControl)) return true;
     const editor = document.querySelector('[contenteditable="true"][role="textbox"]');
     return !!editor && editor.getAttribute('aria-disabled') === 'true';
-  })()`).catch(() => false);
+  })()`).catch(() => null);
 }
 
 async function sendKimiMessage(page, text) {
@@ -454,30 +454,31 @@ cli({
         const deadline = startedAt + timeoutSec * 1000;
         let latestText = '';
         let stable = 0;
-        while (Date.now() < deadline) {
-            await page.wait(1.5);
+        while (true) {
+            const remainingMs = deadline - Date.now();
+            if (remainingMs <= 0) break;
+            await page.wait(Math.min(1.5, remainingMs / 1000));
+            if (Date.now() >= deadline) break;
+
             const turns = await readKimiTurns(page).catch(() => []);
             const assistantTurns = turns.filter((t) => t.role === 'Assistant');
-            if (assistantTurns.length <= baselineAssistant) continue;
-            const next = assistantTurns[assistantTurns.length - 1]?.text || '';
-            if (next && next === latestText) {
-                stable++;
-            } else {
-                latestText = next;
-                stable = 0;
-            }
+            const next = assistantTurns.length > baselineAssistant ? assistantTurns.at(-1).text : '';
+            stable = next && next === latestText ? stable + 1 : 0;
+            latestText = next;
+            if (!latestText) continue;
+
             const generating = await isKimiGenerating(page);
-            if (latestText && stable >= 2 && !generating) break;
+            if (stable < 2 || generating !== false) continue;
+            const finishedAt = Date.now();
+            if (finishedAt >= deadline) break;
+            return [{
+                Status: 'reply-received',
+                Length: String(text.length),
+                WaitedSeconds: String(Math.round((finishedAt - startedAt) / 1000)),
+                ReplyPreview: latestText.slice(0, 300),
+            }];
         }
-        const elapsed = Math.round((Date.now() - startedAt) / 1000);
-        if (!latestText) {
-            throw new TimeoutError('kimi ask', timeoutSec, 'No new Kimi assistant reply was visible before the timeout.');
-        }
-        return [{
-            Status: 'reply-received',
-            Length: String(text.length),
-            WaitedSeconds: String(elapsed),
-            ReplyPreview: latestText.slice(0, 300),
-        }];
+        throw new TimeoutError('kimi ask', timeoutSec,
+            'The prompt was submitted, but no completed reply was confirmed. Check the chat with "opencli kimi read" before retrying.');
     },
 });
