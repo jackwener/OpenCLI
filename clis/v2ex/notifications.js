@@ -3,6 +3,7 @@
  */
 import { CommandExecutionError } from '@jackwener/opencli/errors';
 import { cli, Strategy } from '@jackwener/opencli/registry';
+import { isVerbose } from '@jackwener/opencli/logger';
 cli({
     site: 'v2ex',
     name: 'notifications',
@@ -18,7 +19,7 @@ cli({
     func: async (page, kwargs) => {
         if (!page)
             throw new CommandExecutionError('Browser page required');
-        if (process.env.OPENCLI_VERBOSE) {
+        if (isVerbose()) {
             console.error('[opencli:v2ex] Navigating to /notifications');
         }
         await page.goto('https://www.v2ex.com/notifications');

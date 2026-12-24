@@ -1,5 +1,6 @@
 import { evaluateOnce } from '@jackwener/opencli/browser/utils';
 import { ArgumentError, AuthRequiredError, CommandExecutionError, EmptyResultError } from '@jackwener/opencli/errors';
+import { isVerbose } from '@jackwener/opencli/logger';
 
 // ── Constants ───────────────────────────────────────────────────────────────
 const BOSS_DOMAIN = 'www.zhipin.com';
@@ -315,7 +316,7 @@ export async function typeAndSendMessage(page, text) {
  * Verbose log helper — prints when OPENCLI_VERBOSE is set.
  */
 export function verbose(msg) {
-    if (process.env.OPENCLI_VERBOSE) {
+    if (isVerbose()) {
         console.error(`[opencli:boss] ${msg}`);
     }
 }

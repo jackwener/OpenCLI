@@ -14,6 +14,7 @@
  *   opencli web read --url "https://..." --download-images false
  */
 import { cli, Strategy } from '@jackwener/opencli/registry';
+import { isVerbose } from '@jackwener/opencli/logger';
 import { downloadArticle } from '@jackwener/opencli/download/article-download';
 
 const NETWORK_IDLE_QUIET_MS = 1000;
@@ -425,7 +426,7 @@ const command = cli({
         const waitSeconds = kwargs.wait ?? 3;
         const waitUntil = normalizeWaitUntil(kwargs['wait-until']);
         const frameMode = normalizeFrameMode(kwargs.frames);
-        const shouldDiagnose = boolish(kwargs.diagnose) || debug || !!process.env.OPENCLI_VERBOSE;
+        const shouldDiagnose = boolish(kwargs.diagnose) || debug || isVerbose();
         const networkEntries = [];
         const captureSupported = (waitUntil === 'networkidle' || shouldDiagnose)
             ? await maybeStartNetworkCapture(page)
