@@ -82,6 +82,11 @@ it('skips paid course entries from video search so --limit still returns videos'
     expect(rows.map(row => row.rank)).toEqual([1, 2]);
 });
 
+it('returns an empty list when a page contains only course entries', async () => {
+    mockApiGet.mockResolvedValue({ code: 0, data: { result: [{ type: 'ketang', title: 'course', bvid: '' }] } });
+    await expect(command.func({}, { query: 'test' })).resolves.toEqual([]);
+});
+
 it('still rejects a malformed entry marked as a video', async () => {
     mockApiGet.mockResolvedValue({ code: 0, data: { result: [{ type: 'video', title: 'test', bvid: '' }] } });
     await expect(command.func({}, { query: 'test' })).rejects.toMatchObject({ code: 'COMMAND_EXEC' });
