@@ -1637,9 +1637,36 @@ describe('browser tab targeting commands', () => {
     await program.parseAsync(['node', 'opencli', 'browser', '--session', 'test', 'open', 'https://example.com']);
 
     expect(browserState.page?.newTab).not.toHaveBeenCalled();
-    expect(browserState.page?.goto).toHaveBeenCalledWith('https://example.com');
+    expect(browserState.page?.goto).toHaveBeenCalledWith('https://example.com', { settleMs: 3000 });
     expect(consoleLogSpy.mock.calls.flat().join('\n')).toContain('"url":"https://one.example"');
     expect(consoleLogSpy.mock.calls.flat().join('\n')).toContain('"page":"tab-1"');
+  });
+
+  it('settles once after browser open instead of waiting for a second quiet window', async () => {
+    const program = createProgram('', '');
+
+    await program.parseAsync(['node', 'opencli', 'browser', '--session', 'test', 'open', 'https://example.com']);
+
+    expect(browserState.page?.goto).toHaveBeenCalledTimes(1);
+    expect(browserState.page?.goto).toHaveBeenCalledWith('https://example.com', { settleMs: 3000 });
+    expect(browserState.page?.wait).not.toHaveBeenCalled();
+  });
+
+  it('keeps the stale-page guard and the single settle on browser open --fresh', async () => {
+    browserState.page = {
+      ...browserState.page,
+      newTab: vi.fn(async () => 'tab-fresh'),
+      setActivePage: vi.fn(),
+      getActivePage: vi.fn(() => 'tab-fresh'),
+      goto: vi.fn(async () => {}),
+      wait: vi.fn(async () => {}),
+    } as unknown as IPage;
+    const program = createProgram('', '');
+
+    await program.parseAsync(['node', 'opencli', 'browser', '--session', 'test', 'open', 'https://example.com/fresh', '--fresh']);
+
+    expect(browserState.page?.goto).toHaveBeenCalledWith('https://example.com/fresh', { settleMs: 3000, allowStaleRetry: false });
+    expect(browserState.page?.wait).not.toHaveBeenCalled();
   });
 
   it('opens a fresh automation tab before capture and navigation when --fresh is set', async () => {
@@ -4674,7 +4701,7 @@ describe('Playwright-aligned browser CLI commands (Wave 2B)', () => {
       await createProgram('', '').parseAsync([
         'node', 'opencli', 'browser', '--session', 'test', 'goto', 'https://app.example/next',
       ]);
-      expect(goto).toHaveBeenCalledWith('https://app.example/next');
+      expect(goto).toHaveBeenCalledWith('https://app.example/next', { settleMs: 3000 });
 
       await createProgram('', '').parseAsync([
         'node', 'opencli', 'browser', '--session', 'test', 'forward',
