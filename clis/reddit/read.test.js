@@ -540,6 +540,57 @@ describe('reddit read adapter', () => {
         expect(fetchMock).toHaveBeenCalledTimes(1);
     });
 
+    describe('post page DOM fallback', () => {
+        const blocked = { kind: 'fetch-failed', failure: { reason: 'security-block', status: 403 }, where: '/comments/abc123.json' };
+        const snapshot = {
+            ready: true,
+            id: 't3_abc123',
+            title: 'Post title',
+            author: 'op',
+            score: 10,
+            postType: 'text',
+            href: '',
+            body: 'Post body',
+            commentCount: 3,
+            comments: [
+                { id: 't1_a', parent: '', depth: 0, author: 'alice', score: 5, text: 'top comment' },
+                { id: 't1_b', parent: 't1_a', depth: 1, author: 'bob', score: 2, text: 'reply' },
+                { id: 't1_c', parent: '', depth: 0, author: 'carol', score: 1, text: 'second top' },
+            ],
+        };
+        function makeFallbackPage(first, dom) {
+            return {
+                goto: vi.fn().mockResolvedValue(undefined),
+                evaluate: vi.fn().mockResolvedValueOnce(first).mockResolvedValue(dom),
+            };
+        }
+
+        it('reads the post page DOM when the initial /comments read fails', async () => {
+            const page = makeFallbackPage(blocked, snapshot);
+            const rows = await command.func(page, { 'post-id': 'abc123', limit: 5 });
+            expect(page.goto).toHaveBeenCalledWith('https://www.reddit.com/comments/abc123/?sort=best');
+            expect(rows.map(r => [r.type, r.author, r.text])).toEqual([
+                ['POST', 'op', 'Post title\n\nPost body'],
+                ['L0', 'alice', 'top comment'],
+                ['L1', 'bob', '  > reply'],
+                ['L0', 'carol', 'second top'],
+                ['NOTICE', '', '[fallback: /comments/abc123.json was blocked; read from the post page DOM]'],
+            ]);
+        });
+
+        it('keeps the original failure when the post page does not render the post', async () => {
+            const page = makeFallbackPage(blocked, { kind: 'unexpected' });
+            await expect(command.func(page, { 'post-id': 'abc123' })).rejects.toBeInstanceOf(Error);
+        });
+
+        it('does not open the post page when the JSON read succeeds', async () => {
+            const page = makeFallbackPage({ kind: 'ok', rows: [{ type: 'POST', author: 'op', score: 1, text: 'x' }] }, snapshot);
+            await command.func(page, { 'post-id': 'abc123' });
+            expect(page.goto).not.toHaveBeenCalled();
+            expect(page.evaluate).toHaveBeenCalledTimes(1);
+        });
+    });
+
     it('uses 5-kind discriminated union keys that DO NOT collide with declared columns', () => {
         // Read the evaluate template once to assert the intermediate keys we
         // return on the browser side never name any of `type` / `author` /
