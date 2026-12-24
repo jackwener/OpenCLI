@@ -175,6 +175,20 @@ export async function fetchWithNodeNetwork(input: RequestInfo | URL, init: Reque
     return nativeFetch(input, init);
   }
 
+  if (input instanceof Request || init.body instanceof FormData) {
+    // undici has classes of its own for these and would send Node's as "[object FormData]".
+    const request = new Request(input, init);
+    input = url;
+    init = {
+      ...init,
+      method: request.method,
+      headers: request.headers,
+      body: request.body && await request.arrayBuffer(),
+      redirect: request.redirect,
+      signal: request.signal,
+    };
+  }
+
   const { fetch: undiciFetch } = undici();
   return (await undiciFetch(input as Parameters<typeof undiciFetch>[0], {
     ...init,

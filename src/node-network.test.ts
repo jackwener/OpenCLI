@@ -122,6 +122,36 @@ describe('production node network routing', () => {
     expect(connections).toEqual([]);
   });
 
+  it("sends Node's FormData and Request objects while a proxy is set", async () => {
+    configure({ HTTP_PROXY: first, HTTPS_PROXY: first });
+    dispatchers.add(getNetworkDispatcher());
+    const received: Response[] = [];
+    const port = await listen(createServer(async (request, response) => {
+      const chunks: Buffer[] = [];
+      for await (const chunk of request) chunks.push(chunk);
+      const headers = { 'content-type': request.headers['content-type'] ?? '' };
+      received.push(new Response(Buffer.concat(chunks), { headers }));
+      response.end(request.method);
+    }));
+    const url = `http://127.0.0.1:${port}`;
+    const body = new FormData();
+    body.append('venue', 'ICLR');
+    body.append('file', new Blob(['%PDF-1.7'], { type: 'application/pdf' }), 'paper.pdf');
+
+    await fetchWithNodeNetwork(url, { method: 'POST', body, signal: AbortSignal.timeout(2000) });
+    await fetchWithNodeNetwork(new Request(url, { method: 'POST', body }), { signal: AbortSignal.timeout(2000) });
+
+    expect(received).toHaveLength(2);
+    for (const request of received) {
+      const form = await request.formData();
+      const file = form.get('file') as File;
+      expect(form.get('venue')).toBe('ICLR');
+      expect([file.name, file.type, await file.text()]).toEqual(['paper.pdf', 'application/pdf', '%PDF-1.7']);
+    }
+    const response = await fetchWithNodeNetwork(new Request(url), { signal: AbortSignal.timeout(2000) });
+    expect(await response.text()).toBe('GET');
+  });
+
   it('honors NO_PROXY domains, default ports and global wildcard in actual requests', async () => {
     for (const entry of ['api.opencli.test', '.opencli.test', '*.opencli.test', 'api.opencli.test:443', '*']) {
       await probeWithProcessEnv('https://api.opencli.test', { HTTPS_PROXY: first, NO_PROXY: entry }, 'direct');
