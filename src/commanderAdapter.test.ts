@@ -206,6 +206,46 @@ describe('commanderAdapter boolean alias support', () => {
   });
 });
 
+describe('commanderAdapter options whose name starts with no-', () => {
+  const cmd: CliCommand = {
+    site: 'weread-official',
+    name: 'book', access: 'read',
+    description: 'Book details',
+    browser: false,
+    args: [
+      { name: 'no-chapters', type: 'boolean', default: false, help: 'Skip the chapters' },
+      { name: 'no-progress', type: 'boolean', help: 'Skip the reading progress' },
+      { name: 'progress', help: 'An option of its own' },
+    ],
+    func: vi.fn(),
+  };
+
+  beforeEach(() => {
+    mockExecuteCommand.mockReset();
+    mockExecuteCommand.mockResolvedValue([]);
+    mockRenderOutput.mockReset();
+    delete process.env.OPENCLI_VERBOSE;
+    process.exitCode = undefined;
+  });
+
+  it.each([
+    { argv: [], kwargs: { 'no-chapters': false } },
+    { argv: ['--no-chapters'], kwargs: { 'no-chapters': true } },
+    { argv: ['--no-chapters', 'false'], kwargs: { 'no-chapters': false } },
+    { argv: ['--no-progress', '--progress', '50'], kwargs: { 'no-chapters': false, 'no-progress': true, progress: '50' } },
+  ])('passes $argv to the adapter', async ({ argv, kwargs }) => {
+    const program = new Command();
+    const siteCmd = program.command('weread-official');
+    registerCommandToProgram(siteCmd, cmd);
+
+    await program.parseAsync(['node', 'opencli', 'weread-official', 'book', ...argv]);
+
+    const { __opencliOptionSources: sources, ...passed } = mockExecuteCommand.mock.calls[0][1];
+    expect(passed).toEqual(kwargs);
+    expect(Object.keys(sources ?? {})).toEqual(argv.filter(arg => arg.startsWith('--')).map(arg => arg.slice(2)));
+  });
+});
+
 describe('commanderAdapter value-required optional options', () => {
   const cmd: CliCommand = {
     site: 'instagram',
