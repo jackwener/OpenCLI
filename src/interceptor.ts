@@ -82,8 +82,7 @@ export function generateInterceptorJs(
         // ── Patch fetch ──
         const __origFetch = window.fetch;
         window.fetch = __disguise(async function(...args) {
-          const reqUrl = typeof args[0] === 'string' ? args[0]
-            : (args[0] && args[0].url) || '';
+          const reqUrl = (typeof args[0] === 'object' && args[0]?.url) || String(args[0]);
           const rows = window.${arr};
           const errors = window.${arr}_errors;
           const response = await __origFetch.apply(this, args);
@@ -112,7 +111,10 @@ export function generateInterceptorJs(
             this.addEventListener('load', function() {
               if (rows !== window.${arr}) return;
               try {
-                rows.push(JSON.parse(this.responseText));
+                // Reading responseText throws when the page asked for parsed JSON.
+                if (this.responseType !== 'json') rows.push(JSON.parse(this.responseText));
+                else if (this.response !== null) rows.push(this.response);
+                else throw new Error('Response is not valid JSON');
               } catch(e) { errors.push({ url: this.__iurl, error: String(e) }); }
             }, { once: true });
           }
