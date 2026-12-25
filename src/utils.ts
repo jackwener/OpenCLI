@@ -49,6 +49,57 @@ export async function saveBase64ToFile(base64: string, filePath: string): Promis
   await fs.promises.writeFile(filePath, Buffer.from(base64, 'base64'));
 }
 
+/** Render a cell on one line: GFM ends the row at a line break and the cell at a bare pipe. */
+export function markdownTableCell(content: string, cell: Node): string {
+  const text = content.trim().replace(/\|/g, '\\|').replace(/\s*\n\s*/g, '<br>');
+  return `${cell.previousSibling ? '' : '|'} ${text} |`;
+}
+
+/**
+ * Heading row of a table that Markdown can express. Tables without a heading
+ * are often page layout, and GFM has no way to put a table inside another.
+ */
+function findHeadingRow(table: HTMLTableElement): HTMLTableRowElement | undefined {
+  const row = table.rows[0];
+  if (!row?.cells.length || table.querySelector('table')) return undefined;
+  const isHeading = row.parentNode?.nodeName === 'THEAD' || Array.from(row.cells).every(cell => cell.nodeName === 'TH');
+  return isHeading ? row : undefined;
+}
+
+function addTableRules(td: TurndownService): void {
+  // Every row and cell asks about its table, so search each table only once.
+  const headingRows = new WeakMap<Node, { row?: HTMLTableRowElement }>();
+  const headingRowFor = (node: Node): HTMLTableRowElement | undefined => {
+    let table: Node | null = node;
+    while (table && table.nodeName !== 'TABLE') table = table.parentNode;
+    if (!table) return undefined;
+    let found = headingRows.get(table);
+    if (!found) headingRows.set(table, found = { row: findHeadingRow(table as HTMLTableElement) });
+    return found.row;
+  };
+  const inDataTable = (...names: string[]) => (node: Node) => names.includes(node.nodeName) && !!headingRowFor(node);
+  td.addRule('dataTable', {
+    filter: inDataTable('TABLE'),
+    replacement: content => `\n\n${content.trim()}\n\n`,
+  });
+  td.addRule('dataTableSection', {
+    filter: inDataTable('THEAD', 'TBODY', 'TFOOT'),
+    replacement: content => content,
+  });
+  td.addRule('dataTableRow', {
+    filter: inDataTable('TR'),
+    replacement: (content, node) => {
+      const row = node as HTMLTableRowElement;
+      const separator = headingRowFor(row) === row ? `\n|${' --- |'.repeat(row.cells.length)}` : '';
+      return `\n${content}${separator}`;
+    },
+  });
+  td.addRule('dataTableCell', {
+    filter: inDataTable('TH', 'TD'),
+    replacement: markdownTableCell,
+  });
+}
+
 export function createMarkdownConverter(configure?: (td: TurndownService) => void): TurndownService {
   const td = new TurndownService({
     headingStyle: 'atx',
@@ -61,6 +112,7 @@ export function createMarkdownConverter(configure?: (td: TurndownService) => voi
     replacement: () => '\n',
   });
 
+  addTableRules(td);
   if (configure) configure(td);
   return td;
 }
