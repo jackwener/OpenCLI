@@ -118,10 +118,16 @@ export function buildExtractInboxEvaluate(limit, waitMs = 0) {
         while (Date.now() - start < waitMs) {
           const gate = checkAuthOrBlocked();
           if (gate.requiresAuth || gate.blocked) break;
-          const hasLinks = document.querySelectorAll('a[href*="/im"], a[href*="itemId="][href*="peerUserId="]').length > 0;
+          const hasLinks = document.querySelectorAll('a[href*="itemId="][href*="peerUserId="]').length > 0;
           const convRows = Array.from(document.querySelectorAll('#conv-list-scrollable [class*="conversation-item"]'));
-          const hasHydratedRow = convRows.some((row) => clean(row.textContent || '').length > 0);
-          if (hasLinks || hasHydratedRow) break;
+          const hasHydratedRow = convRows.some((row) => {
+            const lines = String(row.innerText || '').split(/\\n+/).map(clean).filter(Boolean);
+            return lines.length >= 3;
+          });
+          if (hasLinks || hasHydratedRow) {
+            await new Promise((r) => setTimeout(r, 1500));
+            break;
+          }
           await new Promise((r) => setTimeout(r, 250));
         }
       }
