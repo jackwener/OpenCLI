@@ -84,3 +84,5 @@ pipeline:
       skip_existing: true
 ```
 :::
+
+If different URLs in one step have the same filename, later files get a suffix such as `_2`.

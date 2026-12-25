@@ -408,19 +408,55 @@ export async function saveDocument(
 // Windows reserves these names even with an extension.
 const WINDOWS_RESERVED_NAME = /^(con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/i;
 
+// Linux limits a name to 255 bytes, not characters. Leave room for the suffixes
+// that callers and yt-dlp add, such as `.md` and `.f137.mp4.part`.
+const MAX_FILENAME_BYTES = 240;
+
+function limitBytes(value: string, maxBytes: number): string {
+  let bytes = 0;
+  let end = 0;
+  for (const char of value) {
+    bytes += Buffer.byteLength(char);
+    if (bytes > maxBytes) return value.slice(0, end);
+    end += char.length;
+  }
+  return value;
+}
+
 /** Return one usable path segment, or '' so the caller can choose a fallback. */
-export function sanitizeFilename(name: string, maxLength: number = 200): string {
+export function sanitizeFilename(name: string, maxLength: number = 200, maxBytes: number = MAX_FILENAME_BYTES): string {
   if (maxLength <= 0) return '';
   const cleaned = name
     .replace(/[<>:"/\\|?*\x00-\x1f\s]+/g, '_')
     .replace(/_+/g, '_')
     .replace(/^_|_$/g, '');
   // Shortening can itself create a device name, a dot segment or half a surrogate.
-  const shorten = (value: string) => value.slice(0, maxLength)
+  const shorten = (value: string) => limitBytes(value.slice(0, maxLength), maxBytes)
     .replace(/[\uD800-\uDBFF]$/, '')
     .replace(/\.+$/, '');
   const safe = shorten(cleaned);
   return WINDOWS_RESERVED_NAME.test(safe) ? shorten(`_${safe}`) : safe;
+}
+
+/** Like sanitizeFilename, but a long name is shortened before its extension. */
+export function sanitizeFilenameWithExtension(name: string): string {
+  const safe = sanitizeFilename(name);
+  const ext = path.extname(name.trim());
+  if (!/^\.[a-z\d]{1,8}$/i.test(ext) || safe.endsWith(ext)) return safe;
+  const stem = sanitizeFilename(name.trim().slice(0, -ext.length), 200 - ext.length, MAX_FILENAME_BYTES - ext.length);
+  return stem ? stem + ext : safe;
+}
+
+/**
+ * Return `name`, or `name_2`, `name_3`, ... if another file of the same batch uses it.
+ * macOS and Windows treat names that differ only in case as the same file.
+ */
+export function reserveFilename(name: string, reserved: Set<string>): string {
+  const { name: stem, ext } = path.parse(name);
+  let candidate = name;
+  for (let n = 2; reserved.has(candidate.toLowerCase()); n++) candidate = `${stem}_${n}${ext}`;
+  reserved.add(candidate.toLowerCase());
+  return candidate;
 }
 
 /**
@@ -433,7 +469,7 @@ export function generateFilename(url: string, index: number, extension?: string)
     const basename = path.basename(pathname);
 
     if (basename && basename !== '/' && basename.includes('.')) {
-      const filename = sanitizeFilename(basename);
+      const filename = sanitizeFilenameWithExtension(basename);
       if (filename) return filename;
     }
 
