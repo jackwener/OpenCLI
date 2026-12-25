@@ -81,9 +81,10 @@ describe('isPreDispatchError', () => {
   it('classifies only safe pre-dispatch daemon errors', () => {
     expect(isPreDispatchError('extension_not_connected')).toBe(true);
     expect(isPreDispatchError('profile_disconnected')).toBe(true);
+    expect(isPreDispatchError('daemon_draining')).toBe(true);
     expect(isPreDispatchError('profile_required')).toBe(false);
     expect(isPreDispatchError('command_result_unknown')).toBe(false);
     expect(isPreDispatchError(undefined)).toBe(false);
-    expect(PRE_DISPATCH_ERROR_CODES.size).toBe(2);
+    expect(PRE_DISPATCH_ERROR_CODES.size).toBe(3);
   });
 });

@@ -1597,6 +1597,161 @@ describe('background tab isolation', () => {
     expect(firstWs.sent.some((entry) => entry.includes('stale-command'))).toBe(false);
   });
 
+  it('aborts a stalled CONNECTING WebSocket handshake after timeout and reconnects automatically', async () => {
+    vi.useFakeTimers();
+    try {
+      const { chrome } = createChromeMock();
+      vi.stubGlobal('chrome', chrome);
+      vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, json: async () => ({ ok: true, pong: true }) })));
+
+      const mod = await import('./background');
+      await vi.waitFor(() => {
+        expect(MockWebSocket.instances).toHaveLength(1);
+      });
+      const stalledWs = MockWebSocket.instances[0];
+      expect(stalledWs.readyState).toBe(MockWebSocket.CONNECTING);
+
+      // Advance past WS_HANDSHAKE_TIMEOUT_MS (8s) + initial reconnect backoff (1s..1.5s).
+      await vi.advanceTimersByTimeAsync(10_000);
+
+      expect(stalledWs.readyState).toBe(MockWebSocket.CLOSED);
+      expect(MockWebSocket.instances.length).toBeGreaterThanOrEqual(2);
+      mod.__test__.resetReconnectState();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('recovers a half-open OPEN socket when a pong-capable daemon stops answering pings', async () => {
+    vi.useFakeTimers();
+    try {
+      const { chrome } = createChromeMock();
+      vi.stubGlobal('chrome', chrome);
+      vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, json: async () => ({ ok: true, pong: true }) })));
+
+      const mod = await import('./background');
+      await vi.waitFor(() => {
+        expect(MockWebSocket.instances).toHaveLength(1);
+      });
+      const halfOpenWs = MockWebSocket.instances[0];
+      halfOpenWs.readyState = MockWebSocket.OPEN;
+      halfOpenWs.onopen?.();
+      halfOpenWs.onmessage?.({ data: JSON.stringify({ type: 'hello-ack', contextId: 'test', daemonVersion: '2.2.0' }) });
+
+      // Two missed pongs at 8s interval (3rd tick at 24s tears down) plus 1.5s
+      // reconnect backoff — recovers strictly under 30s.
+      await vi.advanceTimersByTimeAsync(26_000);
+
+      expect(halfOpenWs.readyState).toBe(MockWebSocket.CLOSED);
+      expect(MockWebSocket.instances.length).toBeGreaterThanOrEqual(2);
+      mod.__test__.resetReconnectState();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('re-sends hello when daemon pong reports registered=false and reconnects if still unregistered', async () => {
+    const { chrome } = createChromeMock();
+    vi.stubGlobal('chrome', chrome);
+    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, json: async () => ({ ok: true, pong: true }) })));
+
+    const mod = await import('./background');
+    await vi.waitFor(() => {
+      expect(MockWebSocket.instances).toHaveLength(1);
+    });
+    const sock = MockWebSocket.instances[0];
+    sock.readyState = MockWebSocket.OPEN;
+    sock.onopen?.();
+    const initialHellos = sock.sent.filter((s) => s.includes('"type":"hello"')).length;
+    expect(initialHellos).toBe(1);
+
+    // First unregistered pong triggers one re-hello without dropping the socket yet.
+    await sock.onmessage?.({ data: JSON.stringify({ type: 'pong', ts: 1, registered: false }) });
+    expect(sock.readyState).toBe(MockWebSocket.OPEN);
+    expect(sock.sent.filter((s) => s.includes('"type":"hello"')).length).toBe(2);
+
+    // Second consecutive unregistered pong tears down the socket for a clean reconnect.
+    await sock.onmessage?.({ data: JSON.stringify({ type: 'pong', ts: 2, registered: false }) });
+    expect(sock.readyState).toBe(MockWebSocket.CLOSED);
+    mod.__test__.resetReconnectState();
+  });
+
+  it('keeps an OPEN connection to a legacy daemon that does not advertise pong support', async () => {
+    vi.useFakeTimers();
+    try {
+      const { chrome } = createChromeMock();
+      vi.stubGlobal('chrome', chrome);
+      // Legacy daemon: /ping returns { ok: true } with no pong: true.
+      vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, json: async () => ({ ok: true }) })));
+
+      const mod = await import('./background');
+      await vi.waitFor(() => {
+        expect(MockWebSocket.instances).toHaveLength(1);
+      });
+      const legacyWs = MockWebSocket.instances[0];
+      legacyWs.readyState = MockWebSocket.OPEN;
+      legacyWs.onopen?.();
+
+      await vi.advanceTimersByTimeAsync(45_000);
+      expect(legacyWs.readyState).toBe(MockWebSocket.OPEN);
+      expect(MockWebSocket.instances).toHaveLength(1);
+      mod.__test__.resetReconnectState();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('parks an idle placeholder instead of removing the last tab of the sole remaining profile window', async () => {
+    const { chrome, tabs } = createChromeMock();
+    // Simulate a profile whose ONLY normal window is the OpenCLI owned container.
+    tabs.length = 0;
+    (chrome.windows as Record<string, unknown>).getAll = vi.fn(async () => [{ id: 1, incognito: false, type: 'normal' }]);
+    chrome.windows.create.mockImplementationOnce(async ({ url, focused, width, height, type }: any) => {
+      const tab = { id: 77, windowId: 1, url: url ?? 'about:blank', title: 'blank', active: true, status: 'complete', groupId: -1 };
+      tabs.push(tab);
+      return { id: 1, url, focused, width, height, type: type ?? 'normal', tabs: [tab] };
+    });
+    vi.stubGlobal('chrome', chrome);
+
+    const mod = await import('./background');
+    await mod.__test__.resolveTabId(undefined, adapterKey('sole-window'));
+    const result = await mod.__test__.handleCommand({
+      id: 'close-sole', action: 'close-owned-tab', session: 'sole-window', surface: 'adapter',
+    });
+
+    expect(result).toMatchObject({
+      ok: true,
+      data: { closed: true, tabCleanup: 'closed-owned-tab', parkedLastProfileWindow: true },
+    });
+    expect(chrome.tabs.remove).not.toHaveBeenCalled();
+    expect(chrome.tabs.update).toHaveBeenCalledWith(77, expect.objectContaining({ url: expect.stringContaining('idle.html#') }));
+  });
+
+  it('marks hello-acked when pong reports registered=true even if hello-ack was missed', async () => {
+    vi.useFakeTimers();
+    try {
+      const { chrome } = createChromeMock();
+      vi.stubGlobal('chrome', chrome);
+      vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, json: async () => ({ ok: true, pong: true }) })));
+
+      const mod = await import('./background');
+      await vi.waitFor(() => {
+        expect(MockWebSocket.instances).toHaveLength(1);
+      });
+      const sock = MockWebSocket.instances[0];
+      sock.readyState = MockWebSocket.OPEN;
+      sock.onopen?.();
+      // Skip hello-ack, send registered=true pong directly.
+      await sock.onmessage?.({ data: JSON.stringify({ type: 'pong', ts: 1, registered: true }) });
+
+      await vi.advanceTimersByTimeAsync(9_000);
+      expect(sock.readyState).toBe(MockWebSocket.OPEN);
+      mod.__test__.resetReconnectState();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it.each([
     ['transient', 2, true],
     ['second failure', 2, false],

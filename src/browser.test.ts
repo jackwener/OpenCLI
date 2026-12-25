@@ -338,4 +338,83 @@ describe('BrowserBridge state', () => {
 
     await expect(bridge.connect({ timeout: 0.1 })).rejects.toThrow('Stale daemon could not be replaced');
   });
+
+  it('defers automatic stale-daemon replacement when active commands or leases are running', async () => {
+    vi.spyOn(daemonTransport, 'getDaemonHealth').mockResolvedValue({
+      state: 'ready',
+      status: {
+        ok: true,
+        pid: 99999,
+        uptime: 100,
+        daemonVersion: '0.0.1',
+        extensionConnected: true,
+        pending: 1,
+        sessionLeases: [{
+          key: 'work\u241fadapter\u241fsite%3Amidjourney',
+          runId: 'run_8188_1',
+          command: 'midjourney/generate',
+          pid: 8188,
+          startedAt: Date.now() - 5000,
+          lastSeenAt: Date.now(),
+        }],
+        memoryMB: 30,
+        port: 19825,
+      },
+    });
+    const shutdown = vi.spyOn(daemonLifecycle.daemonLifecycleHooks, 'requestDaemonShutdown').mockResolvedValue(true);
+    const spawn = vi.spyOn(daemonLifecycle.daemonLifecycleHooks, 'spawnDaemonProcess');
+    const killSpy = vi.spyOn(process, 'kill').mockImplementation(() => true);
+
+    await expect(daemonLifecycle.ensureBrowserBridgeReady({ timeoutSeconds: 0.1, verbose: false }))
+      .resolves.toMatchObject({ state: 'ready' });
+    expect(shutdown).not.toHaveBeenCalled();
+    expect(spawn).not.toHaveBeenCalled();
+    expect(killSpy).not.toHaveBeenCalled();
+  });
+
+  it('does not treat a draining daemon as ready when waitForBridgeReady expires', async () => {
+    const { PKG_VERSION } = await import('./version.js');
+    vi.spyOn(daemonTransport, 'getDaemonHealth').mockResolvedValue({
+      state: 'ready',
+      status: {
+        ok: true,
+        pid: 99999,
+        uptime: 100,
+        daemonVersion: PKG_VERSION,
+        extensionConnected: true,
+        pending: 1,
+        draining: true,
+        memoryMB: 30,
+        port: 19825,
+      },
+    });
+    await expect(daemonLifecycle.ensureBrowserBridgeReady({ timeoutSeconds: 0.05, verbose: false }))
+      .rejects.toThrow('draining');
+  });
+
+  it('never escalates to SIGKILL when requestDaemonShutdownDetailed reports daemon_busy', async () => {
+    vi.spyOn(daemonTransport, 'getDaemonHealth').mockResolvedValue({
+      state: 'ready',
+      status: {
+        ok: true,
+        pid: 99999,
+        uptime: 100,
+        daemonVersion: '0.0.1',
+        extensionConnected: true,
+        pending: 0,
+        memoryMB: 30,
+        port: 19825,
+      },
+    });
+    vi.spyOn(daemonLifecycle.daemonLifecycleHooks, 'requestDaemonShutdownDetailed').mockResolvedValue({
+      ok: false,
+      busy: true,
+      errorCode: 'daemon_busy',
+    });
+    const killSpy = vi.spyOn(process, 'kill').mockImplementation(() => true);
+
+    await expect(daemonLifecycle.ensureBrowserBridgeReady({ timeoutSeconds: 0.1, verbose: false }))
+      .resolves.toMatchObject({ state: 'ready' });
+    expect(killSpy).not.toHaveBeenCalled();
+  });
 });

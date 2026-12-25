@@ -35,16 +35,20 @@ import { PKG_VERSION } from './version.js';
 import { DEFAULT_CONTEXT_ID } from './browser/profile.js';
 import { recordExtensionVersion } from './update-check.js';
 import {
+  DAEMON_DRAINING_CODE,
   PROFILE_DISCONNECTED_HINT,
   buildCommandDispatchFailure,
   buildCommandTimeoutFailure,
+  buildDaemonBusyFailure,
   buildExtensionDisconnectFailure,
   getResponseCorsHeaders,
   isAllowedExtensionOrigin,
   parseChromeExtensionOrigin,
   resolveProfileRoute,
+  type DaemonOccupant,
   type ParsedExtensionOrigin,
 } from './daemon-utils.js';
+import { DaemonFileLogger, type DaemonLogLevel } from './daemon-log.js';
 import { loadUserConfig } from './user-config.js';
 import {
   SESSION_LEASE_TTL_MS,
@@ -84,6 +88,7 @@ type ExtensionProfileConnection = {
   ws: WebSocket;
   extensionVersion: string | null;
   extensionCompatRange: string | null;
+  supportsPong: boolean;
   lastSeenAt: number;
 };
 
@@ -96,6 +101,9 @@ type PendingEntry = {
   contextId: string;
   origin: string;
   action: string;
+  command?: string;
+  startedAt: number;
+  pid: number | null;
   dispatched: boolean;
   /**
    * All HTTP requests waiting on this command id. The first settler is the
@@ -115,6 +123,17 @@ type PendingEntry = {
   activityKey?: string;
 };
 const pending = new Map<string, PendingEntry>();
+const daemonLogger = new DaemonFileLogger();
+let activeDrainRequests = 0;
+let shuttingDown = false;
+let shutdownDrained = false;
+let shutdownStarted = false;
+const drainListeners = new Set<() => void>();
+const MAX_EXT_LOG_MSG_CHARS = 4096;
+
+function wakeAllDrainListeners(): void {
+  for (const listener of [...drainListeners]) listener();
+}
 
 // One logical write lease per (contextId, surface, persistent site session).
 // Serializes concurrent adapter write commands so a retry can't drive the same
@@ -165,7 +184,7 @@ const slotAdmission = new SlotAdmission({
     return route.connection ? null : { errorCode: route.errorCode, error: route.error };
   },
   hasPendingWork: (runId) => runHasPendingWork(runId),
-  log: (msg) => pushLog({ level: 'info', msg, ts: Date.now() }),
+  log: (msg) => recordDaemonEvent('info', 'slot_event', msg, { emitStderr: false }),
 });
 
 /** A TTL-stale lease holder with a command still in flight is alive, not dead. */
@@ -174,6 +193,62 @@ function runHasPendingWork(runId: string): boolean {
     if (entry.runId === runId) return true;
   }
   return false;
+}
+
+function listActiveOccupants(now: number = Date.now()): DaemonOccupant[] {
+  const occupants: DaemonOccupant[] = [];
+  for (const [id, entry] of pending) {
+    occupants.push({
+      kind: 'pending',
+      id,
+      contextId: entry.contextId,
+      action: entry.action,
+      ...(entry.command ? { command: entry.command } : {}),
+      ...(entry.runId ? { runId: entry.runId } : {}),
+      pid: entry.pid,
+      ageMs: Math.max(0, now - entry.startedAt),
+    });
+  }
+  for (const lease of sessionLeases.list(now, runHasPendingWork)) {
+    const contextId = lease.key.split('\u241f')[0] || 'unknown';
+    occupants.push({
+      kind: 'lease',
+      key: lease.key,
+      contextId,
+      command: lease.command,
+      runId: lease.runId,
+      pid: lease.pid,
+      ageMs: Math.max(0, now - lease.startedAt),
+    });
+  }
+  for (const slot of slotAdmission.list()) {
+    if (slot.runId === null && slot.waiting === 0) continue;
+    const contextId = slot.key.split('\u241f')[0] || 'unknown';
+    occupants.push({
+      kind: 'slot',
+      key: slot.key,
+      contextId,
+      slot: slot.slot,
+      runId: slot.runId,
+      pid: slot.runId ? parsePidFromCommandId(slot.runId) : null,
+      waiting: slot.waiting,
+    });
+  }
+  return occupants;
+}
+
+function isRunAlreadyActive(runId: string | undefined, now: number = Date.now()): boolean {
+  if (!runId) return false;
+  if (runHasPendingWork(runId)) return true;
+  if (sessionLeases.list(now, runHasPendingWork).some((l) => l.runId === runId)) return true;
+  if (slotAdmission.list().some((s) => s.runId === runId)) return true;
+  return false;
+}
+
+function notifyDrainWaiters(): void {
+  if (activeDrainRequests <= 0) return;
+  if (!shuttingDown && listActiveOccupants().length > 0) return;
+  wakeAllDrainListeners();
 }
 
 function settlePending(id: string, entry: PendingEntry, outcome: { data?: unknown; error?: Error }): void {
@@ -187,10 +262,18 @@ function settlePending(id: string, entry: PendingEntry, outcome: { data?: unknow
     if (outcome.error) settler.reject(outcome.error);
     else settler.resolve(outcome.data);
   }
+  notifyDrainWaiters();
 }
 let commandResultUnknownCount = 0;
-// Extension log ring buffer
-interface LogEntry { level: string; msg: string; ts: number; }
+// Extension & daemon log ring buffer
+interface LogEntry {
+  level: string;
+  msg: string;
+  ts: number;
+  event?: string;
+  contextId?: string;
+  reason?: string;
+}
 const LOG_BUFFER_SIZE = 200;
 const logBuffer: LogEntry[] = [];
 
@@ -209,6 +292,51 @@ class DaemonCommandFailure extends Error {
 function pushLog(entry: LogEntry): void {
   logBuffer.push(entry);
   if (logBuffer.length > LOG_BUFFER_SIZE) logBuffer.shift();
+}
+
+function recordDaemonEvent(
+  level: DaemonLogLevel,
+  event: string,
+  msg: string,
+  meta?: {
+    ts?: number;
+    contextId?: string;
+    extensionId?: string;
+    code?: number;
+    reason?: string;
+    details?: Record<string, unknown>;
+    emitStderr?: boolean;
+  },
+): void {
+  const ts = meta?.ts ?? Date.now();
+  if (meta?.emitStderr !== false) {
+    if (level === 'error') log.error(msg);
+    else if (level === 'warn') log.warn(msg);
+    else log.info(msg);
+  }
+  pushLog({
+    level,
+    msg,
+    ts,
+    event,
+    ...(meta?.contextId !== undefined ? { contextId: meta.contextId } : {}),
+    ...(meta?.reason !== undefined ? { reason: meta.reason } : {}),
+  });
+  daemonLogger.write(level, event, msg, {
+    ts,
+    contextId: meta?.contextId,
+    extensionId: meta?.extensionId,
+    code: meta?.code,
+    reason: meta?.reason,
+    details: meta?.details,
+  });
+}
+
+function findProfileByWs(ws: WebSocket): ExtensionProfileConnection | undefined {
+  for (const connection of extensionProfiles.values()) {
+    if (connection.ws === ws) return connection;
+  }
+  return undefined;
 }
 
 function activeProfiles(): ExtensionProfileConnection[] {
@@ -250,7 +378,7 @@ function resolveExtensionConnection(contextId?: string, preferredContextId?: str
 }
 
 type ExtensionRegistrationResult =
-  | { ok: true; connection: ExtensionProfileConnection }
+  | { ok: true; connection: ExtensionProfileConnection; replacedPrevious: boolean }
   | { ok: false; contextId: string; ownerExtensionId: string };
 
 function registerExtensionConnection(
@@ -262,12 +390,14 @@ function registerExtensionConnection(
     ? rawContextId.trim()
     : DEFAULT_CONTEXT_ID;
   const previous = extensionProfiles.get(contextId);
+  let replacedPrevious = false;
   if (previous && previous.ws !== ws) {
     if (previous.ws.readyState !== WebSocket.CLOSED && previous.origin !== parsedOrigin.origin) {
       return { ok: false, contextId, ownerExtensionId: previous.extensionId };
     }
     if (previous.ws.readyState !== WebSocket.CLOSED) {
-      previous.ws.close();
+      replacedPrevious = true;
+      previous.ws.close(1000, 'replaced_by_reconnect');
     }
   }
   const existing = [...extensionProfiles.entries()].find(([, entry]) => entry.ws === ws);
@@ -281,18 +411,23 @@ function registerExtensionConnection(
     ws,
     extensionVersion: current?.ws === ws ? current.extensionVersion : null,
     extensionCompatRange: current?.ws === ws ? current.extensionCompatRange : null,
+    supportsPong: current?.ws === ws ? current.supportsPong : false,
     lastSeenAt: Date.now(),
   };
   extensionProfiles.set(contextId, connection);
-  return { ok: true, connection };
+  return { ok: true, connection, replacedPrevious };
 }
 
-function unregisterExtensionConnection(ws: WebSocket): void {
+function unregisterExtensionConnection(ws: WebSocket): { contextId?: string; pendingAborted: number } {
+  let removedContextId: string | undefined;
+  let pendingAborted = 0;
   for (const [contextId, connection] of extensionProfiles.entries()) {
     if (connection.ws !== ws) continue;
+    removedContextId = contextId;
     extensionProfiles.delete(contextId);
     for (const [id, p] of pending) {
       if (p.contextId !== contextId) continue;
+      pendingAborted++;
       const failure = buildExtensionDisconnectFailure({
         contextId,
         action: p.action,
@@ -300,11 +435,17 @@ function unregisterExtensionConnection(ws: WebSocket): void {
       });
       if (failure.countAsCommandResultUnknown) {
         commandResultUnknownCount++;
-        log.warn(`[daemon] Command result unknown after extension disconnect (id=${id}, action=${p.action}, context=${contextId})`);
+        recordDaemonEvent(
+          'warn',
+          'command_result_unknown',
+          `[daemon] Command result unknown after extension disconnect (id=${id}, action=${p.action}, context=${contextId})`,
+          { contextId, details: { id, action: p.action } },
+        );
       }
       settlePending(id, p, { error: new DaemonCommandFailure(failure.message, failure.errorCode, failure.errorHint, failure.status) });
     }
   }
+  return { contextId: removedContextId, pendingAborted };
 }
 
 // ─── HTTP Server ─────────────────────────────────────────────────────
@@ -368,7 +509,12 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
   // Timing side-channels can reveal daemon presence to local processes, which
   // is an accepted risk given the daemon is loopback-only and short-lived.
   if (req.method === 'GET' && pathname === '/ping') {
-    jsonResponse(res, 200, { ok: true }, getResponseCorsHeaders(pathname, origin, allowedExtensionIds));
+    jsonResponse(
+      res,
+      200,
+      { ok: true, pong: true, daemonVersion: PKG_VERSION },
+      getResponseCorsHeaders(pathname, origin, allowedExtensionIds),
+    );
     return;
   }
 
@@ -415,6 +561,8 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       sessionLeases: sessionLeases.list(Date.now(), runHasPendingWork),
       sessionActivity: listSessionActivity(Date.now()),
       siteSlots: slotAdmission.list(),
+      draining: activeDrainRequests > 0 || shuttingDown,
+      logPath: daemonLogger.filePath,
       commandResultUnknown: commandResultUnknownCount,
       memoryMB: Math.round(mem.rss / 1024 / 1024 * 10) / 10,
       port: PORT,
@@ -439,8 +587,169 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
   }
 
   if (req.method === 'POST' && pathname === '/shutdown') {
-    jsonResponse(res, 200, { ok: true, message: 'Shutting down' });
-    setTimeout(() => shutdown(), 100);
+    const params = new URL(url, `http://localhost:${PORT}`).searchParams;
+    let bodyObj: Record<string, unknown> = {};
+    try {
+      const rawBody = (await readBody(req)).trim();
+      if (rawBody) {
+        const parsed = JSON.parse(rawBody);
+        if (parsed && typeof parsed === 'object') bodyObj = parsed as Record<string, unknown>;
+      }
+    } catch {
+      jsonResponse(res, 400, { ok: false, error: 'Invalid JSON body for /shutdown' });
+      return;
+    }
+
+    const parseBool = (v: string | null): boolean => v === '1' || v === 'true';
+    const force = parseBool(params.get('force')) || bodyObj.force === true;
+    const ifIdle = parseBool(params.get('ifIdle')) || bodyObj.ifIdle === true;
+    const rawWait = params.get('waitMs') ?? bodyObj.waitMs;
+    let waitMs = 0;
+    if (rawWait !== null && rawWait !== undefined && rawWait !== '') {
+      const parsedWait = typeof rawWait === 'number' ? rawWait : Number(String(rawWait).trim());
+      if (!Number.isFinite(parsedWait) || parsedWait < 0 || parsedWait > 600_000) {
+        jsonResponse(res, 400, { ok: false, error: 'waitMs must be between 0 and 600000' });
+        return;
+      }
+      waitMs = Math.ceil(parsedWait);
+    }
+
+    if (shuttingDown) {
+      jsonResponse(res, 200, { ok: true, message: 'Shutting down', drained: shutdownDrained });
+      return;
+    }
+
+    // Bare legacy POST /shutdown (no ifIdle, no waitMs) or explicit force=1
+    // shuts down immediately to preserve backwards compatibility with callers
+    // such as npm preuninstall and existing transport tests.
+    if (force || (!ifIdle && waitMs === 0)) {
+      const occupants = listActiveOccupants();
+      shuttingDown = true;
+      shutdownDrained = false;
+      wakeAllDrainListeners();
+      recordDaemonEvent(
+        'info',
+        'daemon_shutdown',
+        `[daemon] Shutdown requested (force=${force}, interrupted=${occupants.length})`,
+        { details: { force, interrupted: occupants.length } },
+      );
+      jsonResponse(res, 200, { ok: true, message: 'Shutting down', forced: force, interrupted: occupants.length });
+      setTimeout(() => shutdown(force ? 'http_shutdown_force' : 'http_shutdown'), 100);
+      return;
+    }
+
+    const initialOccupants = listActiveOccupants();
+    if (initialOccupants.length === 0) {
+      shuttingDown = true;
+      shutdownDrained = false;
+      wakeAllDrainListeners();
+      recordDaemonEvent('info', 'daemon_shutdown', '[daemon] Idle shutdown requested');
+      jsonResponse(res, 200, { ok: true, message: 'Shutting down', drained: false });
+      setTimeout(() => shutdown('http_shutdown_idle'), 100);
+      return;
+    }
+
+    if (waitMs <= 0) {
+      const failure = buildDaemonBusyFailure(initialOccupants);
+      recordDaemonEvent('warn', 'shutdown_rejected_busy', `[daemon] ${failure.error}`, {
+        details: { occupants: initialOccupants },
+      });
+      jsonResponse(res, failure.status, {
+        ok: false,
+        errorCode: failure.errorCode,
+        error: failure.error,
+        errorHint: failure.errorHint,
+        occupants: failure.occupants,
+      });
+      return;
+    }
+
+    const startedAt = Date.now();
+    activeDrainRequests++;
+    recordDaemonEvent(
+      'info',
+      'shutdown_draining',
+      `[daemon] Draining up to ${waitMs}ms for ${initialOccupants.length} active occupant(s) before shutdown`,
+      { details: { waitMs, occupants: initialOccupants } },
+    );
+    let clientClosed = false;
+    try {
+      await new Promise<void>((resolve) => {
+        let settled = false;
+        const done = () => {
+          if (settled) return;
+          settled = true;
+          drainListeners.delete(done);
+          clearTimeout(timeoutTimer);
+          clearInterval(pollTimer);
+          res.off('close', onClientClose);
+          resolve();
+        };
+        const onClientClose = () => {
+          if (!res.writableEnded) clientClosed = true;
+          done();
+        };
+        drainListeners.add(done);
+        const timeoutTimer = setTimeout(done, waitMs);
+        const pollTimer = setInterval(() => {
+          if (shuttingDown || listActiveOccupants().length === 0) done();
+        }, 250);
+        // Watch `res` (not `req`): readBody(req) already consumed req to 'end',
+        // so req is closed/destroyed on Node 18+ and would never fire 'close'.
+        res.on('close', onClientClose);
+        if (res.closed && !res.writableEnded) {
+          clientClosed = true;
+          done();
+          return;
+        }
+        if (shuttingDown || listActiveOccupants().length === 0) done();
+      });
+    } finally {
+      activeDrainRequests = Math.max(0, activeDrainRequests - 1);
+    }
+
+    if (clientClosed || res.writableEnded) {
+      recordDaemonEvent('info', 'shutdown_drain_aborted', '[daemon] Drain cancelled because client disconnected', {
+        details: { waitedMs: Date.now() - startedAt },
+      });
+      return;
+    }
+    const waitedMs = Date.now() - startedAt;
+    if (shuttingDown) {
+      jsonResponse(res, 200, { ok: true, message: 'Shutting down', drained: shutdownDrained, waitedMs });
+      return;
+    }
+
+    const remaining = listActiveOccupants();
+    if (remaining.length === 0) {
+      shuttingDown = true;
+      shutdownDrained = true;
+      wakeAllDrainListeners();
+      recordDaemonEvent(
+        'info',
+        'daemon_shutdown',
+        `[daemon] Active work drained in ${waitedMs}ms; shutting down`,
+        { details: { drained: true, waitedMs } },
+      );
+      jsonResponse(res, 200, { ok: true, message: 'Shutting down', drained: true, waitedMs });
+      setTimeout(() => shutdown('http_shutdown_drained'), 100);
+      return;
+    }
+
+    const failure = buildDaemonBusyFailure(remaining);
+    recordDaemonEvent(
+      'warn',
+      'shutdown_drain_timeout',
+      `[daemon] Drain timed out after ${waitedMs}ms; ${remaining.length} occupant(s) still active`,
+      { details: { waitedMs, occupants: remaining } },
+    );
+    jsonResponse(res, failure.status, {
+      ok: false,
+      errorCode: failure.errorCode,
+      error: failure.error,
+      errorHint: failure.errorHint,
+      occupants: failure.occupants,
+    });
     return;
   }
 
@@ -460,8 +769,25 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
         if (typeof body.runId === 'string') {
           sessionLeases.releaseByRunId(body.runId);
           slotAdmission.release(body.runId);
+          notifyDrainWaiters();
         }
         jsonResponse(res, 200, { id: body.id, ok: true });
+        return;
+      }
+
+      // While draining for a graceful shutdown, allow already-active runs (and
+      // duplicate retries of in-flight command ids) to finish, but fail fast
+      // before dispatch for brand-new runs so the client waits and retries on
+      // the restarted daemon.
+      const runIdForDrain = typeof body.runId === 'string' && body.runId ? body.runId : undefined;
+      if ((activeDrainRequests > 0 || shuttingDown) && !pending.has(body.id) && !isRunAlreadyActive(runIdForDrain)) {
+        jsonResponse(res, 503, {
+          id: body.id,
+          ok: false,
+          errorCode: DAEMON_DRAINING_CODE,
+          error: 'Daemon is draining before shutdown; retry once restarted.',
+          errorHint: 'Retry the command in a moment.',
+        });
         return;
       }
 
@@ -536,9 +862,12 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
         });
         if (!outcome.granted) {
           const failure = buildSessionBusyFailure(body.session, outcome.holder, now);
-          log.warn(
+          recordDaemonEvent(
+            'warn',
+            'session_busy',
             `[daemon] Session ${key} busy — rejected ${body.command ?? body.action} ` +
             `(runId=${body.runId}); held by ${outcome.holder.command} (runId=${outcome.holder.runId})`,
+            { contextId: route.connection.contextId },
           );
           jsonResponse(res, failure.status, {
             id: body.id,
@@ -597,13 +926,23 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       }
 
       const result = await new Promise<unknown>((resolve, reject) => {
+        const commandStartedAt = Date.now();
+        const clientIdForPid = typeof body.runId === 'string' && body.runId
+          ? body.runId
+          : (typeof body.id === 'string' ? body.id : '');
+        const commandLabel = typeof body.command === 'string' && body.command ? body.command : undefined;
         const timer = setTimeout(() => {
           const entry = pending.get(body.id);
           if (!entry) return;
           const failure = buildCommandTimeoutFailure(entry.action, timeoutMs);
           if (failure.countAsCommandResultUnknown && entry.dispatched) {
             commandResultUnknownCount++;
-            log.warn(`[daemon] Command timed out after dispatch (id=${body.id}, action=${entry.action}, timeout=${timeoutMs}ms)`);
+            recordDaemonEvent(
+              'warn',
+              'command_timeout',
+              `[daemon] Command timed out after dispatch (id=${body.id}, action=${entry.action}, timeout=${timeoutMs}ms)`,
+              { contextId: entry.contextId, details: { id: body.id, action: entry.action, timeoutMs } },
+            );
           }
           settlePending(body.id, entry, { error: new DaemonCommandFailure(failure.message, failure.errorCode, failure.errorHint, failure.status) });
         }, timeoutMs);
@@ -611,6 +950,9 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
           contextId: route.connection!.contextId,
           origin: route.connection!.origin,
           action: typeof body.action === 'string' ? body.action : 'unknown',
+          ...(commandLabel ? { command: commandLabel } : {}),
+          startedAt: commandStartedAt,
+          pid: clientIdForPid ? parsePidFromCommandId(clientIdForPid) : null,
           dispatched: false,
           settlers: [{ resolve, reject }],
           timer,
@@ -624,7 +966,12 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
           if (pending.get(body.id) !== entry) return;
           const failure = buildCommandDispatchFailure(entry.contextId);
           settlePending(body.id, entry, { error: new DaemonCommandFailure(failure.message, failure.errorCode, failure.errorHint, failure.status) });
-          log.warn(`[daemon] Failed to dispatch command ${body.id}: ${err instanceof Error ? err.message : String(err)}`);
+          recordDaemonEvent(
+            'warn',
+            'command_dispatch_failed',
+            `[daemon] Failed to dispatch command ${body.id}: ${err instanceof Error ? err.message : String(err)}`,
+            { contextId: entry.contextId, details: { id: body.id, action: entry.action } },
+          );
         };
         try {
           route.connection!.ws.send(JSON.stringify(body), (err?: Error) => {
@@ -670,12 +1017,20 @@ const wss = new WebSocketServer({
     if (!isAllowedExtensionOrigin(origin, allowedExtensionIds)) {
       const parsed = parseChromeExtensionOrigin(origin);
       if (parsed && allowedExtensionIds.size > 0) {
-        log.warn(
+        recordDaemonEvent(
+          'warn',
+          'ext_origin_rejected',
           `[daemon] Rejected /ext WebSocket from unlisted extension ID "${parsed.extensionId}". ` +
           'Add it to allowedExtensionIds in config.json or OPENCLI_ALLOWED_EXTENSION_IDS if this is a local unpacked build.',
+          { extensionId: parsed.extensionId, reason: 'unlisted_extension_id' },
         );
       } else {
-        log.warn(`[daemon] Rejected /ext WebSocket with missing or invalid Origin: ${origin ?? '<missing>'}`);
+        recordDaemonEvent(
+          'warn',
+          'ext_origin_rejected',
+          `[daemon] Rejected /ext WebSocket with missing or invalid Origin: ${origin ?? '<missing>'}`,
+          { reason: 'invalid_origin' },
+        );
       }
       return false;
     }
@@ -689,7 +1044,11 @@ wss.on('connection', (ws: WebSocket, req: IncomingMessage) => {
     ws.close(1008, 'Invalid extension origin');
     return;
   }
-  log.info(`[daemon] Extension connected (${parsedOrigin.extensionId})`);
+  let boundContextId: string | undefined;
+  let disconnectReason: string | undefined;
+  recordDaemonEvent('info', 'ext_ws_connected', `[daemon] Extension connected (${parsedOrigin.extensionId})`, {
+    extensionId: parsedOrigin.extensionId,
+  });
 
   // ── Heartbeat: ping every 15s, close if 2 pongs missed ──
   let missedPongs = 0;
@@ -699,7 +1058,13 @@ wss.on('connection', (ws: WebSocket, req: IncomingMessage) => {
       return;
     }
     if (missedPongs >= 2) {
-      log.warn('[daemon] Extension heartbeat lost, closing connection');
+      disconnectReason = 'heartbeat_timeout';
+      recordDaemonEvent(
+        'warn',
+        'ext_heartbeat_timeout',
+        `[daemon] Extension heartbeat lost (${boundContextId ?? 'unregistered'}), closing connection`,
+        { contextId: boundContextId, extensionId: parsedOrigin.extensionId, reason: 'heartbeat_timeout', details: { missedPongs } },
+      );
       clearInterval(heartbeatInterval);
       ws.terminate();
       return;
@@ -710,6 +1075,8 @@ wss.on('connection', (ws: WebSocket, req: IncomingMessage) => {
 
   ws.on('pong', () => {
     missedPongs = 0;
+    const profile = findProfileByWs(ws);
+    if (profile) profile.lastSeenAt = Date.now();
   });
 
   ws.on('message', (data: RawData) => {
@@ -720,45 +1087,93 @@ wss.on('connection', (ws: WebSocket, req: IncomingMessage) => {
       if (msg.type === 'hello') {
         const registration = registerExtensionConnection(ws, msg.contextId, parsedOrigin);
         if (!registration.ok) {
-          log.warn(
+          recordDaemonEvent(
+            'warn',
+            'ext_hello_rejected',
             `[daemon] Rejected hello for contextId "${registration.contextId}" from extension ` +
             `"${parsedOrigin.extensionId}": already bound to extension "${registration.ownerExtensionId}"`,
+            { contextId: registration.contextId, extensionId: parsedOrigin.extensionId },
           );
           ws.close(1008, 'Profile contextId already bound to another extension');
           return;
         }
-        const { connection } = registration;
+        const { connection, replacedPrevious } = registration;
+        boundContextId = connection.contextId;
         connection.extensionVersion = typeof msg.version === 'string' ? msg.version : null;
         connection.extensionCompatRange = typeof msg.compatRange === 'string' ? msg.compatRange : null;
+        connection.supportsPong = msg.supportsPong === true;
         connection.lastSeenAt = Date.now();
         if (connection.extensionVersion) recordExtensionVersion(connection.extensionVersion);
-        log.info(`[daemon] Extension profile connected: ${connection.contextId} (${connection.extensionId})`);
+        // Only reply with hello-ack when the extension opted in (older extensions
+        // treat every incoming WS message as a Command).
+        if (connection.supportsPong && ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({
+            type: 'hello-ack',
+            contextId: connection.contextId,
+            daemonVersion: PKG_VERSION,
+            ts: Date.now(),
+          }));
+        }
+        recordDaemonEvent(
+          'info',
+          'ext_hello_registered',
+          `[daemon] Extension profile connected: ${connection.contextId} (${connection.extensionId})`,
+          {
+            contextId: connection.contextId,
+            extensionId: connection.extensionId,
+            details: { version: connection.extensionVersion, replacedPrevious },
+          },
+        );
         return;
       }
 
-      // Handle log messages from extension
+      // Handle log messages from extension (bounded so verbose extension dumps
+      // cannot churn the rotating daemon log).
       if (msg.type === 'log') {
-        if (msg.level === 'error') log.error(`[ext] ${msg.msg}`);
-        else if (msg.level === 'warn') log.warn(`[ext] ${msg.msg}`);
-        else log.info(`[ext] ${msg.msg}`);
-        pushLog({ level: msg.level, msg: msg.msg, ts: msg.ts ?? Date.now() });
+        const lvl: DaemonLogLevel = msg.level === 'error' ? 'error' : msg.level === 'warn' ? 'warn' : 'info';
+        const rawText = typeof msg.msg === 'string' ? msg.msg : String(msg.msg ?? '');
+        const text = rawText.length > MAX_EXT_LOG_MSG_CHARS
+          ? `${rawText.slice(0, MAX_EXT_LOG_MSG_CHARS)}…[truncated]`
+          : rawText;
+        recordDaemonEvent(lvl, 'ext_log', `[ext] ${text}`, {
+          ts: typeof msg.ts === 'number' ? msg.ts : Date.now(),
+          contextId: boundContextId,
+          extensionId: parsedOrigin.extensionId,
+        });
         return;
       }
 
-      // Application-level keepalive from the extension — WS traffic is what
-      // keeps the MV3 service worker alive; nothing to do here.
-      if (msg.type === 'ping') return;
+      // Application-level keepalive from the extension — always refresh
+      // lastSeenAt, and reply with pong when the extension opted in so it can
+      // detect half-open or unregistered sockets and self-recover.
+      if (msg.type === 'ping') {
+        const profile = findProfileByWs(ws);
+        if (profile) profile.lastSeenAt = Date.now();
+        if ((msg.expectPong === true || profile?.supportsPong) && ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({
+            type: 'pong',
+            ts: msg.ts,
+            serverTs: Date.now(),
+            registered: Boolean(profile),
+          }));
+        }
+        return;
+      }
 
       // Handle command results — only the owning (origin, contextId) socket may settle a command.
       const p = pending.get(msg.id);
       if (p) {
         const owner = extensionProfiles.get(p.contextId);
         if (owner?.ws === ws && owner.origin === p.origin) {
+          owner.lastSeenAt = Date.now();
           settlePending(msg.id, p, { data: msg });
         } else {
-          log.warn(
+          recordDaemonEvent(
+            'warn',
+            'ext_spoof_ignored',
             `[daemon] Ignored command result for ${String(msg.id)} from non-owning extension ` +
             `"${parsedOrigin.extensionId}" (expected context=${p.contextId})`,
+            { contextId: p.contextId, extensionId: parsedOrigin.extensionId },
           );
         }
       }
@@ -767,22 +1182,53 @@ wss.on('connection', (ws: WebSocket, req: IncomingMessage) => {
       // version skew between daemon and extension shows up in the log
       // instead of presenting as a generic command timeout downstream.
       const sample = data.toString().slice(0, 200);
-      log.warn(
+      recordDaemonEvent(
+        'warn',
+        'ext_malformed_message',
         `[daemon] Ignoring malformed WS message from extension: ` +
         `${err instanceof Error ? err.message : String(err)} (first 200 chars: ${JSON.stringify(sample)})`,
+        { contextId: boundContextId, extensionId: parsedOrigin.extensionId },
       );
     }
   });
 
-  ws.on('close', () => {
-    log.info('[daemon] Extension disconnected');
+  ws.on('close', (code: number, reasonBuf: Buffer) => {
     clearInterval(heartbeatInterval);
-    unregisterExtensionConnection(ws);
+    const unregistered = unregisterExtensionConnection(ws);
+    const reasonText = reasonBuf?.length ? reasonBuf.toString('utf-8') : (disconnectReason ?? 'socket_closed');
+    const ctx = unregistered.contextId ?? boundContextId;
+    recordDaemonEvent(
+      'info',
+      'ext_disconnected',
+      `[daemon] Extension disconnected (${ctx ?? 'unregistered'}, code=${code}, reason=${reasonText})`,
+      {
+        contextId: ctx,
+        extensionId: parsedOrigin.extensionId,
+        code,
+        reason: reasonText,
+        details: { pendingAborted: unregistered.pendingAborted },
+      },
+    );
   });
 
-  ws.on('error', () => {
+  ws.on('error', (err: Error) => {
+    const errMsg = err instanceof Error ? err.message : String(err);
+    disconnectReason ??= `ws_error:${errMsg}`;
     clearInterval(heartbeatInterval);
-    unregisterExtensionConnection(ws);
+    const unregistered = unregisterExtensionConnection(ws);
+    const ctx = unregistered.contextId ?? boundContextId;
+    recordDaemonEvent(
+      'warn',
+      'ext_ws_error',
+      `[daemon] Extension WebSocket error (${ctx ?? 'unregistered'}): ${errMsg}`,
+      {
+        contextId: ctx,
+        extensionId: parsedOrigin.extensionId,
+        reason: errMsg,
+        details: { pendingAborted: unregistered.pendingAborted },
+      },
+    );
+    ws.terminate();
   });
 });
 
@@ -800,25 +1246,44 @@ ipv6LoopbackServer.on('error', (err: NodeJS.ErrnoException) => {
 });
 
 httpServer.listen(PORT, DAEMON_HOST, () => {
-  log.info(`[daemon] Listening on http://${DAEMON_HOST}:${PORT}`);
+  recordDaemonEvent(
+    'info',
+    'daemon_started',
+    `[daemon] Listening on http://${DAEMON_HOST}:${PORT} (v${PKG_VERSION}, pid=${process.pid})`,
+    { details: { host: DAEMON_HOST, port: PORT, version: PKG_VERSION } },
+  );
   // Only after the authoritative IPv4 bind succeeded: if another daemon owns
   // the port, the EADDRINUSE handler below exits before touching ::1.
   ipv6LoopbackServer.listen(PORT, '::1', () => {
-    log.info(`[daemon] Also listening on http://[::1]:${PORT}`);
+    recordDaemonEvent('info', 'daemon_ipv6_listening', `[daemon] Also listening on http://[::1]:${PORT}`);
   });
 });
 
 httpServer.on('error', (err: NodeJS.ErrnoException) => {
   if (err.code === 'EADDRINUSE') {
-    log.error(`[daemon] Port ${PORT} already in use — another daemon is likely running. Exiting.`);
+    recordDaemonEvent('error', 'daemon_bind_error', `[daemon] Port ${PORT} already in use — another daemon is likely running. Exiting.`, { reason: 'EADDRINUSE' });
     process.exit(EXIT_CODES.SERVICE_UNAVAIL);
   }
-  log.error(`[daemon] Server error: ${err.message}`);
+  recordDaemonEvent('error', 'daemon_server_error', `[daemon] Server error: ${err.message}`, { reason: err.code ?? err.message });
   process.exit(EXIT_CODES.GENERIC_ERROR);
 });
 
 // Graceful shutdown
-function shutdown(): void {
+function shutdown(reason: string = 'signal'): void {
+  if (shutdownStarted) return;
+  shutdownStarted = true;
+  shuttingDown = true;
+  if (reason !== 'http_shutdown_drained') shutdownDrained = false;
+  wakeAllDrainListeners();
+  const abortedCount = pending.size;
+  if (reason === 'SIGTERM' || reason === 'SIGINT' || reason === 'signal') {
+    recordDaemonEvent(
+      'info',
+      'daemon_shutdown',
+      `[daemon] Shutting down (reason=${reason}, pendingAborted=${abortedCount})`,
+      { reason, details: { pendingAborted: abortedCount } },
+    );
+  }
   // Reject all pending requests so the CLI gets a structured response it can
   // act on instead of a socket hang-up it must treat as result-unknown.
   // Not-yet-dispatched commands get the pre-dispatch contract (safe to resend
@@ -850,5 +1315,5 @@ function shutdown(): void {
   }, 100).unref();
 }
 
-process.on('SIGTERM', shutdown);
-process.on('SIGINT', shutdown);
+process.on('SIGTERM', () => shutdown('SIGTERM'));
+process.on('SIGINT', () => shutdown('SIGINT'));
