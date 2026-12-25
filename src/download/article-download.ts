@@ -13,6 +13,7 @@ import TurndownService from 'turndown';
 import { gfm } from 'turndown-plugin-gfm';
 import { httpDownload, sanitizeFilename } from './index.js';
 import { formatBytes } from './progress.js';
+import { markdownTableCell } from '../utils.js';
 
 const IMAGE_CONCURRENCY = 5;
 const IMAGE_EXT_BY_CONTENT_TYPE: Record<string, string> = {
@@ -134,6 +135,11 @@ function createTurndown(
   td.addRule('rowlessTable', {
     filter: (node) => node.nodeName === 'TABLE' && !(node as HTMLTableElement).rows?.length,
     replacement: (content) => (content.trim() ? `\n\n${content.trim()}\n\n` : ''),
+  });
+  // The plugin copies line breaks and pipes into the cell, which splits the row.
+  td.addRule('singleLineTableCell', {
+    filter: ['th', 'td'],
+    replacement: markdownTableCell,
   });
   // turndown-plugin-gfm@1.0.2 emits single-tilde strikethrough (`~x~`), which
   // is not the canonical GFM form. Override it so exported markdown is
