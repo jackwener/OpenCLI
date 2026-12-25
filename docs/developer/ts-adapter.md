@@ -283,6 +283,10 @@ is unsigned. The browser reports only an opaque `TypeError: Failed to fetch`.
 
 A named argument such as `{ name: 'limit', short: 'l', type: 'int', valueRequired: true }` accepts both `-l 10` and `--limit 10`. Both populate `kwargs.limit`. Use one unique ASCII letter per command. The CLI reserves `-f`, `-v` and `-h`. Digits remain available for negative positional values.
 
+## Flags
+
+Declare `type: 'boolean'` for an option that works without a value. A text option written without one, such as `--text` or `--text $EMPTY`, fails with an `ARGUMENT` error before the adapter runs.
+
 ## The `kwargs` Object
 
 Contains parsed CLI arguments as key-value pairs. Always destructure with defaults:

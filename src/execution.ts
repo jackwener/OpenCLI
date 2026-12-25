@@ -469,10 +469,31 @@ function exportTraceArtifact(
   }
 }
 
+/**
+ * Whether a bare `--option` is a missing value rather than a flag.
+ * coerceAndValidateArgs already checks int, number, bool and choices. A
+ * true/false default marks a flag, and an untyped arg of a private adapter may
+ * be one too, unless its text default shows that it carries a value.
+ */
+function requiresValue(arg: Arg, builtin: boolean): boolean {
+  if (arg.choices?.length || /^(true|false)$/i.test(String(arg.default))) return false;
+  if (arg.type === undefined) return builtin || typeof arg.default === 'string';
+  return ['str', 'string', 'float'].includes(arg.type);
+}
+
 export function prepareCommandArgs(
   cmd: CliCommand,
   rawKwargs: CommandArgs,
 ): CommandArgs {
+  for (const arg of cmd.args) {
+    // Commander represents an option without its optional value as true.
+    if (rawKwargs[arg.name] === true && requiresValue(arg, cmd.origin === 'builtin')) {
+      throw new ArgumentError(
+        `Option "--${arg.name}" needs a value.`,
+        `Write --${arg.name} "<value>" or leave the option out. An empty unquoted shell variable also causes this.`,
+      );
+    }
+  }
   const kwargs = coerceAndValidateArgs(cmd.args, rawKwargs);
   cmd.validateArgs?.(kwargs);
   return kwargs;
