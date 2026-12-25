@@ -106,6 +106,16 @@ describe('xianyu im shared helpers', () => {
                           </div>
                         </div>
                       </div>
+                      <div class="conversation-item--abc">
+                        <div>
+                          <div>
+                            <div><div>买家小王</div></div>
+                            <div>交易成功</div>
+                            <div>快给ta一个评价吧～</div>
+                            <div>12-21</div>
+                          </div>
+                        </div>
+                      </div>
                     </div>
                   </div>
                 </div>
@@ -123,6 +133,12 @@ describe('xianyu im shared helpers', () => {
             expect.objectContaining({
                 peer_name: '隔壁猫小小',
                 last_message: '亲，喜欢可以拍下，有问题留言哦～会尽快回复',
+                unread: false,
+            }),
+            expect.objectContaining({
+                peer_name: '买家小王',
+                last_message: '交易成功 | 快给ta一个评价吧～',
+                time: '12-21',
                 unread: false,
             }),
         ]);
@@ -147,20 +163,28 @@ describe('xianyu im shared helpers', () => {
         expect(state.peer_masked_id).toBe('90001');
         expect(state.item_title).toBe('MacBook Pro 14');
         expect(state.messages).toEqual([
-            { index: 1, text: '你好' },
-            { index: 2, text: '还在吗？' },
-            { index: 3, text: '在的' },
+            { index: 1, sender: null, text: '你好' },
+            { index: 2, sender: null, text: '还在吗？' },
+            { index: 3, sender: null, text: '在的' },
         ]);
         expect(state.visible_messages).toEqual(['你好', '还在吗？', '在的']);
     });
 
-    it('extracts messages from the real Xianyu message-row shape', async () => {
+    it('extracts messages with sender roles and DX order cards from the real Xianyu message-row shape', async () => {
         const state = await runBrowserScript(`
             <main>
               <textarea></textarea>
               <button>发 送</button>
               <div id="message-list-scrollable">
                 <div class="message-list-reverse--x">
+                  <div class="message-row--a">
+                    <div class="ant-dropdown-trigger message-content--b">
+                      <div class="msg-dx-content--u msg-text-left--v">
+                        <div class="msg-dx-title--t">我已付款，等待你发货</div>
+                        <div class="msg-dx-desc--d">请按我在闲鱼上提供的地址发货</div>
+                      </div>
+                    </div>
+                  </div>
                   <div class="message-row--a">
                     <div class="ant-dropdown-trigger message-content--b">
                       <div class="message-text--c message-text-right--d"><span>我发出的消息</span></div>
@@ -179,8 +203,9 @@ describe('xianyu im shared helpers', () => {
 
         expect(state.can_send).toBe(true);
         expect(state.messages).toEqual([
-            { index: 1, text: '我发出的消息' },
-            { index: 2, text: '对方回复' },
+            { index: 1, sender: 'peer', text: '我已付款，等待你发货 — 请按我在闲鱼上提供的地址发货' },
+            { index: 2, sender: 'self', text: '我发出的消息' },
+            { index: 3, sender: 'peer', text: '对方回复' },
         ]);
     });
 

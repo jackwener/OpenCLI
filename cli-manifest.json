@@ -43517,6 +43517,7 @@
     ],
     "columns": [
       "index",
+      "sender",
       "peer_name",
       "item_title",
       "message",
@@ -43578,6 +43579,18 @@
         "type": "float",
         "required": false,
         "help": "原价（选填，用于显示折扣）"
+      },
+      {
+        "name": "shipping",
+        "type": "str",
+        "required": false,
+        "help": "发货设置（选填）：包邮 / 按距离计费 / 一口价 / 无需邮寄"
+      },
+      {
+        "name": "postage",
+        "type": "float",
+        "required": false,
+        "help": "邮费（选填，适用于 --shipping 一口价）"
       },
       {
         "name": "location",
@@ -43659,7 +43672,7 @@
   {
     "site": "xianyu",
     "name": "search",
-    "description": "搜索闲鱼商品（支持服务端价格区间 / 地区筛选）",
+    "description": "搜索闲鱼商品（支持服务端排序 / 价格区间 / 地区 / 发布时间筛选）",
     "access": "read",
     "domain": "www.goofish.com",
     "strategy": "cookie",
@@ -43678,6 +43691,18 @@
         "default": 20,
         "required": false,
         "help": "返回结果数（最多 60，自动翻页）"
+      },
+      {
+        "name": "sort",
+        "type": "string",
+        "required": false,
+        "help": "排序方式：newest（新发布）/ price-asc（价格升序）/ price-desc（价格降序）/ reduce（新降价）/ credit（信用优先）"
+      },
+      {
+        "name": "publish-days",
+        "type": "int",
+        "required": false,
+        "help": "发布时间筛选（天）：3 / 7 / 14，服务端筛选"
       },
       {
         "name": "min-price",

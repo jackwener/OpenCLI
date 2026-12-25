@@ -28,7 +28,7 @@ cli({
         { name: 'limit', type: 'int', default: DEFAULT_MESSAGE_LIMIT, help: 'Number of visible messages to return' },
         { name: 'rank', type: 'int', default: 0, help: 'Conversation rank from xianyu inbox; clicks the visible row instead of requiring IDs' },
     ],
-    columns: ['index', 'peer_name', 'item_title', 'message', 'item_id', 'peer_user_id', 'url'],
+    columns: ['index', 'sender', 'peer_name', 'item_title', 'message', 'item_id', 'peer_user_id', 'url'],
     func: async (page, kwargs) => {
         const hasItemId = kwargs.item_id != null && kwargs.item_id !== '';
         const hasUserId = kwargs.user_id != null && kwargs.user_id !== '';
@@ -57,7 +57,7 @@ cli({
         }
         await page.wait(2);
         if (rank > 0) {
-            requireClickResult(await page.evaluate(buildClickInboxConversationEvaluate(rank - 1)), 'messages rank click');
+            requireClickResult(await page.evaluate(buildClickInboxConversationEvaluate(rank - 1, 8000)), 'messages rank click');
             await page.wait(2);
         }
         const state = requireEvaluateObject(await page.evaluate(buildExtractChatStateEvaluate(limit)), 'messages');
@@ -73,6 +73,7 @@ cli({
         }
         return messages.slice(-limit).map((message, index) => ({
             index: index + 1,
+            sender: message.sender ?? null,
             peer_name: state.peer_name || '',
             item_title: state.item_title || '',
             message: message.text || '',

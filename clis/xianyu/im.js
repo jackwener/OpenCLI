@@ -62,10 +62,20 @@ export function buildInboxUrl() {
     return 'https://www.goofish.com/im';
 }
 
-export function buildClickInboxConversationEvaluate(index) {
+export function buildClickInboxConversationEvaluate(index, waitMs = 0) {
     return `
-    (() => {
-      const rows = Array.from(document.querySelectorAll('#conv-list-scrollable [class*="conversation-item"], a[href*="/im"], a[href*="itemId="][href*="peerUserId="]'));
+    (async () => {
+      const findRows = () => Array.from(document.querySelectorAll('#conv-list-scrollable [class*="conversation-item"], a[href*="/im"], a[href*="itemId="][href*="peerUserId="]'));
+      const waitMs = ${Math.max(0, Number(waitMs) || 0)};
+      if (waitMs > 0) {
+        const start = Date.now();
+        while (Date.now() - start < waitMs) {
+          const current = findRows();
+          if (current[${index}] && String(current[${index}].textContent || '').trim()) break;
+          await new Promise((r) => setTimeout(r, 250));
+        }
+      }
+      const rows = findRows();
       const row = rows[${index}];
       if (!row) return { ok: false, reason: 'row-not-found' };
       row.dispatchEvent(new MouseEvent('mouseover', { bubbles: true, cancelable: true, view: window }));
@@ -91,13 +101,38 @@ export function buildReadCurrentConversationUrlEvaluate() {
   `;
 }
 
-export function buildExtractInboxEvaluate(limit) {
+export function buildExtractInboxEvaluate(limit, waitMs = 0) {
     return `
-    (() => {
+    (async () => {
       const clean = (value) => String(value ?? '').replace(/\\s+/g, ' ').trim();
-      const bodyText = document.body?.innerText || '';
-      const requiresAuth = /请先登录|登录后|璇峰厛鐧诲綍|鐧诲綍鍚?/.test(bodyText);
-      const blocked = /验证码|安全验证|异常访问|楠岃瘉鐮亅瀹夊叏楠岃瘉|寮傚父璁块棶/.test(bodyText);
+      const checkAuthOrBlocked = () => {
+        const text = document.body?.innerText || '';
+        return {
+          requiresAuth: /请先登录|登录后|璇峰厛鐧诲綍|鐧诲綍鍚?/.test(text),
+          blocked: /验证码|安全验证|异常访问|楠岃瘉鐮亅瀹夊叏楠岃瘉|寮傚父璁块棶/.test(text),
+        };
+      };
+      const waitMs = ${Math.max(0, Number(waitMs) || 0)};
+      if (waitMs > 0) {
+        const start = Date.now();
+        while (Date.now() - start < waitMs) {
+          const gate = checkAuthOrBlocked();
+          if (gate.requiresAuth || gate.blocked) break;
+          const hasLinks = document.querySelectorAll('a[href*="itemId="][href*="peerUserId="]').length > 0;
+          const convRows = Array.from(document.querySelectorAll('#conv-list-scrollable [class*="conversation-item"]'));
+          const hasHydratedRow = convRows.some((row) => {
+            const lines = String(row.innerText || '').split(/\\n+/).map(clean).filter(Boolean);
+            return lines.length >= 3;
+          });
+          if (hasLinks || hasHydratedRow) {
+            await new Promise((r) => setTimeout(r, 1500));
+            break;
+          }
+          await new Promise((r) => setTimeout(r, 250));
+        }
+      }
+
+      const { requiresAuth, blocked } = checkAuthOrBlocked();
 
       const absoluteUrl = (url) => {
         try {
@@ -130,7 +165,7 @@ export function buildExtractInboxEvaluate(limit) {
         .map((node) => clean(node.textContent || ''))
         .filter(Boolean);
 
-      const looksLikeTime = (text) => /^(刚刚|\\d+分钟前|\\d+小时前|\\d+天前|昨天|前天|\\d{1,2}:\\d{2}|\\d{4}-\\d{1,2}-\\d{1,2})$/.test(text);
+      const looksLikeTime = (text) => /^(刚刚|\\d+分钟前|\\d+小时前|\\d+天前|昨天|前天|\\d{1,2}:\\d{2}|\\d{1,2}-\\d{1,2}|\\d{4}-\\d{1,2}-\\d{1,2})$/.test(text);
 
       const links = Array.from(document.querySelectorAll('a[href*="/im"], a[href*="itemId="][href*="peerUserId="]'));
       const seen = new Set();
@@ -177,7 +212,8 @@ export function buildExtractInboxEvaluate(limit) {
           const unreadTitle = clean(row.querySelector('sup')?.getAttribute('title') || row.querySelector('[class*="badge"], [class*="unread"]')?.textContent || '');
           const unreadCount = Number.parseInt(unreadTitle.replace(/\\D/g, ''), 10) || (unreadTitle ? 1 : 0);
           const peerName = texts.find((text) => text !== time && text !== unreadTitle && !/^\\[.*\\]$/.test(text)) || '';
-          const lastMessage = texts.find((text) => text !== peerName && text !== time && text !== unreadTitle) || '';
+          const messageParts = texts.filter((text) => text !== peerName && text !== time && text !== unreadTitle);
+          const lastMessage = messageParts.join(' | ');
           if (!peerName && !lastMessage) continue;
           items.push({
             row_index: items.length,
@@ -223,24 +259,48 @@ export function buildExtractChatStateEvaluate(limit = DEFAULT_MESSAGE_LIMIT) {
         || itemCard?.previousElementSibling?.querySelector?.('[class*="title"]');
 
       const messageRoot = document.querySelector('#message-list-scrollable') || document.querySelector('[class*="message-list"]');
-      let visibleMessages = Array.from((messageRoot || document).querySelectorAll('[class*="message-row"]'))
+      const classifySender = (className, fallback = null) => {
+        const cls = String(className || '');
+        if (/message-text-right|msg-text-right|\bright--/i.test(cls)) return 'self';
+        if (/message-text-left|msg-text-left|\bleft--/i.test(cls)) return 'peer';
+        return fallback;
+      };
+      const isNoiseText = (text) =>
+        !text
+        || ['发送', '闲鱼号', '立即购买', '鍙戦€?', '闂查奔鍙?', '绔嬪嵆璐拱'].includes(text)
+        || /^消息\\d*\\+?$/.test(text)
+        || /^娑堟伅\\d*\\+?$/.test(text);
+
+      let messageEntries = Array.from((messageRoot || document).querySelectorAll('[class*="message-row"]'))
         .map((row) => {
           const textNode = row.querySelector('[class*="message-text"]');
-          return clean(textNode?.textContent || '');
+          if (textNode) {
+            const text = clean(textNode.textContent || '');
+            if (isNoiseText(text)) return null;
+            return { sender: classifySender(textNode.className), text };
+          }
+          const dxNode = row.querySelector('[class*="msg-dx-content"]');
+          if (dxNode) {
+            const title = clean(dxNode.querySelector('[class*="msg-dx-title"]')?.textContent || '');
+            const desc = clean(dxNode.querySelector('[class*="msg-dx-desc"]')?.textContent || '');
+            const combined = title && desc ? (title + ' — ' + desc) : (title || desc || clean(dxNode.textContent || ''));
+            if (isNoiseText(combined)) return null;
+            return { sender: classifySender(dxNode.className, 'system'), text: combined };
+          }
+          return null;
         })
         .filter(Boolean);
 
-      if (!visibleMessages.length) {
-        visibleMessages = Array.from(
+      if (!messageEntries.length) {
+        messageEntries = Array.from(
           (messageRoot || document).querySelectorAll('[class*="message"], [class*="msg"], [class*="bubble"]')
-        ).map((el) => clean(el.textContent || ''));
+        )
+          .map((el) => ({ sender: classifySender(el.className), text: clean(el.textContent || '') }))
+          .filter((entry) => !isNoiseText(entry.text));
       }
 
-      visibleMessages = visibleMessages
-        .filter(Boolean)
-        .filter((text) => !['发送', '闲鱼号', '立即购买', '鍙戦€?', '闂查奔鍙?', '绔嬪嵆璐拱'].includes(text))
-        .filter((text) => !/^消息\\d*\\+?$/.test(text) && !/^娑堟伅\\d*\\+?$/.test(text))
-        .slice(-${limit});
+      messageEntries = messageEntries.slice(-${limit});
+      const visibleMessages = messageEntries.map((entry) => entry.text);
 
       return {
         requiresAuth,
@@ -254,7 +314,7 @@ export function buildExtractChatStateEvaluate(limit = DEFAULT_MESSAGE_LIMIT) {
         can_input: Boolean(textarea && !textarea.disabled),
         can_send: Boolean(sendButton),
         visible_messages: visibleMessages,
-        messages: visibleMessages.map((text, index) => ({ index: index + 1, text })),
+        messages: messageEntries.map((entry, index) => ({ index: index + 1, sender: entry.sender, text: entry.text })),
       };
     })()
   `;
