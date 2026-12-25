@@ -55,6 +55,33 @@ describe('downloadArticle', () => {
     },
   );
 
+  it('links local copies of images with titles, parentheses and brackets', async ({ onTestFinished }) => {
+    const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'opencli-article-links-'));
+    tempDirs.push(tempDir);
+    const server = http.createServer((_req, res) => res.end('image'));
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    onTestFinished(() => new Promise<void>(resolve => { server.close(() => resolve()); }));
+    const base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+    const urls = ['titled.png', 'pic_(1).png', 'alt.png', 'linked.png'].map(name => `${base}/${name}`);
+
+    const result = await downloadArticle({
+      title: 'Images',
+      contentHtml: [
+        `<p><img src="${urls[0]}" title="A (nice) title"></p>`,
+        `<p><img src="${urls[1]}"></p>`,
+        `<p><img src="${urls[2]}" alt="figure [1] of 2"></p>`,
+        `<p><a href="${urls[3]}"><img src="${urls[3]}"></a> <a href="${urls[0]}">full size</a></p>`,
+      ].join(''),
+      imageUrls: urls,
+    }, { output: tempDir, downloadImages: true });
+
+    const markdown = fs.readFileSync(result[0].saved, 'utf8');
+    expect(markdown).toContain('![](images/img_001.png "A (nice) title")');
+    expect(markdown).toContain('![](images/img_002.png)');
+    expect(markdown).toContain('![figure [1] of 2](images/img_003.png)');
+    expect(markdown).toContain(`[![](images/img_004.png)](${urls[3]}) [full size](${urls[0]})`);
+  });
+
   it('returns the saved markdown file path on success', async () => {
     const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'opencli-article-'));
     tempDirs.push(tempDir);
