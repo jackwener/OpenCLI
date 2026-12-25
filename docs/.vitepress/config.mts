@@ -167,6 +167,7 @@ export default defineConfig({
                 { text: 'Steam', link: '/adapters/browser/steam' },
                 { text: 'OHPM', link: '/adapters/browser/ohpm' },
                 { text: 'Hongguo', link: '/adapters/browser/hongguo' },
+                { text: 'Chợ Tốt', link: '/adapters/browser/chotot' },
               ],
             },
           ],
