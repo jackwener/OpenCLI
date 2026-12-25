@@ -253,11 +253,24 @@ function convertToMarkdown(
   return md;
 }
 
+/**
+ * Point images at their local copies. The destination is compared with the known
+ * URLs instead of being parsed, since Turndown writes it as is: it can contain
+ * parentheses or spaces, and a title can follow it. Links keep their remote URL.
+ */
 function replaceImageUrls(md: string, urlMap: Record<string, string>): string {
-  return md.replace(/!\[([^\]]*)\]\(([^)]+)\)/g, (match, alt, imgUrl) => {
-    const local = urlMap[imgUrl];
-    return local ? `![${alt}](${local})` : match;
-  });
+  const urls = Object.keys(urlMap).sort((a, b) => b.length - a.length);
+  let result = '';
+  let cursor = 0;
+  for (const image of md.matchAll(/!\[(?:(?!\]\()[^])*\]\(/g)) {
+    const start = image.index + image[0].length;
+    const url = urls.find(candidate => md.startsWith(candidate, start) &&
+      (md[start + candidate.length] === ')' || md.startsWith(' "', start + candidate.length)));
+    if (url === undefined) continue;
+    result += md.slice(cursor, start) + urlMap[url];
+    cursor = start + url.length;
+  }
+  return result + md.slice(cursor);
 }
 
 // ============================================================
