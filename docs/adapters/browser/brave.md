@@ -12,13 +12,14 @@
 
 - Uses browser mode to search `search.brave.com` and extract ranked results via DOM queries.
 - Supports `--offset` for GET-based pagination. Brave returns approximately 18 results per page.
-- Results include rank, title, URL, and snippet.
+- Results include rank, title, URL, snippet, and the address Brave displays (`display_url`).
 - `--limit` must be between 1 and 18; `--offset` must be a non-negative page offset.
 
 ## Current limitations
 
 - Requires browser mode. Brave Search does not offer a public, no-auth search API.
 - DOM structure uses Svelte-generated class names that may change with updates.
+- Brave replaces result links with its own `/go/` redirects, so `url` is usually a `search.brave.com/go/…` link that opens the result in a browser. Use `display_url` to see the destination; Brave may shorten it.
 - Some results may have empty snippets depending on Brave's layout.
 
 ## Usage Examples
