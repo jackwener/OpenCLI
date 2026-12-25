@@ -27,3 +27,13 @@ export function getOpenCliCacheDir(homeDir?: string): string {
   if (override) return path.resolve(override);
   return path.join(getOpenCliConfigDir(homeDir), 'cache');
 }
+
+/** Daemon log directory: `<configDir>/logs`. */
+export function getOpenCliLogsDir(homeDir?: string): string {
+  return path.join(getOpenCliConfigDir(homeDir), 'logs');
+}
+
+/** Persistent rotating daemon log file: `<configDir>/logs/daemon.log`. */
+export function getDaemonLogPath(homeDir?: string): string {
+  return path.join(getOpenCliLogsDir(homeDir), 'daemon.log');
+}

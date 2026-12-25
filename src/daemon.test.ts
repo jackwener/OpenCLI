@@ -4,12 +4,16 @@ import { OFFICIAL_EXTENSION_ID } from './constants.js';
 import {
   COMMAND_RESULT_UNKNOWN_CODE,
   COMMAND_RESULT_UNKNOWN_HINT,
+  DAEMON_BUSY_CODE,
   buildCommandDispatchFailure,
   buildCommandTimeoutFailure,
+  buildDaemonBusyFailure,
   buildExtensionDisconnectFailure,
   commandResultUnknownMessage,
+  formatDaemonOccupantsSummary,
   getResponseCorsHeaders,
   isAllowedExtensionOrigin,
+  isDaemonStatusBusy,
   parseChromeExtensionOrigin,
   resolveProfileRoute,
 } from './daemon-utils.js';
@@ -178,5 +182,29 @@ describe('daemon command dispatch', () => {
       status: 408,
       countAsCommandResultUnknown: true,
     });
+  });
+
+  it('detects active daemon occupancy and formats actionable daemon_busy failures', () => {
+    expect(isDaemonStatusBusy(null)).toBe(false);
+    expect(isDaemonStatusBusy({ pending: 0, sessionLeases: [], siteSlots: [] })).toBe(false);
+    expect(isDaemonStatusBusy({ pending: 0, siteSlots: [{ runId: null, waiting: 0 }] })).toBe(false);
+    expect(isDaemonStatusBusy({ pending: 1 })).toBe(true);
+    expect(isDaemonStatusBusy({ pending: 0, sessionLeases: [{ key: 'k' }] })).toBe(true);
+    expect(isDaemonStatusBusy({ pending: 0, siteSlots: [{ runId: 'run_1', waiting: 0 }] })).toBe(true);
+
+    const occupants = [
+      { kind: 'pending' as const, id: 'cmd_1', contextId: 'work', action: 'exec', command: 'midjourney/generate', pid: 8188, ageMs: 12_000 },
+      { kind: 'slot' as const, key: 'work\u241fmidjourney', contextId: 'work', slot: 0, runId: 'run_8188_1', pid: 8188, waiting: 1 },
+    ];
+    expect(formatDaemonOccupantsSummary(occupants)).toContain('midjourney/generate');
+    expect(formatDaemonOccupantsSummary(occupants)).toContain('pid=8188');
+    const failure = buildDaemonBusyFailure(occupants);
+    expect(failure).toMatchObject({
+      status: 409,
+      errorCode: DAEMON_BUSY_CODE,
+      occupants,
+    });
+    expect(failure.errorHint).toContain('--wait');
+    expect(failure.errorHint).toContain('--force');
   });
 });

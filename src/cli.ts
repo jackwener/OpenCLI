@@ -12,7 +12,7 @@ import { registerAllCommands } from './commanderAdapter.js';
 import { registerAdapterCommands } from './commands/adapter.js';
 import { registerAuthCommands } from './commands/auth.js';
 import { registerBrowserCommands } from './commands/browser.js';
-import { daemonRestart, daemonStatus, daemonStop } from './commands/daemon.js';
+import { daemonLogs, daemonRestart, daemonStatus, daemonStop } from './commands/daemon.js';
 import { registerListCommand } from './commands/list.js';
 import { registerProfileCommands } from './commands/profile.js';
 import { printCompletionScript } from './completion.js';
@@ -172,12 +172,22 @@ export function createProgram(BUILTIN_CLIS: string, USER_CLIS: string): Command 
     .action(async () => { await daemonStatus(); });
   daemonCmd
     .command('stop')
-    .description('Stop the daemon')
-    .action(async () => { await daemonStop(); });
+    .description('Stop the daemon (refuses if active commands are running unless --wait or --force)')
+    .option('--wait [seconds]', 'Wait for active commands to finish before stopping (default 60s)')
+    .option('--force', 'Stop immediately even if active commands are running')
+    .action(async (opts) => { await daemonStop(opts); });
   daemonCmd
     .command('restart')
-    .description('Restart the daemon')
-    .action(async () => { await daemonRestart(); });
+    .description('Restart the daemon (refuses if active commands are running unless --wait or --force)')
+    .option('--wait [seconds]', 'Wait for active commands to finish before restarting (default 60s)')
+    .option('--force', 'Restart immediately even if active commands are running')
+    .action(async (opts) => { await daemonRestart(opts); });
+  daemonCmd
+    .command('logs')
+    .description('Read persisted daemon lifecycle and disconnect logs')
+    .option('-n, --lines <count>', 'Maximum number of recent log entries to return', '100')
+    .option('--level <level>', 'Filter by log level (info, warn, error)')
+    .action(async (opts) => { await daemonLogs(opts); });
 
   // ── Dynamic adapter commands ──────────────────────────────────────────────
 
