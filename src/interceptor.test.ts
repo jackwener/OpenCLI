@@ -87,6 +87,23 @@ describe('generated interceptors', () => {
     ]);
   });
 
+  it('captures fetch calls that pass a URL and XHRs that ask for parsed JSON', async () => {
+    const run = realm();
+    run(`(${generateInterceptorJs('"/api/"')})()`);
+    await run(`fetch({ toString: () => 'https://x.test/api/url' })`);
+    run(`
+      Object.defineProperty(XMLHttpRequest.prototype, 'responseText', { set() {}, get() { throw new Error('InvalidStateError'); } });
+      for (const response of [{ parsed: true }, null]) {
+        const xhr = new XMLHttpRequest(); xhr.open('GET', '/api/json');
+        Object.assign(xhr, { responseType: 'json', response }); xhr.send();
+      }
+    `);
+    expect(run(`(${generateReadInterceptedJs()})()`)).toEqual([expect.anything(), { parsed: true }]);
+    expect(run('window.__opencli_intercepted_errors')).toEqual([
+      { url: '/api/json', error: 'Error: Response is not valid JSON' },
+    ]);
+  });
+
   it.each(['fetch', 'xhr'])('tap captures only the first match and restores patches (%s)', async (transport) => {
     const run = realm();
     const tap = generateTapInterceptorJs('"/api/"');
