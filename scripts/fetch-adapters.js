@@ -7,7 +7,10 @@
  * - When an official site has upstream changes: DELETE the local override
  *   (do NOT copy new version — runtime falls back to package baseline)
  * - When an official site has no changes: leave local override intact
- * - User-created custom sites (not in package): always preserved
+ * - Files OpenCLI never shipped (custom sites, or your own commands inside an
+ *   official site): always preserved
+ * - Helper folders (`_shared`): kept, because unchanged overrides import them;
+ *   only files the package no longer ships are removed
  * - Skips entirely if already synced at the same version
  *
  * ~/.opencli/clis/ is a sparse override layer, not a full copy.
@@ -19,7 +22,7 @@
  * This is an ESM script (package.json type: module). No TypeScript, no src/ imports.
  */
 
-import { existsSync, lstatSync, mkdirSync, rmSync, readFileSync, writeFileSync, readdirSync, statSync, unlinkSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, rmSync, rmdirSync, readFileSync, writeFileSync, readdirSync, statSync, unlinkSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { join, resolve, dirname, relative } from 'node:path';
 import { homedir } from 'node:os';
@@ -50,13 +53,15 @@ function fileHash(filePath) {
 }
 
 /**
- * Read existing manifest. Returns { version, files, hashes } or null.
+ * Read existing manifest. Returns { version, files, hashes }, or null when there is none.
+ * An unreadable manifest reports invalid hashes, so it is never mistaken for a missing one.
  */
 function readManifest() {
+  if (!existsSync(MANIFEST_PATH)) return null;
   try {
     return JSON.parse(readFileSync(MANIFEST_PATH, 'utf-8'));
   } catch {
-    return null;
+    return { hashes: 'unreadable' };
   }
 }
 
@@ -104,7 +109,7 @@ function pruneEmptyDirs(filePath, stopAt) {
     try {
       const entries = readdirSync(dir);
       if (entries.length > 0) break;
-      rmSync(dir);
+      rmdirSync(dir);
       dir = dirname(dir);
     } catch {
       break;
@@ -132,12 +137,10 @@ export function fetchAdapters() {
   const oldOfficialFiles = new Set(oldManifest?.files ?? []);
   const rawHashes = oldManifest?.hashes;
   // Guard against corrupted manifest: if hashes is a non-object type (string, number,
-  // array), skip sync to avoid false-positive "changed" detection that deletes overrides.
+  // array), nothing can be compared, so keep every override and only rewrite the manifest.
   // null/undefined are treated as empty (old manifests may lack the field).
-  if (rawHashes != null && (typeof rawHashes !== 'object' || Array.isArray(rawHashes))) {
-    log('Warning: adapter-manifest.json has corrupted hashes — skipping sync. Will fix on next run.');
-    return;
-  }
+  const corrupted = rawHashes != null && (typeof rawHashes !== 'object' || Array.isArray(rawHashes));
+  if (corrupted) log('Warning: adapter-manifest.json is corrupted — keeping local overrides and rebuilding it.');
   const oldHashes = rawHashes ?? {};
   mkdirSync(USER_CLIS_DIR, { recursive: true });
 
@@ -171,21 +174,31 @@ export function fetchAdapters() {
     }
   }
 
+  if (corrupted) changedSites.clear();
+
   // 2. Sparse cleanup: for changed/removed official sites, delete local overrides.
   //    Do NOT copy new versions — runtime falls back to package baseline.
-  //    Only eject-ed sites live in ~/.opencli/clis/.
+  //    Only files the previous version shipped are deleted; the rest belongs to the user.
+  //    Without a manifest, the current file list is the best record of what was shipped.
+  const shippedFiles = oldManifest ? oldOfficialFiles : newOfficialFiles;
   let cleared = 0;
   for (const site of changedSites) {
     const siteDir = join(USER_CLIS_DIR, site);
-    const stat = lstatSync(siteDir, { throwIfNoEntry: false });
-    if (stat) {
-      if (stat.isSymbolicLink()) {
-        unlinkSync(siteDir);
-      } else {
-        rmSync(siteDir, { recursive: true, force: true });
-      }
+    const isHelperDir = site.startsWith('_');
+    if (lstatSync(siteDir, { throwIfNoEntry: false })?.isSymbolicLink()) {
+      if (isHelperDir) continue;
+      unlinkSync(siteDir);
       cleared++;
+      continue;
     }
+    const stale = walkFiles(siteDir, site, { followSymlinks: false }).filter(relPath => (
+      shippedFiles.has(relPath) && !(isHelperDir && newOfficialFiles.has(relPath))
+    ));
+    for (const relPath of stale) {
+      unlinkSync(join(USER_CLIS_DIR, relPath));
+      pruneEmptyDirs(join(USER_CLIS_DIR, relPath), USER_CLIS_DIR);
+    }
+    if (stale.length > 0) cleared++;
   }
 
   // 3. Clean up stale .ts adapter files left by older versions (pre-1.7.1)
