@@ -499,7 +499,11 @@ function locateTargetAxSubtree(
 
   let spec: LocatorSpec;
   if (parsed.kind === 'locator') {
-    spec = parsed.locator.chain ? parsed.locator.chain[parsed.locator.chain.length - 1] : parsed.locator;
+    const last = parsed.locator.chain ? parsed.locator.chain[parsed.locator.chain.length - 1] : parsed.locator;
+    // The AX tree has no CSS. Map a tag to its role; any other CSS alone would match every node.
+    const mapped = last.css && !last.role ? TAG_TO_AX_ROLE[last.css.toLowerCase()] : undefined;
+    spec = mapped ? { ...last, role: mapped.role, ...(mapped.level ? { level: mapped.level } : {}) } : last;
+    if (!mapped && last.css && Object.keys(last).every(key => key === 'css' || key === 'nth')) return null;
   } else {
     const clean = parsed.selector.trim().toLowerCase();
     const mapped = TAG_TO_AX_ROLE[clean];
