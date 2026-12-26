@@ -79,6 +79,11 @@ describe('browser eval utils', () => {
       // Trailing line comment on arrow expression must not swallow closing `)`
       expect(dom.window.eval(wrapForEval('() => 42 // trailing comment'))).toBe(42);
 
+      // Same-line expression after a top-level closing brace should return its completion value
+      expect(dom.window.eval(wrapForEval('function f() { return 42 } f()'))).toBe(42);
+      expect(dom.window.eval(wrapForEval('if (true) { var x = 1 } 42'))).toBe(42);
+      expect(dom.window.eval(wrapForEval('try { var y = 1 } catch {} "ok"'))).toBe('ok');
+
       // LESSONS.md 1c161bf2: window.eval must never be wrapped or replaced
       expect(dom.window.eval).toBe(origEval);
     } finally {
