@@ -107,9 +107,8 @@ export function unconfirmedInput(action: string): CliError {
 }
 
 export class NativeInputVisibilityError extends CommandExecutionError {
-  constructor() {
-    super('Native input requires a visible browser page; input was not dispatched.',
-      'Select the target tab and restore/uncover its browser window, then retry.');
+  constructor(hint = 'Select the target tab. If already selected, check whether its window is minimized or covered.') {
+    super('Native input requires a visible browser page; input was not dispatched.', hint);
   }
 }
 
@@ -796,11 +795,15 @@ export abstract class BasePage implements IPage, InternalLocatorHost {
     if (receipt?.status !== 'clicked') throw unconfirmedInput('DOM click');
   }
 
+  protected async nativeInputVisibilityHint(): Promise<string | undefined> {
+    return undefined;
+  }
+
   protected async assertNativeInputVisible(): Promise<void> {
     let visibility: unknown;
     try { visibility = await this.evaluate(NATIVE_INPUT_VISIBILITY_JS); }
     catch (err) { recoverProbe(err); throw new NativeInputVisibilityError(); }
-    if (visibility !== 'visible') throw new NativeInputVisibilityError();
+    if (visibility !== 'visible') throw new NativeInputVisibilityError(await this.nativeInputVisibilityHint());
   }
 
   /** Uses native CDP click support when the concrete page exposes it. */

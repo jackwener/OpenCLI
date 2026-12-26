@@ -3187,6 +3187,33 @@ describe('background tab isolation', () => {
     expect(mouse.length).toBeGreaterThanOrEqual(3);
   });
 
+  it('distinguishes an inactive owned tab from a hidden active tab in a shared background window', async () => {
+    const { chrome, tabs } = createChromeMock();
+    tabs[0].active = false;
+    tabs.push({ id: 4, windowId: 1, url: 'https://other.example', active: true, status: 'complete' });
+    const focus = vi.fn();
+    Object.assign(chrome.windows, { update: focus });
+    vi.stubGlobal('chrome', chrome);
+    const { __test__: bridge } = await import('./background');
+    bridge.setSession(browserKey('a'), { windowId: 1, owned: true, preferredTabId: 1 });
+    bridge.setSession(browserKey('b'), { windowId: 1, owned: true, preferredTabId: 4 });
+    chrome.debugger.sendCommand.mockResolvedValue({ result: { value: 'hidden' } });
+    const press = (session: string) => bridge.handleCommand({
+      id: session, action: 'interact', op: 'press', key: 'Enter', session, surface: 'browser', windowMode: 'background',
+    });
+    const inactive = await press('a');
+    const active = await press('b');
+    expect(inactive).toMatchObject({ ok: false, errorCode: 'native_input_hidden' });
+    expect(inactive.errorHint).toContain('opencli browser tab select <page>');
+    expect(inactive.errorHint).not.toMatch(/restore|uncover|foreground/i);
+    expect(active).toMatchObject({ ok: false, errorCode: 'native_input_hidden' });
+    expect(active.errorHint).toMatch(/already (active|selected)/i);
+    expect(active.errorHint).not.toContain('tab select');
+    expect(chrome.tabs.update).not.toHaveBeenCalled();
+    expect(focus).not.toHaveBeenCalled();
+    expect(chrome.debugger.sendCommand.mock.calls.some(([, method]) => method.startsWith('Input.'))).toBe(false);
+  });
+
   it('interact fails closed on hidden browser pages without dispatching CDP mouse events', async () => {
     const { chrome } = createChromeMock();
     vi.stubGlobal('chrome', chrome);
@@ -3210,8 +3237,35 @@ describe('background tab isolation', () => {
     }, browserKey('default'));
     expect(result.ok).toBe(false);
     expect(result.errorCode).toBe('native_input_hidden');
+    expect(result.errorHint).toMatch(/already selected/i);
     const mouse = chrome.debugger.sendCommand.mock.calls.filter((call: unknown[]) => call[1] === 'Input.dispatchMouseEvent');
     expect(mouse).toHaveLength(0);
+  });
+
+  it('stops native locator actions before polling a hidden bound page without suggesting tab select', async () => {
+    const { chrome, tabs } = createChromeMock();
+    vi.stubGlobal('chrome', chrome);
+    const { __test__: bridge } = await import('./background');
+    await bridge.handleBind({ id: 'bind', action: 'bind', session: 'a' }, browserKey('a'));
+    tabs[1].active = false;
+    const { JSDOM } = await import('jsdom');
+    const dom = new JSDOM('', { runScripts: 'outside-only' });
+    try {
+      Object.defineProperty(dom.window.document, 'visibilityState', { value: 'hidden' });
+      vi.spyOn(await import('./cdp'), 'evaluateAsync').mockImplementation(async (_id, expr) => dom.window.eval(expr));
+      for (const op of ['click', 'dblclick', 'hover', 'check', 'uncheck', 'type', 'press'] as const) {
+        const result = await bridge.handleCommand({
+          id: op, action: 'interact', op, session: 'a', surface: 'browser',
+          locator: { css: '#missing' }, key: 'Enter', value: 'test', timeoutMs: 200,
+        });
+        expect(result, op).toMatchObject({ ok: false, errorCode: 'native_input_hidden' });
+        expect(result.errorHint).toContain('bound tab');
+        expect(result.errorHint).not.toContain('tab select');
+      }
+      expect(chrome.debugger.sendCommand.mock.calls.some(([, method]) => method.startsWith('Input.'))).toBe(false);
+    } finally {
+      dom.window.close();
+    }
   });
 
   it('interact uses DOM click on hidden adapter tabs and reports click_method js', async () => {
