@@ -237,4 +237,27 @@ describe('runBrowserCode', () => {
     expect(out.result).toBe('Minimal Title');
     expect(out.logs).toEqual([{ level: 'info', text: 'steps: 1' }]);
   });
+
+  it('preserves shared non-circular references while still marking true cycles as [Circular]', async () => {
+    const page = new RunCodeTestPage('<html><head><title>Refs</title></head><body></body></html>');
+
+    const dag = await runBrowserCode(
+      page,
+      `const tag = { name: 'news' };
+       console.log({ a: tag, b: tag });
+       return [{ tag }, { tag }];`,
+    );
+    expect(dag.result).toEqual([{ tag: { name: 'news' } }, { tag: { name: 'news' } }]);
+    expect(dag.logs).toEqual([{ level: 'log', text: '{"a":{"name":"news"},"b":{"name":"news"}}' }]);
+
+    const cyc = await runBrowserCode(
+      page,
+      `const node = { id: 1 };
+       node.self = node;
+       console.log(node);
+       return node;`,
+    );
+    expect(cyc.result).toEqual({ id: 1, self: '[Circular]' });
+    expect(cyc.logs).toEqual([{ level: 'log', text: '{"id":1,"self":"[Circular]"}' }]);
+  });
 });
