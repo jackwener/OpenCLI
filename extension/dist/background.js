@@ -4146,7 +4146,15 @@ async function handleNavigate(cmd, leaseKey) {
   if (!hasActiveNetworkCapture(tabId)) {
     await detach(tabId);
   }
-  await chromeMutation("tabs.update", () => chrome.tabs.update(tabId, { url: targetUrl }), cmd);
+  let loadStarted = false;
+  const watchLoad = (id, info) => {
+    if (id === tabId && info.status === "loading") loadStarted = true;
+  };
+  chrome.tabs.onUpdated.addListener(watchLoad);
+  await chromeMutation("tabs.update", () => chrome.tabs.update(tabId, { url: targetUrl }), cmd).catch((err) => {
+    chrome.tabs.onUpdated.removeListener(watchLoad);
+    throw err;
+  });
   let timedOut = false;
   await new Promise((resolve) => {
     let settled = false;
@@ -4156,12 +4164,13 @@ async function handleNavigate(cmd, leaseKey) {
       if (settled) return;
       settled = true;
       chrome.tabs.onUpdated.removeListener(listener);
+      chrome.tabs.onUpdated.removeListener(watchLoad);
       if (checkTimer) clearTimeout(checkTimer);
       if (timeoutTimer) clearTimeout(timeoutTimer);
       resolve();
     };
     const isNavigationDone = (url) => {
-      return isTargetUrl(url, targetUrl) || normalizeUrlForComparison(url) !== beforeNormalized;
+      return loadStarted || isTargetUrl(url, targetUrl) || normalizeUrlForComparison(url) !== beforeNormalized;
     };
     const listener = (id, info, tab2) => {
       if (id !== tabId) return;
