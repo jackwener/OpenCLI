@@ -607,9 +607,19 @@ function clearFrameTarget(targetId) {
   }
   frameTargetKeys.delete(targetId);
 }
+function collectFrameIds(node, ids = /* @__PURE__ */ new Set()) {
+  if (!node) return ids;
+  if (node.frameId) ids.add(node.frameId);
+  for (const child of [...node.children ?? [], ...node.shadowRoots ?? [], node.contentDocument]) {
+    collectFrameIds(child, ids);
+  }
+  return ids;
+}
 async function getIframeTargets(tabId) {
   const targets = await chrome.debugger.getTargets();
-  return targets.filter((candidate) => candidate.tabId === tabId && (candidate.type === "iframe" || candidate.type === "other")).map((candidate) => ({
+  const { root } = await sendDebuggerCommand({ tabId }, "DOM.getDocument", { depth: -1, pierce: true });
+  const frameIds = collectFrameIds(root);
+  return targets.filter((candidate) => (candidate.tabId === tabId || frameIds.has(candidate.id)) && (candidate.type === "iframe" || candidate.type === "other")).map((candidate) => ({
     targetId: String(candidate.id || ""),
     url: String(candidate.url || ""),
     name: String(candidate.title || "")
