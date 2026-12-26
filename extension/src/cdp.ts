@@ -662,6 +662,15 @@ function clearFrameTarget(targetId: string): void {
   frameTargetKeys.delete(targetId);
 }
 
+function collectFrameIds(node: any, ids = new Set<string>()): Set<string> {
+  if (!node) return ids;
+  if (node.frameId) ids.add(node.frameId);
+  for (const child of [...(node.children ?? []), ...(node.shadowRoots ?? []), node.contentDocument]) {
+    collectFrameIds(child, ids);
+  }
+  return ids;
+}
+
 /**
  * List frame targets for one tab via the chrome.debugger API.
  *
@@ -669,11 +678,19 @@ function clearFrameTarget(targetId: string): void {
  * auto-attach-only), but `chrome.debugger.getTargets()` does list OOPIF frame
  * targets — surfaced as `type: "other"`, because `type: "iframe"` is not a
  * chrome.debugger TargetInfo value at all. See issue #2223.
+ *
+ * Chromium reports `tabId` only for page targets, so a frame is matched to the
+ * tab by its id being a frame id in the tab's document. Frames nested inside a
+ * cross-origin frame are in that frame's document and are not listed. Callers
+ * attach the tab first.
  */
 export async function getIframeTargets(tabId: number): Promise<Array<{ targetId: string; url: string; name: string }>> {
   const targets = await chrome.debugger.getTargets();
+  const { root } = await sendDebuggerCommand<{ root?: unknown }>({ tabId }, 'DOM.getDocument', { depth: -1, pierce: true });
+  const frameIds = collectFrameIds(root);
   return targets
-    .filter((candidate) => candidate.tabId === tabId && (candidate.type === 'iframe' || candidate.type === 'other'))
+    .filter((candidate) => (candidate.tabId === tabId || frameIds.has(candidate.id))
+      && (candidate.type === 'iframe' || candidate.type === 'other'))
     .map((candidate) => ({
       targetId: String(candidate.id || ''),
       url: String(candidate.url || ''),
