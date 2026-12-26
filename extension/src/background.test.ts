@@ -1331,6 +1331,44 @@ describe('background tab isolation', () => {
     expect(listeners.size).toBe(initialListeners);
   });
 
+  it.each(['before', 'after'] as const)('finishes a navigate that redirects back to the open page, loading reported %s tabs.update resolves', async (when) => {
+    vi.useFakeTimers();
+    const { chrome, tabs } = createChromeMock();
+    const open = 'https://publisher.example/article';
+    tabs[0].url = open;
+    tabs[0].status = 'complete';
+    const listeners = new Set<(id: number, info: chrome.tabs.TabChangeInfo, tab: chrome.tabs.Tab) => void>();
+    chrome.tabs.onUpdated.addListener = vi.fn(fn => { listeners.add(fn); });
+    chrome.tabs.onUpdated.removeListener = vi.fn(fn => { listeners.delete(fn); });
+    const emit = (status: 'loading' | 'complete') => {
+      tabs[0].status = status;
+      for (const listener of listeners) listener(1, { status }, tabs[0] as chrome.tabs.Tab);
+    };
+    chrome.tabs.update = vi.fn(async () => {
+      if (when === 'before') emit('loading');
+      // A 'complete' with no load behind it must not end the wait.
+      else setTimeout(() => { emit('complete'); setTimeout(() => emit('loading'), 500); }, 10);
+      setTimeout(() => emit('complete'), 1200);
+      return { ...tabs[0] };
+    });
+    vi.stubGlobal('chrome', chrome);
+    const mod = await import('./background');
+    const initialListeners = listeners.size;
+    const key = adapterKey('twitter');
+    mod.__test__.setSession(key, { windowId: 1, owned: true, preferredTabId: 1 });
+
+    let settled = false;
+    const result = mod.__test__.handleNavigate(
+      { id: 'back', action: 'navigate', url: 'https://doi.example/10.1/x', session: key }, key,
+    ).finally(() => { settled = true; });
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(settled).toBe(false);
+    await vi.advanceTimersByTimeAsync(20_000);
+
+    expect(await result).toMatchObject({ ok: true, data: { url: open, timedOut: false } });
+    expect(listeners.size).toBe(initialListeners);
+  });
+
   it('treats normalized same-url navigate as already complete', async () => {
     const { chrome, tabs, update } = createChromeMock();
     tabs[0].url = 'https://www.bilibili.com/';
