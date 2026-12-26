@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { JSDOM } from 'jsdom';
 import {
   cdpKeyPressEvents,
@@ -30,6 +30,31 @@ function makeVisualDom(html: string) {
 }
 
 describe('locatorWaitExpression', () => {
+  it.each(['before', 'during'])('rejects hidden native input %s frame stability without waiting for a paused frame', async (when) => {
+    const dom = makeVisualDom('<button id="b">Go</button>');
+    try {
+      const { window } = dom;
+      const hide = () => {
+        Object.defineProperty(window.document, 'visibilityState', { value: 'hidden' });
+        window.document.dispatchEvent(new window.Event('visibilitychange'));
+      };
+      if (when === 'before') hide();
+      // A hidden renderer never calls back. Make a switch during the first frame deterministic.
+      const frame = vi.spyOn(window, 'requestAnimationFrame').mockImplementation(() => {
+        if (when === 'during') queueMicrotask(hide);
+        return 1;
+      });
+      const result = await window.eval(locatorWaitExpression({ css: '#b' }, 8000, {
+        forClick: true, requireVisibleDocument: true,
+      }));
+      expect(result).toMatchObject({ error: { code: 'native_input_hidden' } });
+      expect(frame).toHaveBeenCalledTimes(when === 'before' ? 0 : 1);
+      expect(await window.eval(locatorWaitExpression({ css: '#b' }, 300, false))).toMatchObject({ matches_n: 1 });
+    } finally {
+      dom.window.close();
+    }
+  }, 1500);
+
   it('resolves a unique CSS match with a center rect', async () => {
     const js = locatorWaitExpression({ css: 'button.primary' }, 400);
     const dom = new JSDOM('<button class="primary">Go</button>', { runScripts: 'outside-only', pretendToBeVisual: true });

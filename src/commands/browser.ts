@@ -8,6 +8,7 @@ import { withBrowserCommand } from '../browser/command-scope.js';
 import { DEFAULT_BROWSER_CONNECT_TIMEOUT } from '../browser/config.js';
 import { bindTab, BrowserCommandError, sendCommand, setDaemonCommandTimeoutSeconds, type DaemonLocatorSpec, type PageMeta } from '../browser/daemon-client.js';
 import { fetchDaemonStatus, type DaemonSessionActivity } from '../browser/daemon-transport.js';
+import { HIDDEN_PAGE_HINT } from '../browser/errors.js';
 import { applySnapshotBudget } from '../browser/dom-snapshot.js';
 import { COMPOUND_INFO_JS } from '../browser/compound.js';
 import { buildExtractHtmlJs, runExtractFromHtml } from '../browser/extract.js';
@@ -1054,7 +1055,7 @@ export function registerBrowserCommands(program: Command): Command {
         return new CliError(
           'COMMAND_EXEC',
           err.message || 'Native input requires a visible browser page; input was not dispatched.',
-          err.hint ?? 'Select the target tab and restore/uncover its browser window, then retry.',
+          err.hint ?? HIDDEN_PAGE_HINT,
         );
       }
       if (forSelect && err.code === 'not_selectable' && /not a <select>/i.test(err.message)) {

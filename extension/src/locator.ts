@@ -17,6 +17,8 @@ export type LocatorWaitOptions = {
   state?: WaitState;
   /** Require 2-rAF bounding-box stability before returning a pointer target. */
   checkStability?: boolean;
+  /** Native browser input cannot be delivered to a hidden document. */
+  requireVisibleDocument?: boolean;
   /** Perform pointer hit-test (`deepElementFromPoint`). Defaults to `forClick`. */
   hitTest?: boolean;
 };
@@ -83,14 +85,26 @@ export function locatorWaitExpression(
       const FOR_CLICK = ${forClick};
       const HIT_TEST = ${hitTest};
       const CHECK_STABILITY = ${checkStability};
+      const REQUIRE_VISIBLE = ${opts.requireVisibleDocument === true};
+      const hiddenInput = { error: { code: 'native_input_hidden' } };
       const deadline = Date.now() + ${timeout};
       const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+      // A tab can become hidden between the two animation frames. Chrome then
+      // suspends rAF, so the polling deadline alone cannot end this wait.
       const nextFrame = () => new Promise((resolve) => {
-        if (typeof requestAnimationFrame === 'function') {
-          requestAnimationFrame(() => resolve());
-        } else {
-          setTimeout(resolve, 16);
-        }
+        if (typeof requestAnimationFrame !== 'function') return setTimeout(resolve, 16);
+        if (!REQUIRE_VISIBLE) return requestAnimationFrame(() => resolve());
+        const done = () => {
+          document.removeEventListener('visibilitychange', onHide);
+          resolve();
+        };
+        const onHide = () => {
+          if (document.visibilityState === 'visible') return;
+          cancelAnimationFrame(frame);
+          done();
+        };
+        const frame = requestAnimationFrame(done);
+        document.addEventListener('visibilitychange', onHide);
       });
 
       function collapseWs(value) {
@@ -793,6 +807,7 @@ export function locatorWaitExpression(
       let lastOutOfRange = false;
 
       while (Date.now() < deadline) {
+        if (REQUIRE_VISIBLE && document.visibilityState !== 'visible') return hiddenInput;
         let current = [document];
         let matchLevel = 'exact';
         let stepError = null;
@@ -932,7 +947,9 @@ export function locatorWaitExpression(
 
           if (CHECK_STABILITY && Date.now() + 40 < deadline) {
             await nextFrame();
+            if (REQUIRE_VISIBLE && document.visibilityState !== 'visible') return hiddenInput;
             await nextFrame();
+            if (REQUIRE_VISIBLE && document.visibilityState !== 'visible') return hiddenInput;
             if (!el.isConnected || !isVisibleBox(el) || (FOR_CLICK && isDisabledOrInert(el))) {
               continue;
             }

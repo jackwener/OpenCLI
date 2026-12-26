@@ -29,7 +29,7 @@ import { isRecord, saveBase64ToFile } from '../utils.js';
 import { generateStealthJs } from './stealth.js';
 import { waitForDomStableJs } from './dom-helpers.js';
 import { CDPBasePage, unconfirmedInput } from './base-page.js';
-import { classifyBrowserError, recoverProbe } from './errors.js';
+import { classifyBrowserError, HIDDEN_PAGE_HINT, recoverProbe, SELECT_TAB } from './errors.js';
 import { ArgumentError, CommandExecutionError } from '../errors.js';
 import { log } from '../logger.js';
 import {
@@ -282,6 +282,19 @@ export class Page extends CDPBasePage {
   async tabs(): Promise<unknown[]> {
     const result = await sendCommand('tabs', { op: 'list', ...this._sessionOpts() });
     return Array.isArray(result) ? result : [];
+  }
+
+  protected override async nativeInputVisibilityHint(): Promise<string | undefined> {
+    if (this.surface !== 'browser') return undefined;
+    // Only probe after a refusal. Never guess the target from the window's active tab.
+    const tabs = await this.tabs().catch(recoverProbe);
+    const tab = this._page
+      ? tabs?.find(t => isRecord(t) && t.page === this._page)
+      : tabs?.length === 1 ? tabs[0] : undefined;
+    if (!isRecord(tab) || typeof tab.active !== 'boolean') return HIDDEN_PAGE_HINT;
+    return tab.active
+      ? 'The tab is already selected. Check whether its window is minimized or covered before retrying.'
+      : `Run ${SELECT_TAB} in the same session. For a bound tab, select it in the browser instead.`;
   }
 
   async newTab(url?: string, options?: { fresh?: boolean }): Promise<string | undefined> {

@@ -3144,30 +3144,35 @@ async function handleInteract(cmd: Command, leaseKey: string): Promise<Result> {
     throw err;
   };
 
-  const assertStillSameTarget = async (): Promise<void> => {
+  const assertStillSameTarget = async (): Promise<chrome.tabs.Tab> => {
     const tab = await chrome.tabs.get(tabId);
     if (!lease || automationSessions.get(leaseKey) !== lease || tab.pendingUrl) {
       throw new CommandFailure('target_navigated', 'The locator page changed while waiting.');
     }
     assertBoundTabIdentity(leaseKey, lease, tab);
+    return tab;
   };
 
-  const nativeHiddenResult = (): Result => ({
+  const nativeHiddenResult = (tab: chrome.tabs.Tab): Result => ({
     id: cmd.id,
     ok: false,
     errorCode: 'native_input_hidden',
     error: 'Native input requires a visible browser page; input was not dispatched.',
-    errorHint: 'Select the target tab and restore/uncover its browser window, then retry.',
+    errorHint: tab.active
+      ? 'The tab is already selected. Check whether its window is minimized or covered before retrying.'
+      : lease?.owned
+        ? 'Run `opencli browser tab select <page>` in the same session, then retry.'
+        : 'Select the bound tab in the browser, then retry.',
   });
 
   // Page-level `press` when no locator is provided
   if (op === 'press' && !hasLocator) {
     await executor.ensureAttached(tabId, aggressive);
-    await assertStillSameTarget();
+    const tab = await assertStillSameTarget();
     commandBudgetMs(cmd);
     if (aggressive) {
       const vis = await evalQuickInTarget('typeof document.visibilityState === "string" ? document.visibilityState : "unknown"');
-      if (vis.value !== 'visible') return nativeHiddenResult();
+      if (vis.value !== 'visible') return nativeHiddenResult(tab);
     }
     const parsed = parseKeyChord(pressKeyName!);
     const { keyDown, keyUp } = cdpKeyPressEvents(parsed.key, keyModifierFlags(parsed.modifiers));
@@ -3188,14 +3193,13 @@ async function handleInteract(cmd: Command, leaseKey: string): Promise<Result> {
   const timeoutMs = cdpBudgetMs !== undefined ? Math.min(requestedTimeoutMs, cdpBudgetMs) : requestedTimeoutMs;
   const isPointerClick = op === 'click' || op === 'dblclick' || op === 'check' || op === 'uncheck';
   const needsEnabled = isPointerClick || op === 'fill' || op === 'type' || op === 'select-option';
-  const waitExpr = op === 'click' || op === 'dblclick' || op === 'hover' || op === 'resolve'
-    ? locatorWaitExpression(locator!, timeoutMs, op === 'click' || op === 'dblclick')
-    : locatorWaitExpression(locator!, timeoutMs, {
-      forClick: op === 'wait' ? false : needsEnabled,
-      state: op === 'wait' ? waitState : 'visible',
-      checkStability: isPointerClick,
-      hitTest: isPointerClick,
-    });
+  const waitExpr = locatorWaitExpression(locator!, timeoutMs, {
+    forClick: needsEnabled,
+    state: op === 'wait' ? waitState : 'visible',
+    checkStability: isPointerClick,
+    hitTest: isPointerClick,
+    requireVisibleDocument: aggressive && (isPointerClick || op === 'hover' || op === 'type' || op === 'press'),
+  });
   const waitBudget = Math.min(cdpBudgetMs ?? Infinity, timeoutMs + 2_000);
   const waited = await evalInTarget(waitExpr, waitBudget) as {
     error?: { code?: string; message?: string; hint?: string };
@@ -3207,6 +3211,7 @@ async function handleInteract(cmd: Command, leaseKey: string): Promise<Result> {
     visibilityState?: string;
   };
   if (waited?.error) {
+    if (waited.error.code === 'native_input_hidden') return nativeHiddenResult(await assertStillSameTarget());
     return {
       id: cmd.id,
       ok: false,
@@ -3243,7 +3248,7 @@ async function handleInteract(cmd: Command, leaseKey: string): Promise<Result> {
 
   // Waiting and hover can both change the page. Never reattach or select a
   // replacement tab between locator resolution and the actual gesture.
-  await assertStillSameTarget();
+  const tab = await assertStillSameTarget();
   commandBudgetMs(cmd);
 
   if (op === 'focus') {
@@ -3381,7 +3386,7 @@ async function handleInteract(cmd: Command, leaseKey: string): Promise<Result> {
   if (op === 'type') {
     const text = fillValue!;
     if (aggressive && waited.visibilityState !== 'visible') {
-      return nativeHiddenResult();
+      return nativeHiddenResult(tab);
     }
     await evalQuickInTarget(locatorFocusExpression());
     const delayMs = typeof cmd.delayMs === 'number' && cmd.delayMs > 0 ? Math.min(cmd.delayMs, 5_000) : 0;
@@ -3423,7 +3428,7 @@ async function handleInteract(cmd: Command, leaseKey: string): Promise<Result> {
 
   if (op === 'press') {
     if (aggressive && waited.visibilityState !== 'visible') {
-      return nativeHiddenResult();
+      return nativeHiddenResult(tab);
     }
     await evalQuickInTarget(locatorFocusExpression());
     const parsed = parseKeyChord(pressKeyName!);
@@ -3561,7 +3566,7 @@ async function handleInteract(cmd: Command, leaseKey: string): Promise<Result> {
     }
 
     const clickMethod = await executePointerClick(1);
-    if (!clickMethod) return nativeHiddenResult();
+    if (!clickMethod) return nativeHiddenResult(tab);
 
     type CheckableState = {
       ok?: boolean;
@@ -3598,7 +3603,7 @@ async function handleInteract(cmd: Command, leaseKey: string): Promise<Result> {
 
   const clicks = op === 'hover' ? 0 : op === 'dblclick' ? 2 : 1;
   const clickMethod = await executePointerClick(clicks);
-  if (!clickMethod) return nativeHiddenResult();
+  if (!clickMethod) return nativeHiddenResult(tab);
 
   return interactResult({
     ...(op === 'hover' ? { hovered: true } : { clicked: true }),
