@@ -4304,6 +4304,23 @@ describe('background tab isolation', () => {
     expect(mod.__test__.getSession(key)).toBeNull();
   });
 
+  it('finish close removes the final owned tab instead of parking a reported closed page', async () => {
+    const { chrome, tabs } = createChromeMock();
+    vi.stubGlobal('chrome', chrome);
+    const mod = await import('./background');
+    const session = 'close-final';
+    await mod.__test__.handleTabs(
+      { id: 'scratch', action: 'tabs', op: 'new-fresh', session, surface: 'browser' },
+      browserKey(session),
+    );
+    tabs.find(t => t.id === 1)!.url = 'https://scratch.example/';
+    const result = await mod.__test__.handleCommand({
+      id: 'finish', action: 'finish', finishMode: 'close', session, surface: 'browser',
+    });
+    expect(result).toMatchObject({ ok: true, data: { closedPages: ['target-1'] } });
+    expect(chrome.tabs.remove).toHaveBeenCalledWith(1);
+  });
+
   it('finish close keeps keepPages via handoff and closes remaining owned tabs while never closing borrowed bound tabs', async () => {
     const { chrome, tabs } = createChromeMock();
     vi.stubGlobal('chrome', chrome);
