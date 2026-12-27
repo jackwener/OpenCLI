@@ -23,6 +23,25 @@ async function verifyInstagramIdentity(page) {
       if (r.status === 401 || r.status === 403) {
         return { kind: 'auth', detail: 'Instagram /users/info HTTP ' + r.status };
       }
+      // The signed-in sidebar can still render while /users/info is throttled.
+      // Never trust feed avatars, ambiguous matches or a logged-out page.
+      if (r.status === 429 && /^[0-9]+$/.test(uid) && !document.querySelector('input[type="password"]')) {
+        const names = new Set();
+        for (const label of document.querySelectorAll('span')) {
+          if (label.textContent.trim() !== 'Profile' || label.closest('main, article, dialog')) continue;
+          let node = label;
+          for (let depth = 0; depth < 3 && node.parentElement; depth++) {
+            node = node.parentElement;
+            if (node === document.body || node.querySelector('main, article')) break;
+            const images = node.querySelectorAll('img');
+            if (!images.length) continue;
+            const match = images.length === 1 && /^([a-zA-Z0-9_.]{1,30})['’]s profile picture$/i.exec(images[0].alt);
+            if (match) names.add(match[1]);
+            break;
+          }
+        }
+        if (names.size === 1) return { ok: true, user_id: uid, username: [...names][0], full_name: '' };
+      }
       if (!r.ok) return { kind: 'http', httpStatus: r.status };
       const d = await r.json();
       const user = d?.user;
