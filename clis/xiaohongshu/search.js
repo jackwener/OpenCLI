@@ -612,7 +612,10 @@ function buildApplySearchFiltersJs(requestedFilters, webHost, query) {
               const labels = visibleMatches(trigger, ':scope > span').filter(el => /^(?:筛选|篩選|filters?)$/i.test(text(el)));
               const targets = labels.length ? labels : visibleMatches(trigger, ':scope > .filter-icon');
               if (targets.length !== 1) return { status: 'layout', detail: 'filter_trigger_target_not_found' };
-              targets[0].click();
+              // The collapsed AI panel may expose only an SVG icon, without HTMLElement.click().
+              const target = targets[0];
+              if (typeof target.click === 'function') target.click();
+              else target.dispatchEvent(new window.MouseEvent('click', { bubbles: true, cancelable: true }));
               clicked = true;
             }
             await sleep(100);

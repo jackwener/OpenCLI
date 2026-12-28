@@ -240,7 +240,8 @@ function createFilterBehaviorPage(options = {}) {
         panelRenders++;
         markVisible(panel);
     };
-    const label = trigger.querySelector('span');
+    if (options.svgTrigger) trigger.innerHTML = '<svg class="filter-icon"></svg>';
+    const label = trigger.querySelector('span, .filter-icon');
     if (!options.hiddenLabel) markVisible(label);
     label.addEventListener('click', () => {
         const panel = document.querySelector('.filter-panel');
@@ -1295,6 +1296,16 @@ describe('xiaohongshu search filter behavior', () => {
                 code: 'COMMAND_EXEC', message: expect.stringContaining('filter_trigger_target_not_found'),
             });
             expect(page.filterClicks).toEqual([]);
+        } finally { vi.useRealTimers(); }
+    });
+
+    it('reopens an SVG-only filter trigger without replaying the selection', async () => {
+        vi.useFakeTimers();
+        try {
+            const page = createFilterBehaviorPage({ layout: 'ai-chat', svgTrigger: true, closeOnSelection: true });
+            await runFilterCommand(page, { sort: 'latest' });
+            expect(page.filterClicks).toEqual(['排序依据/最新']);
+            expect(page.panelRenderCount()).toBe(2);
         } finally { vi.useRealTimers(); }
     });
 
