@@ -578,3 +578,34 @@ describe('twitter search --type people', () => {
         expect(calls).toBe(1);
     });
 });
+
+describe('twitter search non-post prompt entries', () => {
+    const tweet = {
+        entryId: 'tweet-1',
+        content: { itemContent: { itemType: 'TimelineTweet', tweet_results: { result: { rest_id: '1', legacy: { full_text: 'hi' } } } } },
+    };
+    const prompt = (entryId, extra = {}) => ({
+        entryId,
+        content: { itemContent: { itemType: 'TimelinePrompt', ...extra } },
+    });
+    const payload = (...entries) => ({
+        data: { search_by_raw_query: { search_timeline: { timeline: { instructions: [{ type: 'TimelineAddEntries', entries }] } } } },
+    });
+
+    it('returns tweets when the timeline includes a TimelinePrompt card', async () => {
+        const command = getRegistry().get('twitter/search');
+        const page = {
+            getCookies: vi.fn().mockResolvedValue([{ name: 'ct0', value: 'csrf' }]),
+            goto: vi.fn().mockResolvedValue(undefined),
+            evaluate: vi.fn(async (script) => (
+                typeof script === 'string' && script.includes('/i/api/graphql/') ? payload(tweet, prompt('prompt-1')) : null
+            )),
+        };
+        const result = await command.func(page, { query: 'opencli', limit: 2 });
+        expect(result.map((row) => row.id)).toEqual(['1']);
+    });
+
+    it.each([prompt('tweet-2'), prompt('prompt-2', { tweet_results: {} })])('still marks an unreadable post entry partial (%#)', (entry) => {
+        expect(parseSearchTimeline(payload(tweet, entry), new Set()).partial).toBe(true);
+    });
+});
