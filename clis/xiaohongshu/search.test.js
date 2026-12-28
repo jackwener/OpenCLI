@@ -215,6 +215,7 @@ function createFilterBehaviorPage(options = {}) {
                         if (options.inactive === `${groupLabel}/${choice}`) return;
                         state[groupLabel] = choice;
                         if (options.resetSort && groupLabel === '笔记类型') state['排序依据'] = '综合';
+                        if (options.interrupt) setTimeout(() => options.interrupt(dom), 150);
                         if (options.closeOnSelection) panel.remove();
                         else renderPanel();
                         const loading = document.createElement('div');
@@ -1154,6 +1155,34 @@ describe('xiaohongshu search filter behavior', () => {
         } finally {
             vi.useRealTimers();
         }
+    });
+
+    it.each([
+        ['rate limit', dom => dom.window.document.body.append('请求太频繁')],
+        ['captcha', dom => dom.reconfigure({ url: 'https://www.xiaohongshu.com/website-login/captcha' })],
+        ['security redirect', dom => dom.reconfigure({ url: 'https://www.xiaohongshu.com/website-login/error?error_code=300017' })],
+    ])('stops on %s before reopening the panel or clicking the next filter', async (_, interrupt) => {
+        vi.useFakeTimers();
+        try {
+            const page = createFilterBehaviorPage({ closeOnSelection: true, interrupt });
+            await expect(runFilterCommand(page, { sort: 'latest', 'note-type': 'video' }))
+                .rejects.toMatchObject({ code: 'SECURITY_BLOCK' });
+            expect(page.filterClicks).toEqual(['排序依据/最新']);
+            expect(page.panelRenderCount()).toBe(1);
+            expect(page.newTab).not.toHaveBeenCalled();
+        } finally { vi.useRealTimers(); }
+    });
+
+    it('reports a block during unstable rendering instead of timing out', async () => {
+        vi.useFakeTimers();
+        try {
+            const page = createFilterBehaviorPage({
+                unstableGeometry: true,
+                interrupt: dom => dom.window.document.body.append('请求太频繁'),
+            });
+            await expect(runFilterCommand(page, { sort: 'latest' })).rejects.toMatchObject({ code: 'SECURITY_BLOCK' });
+            expect(page.filterClicks).toEqual(['排序依据/最新']);
+        } finally { vi.useRealTimers(); }
     });
 
     it('ignores hidden overlapping clones for default and explicit filters without clicking them', async () => {

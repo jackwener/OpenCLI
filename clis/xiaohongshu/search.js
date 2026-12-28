@@ -12,6 +12,19 @@ import { metricCount } from './note-helpers.js';
 import { PINIA_ACCESS_JS } from './pinia-helpers.js';
 import { unwrapEvaluateResult } from './shared.js';
 import { searchXhsUsers, XHS_USER_SEARCH_COLUMNS } from './user-search.js';
+
+function searchBlocked(location, text) {
+    return location.pathname.startsWith('/website-login/captcha') ||
+        (location.pathname === '/website-login/error' &&
+            ['300015', '300017', '300031'].includes(new URLSearchParams(location.search).get('error_code'))) ||
+        /请求太频繁|访问频次异常|安全限制|Requests too frequent|Scan with logged-in/i.test(text);
+}
+
+function searchBlockError(displayName) {
+    return new CliError('SECURITY_BLOCK', `${displayName} search was blocked by request-frequency or security controls.`,
+        'Stop searching and wait before retrying. Complete any verification in the browser.');
+}
+
 const CONTENT_WAIT_SECONDS = 20;
 const XHS_SEARCH_SITE = {
     site: 'xiaohongshu',
@@ -60,8 +73,7 @@ function buildWaitForContentJs({ includeLoginModal = false } = {}) {
     const detect = () => {
       const bodyText = document.body?.innerText || '';
       if (/${includeLoginModal ? '登录后查看搜索结果|请登录' : '登录后查看搜索结果'}/.test(bodyText) || document.querySelector('#login-btn')) return 'login_wall';
-      if (/请求太频繁|访问频次异常|安全限制|Requests too frequent|Scan with logged-in/i.test(bodyText) ||
-          location.pathname.startsWith('/website-login/captcha')) return 'security_block';
+      if ((${searchBlocked.toString()})(location, bodyText)) return 'security_block';
       if (findNoteCard()) return 'content';
       ${includeLoginModal ? "if (hasVisibleLoginModal()) return 'login_wall';" : ''}
       return null;
@@ -474,8 +486,7 @@ function buildSearchEntryHelpersJs({ includeLoginModal = false, webHost = XHS_SE
         ${includeLoginModal ? `const hasLoginModal = () => matches('[class*="login-modal"], [class*="LoginModal"], [class*="login-container"], [class*="LoginContainer"], dialog[role="dialog"]').length > 0;` : ''}
         const blocked = () => {
           const text = document.body?.innerText || document.body?.textContent || '';
-          if (location.pathname.startsWith('/website-login/captcha') ||
-              /请求太频繁|访问频次异常|安全限制|Requests too frequent|Scan with logged-in/i.test(text))
+          if ((${searchBlocked.toString()})(location, text))
             return { status: 'security_block', detail: location.pathname };
           if (/${includeLoginModal ? '登录后查看搜索结果|请登录' : '登录后查看搜索结果'}/.test(text) || matches('#login-btn').length${includeLoginModal ? ' || hasLoginModal()' : ''})
             return { status: 'auth', detail: 'login_wall' };
@@ -591,8 +602,13 @@ function buildApplySearchFiltersJs(requestedFilters, webHost, query) {
         };
         const visibleMatches = (root, selector) =>
           Array.from(root.querySelectorAll(selector)).filter(visible);
-        const authBlocked = () => /登录后查看搜索结果/.test(document.body?.innerText || '') ||
-          visible(document.querySelector('#login-btn'));
+        const interruption = () => {
+          const body = document.body?.innerText || '';
+          if ((${searchBlocked.toString()})(window.location, body)) return { status: 'security_block' };
+          if (/登录后查看搜索结果/.test(body) || visible(document.querySelector('#login-btn'))) return { status: 'auth' };
+          if (!current()) return { status: 'changed' };
+          return null;
+        };
         const locationBlocked = () => /请开启浏览器地理位置权限/.test(document.body?.innerText || '');
         const panels = () => visibleMatches(document, '.search-layout__top > .filter > .filter-panel, .filter.ai-chat-filter > .filter-panel');
         const triggers = () => visibleMatches(document, '.search-layout__top > .filter, .filter.ai-chat-filter');
@@ -600,8 +616,8 @@ function buildApplySearchFiltersJs(requestedFilters, webHost, query) {
         const openPanel = async () => {
           let clicked = false;
           for (let attempt = 0; attempt < 16; attempt++) {
-            if (authBlocked()) return { status: 'auth', detail: 'login_wall' };
-            if (!current()) return { status: 'changed' };
+            const wall = interruption();
+            if (wall) return wall;
             const currentPanels = panels();
             if (currentPanels.length === 1) return { status: 'ok', panel: currentPanels[0] };
             if (currentPanels.length > 1) return { status: 'layout', detail: 'ambiguous_filter_panel' };
@@ -670,15 +686,16 @@ function buildApplySearchFiltersJs(requestedFilters, webHost, query) {
           }
 
           const clickedAt = Date.now();
-          if (!current()) return { status: 'changed' };
+          const beforeClick = interruption();
+          if (beforeClick) return beforeClick;
           found.option.click();
           // The AI layout can dismiss the panel on selection. Reopen it
           // once to read back state, without ever replaying the chip click.
           let reopened = false;
           let becameActive = false;
           while (Date.now() - clickedAt < 2500) {
-            if (authBlocked()) return { status: 'auth', detail: 'login_wall' };
-            if (!current()) return { status: 'changed' };
+            const wall = interruption();
+            if (wall) return wall;
             if (locationBlocked()) return { status: 'location', detail: 'geolocation_denied' };
             const currentPanels = panels();
             if (currentPanels.length > 1) return { status: 'layout', detail: 'ambiguous_filter_panel' };
@@ -707,6 +724,8 @@ function buildApplySearchFiltersJs(requestedFilters, webHost, query) {
           let stableSamples = 0;
           let previousSnapshot = '';
           while (Date.now() - clickedAt < ${FILTER_SETTLE_SECONDS * 1000}) {
+            const wall = interruption();
+            if (wall) return wall;
             const currentSnapshot = snapshot();
             if (Date.now() - clickedAt >= 1500 && ready() && !busy()) {
               stableSamples = currentSnapshot === previousSnapshot ? stableSamples + 1 : 1;
@@ -746,6 +765,7 @@ function requireFilterApplication(payload, { site, displayName, webHost }) {
     if (result.status === 'ok') {
         return;
     }
+    if (result.status === 'security_block') throw searchBlockError(displayName);
     const detail = typeof result.detail === 'string' ? result.detail : result.status;
     if (result.status === 'auth') {
         throw new AuthRequiredError(webHost, `${displayName} search filters require a logged-in browser session`);
@@ -1048,8 +1068,7 @@ export function buildScrollHarvestJs(webHost, targetCount, options = {}) {
         let securityBlock = false;
         while (true) {
           round++;
-          securityBlock = /请求太频繁|访问频次异常|安全限制|Requests too frequent|Scan with logged-in/i.test(document.body?.innerText || '') ||
-            window.location.pathname.startsWith('/website-login/captcha');
+          securityBlock = (${searchBlocked.toString()})(window.location, document.body?.innerText || '');
           if (securityBlock) {
             stopReason = 'security-block';
             metrics = readScrollMetrics();
@@ -1168,7 +1187,7 @@ export async function waitForSearchContent(page, siteConfig = XHS_SEARCH_SITE) {
         throw new AuthRequiredError(webHost, `${displayName} search results are blocked behind a login wall`);
     }
     if (waitResult === 'security_block') {
-        throw new CliError('SECURITY_BLOCK', `${displayName} search was blocked by request-frequency or security controls.`, 'Wait before retrying or use a different logged-in browser session.');
+        throw searchBlockError(displayName);
     }
     if (waitResult === 'timeout') {
         throw new TimeoutError(`${site} search content`, CONTENT_WAIT_SECONDS);
@@ -1190,7 +1209,7 @@ async function collectSearchHarvest(page, query, limit, requestedFilters, siteCo
         throw new AuthRequiredError(webHost, `${displayName} search results are blocked behind a login wall`);
     }
     if (harvest.diag.securityBlock) {
-        throw new CliError('SECURITY_BLOCK', `${displayName} search was blocked by request-frequency or security controls.`, 'Wait before retrying or use a different logged-in browser session.');
+        throw searchBlockError(displayName);
     }
     return harvest;
 }
@@ -1205,7 +1224,7 @@ function requireSearchEntry(payload, stage, siteConfig = XHS_SEARCH_SITE) {
         throw new AuthRequiredError(webHost, `${displayName} search results are blocked behind a login wall`);
     }
     if (result.status === 'security_block') {
-        throw new CliError('SECURITY_BLOCK', `${displayName} search was blocked by request-frequency or security controls.`, 'Wait before retrying or use a different logged-in browser session.');
+        throw searchBlockError(displayName);
     }
     if (result.status === 'timeout') {
         throw new TimeoutError(`${site} ${stage} navigation`, SEARCH_NAVIGATION_SECONDS);
