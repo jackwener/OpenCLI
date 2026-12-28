@@ -163,6 +163,7 @@ export default defineConfig({
                 { text: 'Stack Overflow', link: '/adapters/browser/stackoverflow' },
                 { text: 'Wikipedia', link: '/adapters/browser/wikipedia' },
                 { text: 'LessWrong', link: '/adapters/browser/lesswrong' },
+                { text: 'Tokopedia', link: '/adapters/browser/tokopedia' },
                 { text: 'Lobsters', link: '/adapters/browser/lobsters' },
                 { text: 'Steam', link: '/adapters/browser/steam' },
                 { text: 'OHPM', link: '/adapters/browser/ohpm' },
