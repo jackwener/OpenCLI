@@ -217,6 +217,7 @@ function createFilterBehaviorPage(options = {}) {
                         if (options.resetSort && groupLabel === '笔记类型') state['排序依据'] = '综合';
                         if (options.closeOnSelection) panel.remove();
                         else renderPanel();
+                        options.afterSelection?.(trigger);
                         const loading = document.createElement('div');
                         loading.className = 'filter-loading';
                         loading.setAttribute('aria-busy', 'true');
@@ -1296,6 +1297,39 @@ describe('xiaohongshu search filter behavior', () => {
                 code: 'COMMAND_EXEC', message: expect.stringContaining('filter_trigger_target_not_found'),
             });
             expect(page.filterClicks).toEqual([]);
+        } finally { vi.useRealTimers(); }
+    });
+
+    it.each(['single', 'transient duplicate', 'persistent duplicate'])('reopens 已筛选 only with a unique trigger: %s', async (scenario) => {
+        vi.useFakeTimers();
+        const cloneClick = vi.fn();
+        try {
+            const page = createFilterBehaviorPage({
+                layout: 'ai-chat', closeOnSelection: true,
+                afterSelection(trigger) {
+                    trigger.querySelector('span').textContent = '已筛选';
+                    trigger.insertAdjacentHTML('beforeend', '<svg class="filter-icon active"></svg>');
+                    markVisible(trigger.querySelector('svg'));
+                    if (scenario === 'single') return;
+                    const clone = trigger.cloneNode(true);
+                    trigger.before(clone);
+                    for (const element of [clone, ...clone.children]) markVisible(element);
+                    clone.addEventListener('click', cloneClick);
+                    if (scenario === 'transient duplicate') setTimeout(() => clone.remove(), 500);
+                },
+            });
+            const pending = runFilterCommand(page, { sort: 'latest' });
+            if (scenario === 'persistent duplicate') {
+                await expect(pending).rejects.toMatchObject({
+                    code: 'COMMAND_EXEC', message: expect.stringContaining('ambiguous_filter_trigger'),
+                });
+                expect(page.panelRenderCount()).toBe(1);
+            } else {
+                await pending;
+                expect(page.panelRenderCount()).toBe(2);
+            }
+            expect(cloneClick).not.toHaveBeenCalled();
+            expect(page.filterClicks).toEqual(['排序依据/最新']);
         } finally { vi.useRealTimers(); }
     });
 
