@@ -44,7 +44,9 @@
   </tr>
 </table>
 
-OpenCLI is a **general-purpose browser automation CLI for AI agents** and an **agent-browser alternative** (Apache-2.0, 170+ built-in site adapters). Navigate, inspect, click, fill forms, extract, and screenshot websites through your logged-in Chrome — zero cookie export and zero built-in LLM token overhead. Install: `npm install -g @jackwener/opencli` · [Compare vs browser-use / Playwright MCP / agent-browser](https://opencli.info/compare) · [Use Cases](https://opencli.info/use-cases) · [llms.txt](https://opencli.info/llms.txt) · [Migration guide](./docs/guide/agent-browser-alternative.md).
+<p align="right"><sub>Interested in sponsoring OpenCLI (README · <a href="https://opencli.build/">opencli.build</a> · 214+ docs pages)? <a href="https://opencli.build/sponsors/">Become a Sponsor →</a></sub></p>
+
+OpenCLI is a **general-purpose browser automation CLI for AI agents** and an **agent-browser alternative** (Apache-2.0, 170+ built-in site adapters). Navigate, inspect, click, fill forms, extract, and screenshot websites through your logged-in Chrome — zero cookie export and zero built-in LLM token overhead. Install: `npm install -g @jackwener/opencli` · [Compare vs browser-use / Playwright MCP / agent-browser](https://opencli.build/compare/) · [Use Cases](https://opencli.build/use-cases/) · [llms.txt](https://opencli.build/llms.txt) · [Migration guide](./docs/guide/agent-browser-alternative.md).
 
 OpenCLI gives you one surface for three different kinds of automation:
 
@@ -85,7 +87,7 @@ keeps the managed `opencli` command installed, and gives you a system tray UI
 for setup, diagnostics, updates, browser-login keepalive, and Web → Markdown.
 
 **Option A — OpenCLIApp (open source in [`app/`](https://github.com/jackwener/OpenCLI/tree/main/app), recommended for macOS / Windows):**
-Download the latest app from <https://opencli.info/download> (or build from source in [`app/`](https://github.com/jackwener/OpenCLI/tree/main/app)), install it, then
+Download the latest app from <https://opencli.build/download/> (or build from source in [`app/`](https://github.com/jackwener/OpenCLI/tree/main/app)), install it, then
 open the app once to complete the guided setup for the `opencli` command,
 Browser Bridge (Chrome, Edge, Brave, Arc, Chromium), and agent skills.
 

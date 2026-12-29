@@ -1,0 +1,237 @@
+/* Dual light/dark logo visibility */
+html.dark .sp-logo-light {
+  display: none;
+}
+
+html:not(.dark) .sp-logo-dark {
+  display: none;
+}
+
+/* ─── Right-rail Doc Aside Sponsors ─── */
+.opencli-aside-sponsors {
+  margin-top: 20px;
+  padding-top: 16px;
+  border-top: 1px solid var(--vp-c-divider);
+}
+
+.opencli-aside-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 10px;
+}
+
+.opencli-aside-label {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--vp-c-text-2);
+}
+
+.opencli-aside-cta {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--vp-c-brand-1);
+  text-decoration: none;
+}
+
+.opencli-aside-cta:hover {
+  text-decoration: underline;
+}
+
+.opencli-aside-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.opencli-aside-card {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 9px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--vp-c-divider);
+  background: var(--vp-c-bg-soft);
+  text-decoration: none;
+  transition: border-color 0.2s ease, background-color 0.2s ease;
+}
+
+.opencli-aside-card:hover {
+  border-color: var(--vp-c-brand-1);
+  background: var(--vp-c-bg-elv);
+}
+
+.opencli-aside-brand {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 24px;
+}
+
+.opencli-aside-brand.is-wide .opencli-sp-logo {
+  height: 22px;
+  max-width: 112px;
+  width: auto;
+  object-fit: contain;
+  border-radius: 4px;
+}
+
+.opencli-aside-brand.is-icon .opencli-sp-logo {
+  height: 22px;
+  width: 22px;
+  object-fit: contain;
+  border-radius: 5px;
+  flex-shrink: 0;
+}
+
+.opencli-sp-wordmark {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--vp-c-text-1);
+  line-height: 1.2;
+}
+
+.opencli-aside-desc {
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--vp-c-text-2);
+}
+
+/* ─── Docs Homepage Sponsors Grid ─── */
+.opencli-home-sponsors {
+  max-width: 1152px;
+  margin: 48px auto 24px;
+  padding: 0 24px;
+}
+
+@media (min-width: 640px) {
+  .opencli-home-sponsors {
+    padding: 0 48px;
+  }
+}
+
+@media (min-width: 960px) {
+  .opencli-home-sponsors {
+    padding: 0 64px;
+  }
+}
+
+.opencli-home-sponsors-inner {
+  padding: 28px;
+  border-radius: 16px;
+  border: 1px solid var(--vp-c-divider);
+  background: var(--vp-c-bg-soft);
+}
+
+.opencli-home-sponsors-head {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+  margin-bottom: 20px;
+}
+
+.opencli-home-sponsors-kicker {
+  display: block;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--vp-c-brand-1);
+  margin-bottom: 4px;
+}
+
+.opencli-home-sponsors-title {
+  margin: 0;
+  font-size: 20px;
+  font-weight: 700;
+  line-height: 1.3;
+  color: var(--vp-c-text-1);
+}
+
+.opencli-home-sponsors-btn {
+  display: inline-flex;
+  align-items: center;
+  padding: 7px 14px;
+  border-radius: 999px;
+  border: 1px solid var(--vp-c-brand-1);
+  color: var(--vp-c-brand-1);
+  font-size: 13px;
+  font-weight: 600;
+  text-decoration: none;
+  transition: background-color 0.2s ease, color 0.2s ease;
+}
+
+.opencli-home-sponsors-btn:hover {
+  background: var(--vp-c-brand-1);
+  color: var(--vp-c-bg);
+}
+
+.opencli-home-sponsors-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 12px;
+}
+
+.opencli-home-sp-card {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 14px 16px;
+  border-radius: 12px;
+  border: 1px solid var(--vp-c-divider);
+  background: var(--vp-c-bg);
+  text-decoration: none;
+  transition: border-color 0.2s ease, transform 0.2s ease;
+}
+
+.opencli-home-sp-card:hover {
+  border-color: var(--vp-c-brand-1);
+  transform: translateY(-2px);
+}
+
+.opencli-home-sp-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.opencli-home-sp-card .opencli-aside-brand.is-wide .opencli-sp-logo {
+  height: 28px;
+  max-width: 128px;
+}
+
+.opencli-home-sp-card .opencli-aside-brand.is-icon .opencli-sp-logo {
+  height: 28px;
+  width: 28px;
+}
+
+.opencli-home-sp-tag {
+  font-size: 10px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--vp-c-text-3);
+  border: 1px solid var(--vp-c-divider);
+  border-radius: 999px;
+  padding: 1px 7px;
+  flex-shrink: 0;
+}
+
+.opencli-home-sp-desc {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--vp-c-text-2);
+}
+
+.opencli-home-sp-cat {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--vp-c-brand-1);
+}

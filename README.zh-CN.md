@@ -44,7 +44,9 @@
   </tr>
 </table>
 
-OpenCLI 是开源的 **通用浏览器自动化 CLI（AI Agent 浏览器控制与站点适配器框架）**（Apache-2.0，内置 170+ 站点适配器），可作为 **agent-browser 的替代工具**。直接复用本机已登录 Chrome 会话进行导航、点击、填表、提取和截图，无需导出 Cookie，命令本身不内置 LLM 推理开销。一行安装：`npm install -g @jackwener/opencli` · [竞品对比（browser-use / Playwright MCP / agent-browser）](https://opencli.info/compare) · [高频场景](https://opencli.info/use-cases) · [llms.txt](https://opencli.info/llms.txt) · [迁移指南](./docs/zh/guide/agent-browser-alternative.md)。
+<p align="right"><sub>希望赞助 OpenCLI（GitHub README · <a href="https://opencli.build/">opencli.build</a> · 214+ 文档页同步展示）？<a href="https://opencli.build/sponsors/">查看赞助方案 →</a></sub></p>
+
+OpenCLI 是开源的 **通用浏览器自动化 CLI（AI Agent 浏览器控制与站点适配器框架）**（Apache-2.0，内置 170+ 站点适配器），可作为 **agent-browser 的替代工具**。直接复用本机已登录 Chrome 会话进行导航、点击、填表、提取和截图，无需导出 Cookie，命令本身不内置 LLM 推理开销。一行安装：`npm install -g @jackwener/opencli` · [竞品对比（browser-use / Playwright MCP / agent-browser）](https://opencli.build/compare/) · [高频场景](https://opencli.build/use-cases/) · [llms.txt](https://opencli.build/llms.txt) · [迁移指南](./docs/zh/guide/agent-browser-alternative.md)。
 
 OpenCLI 可以用同一套 CLI 做三类事情：
 
@@ -86,7 +88,7 @@ OpenCLI runtime，帮你安装 / 修复受管理的 `opencli` 命令，并提供
 UI 来做环境诊断、更新、浏览器登录态保活和网页转 Markdown。
 
 **方式 A — OpenCLIApp（已在 [`app/`](https://github.com/jackwener/OpenCLI/tree/main/app) 开源，macOS / Windows 推荐）：**
-从 <https://opencli.info/download> 下载最新版 App（或在 [`app/`](https://github.com/jackwener/OpenCLI/tree/main/app) 从源码构建），安装后打开一次，通过引导完成 `opencli` 命令、Browser Bridge（支持 Chrome / Edge / Brave / Arc / Chromium）与 Agent Skills 的配置。
+从 <https://opencli.build/download/> 下载最新版 App（或在 [`app/`](https://github.com/jackwener/OpenCLI/tree/main/app) 从源码构建），安装后打开一次，通过引导完成 `opencli` 命令、Browser Bridge（支持 Chrome / Edge / Brave / Arc / Chromium）与 Agent Skills 的配置。
 
 **方式 B — npm 全局安装（纯 CLI / CI / 服务器）：**
 通过 npm 安装时，OpenCLI 要求 **Node.js >= 20.18.1**。

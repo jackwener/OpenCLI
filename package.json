@@ -80,6 +80,7 @@
   ],
   "author": "jackwener",
   "license": "Apache-2.0",
+  "homepage": "https://opencli.build/",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/jackwener/opencli.git"

@@ -3,9 +3,9 @@
   "description": "Agent skills for OpenCLI: drive your logged-in Chrome, discover and run site adapters, author new adapters, and auto-fix broken ones.",
   "author": {
     "name": "jackwener",
-    "url": "https://opencli.info/"
+    "url": "https://opencli.build/"
   },
-  "homepage": "https://opencli.info/",
+  "homepage": "https://opencli.build/",
   "repository": "https://github.com/jackwener/OpenCLI",
   "license": "Apache-2.0",
   "keywords": [
@@ -36,7 +36,7 @@
       "Adapter authoring",
       "Adapter auto-repair"
     ],
-    "websiteURL": "https://opencli.info/",
+    "websiteURL": "https://opencli.build/",
     "defaultPrompt": [
       "What opencli commands are available for Twitter?",
       "Use opencli browser to check my notifications and summarize them",

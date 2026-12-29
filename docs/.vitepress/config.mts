@@ -16,7 +16,18 @@ export default defineConfig({
     ['meta', { name: 'twitter:card', content: 'summary_large_image' }],
   ],
 
-  sitemap: { hostname: 'https://opencli.info/docs/' },
+  sitemap: { hostname: 'https://opencli.build/docs/' },
+
+  transformHead({ pageData }) {
+    const rel = pageData.relativePath
+      .replace(/(^|\/)index\.md$/, '$1')
+      .replace(/\.md$/, '.html')
+    const canonicalUrl = `https://opencli.build/docs/${rel}`
+    return [
+      ['link', { rel: 'canonical', href: canonicalUrl }],
+      ['meta', { property: 'og:url', content: canonicalUrl }],
+    ]
+  },
 
   locales: {
     root: {
@@ -28,6 +39,7 @@ export default defineConfig({
           { text: 'Adapters', link: '/adapters/' },
           { text: 'Developer', link: '/developer/contributing' },
           { text: 'Advanced', link: '/advanced/cdp' },
+          { text: 'Sponsors', link: 'https://opencli.build/sponsors/', target: '_self' },
         ],
         sidebar: {
           '/guide/': [
@@ -222,6 +234,7 @@ export default defineConfig({
           { text: '适配器', link: '/zh/adapters/' },
           { text: '开发者', link: '/zh/developer/contributing' },
           { text: '进阶', link: '/zh/advanced/cdp' },
+          { text: '赞助商', link: 'https://opencli.build/sponsors/', target: '_self' },
         ],
         sidebar: {
           '/zh/guide/': [

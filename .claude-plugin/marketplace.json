@@ -2,7 +2,7 @@
   "name": "opencli",
   "owner": {
     "name": "jackwener",
-    "url": "https://opencli.info/"
+    "url": "https://opencli.build/"
   },
   "description": "OpenCLI agent skills",
   "plugins": [
@@ -13,9 +13,9 @@
       "source": "./skills",
       "author": {
         "name": "jackwener",
-        "url": "https://opencli.info/"
+        "url": "https://opencli.build/"
       },
-      "homepage": "https://opencli.info/",
+      "homepage": "https://opencli.build/",
       "repository": "https://github.com/jackwener/OpenCLI",
       "license": "Apache-2.0",
       "keywords": [

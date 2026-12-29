@@ -9,7 +9,7 @@ This document tracks macOS distribution readiness. It is not required for local 
 - The React/Tailwind/shadcn/Base UI frontend is compiled into Tauri webview assets. React, Base UI, Lucide, Tauri JS APIs, Vite, and Tailwind are build-time dependencies and must not be copied into packaged runtime `node_modules`.
 - The current resource strategy generates a production runtime tree in `.runtime-resources/node_modules` with an isolated `npm ci --omit=dev`. This avoids dev-ok/bundled-missing-module drift without shipping frontend/build dev dependencies; `scripts/prepare-runtime-resources.mjs` fails if frontend packages leak into that runtime tree. The script is Node-based so the same preparation step can run on Windows build hosts.
 - The resource preparation step downloads the pinned official Node.js archive directly from `nodejs.org`, verifies its SHA-256 against `SHASUMS256.txt`, extracts only the target platform/arch binary (`node` / `node.exe`), and verifies its Mach-O/PE/ELF header.
-- Community/local builds use `src-tauri/tauri.conf.json` with empty updater endpoints (`endpoints: []`) so self-built binaries never auto-overwrite from upstream releases. Official signed releases merge `src-tauri/tauri.release.conf.json` (which provides the `opencli.info` updater endpoint, public key, and CSP allowlist).
+- Community/local builds use `src-tauri/tauri.conf.json` with empty updater endpoints (`endpoints: []`) so self-built binaries never auto-overwrite from upstream releases. Official signed releases merge `src-tauri/tauri.release.conf.json` (which provides the `opencli.build` updater endpoint, public key, and CSP allowlist).
 - The Settings -> Features page exposes an explicit OpenCLI Skills install action. It copies bundled `skills/opencli-*` directories into `~/.claude/skills` and `~/.agents/skills`, writes `.opencli-managed.json`, and refuses to overwrite non-managed user skill directories. This is not part of `.pkg` installation because those folders belong to the signed-in user's agent runtimes, not the root installer context.
 - The Settings -> Features page exposes an opt-in "Launch at Login" toggle. It writes a per-user LaunchAgent at `~/Library/LaunchAgents/com.opencli.browserbridge.login.plist`; the `.pkg` installer must never enable login startup by default because installer scripts run as root and do not represent a user's login preference.
 - The Settings -> System page exposes "Uninstall BrowserBridge". The UI is only the user entry point: after confirmation it asks macOS for administrator privileges, runs the bundled `Contents/Resources/uninstall.sh`, and quits when the script succeeds. OpenCLI Skills removal is explicit opt-in via checkbox and maps to `uninstall.sh --remove-skills`; default uninstall leaves user agent skill folders alone.
@@ -122,7 +122,7 @@ Auto-update key setup:
    {
      "plugins": {
        "updater": {
-         "endpoints": ["https://opencli.info/download/latest.json"],
+         "endpoints": ["https://opencli.build/download/latest.json", "https://opencli.info/download/latest.json"],
          "pubkey": "<Tauri updater public key>"
        }
      }
@@ -145,7 +145,7 @@ Auto-update key setup:
      --output latest.json
    ```
 
-   Upload `latest.json` to the configured endpoint (`https://opencli.info/download/latest.json`). The version in this manifest must be higher than the installed app version.
+   Upload `latest.json` to the configured endpoint (`https://opencli.build/download/latest.json`). The version in this manifest must be higher than the installed app version.
 
 6. Keep the existing `.pkg` release asset for users who install manually. Installing a newer `.pkg` over an older one replaces `/Applications/OpenCLIApp.app` (and removes any legacy `/Applications/BrowserBridge.app`) because the bundle identifier stays `com.opencli.browserbridge`; the package hooks also update the managed `/usr/local/bin/opencli` shim and privileged helper payload.
 

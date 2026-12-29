@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 160" width="480" height="160" role="img" aria-label="Thordata">
+  <rect width="480" height="160" rx="16" fill="#111c2c"/>
+  <g transform="translate(42 32)">
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 184 32" width="552" height="96" role="img" aria-label="Thordata">
+      <!-- Thordata logo — teal mark + white wordmark, transparent background (for dark pages) -->
+      <g fill="none" stroke="#2eb88a" stroke-width="4.6" stroke-linecap="butt" stroke-linejoin="miter">
+        <!-- top-left bracket -->
+        <path d="M16.5 4.5 H8.5 V14.5"/>
+        <!-- diagonal connector -->
+        <path d="M4.5 27.5 L27.5 4.5"/>
+        <!-- bottom-right bracket -->
+        <path d="M15.5 27.5 H23.5 V17.5"/>
+      </g>
+      <text x="42" y="24.5" font-family="'Segoe UI', 'Inter', Arial, Helvetica, sans-serif" font-size="18.5" font-weight="700" letter-spacing="-0.35" fill="#ffffff">Thordata</text>
+    </svg>
+  </g>
+</svg>
