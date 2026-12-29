@@ -19244,7 +19244,7 @@
     "type": "js",
     "modulePath": "jd/item.js",
     "sourceFile": "jd/item.js",
-    "navigateBefore": "https://item.jd.com"
+    "navigateBefore": false
   },
   {
     "site": "jd",

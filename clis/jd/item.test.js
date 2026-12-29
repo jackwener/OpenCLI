@@ -14,6 +14,10 @@ function restoreGlobals() {
 describe('jd item adapter', () => {
     const command = getRegistry().get('jd/item');
 
+    it('opens the product page directly, without a pre-navigation to the item.jd.com root', () => {
+        expect(command.navigateBefore).toBe(false);
+    });
+
     it.each([
         ['https://passport.jd.com/new/login.aspx?ReturnUrl=https://item.jd.com/100328272886.html', '请登录', 'AUTH_REQUIRED'],
         ['https://safe.jd.com/captcha', '安全验证', 'SECURITY_BLOCK'],
