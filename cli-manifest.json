@@ -44787,7 +44787,7 @@
         "name": "images",
         "type": "str",
         "required": false,
-        "help": "图片路径，逗号分隔，最多9张 (jpg/png/gif/webp)"
+        "help": "图片路径，逗号分隔，最多18张 (jpg/png/gif/webp)"
       },
       {
         "name": "card-text",
