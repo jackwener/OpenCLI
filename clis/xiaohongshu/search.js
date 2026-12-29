@@ -72,8 +72,8 @@ function buildWaitForContentJs({ includeLoginModal = false } = {}) {
     );
     const detect = () => {
       const bodyText = document.body?.innerText || '';
-      if (/${includeLoginModal ? '登录后查看搜索结果|请登录' : '登录后查看搜索结果'}/.test(bodyText) || document.querySelector('#login-btn')) return 'login_wall';
       if ((${searchBlocked.toString()})(location, bodyText)) return 'security_block';
+      if (/${includeLoginModal ? '登录后查看搜索结果|请登录' : '登录后查看搜索结果'}/.test(bodyText) || document.querySelector('#login-btn')) return 'login_wall';
       if (findNoteCard()) return 'content';
       ${includeLoginModal ? "if (hasVisibleLoginModal()) return 'login_wall';" : ''}
       return null;
