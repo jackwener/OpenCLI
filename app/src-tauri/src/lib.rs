@@ -87,7 +87,7 @@ const AUTH_REFRESH_LOOP_INTERVAL: Duration = Duration::from_secs(60);
 const EXTENSION_WEB_STORE_URL: &str =
     "https://chromewebstore.google.com/detail/opencli/ildkmabpimmkaediidaifkhjpohdnifk";
 const OPENCLI_RELEASES_URL: &str = "https://github.com/jackwener/opencli/releases";
-const BROWSERBRIDGE_DOWNLOAD_URL: &str = "https://opencli.info/download";
+const BROWSERBRIDGE_DOWNLOAD_URL: &str = "https://opencli.build/download/";
 const CHROME_EXTENSIONS_URL: &str = "chrome://extensions";
 const OPENCLI_COMMAND_OUTPUT_EVENT: &str = "opencli-command://output";
 const OPENCLI_COMMAND_DONE_EVENT: &str = "opencli-command://done";

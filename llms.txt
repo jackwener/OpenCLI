@@ -18,9 +18,9 @@ OpenCLI supports general-purpose browser workflows without pre-built site adapte
 
 Use the same named session across calls. Element references, CLI arguments, outputs, and session lifecycle differ from agent-browser, so migrate and verify existing scripts rather than treating the CLIs as syntax-compatible. Adapters are optional shortcuts for recurring site tasks, not a prerequisite for browsing.
 
-- [OpenCLI vs agent-browser and migration](https://opencli.info/docs/guide/agent-browser-alternative.html)
-- [中文迁移指南](https://opencli.info/docs/zh/guide/agent-browser-alternative.html)
-- [Browser Bridge setup](https://opencli.info/docs/guide/browser-bridge.html)
+- [OpenCLI vs agent-browser and migration](https://opencli.build/docs/guide/agent-browser-alternative.html)
+- [中文迁移指南](https://opencli.build/docs/zh/guide/agent-browser-alternative.html)
+- [Browser Bridge setup](https://opencli.build/docs/guide/browser-bridge.html)
 
 ## Install
 
@@ -69,11 +69,12 @@ Full list: https://github.com/jackwener/opencli/blob/main/docs/adapters/index.md
 
 ## Key links
 
-- Website: https://opencli.info
+- Website: https://opencli.build/
 - GitHub: https://github.com/jackwener/opencli
 - npm: https://www.npmjs.com/package/@jackwener/opencli
 - Chrome Extension: https://chromewebstore.google.com/detail/opencli/ildkmabpimmkaediidaifkhjpohdnifk
-- Docs: https://opencli.info
+- Docs: https://opencli.build/docs/
+- Sponsors: https://opencli.build/sponsors/
 
 ## Author
 
@@ -81,6 +82,6 @@ jackwener — https://github.com/jackwener
 
 ## Related resources
 
-- Website llms.txt: https://opencli.info/llms.txt
+- Website llms.txt: https://opencli.build/llms.txt
 - Full adapter docs: https://github.com/jackwener/opencli/blob/main/docs/adapters/index.md
 - Extending guide: https://github.com/jackwener/opencli/blob/main/docs/guide/extending-opencli.md
