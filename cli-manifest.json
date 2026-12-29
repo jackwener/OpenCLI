@@ -38646,7 +38646,7 @@
     "type": "js",
     "modulePath": "twitter/block.js",
     "sourceFile": "twitter/block.js",
-    "navigateBefore": true
+    "navigateBefore": false
   },
   {
     "site": "twitter",
@@ -38672,7 +38672,7 @@
     "type": "js",
     "modulePath": "twitter/bookmark.js",
     "sourceFile": "twitter/bookmark.js",
-    "navigateBefore": true
+    "navigateBefore": false
   },
   {
     "site": "twitter",
@@ -38882,7 +38882,7 @@
     "type": "js",
     "modulePath": "twitter/delete.js",
     "sourceFile": "twitter/delete.js",
-    "navigateBefore": true
+    "navigateBefore": false
   },
   {
     "site": "twitter",
@@ -38998,7 +38998,7 @@
     "type": "js",
     "modulePath": "twitter/follow.js",
     "sourceFile": "twitter/follow.js",
-    "navigateBefore": true
+    "navigateBefore": false
   },
   {
     "site": "twitter",
@@ -39032,7 +39032,7 @@
     "type": "js",
     "modulePath": "twitter/follow-batch.js",
     "sourceFile": "twitter/follow-batch.js",
-    "navigateBefore": true
+    "navigateBefore": false
   },
   {
     "site": "twitter",
@@ -39136,7 +39136,7 @@
     "type": "js",
     "modulePath": "twitter/hide-reply.js",
     "sourceFile": "twitter/hide-reply.js",
-    "navigateBefore": true
+    "navigateBefore": false
   },
   {
     "site": "twitter",
@@ -39162,7 +39162,7 @@
     "type": "js",
     "modulePath": "twitter/like.js",
     "sourceFile": "twitter/like.js",
-    "navigateBefore": true
+    "navigateBefore": false
   },
   {
     "site": "twitter",
@@ -40021,7 +40021,7 @@
     "type": "js",
     "modulePath": "twitter/retweet.js",
     "sourceFile": "twitter/retweet.js",
-    "navigateBefore": true
+    "navigateBefore": false
   },
   {
     "site": "twitter",
@@ -40426,7 +40426,7 @@
     "type": "js",
     "modulePath": "twitter/unblock.js",
     "sourceFile": "twitter/unblock.js",
-    "navigateBefore": true
+    "navigateBefore": false
   },
   {
     "site": "twitter",
@@ -40452,7 +40452,7 @@
     "type": "js",
     "modulePath": "twitter/unbookmark.js",
     "sourceFile": "twitter/unbookmark.js",
-    "navigateBefore": true
+    "navigateBefore": false
   },
   {
     "site": "twitter",
@@ -40478,7 +40478,7 @@
     "type": "js",
     "modulePath": "twitter/unfollow.js",
     "sourceFile": "twitter/unfollow.js",
-    "navigateBefore": true
+    "navigateBefore": false
   },
   {
     "site": "twitter",
@@ -40504,7 +40504,7 @@
     "type": "js",
     "modulePath": "twitter/unlike.js",
     "sourceFile": "twitter/unlike.js",
-    "navigateBefore": true
+    "navigateBefore": false
   },
   {
     "site": "twitter",
@@ -40530,7 +40530,7 @@
     "type": "js",
     "modulePath": "twitter/unretweet.js",
     "sourceFile": "twitter/unretweet.js",
-    "navigateBefore": true
+    "navigateBefore": false
   },
   {
     "site": "twitter",

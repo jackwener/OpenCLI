@@ -32,25 +32,121 @@ export function parseBatchUsernames(input) {
     return usernames;
 }
 
+function buildFollowDomHelpers(username) {
+    return `
+        const targetUser = ${JSON.stringify(username)};
+        const targetLower = targetUser.toLowerCase();
+
+        const flushHydration = () => {
+            try {
+                if (document.visibilityState === 'hidden' && !window.__opencliRafShimmed) {
+                    window.__opencliRafShimmed = true;
+                    window.requestAnimationFrame = (cb) => setTimeout(() => cb(performance.now()), 16);
+                }
+                if (typeof window.$RV === 'function' && Array.isArray(window.$RB) && window.$RB.length) window.$RV(window.$RB);
+                if (typeof document._reactRetry === 'function') document._reactRetry();
+            } catch {}
+        };
+
+        const usable = (el) => Boolean(el) && el.isConnected
+            && !el.closest('[hidden],[inert],[aria-hidden="true"],:disabled,[aria-disabled="true"]')
+            && (el.checkVisibility?.({ visibilityProperty: true }) ?? true);
+
+        const inProfileHeader = (el) => !el.closest('article, aside, nav, [role="tablist"]');
+
+        const isHydrated = (el) => {
+            const bodyHasReact = Object.getOwnPropertyNames(document.body).some(k => k.startsWith('__react'));
+            if (!bodyHasReact) return true;
+            return Object.getOwnPropertyNames(el).some(k => k.startsWith('__react'));
+        };
+
+        const isFollowedState = (btn) => {
+            const tid = (btn.dataset?.testid || '').toLowerCase();
+            if (tid.endsWith('-unfollow') || tid.endsWith('-cancel')) return true;
+            const label = (btn.getAttribute('aria-label') || '').trim().toLowerCase();
+            const text = (btn.textContent || '').trim().toLowerCase();
+            const pressed = btn.getAttribute('aria-pressed');
+            if (pressed === 'true' && (
+                label.includes('@' + targetLower) ||
+                label.includes('follow') ||
+                text === 'following' ||
+                text === 'pending' ||
+                text === 'requested'
+            )) {
+                return true;
+            }
+            if (
+                label.startsWith('following @' + targetLower) ||
+                label.startsWith('unfollow @' + targetLower) ||
+                label.startsWith('pending @' + targetLower) ||
+                label.startsWith('requested @' + targetLower) ||
+                label.startsWith('cancel follow request') ||
+                label === 'following' ||
+                label === 'unfollow' ||
+                label === 'pending' ||
+                label === 'requested'
+            ) {
+                return true;
+            }
+            if ((btn.closest('[data-testid="placementTracking"]') || btn.closest('main')) &&
+                (text === 'following' || text === 'pending' || text === 'requested')) {
+                return true;
+            }
+            return false;
+        };
+
+        const findUnfollowBtn = () => {
+            const scoped = document.querySelector('[data-testid="placementTracking"] [data-testid$="-unfollow"], [data-testid="placementTracking"] [data-testid$="-cancel"]');
+            if (usable(scoped)) return scoped;
+            const byTestId = Array.from(document.querySelectorAll('[data-testid$="-unfollow"], [data-testid$="-cancel"]'))
+                .find(el => usable(el) && inProfileHeader(el));
+            if (byTestId) return byTestId;
+            for (const btn of document.querySelectorAll('button, [role="button"]')) {
+                if (!usable(btn) || !inProfileHeader(btn)) continue;
+                if (isFollowedState(btn)) return btn;
+            }
+            return null;
+        };
+
+        const findFollowBtn = () => {
+            const scoped = document.querySelector('[data-testid="placementTracking"] [data-testid$="-follow"]');
+            if (usable(scoped) && isHydrated(scoped)) return scoped;
+            for (const btn of document.querySelectorAll('button[aria-label], [role="button"][aria-label]')) {
+                if (!usable(btn) || !inProfileHeader(btn) || !isHydrated(btn)) continue;
+                if (btn.getAttribute('aria-pressed') === 'true') continue;
+                const label = (btn.getAttribute('aria-label') || '').trim().toLowerCase();
+                if (label === 'follow @' + targetLower) return btn;
+            }
+            const byTestId = Array.from(document.querySelectorAll('[data-testid$="-follow"]'))
+                .find(el => usable(el) && inProfileHeader(el) && isHydrated(el));
+            if (byTestId) return byTestId;
+            const byText = Array.from(document.querySelectorAll('main button, main [role="button"]'))
+                .filter(btn => usable(btn) && inProfileHeader(btn) && isHydrated(btn)
+                    && btn.getAttribute('aria-pressed') !== 'true'
+                    && (btn.textContent || '').trim().toLowerCase() === 'follow');
+            if (byText.length === 1) return byText[0];
+            return null;
+        };
+    `;
+}
+
 async function readFollowState(page, username) {
     return unwrapBrowserResult(await page.evaluate(`(async () => {
+        ${buildFollowDomHelpers(username)}
         try {
-            let attempts = 0;
-            while (attempts < 20) {
-                const unfollowBtn = document.querySelector('[data-testid$="-unfollow"]');
-                if (unfollowBtn) {
-                    return { ok: true, status: 'noop', message: 'Already following @${username}.' };
+            for (let attempts = 0; attempts < 30; attempts++) {
+                flushHydration();
+                if (window.location.pathname.includes('/i/flow/login')) {
+                    return { ok: false, message: 'X redirected to login. Please sign in to x.com in Chrome first.' };
                 }
-
-                const followBtn = document.querySelector('[data-testid$="-follow"]');
-                if (followBtn) {
+                if (findUnfollowBtn()) {
+                    return { ok: true, status: 'noop', message: 'Already following @' + targetUser + '.' };
+                }
+                if (findFollowBtn()) {
                     return { ok: false, followButtonVisible: true };
                 }
-
                 await new Promise(r => setTimeout(r, 500));
-                attempts++;
             }
-
             return { ok: false, followButtonVisible: false };
         } catch (e) {
             return { ok: false, message: e.toString() };
@@ -60,18 +156,23 @@ async function readFollowState(page, username) {
 
 async function clickFollowAndVerify(page, username) {
     return unwrapBrowserResult(await page.evaluate(`(async () => {
+        ${buildFollowDomHelpers(username)}
         try {
-            const followBtn = document.querySelector('[data-testid$="-follow"]');
+            flushHydration();
+            const followBtn = findFollowBtn();
             if (!followBtn) {
+                if (findUnfollowBtn()) {
+                    return { ok: true, status: 'noop', message: 'Already following @' + targetUser + '.' };
+                }
                 return { ok: false, retryAfterRefresh: true, message: 'Could not find Follow button after loading profile.' };
             }
 
             followBtn.click();
-            for (let attempts = 0; attempts < 20; attempts++) {
+            for (let attempts = 0; attempts < 16; attempts++) {
                 await new Promise(r => setTimeout(r, 500));
-                const verify = document.querySelector('[data-testid$="-unfollow"]');
-                if (verify) {
-                    return { ok: true, status: 'success', message: 'Successfully followed @${username}.' };
+                flushHydration();
+                if (findUnfollowBtn() || (followBtn.isConnected && isFollowedState(followBtn))) {
+                    return { ok: true, status: 'success', message: 'Successfully followed @' + targetUser + '.' };
                 }
             }
 
@@ -84,7 +185,6 @@ async function clickFollowAndVerify(page, username) {
 
 export async function followOne(page, username) {
     await page.goto(`https://x.com/${username}`);
-    await page.wait({ selector: '[data-testid="primaryColumn"]' });
 
     let result = await readFollowState(page, username);
     if (!result.ok && result.followButtonVisible) {
@@ -92,7 +192,6 @@ export async function followOne(page, username) {
     }
     if (!result.ok && result.retryAfterRefresh) {
         await page.goto(`https://x.com/${username}`);
-        await page.wait({ selector: '[data-testid="primaryColumn"]' });
         const refreshed = await readFollowState(page, username);
         if (refreshed.ok) {
             result = { ...refreshed, status: 'success', message: `Successfully followed @${username}.` };
@@ -132,6 +231,7 @@ cli({
     domain: 'x.com',
     strategy: Strategy.UI,
     browser: true,
+    navigateBefore: false,
     args: [
         { name: 'usernames', type: 'string', positional: true, required: true, help: 'Comma-separated Twitter/X screen names, with or without @' },
         { name: 'delay-ms', type: 'int', default: DEFAULT_DELAY_MS, help: 'Delay between follow attempts in milliseconds' },
@@ -158,5 +258,5 @@ cli({
             rows.push(await followOne(page, username));
         }
         return rows;
-    }
+    },
 });

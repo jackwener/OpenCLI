@@ -134,21 +134,79 @@ export function buildTwitterArticleScopeSource(tweetId) {
         const __twMatchesArticle = (article) => {
             if (article.parentElement?.closest('article')) return false;
             const times = __twOwned(article, 'time');
-            if (times.length !== 1) return false;
-            const permalink = times[0].closest('a[href]');
-            const analytics = __twOwned(article, 'a[href*="/analytics"]')
-                .filter(a => /\\/analytics\\/?$/.test(a.pathname))
-                .map(a => __twGetStatusIdFromHref(a.origin + a.pathname.replace(/\\/analytics\\/?$/, '')))
+            const timeLinkIds = times
+                .map(t => t.closest('a[href]'))
+                .filter(Boolean)
+                .map(a => __twGetStatusIdFromHref(a.href))
                 .filter(Boolean);
-            if (analytics.some(id => id !== tweetId)) return false;
-            if (permalink) return __twGetStatusIdFromHref(permalink.href) === tweetId;
-            // The focused status can render a plain time. Require independent
-            // per-card evidence, never infer its identity from position or ownership.
-            return __twGetStatusIdFromHref(window.location.href) === tweetId && analytics.includes(tweetId);
+            const sublinks = __twOwned(article, 'a[href*="/status/"]')
+                .filter(a => /\\/(?:analytics|retweets|quotes|likes)\\/?$/.test(a.pathname))
+                .map(a => __twGetStatusIdFromHref(a.origin + a.pathname.replace(/\\/(?:analytics|retweets|quotes|likes)\\/?$/, '')))
+                .filter(Boolean);
+            if (sublinks.some(id => id !== tweetId)) return false;
+            if (timeLinkIds.some(id => id !== tweetId)) return false;
+            if (timeLinkIds.includes(tweetId)) return true;
+            // If an owned <time> is wrapped in a link that did NOT resolve to a valid status URL
+            // (e.g. /photo/1 or an off-domain link), do not treat this card as a match.
+            if (times.some(t => Boolean(t.closest('a[href]')))) return false;
+            // The focused status can render a plain <time> or omit <time> entirely on modern X.
+            // Require focal detail route + independent per-card evidence (and tweet card structure when <time> is absent).
+            if (__twGetStatusIdFromHref(window.location.href) !== tweetId) return false;
+            const hasModernActionBar = Boolean(article.querySelector(
+                'button[aria-label*="Repost"], [role="button"][aria-label*="Repost"], ' +
+                'button[aria-label*="Like"], [role="button"][aria-label*="Like"], ' +
+                'button[aria-label*="Bookmark"], [role="button"][aria-label*="Bookmark"], ' +
+                'button[aria-label*="Reply"], [role="button"][aria-label*="Reply"]'
+            ));
+            const hasTweetCardStructure = times.length > 0
+                || article.matches('[data-testid="tweet"]')
+                || hasModernActionBar
+                || Boolean(article.querySelector('[data-testid="User-Name"], [role="group"]'));
+            if (!hasTweetCardStructure) return false;
+            if (sublinks.includes(tweetId)) return true;
+            const ownedStatusIds = __twOwned(article, 'a[href*="/status/"]')
+                .map(a => __twGetStatusIdFromHref(a.href))
+                .filter(Boolean);
+            if (ownedStatusIds.includes(tweetId) && !ownedStatusIds.some(id => id !== tweetId)) return true;
+            if (times.length === 0 && hasModernActionBar) {
+                if (article.querySelector('[aria-label^="Sort replies"]')) return true;
+                const mediaOrSubIds = __twOwned(article, 'a[href*="/status/"]')
+                    .map(a => {
+                        const base = a.pathname.replace(/\\/(?:analytics|retweets|quotes|likes|history|photo\\/\\d+|video\\/\\d+)\\/?$/, '');
+                        return __twGetStatusIdFromHref(a.origin + base);
+                    })
+                    .filter(Boolean);
+                if (mediaOrSubIds.includes(tweetId) && !mediaOrSubIds.some(id => id !== tweetId)) return true;
+            }
+            return false;
         };
+        const __twFlushBackgroundHydration = () => {
+            try {
+                if (typeof document !== 'undefined' && document.visibilityState === 'hidden' && !window.__opencliRafShimmed) {
+                    window.__opencliRafShimmed = true;
+                    window.requestAnimationFrame = (cb) => setTimeout(() => cb(performance.now()), 16);
+                }
+                if (typeof window !== 'undefined' && typeof window.$RV === 'function' && Array.isArray(window.$RB) && window.$RB.length) {
+                    window.$RV(window.$RB);
+                }
+                if (typeof document !== 'undefined' && typeof document._reactRetry === 'function') {
+                    document._reactRetry();
+                }
+            } catch {}
+        };
+        __twFlushBackgroundHydration();
         const findTargetArticle = () => {
+            __twFlushBackgroundHydration();
             const matches = Array.from(document.querySelectorAll('article')).filter(__twMatchesArticle);
-            return matches.length === 1 ? matches[0] : undefined;
+            if (matches.length === 1) return matches[0];
+            if (matches.length > 1) {
+                const visible = matches.filter(__twUsable);
+                if (visible.length === 1) return visible[0];
+                const pool = visible.length > 1 ? visible : matches;
+                const focal = pool.filter(a => Boolean(a.querySelector('[aria-label^="Sort replies"]')));
+                if (focal.length === 1) return focal[0];
+            }
+            return undefined;
         };
     `;
 }

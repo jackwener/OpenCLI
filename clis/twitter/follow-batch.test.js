@@ -3,6 +3,7 @@ import { getRegistry } from '@jackwener/opencli/registry';
 import { ArgumentError, AuthRequiredError } from '@jackwener/opencli/errors';
 import { followOne, parseBatchUsernames, parseDelayMs } from './follow-batch.js';
 import './follow-batch.js';
+import { createInteractiveTwitterDomPage } from './test-dom-utils.js';
 
 describe('twitter follow-batch command', () => {
 
@@ -119,6 +120,25 @@ describe('twitter follow-batch command', () => {
             username: 'LangChainAI',
             status: 'success',
             message: 'Successfully followed @LangChainAI.',
+        });
+    });
+
+    it('follows a modern X aria-label profile without data-testid or primaryColumn', async () => {
+        const { dom, page } = createInteractiveTwitterDomPage(
+            '<main><button aria-label="Follow @alice" aria-pressed="false">Follow</button></main>',
+            'https://x.com/alice',
+        );
+        const btn = dom.window.document.querySelector('button');
+        btn.onclick = () => {
+            btn.setAttribute('aria-label', 'Unfollow @alice');
+            btn.setAttribute('aria-pressed', 'true');
+            btn.textContent = 'Following';
+        };
+        const row = await followOne(page, 'alice');
+        expect(row).toEqual({
+            username: 'alice',
+            status: 'success',
+            message: 'Successfully followed @alice.',
         });
     });
 });

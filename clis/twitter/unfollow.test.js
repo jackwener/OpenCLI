@@ -3,6 +3,7 @@ import { CommandExecutionError } from '@jackwener/opencli/errors';
 import { getRegistry } from '@jackwener/opencli/registry';
 import './unfollow.js';
 import { createPageMock } from '../test-utils.js';
+import { createInteractiveTwitterDomPage } from './test-dom-utils.js';
 
 describe('twitter unfollow command', () => {
     it('navigates to the profile URL and reports success when the unfollow script confirms', async () => {
@@ -15,15 +16,35 @@ describe('twitter unfollow command', () => {
             username: 'alice',
         });
         expect(page.goto).toHaveBeenCalledWith('https://x.com/alice');
-        expect(page.wait).toHaveBeenNthCalledWith(1, { selector: '[data-testid="primaryColumn"]' });
-        expect(page.wait).toHaveBeenNthCalledWith(2, 2);
+        expect(page.wait).toHaveBeenCalledTimes(1);
+        expect(page.wait).toHaveBeenCalledWith(2);
         const script = page.evaluate.mock.calls[0][0];
-        // Idempotency probe: when the Follow button is visible ([data-testid$="-follow"]
-        // present, so not following), the script returns ok:true with an "already unfollowed" message.
         expect(script).toContain('[data-testid$="-follow"]');
         expect(script).toContain('[data-testid$="-unfollow"]');
         expect(script).toContain('unfollowBtn.click()');
         expect(script).toContain('[data-testid="confirmationSheetConfirm"]');
+        expect(result).toEqual([
+            { status: 'success', message: 'Successfully unfollowed @alice.' },
+        ]);
+    });
+
+    it('unfollows on modern X Base UI profile without primaryColumn or data-testid', async () => {
+        const cmd = getRegistry().get('twitter/unfollow');
+        const { page, dom } = createInteractiveTwitterDomPage(`
+            <main>
+                <button aria-label="Following @alice" aria-pressed="true">Following</button>
+            </main>
+        `, 'https://x.com/alice');
+        const doc = dom.window.document;
+        doc.querySelector('button').onclick = () => {
+            doc.body.insertAdjacentHTML('beforeend', '<div role="dialog"><button>Unfollow</button><button>Cancel</button></div>');
+            doc.querySelector('[role="dialog"] button').onclick = () => {
+                doc.querySelector('main').innerHTML = '<button aria-label="Follow @alice" aria-pressed="false">Follow</button>';
+            };
+        };
+
+        const result = await cmd.func(page, { username: 'alice' });
+
         expect(result).toEqual([
             { status: 'success', message: 'Successfully unfollowed @alice.' },
         ]);
@@ -45,7 +66,7 @@ describe('twitter unfollow command', () => {
             exitCode: 1,
             message: 'Could not find Unfollow button. Are you logged in?',
         });
-        expect(page.wait).toHaveBeenCalledTimes(1);
+        expect(page.wait).not.toHaveBeenCalled();
     });
 
     it('throws CommandExecutionError when no page is provided', async () => {
