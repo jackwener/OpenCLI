@@ -4205,6 +4205,39 @@ describe('background tab isolation', () => {
     expect(chrome.tabs.update).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ['close-window', 'parked', 'update'], ['close-window', 'mixed-window', 'remove'], ['close-window', 'shared-window', 'remove'],
+    ['close-window', 'multi-tab', 'remove'], ['close-owned-tab', 'parked', 'remove'], ['finish', 'multi-tab', 'remove'],
+  ] as const)('frees the lease queue when a page blocks %s (%s tab)', async (action, layout, method) => {
+    vi.useFakeTimers();
+    const { chrome, tabs } = createChromeMock();
+    tabs.push({ id: 70, windowId: 7, url: 'https://draft.example', active: true, status: 'complete', groupId: -1 });
+    if (layout !== 'parked') tabs.push({ id: 71, windowId: 7, url: 'https://second.example', active: false, status: 'complete', groupId: -1 });
+    vi.stubGlobal('chrome', chrome);
+    const { __test__: bridge } = await import('./background');
+    await bridge.reconcileTargetLeaseRegistry();
+    bridge.setSession(adapterKey('draft'), {
+      windowId: 7, owned: true, preferredTabId: 70, ...(layout === 'multi-tab' && { ownedTabIds: [70, 71] }),
+    });
+    if (layout === 'shared-window') bridge.setSession(adapterKey('other'), { windowId: 7, owned: true, preferredTabId: 71 });
+
+    // An unanswered "Leave site?" prompt keeps the Chrome call pending.
+    const call = chrome.tabs[method] as ReturnType<typeof vi.fn>;
+    const answer = call.getMockImplementation() as (...args: unknown[]) => unknown;
+    call.mockImplementation((id: number, ...rest: unknown[]) => id === 70 ? new Promise(() => {}) : answer(id, ...rest));
+    const release = bridge.handleCommand({
+      id: 'release', action, session: 'draft', surface: 'adapter', ...(action === 'finish' && { finishMode: 'close' as const, keepPages: ['target-71'] }),
+    });
+    const next = bridge.handleCommand({ id: 'next', action: 'tabs', op: 'new', url: 'https://next.example/', session: 'next', surface: 'adapter' });
+    await vi.advanceTimersByTimeAsync(6_000);
+
+    expect(call).toHaveBeenCalledWith(70, ...(method === 'update' ? [expect.anything()] : []));
+    expect(await Promise.race([next, Promise.resolve('blocked')])).toMatchObject({ ok: true });
+    const result = await release;
+    if (action === 'close-owned-tab') expect(result).toMatchObject({ ok: false, errorCode: 'chrome_call_timeout' });
+    expect(tabs.find(tab => tab.id === 70)?.url).toBe('https://draft.example');
+  });
+
   it('releases the lease queue after a chrome.windows.create timeout', async () => {
     vi.useFakeTimers();
     const { chrome } = createChromeMock();

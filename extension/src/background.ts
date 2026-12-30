@@ -493,8 +493,7 @@ function leaseKeyFromAlarmName(name: string): string | null {
 
 // Bound the actual call, not the queue. A timed-out continuation must never
 // acquire a lease or dispatch the next mutation when Chrome eventually replies.
-async function chromeMutation<T>(method: string, dispatch: () => Promise<T>, cmd?: Command): Promise<T> {
-  const cap = 30_000;
+async function chromeMutation<T>(method: string, dispatch: () => Promise<T>, cmd?: Command, cap = 30_000): Promise<T> {
   const timeout = Math.min(cap, (cmd && commandBudgetMs(cmd)) ?? cap);
   let timer: ReturnType<typeof setTimeout> | undefined;
   const expired = new Promise<never>((_, reject) => {
@@ -506,6 +505,14 @@ async function chromeMutation<T>(method: string, dispatch: () => Promise<T>, cmd
   });
   try { return await Promise.race([dispatch(), expired]); }
   finally { clearTimeout(timer); }
+}
+
+// An unanswered "Leave site?" prompt holds these calls until someone clicks it.
+// Leave that choice and the page to the user, but let other sessions continue.
+const RELEASE_CALL_TIMEOUT_MS = 5_000;
+
+function closeReleasedTab(tabId: number): Promise<void> {
+  return chromeMutation('tabs.remove', () => chrome.tabs.remove(tabId), undefined, RELEASE_CALL_TIMEOUT_MS);
 }
 
 function withLeaseMutation<T>(fn: () => Promise<T>): Promise<T> {
@@ -2109,7 +2116,7 @@ async function handleTabs(cmd: Command, leaseKey: string): Promise<Result> {
             }
             if (!isTabSharedWithOtherLease(leaseKey, targetTabId)) {
               await safeDetach(targetTabId);
-              await chrome.tabs.remove(targetTabId);
+              await closeReleasedTab(targetTabId);
               identity.evictTab(targetTabId);
             }
             await persistRuntimeState();
@@ -2120,7 +2127,7 @@ async function handleTabs(cmd: Command, leaseKey: string): Promise<Result> {
           await releaseLease(leaseKey);
         } else {
           await safeDetach(targetTabId);
-          await chrome.tabs.remove(targetTabId);
+          await closeReleasedTab(targetTabId);
         }
         return { id: cmd.id, ok: true, data: { closed: closedPage } };
       };
@@ -2386,7 +2393,7 @@ async function handleCloseWindow(cmd: Command, leaseKey: string): Promise<Result
           await safeDetach(tabId);
           // Do not evict identity or forget ownership if Chrome rejects removal:
           // the caller must be able to retry cleanup without repeating the site action.
-          await chrome.tabs.remove(tabId);
+          await closeReleasedTab(tabId);
           identity.evictTab(tabId);
         }
         await removeLeaseSession(leaseKey);
@@ -2520,7 +2527,7 @@ async function releaseLeaseUnlocked(leaseKey: string): Promise<void> {
           && (interactiveGroupLedger.has(extraTab.groupId) || ownedContainers.interactive.groupId === extraTab.groupId)) {
           await chrome.tabs.ungroup(extraId).catch(() => {});
         }
-        await chrome.tabs.remove(extraId).catch(() => {});
+        await closeReleasedTab(extraId).catch(() => {});
       }
     } finally {
       closingTabs.delete(extraId);
@@ -2538,7 +2545,7 @@ async function releaseLeaseUnlocked(leaseKey: string): Promise<void> {
       key !== leaseKey && lease.owned && lease.windowId === session.windowId
       && (lease.preferredTabId !== null || lease.ownedTabIds.size > 0));
     if (otherOwned) {
-      await chrome.tabs.remove(tabId);
+      await closeReleasedTab(tabId);
       return;
     }
 
@@ -2554,10 +2561,10 @@ async function releaseLeaseUnlocked(leaseKey: string): Promise<void> {
       if (tabGroupsAvailable && current.groupId !== undefined && current.groupId !== chrome.tabGroups.TAB_GROUP_ID_NONE) {
         await chrome.tabs.ungroup(tabId);
       }
-      await chrome.tabs.remove(tabId);
+      await closeReleasedTab(tabId);
       return;
     }
-    await chrome.tabs.update(tabId, { url: idleUrl ?? BLANK_PAGE });
+    await chromeMutation('tabs.update', () => chrome.tabs.update(tabId, { url: idleUrl ?? BLANK_PAGE }), undefined, RELEASE_CALL_TIMEOUT_MS);
     if (role === 'interactive' && idleUrl) {
       if (tabGroupsAvailable && current.groupId !== undefined && current.groupId !== chrome.tabGroups.TAB_GROUP_ID_NONE) {
         const groupId = current.groupId;
@@ -2955,7 +2962,7 @@ async function handleFinish(cmd: Command, leaseKey: string): Promise<Result> {
                 ) {
                   await chrome.tabs.ungroup(id).catch(() => {});
                 }
-                await chrome.tabs.remove(id).catch(() => {});
+                await closeReleasedTab(id).catch(() => {});
                 identity.evictTab(id);
                 if (pageId) closedPages.push(pageId);
               }

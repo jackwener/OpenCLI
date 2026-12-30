@@ -2983,8 +2983,7 @@ function leaseKeyFromAlarmName(name) {
     return null;
   }
 }
-async function chromeMutation(method, dispatch, cmd) {
-  const cap = 3e4;
+async function chromeMutation(method, dispatch, cmd, cap = 3e4) {
   const timeout = Math.min(cap, (cmd && commandBudgetMs(cmd)) ?? cap);
   let timer;
   const expired = new Promise((_, reject) => {
@@ -2999,6 +2998,10 @@ async function chromeMutation(method, dispatch, cmd) {
   } finally {
     clearTimeout(timer);
   }
+}
+const RELEASE_CALL_TIMEOUT_MS = 5e3;
+function closeReleasedTab(tabId) {
+  return chromeMutation("tabs.remove", () => chrome.tabs.remove(tabId), void 0, RELEASE_CALL_TIMEOUT_MS);
 }
 function withLeaseMutation(fn) {
   const run = leaseMutationQueue.then(fn, fn);
@@ -4255,7 +4258,7 @@ async function handleTabs(cmd, leaseKey) {
             }
             if (!isTabSharedWithOtherLease(leaseKey, targetTabId)) {
               await safeDetach(targetTabId);
-              await chrome.tabs.remove(targetTabId);
+              await closeReleasedTab(targetTabId);
               evictTab(targetTabId);
             }
             await persistRuntimeState();
@@ -4266,7 +4269,7 @@ async function handleTabs(cmd, leaseKey) {
           await releaseLease(leaseKey);
         } else {
           await safeDetach(targetTabId);
-          await chrome.tabs.remove(targetTabId);
+          await closeReleasedTab(targetTabId);
         }
         return { id: cmd.id, ok: true, data: { closed: closedPage } };
       };
@@ -4521,7 +4524,7 @@ async function handleCloseWindow(cmd, leaseKey) {
             await chrome.tabs.ungroup(tabId);
           }
           await safeDetach(tabId);
-          await chrome.tabs.remove(tabId);
+          await closeReleasedTab(tabId);
           evictTab(tabId);
         }
         await removeLeaseSession(leaseKey);
@@ -4641,7 +4644,7 @@ async function releaseLeaseUnlocked(leaseKey) {
           await chrome.tabs.ungroup(extraId).catch(() => {
           });
         }
-        await chrome.tabs.remove(extraId).catch(() => {
+        await closeReleasedTab(extraId).catch(() => {
         });
       }
     } finally {
@@ -4657,7 +4660,7 @@ async function releaseLeaseUnlocked(leaseKey) {
     if (tab.pendingUrl || !hasOwnedPlacement(tab, session.windowId, role)) return;
     const otherOwned = [...automationSessions.entries()].some(([key, lease]) => key !== leaseKey && lease.owned && lease.windowId === session.windowId && (lease.preferredTabId !== null || lease.ownedTabIds.size > 0));
     if (otherOwned) {
-      await chrome.tabs.remove(tabId);
+      await closeReleasedTab(tabId);
       return;
     }
     const idleUrl = await parkIdleTab(role, tabId, session.windowId);
@@ -4668,10 +4671,10 @@ async function releaseLeaseUnlocked(leaseKey) {
       if (tabGroupsAvailable && current.groupId !== void 0 && current.groupId !== chrome.tabGroups.TAB_GROUP_ID_NONE) {
         await chrome.tabs.ungroup(tabId);
       }
-      await chrome.tabs.remove(tabId);
+      await closeReleasedTab(tabId);
       return;
     }
-    await chrome.tabs.update(tabId, { url: idleUrl ?? BLANK_PAGE });
+    await chromeMutation("tabs.update", () => chrome.tabs.update(tabId, { url: idleUrl ?? BLANK_PAGE }), void 0, RELEASE_CALL_TIMEOUT_MS);
     if (role === "interactive" && idleUrl) {
       if (tabGroupsAvailable && current.groupId !== void 0 && current.groupId !== chrome.tabGroups.TAB_GROUP_ID_NONE) {
         const groupId = current.groupId;
@@ -4993,7 +4996,7 @@ async function handleFinish(cmd, leaseKey) {
                   await chrome.tabs.ungroup(id).catch(() => {
                   });
                 }
-                await chrome.tabs.remove(id).catch(() => {
+                await closeReleasedTab(id).catch(() => {
                 });
                 evictTab(id);
                 if (pageId) closedPages.push(pageId);

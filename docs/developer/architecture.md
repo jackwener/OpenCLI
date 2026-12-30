@@ -199,6 +199,9 @@ to 30 seconds or the remaining command budget, whichever is shorter. A late
 Chrome reply cannot resume a lease acquisition. `chrome_call_timeout` means
 the operation might have taken effect. Keep the page for inspection and
 report `outcome: unknown` without replaying the command.
+Closing or parking a released tab is bounded to 5 seconds, because an unanswered
+"Leave site?" prompt holds the call and the lease queue. The bridge never answers
+that prompt. The page stays open for the user.
 Only typed pre-dispatch failures authorize a new transport attempt. Page exceptions
 carry `evaluation_failed` even if the message resembles a debugger error. Pipeline
 step retries apply only to `wait` and `snapshot`. Scripts, store actions and
