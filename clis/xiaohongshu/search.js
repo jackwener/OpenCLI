@@ -599,6 +599,7 @@ function buildApplySearchFiltersJs(requestedFilters, webHost, query) {
 
         const openPanel = async () => {
           let clicked = false;
+          let ambiguous = false;
           for (let attempt = 0; attempt < 16; attempt++) {
             if (authBlocked()) return { status: 'auth', detail: 'login_wall' };
             if (!current()) return { status: 'changed' };
@@ -606,18 +607,22 @@ function buildApplySearchFiltersJs(requestedFilters, webHost, query) {
             if (currentPanels.length === 1) return { status: 'ok', panel: currentPanels[0] };
             if (currentPanels.length > 1) return { status: 'layout', detail: 'ambiguous_filter_panel' };
             const currentTriggers = triggers();
-            if (currentTriggers.length > 1) return { status: 'layout', detail: 'ambiguous_filter_trigger' };
+            // The outgoing and updated triggers can briefly coexist. Only click a unique one.
+            ambiguous = currentTriggers.length > 1;
             if (!clicked && currentTriggers.length === 1) {
               const trigger = currentTriggers[0];
-              const labels = visibleMatches(trigger, ':scope > span').filter(el => /^(?:筛选|篩選|filters?)$/i.test(text(el)));
+              const labels = visibleMatches(trigger, ':scope > span').filter(el => /^(?:已?筛选|已?篩選|filters?)$/i.test(text(el)));
               const targets = labels.length ? labels : visibleMatches(trigger, ':scope > .filter-icon');
               if (targets.length !== 1) return { status: 'layout', detail: 'filter_trigger_target_not_found' };
-              targets[0].click();
+              // An SVG fallback does not necessarily implement HTMLElement.click().
+              const target = targets[0];
+              if (typeof target.click === 'function') target.click();
+              else target.dispatchEvent(new window.MouseEvent('click', { bubbles: true, cancelable: true }));
               clicked = true;
             }
             await sleep(100);
           }
-          return { status: 'layout', detail: 'filter_panel_not_found' };
+          return { status: 'layout', detail: ambiguous ? 'ambiguous_filter_trigger' : 'filter_panel_not_found' };
         };
 
         const findOption = (panel, request) => {
