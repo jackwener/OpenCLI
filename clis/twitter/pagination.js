@@ -69,7 +69,7 @@ export function timelineEntries(instructions, seen, extract, { skipPinned = fals
         if (!result) {
             // Suggestions are legitimate non-post rows. Missing or unreadable
             // post containers do not establish that a feed has ended.
-            if (type !== 'TimelineUser' || item?.tweet_results || /^tweet-/.test(entry?.entryId)) partial = true;
+            if ((type !== 'TimelineUser' && type !== 'TimelinePrompt') || item?.tweet_results || /^tweet-/.test(entry?.entryId)) partial = true;
             return;
         }
         const post = result.tweet ?? result;
