@@ -100,6 +100,8 @@ opencli browser run-code 'async (page, arg) => {
 - **Native JS dialogs**: `alert`/`confirm`/`prompt`/`beforeunload` never auto-accept;
   blocked commands report `javascript_dialog_open` or `changes.dialog`. Handle explicitly
   with `opencli browser dialog status|accept|dismiss [--prompt <text>] --session <name>`.
+  If closing a session reports it, the page may hold unsaved work: `accept` leaves,
+  `dismiss` stays. Then close again.
 - **Multi-tab sessions**: `tab list|new|select|close` and `--tab <targetId>` manage all
   tabs in the session lease (`targetId` strings differ from numeric Chrome tab IDs).
   `open <url> --fresh` creates and pins a clean tab without reusing prior state.

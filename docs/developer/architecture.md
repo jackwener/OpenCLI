@@ -201,7 +201,11 @@ the operation might have taken effect. Keep the page for inspection and
 report `outcome: unknown` without replaying the command.
 Closing or parking a released tab is bounded to 5 seconds, because an unanswered
 "Leave site?" prompt holds the call and the lease queue. The bridge never answers
-that prompt. The page stays open for the user.
+that prompt. Release keeps the debugger attached until the page has left, so an
+explicit close of a browser session fails with `javascript_dialog_open` and keeps
+the lease for `dialog accept` or `dialog dismiss`. Adapter cleanup and idle
+expiry have nobody to ask: they end the lease and leave the page open. Without
+an attached debugger the 5 second limit applies.
 Only typed pre-dispatch failures authorize a new transport attempt. Page exceptions
 carry `evaluation_failed` even if the message resembles a debugger error. Pipeline
 step retries apply only to `wait` and `snapshot`. Scripts, store actions and

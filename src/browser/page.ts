@@ -234,6 +234,8 @@ export class Page extends CDPBasePage {
         log.warn(`Owned-tab cleanup failed (session=${this.session}, surface=${this.surface}): ${err instanceof Error ? err.message : String(err)}. Retry cleanup separately or close the remaining tab manually; do not repeat the site action.`);
         throw err;
       }
+      // The session is still open and waits for browser dialog accept or dismiss.
+      if ((err as { code?: unknown }).code === 'javascript_dialog_open') throw err;
       // Window may already be closed or daemon may be down
     }
     this._page = undefined;

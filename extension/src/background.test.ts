@@ -4238,6 +4238,96 @@ describe('background tab isolation', () => {
     expect(tabs.find(tab => tab.id === 70)?.url).toBe('https://draft.example');
   });
 
+  describe('a "Leave site?" prompt while closing', () => {
+    // Chrome behavior measured in a real browser: with the debugger attached,
+    // tabs.remove stays pending while tabs.update resolves before the page left.
+    // Until it is answered, the tab reports the target as pendingUrl.
+    async function draftSession(surface: 'browser' | 'adapter', { shared = false, extra = false } = {}) {
+      const { chrome, tabs } = createChromeMock();
+      const key = surface === 'browser' ? browserKey('draft') : adapterKey('draft');
+      tabs.push({ id: 70, windowId: 7, url: 'https://draft.example/', active: true, status: 'complete', groupId: -1 });
+      if (shared || extra) tabs.push({ id: 71, windowId: 7, url: 'https://second.example/', active: false, status: 'complete', groupId: -1 });
+      vi.stubGlobal('chrome', chrome);
+      const { __test__: bridge } = await import('./background');
+      await bridge.reconcileTargetLeaseRegistry();
+      bridge.setSession(key, { windowId: 7, owned: true, preferredTabId: 70, ...(extra && { ownedTabIds: [71, 70] }) });
+      const removed = () => chrome.tabs.onRemoved.addListener.mock.calls.map((call: any[]) => call[0]);
+      const event = chrome.debugger.onEvent.addListener.mock.calls.map((call: any[]) => call[0]);
+      const draft = () => tabs.find(tab => tab.id === 70);
+      const isDraft = (id: number) => id === 70 && draft()?.url === 'https://draft.example/';
+      const emit = (method: string, params: unknown = {}) => { for (const listener of event) void listener({ tabId: 70 }, method, params); };
+      let leave: (() => void) | undefined;
+      const prompt = (go: () => void) => { leave = go; emit('Page.javascriptDialogOpening', { type: 'beforeunload', url: 'https://draft.example/' }); };
+      const drop = async (id: number) => {
+        const index = tabs.findIndex(tab => tab.id === id);
+        if (index >= 0) tabs.splice(index, 1);
+        for (const listener of removed()) await listener(id);
+      };
+      chrome.tabs.remove = vi.fn((id: number) => !isDraft(id) ? drop(id) : new Promise<void>(resolve => {
+        prompt(() => { void drop(70).then(resolve); });
+      }));
+      const update = chrome.tabs.update;
+      chrome.tabs.update = vi.fn(async (id: number, props: { url?: string }) => {
+        if (!isDraft(id) || !props.url) return update(id, props);
+        draft()!.pendingUrl = props.url;
+        prompt(() => { void update(id, props); });
+        return draft()!;
+      });
+      chrome.debugger.sendCommand = vi.fn(async (_target: unknown, method: string, params?: { accept?: boolean }) => {
+        if (method === 'Page.handleJavaScriptDialog') {
+          if (!leave) throw new Error('No dialog is showing');
+          const go = leave;
+          leave = undefined;
+          delete draft()?.pendingUrl;
+          emit('Page.javascriptDialogClosed');
+          if (params?.accept) go();
+        }
+        return method === 'Runtime.evaluate' ? { result: { type: 'number', value: 2 } } : {};
+      });
+      const run = (id: string, action: string, more: object = {}) =>
+        bridge.handleCommand({ id, action, session: 'draft', surface, ...more } as Parameters<typeof bridge.handleCommand>[0]);
+      expect(await run('attach', 'exec', { code: '1+1' })).toMatchObject({ ok: true });
+      return { bridge, chrome, tabs, key, run, draft };
+    }
+
+    it.each([
+      ['close-window', 'parked', {}], ['close-window', 'shared-window', {}], ['close-owned-tab', 'parked', {}],
+      ['finish', 'parked', { finishMode: 'close' }], ['finish', 'multi-tab', { finishMode: 'close', keepPages: ['target-71'] }],
+      ['tabs', 'multi-tab', { op: 'close', page: 'target-70' }], ['tabs', 'parked', { op: 'close' }],
+    ] as const)('lets the caller answer it: %s (%s tab)', async (action, layout, more) => {
+      const { bridge, tabs, key, run, draft } = await draftSession('browser', { shared: layout === 'shared-window', extra: layout === 'multi-tab' });
+      const started = Date.now();
+      expect(await run('close', action, more)).toMatchObject({ ok: false, errorCode: 'javascript_dialog_open' });
+      expect(await run('close-again', action, more)).toMatchObject({ ok: false, errorCode: 'javascript_dialog_open' });
+      expect(Date.now() - started).toBeLessThan(2_000);
+      expect(draft()?.url).toBe('https://draft.example/');
+      expect(bridge.getSession(key)?.preferredTabId).toBe(70);
+
+      expect(await run('stay', 'dialog', { dialogAction: 'dismiss' })).toMatchObject({ ok: true });
+      expect(await run('use', 'exec', { code: '1+1' })).toMatchObject({ ok: true });
+      expect(draft()?.url).toBe('https://draft.example/');
+
+      expect(await run('close-later', action, more)).toMatchObject({ ok: false, errorCode: 'javascript_dialog_open' });
+      expect(await run('leave', 'dialog', { dialogAction: 'accept' })).toMatchObject({ ok: true });
+      await vi.waitFor(() => expect(draft()?.url).not.toBe('https://draft.example/'));
+      if (action !== 'tabs') {
+        expect(await run('done', action, more)).toMatchObject({ ok: true });
+        expect(bridge.getSession(key)).toBeNull();
+      }
+      if (layout !== 'parked') expect(tabs.some(tab => tab.id === 71)).toBe(true);
+    });
+
+    it.each(['adapter close', 'idle timeout'])('keeps the page and frees the session when nobody can answer: %s', async kind => {
+      const { bridge, chrome, key, run, draft } = await draftSession(kind === 'adapter close' ? 'adapter' : 'browser');
+      if (kind === 'adapter close') expect(await run('close', 'close-window')).toMatchObject({ ok: true });
+      else await chrome.alarms.onAlarm.addListener.mock.calls[0][0]({ name: `opencli:lease-idle:${encodeURIComponent(key)}` });
+      expect(bridge.getSession(key)).toBeNull();
+      expect(draft()?.url).toBe('https://draft.example/');
+      expect(chrome.debugger.sendCommand).not.toHaveBeenCalledWith(expect.anything(), 'Page.handleJavaScriptDialog', expect.anything());
+      expect(chrome.debugger.detach).toHaveBeenCalledWith({ tabId: 70 });
+    });
+  });
+
   it('releases the lease queue after a chrome.windows.create timeout', async () => {
     vi.useFakeTimers();
     const { chrome } = createChromeMock();

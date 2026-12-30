@@ -89,6 +89,7 @@ opencli browser --session demo click --role button --name Delete --nth 0
   opencli browser --session demo dialog accept --prompt "confirmed"
   opencli browser --session demo dialog dismiss
   ```
+  Closing a session can also raise a "Leave site?" prompt. `close`, `finish --close` and `tab close` then report `javascript_dialog_open` and keep the session. Use `dialog accept` to leave the page or `dialog dismiss` to stay, then close again.
 
 ## Session Lifecycle
 

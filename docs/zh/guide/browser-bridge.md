@@ -87,6 +87,7 @@ opencli browser --session demo click --role button --name Delete --nth 0
   opencli browser --session demo dialog accept --prompt "confirmed"
   opencli browser --session demo dialog dismiss
   ```
+  关闭会话时，页面也可能弹出“离开此网站？”。此时 `close`、`finish --close` 和 `tab close` 会返回 `javascript_dialog_open` 并保留会话。用 `dialog accept` 离开页面，或用 `dialog dismiss` 留下，然后再次关闭。
 
 ## Session 生命周期
 

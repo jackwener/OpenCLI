@@ -614,6 +614,15 @@ describe('Page.getCookies error classification', () => {
   });
 });
 
+describe('Page.closeWindow', () => {
+  it('reports a page that asks whether to leave, but ignores an already closed window', async () => {
+    const prompt = Object.assign(new Error('The page asks whether to leave it'), { code: 'javascript_dialog_open' });
+    sendCommandMock.mockReset().mockRejectedValueOnce(prompt).mockRejectedValueOnce(new Error('window gone'));
+    await expect(new Page('draft').closeWindow()).rejects.toBe(prompt);
+    await expect(new Page('draft').closeWindow()).resolves.toBeUndefined();
+  });
+});
+
 describe('Page.evaluateOnce', () => {
   beforeEach(() => { sendCommandMock.mockReset(); });
 
