@@ -46,7 +46,7 @@ cli({
         }
         await page.wait(2);
         if (rank > 0) {
-            requireClickResult(await page.evaluate(buildClickInboxConversationEvaluate(rank - 1)), 'reply rank click');
+            requireClickResult(await page.evaluate(buildClickInboxConversationEvaluate(rank - 1, 8000)), 'reply rank click');
             await page.wait(2);
         }
         const state = requireEvaluateObject(await page.evaluate(buildExtractChatStateEvaluate()), 'reply');

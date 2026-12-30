@@ -42,8 +42,8 @@ cli({
         if (!/https:\/\/www\.goofish\.com\/im\b/.test(currentUrl)) {
             await page.goto(buildInboxUrl());
         }
-        await page.wait(4);
-        const payload = requireEvaluateObject(await page.evaluate(buildExtractInboxEvaluate(limit)), 'inbox');
+        await page.wait(1);
+        const payload = requireEvaluateObject(await page.evaluate(buildExtractInboxEvaluate(limit, 8000)), 'inbox');
         if (payload?.requiresAuth) {
             throw new AuthRequiredError('www.goofish.com', 'Xianyu inbox requires a logged-in browser session');
         }
