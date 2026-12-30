@@ -16,7 +16,7 @@ describe('twitter delete command', () => {
             url: 'https://x.com/alice/status/2040254679301718161?s=20',
         });
         expect(page.goto).toHaveBeenCalledWith('https://x.com/alice/status/2040254679301718161?s=20');
-        expect(page.wait).toHaveBeenNthCalledWith(1, { selector: '[data-testid="primaryColumn"]' });
+        expect(page.wait).not.toHaveBeenCalled();
         expect(result).toEqual([
             {
                 status: 'success',
@@ -43,7 +43,7 @@ describe('twitter delete command', () => {
             exitCode: 1,
             message: 'Could not find the tweet card matching the requested URL.',
         });
-        expect(page.wait).toHaveBeenCalledTimes(1);
+        expect(page.wait).not.toHaveBeenCalled();
     });
     it('unwraps Browser Bridge evaluate envelopes before checking delete success', async () => {
         const cmd = getRegistry().get('twitter/delete');
@@ -65,7 +65,7 @@ describe('twitter delete command', () => {
                 message: 'Tweet successfully deleted.',
             },
         ]);
-        expect(page.wait).toHaveBeenCalledTimes(1);
+        expect(page.wait).not.toHaveBeenCalled();
     });
     it('ignores stale non-target delete menu items that existed before opening the matched tweet menu', async () => {
         const dom = new JSDOM(`

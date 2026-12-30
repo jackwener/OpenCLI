@@ -16,8 +16,8 @@ describe('twitter block command', () => {
             username: 'alice',
         });
         expect(page.goto).toHaveBeenCalledWith('https://x.com/alice');
-        expect(page.wait).toHaveBeenNthCalledWith(1, { selector: '[data-testid="primaryColumn"]' });
-        expect(page.wait).toHaveBeenNthCalledWith(2, 2);
+        expect(page.wait).toHaveBeenCalledTimes(1);
+        expect(page.wait).toHaveBeenCalledWith(2);
         const script = page.evaluate.mock.calls[0][0];
         // Idempotency probe: when already blocking ([data-testid$="-unblock"] present),
         // the script returns ok:true with an "already blocking" message.
@@ -50,7 +50,7 @@ describe('twitter block command', () => {
             exitCode: 1,
             message: 'Could not find user actions menu. Are you logged in?',
         });
-        expect(page.wait).toHaveBeenCalledTimes(1);
+        expect(page.wait).not.toHaveBeenCalled();
     });
 
     it('keeps a missing confirmation dialog a definite pre-write failure', async () => {
@@ -104,6 +104,31 @@ describe('twitter block command', () => {
                     .querySelector('[data-testid="primaryColumn"]')
                     .insertAdjacentHTML('beforeend', '<button data-testid="alice-unblock">已屏蔽</button>');
             });
+
+        const result = await cmd.func(page, { username: 'alice' });
+
+        expect(result).toEqual([
+            { status: 'success', message: 'Successfully blocked @alice.' },
+        ]);
+    });
+
+    it('blocks on modern X Base UI profile without primaryColumn or data-testid', async () => {
+        const cmd = getRegistry().get('twitter/block');
+        const { page, dom } = createInteractiveTwitterDomPage(`
+            <main>
+                <button aria-label="More" aria-haspopup="menu"></button>
+            </main>
+        `, 'https://x.com/alice');
+        const doc = dom.window.document;
+        doc.querySelector('button[aria-label="More"]').onclick = () => {
+            doc.body.insertAdjacentHTML('beforeend', '<button>Block @alice</button>');
+            doc.body.lastElementChild.onclick = () => {
+                doc.body.insertAdjacentHTML('beforeend', '<div role="dialog"><button>Block</button><button>Cancel</button></div>');
+                doc.querySelector('[role="dialog"] button').onclick = () => {
+                    doc.querySelector('main').innerHTML = '<button aria-label="Blocked @alice">Blocked</button>';
+                };
+            };
+        };
 
         const result = await cmd.func(page, { username: 'alice' });
 

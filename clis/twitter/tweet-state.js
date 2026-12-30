@@ -7,34 +7,105 @@ import { buildTwitterArticleScopeSource, parseTweetUrl, unwrapBrowserResult } fr
 async function changeState(target, owned, usable, { before, after, confirm }, seconds) {
     let submitted = false;
     try {
+        const labelPatterns = {
+            like: /(?:^|[.\s])like$/i,
+            unlike: /(?:^|[.\s])(?:liked|unlike)$/i,
+            retweet: /(?:^|[.\s])(?:repost|retweet)$/i,
+            unretweet: /(?:^|[.\s])(?:reposted|undo repost|retweeted|undo retweet)$/i,
+            bookmark: /(?:^|[.\s])bookmark$/i,
+            removeBookmark: /(?:^|[.\s])(?:bookmarked|remove bookmark)$/i,
+        };
+        const isActivateAction = before === 'like' || before === 'retweet' || before === 'bookmark';
+        const familyPattern = (before === 'like' || before === 'unlike')
+            ? /(?:^|[.\s])(?:like|liked|unlike)$/i
+            : (before === 'retweet' || before === 'unretweet')
+                ? /(?:^|[.\s])(?:repost|reposted|undo repost|retweet|retweeted|undo retweet)$/i
+                : /(?:^|[.\s])(?:bookmark|bookmarked|remove bookmark)$/i;
+        const matchState = (el) => {
+            const tid = el.dataset?.testid;
+            if (tid === before) return 'before';
+            if (tid === after) return 'after';
+            if (tid) return null;
+            const label = (el.getAttribute('aria-label') || '').trim();
+            if (!label || !familyPattern.test(label)) return null;
+            const pressed = el.getAttribute('aria-pressed');
+            if (pressed === 'true') return isActivateAction ? 'after' : 'before';
+            if (labelPatterns[after]?.test(label)) return 'after';
+            if (labelPatterns[before]?.test(label)) return 'before';
+            if (pressed === 'false') return isActivateAction ? 'before' : 'after';
+            return null;
+        };
+        const isHydrated = (el) => {
+            const bodyHasReact = Object.getOwnPropertyNames(document.body).some(k => k.startsWith('__react'));
+            if (!bodyHasReact) return true;
+            return Object.getOwnPropertyNames(el).some(k => k.startsWith('__react'));
+        };
         const read = () => {
             const article = target();
             if (!article) return null;
-            const buttons = owned(article, `[data-testid="${before}"],[data-testid="${after}"]`);
-            return buttons.length === 1 && usable(buttons[0]) ? buttons[0] : null;
+            // Wait for React 19 streaming SSR Suspense boundary (<template id="B:...">) and fiber hydration
+            const pendingSsr = article.closest('section')?.querySelector('template[id^="B:"]');
+            if (pendingSsr) return null;
+            const byTestId = owned(article, `[data-testid="${before}"],[data-testid="${after}"]`);
+            if (byTestId.length) {
+                return byTestId.length === 1 && usable(byTestId[0]) && isHydrated(byTestId[0])
+                    ? { el: byTestId[0], state: byTestId[0].dataset.testid === after ? 'after' : 'before' }
+                    : null;
+            }
+            const byLabel = owned(article, 'button[aria-label],[role="button"][aria-label]')
+                .filter(el => usable(el) && isHydrated(el))
+                .map(el => ({ el, state: matchState(el) }))
+                .filter(item => item.state !== null);
+            return byLabel.length === 1 ? byLabel[0] : null;
         };
         const tick = () => new Promise(resolve => setTimeout(resolve, 250));
-        let button = read();
-        for (let i = 0; !button && i < 40; i++) {
+        const findDeadline = Date.now() + 12000;
+        let found = read();
+        for (let i = 0; !found && i < 60 && Date.now() < findDeadline; i++) {
             await tick();
-            button = read();
+            found = read();
         }
-        if (!button) return 'unavailable';
-        if (button.dataset.testid === after) return 'already';
+        if (!found) {
+            const allArticles = Array.from(document.querySelectorAll('article'));
+            const matchedArticle = target();
+            const statusMatch = location.pathname.match(/\/status\/(\d+)/);
+            const idIdx = statusMatch ? allArticles.findIndex(a => a.innerHTML.includes(statusMatch[1])) : -1;
+            const inspect = matchedArticle || (idIdx >= 0 ? allArticles[idIdx] : allArticles[0]);
+            const docHits = document.querySelectorAll(`[data-testid="${before}"],[data-testid="${after}"]`).length;
+            const labels = inspect ? Array.from(inspect.querySelectorAll('button,[role="button"]')).map(b => b.getAttribute('aria-label') || b.dataset.testid || '').filter(Boolean).slice(0, 10).join('|') : '';
+            const tids = inspect ? Array.from(inspect.querySelectorAll('[data-testid]')).map(e => e.dataset.testid).slice(0, 10).join(',') : '';
+            return { status: 'unavailable', diag: `path=${location.pathname}, articles=${allArticles.length}, matched=${Boolean(matchedArticle)}, idIdx=${idIdx}, docHits=${docHits}, labels=[${labels}], tids=[${tids}]` };
+        }
+        if (found.state === 'after') return 'already';
+        let button = found.el;
 
         if (confirm) {
             // The repost menu is a portal. It must appear after opening this
             // card and the same card must still offer the same action.
-            const menus = () => document.querySelectorAll('[data-testid="retweetConfirm"],[data-testid="unretweetConfirm"]');
-            if (menus().length) return 'menu';
+            const isUndo = confirm === 'unretweetConfirm';
+            const menuRe = isUndo ? /^(?:undo repost|undo retweet)$/i : /^(?:repost|retweet)$/i;
+            const byTidMenus = () => Array.from(document.querySelectorAll('[data-testid="retweetConfirm"],[data-testid="unretweetConfirm"]'));
+            if (byTidMenus().length) return 'menu';
+            const existingMenuCandidates = new Set(Array.from(document.querySelectorAll('[role="menuitem"], button, [role="button"]')));
+            const menus = () => {
+                const byTid = byTidMenus();
+                if (byTid.length) return byTid;
+                return Array.from(document.querySelectorAll('[role="menuitem"], button, [role="button"]'))
+                    .filter(el => !existingMenuCandidates.has(el)
+                        && !el.closest('article')
+                        && menuRe.test((el.textContent || el.getAttribute('aria-label') || '').trim()));
+            };
             const article = target();
             button.click();
-            for (let i = 0; !menus().length && i < 20; i++) await tick();
+            const menuDeadline = Date.now() + 5000;
+            for (let i = 0; !menus().length && i < 20 && Date.now() < menuDeadline; i++) await tick();
             const items = menus();
             const item = items[0];
-            if (items.length !== 1 || item.dataset.testid !== confirm || !usable(item)
-                || target() !== article || read()?.dataset.testid !== before
-                || (item.closest('article') && !owned(article, `[data-testid="${confirm}"]`).includes(item))) return 'menu';
+            const tidOk = !item?.dataset?.testid || item.dataset.testid === confirm;
+            const itemOwnedOk = !item?.closest('article') || owned(article, `[data-testid="${confirm}"],[role="menuitem"]`).includes(item);
+            if (items.length !== 1 || !tidOk || !usable(item)
+                || target() !== article || read()?.state !== 'before'
+                || !itemOwnedOk) return 'menu';
             button = item;
         }
         submitted = true;
@@ -42,9 +113,10 @@ async function changeState(target, owned, usable, { before, after, confirm }, se
 
         // Never reuse a detached card or accept a transient optimistic flip.
         let seen = false;
-        for (let i = 0; i <= seconds * 4; i++) {
+        const confirmDeadline = Date.now() + seconds * 1000;
+        for (let i = 0; i <= seconds * 4 && Date.now() <= confirmDeadline; i++) {
             if (i) await tick();
-            const now = read()?.dataset.testid === after;
+            const now = read()?.state === 'after';
             if (now && seen) return 'changed';
             seen = now;
         }
@@ -58,20 +130,22 @@ export async function setTweetState(page, url, { before, after, name = before, c
     if (!page) throw new CommandExecutionError(`Browser session required for twitter ${name}`);
     const target = parseTweetUrl(url);
     await page.goto(target.url);
-    await page.wait({ selector: '[data-testid="primaryColumn"]' });
-    const seconds = 5;
-    const result = unwrapBrowserResult(await evaluateOnce(page, `(() => {
+    const seconds = 8;
+    const rawResult = unwrapBrowserResult(await evaluateOnce(page, `(() => {
         ${buildTwitterArticleScopeSource(target.id)}
         const target = () => __twGetStatusIdFromHref(location.href) === tweetId && findTargetArticle();
         return (${changeState.toString()})(target, __twOwned, __twUsable, ${JSON.stringify({ before, after, confirm })}, ${seconds});
     })()`));
+    const result = typeof rawResult === 'object' && rawResult !== null ? rawResult.status : rawResult;
+    const diag = typeof rawResult === 'object' && rawResult !== null ? rawResult.diag : '';
     if (result === 'changed' || result === 'already') {
         return [{ status: 'success', message: result === 'changed' ? changed : already }];
     }
     if (result === 'menu' || result === 'unavailable') {
         const reason = result === 'menu' ? 'Could not identify a fresh repost menu for this post.'
             : `Could not identify one available ${name} control on the requested post.`;
-        throw new CommandExecutionError(reason, 'Open the post, check that you are logged in and close any outstanding menus.');
+        const baseHint = 'Open the post, check that you are logged in and close any outstanding menus.';
+        throw new CommandExecutionError(reason, diag ? `(${diag}) ${baseHint}` : baseHint);
     }
     const hint = `Check the tweet before retrying. The ${name} action may already have succeeded.`;
     if (result === 'timeout') {

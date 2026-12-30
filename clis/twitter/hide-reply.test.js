@@ -72,7 +72,7 @@ describe('twitter hide-reply command', () => {
 
         expect(page.goto).toHaveBeenNthCalledWith(1, replyUrl);
         expect(page.goto).toHaveBeenNthCalledWith(2, parentUrl);
-        expect(page.wait).toHaveBeenCalledTimes(2);
+        expect(page.wait).not.toHaveBeenCalled();
         expect(page.evaluate).toHaveBeenCalledTimes(2);
         expect(result).toEqual([
             { status: 'success', message: 'Reply successfully hidden.' },
@@ -163,7 +163,7 @@ describe('twitter hide-reply command', () => {
             exitCode: 1,
             message: 'Could not find "Hide reply" option. This may not be a reply on your tweet.',
         });
-        expect(page.wait).toHaveBeenCalledTimes(1);
+        expect(page.wait).not.toHaveBeenCalled();
     });
 
     it('throws CommandExecutionError when no page is provided', async () => {

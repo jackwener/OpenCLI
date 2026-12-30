@@ -9,6 +9,7 @@ cli({
     domain: 'x.com',
     strategy: Strategy.UI,
     browser: true,
+    navigateBefore: false,
     args: [
         { name: 'url', type: 'string', positional: true, required: true, help: 'Tweet URL to unbookmark' },
     ],

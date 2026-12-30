@@ -16,11 +16,9 @@ describe('twitter unblock command', () => {
             username: 'alice',
         });
         expect(page.goto).toHaveBeenCalledWith('https://x.com/alice');
-        expect(page.wait).toHaveBeenNthCalledWith(1, { selector: '[data-testid="primaryColumn"]' });
-        expect(page.wait).toHaveBeenNthCalledWith(2, 2);
+        expect(page.wait).toHaveBeenCalledTimes(1);
+        expect(page.wait).toHaveBeenCalledWith(2);
         const script = page.evaluate.mock.calls[0][0];
-        // Idempotency probe: when the Follow button is visible ([data-testid$="-follow"]
-        // present, so not blocked), the script returns ok:true with an "already unblocked" message.
         expect(script).toContain("document.querySelector('[data-testid=\"primaryColumn\"]')");
         expect(script).toContain('[data-testid$="-follow"]');
         expect(script).toContain('[data-testid$="-unblock"]');
@@ -47,7 +45,7 @@ describe('twitter unblock command', () => {
             exitCode: 1,
             message: 'Could not find Unblock button. Are you logged in?',
         });
-        expect(page.wait).toHaveBeenCalledTimes(1);
+        expect(page.wait).not.toHaveBeenCalled();
     });
 
     it('ignores sidebar follow buttons when deciding whether the profile is already unblocked', async () => {
@@ -66,8 +64,30 @@ describe('twitter unblock command', () => {
             .addEventListener('click', () => {
                 dom.window.document
                     .querySelector('[data-testid="primaryColumn"]')
-                    .insertAdjacentHTML('beforeend', '<button data-testid="alice-follow">Follow</button>');
+                    .innerHTML = '<button data-testid="alice-follow">Follow</button>';
             });
+
+        const result = await cmd.func(page, { username: 'alice' });
+
+        expect(result).toEqual([
+            { status: 'success', message: 'Successfully unblocked @alice.' },
+        ]);
+    });
+
+    it('unblocks on modern X Base UI profile without primaryColumn or data-testid', async () => {
+        const cmd = getRegistry().get('twitter/unblock');
+        const { page, dom } = createInteractiveTwitterDomPage(`
+            <main>
+                <button aria-label="Blocked @alice">Blocked</button>
+            </main>
+        `, 'https://x.com/alice');
+        const doc = dom.window.document;
+        doc.querySelector('button').onclick = () => {
+            doc.body.insertAdjacentHTML('beforeend', '<div role="dialog"><button>Unblock</button><button>Cancel</button></div>');
+            doc.querySelector('[role="dialog"] button').onclick = () => {
+                doc.querySelector('main').innerHTML = '<button aria-label="Follow @alice">Follow</button>';
+            };
+        };
 
         const result = await cmd.func(page, { username: 'alice' });
 

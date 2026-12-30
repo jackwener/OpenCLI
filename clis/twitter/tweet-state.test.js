@@ -137,3 +137,42 @@ it.each([true, false])('waits for a delayed bookmark update only on the requeste
         win.close();
     }
 });
+
+describe('modern X aria-label layout (no data-testid, no <time>)', () => {
+    it.each([
+        ['retweet', '15768 reposts. Repost', '15769 reposts. Reposted', 'Repost', 'Tweet successfully retweeted.'],
+        ['like', '65985 Likes. Like', '65986 Likes. Liked', null, 'Tweet successfully liked.'],
+        ['bookmark', '9740 Bookmarks. Bookmark', '9741 Bookmarks. Bookmarked', null, 'Tweet successfully bookmarked.'],
+    ])('executes twitter %s using aria-label controls without data-testid', async (command, beforeLabel, afterLabel, menuText, expectedMsg) => {
+        const html = `<article><a href="${url}">10:45 AM · Dec 25, 2026</a><button aria-label="${beforeLabel}"></button></article>`;
+        const { dom, page } = createInteractiveTwitterDomPage(html, url);
+        const doc = dom.window.document;
+        const btn = doc.querySelector('button');
+        btn.onclick = () => {
+            if (!menuText) {
+                btn.setAttribute('aria-label', afterLabel);
+                return;
+            }
+            doc.body.insertAdjacentHTML('beforeend', `<div role="menuitem">${menuText}</div>`);
+            doc.body.lastElementChild.onclick = () => {
+                btn.setAttribute('aria-label', afterLabel);
+            };
+        };
+        await expect(run(page, command)).resolves.toEqual([{ status: 'success', message: expectedMsg }]);
+    });
+
+    it('matches a modern X focal video/sort-replies card with a Tailwind button Repost popup and reply quoting the focal tweet', async () => {
+        const focal = `<article><a href="${url}/video/1">Video</a><button aria-label="15771 reposts. Repost"></button><button aria-label="9741 Bookmarks. Bookmark"></button><button aria-label="Sort replies: Relevant"></button></article>`;
+        const reply = `<article><a href="${url}">quoted</a><button aria-label="2 reposts. Repost"></button></article>`;
+        const { dom, page } = createInteractiveTwitterDomPage(focal + reply, url);
+        const doc = dom.window.document;
+        const btn = doc.querySelector('article button[aria-label*="Repost"]');
+        btn.onclick = () => {
+            doc.body.insertAdjacentHTML('beforeend', '<button><div class="relative min-w-0 flex-1">Repost</div></button>');
+            doc.body.lastElementChild.onclick = () => {
+                btn.setAttribute('aria-label', '15772 reposts. Reposted');
+            };
+        };
+        await expect(run(page, 'retweet')).resolves.toEqual([{ status: 'success', message: 'Tweet successfully retweeted.' }]);
+    });
+});

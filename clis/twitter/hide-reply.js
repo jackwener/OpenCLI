@@ -9,6 +9,7 @@ cli({
     domain: 'x.com',
     strategy: Strategy.UI,
     browser: true,
+    navigateBefore: false,
     args: [
         { name: 'url', type: 'string', required: true, positional: true, help: 'The URL of the reply tweet to hide' },
     ],

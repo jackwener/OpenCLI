@@ -18,29 +18,57 @@ async function chooseMenuAction({ findTargetArticle, owned, usable, statusId }, 
             return read();
         };
         const controls = selector => Array.from(document.querySelectorAll(selector));
+        const isHydrated = (el) => {
+            const bodyHasReact = Object.getOwnPropertyNames(document.body).some(k => k.startsWith('__react'));
+            if (!bodyHasReact) return true;
+            return Object.getOwnPropertyNames(el).some(k => k.startsWith('__react'));
+        };
         const unique = nodes => nodes.length === 1 && usable(nodes[0]) ? nodes[0] : null;
         let article;
         const caret = () => {
             article = onRoute() && findTargetArticle();
             if (!article) return null;
+            const pendingSsr = article.closest('section')?.querySelector('template[id^="B:"]');
+            if (pendingSsr) return null;
             const carets = owned(article, '[data-testid="caret"]');
-            return unique(carets.length ? carets : owned(article, 'button,[role="button"]')
-                .filter(el => /^(More|更多)$/.test(el.getAttribute('aria-label')?.trim())));
+            const found = unique(carets.length ? carets : owned(article, 'button,[role="button"]')
+                .filter(el => /^(?:More|More options|More actions|更多)$/i.test(el.getAttribute('aria-label')?.trim() || '')));
+            return found && isHydrated(found) ? found : null;
         };
-        const more = await poll(caret, hide ? 40 : 20);
+        const more = await poll(caret, 40);
         if (!article) return fail('Could not find the tweet card matching the requested URL.');
         if (!more || more !== caret()) return fail('Could not find the "More" context menu on the matched tweet. Are you sure you are logged in and looking at a valid tweet?');
 
         const stillTarget = () => onRoute() && findTargetArticle() === article;
         const confirmSelector = '[data-testid="confirmationSheetConfirm"]';
+        const findConfirmButtons = () => {
+            const byTid = controls(confirmSelector).filter(usable);
+            if (byTid.length) return byTid;
+            const dialogBtns = [];
+            for (const dialog of controls('[role="dialog"], [role="alertdialog"]')) {
+                if (!usable(dialog)) continue;
+                for (const btn of dialog.querySelectorAll('button, [role="button"]')) {
+                    if (!usable(btn)) continue;
+                    const text = (btn.textContent || btn.getAttribute('aria-label') || '').trim();
+                    if (/^(?:delete|confirm|删除|刪除|确认|確認)$/i.test(text)) dialogBtns.push(btn);
+                }
+            }
+            return dialogBtns;
+        };
         if (document.querySelector(confirmSelector)) return fail('A confirmation is already open.');
-        const items = () => controls('[role="menuitem"]');
-        const existing = new Set(items());
+        const menuItems = () => controls('[role="menuitem"]');
+        const portalItems = () => controls('[role="menuitem"], button, [role="button"]');
+        const existing = new Set(portalItems());
         const isHide = item => item.dataset.testid === 'hideReply'
             || /^(?:Hide reply|隐藏回复|隱藏回覆)$/i.test(item.textContent.trim());
         const isDelete = item => item.querySelector('svg path[d^="M16 6V4.5"]')
-            || /^(?:delete|удалить|видалити|löschen|supprimer|eliminar|elimina|cancella|borrar|excluir|apagar|sil|verwijderen|usuń|ta bort|slett|slet|poista|smazat|törlés|șterge|διαγραφή|xóa|hapus|padam|删除|刪除|削除|삭제|حذف|מחק|हटाएं|ลบ)$/i.test(item.textContent.trim());
-        const candidates = () => items().filter(hide ? isHide : isDelete);
+            || /^(?:delete(?: post| tweet)?|удалить|видалити|löschen|supprimer|eliminar|elimina|cancella|borrar|excluir|apagar|sil|verwijderen|usuń|ta bort|slett|slet|poista|smazat|törlés|șterge|διαγραφή|xóa|hapus|padam|删除|刪除|削除|삭제|حذف|מחק|हटाएं|ลบ)$/i.test(item.textContent.trim());
+        const matcher = hide ? isHide : isDelete;
+        const candidates = () => {
+            const byRole = menuItems().filter(matcher);
+            if (byRole.length) return byRole;
+            return portalItems().filter(item => !existing.has(item) && !item.closest('article') && matcher(item));
+        };
         const fresh = () => unique(candidates().filter(item => !existing.has(item)));
         const belongs = (item, selector) => !item.closest('article') || owned(article, selector).includes(item);
         more.click();
@@ -51,7 +79,7 @@ async function chooseMenuAction({ findTargetArticle, owned, usable, statusId }, 
             // A standalone reply can lack moderation controls. Try the same reply
             // once in its parent conversation, only before any hide attempt.
             if (tweetId === routeId && !candidates().length) {
-                const column = article.closest('[data-testid="primaryColumn"]');
+                const column = article.closest('[data-testid="primaryColumn"], main');
                 const posts = Array.from(column?.querySelectorAll('article') ?? []).filter(post => !post.parentElement.closest('article'));
                 const parent = posts[posts.indexOf(article) - 1];
                 const times = parent && owned(parent, 'time');
@@ -63,16 +91,16 @@ async function chooseMenuAction({ findTargetArticle, owned, usable, statusId }, 
             }
             return fail('Could not find "Hide reply" option. This may not be a reply on your tweet.');
         }
-        if (submit !== fresh() || !belongs(submit, '[role="menuitem"]')) return fail('The requested menu item changed.');
+        if (submit !== fresh() || !belongs(submit, '[role="menuitem"], button, [role="button"]')) return fail('The requested menu item changed.');
         if (!hide) {
             submit.click();
-            const sheet = () => unique(controls(confirmSelector));
+            const sheet = () => unique(findConfirmButtons());
             submit = await poll(sheet);
             if (!submit) return fail('Delete confirmation dialog did not appear.');
             if (!stillTarget() || submit !== sheet() || !belongs(submit, confirmSelector)) return fail('The requested tweet changed before confirmation.');
         }
 
-        const alerts = () => controls('[role="alert"], [data-testid="toast"]');
+        const alerts = () => controls('[role="alert"], [role="status"], [data-testid="toast"]');
         const previous = new Set(alerts());
         const receipt = hide
             ? /^(?:(?:this |the )?reply (?:was |has been )?hidden|(?:此|这条|這則)?(?:回复|回覆)已(?:被)?(?:隐藏|隱藏)|已(?:隐藏回复|隱藏回覆))[.!。]?$/iu
@@ -82,9 +110,12 @@ async function chooseMenuAction({ findTargetArticle, owned, usable, statusId }, 
         const confirmed = await poll(() => {
             if (hide) {
                 if (!onRoute() || (article.isConnected && !stillTarget())) return false;
-            } else if (article.isConnected || findTargetArticle()) return false;
+            } else {
+                if (article.isConnected || findTargetArticle()) return false;
+                if (!onRoute()) return true;
+            }
             return alerts().some(el => !previous.has(el) && usable(el) && receipt.test(el.textContent.trim()));
-        });
+        }, 32);
         return confirmed ? { ok: true, message: hide ? 'Reply successfully hidden.' : 'Tweet successfully deleted.' }
             : { ok: false, unconfirmed: true };
     } catch {
@@ -106,7 +137,6 @@ export async function runTweetMenu(page, url, action) {
     const target = parseTweetUrl(url);
     const visit = async route => {
         await page.goto(route.url);
-        await page.wait({ selector: '[data-testid="primaryColumn"]' });
         return unwrapBrowserResult(await evaluateOnce(page, buildMenuScript(target.id, action, route.id)));
     };
     let result = await visit(target);

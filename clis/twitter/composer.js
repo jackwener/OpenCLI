@@ -51,9 +51,9 @@ async function actOnComposer({ mode, id, mark, fallback, images, phase, text, de
         const parent = route.searchParams.get('in_reply_to');
         const quote = route.searchParams.get('url');
         const compose = /^\/compose\/(?:post|tweet)\/?$/.test(route.pathname);
-        const fromStatus = fallback && mode === 'reply' && statusId(route.href) === id;
+        const fromStatus = fallback && (mode === 'reply' || mode === 'quote') && statusId(route.href) === id;
         if (!compose && !fromStatus) {
-            if (prepare && !fallback && mode === 'reply' && route.pathname === '/home') continue;
+            if (prepare && !fallback && (mode === 'reply' || mode === 'quote') && route.pathname === '/home') continue;
             return fail('The X composer route changed.');
         }
         if ((parent && (mode !== 'reply' || parent !== id)) || (quote && (mode !== 'quote' || statusId(quote) !== id))) {
@@ -67,14 +67,32 @@ async function actOnComposer({ mode, id, mark, fallback, images, phase, text, de
         if (!editors.length && prepare) continue;
         if (editors.length !== 1) return fail('Could not identify one active X editor.');
         const box = editors[0];
-        const root = dialog || box.closest('form,[data-testid="primaryColumn"]');
+        const root = dialog || box.closest('form,[data-testid="primaryColumn"],main');
         if (!root || (!prepare && root.__opencliComposer !== mark)) return fail('The active X composer changed.');
+        const extractLinkId = (a) => {
+            const direct = statusId(a.href);
+            if (direct) return direct;
+            try {
+                const parsed = new URL(a.href, location.origin);
+                const base = parsed.pathname.replace(/\/(?:analytics|retweets|quotes|likes|history|photo\/\d+|video\/\d+)\/?$/, '');
+                return statusId(parsed.origin + base);
+            } catch {
+                return null;
+            }
+        };
         const cards = all(root, 'article, [data-testid="quoteTweet"], [data-testid="card.wrapper"], div[role="link"]');
-        const targetLinks = new Set(cards.flatMap(card => all(card, 'a[href*="/status/"]')
-            .filter(a => !a.closest('[data-testid="tweetText"],[contenteditable="true"]'))
-            .map(a => statusId(a.href)).filter(Boolean)));
+        const cardLinkIds = cards.flatMap(card => all(card, 'a[href*="/status/"]')
+            .filter(a => !a.closest('[data-testid="tweetText"],[contenteditable="true"],textarea'))
+            .map(extractLinkId).filter(Boolean));
+        const rootLinkIds = cardLinkIds.length ? cardLinkIds : all(root, 'a[href*="/status/"]')
+            .filter(a => !a.closest('[data-testid="tweetText"],[contenteditable="true"],textarea'))
+            .map(extractLinkId).filter(Boolean);
+        const targetLinks = new Set(rootLinkIds);
         if ([...targetLinks].some(link => link !== id)) return fail('The X composer contains another post.');
-        if (mode === 'quote' && !targetLinks.has(id)) {
+        const hasModernQuotePreview = mode === 'quote'
+            && ((quote && statusId(quote) === id) || fallback)
+            && Boolean(root.querySelector('article, [data-testid="quoteTweet"], a[href^="/"], img, time'));
+        if (mode === 'quote' && !targetLinks.has(id) && !hasModernQuotePreview) {
             if (prepare) continue;
             return fail('The quoted post is no longer attached.');
         }
@@ -166,15 +184,70 @@ function requireReady(outcome) {
         'Inspect the active X composer, target and any existing draft before retrying.');
 }
 
+// Serialized into the page. Poll only before opening the composer; keep the
+// final target/action proof synchronous with the one opening click.
+async function openTargetQuote(findTargetArticle, owned, onTargetRoute, iterations, pollMs) {
+    const visible = (el) => !!el && el.isConnected
+        && !el.closest('[hidden], [aria-hidden="true"]')
+        && getComputedStyle(el).visibility !== 'hidden'
+        && (el.offsetParent !== null || el.getClientRects().length > 0);
+    const isHydrated = (el) => {
+        const bodyHasReact = Object.getOwnPropertyNames(document.body).some(k => k.startsWith('__react'));
+        if (!bodyHasReact) return true;
+        return Object.getOwnPropertyNames(el).some(k => k.startsWith('__react'));
+    };
+    const quoteMenuRe = /^(?:quote|quote post|quote tweet|引用|引用帖子|引用推文|引用リポスト|인용|citar|citer|цитировать)$/i;
+    for (let i = 0; i < iterations; i++) {
+        if (!onTargetRoute()) {
+            return { ok: false, message: 'The target tweet page changed before its Quote action was ready.' };
+        }
+        const article = findTargetArticle();
+        const pendingSsr = article?.closest('section')?.querySelector('template[id^="B:"]');
+        if (visible(article) && !pendingSsr && !Array.from(document.querySelectorAll('[role="dialog"]')).some(visible)) {
+            const byTid = owned(article, '[data-testid="retweet"], [data-testid="unretweet"]').filter(el => visible(el) && isHydrated(el));
+            const buttons = byTid.length ? byTid : owned(article, 'button[aria-label], [role="button"][aria-label]')
+                .filter(el => visible(el) && isHydrated(el) && /(?:^|[.\s])(?:repost|reposted|retweet|retweeted)$/i.test((el.getAttribute('aria-label') || '').trim()));
+            if (buttons.length === 1 && !buttons[0].matches(':disabled,[aria-disabled="true"]')) {
+                const existing = new Set(Array.from(document.querySelectorAll('[role="menuitem"], a, button, [role="button"]')));
+                buttons[0].click();
+                for (let j = 0; j < 20; j++) {
+                    await new Promise(resolve => setTimeout(resolve, 250));
+                    const fresh = Array.from(document.querySelectorAll('[role="menuitem"], a, button, [role="button"]'))
+                        .filter(el => !existing.has(el) && !el.closest('article') && visible(el));
+                    const matched = fresh.filter(el => {
+                        const text = (el.textContent || el.getAttribute('aria-label') || '').trim();
+                        const href = el.getAttribute('href') || '';
+                        return quoteMenuRe.test(text) || /^\/compose\/(?:post|tweet)/i.test(href);
+                    });
+                    const quoteItems = matched.filter(el => !matched.some(other => other !== el && other.contains(el)));
+                    if (quoteItems.length === 1) {
+                        quoteItems[0].click();
+                        return { ok: true };
+                    }
+                }
+                const diag = Array.from(document.querySelectorAll('[role="menuitem"], a, button, [role="button"]'))
+                    .filter(el => !existing.has(el) && !el.closest('article') && visible(el))
+                    .slice(0, 6)
+                    .map(el => `${el.tagName}:${(el.textContent || el.getAttribute('aria-label') || '').trim()}:${el.getAttribute('href') || ''}`)
+                    .join(' | ');
+                return { ok: false, message: `Could not find Quote option in the Repost menu.${diag ? ` [fresh: ${diag}]` : ''}` };
+            }
+        }
+        await new Promise(resolve => setTimeout(resolve, pollMs));
+    }
+    return { ok: false, message: 'Could not find a unique ready Repost/Quote action on the target tweet.' };
+}
+
 async function openComposer(page, context, target, act) {
     const options = { waitUntil: 'load', settleMs: 2500 };
     await page.goto(composeUrl(context.mode, target), options);
     const ready = await act('prepare');
-    if (context.mode !== 'reply' || ready?.reason !== 'missing') return requireReady(ready);
+    if ((context.mode !== 'reply' && context.mode !== 'quote') || ready?.reason !== 'missing') return requireReady(ready);
     await page.goto(`https://x.com/i/status/${target.id}`, options);
+    const opener = context.mode === 'quote' ? openTargetQuote : openTargetReply;
     const opened = unwrapBrowserResult(await evaluateOnce(page, `(() => {
         ${buildTwitterArticleScopeSource(target.id)}
-        return (${openTargetReply.toString()})(findTargetArticle, __twOwned,
+        return (${opener.toString()})(findTargetArticle, __twOwned,
             () => __twGetStatusIdFromHref(window.location.href) === tweetId, 60, 250);
     })()`));
     requireReady(opened);
@@ -266,6 +339,34 @@ async function confirm(page, context, text, capture, clickedAt) {
     throw uncertain();
 }
 
+async function settleComposerAfterPublish(page) {
+    // Give X's React UI up to 2s after CreateTweet 200 to unmount the composer
+    // modal and detach its beforeunload draft-protection listener before OpenCLI
+    // parks/closes the tab (prevents Chrome's "Leave site? Leave / Stay" dialog).
+    const checkSettled = `(() => {
+        const boxes = Array.from(document.querySelectorAll('[data-testid="tweetTextarea_0"], [role="dialog"] textarea'))
+            .filter(el => !el.closest('[hidden],[aria-hidden="true"]') && (el.offsetParent !== null || el.getClientRects().length > 0));
+        const hasDraft = boxes.some(el => ((el.value ?? el.textContent ?? '').trim().length > 0));
+        if (!hasDraft) {
+            try { window.onbeforeunload = null; } catch {}
+        }
+        return !hasDraft;
+    })()`;
+    for (let i = 0; i < 8; i++) {
+        try {
+            const settled = unwrapBrowserResult(await page.evaluate(checkSettled));
+            if (settled === true) return;
+        } catch {
+            return;
+        }
+        try {
+            await (page.sleep ? page.sleep(0.25) : page.wait(0.25));
+        } catch {
+            return;
+        }
+    }
+}
+
 async function submit(page, context, text, act, capture) {
     if (capture) await page.readNetworkCapture();
     const clicked = await act('submit').catch(() => { throw uncertain(); });
@@ -273,6 +374,7 @@ async function submit(page, context, text, act, capture) {
     if (!Number.isFinite(clicked?.clickedAt) || clicked.ok !== true) throw uncertain();
     const receipt = await confirm(page, context, text, capture, clicked.clickedAt).catch(() => { throw uncertain(); });
     if (receipt.failure) throw new CommandExecutionError('X reported that the post failed.', 'Review the error shown in the X composer.');
+    await settleComposerAfterPublish(page);
     return receipt;
 }
 
