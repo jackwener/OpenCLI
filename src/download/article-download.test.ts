@@ -249,6 +249,31 @@ describe('downloadArticle', () => {
       expect(md).toContain('bottom');
     });
 
+    it('leaves the lines of code blocks alone while cleaning the text around them', async () => {
+      const code = 'steps:\n-\n  name: build\n\n\nnote: two spaces  \nend: 1';
+      const markdown = await runAndRead(
+        `<p>before</p><p>·</p><pre><code class="language-yaml">${code}</code></pre>`
+        + `<p>·</p><ul><li><pre><code>${code}</code></pre></li></ul><p>after</p>`,
+      );
+      expect(markdown).toContain(`before\n\n\`\`\`yaml\n${code}\n\`\`\`\n\n-`);
+      expect(markdown).toContain('    -\n      name: build\n    \n    \n    note: two spaces  \n');
+      expect(markdown).not.toContain('·');
+      expect(markdown).toMatch(/```\n\nafter$/);
+    });
+
+    it('restores pre-extracted code blocks without changing their lines', async () => {
+      const code = 'def a():\n    pass\n\n\ndef b():\n    pass';
+      const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'opencli-article-code-'));
+      tempDirs.push(tempDir);
+      const result = await downloadArticle({
+        title: 'Blank lines',
+        contentHtml: '<p>before</p><p>CODEBLOCK-PLACEHOLDER-0</p><p>after</p>',
+        codeBlocks: [{ lang: 'python', code }],
+      }, { output: tempDir, downloadImages: false });
+      const markdown = fs.readFileSync(result[0].saved, 'utf8');
+      expect(markdown).toContain(`before\n\n\`\`\`python\n${code}\n\`\`\`\n\nafter`);
+    });
+
     it('strips page chrome (header / footer / nav / aside)', async () => {
       const md = await runAndRead(
         '<header><p>page-header-text</p></header>' +
