@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { JSDOM } from 'jsdom';
 import { buildLocatorEvaluateJs, type LocatorEvaluateOptions } from './locator-engine.js';
-import type { LocatorSpec } from './target-syntax.js';
+import { parsePlaywrightSelector, type LocatorSpec } from './target-syntax.js';
 
 const pages: JSDOM[] = [];
 afterEach(() => {
@@ -241,6 +241,24 @@ describe('locator-engine: exact, regex, chain, nth, and visible-first disambigua
 
     const lastBtn = evalLocator(dom, { role: 'button', name: 'Delete', nth: -1 }, { requireUnique: true });
     expect(lastBtn.resolved?.id).toBe('b3');
+  });
+
+  it('applies each :has-text() to its own element when resolving a selector', () => {
+    const dom = createPage(`
+      <table>
+        <tr><td>Order 1001</td><td><button id="cancel-1001">Cancel</button></td></tr>
+        <tr><td>Order 1002</td><td>Shipped</td></tr>
+      </table>
+    `);
+    const resolve = (selector: string) => {
+      const { result, resolved } = evalLocator(dom, parsePlaywrightSelector(selector)!);
+      return result.error?.code ?? resolved?.id;
+    };
+
+    // The shipped order has no Cancel button: never fall back to another row's button.
+    expect(resolve('tr:has-text("Order 1002") button:has-text("Cancel")')).toBe('semantic_not_found');
+    expect(resolve('tr:has-text("Order 1001") button:has-text("Cancel")')).toBe('cancel-1001');
+    expect(resolve(':nth-match(tr:has-text("Order") button, 1)')).toBe('cancel-1001');
   });
 
   it('pierces open Shadow DOM roots across CSS, semantic role, and chained queries', () => {

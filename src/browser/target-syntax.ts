@@ -3,6 +3,8 @@
  * Playwright selector strings into a canonical `LocatorSpec` AST.
  */
 
+import { TargetError } from './target-errors.js';
+
 export interface SerializedRegex {
   source: string;
   flags: string;
@@ -420,11 +422,27 @@ function extractEnginePrefix(step: string): { engine: string; isInternal: boolea
   return { engine, isInternal, body: m[3] };
 }
 
+function stepsOf(spec: LocatorSpec): LocatorSpec[] {
+  return spec.chain ?? [spec];
+}
+
+function unsupportedTextSelector(selector: string, reason: string): TargetError {
+  return new TargetError({
+    code: 'invalid_selector',
+    message: `Unsupported selector ${selector}: ${reason}`,
+    hint: 'Put the text condition on the element that has the text and continue with a space or ">>", e.g. tr:has-text("Order 1") button.',
+  });
+}
+
 /**
  * Parse Playwright CSS pseudo-classes:
  *   `button:has-text("Save")`, `div:has-text(/save/i)`, `div:has-not-text("Draft")`,
  *   `:text("Save")`, `button:text("Save")`, `:text-is("Save")`,
  *   `:text-matches("save", "i")`, `:nth-match(button, 1)`
+ *
+ * A text condition describes the element it is written on, so what follows that
+ * element becomes a further step: `tr:has-text("A") button` is parsed exactly
+ * like `tr:has-text("A") >> button`.
  */
 function parsePlaywrightPseudoCss(step: string): LocatorSpec | null {
   const trimmed = step.trim();
@@ -459,7 +477,9 @@ function parsePlaywrightPseudoCss(step: string): LocatorSpec | null {
     if (oneBased < 1) return null;
     const base = parseChainStep(subSel);
     if (!base) return null;
-    return { ...base, nth: oneBased - 1 };
+    const baseSteps = [...stepsOf(base)];
+    baseSteps.push({ ...baseSteps.pop(), nth: oneBased - 1 });
+    return baseSteps.length === 1 ? baseSteps[0] : { chain: baseSteps };
   }
 
   // Scan top-level for `:has-text(`, `:has-not-text(`, `:text-is(`, `:text-matches(`, `:text(`
@@ -467,13 +487,35 @@ function parsePlaywrightPseudoCss(step: string): LocatorSpec | null {
   let rest = trimmed;
   let cssParts = '';
   let matchedAny = false;
-  const spec: LocatorSpec = {};
+  let spec: LocatorSpec = {};
+  const steps: LocatorSpec[] = [];
+  const filters: LocatorSpec[] = []; // more conditions on the current element, e.g. `tr:has-text("a"):has-text("b")`
+  const listParts: LocatorSpec[] = []; // finished parts of a comma list
+  let paren = 0;
+
+  const endStep = () => {
+    // Without a query a step would filter the previous matches instead of searching inside them.
+    const css = cssParts.trim() || (spec.text === undefined && !spec.textRegex ? '*' : '');
+    steps.push(css ? { ...spec, css } : spec, ...filters.splice(0));
+    spec = {};
+    cssParts = '';
+  };
+  const endListPart = () => {
+    endStep();
+    listParts.push(steps.length === 1 ? steps[0] : { chain: [...steps] });
+    steps.length = 0;
+  };
 
   let cursor = 0;
   let quote: '"' | "'" | null = null;
   let bracket = 0;
   while (cursor < rest.length) {
     const ch = rest[cursor];
+    if (ch === '\\' && !quote) {
+      cssParts += rest.slice(cursor, cursor + 2);
+      cursor += 2;
+      continue;
+    }
     if (quote) {
       if (ch === '\\') {
         cssParts += rest.slice(cursor, cursor + 2);
@@ -493,11 +535,35 @@ function parsePlaywrightPseudoCss(step: string): LocatorSpec | null {
     }
     if (ch === '[') { bracket++; cssParts += ch; cursor++; continue; }
     if (ch === ']') { if (bracket > 0) bracket--; cssParts += ch; cursor++; continue; }
+    if (bracket === 0) {
+      if (ch === '(') paren++;
+      else if (ch === ')') paren--;
+      else if (ch === ',' && paren === 0) {
+        endListPart();
+        cursor += /^,\s*/.exec(rest.slice(cursor))![0].length;
+        continue;
+      }
+    }
+
+    // Combinator after an element that has a text condition: the rest is a new step.
+    const scoped = steps.length > 0 || filters.length > 0 || Object.keys(spec).length > 0;
+    const combinator = scoped && bracket === 0 && paren === 0
+      ? /^\s*([>+~]?)\s*/.exec(rest.slice(cursor))!
+      : null;
+    if (combinator?.[0] && rest[cursor + combinator[0].length] !== ',') {
+      if (combinator[1]) throw unsupportedTextSelector(trimmed, `"${combinator[1]}" cannot follow a text condition.`);
+      endStep();
+      cursor += combinator[0].length;
+      continue;
+    }
 
     if (ch === ':' && bracket === 0) {
       const lowerSlice = rest.slice(cursor).toLowerCase();
       const pseudo = PSEUDOS.find(p => lowerSlice.startsWith(p));
       if (pseudo) {
+        if (paren > 0) {
+          throw unsupportedTextSelector(trimmed, `${pseudo.slice(0, -1)} cannot be used inside :has(), :not() or :is().`);
+        }
         const argStart = cursor + pseudo.length;
         let j = argStart;
         let pQuote: '"' | "'" | null = null;
@@ -529,6 +595,22 @@ function parsePlaywrightPseudoCss(step: string): LocatorSpec | null {
         if (depth !== 0) return null;
         const argContent = rest.slice(argStart, j).trim();
         matchedAny = true;
+        if (/[\s>+~,]$/.test(cssParts)) {
+          // `main :text("x")`, `ul > :has-text("x")`: this element is written without a tag.
+          if (/[>+~,]\s*$/.test(cssParts)) cssParts += '*';
+          else endStep();
+        }
+        const elementSpec = spec;
+        const taken = pseudo === ':has-text('
+          ? spec.hasText !== undefined || spec.hasTextRegex
+          : pseudo === ':has-not-text('
+            ? spec.hasNotText !== undefined || spec.hasNotTextRegex
+            : spec.text !== undefined || spec.textRegex;
+        if (taken && pseudo.startsWith(':has-')) {
+          filters.push(spec = {});
+        } else if (taken) {
+          throw unsupportedTextSelector(trimmed, 'only one of :text(), :text-is() and :text-matches() can be used on an element.');
+        }
 
         if (pseudo === ':text-matches(') {
           // `:text-matches("pattern", "i")` or `:text-matches("pattern")`
@@ -585,6 +667,7 @@ function parsePlaywrightPseudoCss(step: string): LocatorSpec | null {
             }
           }
         }
+        spec = elementSpec;
 
         cursor = j + 1;
         continue;
@@ -596,6 +679,19 @@ function parsePlaywrightPseudoCss(step: string): LocatorSpec | null {
   }
 
   if (!matchedAny) return null;
+  if (listParts.length > 0) {
+    endListPart();
+    // `a:has-text("x"), b:has-text("x")` is one query with one condition.
+    const conditions = new Set(listParts.map(part => JSON.stringify({ ...part, css: '' })));
+    if (conditions.size > 1 || listParts.some(part => !part.css)) {
+      throw unsupportedTextSelector(trimmed, 'the parts of a comma list must have the same text condition.');
+    }
+    return { ...listParts[0], css: listParts.map(part => part.css).join(', ') };
+  }
+  if (steps.length > 0 || filters.length > 0) {
+    endStep();
+    return { chain: steps };
+  }
   const cleanCss = cssParts.trim();
   if (cleanCss) spec.css = cleanCss;
   return spec;
@@ -714,7 +810,7 @@ export function parsePlaywrightSelector(raw: string): LocatorSpec | null {
         nth: parsed.nth,
       };
     } else {
-      parsedSteps.push(parsed);
+      parsedSteps.push(...stepsOf(parsed));
     }
   }
 

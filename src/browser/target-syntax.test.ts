@@ -158,6 +158,31 @@ describe('parsePlaywrightSelector', () => {
     });
   });
 
+  it('keeps a text condition on the element it is written on', () => {
+    for (const [css, chained] of [
+      ['tr:has-text("A") button:has-text("B")', 'tr:has-text("A") >> button:has-text("B")'],
+      ['ul.list > li:has-text(/a > b, c/) .menu a', 'ul.list > li:has-text(/a > b, c/) >> .menu >> a'],
+      ['main :text("A")', 'main >> :text("A")'],
+      ['tr:has-text("A"):has-text("B")', 'tr:has-text("A") >> :has-text("B")'],
+    ]) {
+      expect(parsePlaywrightSelector(css), css).toEqual(parsePlaywrightSelector(chained));
+    }
+    // One condition shared by the whole list is still a single step.
+    expect(parsePlaywrightSelector('a:has-text("OK"), button:has-text("OK")')).toEqual({ css: 'a, button', hasText: 'OK' });
+  });
+
+  it.each([
+    'li:has-text("A") > a',
+    'li:has-text("A") + li',
+    'h2:has-text("A") ~ p',
+    'li:not(:has-text("A"))',
+    'tr:has(td:has-text("A")) button',
+    'a:has-text("A"), button:has-text("B")',
+    'button:text("A"):text("B")',
+  ])('rejects %s instead of matching something else', (selector) => {
+    expect(() => parsePlaywrightSelector(selector)).toThrow(expect.objectContaining({ code: 'invalid_selector' }));
+  });
+
   it('parses >> chained steps without splitting >> inside quotes, brackets, or regexes', () => {
     expect(parsePlaywrightSelector('dialog >> role=button[name="Save"]')).toEqual({
       chain: [
