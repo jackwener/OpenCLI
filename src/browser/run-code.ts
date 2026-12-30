@@ -220,6 +220,24 @@ function compileBrowserSnippet(
   }
 }
 
+function createCycleSafeReplacer(stringifyFunctionsAndSymbols: boolean) {
+  const ancestors: object[] = [];
+  return function (this: unknown, _key: string, v: unknown): unknown {
+    if (typeof v === 'bigint') return `${v.toString()}n`;
+    if (stringifyFunctionsAndSymbols && (typeof v === 'function' || typeof v === 'symbol')) {
+      return String(v);
+    }
+    if (typeof v === 'object' && v !== null) {
+      while (ancestors.length > 0 && ancestors[ancestors.length - 1] !== this) {
+        ancestors.pop();
+      }
+      if (ancestors.includes(v)) return '[Circular]';
+      ancestors.push(v);
+    }
+    return v;
+  };
+}
+
 function formatConsoleArg(value: unknown): string {
   if (typeof value === 'string') return value;
   if (value === undefined) return 'undefined';
@@ -228,16 +246,8 @@ function formatConsoleArg(value: unknown): string {
   if (typeof value === 'bigint') return `${value.toString()}n`;
   if (typeof value === 'symbol' || typeof value === 'function') return String(value);
   if (typeof value === 'object') {
-    const seen = new WeakSet<object>();
     try {
-      return JSON.stringify(value, (_key, v: unknown) => {
-        if (typeof v === 'bigint') return `${v.toString()}n`;
-        if (typeof v === 'object' && v !== null) {
-          if (seen.has(v)) return '[Circular]';
-          seen.add(v);
-        }
-        return v;
-      });
+      return JSON.stringify(value, createCycleSafeReplacer(false));
     } catch {
       return String(value);
     }
@@ -392,19 +402,10 @@ function applyResultBudget(
     };
   }
 
-  const seen = new WeakSet<object>();
   let sanitized: unknown;
   let serialized: string;
   try {
-    serialized = JSON.stringify(rawResult, (_key, v: unknown) => {
-      if (typeof v === 'bigint') return `${v.toString()}n`;
-      if (typeof v === 'function' || typeof v === 'symbol') return String(v);
-      if (typeof v === 'object' && v !== null) {
-        if (seen.has(v)) return '[Circular]';
-        seen.add(v);
-      }
-      return v;
-    }) ?? 'null';
+    serialized = JSON.stringify(rawResult, createCycleSafeReplacer(true)) ?? 'null';
     sanitized = JSON.parse(serialized);
   } catch {
     serialized = String(rawResult);
