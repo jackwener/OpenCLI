@@ -350,11 +350,15 @@ function collectTopLevelBoundaries(code: string): number[] {
     else if (ch === '[') bracket++;
     else if (ch === ']') { if (bracket > 0) bracket--; }
     else if (ch === '{') brace++;
-    else if (ch === '}') { if (brace > 0) brace--; }
-    else if (paren === 0 && bracket === 0 && brace === 0) {
+    else if (ch === '}') {
+      if (brace > 0) {
+        brace--;
+        if (paren === 0 && bracket === 0 && brace === 0 && i + 1 < code.length) {
+          offsets.push(i + 1);
+        }
+      }
+    } else if (paren === 0 && bracket === 0 && brace === 0) {
       if (ch === ';' || ch === '\n') {
-        offsets.push(i + 1);
-      } else if (ch === '}' && i + 1 < code.length) {
         offsets.push(i + 1);
       }
     }
