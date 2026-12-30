@@ -353,9 +353,17 @@ export async function isOnChatGPT(page) {
 
 // Comma-joined CSS selector list passed to page.wait({ selector }) so the
 // wait succeeds as soon as any composer flavour mounts (querySelectorAll
-// matches all of them). Tracks the most stable subset of COMPOSER_SELECTORS;
+// matches all of them). Tracks the structural subset of COMPOSER_SELECTORS;
 // we only need to know "the composer is ready", not which variant rendered.
-const COMPOSER_WAIT_SELECTOR = '#prompt-textarea, [data-testid="prompt-textarea"]';
+// The current composer is a ProseMirror editor without #prompt-textarea,
+// inside a form marked with its placement (home, thread). While the page
+// loads, a plain textarea stands in for it; that placeholder is not matched.
+const COMPOSER_WAIT_SELECTOR = [
+    'form[data-composer-placement] [contenteditable="true"][role="textbox"]',
+    'form[data-chatgpt-composer] .ProseMirror[contenteditable="true"]',
+    '#prompt-textarea',
+    '[data-testid="prompt-textarea"]',
+].join(', ');
 const CONVERSATION_LINK_SELECTOR = 'a[href*="/c/"]';
 const PROJECT_LINK_SELECTOR = 'a[href*="/g/g-p-"]';
 const TURN_SELECTOR = 'article[data-testid*="conversation-turn"], section[data-testid*="conversation-turn"], [data-chatgpt-search-unit-key]';
@@ -427,7 +435,11 @@ function conversationRoute(value) {
 export async function openChatGPTConversation(page, value) {
     const route = conversationRoute(value);
     await page.goto(CHATGPT_URL + route, { settleMs: 2000 });
-    await page.wait({ selector: COMPOSER_WAIT_SELECTOR, timeout: 8 });
+    try {
+        await page.wait({ selector: COMPOSER_WAIT_SELECTOR, timeout: 8 });
+    } catch {
+        // Composer didn't mount; prepareChatGPTPromptTarget checks the route and surfaces a typed composer error.
+    }
     return parseChatGPTConversationId(route);
 }
 

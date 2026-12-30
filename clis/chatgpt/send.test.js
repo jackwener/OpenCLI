@@ -10,11 +10,17 @@ afterEach(() => {
     for (const window of windows.splice(0)) window.close();
 });
 
-function fixture({ url = projectConversation, button = 'data-testid="send-button"' } = {}) {
+// The current ChatGPT composer: a ProseMirror editor without the legacy
+// #prompt-textarea id, inside a form marked with its placement.
+const CURRENT_COMPOSER = `<form data-composer-placement="thread">
+    <div class="ProseMirror" contenteditable="true" role="textbox" data-composer-markdown></div>`;
+
+function fixture({ url = projectConversation, button = 'data-testid="send-button"', markup = 'legacy' } = {}) {
     const dom = new JSDOM(`
         <main></main>
-        <form data-chatgpt-composer>
-            <textarea id="prompt-textarea"></textarea>
+        ${markup === 'current' ? CURRENT_COMPOSER
+            : markup === 'pending' ? '<textarea id="pending-conversation-input"></textarea><form>'
+                : '<form data-chatgpt-composer><textarea id="prompt-textarea"></textarea>'}
             <button type="button" ${button}></button>
         </form>
     `, { url, runScripts: 'outside-only' });
@@ -23,7 +29,7 @@ function fixture({ url = projectConversation, button = 'data-testid="send-button
     windows.push(window);
     window.HTMLElement.prototype.getBoundingClientRect = () => ({ left: 0, top: 0, width: 120, height: 40 });
     window.HTMLElement.prototype.scrollIntoView = () => {};
-    const composer = document.querySelector('textarea');
+    const composer = document.querySelector('textarea, [contenteditable]');
     const send = document.querySelector('button');
     const setUrl = (target) => dom.reconfigure({ url: target });
     const page = {
@@ -31,7 +37,10 @@ function fixture({ url = projectConversation, button = 'data-testid="send-button
         evaluateOnce: vi.fn(async (script) => window.eval(script)),
         goto: vi.fn(async (target) => setUrl(target)),
         wait: vi.fn(async () => {}),
-        nativeType: vi.fn(async (text) => { composer.value = text; }),
+        nativeType: vi.fn(async (text) => {
+            if (composer instanceof window.HTMLTextAreaElement) composer.value = text;
+            else composer.textContent = text;
+        }),
     };
     const appendMessage = (id, text, { role = 'user', searchUnit = false, hidden = false } = {}) => {
         const message = document.createElement('div');
@@ -73,6 +82,38 @@ describe('chatgpt send to an existing conversation', () => {
 
         await expect(result).resolves.toEqual([{ Status: 'Success', InjectedText: prompt, conversation_id: 'synthetic-chat', conversation_url: projectConversation }]);
         expect(click).toHaveBeenCalledTimes(1);
+    });
+
+    it('opens the conversation when the composer has only the current structure', async () => {
+        const f = fixture({ url: 'https://chatgpt.com/', markup: 'current' });
+        // Like page.wait({ selector }), fail when nothing matches the selector.
+        f.page.wait.mockImplementation(async (options) => {
+            const selector = options?.selector;
+            if (selector && !f.composer.ownerDocument.querySelector(selector)) throw new Error(`Selector not found: ${selector}`);
+        });
+        f.page.goto.mockImplementation(async (url) => f.setUrl(url));
+        const click = vi.fn(() => f.appendMessage('new', prompt));
+        f.send.onclick = click;
+
+        await expect(sendCommand.func(f.page, { prompt, conversation: projectConversation }))
+            .resolves.toEqual([{ Status: 'Success', InjectedText: prompt, conversation_id: 'synthetic-chat', conversation_url: projectConversation }]);
+        expect(click).toHaveBeenCalledTimes(1);
+    });
+
+    it('reports a typed error when the composer never finishes loading', async () => {
+        const f = fixture({ url: 'https://chatgpt.com/', markup: 'pending' });
+        f.page.wait.mockImplementation(async (options) => {
+            const selector = options?.selector;
+            if (selector && !f.composer.ownerDocument.querySelector(selector)) throw new Error(`Selector not found: ${selector}`);
+        });
+        f.page.goto.mockImplementation(async (url) => f.setUrl(url));
+        const click = vi.fn();
+        f.send.onclick = click;
+
+        await expect(sendCommand.func(f.page, { prompt, conversation: projectConversation }))
+            .rejects.toMatchObject({ code: 'COMMAND_EXEC' });
+        expect(f.page.nativeType).not.toHaveBeenCalled();
+        expect(click).not.toHaveBeenCalled();
     });
 
     it.each([
