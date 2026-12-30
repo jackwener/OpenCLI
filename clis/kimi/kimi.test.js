@@ -12,7 +12,11 @@ import './usage.js';
 function makePage(evaluateResults = []) {
     const queue = [...evaluateResults];
     return {
-        evaluate: vi.fn(async () => (queue.length ? queue.shift() : null)),
+        evaluate: vi.fn(async () => {
+            const result = queue.length ? queue.shift() : null;
+            if (result instanceof Error) throw result;
+            return result;
+        }),
         goto: vi.fn(async () => {}),
         wait: vi.fn(async () => {}),
     };
@@ -220,18 +224,16 @@ describe('kimi write postconditions', () => {
         }
     });
 
-    it('ask throws typed timeout instead of returning a timeout success row', async () => {
-        const page = makePage([
-            'https://www.kimi.com/',
-            [],
-            'https://www.kimi.com/',
-            0,
-            { ok: true },
-            { ok: true },
-            true,
-            [],
-            [],
+    function makeAskPage(polls) {
+        return makePage([
+            'https://www.kimi.com/', [], // initial transcript
+            'https://www.kimi.com/', 0, { ok: true }, { ok: true }, true, // verified send
+            ...polls,
         ]);
+    }
+
+    it('ask throws typed timeout instead of returning a timeout success row', async () => {
+        const page = makeAskPage([[], []]);
         let now = 1_000;
         const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => {
             now += 2_000;
@@ -245,15 +247,26 @@ describe('kimi write postconditions', () => {
         }
     });
 
+    it.each([
+        { reason: 'Kimi is still generating', replies: ['draft', 'draft', 'draft', 'draft'], generating: true },
+        { reason: 'the reply keeps changing', replies: ['one', 'two', 'three', 'four'], generating: false },
+        { reason: 'the reply stabilizes too late', replies: ['draft', 'done', 'done', 'done'], generating: false },
+        { reason: 'the generation check fails', replies: ['draft', 'draft', 'draft', 'draft'], generating: new Error('probe failed') },
+    ])('ask times out instead of returning a partial reply when $reason', async ({ replies, generating }) => {
+        const page = makeAskPage(replies.flatMap((text) => [[{ role: 'Assistant', text }], generating]));
+        // At 1.5 s per poll, only the first three observations fit in five seconds.
+        vi.useFakeTimers();
+        page.wait.mockImplementation(async (seconds) => { vi.advanceTimersByTime(seconds * 1000); });
+        try {
+            await expect(askCommand.func(page, { text: 'ping', timeout: 5 }))
+                .rejects.toBeInstanceOf(TimeoutError);
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
     it('ask waits for generation to stop before returning stable assistant text', async () => {
-        const page = makePage([
-            'https://www.kimi.com/',
-            [],
-            'https://www.kimi.com/',
-            0,
-            { ok: true },
-            { ok: true },
-            true,
+        const page = makeAskPage([
             [{ role: 'Assistant', text: '思考中' }],
             true,
             [{ role: 'Assistant', text: '思考中' }],
