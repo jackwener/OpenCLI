@@ -79,7 +79,7 @@ opencli xiaohongshu notifications
 opencli xiaohongshu download "https://www.xiaohongshu.com/search_result/<id>?xsec_token=..."
 opencli xiaohongshu download "https://xhslink.com/..."
 
-# Publish an ordinary image-text note
+# Publish an ordinary image-text note with up to 18 images
 opencli xiaohongshu publish "正文内容" --title "标题" --images ./a.jpg,./b.png
 
 # Publish a video note (topics must match exactly or the publish aborts; add --draft to save it without publishing)

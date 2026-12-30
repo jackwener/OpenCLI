@@ -43,7 +43,7 @@ import {
 export { topicLineCountScript } from './publish-helpers.js';
 
 const PUBLISH_URL = 'https://creator.xiaohongshu.com/publish/publish?from=menu_left&target=image';
-const MAX_IMAGES = 9;
+const MAX_IMAGES = 18;
 const MAX_TITLE_LEN = 20;
 const UPLOAD_SETTLE_MS = 3000;
 const CARD_TEXT_DELIM = '|||';
@@ -683,7 +683,7 @@ cli({
     args: [
         { name: 'content', required: true, positional: true, help: '笔记正文' },
         { name: 'title', required: true, help: '笔记标题 (最多20字)' },
-        { name: 'images', required: false, help: '图片路径，逗号分隔，最多9张 (jpg/png/gif/webp)' },
+        { name: 'images', required: false, help: `图片路径，逗号分隔，最多${MAX_IMAGES}张 (jpg/png/gif/webp)` },
         { name: 'card-text', required: false, help: `文字配图卡片文字，多张卡片用 ${CARD_TEXT_DELIM} 分隔，卡内换行用 \\n` },
         { name: 'card-style', required: false, help: `文字配图卡片样式，运行时按页面实际选项匹配；找不到会失败。省略时使用${DEFAULT_CARD_STYLE}。可选: ${CARD_STYLE_GUIDE.map(([n, s]) => `${n}(${s})`).join(' ')}` },
         { name: 'topics', required: false, help: '话题标签，逗号分隔，不含 # 号' },

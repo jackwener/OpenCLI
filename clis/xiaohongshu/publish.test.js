@@ -253,12 +253,12 @@ describe('xiaohongshu publish', () => {
             draft: false,
         })).rejects.toThrow('Failed to set title');
     });
-    it('prefers CDP setFileInput upload when the page supports it', async () => {
+    it.each([1, 18])('prefers CDP setFileInput for %i image(s)', async (count) => {
         const cmd = getRegistry().get('xiaohongshu/publish');
         expect(cmd?.func).toBeTypeOf('function');
         const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-xhs-publish-'));
-        const imagePath = path.join(tempDir, 'demo.jpg');
-        fs.writeFileSync(imagePath, Buffer.from([0xff, 0xd8, 0xff, 0xd9]));
+        const imagePaths = Array.from({ length: count }, (_, i) => path.join(tempDir, `${i}.jpg`));
+        for (const file of imagePaths) fs.writeFileSync(file, Buffer.from([0xff, 0xd8, 0xff, 0xd9]));
         const setFileInput = vi.fn().mockResolvedValue(undefined);
         const page = createPageMock([
             'https://creator.xiaohongshu.com/publish/publish?from=menu_left',
@@ -280,19 +280,31 @@ describe('xiaohongshu publish', () => {
         const result = await cmd.func(page, {
             title: 'CDP上传优先',
             content: '优先走 setFileInput 主路径',
-            images: imagePath,
+            images: imagePaths.join(','),
             topics: '',
             draft: false,
+        }).finally(() => {
+            fs.rmSync(tempDir, { recursive: true, force: true });
         });
-        expect(setFileInput).toHaveBeenCalledWith([imagePath], expect.stringContaining('input[type="file"][accept*="image"]'));
+        expect(setFileInput).toHaveBeenCalledWith(imagePaths, expect.stringContaining('input[type="file"][accept*="image"]'));
         const evaluateCalls = page.evaluate.mock.calls.map((args) => String(args[0]));
         expect(evaluateCalls.some((code) => code.includes('atob(img.base64)'))).toBe(false);
         expect(result).toEqual([
             {
                 status: '✅ 发布成功',
-                detail: '"CDP上传优先" · 1张图片 · 发布成功',
+                detail: `"CDP上传优先" · ${count}张图片 · 发布成功`,
             },
         ]);
+    });
+    it('rejects 19 images before navigating', async () => {
+        const page = createPageMock([]);
+        const cmd = getRegistry().get('xiaohongshu/publish');
+        await expect(cmd.func(page, {
+            title: 't',
+            content: 'c',
+            images: Array.from({ length: 19 }, (_, i) => `${i}.jpg`).join(','),
+        })).rejects.toThrow('Too many images: 19 (max 18)');
+        expect(page.goto).not.toHaveBeenCalled();
     });
     it('falls back to DataTransfer upload when CDP file injection is blocked by Chrome', async () => {
         const cmd = getRegistry().get('xiaohongshu/publish');
