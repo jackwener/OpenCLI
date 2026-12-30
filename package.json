@@ -54,7 +54,7 @@
     "start": "node dist/src/main.js",
     "start:bun": "bun dist/src/main.js",
     "preuninstall": "node -e \"fetch('http://127.0.0.1:19825/shutdown',{method:'POST',headers:{'X-OpenCLI':'1'},signal:AbortSignal.timeout(3000)}).catch(()=>{})\" || true",
-    "postinstall": "node scripts/postinstall.js || true; node scripts/fetch-adapters.js || true",
+    "postinstall": "node scripts/after-install.js",
     "typecheck": "tsc --noEmit",
     "check": "npm run build && npm run check:conventions && bash scripts/check-doc-coverage.sh --strict && node --test scripts/verify-release.test.mjs",
     "prepare": "node scripts/prepare.cjs",
