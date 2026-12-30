@@ -55,7 +55,7 @@ bounded by `timeout`. For example, `page.wait({ selector, timeout: 15 })`
 waits up to 15 seconds. Navigation `settleMs` and Playwright-named `Locator` / `IPage.waitFor*` methods (`waitForSelector`, `waitForURL`, `waitForFunction`, `waitForLoadState`) use milliseconds.
 
 - `src/runtime.ts` — shared command runtime and target resolution
-- `src/daemon.ts` / `src/browser/daemon-version.ts` / `src/browser/daemon-lifecycle.ts` — local bridge daemon and SemVer-monotonic takeover (never downgrades a newer running daemon)
+- `src/daemon.ts` / `src/daemon-log.ts` / `src/browser/daemon-version.ts` / `src/browser/daemon-lifecycle.ts` — local bridge daemon, rotating persistent JSONL lifecycle/disconnect log (`<configDir>/logs/daemon.log`, readable via `opencli daemon logs`), busy-guarded shutdown/drain (`opencli daemon stop|restart [--wait [seconds]] [--force]`), and SemVer-monotonic takeover (never downgrades a newer running daemon or interrupts an active stale daemon)
 - `src/doctor.ts` — browser bridge diagnostics
 - `src/session-lease.ts` / `src/site-slots.ts` — session leases and concurrent tab slot scheduling
 - `src/browser/` (`page.ts`, `base-page.ts`, `cdp.ts`, `target-syntax.ts`, `locator-engine.ts`, `locator.ts`, `run-code.ts`, `dom-snapshot.ts`, `ax-snapshot.ts`, `find.ts`, `ref-identity.ts`, `rendered-text.ts`) — Browser Bridge & Direct CDP connections, unified `[ref=e12]`/`e12`/`12` + Playwright selector parser, single-source W3C ACCNAME 1.2 + Shadow-DOM-piercing locator engine, zero-dependency lazy `Locator` / `FrameLocator` chains, multi-step `runBrowserCode` runner, and scoped/budgeted DOM & AX snapshots

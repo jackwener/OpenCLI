@@ -1,4 +1,5 @@
 import { DAEMON_HOST, DEFAULT_DAEMON_PORT, isIgnorableDaemonPortEnv, unsupportedDaemonPortEnvMessage } from '../constants.js';
+import type { DaemonOccupant } from '../daemon-utils.js';
 import type { SessionLeaseHolder } from '../session-lease.js';
 
 export interface DaemonSessionActivity {
@@ -7,6 +8,13 @@ export interface DaemonSessionActivity {
   command: string;
   lastActivityAt: number;
   inFlight: boolean;
+}
+
+export interface DaemonSiteSlotStatus {
+  key: string;
+  slot: number;
+  runId: string | null;
+  waiting: number;
 }
 
 const DAEMON_PORT = DEFAULT_DAEMON_PORT;
@@ -42,6 +50,9 @@ export interface DaemonStatus {
   pending: number;
   sessionLeases?: Array<{ key: string } & SessionLeaseHolder>;
   sessionActivity?: DaemonSessionActivity[];
+  siteSlots?: DaemonSiteSlotStatus[];
+  draining?: boolean;
+  logPath?: string;
   commandResultUnknown?: number;
   memoryMB: number;
   port: number;
@@ -63,6 +74,24 @@ export type DaemonHealth =
   | { state: 'profile-required'; status: DaemonStatus }
   | { state: 'profile-disconnected'; status: DaemonStatus }
   | { state: 'ready'; status: DaemonStatus };
+
+export interface DaemonShutdownOptions {
+  timeout?: number;
+  force?: boolean;
+  ifIdle?: boolean;
+  waitMs?: number;
+}
+
+export interface DaemonShutdownResult {
+  ok: boolean;
+  busy?: boolean;
+  drained?: boolean;
+  waitedMs?: number;
+  errorCode?: string;
+  error?: string;
+  errorHint?: string;
+  occupants?: DaemonOccupant[];
+}
 
 export async function requestDaemon(pathname: string, init?: RequestInit & { timeout?: number }): Promise<Response> {
   assertSupportedDaemonPortEnv();
@@ -104,12 +133,45 @@ export async function getDaemonHealth(opts?: { timeout?: number; contextId?: str
   return { state: 'ready', status };
 }
 
-export async function requestDaemonShutdown(opts?: { timeout?: number }): Promise<boolean> {
+export async function requestDaemonShutdownDetailed(opts?: DaemonShutdownOptions): Promise<DaemonShutdownResult> {
   try {
-    const res = await requestDaemon('/shutdown', { method: 'POST', timeout: opts?.timeout ?? 5000 });
-    return res.ok;
+    const params = new URLSearchParams();
+    if (opts?.force) params.set('force', '1');
+    if (opts?.ifIdle) params.set('ifIdle', '1');
+    if (typeof opts?.waitMs === 'number' && opts.waitMs > 0) {
+      params.set('waitMs', String(Math.ceil(opts.waitMs)));
+    }
+    const query = params.toString();
+    const waitMs = typeof opts?.waitMs === 'number' && opts.waitMs > 0 ? opts.waitMs : 0;
+    const timeout = Math.max(opts?.timeout ?? 5000, waitMs > 0 ? waitMs + 5000 : 5000);
+    const res = await requestDaemon(`/shutdown${query ? `?${query}` : ''}`, { method: 'POST', timeout });
+    const payload = typeof res.json === 'function'
+      ? await res.json().catch(() => null) as Record<string, unknown> | null
+      : null;
+    if (res.ok) {
+      return {
+        ok: true,
+        ...(typeof payload?.drained === 'boolean' ? { drained: payload.drained } : {}),
+        ...(typeof payload?.waitedMs === 'number' ? { waitedMs: payload.waitedMs } : {}),
+      };
+    }
+    const errorCode = typeof payload?.errorCode === 'string' ? payload.errorCode : undefined;
+    const occupants = Array.isArray(payload?.occupants) ? payload.occupants as DaemonOccupant[] : undefined;
+    return {
+      ok: false,
+      busy: res.status === 409 || errorCode === 'daemon_busy',
+      errorCode,
+      error: typeof payload?.error === 'string' ? payload.error : undefined,
+      errorHint: typeof payload?.errorHint === 'string' ? payload.errorHint : undefined,
+      occupants,
+    };
   } catch (err) {
     if (err instanceof UnsupportedDaemonPortEnvError) throw err;
-    return false;
+    return { ok: false };
   }
+}
+
+export async function requestDaemonShutdown(opts?: DaemonShutdownOptions): Promise<boolean> {
+  const result = await requestDaemonShutdownDetailed(opts);
+  return result.ok;
 }

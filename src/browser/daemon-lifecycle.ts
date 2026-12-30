@@ -3,11 +3,20 @@ import { fileURLToPath } from 'node:url';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { DEFAULT_DAEMON_PORT } from '../constants.js';
+import { buildDaemonBusyFailure, isDaemonStatusBusy, type DaemonOccupant } from '../daemon-utils.js';
 import { BrowserConnectError } from '../errors.js';
+import { parsePidFromCommandId } from '../session-lease.js';
 import { PKG_VERSION } from '../version.js';
 import { waitForBridgeReady } from './bridge-readiness.js';
 import { isDaemonStale } from './daemon-version.js';
-import { fetchDaemonStatus, getDaemonHealth, requestDaemonShutdown, type DaemonHealth, type DaemonStatus } from './daemon-transport.js';
+import {
+  fetchDaemonStatus,
+  getDaemonHealth,
+  requestDaemonShutdown,
+  requestDaemonShutdownDetailed,
+  type DaemonHealth,
+  type DaemonStatus,
+} from './daemon-transport.js';
 
 export interface DaemonLaunchSpec {
   binary: string;
@@ -20,6 +29,54 @@ export interface DaemonRestartResult {
   status: DaemonStatus | null;
   stopped: boolean;
   spawned: boolean;
+  busy?: boolean;
+  drained?: boolean;
+  waitedMs?: number;
+  errorCode?: string;
+  error?: string;
+  errorHint?: string;
+  occupants?: DaemonOccupant[];
+}
+
+export function occupantsFromDaemonStatus(status: DaemonStatus): DaemonOccupant[] {
+  const now = Date.now();
+  const out: DaemonOccupant[] = [];
+  for (const lease of status.sessionLeases ?? []) {
+    const contextId = lease.key.split('\u241f')[0] || 'unknown';
+    out.push({
+      kind: 'lease',
+      key: lease.key,
+      contextId,
+      command: lease.command,
+      runId: lease.runId,
+      pid: lease.pid,
+      ageMs: Math.max(0, now - lease.startedAt),
+    });
+  }
+  for (const slot of status.siteSlots ?? []) {
+    if (slot.runId === null && slot.waiting === 0) continue;
+    const contextId = slot.key.split('\u241f')[0] || 'unknown';
+    out.push({
+      kind: 'slot',
+      key: slot.key,
+      contextId,
+      slot: slot.slot,
+      runId: slot.runId,
+      pid: slot.runId ? parsePidFromCommandId(slot.runId) : null,
+      waiting: slot.waiting,
+    });
+  }
+  if (out.length === 0 && status.pending > 0) {
+    out.push({
+      kind: 'pending',
+      id: 'in-flight',
+      contextId: status.contextId ?? 'unknown',
+      action: `${status.pending} pending command(s)`,
+      pid: null,
+      ageMs: 0,
+    });
+  }
+  return out;
 }
 
 export function resolveDaemonLaunchSpec(): DaemonLaunchSpec {
@@ -69,24 +126,120 @@ export async function waitForDaemonStatus(timeoutMs: number): Promise<DaemonStat
 
 export const daemonLifecycleHooks = {
   requestDaemonShutdown,
+  requestDaemonShutdownDetailed,
   spawnDaemonProcess,
   waitForDaemonStop,
 };
 
-export async function restartDaemon(opts: { stopTimeoutMs?: number; startTimeoutMs?: number } = {}): Promise<DaemonRestartResult> {
+/**
+ * Client-side idle wait for legacy daemons (<=2.2.0) that lack server-side
+ * ?ifIdle=1&waitMs=... draining. Never sends bare POST /shutdown while busy.
+ */
+export async function waitForLegacyDaemonIdle(
+  initialStatus: DaemonStatus,
+  waitMs: number,
+): Promise<{ idle: true; waitedMs: number; alreadyStopped: boolean } | { idle: false; status: DaemonStatus }> {
+  const startedAt = Date.now();
+  const deadline = startedAt + waitMs;
+  let latest: DaemonStatus = initialStatus;
+  while (isDaemonStatusBusy(latest) && Date.now() < deadline) {
+    await sleep(Math.min(500, Math.max(50, deadline - Date.now())));
+    const next = await fetchDaemonStatus({ timeout: 2000 });
+    if (!next) return { idle: true, waitedMs: Date.now() - startedAt, alreadyStopped: true };
+    latest = next;
+  }
+  if (!isDaemonStatusBusy(latest)) {
+    return { idle: true, waitedMs: Date.now() - startedAt, alreadyStopped: false };
+  }
+  return { idle: false, status: latest };
+}
+
+export async function restartDaemon(
+  opts: { stopTimeoutMs?: number; startTimeoutMs?: number; force?: boolean; waitMs?: number } = {},
+): Promise<DaemonRestartResult> {
   const previousStatus = await fetchDaemonStatus();
   let stopped = previousStatus === null;
+  let drained: boolean | undefined;
+  let waitedMs: number | undefined;
   if (previousStatus) {
-    const shutdownAccepted = await requestDaemonShutdown();
-    stopped = shutdownAccepted && await waitForDaemonStop(opts.stopTimeoutMs ?? 3000);
-    if (!stopped) {
-      return { previousStatus, status: previousStatus, stopped: false, spawned: false };
+    let alreadyStopped = false;
+    // Legacy daemons (<=2.2.0) lack `draining` in /status and ignore ?ifIdle=1
+    // and ?waitMs=... — enforce the busy/wait guard client-side before POST /shutdown.
+    if (!opts.force && previousStatus.draining === undefined && isDaemonStatusBusy(previousStatus)) {
+      if (opts.waitMs && opts.waitMs > 0) {
+        const waited = await waitForLegacyDaemonIdle(previousStatus, opts.waitMs);
+        if (!waited.idle) {
+          const busy = buildDaemonBusyFailure(occupantsFromDaemonStatus(waited.status));
+          return {
+            previousStatus,
+            status: waited.status,
+            stopped: false,
+            spawned: false,
+            busy: true,
+            errorCode: busy.errorCode,
+            error: busy.error,
+            errorHint: busy.errorHint,
+            occupants: busy.occupants,
+          };
+        }
+        drained = true;
+        waitedMs = waited.waitedMs;
+        alreadyStopped = waited.alreadyStopped;
+      } else {
+        const busy = buildDaemonBusyFailure(occupantsFromDaemonStatus(previousStatus));
+        return {
+          previousStatus,
+          status: previousStatus,
+          stopped: false,
+          spawned: false,
+          busy: true,
+          errorCode: busy.errorCode,
+          error: busy.error,
+          errorHint: busy.errorHint,
+          occupants: busy.occupants,
+        };
+      }
+    }
+    if (alreadyStopped) {
+      stopped = true;
+    } else {
+      const shutdownResult = await daemonLifecycleHooks.requestDaemonShutdownDetailed({
+        force: opts.force,
+        ifIdle: !opts.force,
+        waitMs: opts.waitMs,
+      });
+      if (!shutdownResult.ok) {
+        return {
+          previousStatus,
+          status: previousStatus,
+          stopped: false,
+          spawned: false,
+          ...(shutdownResult.busy ? { busy: true } : {}),
+          ...(shutdownResult.errorCode ? { errorCode: shutdownResult.errorCode } : {}),
+          ...(shutdownResult.error ? { error: shutdownResult.error } : {}),
+          ...(shutdownResult.errorHint ? { errorHint: shutdownResult.errorHint } : {}),
+          ...(shutdownResult.occupants ? { occupants: shutdownResult.occupants } : {}),
+        };
+      }
+      drained = drained ?? shutdownResult.drained;
+      waitedMs = waitedMs ?? shutdownResult.waitedMs;
+      stopped = await daemonLifecycleHooks.waitForDaemonStop(opts.stopTimeoutMs ?? 3000);
+      if (!stopped) {
+        return { previousStatus, status: previousStatus, stopped: false, spawned: false };
+      }
     }
   }
 
-  spawnDaemonProcess();
+  daemonLifecycleHooks.spawnDaemonProcess();
   const status = await waitForDaemonStatus(opts.startTimeoutMs ?? 5000);
-  return { previousStatus, status, stopped, spawned: true };
+  return {
+    previousStatus,
+    status,
+    stopped,
+    spawned: true,
+    ...(drained !== undefined ? { drained } : {}),
+    ...(waitedMs !== undefined ? { waitedMs } : {}),
+  };
 }
 
 export async function ensureBrowserBridgeReady(
@@ -107,59 +260,93 @@ export async function ensureBrowserBridgeReady(
     const reason = daemonVersion
       ? `v${daemonVersion} ≠ v${PKG_VERSION}`
       : `pre-version daemon, CLI is v${PKG_VERSION}`;
-    if (verbose && (process.env.OPENCLI_VERBOSE || process.stderr.isTTY)) {
-      process.stderr.write(`⚠️  Stale daemon detected (${reason}). Restarting...\n`);
-    }
-    const shutdownAccepted = await daemonLifecycleHooks.requestDaemonShutdown();
-    let portReleased = shutdownAccepted && await daemonLifecycleHooks.waitForDaemonStop(3000);
+    // Never interrupt another project's active commands during an automatic
+    // stale-daemon replacement; daemon HTTP APIs are additive so continuing on
+    // the active daemon is safe until an idle window arrives.
+    if (isDaemonStatusBusy(health.status)) {
+      if (verbose && (process.env.OPENCLI_VERBOSE || process.stderr.isTTY)) {
+        process.stderr.write(`⚠️  Stale daemon detected (${reason}), but active commands are running; deferring restart.\n`);
+      }
+    } else {
+      if (verbose && (process.env.OPENCLI_VERBOSE || process.stderr.isTTY)) {
+        process.stderr.write(`⚠️  Stale daemon detected (${reason}). Restarting...\n`);
+      }
+      // If a caller/test explicitly mocked daemonLifecycleHooks.requestDaemonShutdown,
+      // invoke it directly without making an extra /status network call. Otherwise use
+      // requestDaemonShutdownDetailed so HTTP 409 daemon_busy is distinguished atomically.
+      const usingDetailed = daemonLifecycleHooks.requestDaemonShutdown === requestDaemonShutdown;
+      const shutdownResult = usingDetailed
+        ? await daemonLifecycleHooks.requestDaemonShutdownDetailed({ ifIdle: true })
+        : { ok: await daemonLifecycleHooks.requestDaemonShutdown({ ifIdle: true }), busy: false };
+      let portReleased = shutdownResult.ok && await daemonLifecycleHooks.waitForDaemonStop(3000);
+      const deferredDueToBusy = Boolean(shutdownResult.busy);
 
-    if (!portReleased) {
-      const stalePid = health.status?.pid;
-      if (typeof stalePid === 'number' && Number.isInteger(stalePid) && stalePid > 0) {
-        try {
-          process.kill(stalePid, 'SIGKILL');
-        } catch {
-          // EPERM / ESRCH are both resolved by polling the fixed daemon port.
+      if (deferredDueToBusy && verbose && (process.env.OPENCLI_VERBOSE || process.stderr.isTTY)) {
+        process.stderr.write('⚠️  Daemon became busy before restart; deferring stale-daemon replacement.\n');
+      }
+
+      if (!portReleased && !deferredDueToBusy) {
+        const stalePid = health.status?.pid;
+        if (typeof stalePid === 'number' && Number.isInteger(stalePid) && stalePid > 0) {
+          try {
+            process.kill(stalePid, 'SIGKILL');
+          } catch {
+            // EPERM / ESRCH are both resolved by polling the fixed daemon port.
+          }
+          portReleased = await daemonLifecycleHooks.waitForDaemonStop(2000);
         }
-        portReleased = await daemonLifecycleHooks.waitForDaemonStop(2000);
+      }
+
+      if (!deferredDueToBusy) {
+        if (!portReleased) {
+          throw new BrowserConnectError(
+            'Stale daemon could not be replaced',
+            `A stale daemon (${reason}) is running but did not shut down (graceful + SIGKILL both failed).\n` +
+            '  Run manually: opencli daemon stop',
+            'daemon-not-running',
+          );
+        }
+        staleDaemonReplaced = true;
       }
     }
-
-    if (!portReleased) {
-      throw new BrowserConnectError(
-        'Stale daemon could not be replaced',
-        `A stale daemon (${reason}) is running but did not shut down (graceful + SIGKILL both failed).\n` +
-        '  Run manually: opencli daemon stop',
-        'daemon-not-running',
-      );
-    }
-    staleDaemonReplaced = true;
   }
 
-  if (!staleDaemonReplaced && health.state === 'ready') {
+  if (!staleDaemonReplaced && health.state === 'ready' && !health.status.draining) {
     return health;
   }
 
-  if (!staleDaemonReplaced && health.state === 'profile-required') {
+  if (!staleDaemonReplaced && health.state === 'profile-required' && !health.status.draining) {
     throw browserConnectErrorFromHealth(health, contextId);
   }
 
+  const wasDraining = Boolean(health.status?.draining);
   if (staleDaemonReplaced || health.state === 'stopped') {
     if (verbose && (process.env.OPENCLI_VERBOSE || process.stderr.isTTY)) {
       process.stderr.write('⏳ Starting daemon...\n');
     }
     daemonLifecycleHooks.spawnDaemonProcess();
+  } else if (wasDraining) {
+    if (verbose && (process.env.OPENCLI_VERBOSE || process.stderr.isTTY)) {
+      process.stderr.write('⏳ Daemon is draining before shutdown; waiting for restart...\n');
+    }
   } else if (verbose && (process.env.OPENCLI_VERBOSE || process.stderr.isTTY)) {
     process.stderr.write('⏳ Waiting for Chrome/Chromium extension to connect...\n');
     process.stderr.write('   Make sure Chrome or Chromium is open and the OpenCLI extension is enabled.\n');
   }
 
   const finalHealth = await waitForBridgeReady(getDaemonHealth, { timeoutMs, contextId, preferredContextId });
-  if (finalHealth.state === 'ready') return finalHealth;
+  if (finalHealth.state === 'ready' && !finalHealth.status.draining) return finalHealth;
   throw browserConnectErrorFromHealth(finalHealth, contextId);
 }
 
 function browserConnectErrorFromHealth(health: DaemonHealth, contextId?: string): BrowserConnectError {
+  if (health.status?.draining) {
+    return new BrowserConnectError(
+      'OpenCLI daemon is draining before shutdown',
+      'Wait for the active restart/stop to finish and retry your command, or check opencli daemon status.',
+      'daemon-not-running',
+    );
+  }
   if (health.state === 'profile-required') {
     return new BrowserConnectError(
       'Multiple Browser Bridge profiles are connected',

@@ -168,3 +168,83 @@ export function getResponseCorsHeaders(
     Vary: 'Origin',
   };
 }
+
+export const DAEMON_BUSY_CODE = 'daemon_busy';
+export const DAEMON_DRAINING_CODE = 'daemon_draining';
+
+export type DaemonOccupant =
+  | {
+      kind: 'pending';
+      id: string;
+      contextId: string;
+      action: string;
+      command?: string;
+      runId?: string;
+      pid: number | null;
+      ageMs: number;
+    }
+  | {
+      kind: 'lease';
+      key: string;
+      contextId: string;
+      command: string;
+      runId: string;
+      pid: number | null;
+      ageMs: number;
+    }
+  | {
+      kind: 'slot';
+      key: string;
+      contextId: string;
+      slot: number;
+      runId: string | null;
+      pid: number | null;
+      waiting: number;
+    };
+
+export function isDaemonStatusBusy(status: {
+  pending?: number;
+  sessionLeases?: unknown[];
+  siteSlots?: Array<{ runId?: string | null; waiting?: number }>;
+} | null | undefined): boolean {
+  if (!status) return false;
+  return (
+    (typeof status.pending === 'number' && status.pending > 0) ||
+    (Array.isArray(status.sessionLeases) && status.sessionLeases.length > 0) ||
+    (Array.isArray(status.siteSlots) && status.siteSlots.some((s) => Boolean(s?.runId) || (typeof s?.waiting === 'number' && s.waiting > 0)))
+  );
+}
+
+export function formatDaemonOccupantsSummary(occupants: DaemonOccupant[]): string {
+  return occupants
+    .map((o) => {
+      const pidLabel = o.pid !== null ? `, pid=${o.pid}` : '';
+      if (o.kind === 'pending') {
+        const label = o.command && o.command !== o.action ? `${o.command} (${o.action})` : o.action;
+        return `pending ${label} [profile=${o.contextId}${pidLabel}, ${Math.max(0, Math.round(o.ageMs / 1000))}s]`;
+      }
+      if (o.kind === 'lease') {
+        return `lease ${o.command} [profile=${o.contextId}${pidLabel}, ${Math.max(0, Math.round(o.ageMs / 1000))}s]`;
+      }
+      const waitLabel = o.waiting > 0 ? `, waiting=${o.waiting}` : '';
+      return `slot ${o.key}#${o.slot} [profile=${o.contextId}${pidLabel}${waitLabel}]`;
+    })
+    .join('; ');
+}
+
+export function buildDaemonBusyFailure(occupants: DaemonOccupant[]): {
+  status: number;
+  errorCode: string;
+  error: string;
+  errorHint: string;
+  occupants: DaemonOccupant[];
+} {
+  const summary = formatDaemonOccupantsSummary(occupants);
+  return {
+    status: 409,
+    errorCode: DAEMON_BUSY_CODE,
+    error: `Daemon has active commands in progress and refused shutdown: ${summary}`,
+    errorHint: 'Wait for active commands to finish, rerun with --wait <seconds>, or pass --force to interrupt them.',
+    occupants,
+  };
+}

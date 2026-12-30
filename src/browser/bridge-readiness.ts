@@ -12,13 +12,13 @@ export async function waitForBridgeReady(
 ): Promise<DaemonHealth> {
   const interval = opts.intervalMs ?? DEFAULT_POLL_INTERVAL_MS;
   let health = await fetchHealth({ contextId: opts.contextId, preferredContextId: opts.preferredContextId });
-  if (health.state === 'ready') return health;
+  if (health.state === 'ready' && !health.status.draining) return health;
 
   const deadline = Date.now() + opts.timeoutMs;
   while (Date.now() < deadline) {
     await new Promise<void>((resolve) => setTimeout(resolve, interval));
     health = await fetchHealth({ contextId: opts.contextId, preferredContextId: opts.preferredContextId });
-    if (health.state === 'ready') return health;
+    if (health.state === 'ready' && !health.status.draining) return health;
   }
   return health;
 }
@@ -26,6 +26,7 @@ export async function waitForBridgeReady(
 export const PRE_DISPATCH_ERROR_CODES = new Set([
   'extension_not_connected',
   'profile_disconnected',
+  'daemon_draining',
 ] as const);
 
 export function isPreDispatchError(errorCode: string | undefined): boolean {

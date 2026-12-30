@@ -538,6 +538,378 @@ describe('daemon transport contracts (real daemon)', () => {
     }
   });
 
+  it('isolates profile disconnects so two other active profiles keep executing without error', async () => {
+    const a = new FakeExtension();
+    const b = new FakeExtension();
+    const c = new FakeExtension();
+    let releaseA: (() => void) | null = null;
+    const holdA = new Promise<void>((resolve) => { releaseA = resolve; });
+    a.onCommand = (cmd) => {
+      void holdA.then(() => a.send({ id: String(cmd.id), ok: true, data: 'a-done' }));
+      return null;
+    };
+    b.onCommand = (cmd) => ({ id: String(cmd.id), ok: true, data: { profile: 'b', id: cmd.id } });
+    c.onCommand = (cmd) => ({ id: String(cmd.id), ok: true, data: { profile: 'c', id: cmd.id } });
+    await a.connect('ctx-iso-a');
+    await b.connect('ctx-iso-b');
+    await c.connect('ctx-iso-c');
+    try {
+      const idA = cmdId();
+      const pendingA = postCommand({ id: idA, action: 'exec', code: '1', session: 'sa', surface: 'browser', contextId: 'ctx-iso-a' });
+      await waitFor(() => a.dispatchCountFor(idA) === 1, 5_000, 'cmd A not dispatched');
+
+      // Drop profile A mid-flight while B and C run commands concurrently.
+      a.terminate();
+      const [resA, resB, resC] = await Promise.all([
+        pendingA,
+        postCommand({ id: cmdId(), action: 'exec', code: '2', session: 'sb', surface: 'browser', contextId: 'ctx-iso-b' }),
+        postCommand({ id: cmdId(), action: 'exec', code: '3', session: 'sc', surface: 'browser', contextId: 'ctx-iso-c' }),
+      ]);
+      expect(resA.status).toBe(503);
+      expect(resA.result.errorCode).toBe('command_result_unknown');
+      expect(resB.status).toBe(200);
+      expect(resB.result.ok).toBe(true);
+      expect(resC.status).toBe(200);
+      expect(resC.result.ok).toBe(true);
+      releaseA?.();
+    } finally {
+      a.close();
+      b.close();
+      c.close();
+    }
+  });
+
+  it('negotiates hello-ack and ping/pong only for pong-capable extensions and refreshes lastSeenAt', async () => {
+    const pingRes = await fetch(`${base}/ping`, { signal: AbortSignal.timeout(2_000) });
+    expect(pingRes.status).toBe(200);
+    expect(await pingRes.json()).toMatchObject({ ok: true, pong: true });
+
+    const ws = new WebSocket(`ws://127.0.0.1:${install.port}/ext`, {
+      headers: { origin: `chrome-extension://${FAKE_EXT_ID_A}` },
+    });
+    const frames: Array<Record<string, unknown>> = [];
+    ws.on('message', (raw) => frames.push(JSON.parse(raw.toString()) as Record<string, unknown>));
+    try {
+      await new Promise<void>((resolve, reject) => {
+        ws.once('open', () => {
+          ws.send(JSON.stringify({ type: 'hello', contextId: 'ctx-pong', version: '1.0.30', compatRange: '>=1.7.0', supportsPong: true }));
+          resolve();
+        });
+        ws.once('error', reject);
+      });
+      await waitFor(() => frames.some((f) => f.type === 'hello-ack'), 5_000, 'missing hello-ack');
+      const statusBefore = await getStatus('?contextId=ctx-pong');
+      const seenBefore = statusBefore?.profiles?.find((p: any) => p.contextId === 'ctx-pong')?.lastSeenAt;
+      expect(typeof seenBefore).toBe('number');
+
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      ws.send(JSON.stringify({ type: 'ping', ts: 12345, expectPong: true }));
+      await waitFor(() => frames.some((f) => f.type === 'pong' && f.ts === 12345), 5_000, 'missing pong');
+      const pongFrame = frames.find((f) => f.type === 'pong' && f.ts === 12345);
+      expect(pongFrame).toMatchObject({ type: 'pong', ts: 12345, registered: true });
+
+      const statusAfter = await getStatus('?contextId=ctx-pong');
+      const seenAfter = statusAfter?.profiles?.find((p: any) => p.contextId === 'ctx-pong')?.lastSeenAt;
+      expect(seenAfter).toBeGreaterThan(seenBefore);
+
+      // Legacy extension (no supportsPong / expectPong): receives ZERO unsolicited
+      // hello-ack or pong frames, while still refreshing lastSeenAt on ping.
+      const legacyFrames: Array<Record<string, unknown>> = [];
+      const legacyWs = new WebSocket(`ws://127.0.0.1:${install.port}/ext`, {
+        headers: { origin: `chrome-extension://${FAKE_EXT_ID_B}` },
+      });
+      legacyWs.on('message', (raw) => legacyFrames.push(JSON.parse(raw.toString()) as Record<string, unknown>));
+      try {
+        await new Promise<void>((resolve, reject) => {
+          legacyWs.once('open', () => {
+            legacyWs.send(JSON.stringify({ type: 'hello', contextId: 'ctx-legacy-ext', version: '1.0.29', compatRange: '>=1.7.0' }));
+            resolve();
+          });
+          legacyWs.once('error', reject);
+        });
+        await waitFor(async () => Boolean((await getStatus('?contextId=ctx-legacy-ext'))?.profiles?.some((p: any) => p.contextId === 'ctx-legacy-ext')), 5_000, 'legacy ext not registered');
+        const legacyBefore = (await getStatus('?contextId=ctx-legacy-ext'))?.profiles?.find((p: any) => p.contextId === 'ctx-legacy-ext')?.lastSeenAt;
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        legacyWs.send(JSON.stringify({ type: 'ping', ts: 99999 }));
+        await new Promise((resolve) => setTimeout(resolve, 150));
+        expect(legacyFrames).toEqual([]);
+        const legacyAfter = (await getStatus('?contextId=ctx-legacy-ext'))?.profiles?.find((p: any) => p.contextId === 'ctx-legacy-ext')?.lastSeenAt;
+        expect(legacyAfter).toBeGreaterThan(legacyBefore);
+      } finally {
+        legacyWs.close();
+      }
+    } finally {
+      ws.close();
+    }
+  });
+
+  it('refuses /shutdown?ifIdle=1 with 409 daemon_busy + occupants, and drains cleanly with ?waitMs', async () => {
+    const ext = new FakeExtension();
+    let release: (() => void) | null = null;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    ext.onCommand = (cmd) => {
+      void held.then(() => ext.send({ id: String(cmd.id), ok: true, data: 'finished' }));
+      return null;
+    };
+    await ext.connect('ctx-busy-guard');
+    try {
+      const id = cmdId();
+      const runId = `run_${process.pid}_${Date.now()}_1`;
+      const inflight = postCommand({
+        id,
+        action: 'exec',
+        command: 'midjourney/generate',
+        runId,
+        code: '1',
+        session: 's',
+        surface: 'browser',
+        contextId: 'ctx-busy-guard',
+      });
+      await waitFor(() => ext.dispatchCountFor(id) === 1, 5_000, 'command not dispatched');
+
+      // 1. Safe shutdown without wait refuses with 409 and lists active occupant.
+      const refusedRes = await fetch(`${base}/shutdown?ifIdle=1`, { method: 'POST', headers: HEADERS, signal: AbortSignal.timeout(2_000) });
+      expect(refusedRes.status).toBe(409);
+      const refusedBody = await refusedRes.json() as any;
+      expect(refusedBody.ok).toBe(false);
+      expect(refusedBody.errorCode).toBe('daemon_busy');
+      expect(refusedBody.occupants).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ kind: 'pending', contextId: 'ctx-busy-guard', command: 'midjourney/generate', pid: process.pid }),
+        ]),
+      );
+
+      // 2. Drain timeout cancels draining cleanly and lets the active command still complete.
+      const timedOutDrain = await fetch(`${base}/shutdown?ifIdle=1&waitMs=250`, { method: 'POST', headers: HEADERS, signal: AbortSignal.timeout(3_000) });
+      expect(timedOutDrain.status).toBe(409);
+      expect((await timedOutDrain.json() as any).errorCode).toBe('daemon_busy');
+      expect((await getStatus())?.draining).toBe(false);
+
+      // Active command completes undisturbed.
+      release!();
+      const done = await inflight;
+      expect(done.status).toBe(200);
+      expect(done.result.data).toBe('finished');
+    } finally {
+      ext.close();
+    }
+  });
+
+  it('persists disconnect and shutdown events to daemon.log across daemon shutdown', async () => {
+    const ext = new FakeExtension();
+    await ext.connect('ctx-log-persist');
+    ext.close();
+    const logPath = path.join(install.env.OPENCLI_CONFIG_DIR, 'logs', 'daemon.log');
+    await waitFor(() => {
+      if (!fs.existsSync(logPath)) return false;
+      const lines = fs.readFileSync(logPath, 'utf-8').trim().split('\n').filter(Boolean);
+      return lines.some((l) => {
+        const r = JSON.parse(l);
+        return r.event === 'ext_disconnected' && r.contextId === 'ctx-log-persist' && typeof r.code === 'number';
+      });
+    }, 5_000, 'ext_disconnected not persisted to daemon.log');
+
+    const records = fs.readFileSync(logPath, 'utf-8').trim().split('\n').map((l) => JSON.parse(l));
+    expect(records.some((r: any) => r.event === 'daemon_started')).toBe(true);
+    expect(records.some((r: any) => r.event === 'ext_hello_registered' && r.contextId === 'ctx-log-persist')).toBe(true);
+    expect(records.some((r: any) => r.event === 'ext_disconnected' && r.contextId === 'ctx-log-persist' && typeof r.code === 'number')).toBe(true);
+  });
+
+  it('drains in-flight work on /shutdown?ifIdle=1&waitMs and rejects new unrelated commands with daemon_draining', async () => {
+    const drainInstall = await installTestBridge();
+    const drainBase = `http://127.0.0.1:${drainInstall.port}`;
+    const child = spawn(process.execPath, [path.join(drainInstall.app, 'dist/src/daemon.js')], {
+      env: { ...process.env, ...drainInstall.env },
+      stdio: ['ignore', 'ignore', 'pipe'],
+    });
+    let ws: WebSocket | null = null;
+    try {
+      await waitFor(async () => {
+        try {
+          const r = await fetch(`${drainBase}/status`, { headers: HEADERS, signal: AbortSignal.timeout(1_000) });
+          return r.ok && ((await r.json()) as any).pid === child.pid;
+        } catch { return false; }
+      }, 10_000, 'drain daemon did not start');
+
+      ws = new WebSocket(`ws://127.0.0.1:${drainInstall.port}/ext`, {
+        headers: { origin: `chrome-extension://${FAKE_EXT_ID_A}` },
+      });
+      let receivedId: string | null = null;
+      await new Promise<void>((resolve, reject) => {
+        ws!.once('open', () => {
+          ws!.send(JSON.stringify({ type: 'hello', contextId: 'ctx-drain', version: '1.0.30', compatRange: '>=1.7.0', supportsPong: true }));
+          resolve();
+        });
+        ws!.once('error', reject);
+      });
+      ws.on('message', (raw) => {
+        const msg = JSON.parse(raw.toString()) as Record<string, unknown>;
+        if (typeof msg.id === 'string') receivedId = msg.id;
+      });
+      await waitFor(async () => {
+        const r = await fetch(`${drainBase}/status`, { headers: HEADERS });
+        return ((await r.json()) as any).extensionConnected === true;
+      }, 5_000, 'drain ext not connected');
+
+      const activeId = cmdId();
+      const activeReq = fetch(`${drainBase}/command`, {
+        method: 'POST',
+        headers: HEADERS,
+        body: JSON.stringify({ id: activeId, action: 'exec', code: '1', session: 's', surface: 'browser', contextId: 'ctx-drain' }),
+        signal: AbortSignal.timeout(10_000),
+      }).then((r) => r.json());
+      await waitFor(() => receivedId === activeId, 5_000, 'active cmd not dispatched');
+
+      // Kick off draining shutdown.
+      const drainReq = fetch(`${drainBase}/shutdown?ifIdle=1&waitMs=5000`, {
+        method: 'POST',
+        headers: HEADERS,
+        signal: AbortSignal.timeout(8_000),
+      });
+      await waitFor(async () => {
+        const r = await fetch(`${drainBase}/status`, { headers: HEADERS });
+        return ((await r.json()) as any).draining === true;
+      }, 3_000, 'daemon did not enter draining state');
+
+      // New unrelated command fails fast pre-dispatch with daemon_draining.
+      const rejectedNew = await fetch(`${drainBase}/command`, {
+        method: 'POST',
+        headers: HEADERS,
+        body: JSON.stringify({ id: cmdId(), action: 'exec', code: '2', session: 'other', surface: 'browser', contextId: 'ctx-drain' }),
+        signal: AbortSignal.timeout(3_000),
+      });
+      expect(rejectedNew.status).toBe(503);
+      expect((await rejectedNew.json() as any).errorCode).toBe('daemon_draining');
+
+      // Complete the in-flight command — drain should finish and shut down daemon cleanly.
+      ws.send(JSON.stringify({ id: activeId, ok: true, data: 'drained-ok' }));
+      expect(await activeReq).toMatchObject({ ok: true, data: 'drained-ok' });
+      const drainRes = await drainReq;
+      expect(drainRes.status).toBe(200);
+      expect(await drainRes.json()).toMatchObject({ ok: true, drained: true });
+      await new Promise<void>((resolve) => {
+        if (child.exitCode !== null) return resolve();
+        child.once('exit', () => resolve());
+        setTimeout(resolve, 3_000);
+      });
+      expect(child.exitCode).toBe(0);
+
+      // Verify daemon_shutdown persisted to disk across shutdown.
+      const drainLogPath = path.join(drainInstall.env.OPENCLI_CONFIG_DIR, 'logs', 'daemon.log');
+      const drainRecords = fs.readFileSync(drainLogPath, 'utf-8').trim().split('\n').map((l) => JSON.parse(l));
+      expect(drainRecords.some((r: any) => r.event === 'shutdown_draining')).toBe(true);
+      expect(drainRecords.some((r: any) => r.event === 'daemon_shutdown' && r.details?.drained === true)).toBe(true);
+    } finally {
+      ws?.close();
+      if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+      drainInstall.cleanup();
+    }
+  }, 30_000);
+
+  it('cancels draining immediately when the /shutdown?waitMs client aborts, and reports drained=false on concurrent --force', async () => {
+    const abortInstall = await installTestBridge();
+    const abortBase = `http://127.0.0.1:${abortInstall.port}`;
+    const child = spawn(process.execPath, [path.join(abortInstall.app, 'dist/src/daemon.js')], {
+      env: { ...process.env, ...abortInstall.env },
+      stdio: ['ignore', 'ignore', 'pipe'],
+    });
+    let ws: WebSocket | null = null;
+    try {
+      await waitFor(async () => {
+        try {
+          const r = await fetch(`${abortBase}/status`, { headers: HEADERS, signal: AbortSignal.timeout(1_000) });
+          return r.ok && ((await r.json()) as any).pid === child.pid;
+        } catch { return false; }
+      }, 10_000, 'abort-test daemon did not start');
+
+      ws = new WebSocket(`ws://127.0.0.1:${abortInstall.port}/ext`, {
+        headers: { origin: `chrome-extension://${FAKE_EXT_ID_A}` },
+      });
+      const seenIds: string[] = [];
+      await new Promise<void>((resolve, reject) => {
+        ws!.once('open', () => {
+          ws!.send(JSON.stringify({ type: 'hello', contextId: 'ctx-abort', version: '1.0.30', compatRange: '>=1.7.0', supportsPong: true }));
+          resolve();
+        });
+        ws!.once('error', reject);
+      });
+      ws.on('message', (raw) => {
+        const msg = JSON.parse(raw.toString()) as Record<string, unknown>;
+        if (typeof msg.id === 'string') seenIds.push(msg.id);
+      });
+      await waitFor(async () => ((await (await fetch(`${abortBase}/status`, { headers: HEADERS })).json()) as any).extensionConnected === true, 5_000, 'ext not connected');
+
+      // Acquire a persistent write lease so the run stays active across steps.
+      const runId = `run_${process.pid}_${Date.now()}_abort`;
+      const id1 = cmdId();
+      const cmd1 = fetch(`${abortBase}/command`, {
+        method: 'POST',
+        headers: HEADERS,
+        body: JSON.stringify({
+          id: id1, action: 'exec', command: 'midjourney/generate', runId,
+          surface: 'adapter', siteSession: 'persistent', access: 'write',
+          session: 'site:mj', code: '1', contextId: 'ctx-abort',
+        }),
+        signal: AbortSignal.timeout(10_000),
+      }).then((r) => r.json());
+      await waitFor(() => seenIds.includes(id1), 5_000, 'cmd1 not dispatched');
+
+      // 1. Start drain, then abort the HTTP client mid-drain.
+      const ac = new AbortController();
+      const abortedDrain = fetch(`${abortBase}/shutdown?ifIdle=1&waitMs=30000`, {
+        method: 'POST', headers: HEADERS, signal: ac.signal,
+      }).catch(() => 'aborted');
+      await waitFor(async () => ((await (await fetch(`${abortBase}/status`, { headers: HEADERS })).json()) as any).draining === true, 3_000, 'did not enter draining');
+
+      // While draining, the already-active runId MAY send follow-up commands.
+      ws.send(JSON.stringify({ id: id1, ok: true, data: 'step1' }));
+      expect(await cmd1).toMatchObject({ ok: true, data: 'step1' });
+
+      const id2 = cmdId();
+      const cmd2 = fetch(`${abortBase}/command`, {
+        method: 'POST',
+        headers: HEADERS,
+        body: JSON.stringify({
+          id: id2, action: 'exec', command: 'midjourney/generate', runId,
+          surface: 'adapter', siteSession: 'persistent', access: 'write',
+          session: 'site:mj', code: '2', contextId: 'ctx-abort',
+        }),
+        signal: AbortSignal.timeout(5_000),
+      }).then((r) => r.json());
+      await waitFor(() => seenIds.includes(id2), 5_000, 'active runId follow-up cmd2 not dispatched during drain');
+      ws.send(JSON.stringify({ id: id2, ok: true, data: 'step2' }));
+      expect(await cmd2).toMatchObject({ ok: true, data: 'step2' });
+
+      ac.abort();
+      expect(await abortedDrain).toBe('aborted');
+      // Daemon MUST cancel draining immediately (not stay draining or shut down when lease ends).
+      await waitFor(async () => ((await (await fetch(`${abortBase}/status`, { headers: HEADERS })).json()) as any).draining === false, 3_000, 'draining did not clear after client abort');
+
+      // 2. Start a second drain, then send concurrent ?force=1 -> waiter must get drained=false!
+      const drainWaiter = fetch(`${abortBase}/shutdown?ifIdle=1&waitMs=30000`, {
+        method: 'POST', headers: HEADERS, signal: AbortSignal.timeout(5_000),
+      });
+      await waitFor(async () => ((await (await fetch(`${abortBase}/status`, { headers: HEADERS })).json()) as any).draining === true, 3_000, 'second drain did not start');
+      const forceRes = await fetch(`${abortBase}/shutdown?force=1`, {
+        method: 'POST', headers: HEADERS, signal: AbortSignal.timeout(5_000),
+      });
+      expect(forceRes.status).toBe(200);
+      const waiterRes = await drainWaiter;
+      expect(waiterRes.status).toBe(200);
+      expect(await waiterRes.json()).toMatchObject({ ok: true, drained: false });
+      await new Promise<void>((resolve) => {
+        if (child.exitCode !== null) return resolve();
+        child.once('exit', () => resolve());
+        setTimeout(resolve, 3_000);
+      });
+      expect(child.exitCode).toBe(0);
+    } finally {
+      ws?.close();
+      if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+      abortInstall.cleanup();
+    }
+  }, 30_000);
+
   it('flushes a structured daemon_shutting_down 503 to in-flight dispatched commands on shutdown', async () => {
     const ext = new FakeExtension();
     ext.onCommand = () => null;

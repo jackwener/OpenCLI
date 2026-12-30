@@ -34,6 +34,18 @@ import {
 let ws: WebSocket | null = null;
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 let reconnectAttempts = 0;
+const WS_HANDSHAKE_TIMEOUT_MS = 8_000;
+const WS_KEEPALIVE_INTERVAL_MS = 8_000;
+const WS_PONG_MAX_MISSED = 2;
+const WS_PONG_STALE_MS = 20_000;
+const WORKER_RECOVERY_TIMEOUT_MS = 5_000;
+let wsConnectStartedAt = 0;
+let wsHandshakeTimer: ReturnType<typeof setTimeout> | null = null;
+let wsDaemonSupportsPong = false;
+let wsHelloAcked = false;
+let wsLastPongAt = 0;
+let wsMissedPongs = 0;
+let wsUnregisteredRehelloSent = false;
 const CONTEXT_ID_KEY = 'opencli_context_id_v1';
 let currentContextId = 'default';
 let contextIdPromise: Promise<string> | null = null;
@@ -52,27 +64,42 @@ let workerReady: Promise<void> = Promise.resolve();
 // pre-recovery wake is gated.
 let workerRecovered = true;
 
-async function getCurrentContextId(): Promise<string> {
+function getCurrentContextId(): Promise<string> {
   if (contextIdPromise) return contextIdPromise;
-  contextIdPromise = (async () => {
-    try {
-      const local = chrome.storage?.local;
-      if (!local) return currentContextId;
-      const raw = await local.get(CONTEXT_ID_KEY) as Record<string, unknown>;
-      const existing = raw[CONTEXT_ID_KEY];
-      if (typeof existing === 'string' && existing.trim()) {
-        currentContextId = existing.trim();
-        return currentContextId;
-      }
-      const generated = generateContextId();
-      await local.set({ [CONTEXT_ID_KEY]: generated });
-      currentContextId = generated;
-      return currentContextId;
-    } catch {
-      return currentContextId;
-    }
-  })();
-  return contextIdPromise;
+  const local = chrome.storage?.local;
+  if (!local) return Promise.resolve(currentContextId);
+  let pendingPromise: Promise<string> | null = null;
+  pendingPromise = new Promise<string>((resolve) => {
+    let settled = false;
+    const finish = (id: string) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(id);
+    };
+    const timer = setTimeout(() => {
+      if (settled) return;
+      console.warn(`[opencli] Reading contextId timed out after ${WORKER_RECOVERY_TIMEOUT_MS}ms; using fallback`);
+      if (contextIdPromise === pendingPromise) contextIdPromise = null;
+      finish(currentContextId);
+    }, WORKER_RECOVERY_TIMEOUT_MS);
+    void Promise.resolve(local.get(CONTEXT_ID_KEY))
+      .then(async (raw) => {
+        const existing = (raw as Record<string, unknown> | undefined)?.[CONTEXT_ID_KEY];
+        if (typeof existing === 'string' && existing.trim()) {
+          currentContextId = existing.trim();
+          finish(currentContextId);
+          return;
+        }
+        const generated = generateContextId();
+        await local.set({ [CONTEXT_ID_KEY]: generated });
+        currentContextId = generated;
+        finish(currentContextId);
+      })
+      .catch(() => finish(currentContextId));
+  });
+  contextIdPromise = pendingPromise;
+  return pendingPromise;
 }
 
 function generateContextId(): string {
@@ -125,8 +152,82 @@ console.error = (...args: unknown[]) => { _origError(...args); forwardLog('error
 
 // ─── WebSocket connection ────────────────────────────────────────────
 
+function clearWsHandshakeTimer(): void {
+  if (wsHandshakeTimer) {
+    clearTimeout(wsHandshakeTimer);
+    wsHandshakeTimer = null;
+  }
+}
+
+function armWsHandshakeTimer(socket: WebSocket): void {
+  clearWsHandshakeTimer();
+  wsHandshakeTimer = setTimeout(() => {
+    if (ws !== socket) return;
+    if (socket.readyState === WebSocket.CONNECTING) {
+      teardownSocket(socket, `WebSocket handshake timed out after ${WS_HANDSHAKE_TIMEOUT_MS}ms`);
+    } else if (wsDaemonSupportsPong && !wsHelloAcked) {
+      teardownSocket(socket, `Daemon hello-ack timed out after ${WS_HANDSHAKE_TIMEOUT_MS}ms`);
+    }
+  }, WS_HANDSHAKE_TIMEOUT_MS);
+}
+
+function resetActiveSocketState(socket: WebSocket): void {
+  stopWsKeepalive(socket);
+  if (ws !== socket) return;
+  clearWsHandshakeTimer();
+  ws = null;
+  wsConnectStartedAt = 0;
+  wsDaemonSupportsPong = false;
+  wsHelloAcked = false;
+  wsLastPongAt = 0;
+  wsMissedPongs = 0;
+  wsUnregisteredRehelloSent = false;
+}
+
+function teardownSocket(socket: WebSocket, reason: string, { schedule = true } = {}): void {
+  console.warn(`[opencli] ${reason}; closing socket${schedule ? ' and reconnecting' : ''}`);
+  resetActiveSocketState(socket);
+  try {
+    socket.close();
+  } catch {
+    // Socket may already be closing/closed.
+  }
+  if (schedule) scheduleReconnect();
+}
+
+function sendHello(socket: WebSocket): void {
+  const compatRange = typeof __OPENCLI_COMPAT_RANGE__ === 'string' ? __OPENCLI_COMPAT_RANGE__ : '>=1.7.0';
+  safeSend(socket, {
+    type: 'hello',
+    contextId: currentContextId,
+    version: chrome.runtime.getManifest().version,
+    compatRange,
+    supportsPong: true,
+  });
+}
+
 function isDaemonSocketActive(socket: WebSocket | null | undefined = ws): boolean {
-  return socket?.readyState === WebSocket.OPEN || socket?.readyState === WebSocket.CONNECTING;
+  if (!socket) return false;
+  if (socket.readyState === WebSocket.CONNECTING) {
+    // A CONNECTING socket that outlives WS_HANDSHAKE_TIMEOUT_MS is wedged —
+    // never let it block the 30s keepalive alarm from reconnecting.
+    if (socket === ws && wsConnectStartedAt > 0 && Date.now() - wsConnectStartedAt >= WS_HANDSHAKE_TIMEOUT_MS) {
+      return false;
+    }
+    return true;
+  }
+  if (socket.readyState === WebSocket.OPEN) {
+    if (socket === ws && wsDaemonSupportsPong) {
+      if (!wsHelloAcked && wsConnectStartedAt > 0 && Date.now() - wsConnectStartedAt >= WS_HANDSHAKE_TIMEOUT_MS) {
+        return false;
+      }
+      if (wsHelloAcked && wsLastPongAt > 0 && Date.now() - wsLastPongAt >= WS_PONG_STALE_MS) {
+        return false;
+      }
+    }
+    return true;
+  }
+  return false;
 }
 
 /**
@@ -138,6 +239,9 @@ function isDaemonSocketActive(socket: WebSocket | null | undefined = ws): boolea
  */
 function connect(): Promise<void> {
   if (isDaemonSocketActive()) return Promise.resolve();
+  if (ws && (ws.readyState === WebSocket.CONNECTING || ws.readyState === WebSocket.OPEN)) {
+    teardownSocket(ws, 'Stalled or unresponsive daemon socket detected', { schedule: false });
+  }
   if (connectInFlight) return connectInFlight;
   // Gate on startup recovery so a keepalive/reconnect wake never opens the
   // socket into an un-rehydrated worker (daemon commands would then run against
@@ -155,6 +259,7 @@ function connect(): Promise<void> {
 async function connectAttempt(): Promise<void> {
   if (isDaemonSocketActive()) return;
 
+  let daemonSupportsPong = false;
   try {
     // omit credentials so the browser doesn't attach the localhost cookie jar —
     // a large jar can push the request past Node's default header limit and make
@@ -167,6 +272,10 @@ async function connectAttempt(): Promise<void> {
       console.warn(`[opencli] daemon ping failed: HTTP ${res.status}`);
       scheduleReconnect();
       return; // unexpected response — not our daemon, but keep polling.
+    }
+    if (typeof res.json === 'function') {
+      const body = await res.json().catch(() => null) as { pong?: boolean } | null;
+      daemonSupportsPong = body?.pong === true;
     }
     // Daemon is reachable — proceed straight to the WebSocket below.
     reconnectAttempts = 0;
@@ -186,6 +295,13 @@ async function connectAttempt(): Promise<void> {
     thisWs = new WebSocket(DAEMON_WS_URL);
     ws = thisWs;
     currentContextId = contextId;
+    wsConnectStartedAt = Date.now();
+    wsDaemonSupportsPong = daemonSupportsPong;
+    wsHelloAcked = false;
+    wsLastPongAt = 0;
+    wsMissedPongs = 0;
+    wsUnregisteredRehelloSent = false;
+    armWsHandshakeTimer(thisWs);
   } catch {
     scheduleReconnect();
     return;
@@ -199,24 +315,60 @@ async function connectAttempt(): Promise<void> {
       clearTimeout(reconnectTimer);
       reconnectTimer = null;
     }
+    if (wsDaemonSupportsPong) {
+      // Give hello-ack a full handshake budget starting from OPEN.
+      wsConnectStartedAt = Date.now();
+      armWsHandshakeTimer(thisWs);
+    } else {
+      // Legacy daemon (<=2.2.0) does not reply with hello-ack; handshake ends at OPEN.
+      clearWsHandshakeTimer();
+    }
+    wsLastPongAt = Date.now();
+    wsMissedPongs = 0;
     // Send version + compatibility range so the daemon can report mismatches to the CLI
-    safeSend(thisWs, {
-      type: 'hello',
-      contextId: currentContextId,
-      version: chrome.runtime.getManifest().version,
-      compatRange: __OPENCLI_COMPAT_RANGE__,
-    });
+    sendHello(thisWs);
     // Application-level keepalive. Chrome (116+) extends the service worker's
-    // lifetime on WebSocket ACTIVITY — an idle OPEN socket does not count, so
-    // without this the worker lives on a knife-edge between the 30s idle kill
-    // and the 30s keepalive alarm. The daemon ignores `ping` messages.
+    // lifetime on WebSocket ACTIVITY — an idle OPEN socket does not count.
+    // Pong-capable daemons reply with { type: 'pong', registered } so half-open
+    // or unregistered sockets are detected and torn down within 25s.
     startWsKeepalive(thisWs);
   };
 
   thisWs.onmessage = async (event) => {
     if (ws !== thisWs) return;
     try {
-      const command = JSON.parse(event.data as string) as Command;
+      const parsed = JSON.parse(event.data as string) as Record<string, unknown>;
+      if (parsed && typeof parsed === 'object' && typeof parsed.type === 'string') {
+        if (parsed.type === 'hello-ack') {
+          wsDaemonSupportsPong = true;
+          wsHelloAcked = true;
+          wsLastPongAt = Date.now();
+          wsMissedPongs = 0;
+          wsUnregisteredRehelloSent = false;
+          clearWsHandshakeTimer();
+          return;
+        }
+        if (parsed.type === 'pong') {
+          wsDaemonSupportsPong = true;
+          wsLastPongAt = Date.now();
+          wsMissedPongs = 0;
+          if (parsed.registered === false) {
+            if (!wsUnregisteredRehelloSent) {
+              wsUnregisteredRehelloSent = true;
+              console.warn('[opencli] Daemon reported socket unregistered on pong; re-sending hello');
+              sendHello(thisWs);
+            } else {
+              teardownSocket(thisWs, 'Daemon still reported socket unregistered after re-hello');
+            }
+          } else {
+            wsHelloAcked = true;
+            wsUnregisteredRehelloSent = false;
+            clearWsHandshakeTimer();
+          }
+          return;
+        }
+      }
+      const command = parsed as unknown as Command;
       const result = await executeWithJournal(command, handleCommand);
       // The socket may have been replaced while a long command ran. Deliver
       // the result on the freshest open socket — the daemon correlates by id,
@@ -232,7 +384,7 @@ async function connectAttempt(): Promise<void> {
     stopWsKeepalive(thisWs);
     if (ws !== thisWs) return;
     console.log('[opencli] Disconnected from daemon');
-    ws = null;
+    resetActiveSocketState(thisWs);
     scheduleReconnect();
   };
 
@@ -243,7 +395,6 @@ async function connectAttempt(): Promise<void> {
 
 // ─── WebSocket keepalive ─────────────────────────────────────────────
 
-const WS_KEEPALIVE_INTERVAL_MS = 20_000;
 let wsKeepaliveTimer: ReturnType<typeof setInterval> | null = null;
 let wsKeepaliveSocket: WebSocket | null = null;
 
@@ -255,7 +406,14 @@ function startWsKeepalive(socket: WebSocket): void {
       stopWsKeepalive(socket);
       return;
     }
-    safeSend(socket, { type: 'ping', ts: Date.now() });
+    if (wsDaemonSupportsPong) {
+      if (wsMissedPongs >= WS_PONG_MAX_MISSED) {
+        teardownSocket(socket, `Daemon missed ${wsMissedPongs} keepalive pongs`);
+        return;
+      }
+      wsMissedPongs++;
+    }
+    safeSend(socket, { type: 'ping', ts: Date.now(), expectPong: true });
   }, WS_KEEPALIVE_INTERVAL_MS);
 }
 
@@ -1249,15 +1407,30 @@ function initialize(): void {
   // outside this promise — it awaits workerReady on its own, so keeping it out
   // avoids a self-wait while still ordering the socket after recovery.
   workerRecovered = false;
-  workerReady = (async () => {
-    await getCurrentContextId();
-    await reconcileTargetLeaseRegistry();
-  })().catch((err) => {
-    // Never leave workerReady rejected/pending: a wedged gate would freeze
-    // every gated handler for the life of the worker.
-    console.warn(`[opencli] Startup recovery failed: ${err instanceof Error ? err.message : String(err)}`);
-  }).finally(() => {
-    workerRecovered = true;
+  let recoveryTimedOut = false;
+  workerReady = new Promise<void>((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(recoveryTimer);
+      workerRecovered = true;
+      resolve();
+    };
+    const recoveryTimer = setTimeout(() => {
+      recoveryTimedOut = true;
+      console.warn(`[opencli] Startup recovery timed out after ${WORKER_RECOVERY_TIMEOUT_MS}ms; continuing`);
+      finish();
+    }, WORKER_RECOVERY_TIMEOUT_MS);
+    void (async () => {
+      await getCurrentContextId();
+      if (recoveryTimedOut) return;
+      await reconcileTargetLeaseRegistry(() => recoveryTimedOut);
+    })().catch((err) => {
+      // Never leave workerReady rejected/pending: a wedged gate would freeze
+      // every gated handler for the life of the worker.
+      console.warn(`[opencli] Startup recovery failed: ${err instanceof Error ? err.message : String(err)}`);
+    }).finally(finish);
   });
   void workerReady.then(() => connect());
   console.log('[opencli] OpenCLI extension initialized');
@@ -2378,6 +2551,21 @@ async function handleCloseWindow(cmd: Command, leaseKey: string): Promise<Result
             if (err instanceof CommandFailure || tabIds.length === 1) throw err;
           }
         }
+        // Guard against closing the last remaining window of this Chrome profile:
+        // Chrome's DestroyProfileOnBrowserClose tears down the profile and unloads
+        // this extension's service worker when its final window closes.
+        let tabToPark: chrome.tabs.Tab | null = null;
+        if (liveToClose.length > 0 && typeof chrome.windows?.getAll === 'function') {
+          const allWindows = await chrome.windows.getAll({ windowTypes: ['normal'] }).catch(() => null);
+          const normalWindows = Array.isArray(allWindows) ? allWindows.filter((w) => !w.incognito) : null;
+          if (normalWindows && normalWindows.length === 1 && normalWindows[0].id === session.windowId) {
+            const winTabs = await chrome.tabs.query({ windowId: session.windowId }).catch(() => null);
+            const closingSet = new Set(liveToClose.map((t) => t.id));
+            if (Array.isArray(winTabs) && winTabs.length > 0 && winTabs.every((t) => closingSet.has(t.id))) {
+              tabToPark = liveToClose.pop() ?? null;
+            }
+          }
+        }
         for (const tab of liveToClose) {
           const tabId = tab.id!;
           if (tabGroupsAvailable && tab.groupId !== undefined && tab.groupId !== chrome.tabGroups.TAB_GROUP_ID_NONE) {
@@ -2388,6 +2576,28 @@ async function handleCloseWindow(cmd: Command, leaseKey: string): Promise<Result
           // the caller must be able to retry cleanup without repeating the site action.
           await chrome.tabs.remove(tabId);
           identity.evictTab(tabId);
+        }
+        if (tabToPark && tabToPark.id !== undefined) {
+          const parkTabId = tabToPark.id;
+          await safeDetach(parkTabId);
+          const idleUrl = await parkIdleTab(role, parkTabId, session.windowId);
+          await chrome.tabs.update(parkTabId, { url: idleUrl ?? BLANK_PAGE });
+          identity.evictTab(parkTabId);
+          if (tabGroupsAvailable && tabToPark.groupId !== undefined && tabToPark.groupId !== chrome.tabGroups.TAB_GROUP_ID_NONE) {
+            const groupId = tabToPark.groupId;
+            await chrome.tabs.ungroup(parkTabId).catch(() => {});
+            interactiveGroupLedger.delete(groupId);
+          }
+          if (role === 'interactive') ownedContainers.interactive.groupId = null;
+          if (idleUrl) ownedContainers[role].windowId = session.windowId;
+          await removeLeaseSession(leaseKey);
+          // Keep tabCleanup === 'closed-owned-tab' for full compatibility with
+          // Page.closeWindow() across both current and legacy (<=2.2.0) CLIs.
+          return {
+            id: cmd.id,
+            ok: true,
+            data: { closed: true, session: session.session, tabCleanup: 'closed-owned-tab', parkedLastProfileWindow: true },
+          };
         }
         await removeLeaseSession(leaseKey);
         return { id: cmd.id, ok: true, data: { closed: true, session: session.session, tabCleanup: 'closed-owned-tab' } };
@@ -2564,8 +2774,9 @@ async function releaseLeaseUnlocked(leaseKey: string): Promise<void> {
   }
 }
 
-async function reconcileTargetLeaseRegistry(): Promise<void> {
+async function reconcileTargetLeaseRegistry(shouldAbort: () => boolean = () => false): Promise<void> {
   const registry = await readRegistry();
+  if (shouldAbort()) return;
   // Restore the orphan-group ledger (readRegistry already coerced it to a
   // clean number[]).
   interactiveGroupLedger.clear();
@@ -2581,9 +2792,11 @@ async function reconcileTargetLeaseRegistry(): Promise<void> {
       } catch {
         ownedContainers[role].windowId = null;
       }
+      if (shouldAbort()) return;
     }
   }
 
+  if (shouldAbort()) return;
   automationSessions.clear();
   for (const [leaseKey, stored] of Object.entries(registry.leases)) {
     const isBound = stored.kind === 'bound' || stored.owned === false;
@@ -2615,6 +2828,7 @@ async function reconcileTargetLeaseRegistry(): Promise<void> {
           // Skip vanished tab; drop lease only if none survive.
         }
       }
+      if (shouldAbort()) return;
       if (validTabs.length === 0) continue;
 
       if (stored.lifecycle === 'ephemeral' || stored.lifecycle === 'persistent' || stored.lifecycle === 'pinned') {
@@ -2649,6 +2863,7 @@ async function reconcileTargetLeaseRegistry(): Promise<void> {
     }
   }
 
+  if (shouldAbort()) return;
   // Arm alarms only after every borrower has been restored. In particular, a
   // short remaining deadline must not release a still-shared tab mid-recovery.
   const expired: string[] = [];
@@ -2661,6 +2876,7 @@ async function reconcileTargetLeaseRegistry(): Promise<void> {
   }
   for (const key of expired) await releaseLease(key, { idle: true });
 
+  if (shouldAbort()) return;
   // Converge the interactive owned group on startup: adopt/title an orphan the
   // ledger surfaces, or clear a dangling groupId when none survives. Runs even
   // with no leases so orphans left by a mid-create crash get repaired instead
@@ -2677,6 +2893,7 @@ async function reconcileTargetLeaseRegistry(): Promise<void> {
     console.warn(`[opencli] Startup interactive group convergence failed: ${err instanceof Error ? err.message : String(err)}`);
   }
 
+  if (shouldAbort()) return;
   await persistRuntimeState();
 }
 
@@ -3645,11 +3862,18 @@ export const __test__ = {
     if (reconnectTimer) clearTimeout(reconnectTimer);
     reconnectTimer = null;
     reconnectAttempts = 0;
+    clearWsHandshakeTimer();
     if (wsKeepaliveTimer) clearInterval(wsKeepaliveTimer);
     wsKeepaliveTimer = null;
     wsKeepaliveSocket = null;
     connectInFlight = null;
     ws = null;
+    wsConnectStartedAt = 0;
+    wsDaemonSupportsPong = false;
+    wsHelloAcked = false;
+    wsLastPongAt = 0;
+    wsMissedPongs = 0;
+    wsUnregisteredRehelloSent = false;
   },
   getSession: (leaseKey: string = 'default') => automationSessions.get(leaseKey) ?? null,
   getAutomationWindowId: (leaseKey: string = 'default') => automationSessions.get(leaseKey)?.windowId ?? null,
