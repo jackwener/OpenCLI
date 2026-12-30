@@ -35,6 +35,7 @@ export type ConsoleMessageEntry = {
 const CONSOLE_BUFFER_LIMIT = 200;
 const openDialogs = new Map<number, TrackedDialogState>();
 const consoleBuffers = new Map<number, ConsoleMessageEntry[]>();
+const leavePromptWatchers = new Map<number, () => void>();
 
 const tabFrameContexts = new Map<number, Map<string, number>>();
 const frameTargets = new Map<string, string>();
@@ -969,6 +970,16 @@ export function getDialogState(tabId: number): DialogInfo | null {
   };
 }
 
+/**
+ * Report the "Leave site?" prompt of a page being closed. Returns null when no
+ * debugger is attached, because then the prompt cannot be seen or answered.
+ */
+export function watchLeavePrompt(tabId: number, onPrompt: () => void): (() => void) | null {
+  if (!attached.has(tabId)) return null;
+  leavePromptWatchers.set(tabId, onPrompt);
+  return () => { leavePromptWatchers.delete(tabId); };
+}
+
 export async function handleJavaScriptDialog(
   tabId: number,
   dialogAction: 'status' | 'accept' | 'dismiss' = 'status',
@@ -1103,6 +1114,7 @@ export function registerListeners(): void {
           : {}),
       });
       attached.get(tabId)?.abort();
+      if (eventParams?.type === 'beforeunload') leavePromptWatchers.get(tabId)?.();
       return;
     }
     if (method === 'Page.javascriptDialogClosed') {

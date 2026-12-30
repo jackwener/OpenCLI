@@ -1586,6 +1586,16 @@ describe('browser tab targeting commands', () => {
     expect(process.exitCode).toBeDefined();
   });
 
+  it('does not report a released session when the page asks whether to leave', async () => {
+    const page = browserState.page as unknown as { closeWindow: ReturnType<typeof vi.fn> };
+    page.closeWindow.mockRejectedValueOnce(Object.assign(
+      new Error('The page asks whether to leave it (JavaScript dialog). The tab was left open.'), { code: 'javascript_dialog_open' }));
+    await createProgram('', '').parseAsync(['node', 'opencli', 'browser', '--session', 'test', 'close']);
+    const out = lastJsonLog();
+    expect(out).toMatchObject({ ok: false, error: { code: 'javascript_dialog_open' } });
+    expect(out.error.hint).toContain('dialog accept');
+  });
+
   it('binds browser commands to an explicit target tab via --tab', async () => {
     const program = createProgram('', '');
 

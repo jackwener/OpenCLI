@@ -89,6 +89,7 @@ opencli browser --session demo click --role button --name Delete --nth 0
   opencli browser --session demo dialog accept --prompt "confirmed"
   opencli browser --session demo dialog dismiss
   ```
+  Closing a session can also raise a "Leave site?" prompt. `close`, `finish --close` and `tab close` then report `javascript_dialog_open` and keep the session. Use `dialog accept` to leave the page or `dialog dismiss` to stay, then close again.
 
 ## Session Lifecycle
 
@@ -118,7 +119,7 @@ opencli browser --session my-session close
 
 Use `opencli browser --session <session> bind` (or target a background tab directly with `bind --tab-id <chromeTabId>` / `bind --url <pattern>`) when you want to attach OpenCLI to a Chrome tab you already opened manually. `bind` locks fail-closed identity (`{ tabId, origin }` → `bind_identity_mismatch` on cross-origin drift). Bound sessions do not have the owned-session idle close timer; they stay attached until `unbind`, `finish`, tab close, window close, or daemon restart. For owned sessions, use `--window foreground` to watch OpenCLI work in a visible automation window, or `--window background` to keep that automation window out of the way. On macOS, new background windows start minimized so they do not take over a fullscreen desktop. Use `--window foreground` if the site needs a visible window to update.
 
-Interactive browser sessions use the `OpenCLI Browser` group by default. Turn off **Group browser tabs** in the extension popup to skip future grouping in this profile. Existing groups stay intact. Adapter sessions use a separate, ungrouped background window. On release, the last owned tab in a single-tab window becomes a marked OpenCLI idle page. After a restart or extension update each role can reuse its own window. An old blank page, a duplicated marker, a pending navigation or additional tabs prevent recovery. This mechanism does not restore active sessions or close old windows. New sessions leave other pages in the group alone, including blank tabs. Releasing a session leaves a page used by another session in place.
+Interactive browser sessions use the `OpenCLI Browser` group by default. Turn off **Group browser tabs** in the extension popup to skip future grouping in this profile. Existing groups stay intact. Adapter sessions use a separate, ungrouped background window. On release, the last owned tab in a single-tab window becomes a marked OpenCLI idle page. If the window also holds other tabs, the owned tab is closed and the others stay. After a restart or extension update each role can reuse its own window. An old blank page, a duplicated marker, a pending navigation or additional tabs prevent recovery. This mechanism does not restore active sessions or close old windows. New sessions leave other pages in the group alone, including blank tabs. Releasing a session leaves a page used by another session in place.
 
 To close the current owned tab on explicit session close or one-shot adapter cleanup, set `OPENCLI_CLOSE_OWNED_TAB=1`. Bound user tabs are never closed by that option.
 

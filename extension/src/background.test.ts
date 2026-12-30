@@ -919,6 +919,70 @@ describe('background tab isolation', () => {
     expect((await chrome.storage.local.get('opencli_idle_automation_v1')).opencli_idle_automation_v1).toBeUndefined();
   });
 
+  it.each(['browser', 'adapter'] as const)('leaves no blank tab behind when %s sessions end in a window with other tabs', async surface => {
+    const { chrome, tabs } = createChromeMock();
+    const key = surface === 'browser' ? browserKey : adapterKey;
+    tabs.push(
+      { id: 70, windowId: 7, url: 'https://owned.example', active: true, status: 'complete', groupId: -1 },
+      { id: 71, windowId: 7, url: 'https://user.example/unsaved-form', active: false, status: 'complete', groupId: -1 },
+    );
+    chrome.tabs.remove = vi.fn(async (tabId: number) => {
+      tabs.splice(tabs.findIndex(tab => tab.id === tabId), 1);
+    });
+    chrome.windows.create = vi.fn(async ({ url }: any) => {
+      const tab: MockTab = { id: 80, windowId: 8, url, active: true, status: 'complete', groupId: -1 };
+      tabs.push(tab);
+      return { id: 8, tabs: [tab] } as any;
+    });
+    vi.stubGlobal('chrome', chrome);
+    const mod = await import('./background');
+    await mod.__test__.reconcileTargetLeaseRegistry();
+    if (surface === 'browser') await mod.__test__.ensureOwnedContainerGroup('interactive', 7, [70]);
+    else mod.__test__.setAutomationWindowId(key('s0'), 7);
+    mod.__test__.setSession(key('s0'), { windowId: 7, owned: true, preferredTabId: 70 });
+
+    for (const session of ['s0', 's1', 's2', 's3']) {
+      await mod.__test__.resolveTabId(undefined, key(session), 'https://target.example');
+      expect(await mod.__test__.handleCommand({ id: session, action: 'close-window', session, surface })).toMatchObject({ ok: true });
+      expect(mod.__test__.getSession(key(session))).toBeNull();
+      expect(tabs.filter(tab => tab.url === 'about:blank')).toEqual([]);
+    }
+
+    expect(tabs.find(tab => tab.id === 71)).toMatchObject({ windowId: 7, url: 'https://user.example/unsaved-form', groupId: -1 });
+    expect(chrome.windows.create.mock.calls.length).toBeLessThanOrEqual(1);
+    expect(chrome.windows.remove).not.toHaveBeenCalled();
+  });
+
+  it.each(['ungroup fails', 'the user navigates it', 'the user moves it'])('keeps a released tab in a mixed window open when %s', async kind => {
+    const { chrome, tabs, groups } = createChromeMock();
+    tabs.push(
+      { id: 70, windowId: 7, url: 'https://owned.example', active: true, status: 'complete', groupId: -1 },
+      { id: 71, windowId: 7, url: 'https://user.example', active: false, status: 'complete', groupId: -1 },
+    );
+    vi.stubGlobal('chrome', chrome);
+    const mod = await import('./background');
+    await mod.__test__.reconcileTargetLeaseRegistry();
+    await mod.__test__.ensureOwnedContainerGroup('interactive', 7, [70]);
+    expect(groups).toHaveLength(1);
+    mod.__test__.setSession(browserKey('owner'), { windowId: 7, owned: true, preferredTabId: 70 });
+    const owned = tabs.find(tab => tab.id === 70)!;
+    if (kind === 'ungroup fails') chrome.tabs.ungroup.mockRejectedValueOnce(new Error('temporary interruption'));
+    else {
+      // The user acts after release has started looking at the window.
+      const { query, get } = chrome.tabs;
+      chrome.tabs.get = vi.fn(async id => ({ ...await get(id) }));
+      chrome.tabs.query = vi.fn(async info => {
+        const found = await query(info);
+        if (info?.windowId === 7) Object.assign(owned, kind === 'the user moves it' ? { windowId: 2 } : { url: 'https://user.example/next' });
+        return found;
+      });
+    }
+    await mod.__test__.handleCommand({ id: 'release', action: 'close-window', session: 'owner', surface: 'browser' });
+    expect(chrome.tabs.remove).not.toHaveBeenCalled();
+    expect(owned.url).toBe(kind === 'the user navigates it' ? 'https://user.example/next' : 'https://owned.example');
+    expect(mod.__test__.getSession(browserKey('owner'))).toBeNull();
+  });
+
   it('marks the last interactive placeholder and recovers it after worker reload', async () => {
     const { chrome, tabs, groups } = createChromeMock();
     tabs.push({ id: 70, windowId: 7, url: 'https://automation.example', active: true, status: 'complete', groupId: -1 });
@@ -1249,7 +1313,7 @@ describe('background tab isolation', () => {
     );
 
     expect(result).toEqual({ id: 'implicit-close', ok: true, data: { closed: 'target-1' } });
-    expect(chrome.tabs.update).toHaveBeenCalledWith(1, { url: 'about:blank' });
+    expect(chrome.tabs.remove).toHaveBeenCalledWith(1);
     expect(mod.__test__.getSession(adapterKey('twitter'))).toBeNull();
   });
 
@@ -1851,7 +1915,7 @@ describe('background tab isolation', () => {
     expect(mod.__test__.getSession(adapterKey('second'))).toBeNull();
 
     await mod.__test__.handleCommand({ id: 'close-first', action: 'close-window', session: 'first', surface: 'adapter' });
-    expect(chrome.tabs.update).toHaveBeenCalledWith(1, { url: 'about:blank' });
+    expect(chrome.tabs.remove).toHaveBeenCalledWith(1);
     expect(chrome.windows.remove).not.toHaveBeenCalled();
   });
 
@@ -2069,7 +2133,7 @@ describe('background tab isolation', () => {
       ok: true,
       data: { closed: 'target-1' },
     }));
-    expect(chrome.tabs.update).toHaveBeenCalledWith(1, { url: 'about:blank' });
+    expect(chrome.tabs.remove).toHaveBeenCalledWith(1);
     expect(chrome.windows.remove).not.toHaveBeenCalled();
     expect(mod.__test__.getSession(adapterKey('twitter'))).toBeNull();
   });
@@ -2225,7 +2289,7 @@ describe('background tab isolation', () => {
     const onAlarmListener = chrome.alarms.onAlarm.addListener.mock.calls[0][0];
     await onAlarmListener({ name: `opencli:lease-idle:${encodeURIComponent(adapterKey('alarm'))}` });
 
-    expect(chrome.tabs.update).toHaveBeenCalledWith(1, { url: 'about:blank' });
+    expect(chrome.tabs.remove).toHaveBeenCalledWith(1);
     expect(chrome.windows.remove).not.toHaveBeenCalled();
     expect(mod.__test__.getSession(adapterKey('alarm'))).toBeNull();
   });
@@ -3513,8 +3577,8 @@ describe('background tab isolation', () => {
     // Group ids are recovered from the browser-session ownership ledger.
     expect(finalRegistry.ownedContainers.interactive.groupId).toBeUndefined();
     expect(mod.__test__.getInteractiveContainer().groupId).toBe(200);
-    // The lease was released down the proper owned-placeholder path, not wiped.
-    expect(chrome.tabs.update).toHaveBeenCalledWith(1, { url: 'about:blank' });
+    // The lease was released through the owned-tab cleanup path, not wiped.
+    expect(chrome.tabs.remove).toHaveBeenCalledWith(1);
     expect(mod.__test__.getSession(adapterKey('twitter'))).toBeNull();
   });
 
@@ -4139,6 +4203,129 @@ describe('background tab isolation', () => {
     expect(chrome.windows.create).toHaveBeenCalledTimes(1);
     expect(chrome.tabs.create).not.toHaveBeenCalled();
     expect(chrome.tabs.update).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['close-window', 'parked', 'update'], ['close-window', 'mixed-window', 'remove'], ['close-window', 'shared-window', 'remove'],
+    ['close-window', 'multi-tab', 'remove'], ['close-owned-tab', 'parked', 'remove'], ['finish', 'multi-tab', 'remove'],
+  ] as const)('frees the lease queue when a page blocks %s (%s tab)', async (action, layout, method) => {
+    vi.useFakeTimers();
+    const { chrome, tabs } = createChromeMock();
+    tabs.push({ id: 70, windowId: 7, url: 'https://draft.example', active: true, status: 'complete', groupId: -1 });
+    if (layout !== 'parked') tabs.push({ id: 71, windowId: 7, url: 'https://second.example', active: false, status: 'complete', groupId: -1 });
+    vi.stubGlobal('chrome', chrome);
+    const { __test__: bridge } = await import('./background');
+    await bridge.reconcileTargetLeaseRegistry();
+    bridge.setSession(adapterKey('draft'), {
+      windowId: 7, owned: true, preferredTabId: 70, ...(layout === 'multi-tab' && { ownedTabIds: [70, 71] }),
+    });
+    if (layout === 'shared-window') bridge.setSession(adapterKey('other'), { windowId: 7, owned: true, preferredTabId: 71 });
+
+    // An unanswered "Leave site?" prompt keeps the Chrome call pending.
+    const call = chrome.tabs[method] as ReturnType<typeof vi.fn>;
+    const answer = call.getMockImplementation() as (...args: unknown[]) => unknown;
+    call.mockImplementation((id: number, ...rest: unknown[]) => id === 70 ? new Promise(() => {}) : answer(id, ...rest));
+    const release = bridge.handleCommand({
+      id: 'release', action, session: 'draft', surface: 'adapter', ...(action === 'finish' && { finishMode: 'close' as const, keepPages: ['target-71'] }),
+    });
+    const next = bridge.handleCommand({ id: 'next', action: 'tabs', op: 'new', url: 'https://next.example/', session: 'next', surface: 'adapter' });
+    await vi.advanceTimersByTimeAsync(6_000);
+
+    expect(call).toHaveBeenCalledWith(70, ...(method === 'update' ? [expect.anything()] : []));
+    expect(await Promise.race([next, Promise.resolve('blocked')])).toMatchObject({ ok: true });
+    const result = await release;
+    if (action === 'close-owned-tab') expect(result).toMatchObject({ ok: false, errorCode: 'chrome_call_timeout' });
+    expect(tabs.find(tab => tab.id === 70)?.url).toBe('https://draft.example');
+  });
+
+  describe('a "Leave site?" prompt while closing', () => {
+    // Chrome behavior measured in a real browser: with the debugger attached,
+    // tabs.remove stays pending while tabs.update resolves before the page left.
+    // Until it is answered, the tab reports the target as pendingUrl.
+    async function draftSession(surface: 'browser' | 'adapter', { shared = false, extra = false } = {}) {
+      const { chrome, tabs } = createChromeMock();
+      const key = surface === 'browser' ? browserKey('draft') : adapterKey('draft');
+      tabs.push({ id: 70, windowId: 7, url: 'https://draft.example/', active: true, status: 'complete', groupId: -1 });
+      if (shared || extra) tabs.push({ id: 71, windowId: 7, url: 'https://second.example/', active: false, status: 'complete', groupId: -1 });
+      vi.stubGlobal('chrome', chrome);
+      const { __test__: bridge } = await import('./background');
+      await bridge.reconcileTargetLeaseRegistry();
+      bridge.setSession(key, { windowId: 7, owned: true, preferredTabId: 70, ...(extra && { ownedTabIds: [71, 70] }) });
+      const removed = () => chrome.tabs.onRemoved.addListener.mock.calls.map((call: any[]) => call[0]);
+      const event = chrome.debugger.onEvent.addListener.mock.calls.map((call: any[]) => call[0]);
+      const draft = () => tabs.find(tab => tab.id === 70);
+      const isDraft = (id: number) => id === 70 && draft()?.url === 'https://draft.example/';
+      const emit = (method: string, params: unknown = {}) => { for (const listener of event) void listener({ tabId: 70 }, method, params); };
+      let leave: (() => void) | undefined;
+      const prompt = (go: () => void) => { leave = go; emit('Page.javascriptDialogOpening', { type: 'beforeunload', url: 'https://draft.example/' }); };
+      const drop = async (id: number) => {
+        const index = tabs.findIndex(tab => tab.id === id);
+        if (index >= 0) tabs.splice(index, 1);
+        for (const listener of removed()) await listener(id);
+      };
+      chrome.tabs.remove = vi.fn((id: number) => !isDraft(id) ? drop(id) : new Promise<void>(resolve => {
+        prompt(() => { void drop(70).then(resolve); });
+      }));
+      const update = chrome.tabs.update;
+      chrome.tabs.update = vi.fn(async (id: number, props: { url?: string }) => {
+        if (!isDraft(id) || !props.url) return update(id, props);
+        draft()!.pendingUrl = props.url;
+        prompt(() => { void update(id, props); });
+        return draft()!;
+      });
+      chrome.debugger.sendCommand = vi.fn(async (_target: unknown, method: string, params?: { accept?: boolean }) => {
+        if (method === 'Page.handleJavaScriptDialog') {
+          if (!leave) throw new Error('No dialog is showing');
+          const go = leave;
+          leave = undefined;
+          delete draft()?.pendingUrl;
+          emit('Page.javascriptDialogClosed');
+          if (params?.accept) go();
+        }
+        return method === 'Runtime.evaluate' ? { result: { type: 'number', value: 2 } } : {};
+      });
+      const run = (id: string, action: string, more: object = {}) =>
+        bridge.handleCommand({ id, action, session: 'draft', surface, ...more } as Parameters<typeof bridge.handleCommand>[0]);
+      expect(await run('attach', 'exec', { code: '1+1' })).toMatchObject({ ok: true });
+      return { bridge, chrome, tabs, key, run, draft };
+    }
+
+    it.each([
+      ['close-window', 'parked', {}], ['close-window', 'shared-window', {}], ['close-owned-tab', 'parked', {}],
+      ['finish', 'parked', { finishMode: 'close' }], ['finish', 'multi-tab', { finishMode: 'close', keepPages: ['target-71'] }],
+      ['tabs', 'multi-tab', { op: 'close', page: 'target-70' }], ['tabs', 'parked', { op: 'close' }],
+    ] as const)('lets the caller answer it: %s (%s tab)', async (action, layout, more) => {
+      const { bridge, tabs, key, run, draft } = await draftSession('browser', { shared: layout === 'shared-window', extra: layout === 'multi-tab' });
+      const started = Date.now();
+      expect(await run('close', action, more)).toMatchObject({ ok: false, errorCode: 'javascript_dialog_open' });
+      expect(await run('close-again', action, more)).toMatchObject({ ok: false, errorCode: 'javascript_dialog_open' });
+      expect(Date.now() - started).toBeLessThan(2_000);
+      expect(draft()?.url).toBe('https://draft.example/');
+      expect(bridge.getSession(key)?.preferredTabId).toBe(70);
+
+      expect(await run('stay', 'dialog', { dialogAction: 'dismiss' })).toMatchObject({ ok: true });
+      expect(await run('use', 'exec', { code: '1+1' })).toMatchObject({ ok: true });
+      expect(draft()?.url).toBe('https://draft.example/');
+
+      expect(await run('close-later', action, more)).toMatchObject({ ok: false, errorCode: 'javascript_dialog_open' });
+      expect(await run('leave', 'dialog', { dialogAction: 'accept' })).toMatchObject({ ok: true });
+      await vi.waitFor(() => expect(draft()?.url).not.toBe('https://draft.example/'));
+      if (action !== 'tabs') {
+        expect(await run('done', action, more)).toMatchObject({ ok: true });
+        expect(bridge.getSession(key)).toBeNull();
+      }
+      if (layout !== 'parked') expect(tabs.some(tab => tab.id === 71)).toBe(true);
+    });
+
+    it.each(['adapter close', 'idle timeout'])('keeps the page and frees the session when nobody can answer: %s', async kind => {
+      const { bridge, chrome, key, run, draft } = await draftSession(kind === 'adapter close' ? 'adapter' : 'browser');
+      if (kind === 'adapter close') expect(await run('close', 'close-window')).toMatchObject({ ok: true });
+      else await chrome.alarms.onAlarm.addListener.mock.calls[0][0]({ name: `opencli:lease-idle:${encodeURIComponent(key)}` });
+      expect(bridge.getSession(key)).toBeNull();
+      expect(draft()?.url).toBe('https://draft.example/');
+      expect(chrome.debugger.sendCommand).not.toHaveBeenCalledWith(expect.anything(), 'Page.handleJavaScriptDialog', expect.anything());
+      expect(chrome.debugger.detach).toHaveBeenCalledWith({ tabId: 70 });
+    });
   });
 
   it('releases the lease queue after a chrome.windows.create timeout', async () => {
