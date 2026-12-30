@@ -172,6 +172,20 @@ describe('output TTY detection', () => {
     ]);
   });
 
+  it('quotes a lone empty CSV field so the record is not a blank line', () => {
+    const lines = () => logSpy.mock.calls.map((call: unknown[]) => call[0]);
+    render([{ note: 'first' }, { note: '' }, { note: null }, {}, { note: 'last' }], { fmt: 'csv', columns: ['note'] });
+    expect(lines()).toEqual(['note', 'first', '""', '""', '""', 'last']);
+
+    logSpy.mockClear();
+    render([{ '': 'value' }], { fmt: 'csv' });
+    expect(lines()).toEqual(['""', 'value']);
+
+    logSpy.mockClear();
+    render([{ a: '', b: null }], { fmt: 'csv', columns: ['a', 'b'] });
+    expect(lines()).toEqual(['a,b', ',']);
+  });
+
   it('keeps Markdown headers on one physical row and escapes their pipe separators', () => {
     const columns = ['name|alias', 'line\r\nbreak\n\nlast\rtail', 'plain'];
     render([Object.fromEntries(columns.map((key) => [key, 'value']))], { fmt: 'md', columns });

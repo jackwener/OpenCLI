@@ -135,12 +135,18 @@ function csvCell(value: unknown): string {
     ? `"${text.replace(/"/g, '""')}"` : text;
 }
 
+function csvRecord(values: unknown[]): string {
+  const line = values.map(csvCell).join(',');
+  // CSV readers skip blank lines, so a lone empty field must be quoted to survive.
+  return values.length === 1 && line === '' ? '""' : line;
+}
+
 function renderCsv(data: unknown, opts: RenderOptions): void {
   const { rows, columns } = tabular(data, opts);
   if (!rows.length) return;
-  console.log(columns.map(csvCell).join(','));
+  console.log(csvRecord(columns));
   for (const row of rows) {
-    console.log(columns.map(c => csvCell(row[c])).join(','));
+    console.log(csvRecord(columns.map(c => row[c])));
   }
 }
 
