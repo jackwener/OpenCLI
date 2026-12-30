@@ -81,6 +81,22 @@ describe('output TTY detection', () => {
     expect(logSpy.mock.calls.flat()).toEqual(['id', '0', '1']);
   });
 
+  it.each(['csv', 'md', 'table'])('leaves absent fields blank in sparse %s rows', (fmt) => {
+    const rows: Record<string, unknown>[] = [{ id: 1, constructor: 'Lotus' }, { id: 2 }];
+    render(rows, { fmt });
+    const output = logSpy.mock.calls.flat().join('\n');
+    expect(output).toContain('Lotus');
+    expect(output).not.toContain('[native code]');
+    if (fmt === 'csv') expect(output).toBe('id,constructor\n1,Lotus\n2,');
+    if (fmt === 'md') expect(output).toContain('| 2 |  |');
+  });
+
+  it('uses only own values for explicitly selected columns', () => {
+    const row = Object.assign(Object.create({ team: 'inherited' }), { rank: 0, active: false });
+    render([row], { fmt: 'csv', columns: ['rank', 'active', 'team', 'toString'] });
+    expect(logSpy.mock.calls.flat()).toEqual(['rank,active,team,toString', '0,false,,']);
+  });
+
   it('keeps structured payloads intact, including single-field chat results', () => {
     const data = { response: [{ citation: 'link' }] };
     render(data, { fmt: 'plain' });

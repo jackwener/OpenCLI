@@ -35,6 +35,11 @@ function tabular(data: unknown, { columns }: RenderOptions) {
   return { rows, columns: [...new Set(rows.flatMap(row => Object.keys(row)))] };
 }
 
+function columnValue(row: Row, key: string): unknown {
+  // Sparse rows can omit a column named e.g. "constructor". Don't print the prototype's value.
+  return Object.hasOwn(row, key) ? row[key] : undefined;
+}
+
 function cellText(value: unknown): string {
   if (value == null) return '';
   return typeof value === 'object' ? JSON.stringify(value) : String(value);
@@ -73,7 +78,7 @@ function renderTable(data: unknown, opts: RenderOptions): void {
   });
 
   for (const row of rows) {
-    table.push(columns.map(c => cellText(row[c])));
+    table.push(columns.map(c => cellText(columnValue(row, c))));
   }
 
   console.log();
@@ -125,7 +130,7 @@ function renderMarkdown(data: unknown, opts: RenderOptions): void {
   console.log('| ' + columns.map(markdownCell).join(' | ') + ' |');
   console.log('| ' + columns.map(() => '---').join(' | ') + ' |');
   for (const row of rows) {
-    console.log('| ' + columns.map(c => markdownCell(row[c])).join(' | ') + ' |');
+    console.log('| ' + columns.map(c => markdownCell(columnValue(row, c))).join(' | ') + ' |');
   }
 }
 
@@ -140,7 +145,7 @@ function renderCsv(data: unknown, opts: RenderOptions): void {
   if (!rows.length) return;
   console.log(columns.map(csvCell).join(','));
   for (const row of rows) {
-    console.log(columns.map(c => csvCell(row[c])).join(','));
+    console.log(columns.map(c => csvCell(columnValue(row, c))).join(','));
   }
 }
 

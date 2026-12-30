@@ -22,6 +22,10 @@
 
 ## 站点 Adapter、分页与诚实错误（AX）
 
+**表格类输出读取稀疏行时，只能使用该行自身的字段。**
+- 在 CSV、Markdown 和终端表格中，如果首行有 `constructor` 列，后续缺少该字段的行曾显示 `function Object() { [native code] }`。三种格式统一通过 `src/output.ts` 的 `columnValue` 读取列值，`src/output.test.ts` 覆盖推断列和显式列。
+- Seen 1× (2026-12-30).
+
 **UI 自动化选择器严禁耦合单一界面语言文案（如英文 `aria-label` 或菜单字面量），必须优先用结构化语义选择器并配多语言兜底。**
 - 非英文界面下 Twitter 删除菜单与发帖确认 Toast（`7fd45ecb`）、Claude 发送按钮与消息容器（`23e3dde3`）、ChatGPT 提交按钮（`848dba27`）均曾因硬编码单一语言文案失效；统一改为结构属性（`type="submit"`、`data-testid`、角色层级）优先 + 多语言回退。
 - Seen 1× (2026-12-07).
