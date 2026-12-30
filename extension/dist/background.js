@@ -260,6 +260,9 @@ async function sendDebuggerCommand(target, method, params, timeoutMs = CDP_COMMA
     if (interrupted) signal?.removeEventListener("abort", interrupted);
   }
 }
+function isProbeTimeout(error) {
+  return error instanceof Error && /^CDP command \S+ timed out after /.test(error.message);
+}
 function isDebuggableUrl$1(url) {
   if (!url) return true;
   return url.startsWith("http://") || url.startsWith("https://") || url === "about:blank" || url.startsWith("data:");
@@ -299,8 +302,9 @@ async function ensureAttached(tabId, aggressiveRetry = false) {
         returnByValue: true
       }, CDP_PROBE_TIMEOUT_MS);
       return;
-    } catch {
+    } catch (err) {
       if (attached.get(tabId)?.signal.aborted) return;
+      if (isProbeTimeout(err)) return;
       attached.delete(tabId);
     }
   }

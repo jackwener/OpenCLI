@@ -538,6 +538,73 @@ describe('cdp network capture survives forced re-attach', () => {
     expect(mod.hasActiveNetworkCapture(1)).toBe(true);
     expect(mock.networkEnableCount()).toBeGreaterThan(enablesAfterStart);
   });
+
+  it('keeps the session and the capture when the health check only times out on a busy page', async () => {
+    vi.useFakeTimers();
+    try {
+      const onEventListeners: Array<(source: { tabId?: number }, method: string, params: any) => void | Promise<void>> = [];
+      let busy = false;
+      const debuggerApi = {
+        attach: vi.fn(async () => {}),
+        detach: vi.fn(async () => {}),
+        sendCommand: vi.fn(async (_target: unknown, method: string, params?: any) => {
+          // A long task on the page: Runtime.evaluate gets no answer until the main thread is free.
+          if (method === 'Runtime.evaluate' && params?.expression === '1' && busy) return new Promise(() => {});
+          if (method === 'Runtime.evaluate') return { result: { value: '1' } };
+          if (method === 'Network.getResponseBody') return { body: '{"ok":true}', base64Encoded: false };
+          return {};
+        }),
+        onDetach: { addListener: vi.fn() },
+        onEvent: { addListener: vi.fn((fn) => { onEventListeners.push(fn); }) },
+      };
+      const tabs = {
+        get: vi.fn(async () => ({ id: 1, windowId: 1, url: 'https://x.com/home' })),
+        onRemoved: { addListener: vi.fn() },
+        onUpdated: { addListener: vi.fn() },
+      };
+      vi.stubGlobal('chrome', { tabs, debugger: debuggerApi, scripting: {}, runtime: { id: 'opencli-test' } });
+      const fire = async (method: string, params: Record<string, unknown>) => {
+        for (const fn of onEventListeners) await fn({ tabId: 1 }, method, params);
+      };
+
+      const mod = await import('./cdp');
+      mod.registerListeners();
+      await mod.startNetworkCapture(1, '/api/');
+      const attachesAfterStart = debuggerApi.attach.mock.calls.length;
+      const detachesAfterStart = debuggerApi.detach.mock.calls.length;
+
+      busy = true;
+      const probing = mod.ensureAttached(1);
+      await vi.advanceTimersByTimeAsync(2_500);
+      await probing;
+      // The page sends a request while it is still busy; with the session kept, Network events keep arriving.
+      await fire('Network.requestWillBeSent', { requestId: 'r1', request: { url: 'https://x.com/api/search', method: 'GET', headers: {} } });
+      await fire('Network.responseReceived', { requestId: 'r1', response: { status: 200, mimeType: 'application/json', headers: {} } });
+      await fire('Network.loadingFinished', { requestId: 'r1' });
+
+      expect(debuggerApi.detach.mock.calls.length).toBe(detachesAfterStart);
+      expect(debuggerApi.attach.mock.calls.length).toBe(attachesAfterStart);
+      const entries = await mod.readNetworkCapture(1);
+      expect(entries.map(e => e.url)).toEqual(['https://x.com/api/search']);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('still re-attaches when the health check fails at once (the session is gone)', async () => {
+    const mock = createReattachMock();
+    vi.stubGlobal('chrome', mock.chrome);
+    const mod = await import('./cdp');
+    mod.registerListeners();
+    await mod.startNetworkCapture(1);
+    const detachesBefore = mock.debuggerApi.detach.mock.calls.length;
+
+    mock.failNextHealthCheck();
+    await mod.ensureAttached(1);
+
+    expect(mock.debuggerApi.detach.mock.calls.length).toBeGreaterThan(detachesBefore);
+    expect(mod.hasActiveNetworkCapture(1)).toBe(true);
+  });
 });
 
 describe('cdp network capture correctness', () => {

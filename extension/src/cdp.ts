@@ -211,6 +211,11 @@ export async function sendDebuggerCommand<T = unknown>(
   }
 }
 
+/** Whether a sendDebuggerCommand error is its own deadline firing (the command got no answer in time). */
+function isProbeTimeout(error: unknown): boolean {
+  return error instanceof Error && /^CDP command \S+ timed out after /.test(error.message);
+}
+
 /** Check if a URL can be attached via CDP — only allow http(s) and blank pages. */
 function isDebuggableUrl(url?: string): boolean {
   if (!url) return true;  // empty/undefined = tab still loading, allow it
@@ -250,8 +255,13 @@ export async function ensureAttached(tabId: number, aggressiveRetry: boolean = f
         expression: '1', returnByValue: true,
       }, CDP_PROBE_TIMEOUT_MS);
       return; // Still attached and working
-    } catch {
+    } catch (err) {
       if (attached.get(tabId)?.signal.aborted) return;
+      // A probe that only timed out means the page's main thread is busy (a long task, a heavy SPA render), not
+      // that the session is gone: a detached session rejects at once ("Debugger is not attached"). Keep it.
+      // Re-attaching here detaches first, which turns the Network domain off until the re-attach finishes, so
+      // every request the page sends meanwhile is missing from network capture.
+      if (isProbeTimeout(err)) return;
       // Stale cache entry — need to re-attach
       attached.delete(tabId);
     }
