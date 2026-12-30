@@ -273,54 +273,6 @@
   },
   {
     "rule": "silent-clamp",
-    "command": "hackernews/ask",
-    "file": "clis/hackernews/ask.js",
-    "line": 16,
-    "text": "{ limit: '${{ Math.min((args.limit ? args.limit : 20) + 10, 50) }}' },",
-    "occurrence": 0
-  },
-  {
-    "rule": "silent-clamp",
-    "command": "hackernews/best",
-    "file": "clis/hackernews/best.js",
-    "line": 16,
-    "text": "{ limit: '${{ Math.min((args.limit ? args.limit : 20) + 10, 50) }}' },",
-    "occurrence": 0
-  },
-  {
-    "rule": "silent-clamp",
-    "command": "hackernews/jobs",
-    "file": "clis/hackernews/jobs.js",
-    "line": 16,
-    "text": "{ limit: '${{ Math.min((args.limit ? args.limit : 20) + 10, 50) }}' },",
-    "occurrence": 0
-  },
-  {
-    "rule": "silent-clamp",
-    "command": "hackernews/new",
-    "file": "clis/hackernews/new.js",
-    "line": 16,
-    "text": "{ limit: '${{ Math.min((args.limit ? args.limit : 20) + 10, 50) }}' },",
-    "occurrence": 0
-  },
-  {
-    "rule": "silent-clamp",
-    "command": "hackernews/show",
-    "file": "clis/hackernews/show.js",
-    "line": 16,
-    "text": "{ limit: '${{ Math.min((args.limit ? args.limit : 20) + 10, 50) }}' },",
-    "occurrence": 0
-  },
-  {
-    "rule": "silent-clamp",
-    "command": "hackernews/top",
-    "file": "clis/hackernews/top.js",
-    "line": 16,
-    "text": "{ limit: '${{ Math.min((args.limit ? args.limit : 20) + 10, 50) }}' },",
-    "occurrence": 0
-  },
-  {
-    "rule": "silent-clamp",
     "command": "hupu/mentions",
     "file": "clis/hupu/mentions.js",
     "line": 34,
