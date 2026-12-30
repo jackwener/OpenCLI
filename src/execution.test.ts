@@ -683,6 +683,33 @@ describe('executeCommand — non-browser timeout', () => {
     expect(validateArgs).toHaveBeenCalledTimes(1);
   });
 
+  it.each([
+    ['declared text', { name: 'text', type: 'str' }, 'user'],
+    ['text default', { name: 'text', default: '' }, 'user'],
+    ['untyped built-in option', { name: 'text' }, 'builtin'],
+  ] as const)('rejects a text option without its value: %s', (_label, arg, origin) => {
+    const cmd = { site: 'test-execution', name: 'valueless', origin, args: [arg] } as unknown as CliCommand;
+
+    // Commander passes true for a bare `--text`, e.g. `--text $MSG` with an empty MSG.
+    expect(() => prepareCommandArgs(cmd, { text: true })).toThrow(expect.objectContaining({
+      code: 'ARGUMENT', message: 'Option "--text" needs a value.', hint: expect.stringContaining('--text "<value>"'),
+    }));
+    expect(prepareCommandArgs(cmd, { text: 'true' })).toEqual({ text: 'true' });
+    expect(prepareCommandArgs(cmd, { text: '' })).toEqual({ text: '' });
+  });
+
+  it.each([
+    ['boolean type', { name: 'new', type: 'boolean' }, 'builtin'],
+    ['"false" default', { name: 'new', default: 'false' }, 'builtin'],
+    ['true/false choices', { name: 'new', type: 'string', choices: ['true', 'false'] }, 'builtin'],
+    ['false default', { name: 'new', default: false }, 'user'],
+    ['untyped private option', { name: 'new' }, 'user'],
+  ] as const)('keeps bare flags working: %s', (_label, arg, origin) => {
+    const cmd = { site: 'test-execution', name: 'flag', origin, args: [arg] } as unknown as CliCommand;
+
+    expect(prepareCommandArgs(cmd, { new: true })).toEqual({ new: true });
+  });
+
   it('exports a profile-scoped trace artifact on browser command failure when requested', async () => {
     const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-exec-trace-'));
     const prevConfigDir = process.env.OPENCLI_CONFIG_DIR;
