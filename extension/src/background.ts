@@ -1985,9 +1985,20 @@ async function handleNavigate(cmd: Command, leaseKey: string): Promise<Result> {
     await executor.detach(tabId);
   }
 
-  await chromeMutation('tabs.update', () => chrome.tabs.update(tabId, { url: targetUrl }), cmd);
+  // A redirect back to the open page changes no URL, so also note that a load
+  // started. Watch before the update: Chrome may report it before it resolves.
+  let loadStarted = false;
+  const watchLoad = (id: number, info: chrome.tabs.TabChangeInfo) => {
+    if (id === tabId && info.status === 'loading') loadStarted = true;
+  };
+  chrome.tabs.onUpdated.addListener(watchLoad);
+  await chromeMutation('tabs.update', () => chrome.tabs.update(tabId, { url: targetUrl }), cmd).catch((err) => {
+    chrome.tabs.onUpdated.removeListener(watchLoad);
+    throw err;
+  });
 
   // Wait until navigation completes. Resolve when status is 'complete' AND either:
+  // - a load started after the update (whatever URL it ends on), OR
   // - the URL matches the target (handles same-URL / canonicalized navigations), OR
   // - the URL differs from the pre-navigation URL (handles redirects).
   let timedOut = false;
@@ -2000,13 +2011,14 @@ async function handleNavigate(cmd: Command, leaseKey: string): Promise<Result> {
       if (settled) return;
       settled = true;
       chrome.tabs.onUpdated.removeListener(listener);
+      chrome.tabs.onUpdated.removeListener(watchLoad);
       if (checkTimer) clearTimeout(checkTimer);
       if (timeoutTimer) clearTimeout(timeoutTimer);
       resolve();
     };
 
     const isNavigationDone = (url: string | undefined): boolean => {
-      return isTargetUrl(url, targetUrl) || normalizeUrlForComparison(url) !== beforeNormalized;
+      return loadStarted || isTargetUrl(url, targetUrl) || normalizeUrlForComparison(url) !== beforeNormalized;
     };
 
     const listener = (id: number, info: chrome.tabs.TabChangeInfo, tab: chrome.tabs.Tab) => {
