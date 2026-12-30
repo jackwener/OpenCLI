@@ -215,6 +215,7 @@ function createFilterBehaviorPage(options = {}) {
                         if (options.inactive === `${groupLabel}/${choice}`) return;
                         state[groupLabel] = choice;
                         if (options.resetSort && groupLabel === '笔记类型') state['排序依据'] = '综合';
+                        if (options.interrupt) setTimeout(() => options.interrupt(dom), 150);
                         if (options.closeOnSelection) panel.remove();
                         else renderPanel();
                         const loading = document.createElement('div');
@@ -597,6 +598,9 @@ describe('xiaohongshu search', () => {
         ['the classic result page for the query', 'https://www.xiaohongshu.com/search_result?keyword=%E6%B5%8B%E8%AF%95&source=web_search_result_notes', 'ok'],
         ['a redirect back to the explore feed', 'https://www.xiaohongshu.com/explore', 'timeout'],
         ['a result page for another keyword', 'https://www.xiaohongshu.com/search_result?keyword=%E5%88%AB%E7%9A%84', 'timeout'],
+        ['a security redirect', 'https://www.xiaohongshu.com/website-login/error?error_code=300015', 'security_block'],
+        ['an unrelated error', 'https://www.xiaohongshu.com/website-login/error?error_code=3000150', 'timeout'],
+        ['an error code outside the error route', 'https://www.xiaohongshu.com/search_result?keyword=测试&error_code=300017', 'ok'],
         ['a captcha redirect', 'https://www.xiaohongshu.com/website-login/captcha?redirectPath=x', 'security_block'],
     ])('direct landing check accepts only the result page for the query: %s', async (_name, url, expected) => {
         vi.useFakeTimers();
@@ -1156,6 +1160,35 @@ describe('xiaohongshu search filter behavior', () => {
         }
     });
 
+    it.each([
+        ['rate limit', dom => dom.window.document.body.append('请求太频繁')],
+        ['captcha', dom => dom.reconfigure({ url: 'https://www.xiaohongshu.com/website-login/captcha' })],
+        ['security redirect', dom => dom.reconfigure({ url: 'https://www.xiaohongshu.com/website-login/error?error_code=300017' })],
+    ])('stops on %s before reopening the panel or clicking the next filter', async (_, interrupt) => {
+        vi.useFakeTimers();
+        try {
+            const page = createFilterBehaviorPage({ closeOnSelection: true, interrupt });
+            await expect(runFilterCommand(page, { sort: 'latest', 'note-type': 'video' }))
+                .rejects.toMatchObject({ code: 'SECURITY_BLOCK' });
+            expect(page.filterClicks).toEqual(['排序依据/最新']);
+            expect(page.panelRenderCount()).toBe(1);
+            expect(page.evaluate).not.toHaveBeenCalledWith(expect.stringContaining('const targetCount ='));
+            expect(page.newTab).not.toHaveBeenCalled();
+        } finally { vi.useRealTimers(); }
+    });
+
+    it('reports a block during unstable rendering instead of timing out', async () => {
+        vi.useFakeTimers();
+        try {
+            const page = createFilterBehaviorPage({
+                unstableGeometry: true,
+                interrupt: dom => dom.window.document.body.append('请求太频繁'),
+            });
+            await expect(runFilterCommand(page, { sort: 'latest' })).rejects.toMatchObject({ code: 'SECURITY_BLOCK' });
+            expect(page.filterClicks).toEqual(['排序依据/最新']);
+        } finally { vi.useRealTimers(); }
+    });
+
     it('ignores hidden overlapping clones for default and explicit filters without clicking them', async () => {
         vi.useFakeTimers();
         try {
@@ -1679,6 +1712,16 @@ describe('search readiness before body creation', () => {
             else window.document.documentElement.append(body);
             await expect(pending).resolves.toBe('content');
         } finally { window.close(); }
+    });
+
+    it('prioritizes a security redirect over stale login controls and cards', async () => {
+        const dom = new JSDOM('<button id="login-btn">登录</button><section class="note-item">old result</section>', {
+            runScripts: 'outside-only',
+            url: 'https://www.xiaohongshu.com/website-login/error?source=search&error_code=300031',
+        });
+        try {
+            await expect(dom.window.eval(__test__.WAIT_FOR_CONTENT_JS)).resolves.toBe('security_block');
+        } finally { dom.window.close(); }
     });
 
     it.each(['login_wall', 'security_block'])('does not let stale cards conceal %s', async (status) => {
