@@ -4956,18 +4956,6 @@ async function handleFinish(cmd, leaseKey) {
       }
       const handedOffPages = [];
       const closedPages = [];
-      if (keepTabIds.size === 0 && mode === "close") {
-        for (const id of tabIds) {
-          const pageId = await resolveTargetId(id).catch(() => void 0);
-          if (pageId) closedPages.push(pageId);
-        }
-        await releaseLeaseUnlocked(leaseKey);
-        return {
-          id: cmd.id,
-          ok: true,
-          data: { finished: true, session: sessionName, mode, ownership: "owned", handedOffPages, closedPages }
-        };
-      }
       const role = getOwnedWindowRole(leaseKey);
       for (const id of tabIds) {
         if (keepTabIds.has(id)) {
@@ -4985,8 +4973,7 @@ async function handleFinish(cmd, leaseKey) {
                   await chrome.tabs.ungroup(id).catch(() => {
                   });
                 }
-                await chrome.tabs.remove(id).catch(() => {
-                });
+                await chrome.tabs.remove(id);
                 evictTab(id);
                 if (pageId) closedPages.push(pageId);
               }

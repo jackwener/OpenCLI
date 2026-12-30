@@ -2909,19 +2909,8 @@ async function handleFinish(cmd: Command, leaseKey: string): Promise<Result> {
       const handedOffPages: string[] = [];
       const closedPages: string[] = [];
 
-      if (keepTabIds.size === 0 && mode === 'close') {
-        for (const id of tabIds) {
-          const pageId = await identity.resolveTargetId(id).catch(() => undefined);
-          if (pageId) closedPages.push(pageId);
-        }
-        await releaseLeaseUnlocked(leaseKey);
-        return {
-          id: cmd.id,
-          ok: true,
-          data: { finished: true, session: sessionName, mode, ownership: 'owned', handedOffPages, closedPages },
-        };
-      }
-
+      // Explicit finish must remove scratch tabs even when there is no handoff.
+      // Ordinary lease release can park the last tab for reuse.
       const role = getOwnedWindowRole(leaseKey);
       for (const id of tabIds) {
         if (keepTabIds.has(id)) {
@@ -2943,7 +2932,7 @@ async function handleFinish(cmd: Command, leaseKey: string): Promise<Result> {
                 ) {
                   await chrome.tabs.ungroup(id).catch(() => {});
                 }
-                await chrome.tabs.remove(id).catch(() => {});
+                await chrome.tabs.remove(id);
                 identity.evictTab(id);
                 if (pageId) closedPages.push(pageId);
               }
