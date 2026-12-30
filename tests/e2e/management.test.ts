@@ -163,6 +163,49 @@ describe('removed integrations E2E', () => {
     for (const file of oldFiles) expect(manifest.files).not.toContain(file);
   });
 
+  it.each([
+    ['clears only shipped files of changed sites', false, ['ownCommand', 'unchangedSite', 'sharedHelper', 'sinceShipped']],
+    ['keeps every override when the manifest was cut short', true, ['ejected', 'onlyEjectedFile', 'ownCommand', 'unchangedSite', 'sharedHelper', 'sinceShipped']],
+  ])('%s during upgrade', (_name, truncated, expected) => {
+    const upgradeHome = mkdtempSync(join(tmpdir(), 'opencli-upgrade-'));
+    const configDir = join(upgradeHome, '.opencli');
+    const manifestPath = join(configDir, 'adapter-manifest.json');
+    const sync = () => execFileSync(process.execPath, [fileURLToPath(new URL('../../scripts/fetch-adapters.js', import.meta.url))], {
+      env: { ...process.env, HOME: upgradeHome, USERPROFILE: upgradeHome, CI: '', CONTINUOUS_INTEGRATION: '', OPENCLI_FETCH: '1' },
+    });
+    const files = {
+      ejected: 'twitter/search.js',
+      onlyEjectedFile: 'v2ex/hot.js',
+      ownCommand: 'twitter/my-digest.js',
+      unchangedSite: 'reddit/hot.js',
+      sharedHelper: '_shared/site-auth.js',
+      sinceShipped: 'hackernews/top.js',
+    };
+    const present = () => Object.entries(files).filter(([, file]) => existsSync(join(configDir, 'clis', file))).map(([key]) => key);
+    try {
+      sync();
+      for (const file of Object.values(files)) {
+        mkdirSync(join(configDir, 'clis', file, '..'), { recursive: true });
+        writeFileSync(join(configDir, 'clis', file), '// Local file');
+      }
+      // The previous release had other versions of these two files and no hackernews site.
+      const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
+      manifest.version = '0.0.0';
+      manifest.hashes[files.ejected] = manifest.hashes[files.onlyEjectedFile] = manifest.hashes[files.sharedHelper] = 'previous';
+      manifest.files = manifest.files.filter((file: string) => !file.startsWith('hackernews/'));
+      for (const file of Object.keys(manifest.hashes)) if (file.startsWith('hackernews/')) delete manifest.hashes[file];
+      writeFileSync(manifestPath, JSON.stringify(manifest).slice(0, truncated ? 100 : undefined));
+
+      sync();
+      expect(present()).toEqual(expected);
+      // `adapter eject` refuses a site whose folder exists, even an empty one.
+      expect(existsSync(join(configDir, 'clis', 'v2ex'))).toBe(expected.includes('onlyEjectedFile'));
+      expect(JSON.parse(readFileSync(manifestPath, 'utf8')).version).not.toBe('0.0.0');
+    } finally {
+      rmSync(upgradeHome, { recursive: true, force: true });
+    }
+  });
+
   it('rejects representative removed or legacy commands with exit code 2', async () => {
     const samples = ['cursor', 'external', 'legacy-cli', 'legacy-app', 'legacy-plugin', 'sitemap', 'plugin'];
     const results = await Promise.all(samples.map((name) => runCli([name], { env })));
