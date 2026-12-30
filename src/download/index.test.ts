@@ -3,7 +3,7 @@ import * as http from 'node:http';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { detectContentType, exportCookiesToNetscape, formatCookieHeader, generateFilename, httpDownload, requiresYtdlp, resolveRedirectUrl, sanitizeFilename } from './index.js';
+import { detectContentType, exportCookiesToNetscape, formatCookieHeader, generateFilename, httpDownload, requiresYtdlp, reserveFilename, resolveRedirectUrl, sanitizeFilename, sanitizeFilenameWithExtension } from './index.js';
 
 const servers: http.Server[] = [];
 const tempDirs: string[] = [];
@@ -438,5 +438,29 @@ describe('sanitizeFilename', () => {
     expect(sanitizeFilename('abcdefgh', 4)).toBe('abcd');
     expect(sanitizeFilename('abcd\u{1F600}', 5)).toBe('abcd');
     expect(sanitizeFilename('\u{1F600}\u{1F600}', 3)).toBe('\u{1F600}');
+  });
+
+  it('keeps names within the 255-byte limit of Linux filesystems', () => {
+    const title = '中文标题'.repeat(40);
+    const segment = sanitizeFilename(title);
+    expect(title.startsWith(segment)).toBe(true);
+    expect(Buffer.byteLength(`${segment}.md`)).toBeLessThanOrEqual(255);
+    expect(sanitizeFilename('\u{1F600}'.repeat(100))).toMatch(/^\u{1F600}+$/u);
+  });
+
+  it('shortens a long file name before its extension', () => {
+    for (const title of ['a'.repeat(230), '中文标题'.repeat(40)]) {
+      const name = sanitizeFilenameWithExtension(`${title}.jpg`);
+      expect(name.endsWith('.jpg')).toBe(true);
+      expect(Buffer.byteLength(name)).toBeLessThanOrEqual(240);
+    }
+    expect(sanitizeFilenameWithExtension('photo.jpg')).toBe('photo.jpg');
+    expect(sanitizeFilenameWithExtension('???.jpg')).toBe('.jpg');
+  });
+
+  it('gives each file of a batch its own name', () => {
+    const reserved = new Set<string>();
+    expect(['a.jpg', 'A.jpg', 'a_2.jpg', 'b', 'b'].map(name => reserveFilename(name, reserved)))
+      .toEqual(['a.jpg', 'A_2.jpg', 'a_2_2.jpg', 'b', 'b_2']);
   });
 });

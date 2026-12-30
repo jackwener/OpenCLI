@@ -19,7 +19,8 @@ import {
   saveDocument,
   detectContentType,
   requiresYtdlp,
-  sanitizeFilename,
+  reserveFilename,
+  sanitizeFilenameWithExtension,
   generateFilename,
 } from '../../download/index.js';
 import { DownloadProgressTracker, formatBytes } from '../../download/progress.js';
@@ -115,13 +116,33 @@ export async function stepDownload(
   // Create progress tracker
   const tracker = new DownloadProgressTracker(items.length, showProgress);
 
+  // Choose every name before the first transfer, in item order, so that different
+  // URLs never share a file and a repeated run finds the same names.
+  const reserved = new Set<string>();
+  const filenames = new Map<string, string>();
+  const targets = items.map((item, index) => {
+    const url = String(render(urlTemplate, { args, data, item, index }));
+    if (!url) return { url, filename: '' };
+    const rendered = filenameTemplate
+      ? String(render(filenameTemplate, { args, data, item, index }))
+      : generateFilename(url, index);
+    // A sanitized name can be empty (a template that renders to only
+    // punctuation). `path.join(dir, '')` is `dir` itself, so fall back to a
+    // URL-derived name rather than trying to write to the directory.
+    const name = sanitizeFilenameWithExtension(rendered) || generateFilename(url, index);
+    // The same URL under the same name is the same file.
+    const key = JSON.stringify([url, name]);
+    const filename = filenames.get(key) ?? reserveFilename(name, reserved);
+    filenames.set(key, filename);
+    return { url, filename };
+  });
+
   // Process downloads with concurrency
   type DownloadedItem = Record<string, unknown> & { _download: DownloadResult };
   const results = await mapConcurrent(items, concurrency, async (item, index): Promise<DownloadedItem> => {
     const startTime = Date.now();
 
-    // Render URL
-    const url = String(render(urlTemplate, { args, data, item, index }));
+    const { url, filename } = targets[index];
     if (!url) {
       tracker.onFileComplete(false);
       return {
@@ -129,18 +150,6 @@ export async function stepDownload(
         _download: { status: 'failed', error: 'Empty URL' } as DownloadResult,
       };
     }
-
-    // Render filename
-    let filename: string;
-    if (filenameTemplate) {
-      filename = String(render(filenameTemplate, { args, data, item, index }));
-    } else {
-      filename = generateFilename(url, index);
-    }
-    // A sanitized name can be empty (a template that renders to only
-    // punctuation). `path.join(dir, '')` is `dir` itself, so fall back to a
-    // URL-derived name rather than trying to write to the directory.
-    filename = sanitizeFilename(filename) || generateFilename(url, index);
 
     const destPath = path.join(dir, filename);
 

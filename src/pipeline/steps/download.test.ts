@@ -103,6 +103,27 @@ describe('stepDownload', () => {
     }
   });
 
+  it('does not let different URLs with the same name overwrite each other', async ({ onTestFinished }) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-download-same-name-'));
+    onTestFinished(() => fs.rmSync(dir, { recursive: true, force: true }));
+    mockHttpDownload.mockImplementation(async (url: string, destPath: string) => {
+      fs.writeFileSync(destPath, url);
+      return { success: true, size: url.length };
+    });
+    const urls = ['a', 'b', 'c', 'd', 'a'].map(id => `https://cdn.example/${id}/original.jpg`);
+    const run = () => stepDownload(null, { url: '${{ item.url }}', dir, progress: false }, urls.map(url => ({ url })), {});
+
+    const first = await run() as { url: string; _download: { path: string } }[];
+    for (const { url, _download } of first) expect(fs.readFileSync(_download.path, 'utf8')).toBe(url);
+    expect(fs.readdirSync(dir).sort()).toEqual(['original.jpg', 'original_2.jpg', 'original_3.jpg', 'original_4.jpg']);
+
+    // A repeated run finds the same files.
+    mockHttpDownload.mockClear();
+    const second = await run() as typeof first;
+    expect(second.map(row => row._download.path)).toEqual(first.map(row => row._download.path));
+    expect(mockHttpDownload).not.toHaveBeenCalled();
+  });
+
   it('falls back to a URL-derived name when a filename template sanitizes to empty', async ({ onTestFinished }) => {
     const page = createMockPage(vi.fn().mockResolvedValue([]));
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-download-empty-name-'));

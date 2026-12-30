@@ -14,7 +14,8 @@ import {
   httpDownload,
   type DownloadOptions,
   ytdlpDownload,
-  sanitizeFilename,
+  reserveFilename,
+  sanitizeFilenameWithExtension,
 } from './index.js';
 import type { BrowserCookie } from '../types.js';
 import { DownloadProgressTracker, formatBytes } from './progress.js';
@@ -94,13 +95,14 @@ export async function downloadMedia(
 
   const tracker = new DownloadProgressTracker(items.length, verbose);
   const results: MediaDownloadResult[] = [];
+  const reserved = new Set<string>();
 
   try {
     for (let i = 0; i < items.length; i++) {
       const media = items[i];
       const isVideo = media.type !== 'image';
       const ext = isVideo ? 'mp4' : 'jpg';
-      const filename = resolveMediaFilename(media.filename, filenamePrefix, i + 1, ext);
+      const filename = reserveFilename(resolveMediaFilename(media.filename, filenamePrefix, i + 1, ext), reserved);
       const destPath = path.join(outputDir, filename);
 
       const progressBar = tracker.onFileStart(filename, i);
@@ -190,6 +192,6 @@ function resolveMediaFilename(filename: string | undefined, prefix: string, inde
 }
 
 function sanitizePathSegment(value: string): string {
-  const sanitized = sanitizeFilename(value);
+  const sanitized = sanitizeFilenameWithExtension(value);
   return sanitized && sanitized !== '.' && sanitized !== '..' ? sanitized : '';
 }
