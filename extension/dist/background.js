@@ -4661,8 +4661,16 @@ async function releaseLeaseUnlocked(leaseKey) {
       return;
     }
     const idleUrl = await parkIdleTab(role, tabId, session.windowId);
+    const sharesWindow = !idleUrl && (await chrome.tabs.query({ windowId: session.windowId })).some((other) => other.id !== tabId);
     const current = await chrome.tabs.get(tabId);
     if (current.pendingUrl || !hasOwnedPlacement(current, session.windowId, role) || current.url !== tab.url) return;
+    if (sharesWindow) {
+      if (tabGroupsAvailable && current.groupId !== void 0 && current.groupId !== chrome.tabGroups.TAB_GROUP_ID_NONE) {
+        await chrome.tabs.ungroup(tabId);
+      }
+      await chrome.tabs.remove(tabId);
+      return;
+    }
     await chrome.tabs.update(tabId, { url: idleUrl ?? BLANK_PAGE });
     if (role === "interactive" && idleUrl) {
       if (tabGroupsAvailable && current.groupId !== void 0 && current.groupId !== chrome.tabGroups.TAB_GROUP_ID_NONE) {
