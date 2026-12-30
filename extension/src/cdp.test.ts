@@ -174,6 +174,31 @@ describe('cdp attach recovery', () => {
     );
   });
 
+  it('lists cross-origin frame targets, which report no tabId, by the frames of the tab\'s document', async () => {
+    const { chrome, debuggerApi } = createChromeMock();
+    debuggerApi.getTargets = vi.fn(async () => [
+      { id: 'light-frame', type: 'other', url: 'https://light.test' },
+      { id: 'shadow-frame', type: 'other', url: 'https://shadow.test' },
+      { id: 'nested-frame', type: 'other', url: 'https://nested.test' },
+      { id: 'foreign-frame', type: 'other', url: 'https://other-tab.test' },
+    ]);
+    debuggerApi.sendCommand = vi.fn(async (_target: unknown, method: string) => {
+      if (method !== 'DOM.getDocument') return {};
+      return { root: { nodeName: '#document', children: [{ nodeName: 'HTML', children: [
+        { nodeName: 'IFRAME', frameId: 'light-frame' },
+        { nodeName: 'DIV', shadowRoots: [{ children: [{ nodeName: 'IFRAME', frameId: 'shadow-frame' }] }] },
+        { nodeName: 'IFRAME', frameId: 'same-origin', contentDocument: { children: [{ nodeName: 'FRAME', frameId: 'nested-frame' }] } },
+      ] }] } };
+    }) as typeof debuggerApi.sendCommand;
+    vi.stubGlobal('chrome', chrome);
+
+    const mod = await import('./cdp');
+
+    expect((await mod.getIframeTargets(1)).map(target => target.targetId))
+      .toEqual(['light-frame', 'shadow-frame', 'nested-frame']);
+    expect(debuggerApi.sendCommand).toHaveBeenCalledWith({ tabId: 1 }, 'DOM.getDocument', { depth: -1, pierce: true });
+  });
+
   it('resolves a frame only inside its own tab and only for frame-like target types', async () => {
     const { chrome, debuggerApi } = createChromeMock();
     debuggerApi.getTargets = vi.fn(async () => [
