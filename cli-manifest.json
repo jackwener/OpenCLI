@@ -6643,6 +6643,249 @@
     "sourceFile": "chess/stats.js"
   },
   {
+    "site": "chotot",
+    "name": "categories",
+    "description": "List Chợ Tốt categories and subcategories with their IDs",
+    "access": "read",
+    "domain": "www.chotot.com",
+    "strategy": "public",
+    "browser": false,
+    "args": [],
+    "columns": [
+      "id",
+      "name",
+      "parent_id"
+    ],
+    "type": "js",
+    "modulePath": "chotot/categories.js",
+    "sourceFile": "chotot/categories.js"
+  },
+  {
+    "site": "chotot",
+    "name": "filters",
+    "description": "List the extra filters of one Chợ Tốt category (keys and option IDs for search --param)",
+    "access": "read",
+    "domain": "www.chotot.com",
+    "strategy": "public",
+    "browser": false,
+    "args": [
+      {
+        "name": "category",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "Category ID or name, e.g. 5010 or \"Điện thoại\""
+      },
+      {
+        "name": "ad-type",
+        "type": "str",
+        "default": "sale",
+        "required": false,
+        "help": "Filters differ for sale and rent",
+        "choices": [
+          "sale",
+          "rent"
+        ]
+      }
+    ],
+    "columns": [
+      "key",
+      "label",
+      "type",
+      "options"
+    ],
+    "type": "js",
+    "modulePath": "chotot/filters.js",
+    "sourceFile": "chotot/filters.js"
+  },
+  {
+    "site": "chotot",
+    "name": "item",
+    "description": "Read one Chợ Tốt listing: price, description, seller, location, details and images",
+    "access": "read",
+    "domain": "www.chotot.com",
+    "strategy": "public",
+    "browser": false,
+    "args": [
+      {
+        "name": "id",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "Listing ID (from chotot search) or listing URL"
+      }
+    ],
+    "columns": [
+      "id",
+      "ad_type",
+      "title",
+      "price",
+      "price_text",
+      "area",
+      "region",
+      "seller",
+      "seller_type",
+      "posted_at",
+      "details",
+      "url",
+      "category",
+      "ward",
+      "address",
+      "status",
+      "description",
+      "images"
+    ],
+    "type": "js",
+    "modulePath": "chotot/item.js",
+    "sourceFile": "chotot/item.js"
+  },
+  {
+    "site": "chotot",
+    "name": "regions",
+    "description": "List Chợ Tốt provinces and cities, or the districts of one of them",
+    "access": "read",
+    "domain": "www.chotot.com",
+    "strategy": "public",
+    "browser": false,
+    "args": [
+      {
+        "name": "region",
+        "type": "str",
+        "required": false,
+        "positional": true,
+        "help": "Province or city, ID or name, to list its districts"
+      }
+    ],
+    "columns": [
+      "id",
+      "name"
+    ],
+    "type": "js",
+    "modulePath": "chotot/regions.js",
+    "sourceFile": "chotot/regions.js"
+  },
+  {
+    "site": "chotot",
+    "name": "search",
+    "description": "Search Chợ Tốt listings by keyword, region, category, price, seller and category filters",
+    "access": "read",
+    "domain": "www.chotot.com",
+    "strategy": "public",
+    "browser": false,
+    "args": [
+      {
+        "name": "query",
+        "type": "str",
+        "required": false,
+        "positional": true,
+        "help": "Keyword (optional when --category is given)"
+      },
+      {
+        "name": "region",
+        "type": "str",
+        "required": false,
+        "help": "Province or city, ID or name, e.g. 13000 or \"Hồ Chí Minh\" (see: chotot regions)"
+      },
+      {
+        "name": "area",
+        "type": "str",
+        "required": false,
+        "help": "District inside --region, ID or name, e.g. \"Quận 1\""
+      },
+      {
+        "name": "category",
+        "type": "str",
+        "required": false,
+        "help": "Category ID or name, e.g. 5010 or \"Điện thoại\" (see: chotot categories)"
+      },
+      {
+        "name": "min-price",
+        "type": "str",
+        "required": false,
+        "help": "Minimum price in VND"
+      },
+      {
+        "name": "max-price",
+        "type": "str",
+        "required": false,
+        "help": "Maximum price in VND"
+      },
+      {
+        "name": "ad-type",
+        "type": "str",
+        "default": "sale",
+        "required": false,
+        "help": "For sale, for rent, wanted ads, or all of them",
+        "choices": [
+          "sale",
+          "rent",
+          "wanted",
+          "all"
+        ]
+      },
+      {
+        "name": "seller",
+        "type": "str",
+        "required": false,
+        "help": "Only private sellers or only shops",
+        "choices": [
+          "personal",
+          "shop"
+        ]
+      },
+      {
+        "name": "param",
+        "type": "str",
+        "required": false,
+        "help": "Category filters as key=value&key=value (see: chotot filters <category>)"
+      },
+      {
+        "name": "sort",
+        "type": "str",
+        "required": false,
+        "help": "Default: relevance with a keyword, newest without",
+        "choices": [
+          "relevance",
+          "newest",
+          "price-asc",
+          "price-desc"
+        ]
+      },
+      {
+        "name": "limit",
+        "type": "int",
+        "default": 20,
+        "required": false,
+        "help": "Results per page (1-50)"
+      },
+      {
+        "name": "page",
+        "type": "int",
+        "default": 1,
+        "required": false,
+        "help": "Page number, starting at 1"
+      }
+    ],
+    "columns": [
+      "rank",
+      "id",
+      "ad_type",
+      "title",
+      "price",
+      "price_text",
+      "area",
+      "region",
+      "seller",
+      "seller_type",
+      "posted_at",
+      "details",
+      "url"
+    ],
+    "type": "js",
+    "modulePath": "chotot/search.js",
+    "sourceFile": "chotot/search.js"
+  },
+  {
     "site": "claude",
     "name": "ask",
     "description": "Send a prompt to Claude and get the response",

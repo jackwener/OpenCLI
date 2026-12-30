@@ -178,3 +178,4 @@ Run `opencli list` for the live registry.
 | **[taobao](./browser/taobao.md)**                 | `search` `detail` `sku` `reviews` `cart` `add-cart`                                                                                            | 🔐 Browser   |
 | **[minimax](./browser/minimax.md)**               | `music`                                                                                                                                        | 🔑 MiniMax API |
 | **[hongguo](./browser/hongguo.md)**               | `feed` `rank` `search` `detail` `reviews`                                                                                                      | 🌐 Public    |
+| **[chotot](./browser/chotot.md)**                 | `search` `item` `regions` `categories` `filters`                                                                                               | 🌐 Public    |
