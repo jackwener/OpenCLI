@@ -30134,6 +30134,78 @@
     "siteSession": "persistent"
   },
   {
+    "site": "primitive-systems",
+    "name": "estimate",
+    "description": "Estimate background job charges and the per-run credit hold in USD without starting a job",
+    "access": "read",
+    "domain": "primitivesystems.dev",
+    "strategy": "public",
+    "browser": false,
+    "args": [
+      {
+        "name": "seconds",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "Elapsed seconds per attempt in one run, e.g. 600,20 for one retry"
+      },
+      {
+        "name": "job-timeout",
+        "type": "int",
+        "required": true,
+        "help": "Configured timeout per attempt in seconds (1-3600)"
+      },
+      {
+        "name": "max-attempts",
+        "type": "int",
+        "required": true,
+        "help": "Configured launch cap per run, including the first attempt (1-3)"
+      },
+      {
+        "name": "runs",
+        "type": "int",
+        "default": 1,
+        "required": false,
+        "help": "Runs with the same attempt durations (1-1000000)"
+      }
+    ],
+    "columns": [
+      "runs",
+      "billed_seconds_per_run",
+      "charge_usd_per_run",
+      "hold_usd_per_run",
+      "total_usd_before_credits_and_tax"
+    ],
+    "type": "js",
+    "modulePath": "primitive-systems/estimate.js",
+    "sourceFile": "primitive-systems/estimate.js"
+  },
+  {
+    "site": "primitive-systems",
+    "name": "limits",
+    "description": "Check background worker runtime, network access, payload sizes and project capacity limits",
+    "access": "read",
+    "domain": "primitivesystems.dev",
+    "strategy": "public",
+    "browser": false,
+    "args": [],
+    "columns": [
+      "runtime",
+      "internet",
+      "native_dependencies",
+      "input_bytes",
+      "output_bytes",
+      "artifact_bytes",
+      "timeout_seconds",
+      "max_attempts",
+      "project_concurrency",
+      "project_backlog"
+    ],
+    "type": "js",
+    "modulePath": "primitive-systems/limits.js",
+    "sourceFile": "primitive-systems/limits.js"
+  },
+  {
     "site": "producthunt",
     "name": "browse",
     "description": "Best products in a Product Hunt category",
