@@ -37753,6 +37753,89 @@
     "siteSession": "persistent"
   },
   {
+    "site": "tokopedia",
+    "name": "search",
+    "description": "Search Tokopedia products with price and condition filters",
+    "access": "read",
+    "domain": "www.tokopedia.com",
+    "strategy": "public",
+    "browser": false,
+    "args": [
+      {
+        "name": "query",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "Search keyword"
+      },
+      {
+        "name": "min-price",
+        "type": "int",
+        "required": false,
+        "help": "Lowest price in rupiah, e.g. 9000000"
+      },
+      {
+        "name": "max-price",
+        "type": "int",
+        "required": false,
+        "help": "Highest price in rupiah, e.g. 15000000"
+      },
+      {
+        "name": "condition",
+        "type": "str",
+        "required": false,
+        "help": "Item condition, as set by the seller",
+        "choices": [
+          "new",
+          "used"
+        ]
+      },
+      {
+        "name": "sort",
+        "type": "str",
+        "default": "relevance",
+        "required": false,
+        "help": "Sort order",
+        "choices": [
+          "relevance",
+          "price-asc",
+          "price-desc",
+          "rating",
+          "newest"
+        ]
+      },
+      {
+        "name": "page",
+        "type": "int",
+        "default": 1,
+        "required": false,
+        "help": "Result page"
+      },
+      {
+        "name": "limit",
+        "type": "int",
+        "default": 20,
+        "required": false,
+        "help": "Results per page (1-200)"
+      }
+    ],
+    "columns": [
+      "rank",
+      "id",
+      "title",
+      "price",
+      "original_price",
+      "rating",
+      "sold",
+      "shop",
+      "city",
+      "url"
+    ],
+    "type": "js",
+    "modulePath": "tokopedia/search.js",
+    "sourceFile": "tokopedia/search.js"
+  },
+  {
     "site": "toutiao",
     "name": "articles",
     "description": "获取头条号创作者后台文章列表及数据",
