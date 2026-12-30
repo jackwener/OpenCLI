@@ -13,7 +13,7 @@ cli({
     columns: ['rank', 'id', 'title', 'score', 'author', 'comments', 'url'],
     pipeline: [
         { fetch: { url: 'https://hacker-news.firebaseio.com/v0/askstories.json' } },
-        { limit: '${{ Math.min((args.limit ? args.limit : 20) + 10, 50) }}' },
+        { limit: '${{ Number(args.limit || 20) + 10 }}' },
         { map: { id: '${{ item }}' } },
         { fetch: { url: 'https://hacker-news.firebaseio.com/v0/item/${{ item.id }}.json' } },
         { filter: 'item.title && !item.deleted && !item.dead' },
