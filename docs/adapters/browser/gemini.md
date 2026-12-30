@@ -67,7 +67,7 @@ opencli gemini models -f json
 | Option | Description |
 |--------|-------------|
 | `prompt` | Prompt to send (required positional argument) |
-| `--model` | Choose an ID returned by `opencli gemini models`, such as `auto`, `4-neon` or `2.5-flash`. |
+| `--model` | Choose an ID returned by `opencli gemini models`, such as `auto`, `neon`, `4-neon`, or `2.5-flash`. |
 | `--timeout` | Max seconds to wait for a reply (default: `60`) |
 | `--new` | Start a new chat before sending (default: `false`) |
 | `--thinking` | Choose `low`, `medium`, `high`, `standard` or `extended` when available. Omit to keep the current level. The command checks the selection before sending. |
@@ -91,7 +91,7 @@ opencli gemini models -f json
 
 - `models` discovers available models from the visible Gemini web UI model picker.
 - The command is read-only: it does not select a model, change a thinking level, start a new chat, or submit a prompt.
-- Model IDs match the canonical format used by later `gemini ask` model selection.
+- Pass the returned ID to `gemini ask --model`. A menu that shows only `Neon` returns `neon`. A menu that shows `4 Neon` returns `4-neon`.
 - Throws a command error when the model picker cannot be opened, which helps surface Gemini Web UI changes. Returns an empty list only when the picker opens but no model entries are available.
 
 ## Behavior

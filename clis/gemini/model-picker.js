@@ -1,5 +1,6 @@
 // Discovery, selection and verification must agree on one round-trippable id.
-export const MODEL_ID = /^(?:auto|\d+(?:\.\d+)?-[a-z]+(?:-[a-z]+)*)$/;
+const VERSIONLESS_MODEL_IDS = ['helium', 'neon', 'carbon'];
+export const MODEL_ID = new RegExp(String.raw`^(?:auto|${VERSIONLESS_MODEL_IDS.join('|')}|\d+(?:\.\d+)?-[a-z]+(?:-[a-z]+)*)$`);
 export const THINKING_LEVELS = {
     low: ['low'], medium: ['medium'], high: ['high'],
     standard: ['standard', '标准', '標準'],
@@ -43,6 +44,11 @@ const MODEL_PARSER = `
         const codename = cleaned.match(/(\\d+(?:\\.\\d+)?)[\\s-]+([a-z]+)$/i);
         if (codename) return codename[1] + '-' + codename[2];
         return '';
+      };
+      const modelIdForRow = row => {
+        const sublabel = normalize(row?.querySelector('.sublabel')?.textContent);
+        return canonicalModelId(row?.textContent) || canonicalModelId(sublabel)
+          || (${JSON.stringify(VERSIONLESS_MODEL_IDS)}.includes(sublabel) ? sublabel : '');
       };
 `;
 
@@ -109,7 +115,7 @@ function menuItems(menuId) {
 export function readMenuModelsScript(menuId) {
     return `(() => {
         ${menuItems(menuId)}${MODEL_PARSER}
-        const ids = new Set(rows.map(row => canonicalModelId(row.textContent)).filter(Boolean));
+        const ids = new Set(rows.map(modelIdForRow).filter(Boolean));
         // Thinking controls belong to the active selection, not all models.
         return Array.from(ids, model => ({ model, thinkingValues: [] }));
     })()`;
@@ -120,7 +126,7 @@ export function selectModelInMenuScript(modelId, menuId) {
         ${menuItems(menuId)}${MODEL_PARSER}
         const target = ${JSON.stringify(modelId)};
         const match = target && rows.find(row => !row.matches(':disabled, [aria-disabled="true"]')
-            && canonicalModelId(row.textContent) === target);
+            && modelIdForRow(row) === target);
         if (!match) return { ok: false, reason: 'Model "' + target + '" not found in picker menu' };
         match.click();
         return { ok: true };
@@ -137,7 +143,7 @@ export function getCurrentGeminiModelScript(menuId) {
         const controlled = menuId || picker.getAttribute('aria-controls');
         const selected = rows.find(row => row.matches('[aria-checked="true"], [aria-selected="true"]')
             && (!controlled || document.getElementById(controlled)?.contains(row)));
-        return canonicalModelId(selected?.textContent);
+        return modelIdForRow(selected);
     })()`;
 }
 
