@@ -24,11 +24,13 @@
 
 **UI 自动化选择器严禁耦合单一界面语言文案（如英文 `aria-label` 或菜单字面量），必须优先用结构化语义选择器并配多语言兜底。**
 - 非英文界面下 Twitter 删除菜单与发帖确认 Toast（`7fd45ecb`）、Claude 发送按钮与消息容器（`23e3dde3`）、ChatGPT 提交按钮（`848dba27`）均曾因硬编码单一语言文案失效；统一改为结构属性（`type="submit"`、`data-testid`、角色层级）优先 + 多语言回退。
-- Seen 1× (2026-12-07).
+- ChatGPT 会话重命名/归档的菜单与对话框曾以英文文案兜底被退回；`clis/chatgpt/conversation-management.js` 改用会话 ID 键控的侧栏行、`aria-keyshortcuts` 与 `data-inline-rename-input`，`conversation-management.test.js` 覆盖五种界面语言与纯文案菜单。
+- Seen 2× (2026-12-07, 2026-12-22).
 
 **业务写入必须由同一目标上的新证据确认，点击成功、旧提示和其他会话的新内容均不能证明本次写入成功。**
 - 跳转后的历史消息与乐观更新曾导致误报。`96e10cf9`、`7366e200`、`56e962c7` 把会话、工作区或帖子身份和回执绑定，`clis/chatgpt/send.test.js`、`clis/doubao/ask.test.js`、`clis/twitter/tweet-state.test.js` 覆盖跨会话、旧节点、回滚与丢回执。
-- Seen 1× (2026-12-16).
+- ChatGPT 侧栏乐观改名与过期的归档列表曾让会话管理误报成功；`clis/chatgpt/conversation-management.js` 的 `confirm()` 只认同一 ID 的已保存记录（`no-store`、拒绝重定向、布尔 `is_archived`），`conversation-management.test.js` 覆盖乐观更新、重定向到同名会话与丢回执。
+- Seen 2× (2026-12-16, 2026-12-22).
 
 ## 桌面端（`app/`）、跨平台路径与构建打包
 
