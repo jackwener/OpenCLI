@@ -14,6 +14,7 @@ vi.mock('./utils.js', async () => {
     };
 });
 
+import { getCurrentGeminiModelScript, selectModelInMenuScript } from './model-picker.js';
 import { modelsCommand } from './models.js';
 
 function createPageMock() {
@@ -298,6 +299,38 @@ describe('model discovery against the rendered picker', () => {
         const result = await evalDiscoverScript(window).catch(error => error);
         expect(clicked).not.toHaveBeenCalled();
         expect(result).toBeInstanceOf(CommandExecutionError);
+    });
+
+    it.each([
+        ['Neon', 'neon'],
+        ['4 Neon', '4-neon'],
+    ])('round-trips model sublabel %s through discovery, selection and read-back', async (sublabel, model) => {
+        const { window, document } = createGeminiDom(`
+            <button aria-label="Open mode picker, currently Auto" aria-controls="models">Auto</button>
+            <div role="menu" id="models">
+              <gem-menu-item role="menuitemradio" aria-checked="true">Auto</gem-menu-item>
+              <gem-menu-item role="menuitemradio">Everyday help<div class="sublabel">Helium</div>New</gem-menu-item>
+              <gem-menu-item role="menuitemradio" id="analysis" aria-checked="false">
+                <span class="label">Deeper analysis</span><div class="sublabel">${sublabel}</div>
+              </gem-menu-item>
+              <gem-menu-item role="menuitemradio">Code and complex work<div class="sublabel">Carbon</div></gem-menu-item>
+              <gem-menu-item role="menuitem">Thinking level</gem-menu-item>
+            </div>`);
+        try {
+            const picker = document.querySelector('button');
+            document.getElementById('analysis').onclick = event => {
+                document.querySelector('[aria-checked="true"]').setAttribute('aria-checked', 'false');
+                event.currentTarget.setAttribute('aria-checked', 'true');
+                picker.textContent = 'Neon High';
+                picker.setAttribute('aria-label', 'Open mode picker, currently Neon High');
+            };
+
+            expect((await evalDiscoverScript(window)).map(row => row.model)).toEqual(['auto', 'helium', model, 'carbon']);
+            expect(window.eval(selectModelInMenuScript(model, 'models'))).toEqual({ ok: true });
+            expect(window.eval(getCurrentGeminiModelScript('models'))).toBe(model);
+        } finally {
+            window.close();
+        }
     });
 
     it('uses only the menu associated with the picker', async () => {

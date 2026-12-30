@@ -123,7 +123,7 @@ function setupDiscoveryEmpty(page) {
 // ── validateAskModelValue ────────────────────────────────────────────────
 
 describe('validateAskModelValue', () => {
-    it.each(['auto', '4-hydrogen', '4-neon', '4-carbon', '5-argon'])('accepts current mode id %s', value => {
+    it.each(['auto', 'helium', 'neon', 'carbon', '4-hydrogen', '4-neon', '4-carbon', '5-argon'])('accepts current mode id %s', value => {
         expect(() => validateAskModelValue(value)).not.toThrow();
     });
 
