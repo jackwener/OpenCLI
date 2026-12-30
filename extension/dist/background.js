@@ -1214,14 +1214,26 @@ function locatorWaitExpression(locator, timeoutMs, forClickOrOpts = true) {
       const FOR_CLICK = ${forClick};
       const HIT_TEST = ${hitTest};
       const CHECK_STABILITY = ${checkStability};
+      const REQUIRE_VISIBLE = ${opts.requireVisibleDocument === true};
+      const hiddenInput = { error: { code: 'native_input_hidden' } };
       const deadline = Date.now() + ${timeout};
       const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+      // A tab can become hidden between the two animation frames. Chrome then
+      // suspends rAF, so the polling deadline alone cannot end this wait.
       const nextFrame = () => new Promise((resolve) => {
-        if (typeof requestAnimationFrame === 'function') {
-          requestAnimationFrame(() => resolve());
-        } else {
-          setTimeout(resolve, 16);
-        }
+        if (typeof requestAnimationFrame !== 'function') return setTimeout(resolve, 16);
+        if (!REQUIRE_VISIBLE) return requestAnimationFrame(() => resolve());
+        const done = () => {
+          document.removeEventListener('visibilitychange', onHide);
+          resolve();
+        };
+        const onHide = () => {
+          if (document.visibilityState === 'visible') return;
+          cancelAnimationFrame(frame);
+          done();
+        };
+        const frame = requestAnimationFrame(done);
+        document.addEventListener('visibilitychange', onHide);
       });
 
       function collapseWs(value) {
@@ -1924,6 +1936,7 @@ function locatorWaitExpression(locator, timeoutMs, forClickOrOpts = true) {
       let lastOutOfRange = false;
 
       while (Date.now() < deadline) {
+        if (REQUIRE_VISIBLE && document.visibilityState !== 'visible') return hiddenInput;
         let current = [document];
         let matchLevel = 'exact';
         let stepError = null;
@@ -2063,7 +2076,9 @@ function locatorWaitExpression(locator, timeoutMs, forClickOrOpts = true) {
 
           if (CHECK_STABILITY && Date.now() + 40 < deadline) {
             await nextFrame();
+            if (REQUIRE_VISIBLE && document.visibilityState !== 'visible') return hiddenInput;
             await nextFrame();
+            if (REQUIRE_VISIBLE && document.visibilityState !== 'visible') return hiddenInput;
             if (!el.isConnected || !isVisibleBox(el) || (FOR_CLICK && isDisabledOrInert(el))) {
               continue;
             }
@@ -5158,26 +5173,27 @@ async function handleInteract(cmd, leaseKey) {
     throw err;
   };
   const assertStillSameTarget = async () => {
-    const tab = await chrome.tabs.get(tabId);
-    if (!lease || automationSessions.get(leaseKey) !== lease || tab.pendingUrl) {
+    const tab2 = await chrome.tabs.get(tabId);
+    if (!lease || automationSessions.get(leaseKey) !== lease || tab2.pendingUrl) {
       throw new CommandFailure("target_navigated", "The locator page changed while waiting.");
     }
-    assertBoundTabIdentity(leaseKey, lease, tab);
+    assertBoundTabIdentity(leaseKey, lease, tab2);
+    return tab2;
   };
-  const nativeHiddenResult = () => ({
+  const nativeHiddenResult = (tab2) => ({
     id: cmd.id,
     ok: false,
     errorCode: "native_input_hidden",
     error: "Native input requires a visible browser page; input was not dispatched.",
-    errorHint: "Select the target tab and restore/uncover its browser window, then retry."
+    errorHint: tab2.active ? "The tab is already selected. Check whether its window is minimized or covered before retrying." : lease?.owned ? "Run `opencli browser tab select <page>` in the same session, then retry." : "Select the bound tab in the browser, then retry."
   });
   if (op === "press" && !hasLocator) {
     await ensureAttached(tabId, aggressive);
-    await assertStillSameTarget();
+    const tab2 = await assertStillSameTarget();
     commandBudgetMs(cmd);
     if (aggressive) {
       const vis = await evalQuickInTarget('typeof document.visibilityState === "string" ? document.visibilityState : "unknown"');
-      if (vis.value !== "visible") return nativeHiddenResult();
+      if (vis.value !== "visible") return nativeHiddenResult(tab2);
     }
     const parsed = parseKeyChord(pressKeyName);
     const { keyDown, keyUp } = cdpKeyPressEvents(parsed.key, keyModifierFlags(parsed.modifiers));
@@ -5197,15 +5213,17 @@ async function handleInteract(cmd, leaseKey) {
   const timeoutMs = cdpBudgetMs !== void 0 ? Math.min(requestedTimeoutMs, cdpBudgetMs) : requestedTimeoutMs;
   const isPointerClick = op === "click" || op === "dblclick" || op === "check" || op === "uncheck";
   const needsEnabled = isPointerClick || op === "fill" || op === "type" || op === "select-option";
-  const waitExpr = op === "click" || op === "dblclick" || op === "hover" || op === "resolve" ? locatorWaitExpression(locator, timeoutMs, op === "click" || op === "dblclick") : locatorWaitExpression(locator, timeoutMs, {
-    forClick: op === "wait" ? false : needsEnabled,
+  const waitExpr = locatorWaitExpression(locator, timeoutMs, {
+    forClick: needsEnabled,
     state: op === "wait" ? waitState : "visible",
     checkStability: isPointerClick,
-    hitTest: isPointerClick
+    hitTest: isPointerClick,
+    requireVisibleDocument: aggressive && (isPointerClick || op === "hover" || op === "type" || op === "press")
   });
   const waitBudget = Math.min(cdpBudgetMs ?? Infinity, timeoutMs + 2e3);
   const waited = await evalInTarget(waitExpr, waitBudget);
   if (waited?.error) {
+    if (waited.error.code === "native_input_hidden") return nativeHiddenResult(await assertStillSameTarget());
     return {
       id: cmd.id,
       ok: false,
@@ -5236,7 +5254,7 @@ async function handleInteract(cmd, leaseKey) {
       tag: waited.tag
     });
   }
-  await assertStillSameTarget();
+  const tab = await assertStillSameTarget();
   commandBudgetMs(cmd);
   if (op === "focus") {
     const focused = await evalQuickInTarget(locatorFocusExpression());
@@ -5340,7 +5358,7 @@ async function handleInteract(cmd, leaseKey) {
   if (op === "type") {
     const text = fillValue;
     if (aggressive && waited.visibilityState !== "visible") {
-      return nativeHiddenResult();
+      return nativeHiddenResult(tab);
     }
     await evalQuickInTarget(locatorFocusExpression());
     const delayMs = typeof cmd.delayMs === "number" && cmd.delayMs > 0 ? Math.min(cmd.delayMs, 5e3) : 0;
@@ -5381,7 +5399,7 @@ async function handleInteract(cmd, leaseKey) {
   }
   if (op === "press") {
     if (aggressive && waited.visibilityState !== "visible") {
-      return nativeHiddenResult();
+      return nativeHiddenResult(tab);
     }
     await evalQuickInTarget(locatorFocusExpression());
     const parsed = parseKeyChord(pressKeyName);
@@ -5507,7 +5525,7 @@ async function handleInteract(cmd, leaseKey) {
       });
     }
     const clickMethod2 = await executePointerClick(1);
-    if (!clickMethod2) return nativeHiddenResult();
+    if (!clickMethod2) return nativeHiddenResult(tab);
     let after = null;
     try {
       const afterRes = await evalQuickInTarget(locatorReadCheckableExpression());
@@ -5536,7 +5554,7 @@ async function handleInteract(cmd, leaseKey) {
   }
   const clicks = op === "hover" ? 0 : op === "dblclick" ? 2 : 1;
   const clickMethod = await executePointerClick(clicks);
-  if (!clickMethod) return nativeHiddenResult();
+  if (!clickMethod) return nativeHiddenResult(tab);
   return interactResult({
     ...op === "hover" ? { hovered: true } : { clicked: true },
     matches_n: 1,

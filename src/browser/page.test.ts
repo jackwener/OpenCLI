@@ -640,14 +640,37 @@ describe('Page.evaluateOnce', () => {
 
 describe('daemon-backed native input visibility', () => {
   beforeEach(() => { sendCommandMock.mockReset(); sendCommandFullMock.mockReset(); });
+  it.each([true, false])('uses the targeted tab for hidden key guidance (active=%s)', async (active) => {
+    const page = new Page('a');
+    page.setActivePage('target');
+    sendCommandMock.mockImplementation(async action => action === 'tabs'
+      ? [{ page: 'other', active: !active }, { page: 'target', active }]
+      : 'hidden');
+    await expect(page.pressKey('Enter')).rejects.toMatchObject({
+      code: 'COMMAND_EXEC',
+      hint: active ? expect.stringMatching(/already (active|selected)/i) : expect.stringContaining('opencli browser tab select <page>'),
+    });
+    expect(sendCommandMock.mock.calls.map(([action]) => action)).toEqual(['exec', 'tabs']);
+  });
+
+  it('keeps the refusal when the diagnostic tab list is unavailable', async () => {
+    sendCommandMock.mockResolvedValueOnce('hidden').mockRejectedValueOnce(new Error('Tab list unavailable'));
+    await expect(new Page('a').nativeClick(1, 2)).rejects.toMatchObject({
+      code: 'COMMAND_EXEC', hint: expect.stringContaining('opencli browser tab select <page>'),
+    });
+  });
+
   it('blocks hidden native clicks, key presses and quad clicks before CDP dispatch', async () => {
     sendCommandMock.mockResolvedValue('hidden');
     const page = new Page('hidden-session');
     await expect(page.nativeClick(1, 2)).rejects.toMatchObject({ code: 'COMMAND_EXEC' });
     await expect(page.pressKey('Enter')).rejects.toMatchObject({ code: 'COMMAND_EXEC' });
     await expect(page.clickWithQuads('1')).rejects.toMatchObject({ code: 'COMMAND_EXEC' });
-    expect(sendCommandMock.mock.calls.every(([action]) => action === 'exec')).toBe(true);
-    expect(sendCommandMock.mock.calls.every(([, args]) => args.code.includes('document.visibilityState'))).toBe(true);
+    expect(sendCommandMock.mock.calls.map(([action]) => action)).toEqual(['exec', 'tabs', 'exec', 'tabs', 'exec', 'tabs']);
+    for (const [action, args] of sendCommandMock.mock.calls) {
+      if (action === 'tabs') expect(args.op).toBe('list');
+      else expect(args.code).toContain('document.visibilityState');
+    }
   });
   it('keeps the lifetime signal when a visibility probe is interrupted', async () => {
     const error = Object.assign(new Error('interrupted'), { code: 'cdp_timeout' });

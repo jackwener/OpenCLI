@@ -8,6 +8,9 @@
 
 import { SessionBusyError } from '../errors.js';
 
+export const SELECT_TAB = '`opencli browser tab select <page>`';
+export const HIDDEN_PAGE_HINT = `For an inactive OpenCLI tab, run ${SELECT_TAB} in the same session. If already selected, check whether its window is minimized or covered.`;
+
 /** Error category — determines which layer should retry. */
 export type BrowserErrorKind =
   | 'extension-transient'   // daemon/extension hiccup — daemon-client retries

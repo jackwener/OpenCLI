@@ -48,6 +48,7 @@ import { BasePage } from './base-page.js';
 import { CDPBridge } from './cdp.js';
 import { BrowserCommandError } from './daemon-client.js';
 import { Page } from './page.js';
+import { runBrowserCode } from './run-code.js';
 import { TargetError } from './target-errors.js';
 import { buildEvaluateExpression } from './utils.js';
 import { ArgumentError, CliError } from '../errors.js';
@@ -524,6 +525,19 @@ describe('Locator routing on Page (Extension Bridge) & CDPPage (Direct CDP)', ()
   beforeEach(() => {
     sendCommandMock.mockReset();
     sendCommandFullMock.mockReset();
+  });
+
+  it('reports hidden run-code clicks without retrying or falling back to the DOM', async () => {
+    const page = new Page('a');
+    sendCommandMock.mockImplementation(async action => {
+      if (action === 'interact') throw new BrowserCommandError('Hidden page', 'native_input_hidden');
+      return null;
+    });
+    await expect(runBrowserCode(page, "async (page) => { await page.locator('#b').click() }")).rejects.toMatchObject({
+      code: 'COMMAND_EXEC', message: 'Hidden page', hint: expect.stringContaining('opencli browser tab select <page>'),
+    });
+    const actions = sendCommandMock.mock.calls.map(([action]) => action);
+    expect(actions.slice(actions.indexOf('interact'))).toEqual(['interact']);
   });
 
   it('dispatches atomic interact on Page, tracks pageMeta.url, and maps BrowserCommandError to TargetError', async () => {

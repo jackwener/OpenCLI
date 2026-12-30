@@ -12,7 +12,7 @@ import type { IPage } from '../types.js';
 import { buildAxSnapshot } from './ax-snapshot.js';
 import { BrowserCommandError, type DaemonLocatorSpec, type PageMeta } from './daemon-client.js';
 import { pressKeyJs } from './dom-helpers.js';
-import { recoverProbe } from './errors.js';
+import { HIDDEN_PAGE_HINT, recoverProbe } from './errors.js';
 import { LOCATOR_ENGINE_JS } from './locator-engine.js';
 import { REF_FRAME_OFFSET_JS, REF_INDEX_JS } from './ref-identity.js';
 import { RENDERED_TEXT_JS } from './rendered-text.js';
@@ -391,7 +391,7 @@ function normalizeBridgeError(err: unknown): unknown {
       return new CliError(
         'COMMAND_EXEC',
         err.message || 'Native input requires a visible browser page; input was not dispatched.',
-        err.hint ?? 'Select the target tab and restore/uncover its browser window, then retry.',
+        err.hint ?? HIDDEN_PAGE_HINT,
       );
     }
     if (TARGET_ERROR_CODES.has(err.code)) {

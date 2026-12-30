@@ -8,6 +8,10 @@
 
 ## 跨端契约、Daemon 与 Browser Bridge
 
+**依赖动画帧的原生输入等待必须在页面隐藏时退出，不能只在等待结束后检查可见性。**
+- 后台标签会暂停动画帧，导致 `locatorWaitExpression` 的稳定性检查无法返回，`handleInteract` 把未派发的点击误报为 CDP 超时。由 `extension/src/locator.test.ts` 覆盖初始隐藏和等待期间切换标签两种情况。
+- Seen 1× (2026-12-26).
+
 **Daemon 进程接管与桌面端托管运行时必须按 SemVer 单向升级，严禁旧 CLI 杀掉新 Daemon 或在托管环境下弹全局 npm 升级提示。**
 - 多版本并存时 CLI 曾无条件重启已运行的更新版 Daemon，改为在 `src/browser/daemon-version.ts` 与 `daemon-lifecycle.ts` 仅替换比当前 CLI 更旧的实例（`caaca36b`）；`app/` 打包内嵌运行时同样通过 SemVer 校验防降级重启，并在 `src/update-check.ts` 抑制托管态 npm 全局升级提示（`249b403e`）。
 - Seen 2× (2026-11-06, 2026-12-10).

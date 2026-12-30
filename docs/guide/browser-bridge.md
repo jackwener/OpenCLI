@@ -213,8 +213,15 @@ If you need to run `opencli` on a remote server (CI runner, agent host) but keep
 Native click, key, hover, double-click and drag actions require the target page
 to report `document.visibilityState === 'visible'`. If Chrome reports a hidden
 page (for example a background tab or a minimized/occluded window), OpenCLI
-returns `COMMAND_EXEC` before dispatching native input. Visibility-check failures
-also stop the action. Select the intended tab and restore/uncover its window,
-then retry. OpenCLI does not automatically focus the window or replay a blocked
-native action through synthetic DOM events. Visibility is a precondition, not a
-verification that the application completed the requested action.
+returns `COMMAND_EXEC` before dispatching native input. This also applies to
+native locator actions in `run-code`. Visibility-check failures stop the action.
+
+Background sessions can share a window. If another session selected its tab,
+run `opencli browser tab select <page> --session <name>` with the page ID from
+`browser open` or `browser tab list`. This selects the tab without requesting
+window focus. For a bound tab, select it manually in the browser. If the tab
+is already selected, check whether its window is minimized or covered.
+
+OpenCLI does not automatically switch tabs, focus the window or replay a
+blocked native action through synthetic DOM events. Verify the application
+state separately after input is dispatched.
