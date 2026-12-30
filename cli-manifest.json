@@ -5561,7 +5561,8 @@
       "rank",
       "title",
       "url",
-      "snippet"
+      "snippet",
+      "display_url"
     ],
     "type": "js",
     "modulePath": "brave/search.js",

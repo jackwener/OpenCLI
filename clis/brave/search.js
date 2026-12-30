@@ -27,9 +27,12 @@ function buildExtractorJs(limit) {
     var href = linkEl ? linkEl.getAttribute('href') || '' : '';
     var snippet = snippetEl ? snippetEl.textContent.trim() : '';
     if (!title || !href || seen[href]) continue;
-    if (href.indexOf('/') === 0) continue;
+    // Organic results use Brave's own /go/ redirect; other relative links are internal pages.
+    if (href.indexOf('/') === 0 && href.indexOf('/go/') !== 0) continue;
+    var citeEl = el.querySelector('cite');
+    var displayUrl = citeEl ? citeEl.textContent.replace(/\\s+/g, ' ').trim() : '';
     seen[href] = true;
-    results.push([title, href, snippet]);
+    results.push([title, href, snippet, displayUrl]);
   }
   return results;
 })()`;
@@ -48,7 +51,7 @@ const command = cli({
     { name: 'limit', type: 'int', default: 10, help: 'Number of results per page (max 18)' },
     { name: 'offset', type: 'int', default: 0, help: 'Page offset (0, 1, 2...). Brave returns ~18 results per page' },
   ],
-  columns: ['rank', 'title', 'url', 'snippet'],
+  columns: ['rank', 'title', 'url', 'snippet', 'display_url'],
   func: async (page, kwargs) => {
     const limit = requireBoundedInteger(kwargs.limit, 10, 1, 18, '--limit');
     const query = requireSearchQuery(kwargs.keyword);
@@ -69,7 +72,7 @@ const command = cli({
     }
     const rows = results
       .map(function(r, index) {
-        return { rank: index + 1 + offset * 18, title: r[0], url: toHttpsUrl(r[1], 'https://search.brave.com'), snippet: r[2] };
+        return { rank: index + 1 + offset * 18, title: r[0], url: toHttpsUrl(r[1], 'https://search.brave.com'), snippet: r[2], display_url: r[3] };
       })
       .filter((row) => row.url);
     if (rows.length === 0) throw emptySearchResults('Brave', query);
