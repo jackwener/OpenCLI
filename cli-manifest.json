@@ -19540,7 +19540,7 @@
   {
     "site": "jike",
     "name": "create",
-    "description": "发布即刻动态",
+    "description": "发布即刻动态（支持可选 --images 本地配图）",
     "access": "write",
     "domain": "web.okjike.com",
     "strategy": "ui",
@@ -19552,11 +19552,18 @@
         "required": true,
         "positional": true,
         "help": "动态正文内容"
+      },
+      {
+        "name": "images",
+        "type": "string",
+        "required": false,
+        "help": "本地图片路径，逗号分隔，最多 9 张（jpg/png/gif/webp）"
       }
     ],
     "columns": [
       "status",
-      "message"
+      "message",
+      "images"
     ],
     "type": "js",
     "modulePath": "jike/create.js",

@@ -30,7 +30,10 @@ opencli jike search "AI" --limit 20
 opencli jike post <post-id>
 
 # Create a new post
-opencli jike create --content "Hello Jike!"
+opencli jike create "Hello Jike!"
+
+# Create a post with local images (comma-separated, up to 9)
+opencli jike create "Hello Jike!" --images ./photo1.jpg,./photo2.png
 
 # Like a post
 opencli jike like <post-id>
