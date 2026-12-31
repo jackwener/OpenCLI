@@ -387,8 +387,9 @@ export function matchesSearch(location, webHost, query) {
     const values = new URLSearchParams(location.search).getAll('keyword');
     if (values.length !== 1) return false;
     if (values[0] === query) return true;
-    // The AI search route can encode the keyword twice.
-    try { return ai && decodeURIComponent(values[0]) === query; } catch { return false; }
+    // The AI search route can encode the keyword twice, and so can rednote.com's
+    // /search_result when the search is submitted from the homepage search box.
+    try { return decodeURIComponent(values[0]) === query; } catch { return false; }
 }
 
 export function searchResult(payload) {

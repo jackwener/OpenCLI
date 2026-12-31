@@ -595,6 +595,8 @@ describe('xiaohongshu search', () => {
 
     it.each([
         ['the classic result page for the query', 'https://www.xiaohongshu.com/search_result?keyword=%E6%B5%8B%E8%AF%95&source=web_search_result_notes', 'ok'],
+        ['a /search_result page with the keyword encoded twice', 'https://www.xiaohongshu.com/search_result?keyword=%25E6%25B5%258B%25E8%25AF%2595&source=unknown&type=51', 'ok'],
+        ['a /search_result page encoded twice for another keyword', 'https://www.xiaohongshu.com/search_result?keyword=%25E5%2588%25AB%25E7%259A%2584&source=unknown&type=51', 'timeout'],
         ['a redirect back to the explore feed', 'https://www.xiaohongshu.com/explore', 'timeout'],
         ['a result page for another keyword', 'https://www.xiaohongshu.com/search_result?keyword=%E5%88%AB%E7%9A%84', 'timeout'],
         ['a captcha redirect', 'https://www.xiaohongshu.com/website-login/captcha?redirectPath=x', 'security_block'],
