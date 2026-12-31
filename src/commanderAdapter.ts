@@ -10,7 +10,7 @@
  * All execution logic lives in execution.ts.
  */
 
-import { Command } from 'commander';
+import { Command, Option } from 'commander';
 import { loadLazyCommand } from './adapter-loader.js';
 import { emitFailure } from './command-output.js';
 import {
@@ -45,10 +45,12 @@ export function registerCommandToProgram(siteCmd: Command, cmd: CliCommand): voi
       subCmd.argument(bracket, arg.help ?? '');
       positionalArgs.push(arg);
     } else {
-      const flag = formatCommandOptionTerm(arg);
-      if (arg.required) subCmd.requiredOption(flag, arg.help ?? '');
-      else if (arg.default != null) subCmd.option(flag, arg.help ?? '', String(arg.default));
-      else subCmd.option(flag, arg.help ?? '');
+      const option = new Option(formatCommandOptionTerm(arg), arg.help ?? '');
+      // Commander takes `--no-x` for the opposite of `--x` and would store it as `x`.
+      option.negate = false;
+      if (arg.required) option.makeOptionMandatory();
+      else if (arg.default != null) option.default(String(arg.default));
+      subCmd.addOption(option);
     }
   }
   subCmd

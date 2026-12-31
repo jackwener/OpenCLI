@@ -28,7 +28,7 @@ opencli weixin download --url "https://mp.weixin.qq.com/s/xxx" --output ./weixin
 opencli weixin download --url "https://mp.weixin.qq.com/s/xxx" --download-images
 
 # Export without images
-opencli weixin download --url "https://mp.weixin.qq.com/s/xxx" --no-download-images
+opencli weixin download --url "https://mp.weixin.qq.com/s/xxx" --download-images false
 
 # List the latest drafts
 opencli weixin drafts --limit 5
