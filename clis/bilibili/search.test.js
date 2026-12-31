@@ -83,3 +83,21 @@ it('links a video search row to detail and subtitle by exact BVID', async () => 
     expect(command.columns).toContain('bvid');
     expect(row).toMatchObject({ bvid, url: 'https://www.bilibili.com/video/' + bvid, plays: 12000 });
 });
+
+it('skips paid-course (ketang) rows in video search and still fills --limit', async () => {
+    mockApiGet.mockReset();
+    mockApiGet.mockResolvedValue({ code: 0, data: { result: [
+        { type: 'video', title: 'a', bvid: 'BV1XdwueVEnv' },
+        { type: 'video', title: 'b', bvid: 'BV1rTVj6SEh9' },
+        { type: 'ketang', title: 'course', bvid: '', aid: 138307654 },
+        { type: 'video', title: 'c', bvid: 'BV1hgU6zBE8c' },
+    ] } });
+    const rows = await command.func({}, { query: 'x', limit: 3 });
+    expect(rows.map(r => r.bvid)).toEqual(['BV1XdwueVEnv', 'BV1rTVj6SEh9', 'BV1hgU6zBE8c']);
+});
+
+it('still rejects a video row with a missing bvid that is not a course', async () => {
+    mockApiGet.mockReset();
+    mockApiGet.mockResolvedValue({ code: 0, data: { result: [{ type: 'video', title: 'a', bvid: '' }] } });
+    await expect(command.func({}, { query: 'x', limit: 1 })).rejects.toThrow(CommandExecutionError);
+});
