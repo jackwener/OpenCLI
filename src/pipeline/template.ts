@@ -172,7 +172,9 @@ function applyFilter(filterExpr: string, value: unknown): unknown {
       const filenamePath = getFilenamePath(value);
       const lastDot = filenamePath.lastIndexOf('.');
       const lastSlash = Math.max(filenamePath.lastIndexOf('/'), filenamePath.lastIndexOf('\\'));
-      return lastDot > lastSlash ? filenamePath.slice(lastDot) : '';
+      // A leading dot marks a dotfile (.gitignore, .env), not an extension;
+      // only a dot after the first basename character starts one (.env.local).
+      return lastDot > lastSlash + 1 ? filenamePath.slice(lastDot) : '';
     }
     case 'basename': {
       // Extract filename from URL or path

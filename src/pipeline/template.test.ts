@@ -190,6 +190,9 @@ describe('evalExpr', () => {
     ['report?draft#1.txt', 'report?draft#1.txt', '.txt'],
     ['archive.tar.gz', 'archive.tar.gz', '.gz'],
     ['README', 'README', ''],
+    ['.gitignore', '.gitignore', ''],
+    ['dir/.env', '.env', ''],
+    ['dir/.env.local', '.env.local', '.local'],
   ])('preserves filename filters for the local path %s', (url, basename, ext) => {
     expect(evalExpr('item.url | basename', { item: { url } })).toBe(basename);
     expect(evalExpr('item.url | ext', { item: { url } })).toBe(ext);
