@@ -50,6 +50,20 @@ function inspectGeekInbox(action, options) {
             ? `dom:${visibleItems.length}:${lastTime}:${lastText}`
             : '');
 
+    const readContacts = () => Array.from(document.querySelectorAll('.user-list-content .friend-content')).flatMap(element => {
+        const name = text(element, '.title-box .name-text');
+        return name ? [{
+            element, name,
+            company: text(element, '.title-box .name-text + span'),
+            job: text(element, '.position-name'),
+            title: text(element, '.title-box .vline + span'),
+        }] : [];
+    });
+    const matchesTarget = row =>
+        row.name === options.contact
+        && row.company === options.company
+        && (!expectedJob || !row.job || row.job === expectedJob);
+
     if (action === 'history') {
         // The header can update before the previous conversation's messages are replaced.
         if (!verifiedContact || !fingerprint || (options.previousFingerprint && fingerprint === options.previousFingerprint)) {
@@ -59,6 +73,8 @@ function inspectGeekInbox(action, options) {
             if (!job) return { state: 'pending' };
             if (job !== expectedJob) return { state: 'job-mismatch' };
         }
+        // More contacts can load between the click and the first readable messages.
+        if (readContacts().filter(matchesTarget).length > 1) return { state: 'ambiguous' };
         const rows = visibleItems.slice(-options.limit).map(item => {
             const direction = item.classList.contains('item-myself') ? 'outgoing'
                 : item.classList.contains('item-friend') ? 'incoming' : 'system';
@@ -77,15 +93,7 @@ function inspectGeekInbox(action, options) {
     }
 
     if (!text(document, 'li.selected .label-name').startsWith('全部')) return { state: 'pending' };
-    const contacts = Array.from(document.querySelectorAll('.user-list-content .friend-content')).flatMap(element => {
-        const name = text(element, '.title-box .name-text');
-        return name ? [{
-            element, name,
-            company: text(element, '.title-box .name-text + span'),
-            job: text(element, '.position-name'),
-            title: text(element, '.title-box .vline + span'),
-        }] : [];
-    });
+    const contacts = readContacts();
     if (!contacts.length) {
         return { state: /暂无联系人/.test(text(document, '.no-data .no-setting-text')) ? 'empty' : 'pending' };
     }
@@ -100,10 +108,7 @@ function inspectGeekInbox(action, options) {
         return { state: 'ready', rows };
     }
 
-    const matches = contacts.filter(row =>
-        row.name === options.contact
-        && row.company === options.company
-        && (!expectedJob || !row.job || row.job === expectedJob));
+    const matches = contacts.filter(matchesTarget);
     if (matches.length === 0) return { state: 'not-loaded' };
     if (matches.length > 1) return { state: 'ambiguous' };
     if (verifiedContact && (!expectedJob || job === expectedJob)) return { state: 'opened' };

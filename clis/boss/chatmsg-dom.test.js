@@ -171,4 +171,38 @@ describe('boss chatmsg-dom', () => {
             time: '', status: '', text: '示例附件提示',
         });
     });
+
+    function pageWithLateMatch(lateJob) {
+        const page = browserPage([{ company: target.company, job: target.job }]);
+        page.click.mockImplementation(() => {
+            page.wait.mockImplementationOnce(async () => {
+                const list = page.panel.ownerDocument.querySelector('.user-list-content');
+                list.insertAdjacentHTML('beforeend', contactRow(target.company, lateJob));
+                page.panel.innerHTML = header(target.company, target.job) + conversation;
+            });
+        });
+        return page;
+    }
+
+    it('asks for --job if a second match loads while waiting for messages', async () => {
+        const page = pageWithLateMatch('另一岗位');
+        const { job: _omitted, ...withoutJob } = target;
+        const error = await command.func(page, withoutJob).catch(err => err);
+        expect(error).toBeInstanceOf(ArgumentError);
+        expect(error.hint).toContain('--job');
+        expect(page.click).toHaveBeenCalledTimes(1);
+    });
+
+    it('keeps an explicit job when a different job loads during the read', async () => {
+        const page = pageWithLateMatch('另一岗位');
+        const rows = await command.func(page, target);
+        expect(rows).toMatchObject([{ message_id: 'test-001' }, { message_id: 'test-002' }]);
+        expect(page.click).toHaveBeenCalledTimes(1);
+    });
+
+    it('stops if a second match for the explicit job loads during the read', async () => {
+        const page = pageWithLateMatch(target.job);
+        await expect(command.func(page, target)).rejects.toThrow(/Multiple currently loaded conversations/);
+        expect(page.click).toHaveBeenCalledTimes(1);
+    });
 });
