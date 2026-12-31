@@ -1271,6 +1271,106 @@ describe('background tab isolation', () => {
     expect(mod.__test__.getSession(adapterKey('twitter'))?.preferredTabId).toBe(1);
   });
 
+  describe('navigate to a page whose load event never fires', () => {
+    const url = 'https://stalled.example/';
+
+    async function setup({ owned = true, loadOptional = true } = {}) {
+      vi.useFakeTimers();
+      const { chrome, tabs } = createChromeMock();
+      type DebuggerListener = (source: { tabId: number }, method: string, params: unknown) => void;
+      const debuggerListeners = new Set<DebuggerListener>();
+      const lifecycleSwitches: boolean[] = [];
+      const document = { loaderId: 'main', ready: true };
+      const emit = (loaderId: string, name = 'DOMContentLoaded') => {
+        for (const listener of debuggerListeners) listener({ tabId: 1 }, 'Page.lifecycleEvent', { name, loaderId });
+      };
+      Object.assign(chrome.debugger.onEvent, {
+        addListener: vi.fn((fn: DebuggerListener) => { debuggerListeners.add(fn); }),
+        removeListener: vi.fn((fn: DebuggerListener) => { debuggerListeners.delete(fn); }),
+      });
+      chrome.debugger.sendCommand = vi.fn(async (_target: unknown, method: string, params?: any) => {
+        if (method === 'Page.getFrameTree') return { frameTree: { frame: { loaderId: document.loaderId } } };
+        if (method === 'Page.setLifecycleEventsEnabled') {
+          lifecycleSwitches.push(params.enabled);
+          // Chrome replays what every frame of the page already had.
+          if (params.enabled) {
+            emit('child');
+            if (document.ready) emit(document.loaderId);
+          }
+        }
+        return {};
+      });
+      chrome.tabs.update = vi.fn(async () => Object.assign(tabs[0], { url, status: 'loading' }));
+      vi.stubGlobal('chrome', chrome);
+      const mod = await import('./background');
+      const initialListeners = debuggerListeners.size;
+      const key = adapterKey('stalled');
+      mod.__test__.setSession(key, { windowId: 1, owned, preferredTabId: 1 });
+      const outcome: { result?: unknown } = {};
+      void mod.__test__.handleNavigate({ id: 'nav', action: 'navigate', url, session: key, loadOptional }, key)
+        .then(result => { outcome.result = result; });
+      return { chrome, tabs, document, emit, lifecycleSwitches, outcome, leakedListeners: () => debuggerListeners.size - initialListeners };
+    }
+
+    it('returns after a grace period once the document is ready', async () => {
+      const { outcome, lifecycleSwitches, leakedListeners } = await setup();
+      await vi.advanceTimersByTimeAsync(2900);
+      expect(outcome.result).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(200);
+      expect(outcome.result).toMatchObject({ ok: true, data: { url, timedOut: false } });
+      expect(lifecycleSwitches).toEqual([true, false]);
+      expect(leakedListeners()).toBe(0);
+    });
+
+    it('counts only the document that is current after the grace period', async () => {
+      const { tabs, document, emit, outcome } = await setup();
+      await vi.advanceTimersByTimeAsync(1500);
+      // The page redirects itself: first pending, then committed but still parsing.
+      tabs[0].pendingUrl = 'https://stalled.example/next';
+      await vi.advanceTimersByTimeAsync(2000);
+      Object.assign(tabs[0], { url: 'https://stalled.example/next', pendingUrl: undefined });
+      emit('main');
+      document.loaderId = 'next';
+      await vi.advanceTimersByTimeAsync(4000);
+      expect(outcome.result).toBeUndefined();
+      emit('next');
+      await vi.advanceTimersByTimeAsync(2100);
+      expect(outcome.result).toMatchObject({ data: { url: 'https://stalled.example/next', timedOut: false } });
+    });
+
+    it('keeps waiting while the document itself is not ready', async () => {
+      const { document, outcome } = await setup();
+      document.ready = false;
+      await vi.advanceTimersByTimeAsync(14_900);
+      expect(outcome.result).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(200);
+      expect(outcome.result).toMatchObject({ data: { timedOut: true } });
+    });
+
+    it.each([
+      ['the caller needs the load event', { loadOptional: false }],
+      ['the tab is borrowed', { owned: false }],
+    ])('waits for the load event without the debugger when %s', async (_reason, options) => {
+      const { chrome, outcome } = await setup(options);
+      await vi.advanceTimersByTimeAsync(14_900);
+      expect(outcome.result).toBeUndefined();
+      expect(chrome.debugger.attach).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(200);
+      expect(outcome.result).toMatchObject({ data: { timedOut: true } });
+    });
+
+    it('leaves the debugger alone when the page completes in time', async () => {
+      const { chrome, tabs, outcome } = await setup();
+      await vi.advanceTimersByTimeAsync(900);
+      const complete = vi.mocked(chrome.tabs.onUpdated.addListener).mock.calls.at(-1)![0];
+      complete(1, { status: 'complete' }, tabs[0]);
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(outcome.result).toMatchObject({ data: { timedOut: false } });
+      expect(chrome.debugger.attach).not.toHaveBeenCalled();
+      expect(chrome.debugger.sendCommand).not.toHaveBeenCalled();
+    });
+  });
+
   it.each([
     ['navigate', 'new-window'], ['navigate', 'placeholder'], ['navigate', 'new-tab'], ['navigate', 'existing-tab'],
     ['tabs', 'new-window'], ['tabs', 'placeholder'], ['tabs', 'new-tab'],

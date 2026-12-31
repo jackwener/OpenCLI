@@ -265,6 +265,8 @@ export interface DaemonCommand extends Partial<SlotPolicy> {
   code?: string;
   /** Internal idempotent setup after a confirmed navigate. Never set for user scripts. */
   navigationSettle?: boolean;
+  /** navigate: may finish before the load event once the document is ready. */
+  loadOptional?: boolean;
   chromeMethod?: string;
   chromeArgs?: unknown[];
   session?: string;

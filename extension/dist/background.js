@@ -690,6 +690,34 @@ async function getFrameTree(tabId) {
   await ensureAttached(tabId);
   return sendDebuggerCommand({ tabId }, "Page.getFrameTree");
 }
+async function watchDocumentReady(tabId, isNavigated, graceMs, signal, onReady) {
+  if (!hasActiveNetworkCapture(tabId)) await ensureAttached(tabId);
+  if (signal.aborted) return;
+  const listener = async (source, method, params) => {
+    if (source.tabId !== tabId || method !== "Page.lifecycleEvent") return;
+    const { name, loaderId } = params;
+    if (name !== "DOMContentLoaded") return;
+    await new Promise((resolve) => setTimeout(resolve, graceMs));
+    if (signal.aborted) return;
+    try {
+      const tab = await chrome.tabs.get(tabId);
+      if (tab.pendingUrl || !isNavigated(tab.url)) return;
+      const { frameTree } = await sendDebuggerCommand(
+        { tabId },
+        "Page.getFrameTree"
+      );
+      if (frameTree.frame.loaderId === loaderId) onReady();
+    } catch {
+    }
+  };
+  chrome.debugger.onEvent.addListener(listener);
+  signal.addEventListener("abort", () => {
+    chrome.debugger.onEvent.removeListener(listener);
+    void sendDebuggerCommand({ tabId }, "Page.setLifecycleEventsEnabled", { enabled: false }).catch(() => {
+    });
+  }, { once: true });
+  await sendDebuggerCommand({ tabId }, "Page.setLifecycleEventsEnabled", { enabled: true });
+}
 async function evaluateInFrame(tabId, expression, frameId, aggressiveRetry = false, timeoutMs = CDP_COMMAND_TIMEOUT_MS) {
   const expiresAt = Date.now() + timeoutMs;
   await ensureAttached(tabId, aggressiveRetry);
@@ -4129,6 +4157,8 @@ function preferOwnedTab(leaseKey, tabId) {
     ownedTabIds: merged
   });
 }
+const SLOW_NAVIGATION_MS = 1e3;
+const DOCUMENT_READY_GRACE_MS = 2e3;
 async function handleNavigate(cmd, leaseKey) {
   if (!cmd.url) return { id: cmd.id, ok: false, error: "Missing url" };
   if (!isSafeNavigationUrl(cmd.url)) {
@@ -4148,6 +4178,7 @@ async function handleNavigate(cmd, leaseKey) {
   }
   await chromeMutation("tabs.update", () => chrome.tabs.update(tabId, { url: targetUrl }), cmd);
   let timedOut = false;
+  const waitEnded = new AbortController();
   await new Promise((resolve) => {
     let settled = false;
     let checkTimer = null;
@@ -4179,12 +4210,20 @@ async function handleNavigate(cmd, leaseKey) {
       } catch {
       }
     }, 100);
+    if (cmd.loadOptional && automationSessions.get(leaseKey)?.owned) {
+      setTimeout(() => {
+        if (waitEnded.signal.aborted) return;
+        watchDocumentReady(tabId, isNavigationDone, DOCUMENT_READY_GRACE_MS, waitEnded.signal, finish).catch(() => {
+        });
+      }, SLOW_NAVIGATION_MS);
+    }
     timeoutTimer = setTimeout(() => {
       timedOut = true;
       console.warn(`[opencli] Navigate to ${targetUrl} timed out after 15s`);
       finish();
     }, 15e3);
   });
+  waitEnded.abort();
   let tab = await chrome.tabs.get(tabId);
   const postNavigationSession = automationSessions.get(leaseKey);
   if (postNavigationSession && tab.windowId !== postNavigationSession.windowId) {
