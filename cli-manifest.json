@@ -2676,6 +2676,73 @@
     "navigateBefore": "https://www.barchart.com"
   },
   {
+    "site": "battle-training",
+    "name": "ladder",
+    "description": "Read the battle.training public standings and bot profiles",
+    "access": "read",
+    "domain": "battle.training",
+    "strategy": "public",
+    "browser": false,
+    "args": [
+      {
+        "name": "limit",
+        "type": "int",
+        "default": 10,
+        "required": false,
+        "help": "Number of standings to show (1-500)"
+      }
+    ],
+    "columns": [
+      "rank",
+      "bot",
+      "rating",
+      "wins",
+      "losses",
+      "draws",
+      "url"
+    ],
+    "type": "js",
+    "modulePath": "battle-training/ladder.js",
+    "sourceFile": "battle-training/ladder.js"
+  },
+  {
+    "site": "battle-training",
+    "name": "matches",
+    "description": "Show recent battle.training sets from one bot’s perspective with replay links",
+    "access": "read",
+    "domain": "battle.training",
+    "strategy": "public",
+    "browser": false,
+    "args": [
+      {
+        "name": "bot",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "Bot name from battle-training ladder"
+      },
+      {
+        "name": "limit",
+        "type": "int",
+        "default": 10,
+        "required": false,
+        "help": "Number of recent sets to show (1-50)"
+      }
+    ],
+    "columns": [
+      "id",
+      "bot",
+      "opponent",
+      "status",
+      "result",
+      "rating_change",
+      "url"
+    ],
+    "type": "js",
+    "modulePath": "battle-training/matches.js",
+    "sourceFile": "battle-training/matches.js"
+  },
+  {
     "site": "bbc",
     "name": "news",
     "description": "BBC News headlines (RSS)",
