@@ -22,8 +22,15 @@ function composeUrl(mode, target) {
     return url.href;
 }
 
+// X's reply composer nests a [role="dialog"] inside a wrapper dialog. Count only
+// outermost visible dialogs so nested markup does not look like separate modals.
+function topLevelVisibleDialogs(dialogs) {
+    return dialogs.filter(dialog =>
+        !dialogs.some(other => other !== dialog && other.contains(dialog)));
+}
+
 // This function runs in the page. No drafts or page contents cross the bridge.
-async function actOnComposer({ mode, id, mark, fallback, images, phase, text, deadline }, statusId, mediaState, matches) {
+async function actOnComposer({ mode, id, mark, fallback, images, phase, text, deadline }, statusId, mediaState, matches, topLevelDialogs) {
     const visible = el => !el.closest('[hidden],[inert],[aria-hidden="true"]')
         && getComputedStyle(el).visibility !== 'hidden'
         && (el.offsetParent !== null || el.getClientRects().length > 0);
@@ -42,7 +49,7 @@ async function actOnComposer({ mode, id, mark, fallback, images, phase, text, de
         if (document.querySelector('#ScriptLoadFailure,[data-testid="scriptLoadFailure"]')) {
             return fail('X could not load the composer application. Reload X in the connected browser.');
         }
-        const dialogs = all(document, '[role="dialog"]');
+        const dialogs = topLevelDialogs(all(document, '[role="dialog"]'));
         if (dialogs.length > 1) return fail('Multiple X dialogs are open.');
         const dialog = dialogs[0];
         if (['in_reply_to', 'url'].some(key => route.searchParams.getAll(key).length > 1)) {
@@ -132,7 +139,8 @@ function actionScript(context, phase, text) {
         ${buildTwitterArticleScopeSource(context.id)}
         return (${actOnComposer.toString()})(${JSON.stringify({ ...context, phase, text: phase === 'insert' ? text : undefined })},
             __twGetStatusIdFromHref, ${composerMediaState.toString()},
-            composer => ${phase === 'submit' ? matchesPromptExpression(text) : 'false'});
+            composer => ${phase === 'submit' ? matchesPromptExpression(text) : 'false'},
+            ${topLevelVisibleDialogs.toString()});
     })()`;
 }
 
@@ -313,3 +321,5 @@ export async function publishTwitter(page, mode, args, { requireReceipt = false,
         if (remote) rmSync(remote.cleanupDir, { recursive: true, force: true });
     }
 }
+
+export const __test__ = { actionScript, topLevelVisibleDialogs };
