@@ -636,7 +636,7 @@ type SelectorBranch = {
   constraints: LocalizedConstraint[];
 };
 
-const EVALUATE_METHODS = new Set(['evaluate', 'evaluateOnce', 'evaluateWithArgs', 'evaluateInFrame']);
+const EVALUATE_METHODS = new Set(['evaluate', 'evaluateOnce', 'evaluateWithArgs', 'evaluateInFrame', 'evaluateWithoutDebugger']);
 const SELECTOR_CALL_METHODS = new Set([
   'locator',
   'click',

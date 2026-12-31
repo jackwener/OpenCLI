@@ -794,6 +794,61 @@ describe('background tab isolation', () => {
     expect(evaluateAsync).toHaveBeenLastCalledWith(1, '1', false, 10_000);
   });
 
+  it('routes exec with noDebugger=true through evaluateWithoutDebugger and rejects frameIndex', async () => {
+    const { chrome } = createChromeMock();
+    vi.stubGlobal('chrome', chrome);
+
+    const evaluateAsync = vi.fn(async () => 'cdp-result');
+    const evaluateWithoutDebugger = vi.fn(async () => 'scripting-result');
+    vi.doMock('./cdp', () => ({
+      registerListeners: vi.fn(),
+      getIframeTargets: vi.fn(async () => []),
+      registerFrameTracking: vi.fn(),
+      hasActiveNetworkCapture: vi.fn(() => false),
+      detach: vi.fn(async () => {}),
+      evaluateAsync,
+      evaluateWithoutDebugger,
+      evaluateInFrame: vi.fn(),
+      getFrameTree: vi.fn(),
+      screenshot: vi.fn(),
+      setFileInputFiles: vi.fn(),
+      insertText: vi.fn(),
+      startNetworkCapture: vi.fn(),
+      readNetworkCapture: vi.fn(async () => []),
+      ensureAttached: vi.fn(),
+    }));
+
+    const mod = await import('./background');
+    mod.__test__.setAutomationWindowId(adapterKey('twitter'), 1);
+
+    const okResult = await mod.__test__.handleCommand({
+      id: 'exec-no-debugger',
+      action: 'exec',
+      code: 'document.title',
+      noDebugger: true,
+      session: 'twitter',
+      surface: 'adapter',
+      timeout: 30,
+    });
+    expect(okResult.ok).toBe(true);
+    expect(okResult.data).toBe('scripting-result');
+    expect(evaluateWithoutDebugger).toHaveBeenCalledWith(1, 'document.title', 25_000);
+    expect(evaluateAsync).not.toHaveBeenCalled();
+
+    const frameResult = await mod.__test__.handleCommand({
+      id: 'exec-no-debugger-frame',
+      action: 'exec',
+      code: 'document.title',
+      noDebugger: true,
+      frameIndex: 0,
+      session: 'twitter',
+      surface: 'adapter',
+    });
+    expect(frameResult.ok).toBe(false);
+    expect(frameResult.errorCode).toBe('invalid_arguments');
+    expect(evaluateWithoutDebugger).toHaveBeenCalledTimes(1);
+  });
+
   it('creates new tabs inside the automation container', async () => {
     const { chrome, create } = createChromeMock();
     vi.stubGlobal('chrome', chrome);

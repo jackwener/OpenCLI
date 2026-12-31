@@ -83,6 +83,8 @@ export interface Command {
   page?: string;
   /** JS code to evaluate in page context (exec action) */
   code?: string;
+  /** Evaluate via chrome.scripting.executeScript without attaching chrome.debugger (exec action) */
+  noDebugger?: boolean;
   /** Internal idempotent setup after a confirmed navigate. Never set for user scripts. */
   navigationSettle?: boolean;
   chromeMethod?: string;

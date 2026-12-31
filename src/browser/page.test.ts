@@ -185,6 +185,25 @@ describe('Page.evaluate', () => {
       code: '21 + 21',
     }));
   });
+
+  it('sends noDebugger=true for evaluateWithoutDebugger string and function forms', async () => {
+    sendCommandMock
+      .mockResolvedValueOnce('Example Title')
+      .mockResolvedValueOnce('arg-ok');
+
+    const page = new Page('default');
+    await expect(page.evaluateWithoutDebugger('document.title')).resolves.toBe('Example Title');
+    expect(sendCommandMock).toHaveBeenNthCalledWith(1, 'exec', expect.objectContaining({
+      code: 'document.title',
+      noDebugger: true,
+    }));
+
+    await expect(page.evaluateWithoutDebugger((x: string) => x, 'arg-ok')).resolves.toBe('arg-ok');
+    expect(sendCommandMock).toHaveBeenNthCalledWith(2, 'exec', expect.objectContaining({
+      noDebugger: true,
+      code: expect.stringContaining('(...["arg-ok"])'),
+    }));
+  });
 });
 
 describe('Page network capture compatibility', () => {

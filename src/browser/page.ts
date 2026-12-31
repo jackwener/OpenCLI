@@ -494,6 +494,19 @@ export class Page extends CDPBasePage {
     return sendCommand('exec', { code, frameIndex, ...this._cmdOpts() });
   }
 
+  async evaluateWithoutDebugger<T = unknown>(js: string): Promise<T>;
+  async evaluateWithoutDebugger<Args extends unknown[], T>(
+    fn: BrowserEvaluateFunction<Args, T>,
+    ...args: Args
+  ): Promise<Awaited<T>>;
+  async evaluateWithoutDebugger(
+    input: string | BrowserEvaluateFunction<unknown[], unknown>,
+    ...args: unknown[]
+  ): Promise<unknown> {
+    const code = buildEvaluateExpression(input, args);
+    return sendCommand('exec', { code, noDebugger: true, ...this._cmdOpts() });
+  }
+
   async cdp(method: string, params: Record<string, unknown> = {}): Promise<unknown> {
     return sendCommand('cdp', {
       cdpMethod: method,

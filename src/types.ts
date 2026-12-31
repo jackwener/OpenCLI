@@ -259,6 +259,9 @@ export interface IPage {
   /** Evaluate JavaScript or a serializable function inside a cross-origin iframe identified by its frame index. */
   evaluateInFrame?<T = unknown>(js: string, frameIndex: number): Promise<T>;
   evaluateInFrame?<Args extends unknown[], T>(fn: BrowserEvaluateFunction<Args, T>, frameIndex: number, ...args: Args): Promise<Awaited<T>>;
+  /** Evaluate JavaScript via the extension scripting API without attaching chrome.debugger. */
+  evaluateWithoutDebugger?<T = unknown>(js: string): Promise<T>;
+  evaluateWithoutDebugger?<Args extends unknown[], T>(fn: BrowserEvaluateFunction<Args, T>, ...args: Args): Promise<Awaited<T>>;
   /** Click at native coordinates via CDP Input.dispatchMouseEvent. */
   nativeClick?(x: number, y: number): Promise<void>;
   /** Type text via CDP Input.insertText. */
