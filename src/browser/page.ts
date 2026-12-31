@@ -83,6 +83,8 @@ export class Page extends CDPBasePage {
     private readonly siteSession?: 'ephemeral' | 'persistent',
     /** Soft profile preference (config default) — daemon arbitrates; see profileRouteParams. */
     public readonly preferredContextId?: string,
+    /** Adapter's declared domain for fail-closed host verification in the extension. */
+    private readonly expectedDomain?: string,
   ) {
     super();
     this._idleTimeout = idleTimeout;
@@ -117,6 +119,7 @@ export class Page extends CDPBasePage {
       ...(this._idleTimeout != null && { idleTimeout: this._idleTimeout }),
       ...(this.windowMode && { windowMode: this.windowMode }),
       ...(this.siteSession && { siteSession: this.siteSession }),
+      ...(this.surface === 'adapter' && this.expectedDomain && { expectedDomain: this.expectedDomain }),
     };
   }
 

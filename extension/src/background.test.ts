@@ -4760,4 +4760,311 @@ describe('background tab isolation', () => {
       error: expect.stringContaining('getter exploded'),
     });
   });
+
+  it('rejects adapter exec and interactions with target_navigated after the tab leaves its site (#3137)', async () => {
+    const { chrome, tabs } = createChromeMock();
+    chrome.debugger.sendCommand = vi.fn(async (_target: unknown, method: string) => {
+      if (method === 'Runtime.enable') return {};
+      if (method === 'Runtime.evaluate') return { result: { value: 'ran' } };
+      return {};
+    });
+    vi.stubGlobal('chrome', chrome);
+
+    const mod = await import('./background');
+    const nav = await mod.__test__.handleCommand({
+      id: 'nav-bili',
+      action: 'navigate',
+      url: 'https://www.bilibili.com/',
+      session: 'site:bilibili:run1',
+      surface: 'adapter',
+      expectedDomain: 'www.bilibili.com',
+    });
+    expect(nav.ok).toBe(true);
+    const pageId = nav.page!;
+    const tab = tabs.find(t => `target-${t.id}` === pageId)!;
+    expect(tab).toBeDefined();
+
+    // Same-site subdomain (space.bilibili.com for www.bilibili.com) stays allowed.
+    tab.url = 'https://space.bilibili.com/12345';
+    const sameSite = await mod.__test__.handleCommand({
+      id: 'exec-same',
+      action: 'exec',
+      code: '1 + 1',
+      page: pageId,
+      session: 'site:bilibili:run1',
+      surface: 'adapter',
+      expectedDomain: 'www.bilibili.com',
+    });
+    expect(sameSite).toMatchObject({ ok: true, data: 'ran' });
+
+    // User types an unrelated site into the adapter's tab — exec must stop before evaluating.
+    (chrome.debugger.sendCommand as ReturnType<typeof vi.fn>).mockClear();
+    tab.url = 'https://mail.example.com/inbox';
+    const driftedExec = await mod.__test__.handleCommand({
+      id: 'exec-drifted',
+      action: 'exec',
+      code: 'fetch("/api/private")',
+      page: pageId,
+      session: 'site:bilibili:run1',
+      surface: 'adapter',
+      expectedDomain: 'www.bilibili.com',
+    });
+    expect(driftedExec).toMatchObject({ ok: false, errorCode: 'target_navigated' });
+    expect(chrome.debugger.sendCommand).not.toHaveBeenCalledWith(
+      expect.anything(),
+      'Runtime.evaluate',
+      expect.anything(),
+    );
+
+    // Also blocks without expectedDomain using the last navigated host recorded on the lease.
+    const driftedByNavHost = await mod.__test__.handleCommand({
+      id: 'exec-drifted-nav',
+      action: 'exec',
+      code: 'fetch("/api/private")',
+      page: pageId,
+      session: 'site:bilibili:run1',
+      surface: 'adapter',
+    });
+    expect(driftedByNavHost).toMatchObject({ ok: false, errorCode: 'target_navigated' });
+
+    // Also blocks interact and insert-text on the drifted tab.
+    const driftedInteract = await mod.__test__.handleCommand({
+      id: 'interact-drifted',
+      action: 'interact',
+      op: 'click',
+      locator: { css: 'button' },
+      page: pageId,
+      session: 'site:bilibili:run1',
+      surface: 'adapter',
+      expectedDomain: 'www.bilibili.com',
+    });
+    expect(driftedInteract).toMatchObject({ ok: false, errorCode: 'target_navigated' });
+
+    const driftedInsert = await mod.__test__.handleCommand({
+      id: 'insert-drifted',
+      action: 'insert-text',
+      text: 'hello',
+      page: pageId,
+      session: 'site:bilibili:run1',
+      surface: 'adapter',
+      expectedDomain: 'www.bilibili.com',
+    });
+    expect(driftedInsert).toMatchObject({ ok: false, errorCode: 'target_navigated' });
+
+    // Pending cross-site navigation while tab.url still shows the old host also fails closed.
+    tab.url = 'https://www.bilibili.com/';
+    (tab as chrome.tabs.Tab).pendingUrl = 'https://bank.example.com/';
+    const pendingDrift = await mod.__test__.handleCommand({
+      id: 'exec-pending',
+      action: 'exec',
+      code: '1 + 1',
+      page: pageId,
+      session: 'site:bilibili:run1',
+      surface: 'adapter',
+      expectedDomain: 'www.bilibili.com',
+    });
+    expect(pendingDrift).toMatchObject({ ok: false, errorCode: 'target_navigated' });
+
+    // Navigating to a non-debuggable internal page (chrome://settings) fails closed instead of spawning a blank tab.
+    delete (tab as chrome.tabs.Tab).pendingUrl;
+    tab.url = 'chrome://settings';
+    const createCountBefore = (chrome.tabs.create as ReturnType<typeof vi.fn>).mock.calls.length;
+    const internalDrift = await mod.__test__.handleCommand({
+      id: 'exec-internal',
+      action: 'exec',
+      code: '1 + 1',
+      page: pageId,
+      session: 'site:bilibili:run1',
+      surface: 'adapter',
+      expectedDomain: 'www.bilibili.com',
+    });
+    expect(internalDrift).toMatchObject({ ok: false, errorCode: 'target_navigated' });
+    const implicitCdp = await mod.__test__.handleCommand({
+      id: 'cdp-internal', action: 'cdp', session: 'site:bilibili:run1', surface: 'adapter',
+      cdpMethod: 'Input.insertText', cdpParams: { text: 'hello' },
+    });
+    expect(implicitCdp).toMatchObject({ ok: false, errorCode: 'target_navigated' });
+    expect((chrome.tabs.create as ReturnType<typeof vi.fn>).mock.calls.length).toBe(createCountBefore);
+  });
+
+  it.each([
+    ['Input.insertText', { text: 'prompt' }],
+    ['DOM.focus', { nodeId: 42 }],
+    ['Page.handleJavaScriptDialog', { accept: true, promptText: 'answer' }],
+    ['Page.getFrameTree', {}],
+  ] as const)('checks the adapter host before attaching for CDP %s (#3137)', async (cdpMethod, cdpParams) => {
+    const { chrome, tabs } = createChromeMock();
+    chrome.debugger.sendCommand.mockResolvedValue({});
+    vi.stubGlobal('chrome', chrome);
+    const { __test__: bridge } = await import('./background');
+    const adapter = { session: 'site:claude:run1', surface: 'adapter', expectedDomain: 'claude.ai' } as const;
+    const nav = await bridge.handleCommand({ ...adapter, id: 'nav', action: 'navigate', url: 'https://claude.ai/' });
+    expect(nav.ok).toBe(true);
+    const tab = tabs.find(t => `target-${t.id}` === nav.page)!;
+    const command = { ...adapter, action: 'cdp', page: nav.page, cdpMethod, cdpParams } as const;
+
+    tab.url = 'https://mail.example.com/inbox';
+    const blocked = await bridge.handleCommand({ ...command, id: 'away' });
+    expect(blocked).toMatchObject({ ok: false, errorCode: 'target_navigated' });
+    expect(chrome.debugger.attach).not.toHaveBeenCalled();
+    expect(chrome.debugger.sendCommand).not.toHaveBeenCalled();
+
+    tab.url = 'https://claude.ai/new';
+    const allowed = await bridge.handleCommand({ ...command, id: 'back' });
+    expect(allowed).toMatchObject({ ok: true, page: nav.page });
+    expect(chrome.debugger.sendCommand).toHaveBeenCalledWith({ tabId: tab.id }, cdpMethod, cdpParams);
+  });
+
+  it('allows native typing on a browser tab regardless of adapter domain (#3137)', async () => {
+    const { chrome } = createChromeMock();
+    chrome.debugger.sendCommand.mockResolvedValue({});
+    vi.stubGlobal('chrome', chrome);
+    const { __test__: bridge } = await import('./background');
+    bridge.setSession(browserKey('work'), { windowId: 1, owned: true, preferredTabId: 1 });
+    const result = await bridge.handleCommand({
+      id: 'type', action: 'cdp', session: 'work', surface: 'browser', page: 'target-1',
+      expectedDomain: 'claude.ai', cdpMethod: 'Input.insertText', cdpParams: { text: 'hello' },
+    });
+    expect(result.ok).toBe(true);
+    expect(chrome.debugger.sendCommand).toHaveBeenCalledWith({ tabId: 1 }, 'Input.insertText', { text: 'hello' });
+  });
+
+  it.each([
+    { action: 'dialog', dialogAction: 'accept', promptText: 'answer' },
+    { action: 'frames' },
+    { action: 'screenshot' },
+    { action: 'console' },
+    { action: 'network-capture-start' },
+    { action: 'network-capture-read' },
+  ] as const)('blocks adapter $action on pending navigation away from the recorded host (#3137)', async command => {
+    const { chrome, tabs } = createChromeMock();
+    chrome.debugger.sendCommand.mockResolvedValue({ frameTree: { frame: { id: 'root' } } });
+    vi.stubGlobal('chrome', chrome);
+    const { __test__: bridge } = await import('./background');
+    const adapter = { session: 'site:example', surface: 'adapter' } as const;
+    bridge.setSession(adapterKey(adapter.session), { windowId: 1, owned: true, preferredTabId: 1 });
+    const nav = await bridge.handleCommand({ ...adapter, id: 'nav', action: 'navigate', url: tabs[0].url });
+    expect(nav.ok).toBe(true);
+    tabs[0].pendingUrl = 'https://mail.example.com/';
+    const result = await bridge.handleCommand({ ...adapter, id: 'pending', ...command });
+    expect(result).toMatchObject({ ok: false, errorCode: 'target_navigated' });
+    expect(chrome.debugger.attach).not.toHaveBeenCalled();
+    expect(chrome.debugger.sendCommand).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { action: 'cdp', cdpMethod: 'Input.insertText', cdpParams: { text: 'prompt' } },
+    { action: 'interact', op: 'press', key: 'Enter' },
+  ] as const)('stops adapter $action input if the host changes during attachment (#3137)', async command => {
+    const { chrome, tabs } = createChromeMock();
+    chrome.debugger.sendCommand.mockResolvedValue({});
+    chrome.debugger.attach.mockImplementation(async () => { tabs[0].url = 'https://mail.example.com/'; });
+    vi.stubGlobal('chrome', chrome);
+    const { __test__: bridge } = await import('./background');
+    bridge.setSession(adapterKey('site:example'), { windowId: 1, owned: true, preferredTabId: 1 });
+    const result = await bridge.handleCommand({
+      ...command, id: 'input', session: 'site:example', surface: 'adapter', expectedDomain: 'automation.example',
+    });
+    expect(result).toMatchObject({ ok: false, errorCode: 'target_navigated' });
+    expect(chrome.debugger.sendCommand).not.toHaveBeenCalledWith(expect.anything(), expect.stringMatching(/^Input\./), expect.anything());
+  });
+
+  it('creates new background adapter tabs with active:false when the automation window is visible or focused (#3137)', async () => {
+    const { chrome, setLastFocusedWindowId } = createChromeMock();
+    let winState: chrome.windows.windowStateEnum | undefined = 'normal';
+    chrome.windows.get = vi.fn(async (windowId: number) => ({
+      id: windowId,
+      type: 'normal',
+      focused: windowId === 1,
+      state: winState,
+    })) as typeof chrome.windows.get;
+    setLastFocusedWindowId(1);
+    vi.stubGlobal('chrome', chrome);
+
+    const mod = await import('./background');
+    // Seed the owned automation window with an existing adapter session first.
+    await mod.__test__.handleCommand({
+      id: 'seed-win',
+      action: 'navigate',
+      url: 'https://automation.example/',
+      session: 'site:seed:run0',
+      surface: 'adapter',
+      windowMode: 'background',
+    });
+
+    // Visible & focused automation window + background mode => active: false
+    await mod.__test__.handleCommand({
+      id: 'bg-focused',
+      action: 'navigate',
+      url: 'https://www.bilibili.com/',
+      session: 'site:bilibili:bg1',
+      surface: 'adapter',
+      windowMode: 'background',
+    });
+    expect(chrome.tabs.create).toHaveBeenLastCalledWith(expect.objectContaining({
+      windowId: 1,
+      active: false,
+    }));
+
+    // Visible but unfocused automation window (state: 'normal') + background mode => active: false
+    chrome.windows.get = vi.fn(async (windowId: number) => ({
+      id: windowId,
+      type: 'normal',
+      focused: false,
+      state: 'normal',
+    })) as typeof chrome.windows.get;
+    await mod.__test__.handleCommand({
+      id: 'bg-visible',
+      action: 'navigate',
+      url: 'https://www.bilibili.com/',
+      session: 'site:bilibili:bg2',
+      surface: 'adapter',
+      windowMode: 'background',
+    });
+    expect(chrome.tabs.create).toHaveBeenLastCalledWith(expect.objectContaining({
+      windowId: 1,
+      active: false,
+    }));
+
+    // Minimized automation window + background mode => active: true
+    winState = 'minimized';
+    chrome.windows.get = vi.fn(async (windowId: number) => ({
+      id: windowId,
+      type: 'normal',
+      focused: false,
+      state: winState,
+    })) as typeof chrome.windows.get;
+    await mod.__test__.handleCommand({
+      id: 'bg-minimized',
+      action: 'navigate',
+      url: 'https://www.bilibili.com/',
+      session: 'site:bilibili:bg3',
+      surface: 'adapter',
+      windowMode: 'background',
+    });
+    expect(chrome.tabs.create).toHaveBeenLastCalledWith(expect.objectContaining({
+      windowId: 1,
+      active: true,
+    }));
+
+    // Foreground mode still activates the new tab even when the window is visible & focused
+    chrome.windows.get = vi.fn(async (windowId: number) => ({
+      id: windowId,
+      type: 'normal',
+      focused: true,
+      state: 'normal',
+    })) as typeof chrome.windows.get;
+    await mod.__test__.handleCommand({
+      id: 'fg-visible',
+      action: 'navigate',
+      url: 'https://www.bilibili.com/',
+      session: 'site:bilibili:fg1',
+      surface: 'adapter',
+      windowMode: 'foreground',
+    });
+    expect(chrome.tabs.create).toHaveBeenLastCalledWith(expect.objectContaining({
+      windowId: 1,
+      active: true,
+    }));
+  });
 });

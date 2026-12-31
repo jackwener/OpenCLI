@@ -275,6 +275,8 @@ export interface DaemonCommand extends Partial<SlotPolicy> {
   op?: DaemonCommandOp;
   index?: number;
   domain?: string;
+  /** Expected adapter target domain/host for fail-closed host verification before page execution */
+  expectedDomain?: string;
   format?: 'png' | 'jpeg';
   quality?: number;
   fullPage?: boolean;

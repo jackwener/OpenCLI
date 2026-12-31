@@ -101,6 +101,8 @@ export interface Command {
   index?: number;
   /** Cookie domain filter */
   domain?: string;
+  /** Expected adapter target domain/host for fail-closed host verification before page execution */
+  expectedDomain?: string;
   /** Screenshot format: png (default) or jpeg */
   format?: 'png' | 'jpeg';
   /** JPEG quality (0-100), only for jpeg format */
