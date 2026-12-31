@@ -4160,11 +4160,13 @@ async function handleNavigate(cmd, leaseKey) {
       if (timeoutTimer) clearTimeout(timeoutTimer);
       resolve();
     };
+    let loadedAgain = false;
     const isNavigationDone = (url) => {
-      return isTargetUrl(url, targetUrl) || normalizeUrlForComparison(url) !== beforeNormalized;
+      return loadedAgain || isTargetUrl(url, targetUrl) || normalizeUrlForComparison(url) !== beforeNormalized;
     };
     const listener = (id, info, tab2) => {
       if (id !== tabId) return;
+      if (info.status === "loading") loadedAgain = true;
       if (info.status === "complete" && isNavigationDone(tab2.url ?? info.url)) {
         finish();
       }

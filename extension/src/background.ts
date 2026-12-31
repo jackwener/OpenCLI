@@ -1989,7 +1989,9 @@ async function handleNavigate(cmd: Command, leaseKey: string): Promise<Result> {
 
   // Wait until navigation completes. Resolve when status is 'complete' AND either:
   // - the URL matches the target (handles same-URL / canonicalized navigations), OR
-  // - the URL differs from the pre-navigation URL (handles redirects).
+  // - the URL differs from the pre-navigation URL (handles redirects), OR
+  // - the tab went through 'loading' since the update (handles a redirect that
+  //   lands back on the pre-navigation URL, e.g. xueqiu.com -> www.xueqiu.com).
   let timedOut = false;
   await new Promise<void>((resolve) => {
     let settled = false;
@@ -2005,12 +2007,14 @@ async function handleNavigate(cmd: Command, leaseKey: string): Promise<Result> {
       resolve();
     };
 
+    let loadedAgain = false;
     const isNavigationDone = (url: string | undefined): boolean => {
-      return isTargetUrl(url, targetUrl) || normalizeUrlForComparison(url) !== beforeNormalized;
+      return loadedAgain || isTargetUrl(url, targetUrl) || normalizeUrlForComparison(url) !== beforeNormalized;
     };
 
     const listener = (id: number, info: chrome.tabs.TabChangeInfo, tab: chrome.tabs.Tab) => {
       if (id !== tabId) return;
+      if (info.status === 'loading') loadedAgain = true;
       if (info.status === 'complete' && isNavigationDone(tab.url ?? info.url)) {
         finish();
       }

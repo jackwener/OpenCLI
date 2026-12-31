@@ -1400,6 +1400,68 @@ describe('background tab isolation', () => {
     expect(detachMock).not.toHaveBeenCalled();
   });
 
+  describe('navigate to a URL that redirects back to the current page', () => {
+    type UpdatedListener = (id: number, info: chrome.tabs.TabChangeInfo, tab: chrome.tabs.Tab) => void;
+
+    async function setup() {
+      const { chrome, tabs } = createChromeMock();
+      const listeners: UpdatedListener[] = [];
+      chrome.tabs.onUpdated.addListener = vi.fn((fn) => { listeners.push(fn); });
+      chrome.tabs.onUpdated.removeListener = vi.fn((fn) => {
+        const idx = listeners.indexOf(fn);
+        if (idx >= 0) listeners.splice(idx, 1);
+      });
+      tabs[0].url = 'https://www.xueqiu.com/';
+      tabs[0].status = 'complete';
+      const emit = (status: 'loading' | 'complete') => {
+        tabs[0].status = status;
+        for (const listener of [...listeners]) listener(1, { status }, tabs[0] as chrome.tabs.Tab);
+      };
+      // The server redirect lands on the URL the tab already shows, so the tab URL never changes.
+      chrome.tabs.update = vi.fn(async () => tabs[0]);
+      vi.stubGlobal('chrome', chrome);
+      vi.doMock('./cdp', () => ({
+        registerListeners: vi.fn(),
+        getIframeTargets: vi.fn(async () => []),
+        hasActiveNetworkCapture: vi.fn(() => false),
+        detach: vi.fn(async () => {}),
+      }));
+      const mod = await import('./background');
+      mod.__test__.setAutomationWindowId(adapterKey('xueqiu'), 1);
+      const navigation = mod.__test__.handleNavigate(
+        { id: 'redirect-back', action: 'navigate', url: 'https://xueqiu.com', session: adapterKey('xueqiu') },
+        adapterKey('xueqiu'),
+      );
+      const outcome = (ms: number) => Promise.race([
+        navigation,
+        new Promise<'still waiting'>((resolve) => setTimeout(() => resolve('still waiting'), ms)),
+      ]);
+      await vi.waitFor(() => expect(chrome.tabs.update).toHaveBeenCalled());
+      return { emit, navigation, outcome };
+    }
+
+    it('finishes when the page has loaded again, without waiting for the timeout', async () => {
+      const { emit, outcome } = await setup();
+      emit('loading');
+      emit('complete');
+
+      const result = await outcome(1000);
+
+      expect(result).toMatchObject({ ok: true, data: { url: 'https://www.xueqiu.com/', timedOut: false } });
+    });
+
+    it('keeps waiting on a complete event that no load preceded', async () => {
+      const { emit, navigation, outcome } = await setup();
+      emit('complete');
+
+      expect(await outcome(300)).toBe('still waiting');
+
+      emit('loading');
+      emit('complete');
+      expect(await navigation).toMatchObject({ ok: true, data: { timedOut: false } });
+    });
+  });
+
   it('keeps hash routes distinct when comparing target URLs', async () => {
     const { chrome } = createChromeMock();
     vi.stubGlobal('chrome', chrome);
