@@ -53,6 +53,8 @@ vi.mock('./update-check.js', () => ({
   isAppManagedRuntime: mockIsAppManagedRuntime,
 }));
 
+import { BrowserCommandError } from './browser/daemon-client.js';
+import { BrowserConnectError } from './errors.js';
 import { renderBrowserDoctorReport, runBrowserDoctor } from './doctor.js';
 
 describe('doctor report rendering', () => {
@@ -63,6 +65,7 @@ describe('doctor report rendering', () => {
     vi.clearAllMocks();
     isolatedConfigDir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-doctor-isolated-'));
     vi.stubEnv('OPENCLI_CONFIG_DIR', isolatedConfigDir);
+    vi.stubEnv('OPENCLI_PROFILE', '');
     vi.stubEnv('OPENCLI_ALLOWED_EXTENSION_IDS', '');
     mockFindShadowedUserAdapters.mockReturnValue([]);
     mockGetCachedLatestExtensionVersion.mockReturnValue(undefined);
@@ -164,19 +167,57 @@ describe('doctor report rendering', () => {
 
   it('renders connected profiles when multiple are present', () => {
     const text = strip(renderBrowserDoctorReport({
-      ok: true,
+      ok: false,
       daemonRunning: true,
       extensionConnected: false,
+      profileRequired: true,
       profiles: [
         { contextId: 'work', extensionConnected: true, extensionVersion: '1.2.3', pending: 0 },
         { contextId: 'personal', extensionConnected: true, extensionVersion: '1.2.3', pending: 0 },
       ],
-      issues: [],
+      connectivity: { ok: false, error: 'Multiple Browser Bridge profiles are connected', durationMs: 20, blockedByProfileSelection: true },
+      issues: ['Multiple Chrome profiles are connected to the daemon, but no default profile is set.'],
     }));
 
+    expect(text).toContain('[WARN] Extension: 2 profiles connected (no default profile set; profile selection required)');
+    expect(text).not.toContain('[MISSING] Extension');
     expect(text).toContain('Profiles:');
     expect(text).toContain('work: connected v1.2.3');
     expect(text).toContain('personal: connected v1.2.3');
+    expect(text).toContain('[WARN] Connectivity: blocked (select a profile with --profile <name> or opencli profile use <name>)');
+    expect(text).not.toContain('[FAIL] Connectivity');
+  });
+
+  it('keeps an independent probe failure as FAIL even when profile selection is required', () => {
+    const text = strip(renderBrowserDoctorReport({
+      ok: false,
+      daemonRunning: true,
+      extensionConnected: false,
+      profileRequired: true,
+      profiles: [
+        { contextId: 'work', extensionConnected: true, extensionVersion: '1.2.3', pending: 0 },
+        { contextId: 'personal', extensionConnected: true, extensionVersion: '1.2.3', pending: 0 },
+      ],
+      connectivity: { ok: false, error: 'Command timed out', durationMs: 8000 },
+      issues: ['Multiple Chrome profiles are connected to the daemon, but no default profile is set.', 'Browser connectivity test failed: Command timed out'],
+    }));
+
+    expect(text).toContain('[FAIL] Connectivity: failed (Command timed out)');
+    expect(text).not.toContain('blocked');
+  });
+
+  it('renders a disconnected selected profile while other profiles are online', () => {
+    const text = strip(renderBrowserDoctorReport({
+      ok: false,
+      daemonRunning: true,
+      extensionConnected: false,
+      profiles: [{ contextId: 'personal', extensionConnected: true, extensionVersion: '1.2.3', pending: 0 }],
+      connectivity: { ok: false, error: 'Browser profile is not connected: work', durationMs: 20 },
+      issues: ['Selected browser profile is not connected: work.'],
+    }));
+
+    expect(text).toContain('[WARN] Extension: selected profile not connected (1 other profile connected)');
+    expect(text).toContain('[FAIL] Connectivity: failed (Browser profile is not connected: work)');
   });
 
   it('renders unstable extension state when live connectivity and status disagree', () => {
@@ -246,61 +287,87 @@ describe('doctor report rendering', () => {
   });
 
   it('reports a stale default profile when it is not among the connected profiles', async () => {
-    const fs = await import('node:fs');
-    const os = await import('node:os');
-    const path = await import('node:path');
-    const configDir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-doctor-profile-'));
     fs.writeFileSync(
-      path.join(configDir, 'browser-profiles.json'),
+      path.join(isolatedConfigDir, 'browser-profiles.json'),
       JSON.stringify({ version: 1, aliases: { work: 'zvypsyje' }, defaultContextId: 'zvypsyje' }),
     );
-    vi.stubEnv('OPENCLI_CONFIG_DIR', configDir);
-    try {
-      mockGetDaemonHealth.mockResolvedValueOnce({
-        state: 'ready',
-        status: {
-          extensionConnected: true,
-          extensionVersion: '1.0.22',
-          profiles: [{ contextId: 'pavmrekj', extensionConnected: true }],
-        },
-      });
+    mockGetDaemonHealth.mockResolvedValueOnce({
+      state: 'ready',
+      status: {
+        extensionConnected: true,
+        extensionVersion: '1.0.22',
+        extensionCompatRange: '>=1.8.0',
+        profiles: [{ contextId: 'pavmrekj', extensionConnected: true }],
+      },
+    });
 
-      const report = await runBrowserDoctor();
+    const report = await runBrowserDoctor();
 
-      expect(report.issues).toEqual(expect.arrayContaining([
-        expect.stringContaining('Default browser profile is stale: work (zvypsyje)'),
-      ]));
-      expect(report.issues.join('\n')).toContain('fall back to the only connected profile: pavmrekj');
-    } finally {
-      vi.unstubAllEnvs();
-      fs.rmSync(configDir, { recursive: true, force: true });
-    }
+    expect(report.issues).toEqual(expect.arrayContaining([
+      expect.stringContaining('Default browser profile is stale: work (zvypsyje)'),
+    ]));
+    expect(report.issues.join('\n')).toContain('fall back to the only connected profile: pavmrekj');
+    expect(report.issues.join('\n')).toContain('is not currently connected');
+    // The fallback keeps commands working, but the stale default still fails --strict.
+    expect(report.ok).toBe(false);
+
+    const text = strip(renderBrowserDoctorReport(report));
+    expect(text).toContain('[OK] Extension: connected (v1.0.22)');
+    expect(text).toContain('[OK] Connectivity: connected');
+    expect(text).toContain('Default browser profile is stale: work (zvypsyje)');
+  });
+
+  it('reports a stale default with several connected profiles as a selection problem', async () => {
+    fs.writeFileSync(
+      path.join(isolatedConfigDir, 'browser-profiles.json'),
+      JSON.stringify({ version: 1, aliases: { work: 'zvypsyje' }, defaultContextId: 'zvypsyje' }),
+    );
+    mockGetDaemonHealth.mockResolvedValue({
+      state: 'profile-required',
+      status: {
+        extensionConnected: false,
+        profileRequired: true,
+        profiles: [
+          { contextId: 'pavmrekj', extensionConnected: true, pending: 0 },
+          { contextId: 'aaaaaaaa', extensionConnected: true, pending: 0 },
+        ],
+      },
+    });
+    mockSendCommand.mockRejectedValueOnce(new BrowserCommandError(
+      'Default browser profile is not connected and multiple profiles are online.',
+      'profile_required',
+    ));
+
+    const report = await runBrowserDoctor();
+
+    expect(mockGetDaemonHealth).toHaveBeenCalledWith({ preferredContextId: 'zvypsyje' });
+    const issues = report.issues.join('\n');
+    expect(issues).toContain('the default profile is not connected, so no profile could be selected');
+    expect(issues).toContain('Default browser profile is stale: work (zvypsyje)');
+    expect(issues).toContain('Multiple profiles are connected, so commands will ask you to choose.');
+    expect(issues).not.toContain('no default profile is set');
+    expect(issues).not.toContain('Browser connectivity test failed');
+    expect(report.ok).toBe(false);
+
+    const text = strip(renderBrowserDoctorReport(report));
+    expect(text).toContain('[WARN] Extension: 2 profiles connected (default profile not connected; profile selection required)');
+    expect(text).toContain('[WARN] Connectivity: blocked (select a profile with --profile <name> or opencli profile use <name>)');
+    expect(text).not.toContain('no default');
   });
 
   it('threads the configured default profile into the health read', async () => {
-    const fs = await import('node:fs');
-    const os = await import('node:os');
-    const path = await import('node:path');
-    const configDir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-doctor-profile-'));
     fs.writeFileSync(
-      path.join(configDir, 'browser-profiles.json'),
+      path.join(isolatedConfigDir, 'browser-profiles.json'),
       JSON.stringify({ version: 1, aliases: {}, defaultContextId: 'zvypsyje' }),
     );
-    vi.stubEnv('OPENCLI_CONFIG_DIR', configDir);
-    vi.stubEnv('OPENCLI_PROFILE', '');
-    try {
-      mockGetDaemonHealth.mockResolvedValueOnce({
-        state: 'ready',
-        status: { extensionConnected: true },
-      });
+    mockGetDaemonHealth.mockResolvedValueOnce({
+      state: 'ready',
+      status: { extensionConnected: true },
+    });
 
-      await runBrowserDoctor();
+    await runBrowserDoctor();
 
-      expect(mockGetDaemonHealth).toHaveBeenCalledWith({ preferredContextId: 'zvypsyje' });
-    } finally {
-      vi.unstubAllEnvs();
-      fs.rmSync(configDir, { recursive: true, force: true });
-    }
+    expect(mockGetDaemonHealth).toHaveBeenCalledWith({ preferredContextId: 'zvypsyje' });
   });
 
   it.each(['profile-required', 'profile-disconnected'])('prioritizes %s over a successful earlier probe', async state => {
@@ -480,29 +547,156 @@ describe('doctor report rendering', () => {
     ]));
   });
 
-  it('reports profile-required when multiple profiles are connected without a selection', async () => {
-    const status = {
-      state: 'profile-required' as const,
+  it('routes the live probe and the health read to an explicit --profile alias', async () => {
+    fs.writeFileSync(
+      path.join(isolatedConfigDir, 'browser-profiles.json'),
+      JSON.stringify({ version: 1, aliases: { work: 'zvypsyje', personal: 'pavmrekj' } }),
+    );
+    mockGetDaemonHealth.mockResolvedValueOnce({
+      state: 'ready',
       status: {
-        extensionConnected: false,
-        profileRequired: true,
+        extensionConnected: true,
+        extensionVersion: '1.0.23',
+        extensionCompatRange: '>=1.8.0',
+        contextId: 'zvypsyje',
         profiles: [
-          { contextId: 'work', extensionConnected: true, pending: 0 },
-          { contextId: 'personal', extensionConnected: true, pending: 0 },
+          { contextId: 'zvypsyje', extensionConnected: true, pending: 0 },
+          { contextId: 'pavmrekj', extensionConnected: true, pending: 0 },
         ],
       },
-    };
-    mockGetDaemonHealth.mockResolvedValue(status);
-    // Real connectivity would fail in profile-required state; force it here so
-    // the test exercises the profile-required issue path, not the flaky path.
-    mockSendCommand.mockRejectedValueOnce(new Error('profile required'));
+    });
+
+    const report = await runBrowserDoctor({ profile: 'work' });
+
+    expect(mockSendCommand).toHaveBeenCalledWith('cookies', {
+      domain: 'opencli-probe.invalid',
+      session: '__doctor__',
+      surface: 'browser',
+      contextId: 'zvypsyje',
+    });
+    expect(mockGetDaemonHealth).toHaveBeenCalledWith({ contextId: 'zvypsyje' });
+    expect(report.profileRequired).toBeUndefined();
+    expect(report.issues).toEqual([]);
+    expect(report.ok).toBe(true);
+  });
+
+  it.each([
+    { profile: 'work', env: 'personal', contextId: 'zvypsyje' },
+    { profile: undefined, env: 'personal', contextId: 'pavmrekj' },
+  ])('resolves --profile=$profile over OPENCLI_PROFILE=$env', async ({ profile, env, contextId }) => {
+    fs.writeFileSync(
+      path.join(isolatedConfigDir, 'browser-profiles.json'),
+      JSON.stringify({ version: 1, aliases: { work: 'zvypsyje', personal: 'pavmrekj' } }),
+    );
+    vi.stubEnv('OPENCLI_PROFILE', env);
+    mockGetDaemonHealth.mockResolvedValueOnce({
+      state: 'ready',
+      status: { extensionConnected: true, extensionVersion: '1.0.23', extensionCompatRange: '>=1.8.0', contextId },
+    });
+
+    await runBrowserDoctor(profile ? { profile } : {});
+
+    expect(mockSendCommand).toHaveBeenCalledWith('cookies', expect.objectContaining({ contextId }));
+    expect(mockGetDaemonHealth).toHaveBeenCalledWith({ contextId });
+  });
+
+  it('does not report a stale default when an explicit profile is selected', async () => {
+    fs.writeFileSync(
+      path.join(isolatedConfigDir, 'browser-profiles.json'),
+      JSON.stringify({ version: 1, aliases: { work: 'zvypsyje', personal: 'pavmrekj' }, defaultContextId: 'aaaaaaaa' }),
+    );
+    mockGetDaemonHealth.mockResolvedValueOnce({
+      state: 'ready',
+      status: {
+        extensionConnected: true,
+        extensionVersion: '1.0.23',
+        extensionCompatRange: '>=1.8.0',
+        profiles: [
+          { contextId: 'zvypsyje', extensionConnected: true, pending: 0 },
+          { contextId: 'pavmrekj', extensionConnected: true, pending: 0 },
+        ],
+      },
+    });
+
+    const report = await runBrowserDoctor({ profile: 'personal' });
+
+    expect(mockGetDaemonHealth).toHaveBeenCalledWith({ contextId: 'pavmrekj' });
+    expect(report.issues.join('\n')).not.toContain('Default browser profile is stale');
+    expect(report.ok).toBe(true);
+  });
+
+  const profileRequiredHealth = {
+    state: 'profile-required' as const,
+    status: {
+      extensionConnected: false,
+      profileRequired: true,
+      profiles: [
+        { contextId: 'work', extensionConnected: true, pending: 0 },
+        { contextId: 'personal', extensionConnected: true, pending: 0 },
+      ],
+    },
+  };
+
+  it.each([
+    ['BrowserCommandError profile_required', () => new BrowserCommandError(
+      'Multiple Browser Bridge profiles are connected; choose one with --profile.',
+      'profile_required',
+    )],
+    ['BrowserConnectError profile-required', () => new BrowserConnectError(
+      'Multiple Browser Bridge profiles are connected; choose one with --profile.',
+      'Run opencli profile list.',
+      'profile-required',
+    )],
+  ])('reports profile-required once when the probe is rejected with %s', async (_label, makeError) => {
+    mockGetDaemonHealth.mockResolvedValue(profileRequiredHealth);
+    mockSendCommand.mockRejectedValueOnce(makeError());
 
     const report = await runBrowserDoctor();
 
     expect(report.profiles).toHaveLength(2);
+    expect(report.connectivity?.blockedByProfileSelection).toBe(true);
+    expect(report.issues).toEqual([
+      expect.stringContaining('Multiple Chrome profiles are connected to the daemon, but no default profile is set.'),
+    ]);
+    expect(report.profileRequired).toBe(true);
+    expect(report.extensionConnected).toBe(false);
+    expect(report.ok).toBe(false);
+
+    const text = strip(renderBrowserDoctorReport(report));
+    expect(text).toContain('[WARN] Extension: 2 profiles connected (no default profile set; profile selection required)');
+    expect(text).toContain('[WARN] Connectivity: blocked (select a profile with --profile <name> or opencli profile use <name>)');
+    expect(text).not.toContain('[MISSING] Extension');
+  });
+
+  it('keeps an independent probe failure when profile-required is reported afterwards', async () => {
+    mockGetDaemonHealth.mockResolvedValue(profileRequiredHealth);
+    mockSendCommand.mockRejectedValueOnce(new Error('Command timed out after 8s'));
+
+    const report = await runBrowserDoctor();
+
+    expect(report.connectivity?.blockedByProfileSelection).toBeUndefined();
     expect(report.issues).toEqual(expect.arrayContaining([
       expect.stringContaining('Multiple Chrome profiles are connected'),
+      'Browser connectivity test failed: Command timed out after 8s',
     ]));
+    const text = strip(renderBrowserDoctorReport(report));
+    expect(text).toContain('[FAIL] Connectivity: failed (Command timed out after 8s)');
+    expect(text).not.toContain('Connectivity: blocked');
+  });
+
+  it('keeps a successful probe when profile-required is reported afterwards', async () => {
+    mockGetDaemonHealth.mockResolvedValue(profileRequiredHealth);
+
+    const report = await runBrowserDoctor();
+
+    expect(report.connectivity?.ok).toBe(true);
+    expect(report.issues).toEqual([
+      expect.stringContaining('Multiple Chrome profiles are connected'),
+    ]);
+    expect(report.ok).toBe(false);
+    const text = strip(renderBrowserDoctorReport(report));
+    expect(text).toContain('[OK] Connectivity: connected');
+    expect(text).toContain('[WARN] Extension: 2 profiles connected (no default profile set; profile selection required)');
   });
 
   it('uses OpenCLIApp update hint for incompatible extension when app-managed', async () => {
