@@ -47483,6 +47483,124 @@
     "siteSession": "persistent"
   },
   {
+    "site": "zenodo",
+    "name": "files",
+    "description": "List downloadable files attached to a Zenodo record",
+    "access": "read",
+    "domain": "zenodo.org",
+    "strategy": "public",
+    "browser": false,
+    "args": [
+      {
+        "name": "id",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "Zenodo record ID, DOI (10.5281/zenodo.<id>), or zenodo.org record URL"
+      }
+    ],
+    "columns": [
+      "index",
+      "filename",
+      "size",
+      "size_bytes",
+      "checksum",
+      "url"
+    ],
+    "type": "js",
+    "modulePath": "zenodo/files.js",
+    "sourceFile": "zenodo/files.js"
+  },
+  {
+    "site": "zenodo",
+    "name": "record",
+    "description": "Get metadata for a Zenodo record by ID, DOI, or URL",
+    "access": "read",
+    "domain": "zenodo.org",
+    "strategy": "public",
+    "browser": false,
+    "args": [
+      {
+        "name": "id",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "Zenodo record ID, DOI (10.5281/zenodo.<id>), or zenodo.org record URL"
+      }
+    ],
+    "columns": [
+      "id",
+      "doi",
+      "title",
+      "authors",
+      "published",
+      "type",
+      "access",
+      "license",
+      "downloads",
+      "views",
+      "files_count",
+      "keywords",
+      "description",
+      "url"
+    ],
+    "type": "js",
+    "modulePath": "zenodo/record.js",
+    "sourceFile": "zenodo/record.js"
+  },
+  {
+    "site": "zenodo",
+    "name": "search",
+    "description": "Search public Zenodo research records (datasets, software, publications)",
+    "access": "read",
+    "domain": "zenodo.org",
+    "strategy": "public",
+    "browser": false,
+    "args": [
+      {
+        "name": "query",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "Search query (e.g. \"gravitational waves\", \"machine learning\")"
+      },
+      {
+        "name": "limit",
+        "type": "int",
+        "default": 10,
+        "required": false,
+        "help": "Max records to return (1-50)"
+      },
+      {
+        "name": "type",
+        "type": "string",
+        "required": false,
+        "help": "Resource type filter (publication, dataset, software, poster, presentation, image, video, lesson, physicalobject, other)"
+      },
+      {
+        "name": "sort",
+        "type": "string",
+        "default": "bestmatch",
+        "required": false,
+        "help": "Sort order (bestmatch or mostrecent)"
+      }
+    ],
+    "columns": [
+      "rank",
+      "id",
+      "doi",
+      "title",
+      "authors",
+      "published",
+      "type",
+      "access",
+      "url"
+    ],
+    "type": "js",
+    "modulePath": "zenodo/search.js",
+    "sourceFile": "zenodo/search.js"
+  },
+  {
     "site": "zhihu",
     "name": "answer",
     "description": "Answer a Zhihu question",

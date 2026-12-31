@@ -119,6 +119,7 @@ Run `opencli list` for the live registry.
 | **[dblp](./browser/dblp.md)**                     | `search` `author` `paper` `venue`                                                                                                              | 🌐 Public    |
 | **[pubmed](./browser/pubmed.md)**                 | `search` `article` `author` `citations` `related` `clinical-trial` `review` `mesh` `journal`                                                 | 🌐 Public    |
 | **[semanticscholar](./browser/semanticscholar.md)** | `paper` `citations` `recommendations` `search`                                                                                              | 🌐 Public    |
+| **[zenodo](./browser/zenodo.md)**                 | `search` `record` `files`                                                                                                                      | 🌐 Public    |
 | **[openreview](./browser/openreview.md)**         | `search` `venue` `author` `paper` `reviews`                                                                                                    | 🌐 Public    |
 | **[paperreview](./browser/paperreview.md)**       | `submit` `review` `feedback`                                                                                                                   | 🌐 Public    |
 | **[barchart](./browser/barchart.md)**             | `quote` `options` `greeks` `flow`                                                                                                              | 🌐 Public    |
