@@ -95,6 +95,29 @@ function getUrlOrigin(url: string | undefined): string | null {
   }
 }
 
+const INTERNAL_NON_FRAME_URL_RE = /^(?:devtools|chrome|chrome-extension|chrome-untrusted|edge):/i;
+
+type CdpTargetInfo = {
+  targetId?: string;
+  id?: string;
+  type?: string;
+  url?: string;
+  title?: string;
+  parentFrameId?: string;
+};
+
+function collectFrameTreeIds(node: CdpFrameNode | undefined, out: Set<string>): void {
+  if (!node || typeof node !== 'object') return;
+  if (typeof node.frame?.id === 'string' && node.frame.id) {
+    out.add(node.frame.id);
+  }
+  if (Array.isArray(node.childFrames)) {
+    for (const child of node.childFrames) {
+      collectFrameTreeIds(child, out);
+    }
+  }
+}
+
 export function enumerateCrossOriginFrames(
   tree: unknown,
 ): Array<{ index: number; frameId: string; url: string; name: string }> {
@@ -378,7 +401,8 @@ export class CDPPage extends CDPBasePage {
       }
     });
 
-    this.bridge.on('Runtime.executionContextCreated', (params: unknown) => {
+    this.bridge.on('Runtime.executionContextCreated', (params: unknown, sessionId?: string) => {
+      if (sessionId) return;
       const p = isRecord(params) ? params : {};
       const ctx = isRecord(p.context) ? p.context : undefined;
       const aux = isRecord(ctx?.auxData) ? ctx.auxData : undefined;
@@ -387,7 +411,8 @@ export class CDPPage extends CDPBasePage {
       }
     });
 
-    this.bridge.on('Runtime.executionContextDestroyed', (params: unknown) => {
+    this.bridge.on('Runtime.executionContextDestroyed', (params: unknown, sessionId?: string) => {
+      if (sessionId) return;
       const p = isRecord(params) ? params : {};
       const ctxId = typeof p.executionContextId === 'number' ? p.executionContextId : undefined;
       if (ctxId !== undefined) {
@@ -400,7 +425,8 @@ export class CDPPage extends CDPBasePage {
       }
     });
 
-    this.bridge.on('Runtime.executionContextsCleared', () => {
+    this.bridge.on('Runtime.executionContextsCleared', (_params: unknown, sessionId?: string) => {
+      if (sessionId) return;
       this._frameContexts.clear();
     });
   }
@@ -783,22 +809,74 @@ export class CDPPage extends CDPBasePage {
 
   async frames(): Promise<Array<{ index: number; frameId: string; url: string; name: string }>> {
     const tree = await this.bridge.send('Page.getFrameTree', {});
-    return enumerateCrossOriginFrames(tree);
+    const frames = enumerateCrossOriginFrames(tree);
+    const rootTree = (tree as { frameTree?: CdpFrameNode } | null)?.frameTree;
+    const known = new Set(frames.map((frame) => frame.frameId));
+    collectFrameTreeIds(rootTree, known);
+    const rootUrl = rootTree?.frame?.url || rootTree?.frame?.unreachableUrl || '';
+
+    const targetRes = await this.bridge.send('Target.getTargets', {}).catch(() => null) as {
+      targetInfos?: CdpTargetInfo[];
+    } | null;
+    const iframeTargets = (targetRes?.targetInfos ?? [])
+      .filter((t): t is CdpTargetInfo => Boolean(t) && t.type === 'iframe')
+      .map((t) => ({
+        targetId: String(t.targetId || t.id || ''),
+        parentFrameId: typeof t.parentFrameId === 'string' ? t.parentFrameId : '',
+        url: String(t.url || ''),
+        name: String(t.title || ''),
+      }))
+      .filter((t) => Boolean(t.targetId));
+
+    // Scope OOPIF discovery to descendants of this page's frame tree so other
+    // tabs' iframe targets never leak in, while still finding nested OOPIFs.
+    const ownedIds = new Set(known);
+    const descendants: Array<{ targetId: string; url: string; name: string }> = [];
+    const included = new Set<string>();
+    let added = true;
+    while (added) {
+      added = false;
+      for (const target of iframeTargets) {
+        if (included.has(target.targetId)) continue;
+        if (!target.parentFrameId || !ownedIds.has(target.parentFrameId)) continue;
+        if (INTERNAL_NON_FRAME_URL_RE.test(target.url)) continue;
+        included.add(target.targetId);
+        ownedIds.add(target.targetId);
+        if (!rootUrl || target.url !== rootUrl) {
+          descendants.push(target);
+        }
+        added = true;
+      }
+    }
+
+    const merged = [...frames];
+    for (const target of descendants.sort((a, b) => a.targetId.localeCompare(b.targetId))) {
+      if (known.has(target.targetId)) continue;
+      merged.push({
+        index: merged.length,
+        frameId: target.targetId,
+        url: target.url,
+        name: target.name,
+      });
+    }
+    return merged;
   }
 
-  private async _attachOopifSession(frameId: string, targetUrl?: string): Promise<string | null> {
+  private async _attachOopifSession(frameId: string): Promise<string | null> {
+    if (!frameId) return null;
     const cached = this._frameSessions.get(frameId);
     if (cached) return cached;
 
     const targetRes = await this.bridge.send('Target.getTargets', {}).catch(() => null) as {
-      targetInfos?: Array<{ targetId?: string; id?: string; type?: string; url?: string }>;
+      targetInfos?: CdpTargetInfo[];
     } | null;
     const targets = targetRes?.targetInfos ?? [];
-    const matched = targets.find((t) => {
-      const tid = t.targetId || t.id;
-      return t.type === 'iframe' && (tid === frameId || (Boolean(targetUrl) && t.url === targetUrl));
-    });
-    const targetId = matched?.targetId || matched?.id;
+    // Exact target id match only: never fall back by URL, so same-URL sibling
+    // frames remain distinct and a replaced frame fails instead of drifting.
+    const matched = targets.find(
+      (t) => Boolean(t) && t.type === 'iframe' && String(t.targetId || t.id || '') === frameId,
+    );
+    const targetId = matched ? String(matched.targetId || matched.id || '') : '';
     if (!targetId) return null;
 
     const attached = await this.bridge.send('Target.attachToTarget', {
@@ -865,7 +943,7 @@ export class CDPPage extends CDPBasePage {
     }
 
     // Try flattened OOPIF target session
-    const sessionId = await this._attachOopifSession(targetFrame.frameId, targetFrame.url);
+    const sessionId = await this._attachOopifSession(targetFrame.frameId);
     if (sessionId) {
       await this.bridge.send('Runtime.enable', {}, CDP_SEND_TIMEOUT, sessionId).catch(() => {});
       const res = await this._sendPageAware('Runtime.evaluate', {

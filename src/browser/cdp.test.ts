@@ -583,6 +583,252 @@ describe('CDPPage Wave 2 parity: clickWithQuads, OOPIF param stripping, frames, 
     await bridge.close();
   });
 
+  it('appends tab-scoped and nested OOPIF targets while keeping same-URL siblings distinct (#2223)', async () => {
+    const bridge = new CDPBridge();
+    vi.spyOn(bridge, 'send').mockImplementation(async (method: string) => {
+      if (method === 'Page.getFrameTree') {
+        return {
+          frameTree: {
+            frame: { id: 'root', url: 'https://main.example/' },
+            childFrames: [
+              { frame: { id: 'same-1', url: 'https://main.example/inner' } },
+            ],
+          },
+        };
+      }
+      if (method === 'Target.getTargets') {
+        return {
+          targetInfos: [
+            { targetId: 'oopif-b', type: 'iframe', parentFrameId: 'same-1', url: 'https://shared.example/embed', title: 'B' },
+            { targetId: 'oopif-a', type: 'iframe', parentFrameId: 'root', url: 'https://shared.example/embed', title: 'A' },
+            { targetId: 'oopif-nested', type: 'iframe', parentFrameId: 'oopif-b', url: 'https://deep.example/sub', title: 'Nested' },
+            { targetId: 'oopif-other-tab', type: 'iframe', parentFrameId: 'other-tab-root', url: 'https://other.example/', title: 'Other' },
+            { targetId: 'oopif-no-parent', type: 'iframe', url: 'https://orphan.example/', title: 'Orphan' },
+            { targetId: 'devtools-target', type: 'iframe', parentFrameId: 'root', url: 'devtools://devtools/bundled/inspector.html', title: 'DevTools' },
+            { targetId: 'root-url-dup', type: 'iframe', parentFrameId: 'root', url: 'https://main.example/', title: 'RootDup' },
+            { targetId: 'root', type: 'iframe', parentFrameId: 'root', url: 'https://dup-id.example/', title: 'DupId' },
+          ],
+        };
+      }
+      return {};
+    });
+
+    const page = await bridge.connect();
+    const frames = await page.frames!();
+    expect(frames).toEqual([
+      { index: 0, frameId: 'oopif-a', url: 'https://shared.example/embed', name: 'A' },
+      { index: 1, frameId: 'oopif-b', url: 'https://shared.example/embed', name: 'B' },
+      { index: 2, frameId: 'oopif-nested', url: 'https://deep.example/sub', name: 'Nested' },
+    ]);
+    await bridge.close();
+  });
+
+  it('refuses URL-based OOPIF fallback when a frame target is replaced at the same URL (#2223)', async () => {
+    const bridge = new CDPBridge();
+    let targetCalls = 0;
+    const send = vi.spyOn(bridge, 'send').mockImplementation(async (method: string) => {
+      if (method === 'Page.getFrameTree') {
+        return {
+          frameTree: {
+            frame: { id: 'root', url: 'https://main.example/' },
+            childFrames: [
+              { frame: { id: 'stale-frame', url: 'https://shared.example/embed' } },
+            ],
+          },
+        };
+      }
+      if (method === 'Target.getTargets') {
+        targetCalls += 1;
+        if (targetCalls === 1) {
+          return {
+            targetInfos: [
+              { targetId: 'stale-frame', type: 'iframe', parentFrameId: 'root', url: 'https://shared.example/embed' },
+            ],
+          };
+        }
+        return {
+          targetInfos: [
+            { targetId: 'replacement-frame', type: 'iframe', parentFrameId: 'root', url: 'https://shared.example/embed' },
+          ],
+        };
+      }
+      if (method === 'Target.attachToTarget') {
+        return { sessionId: 'wrong-session' };
+      }
+      if (method === 'Page.createIsolatedWorld') {
+        return {};
+      }
+      return {};
+    });
+
+    const page = await bridge.connect();
+    await expect(page.evaluateInFrame!('location.href', 0)).rejects.toMatchObject({ code: 'COMMAND_EXEC' });
+    expect(send).not.toHaveBeenCalledWith('Target.attachToTarget', expect.objectContaining({ targetId: 'replacement-frame' }));
+    await bridge.close();
+  });
+
+  it('clears cached OOPIF session on Target.detachedFromTarget instead of reusing a stale session (#2223)', async () => {
+    const bridge = new CDPBridge();
+    let targetPresent = true;
+    const send = vi.spyOn(bridge, 'send').mockImplementation(async (method: string, params?: Record<string, unknown>, _t?: number, sessionId?: string) => {
+      if (method === 'Page.getFrameTree') {
+        return {
+          frameTree: {
+            frame: { id: 'root', url: 'https://main.example/' },
+            childFrames: [
+              { frame: { id: 'oopif-a', url: 'https://embed.example/' } },
+            ],
+          },
+        };
+      }
+      if (method === 'Target.getTargets') {
+        return {
+          targetInfos: targetPresent
+            ? [{ targetId: 'oopif-a', type: 'iframe', parentFrameId: 'root', url: 'https://embed.example/' }]
+            : [],
+        };
+      }
+      if (method === 'Target.attachToTarget') {
+        return { sessionId: 'sess-a' };
+      }
+      if (method === 'Runtime.evaluate' && sessionId === 'sess-a') {
+        return { result: { value: 'alive' } };
+      }
+      if (method === 'Page.createIsolatedWorld') {
+        return {};
+      }
+      return {};
+    });
+
+    const page = await bridge.connect();
+    expect(await page.evaluateInFrame!('1', 0)).toBe('alive');
+
+    targetPresent = false;
+    const rawListeners = (bridge as unknown as {
+      _eventListeners: Map<string, Set<(params: unknown, sessionId?: string) => void>>;
+    })._eventListeners.get('Target.detachedFromTarget');
+    for (const fn of rawListeners ?? []) fn({ sessionId: 'sess-a', targetId: 'oopif-a' });
+
+    send.mockClear();
+    await expect(page.evaluateInFrame!('2', 0)).rejects.toMatchObject({ code: 'COMMAND_EXEC' });
+    expect(send).not.toHaveBeenCalledWith('Runtime.evaluate', expect.anything(), expect.anything(), 'sess-a');
+    await bridge.close();
+  });
+
+  it('ignores OOPIF-session Runtime.executionContext* events so main-page _frameContexts stays clean (#2223)', async () => {
+    const bridge = new CDPBridge();
+    let targetPresent = true;
+    const emit = (method: string, params: unknown, sessionId?: string) => {
+      const listeners = (bridge as unknown as {
+        _eventListeners: Map<string, Set<(p: unknown, sid?: string) => void>>;
+      })._eventListeners.get(method);
+      for (const fn of listeners ?? []) fn(params, sessionId);
+    };
+
+    const send = vi.spyOn(bridge, 'send').mockImplementation(async (method: string, params?: Record<string, unknown>, _t?: number, sessionId?: string) => {
+      if (method === 'Page.getFrameTree') {
+        return {
+          frameTree: {
+            frame: { id: 'root', url: 'https://main.example/' },
+            childFrames: [
+              { frame: { id: 'local-cross', url: 'https://local.example/' } },
+              { frame: { id: 'oopif-a', url: 'https://embed.example/' } },
+            ],
+          },
+        };
+      }
+      if (method === 'Target.getTargets') {
+        return {
+          targetInfos: targetPresent
+            ? [{ targetId: 'oopif-a', type: 'iframe', parentFrameId: 'root', url: 'https://embed.example/' }]
+            : [],
+        };
+      }
+      if (method === 'Target.attachToTarget') {
+        return { sessionId: 'sess-a' };
+      }
+      if (method === 'Runtime.enable' && sessionId === 'sess-a') {
+        emit('Runtime.executionContextCreated', {
+          context: { id: 1, auxData: { frameId: 'oopif-a', isDefault: true } },
+        }, 'sess-a');
+        return {};
+      }
+      if (method === 'Runtime.evaluate') {
+        if (sessionId === 'sess-a') return { result: { value: 'from-oopif' } };
+        if (params?.contextId === 1 && !sessionId) return { result: { value: 'WRONG-main-page' } };
+        if (params?.contextId === 42 && !sessionId) return { result: { value: 'from-local' } };
+      }
+      if (method === 'Page.createIsolatedWorld') {
+        return {};
+      }
+      return {};
+    });
+
+    const page = await bridge.connect();
+    emit('Runtime.executionContextCreated', {
+      context: { id: 42, auxData: { frameId: 'local-cross', isDefault: true } },
+    });
+
+    expect(await page.evaluateInFrame!('1', 1)).toBe('from-oopif');
+    emit('Runtime.executionContextsCleared', {}, 'sess-a');
+    expect(await page.evaluateInFrame!('local', 0)).toBe('from-local');
+    expect(await page.evaluateInFrame!('2', 1)).toBe('from-oopif');
+
+    targetPresent = false;
+    emit('Target.detachedFromTarget', { sessionId: 'sess-a', targetId: 'oopif-a' });
+    send.mockClear();
+    await expect(page.evaluateInFrame!('3', 1)).rejects.toMatchObject({ code: 'COMMAND_EXEC' });
+    expect(send).not.toHaveBeenCalledWith('Runtime.evaluate', expect.objectContaining({ contextId: 1 }), expect.anything());
+    await bridge.close();
+  });
+
+  it('handles rootUrl parent nesting, cycles, id-only targetInfos, nullish entries, and same-URL sibling dispatch (#2223)', async () => {
+    const bridge = new CDPBridge();
+    const send = vi.spyOn(bridge, 'send').mockImplementation(async (method: string, params?: Record<string, unknown>, _t?: number, sessionId?: string) => {
+      if (method === 'Page.getFrameTree') {
+        return {
+          frameTree: {
+            frame: { id: 'root', url: 'https://main.example/' },
+          },
+        };
+      }
+      if (method === 'Target.getTargets') {
+        return {
+          targetInfos: [
+            null,
+            { id: 'root-iframe', type: 'iframe', parentFrameId: 'root', url: 'https://main.example/' },
+            { id: 'nested-under-root-url', type: 'iframe', parentFrameId: 'root-iframe', url: 'https://deep.example/', title: 'Deep' },
+            { targetId: 'cycle-a', type: 'iframe', parentFrameId: 'cycle-b', url: 'https://cycle.example/' },
+            { targetId: 'cycle-b', type: 'iframe', parentFrameId: 'cycle-a', url: 'https://cycle.example/' },
+            { id: 'sib-1', type: 'iframe', parentFrameId: 'root', url: 'https://shared.example/', title: 'S1' },
+            { id: 'sib-2', type: 'iframe', parentFrameId: 'root', url: 'https://shared.example/', title: 'S2' },
+            { id: '', type: 'iframe', parentFrameId: 'root', url: 'https://empty-id.example/' },
+          ],
+        };
+      }
+      if (method === 'Target.attachToTarget') {
+        return { sessionId: `sess-${String(params?.targetId)}` };
+      }
+      if (method === 'Runtime.evaluate') {
+        return { result: { value: sessionId } };
+      }
+      return {};
+    });
+
+    const page = await bridge.connect();
+    const frames = await page.frames!();
+    expect(frames).toEqual([
+      { index: 0, frameId: 'nested-under-root-url', url: 'https://deep.example/', name: 'Deep' },
+      { index: 1, frameId: 'sib-1', url: 'https://shared.example/', name: 'S1' },
+      { index: 2, frameId: 'sib-2', url: 'https://shared.example/', name: 'S2' },
+    ]);
+    expect(await page.evaluateInFrame!('who', 1)).toBe('sess-sib-1');
+    expect(await page.evaluateInFrame!('who', 2)).toBe('sess-sib-2');
+    expect(send).toHaveBeenCalledWith('Target.attachToTarget', { targetId: 'sib-1', flatten: true });
+    expect(send).toHaveBeenCalledWith('Target.attachToTarget', { targetId: 'sib-2', flatten: true });
+    await bridge.close();
+  });
+
   it('supports pipe-separated multi-pattern a|b network capture and records responseHeaders', async () => {
     const bridge = new CDPBridge();
     vi.spyOn(bridge, 'send').mockResolvedValue({ body: '{"ok":true}', base64Encoded: false });
