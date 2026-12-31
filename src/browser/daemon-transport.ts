@@ -1,4 +1,5 @@
 import { DAEMON_HOST, DEFAULT_DAEMON_PORT, isIgnorableDaemonPortEnv, unsupportedDaemonPortEnvMessage } from '../constants.js';
+import type { CallerActivity } from '../caller-activity.js';
 import type { SessionLeaseHolder } from '../session-lease.js';
 
 export interface DaemonSessionActivity {
@@ -8,6 +9,9 @@ export interface DaemonSessionActivity {
   lastActivityAt: number;
   inFlight: boolean;
 }
+
+/** Recent invocations, not live occupancy; `inFlight` is the only current-state field. */
+export type DaemonRecentCaller = CallerActivity & { inFlight: boolean };
 
 const DAEMON_PORT = DEFAULT_DAEMON_PORT;
 const DAEMON_URL = `http://${DAEMON_HOST}:${DAEMON_PORT}`;
@@ -42,6 +46,8 @@ export interface DaemonStatus {
   pending: number;
   sessionLeases?: Array<{ key: string } & SessionLeaseHolder>;
   sessionActivity?: DaemonSessionActivity[];
+  /** Absent on daemons that predate caller attribution. */
+  recentCallers?: DaemonRecentCaller[];
   commandResultUnknown?: number;
   memoryMB: number;
   port: number;

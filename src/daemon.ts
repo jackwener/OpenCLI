@@ -33,6 +33,7 @@ import { ConfigError, EXIT_CODES } from './errors.js';
 import { log } from './logger.js';
 import { PKG_VERSION } from './version.js';
 import { DEFAULT_CONTEXT_ID } from './browser/profile.js';
+import { CallerActivityRegistry, parseReportedPid } from './caller-activity.js';
 import { recordExtensionVersion } from './update-check.js';
 import {
   PROFILE_DISCONNECTED_HINT,
@@ -113,6 +114,7 @@ type PendingEntry = {
   leaseKey?: string;
   runId?: string;
   activityKey?: string;
+  callerKey?: string;
 };
 const pending = new Map<string, PendingEntry>();
 
@@ -129,6 +131,15 @@ type TrackedSessionClient = {
 const SESSION_ACTIVITY_TTL_MS = 24 * 60 * 60 * 1000;
 const MAX_SESSION_ACTIVITY_ENTRIES = 500;
 const sessionActivity = new Map<string, TrackedSessionClient>();
+
+// Survives session close, unlike sessionActivity, so repeated one-shot runs stay visible.
+// Recorded before dispatch: an entry is not evidence that a command succeeded.
+const callerActivity = new CallerActivityRegistry();
+
+function listRecentCallers(now: number) {
+  const inFlightKeys = new Set([...pending.values()].map((entry) => entry.callerKey));
+  return callerActivity.list(now).map(({ key, ...entry }) => ({ ...entry, inFlight: inFlightKeys.has(key) }));
+}
 
 function recordSessionActivity(key: string, entry: TrackedSessionClient): void {
   // Refresh insertion order so eviction always drops the oldest idle entries.
@@ -414,6 +425,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       pending: pending.size,
       sessionLeases: sessionLeases.list(Date.now(), runHasPendingWork),
       sessionActivity: listSessionActivity(Date.now()),
+      recentCallers: listRecentCallers(Date.now()),
       siteSlots: slotAdmission.list(),
       commandResultUnknown: commandResultUnknownCount,
       memoryMB: Math.round(mem.rss / 1024 / 1024 * 10) / 10,
@@ -571,6 +583,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       }
 
       let activityKey: string | undefined;
+      let callerKey: string | undefined;
       if (
         body.action !== 'sessions' &&
         typeof body.session === 'string' &&
@@ -578,18 +591,30 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       ) {
         const surface = body.surface === 'adapter' ? 'adapter' : 'browser';
         activityKey = getSessionLeaseKey(route.connection!.contextId, surface, body.session.trim());
+        const clientId = typeof body.runId === 'string' && body.runId
+          ? body.runId
+          : (typeof body.id === 'string' ? body.id : '');
+        const pid = clientId ? parsePidFromCommandId(clientId) : null;
+        const commandLabel = typeof body.command === 'string' && body.command
+          ? body.command
+          : (typeof body.action === 'string' ? body.action : 'unknown');
+        if (pid !== null) {
+          callerKey = callerActivity.record({
+            contextId: route.connection!.contextId,
+            surface,
+            session: body.session.trim(),
+            pid,
+            parentPid: parseReportedPid(body.parentPid),
+            command: commandLabel,
+            now: Date.now(),
+          });
+        }
         if (body.action === 'close-window' || body.action === 'close-owned-tab' || body.action === 'finish') {
           sessionActivity.delete(activityKey);
           activityKey = undefined;
         } else {
-          const clientId = typeof body.runId === 'string' && body.runId
-            ? body.runId
-            : (typeof body.id === 'string' ? body.id : '');
-          const commandLabel = typeof body.command === 'string' && body.command
-            ? body.command
-            : (typeof body.action === 'string' ? body.action : 'unknown');
           recordSessionActivity(activityKey, {
-            pid: clientId ? parsePidFromCommandId(clientId) : null,
+            pid,
             command: commandLabel,
             lastActivityAt: Date.now(),
           });
@@ -618,6 +643,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
           // Slot holders (reads included) stay alive while an exec is in flight.
           ...(!leaseKey && typeof body.runId === 'string' && body.runId ? { runId: body.runId } : {}),
           ...(activityKey ? { activityKey } : {}),
+          ...(callerKey ? { callerKey } : {}),
         };
         pending.set(body.id, entry);
         const failBeforeDispatch = (err: unknown) => {
@@ -627,7 +653,9 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
           log.warn(`[daemon] Failed to dispatch command ${body.id}: ${err instanceof Error ? err.message : String(err)}`);
         };
         try {
-          route.connection!.ws.send(JSON.stringify(body), (err?: Error) => {
+          // Local diagnostic only; the extension has no use for it.
+          const { parentPid: _parentPid, ...forwarded } = body;
+          route.connection!.ws.send(JSON.stringify(forwarded), (err?: Error) => {
             if (err && !entry.dispatched) failBeforeDispatch(err);
           });
           // Once ws accepts the frame, the command may execute even if the

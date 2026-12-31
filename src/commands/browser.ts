@@ -7,7 +7,7 @@ import { runResolve } from '../browser/base-page.js';
 import { withBrowserCommand } from '../browser/command-scope.js';
 import { DEFAULT_BROWSER_CONNECT_TIMEOUT } from '../browser/config.js';
 import { bindTab, BrowserCommandError, sendCommand, setDaemonCommandTimeoutSeconds, type DaemonLocatorSpec, type PageMeta } from '../browser/daemon-client.js';
-import { fetchDaemonStatus, type DaemonSessionActivity } from '../browser/daemon-transport.js';
+import { fetchDaemonStatus, type DaemonRecentCaller, type DaemonSessionActivity } from '../browser/daemon-transport.js';
 import { applySnapshotBudget } from '../browser/dom-snapshot.js';
 import { COMPOUND_INFO_JS } from '../browser/compound.js';
 import { buildExtractHtmlJs, runExtractFromHtml } from '../browser/extract.js';
@@ -193,6 +193,19 @@ function buildSessionList(opts: {
 
   rows.sort((a, b) => a.surface.localeCompare(b.surface) || a.session.localeCompare(b.session));
   return rows;
+}
+
+/** Recent invocations, kept apart from `sessions` so history never reads as occupancy. */
+function buildRecentCallers(callers: DaemonRecentCaller[], contextFilter?: string, surfaceFilter?: string) {
+  return callers
+    .filter((entry) => (!contextFilter || entry.contextId === contextFilter)
+      && (!surfaceFilter || entry.surface === surfaceFilter))
+    .map((entry) => ({
+      ...entry,
+      firstInvocationAt: toIsoTimestamp(entry.firstInvocationAt) ?? null,
+      lastInvocationAt: toIsoTimestamp(entry.lastInvocationAt) ?? null,
+      lastActivityAt: toIsoTimestamp(entry.lastActivityAt) ?? null,
+    }));
 }
 
 function filterByTimeWindow<T extends { timestamp?: number }>(items: T[], opts: { sinceMs?: number | null; untilMs?: number | null }, now: number = Date.now()): T[] {
@@ -808,12 +821,13 @@ export function registerBrowserCommands(program: Command): Command {
           }
         }
 
+        const contextFilter = route.contextId ?? status.contextId;
         const sessions = buildSessionList({
           extensionSessions,
           sessionLeases: status.sessionLeases,
           sessionActivity: status.sessionActivity,
           fallbackContextId: status.contextId,
-          contextFilter: route.contextId ?? status.contextId,
+          contextFilter,
           surfaceFilter,
         });
 
@@ -826,6 +840,8 @@ export function registerBrowserCommands(program: Command): Command {
           ...(status.profileDisconnected ? { profileDisconnected: true } : {}),
           ...(surfaceFilter ? { surface: surfaceFilter } : {}),
           sessions,
+          ...(Array.isArray(status.recentCallers)
+            ? { recentCallers: buildRecentCallers(status.recentCallers, contextFilter, surfaceFilter) } : {}),
         });
       } catch (err) {
         emitFailure(err);

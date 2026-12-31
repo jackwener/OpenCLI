@@ -243,6 +243,19 @@ describe('daemon-client', () => {
     expect(ids[0]).not.toBe(ids[1]);
   });
 
+  it('reports the parent pid captured at startup, not a later reparented one', async () => {
+    const spawner = process.ppid;
+    vi.spyOn(process, 'ppid', 'get').mockReturnValue(1);
+    vi.mocked(fetch).mockResolvedValue({
+      status: 200,
+      json: () => Promise.resolve({ id: 'server', ok: true, data: 'ok' }),
+    } as Response);
+
+    await sendCommand('exec', { code: '1 + 1' });
+
+    expect(JSON.parse(String(vi.mocked(fetch).mock.calls[0][1]?.body)).parentPid).toBe(spawner);
+  });
+
   it('attaches the run context (runId/command/access) to every command as a lease heartbeat', async () => {
     vi.mocked(fetch).mockResolvedValue({
       status: 200,
