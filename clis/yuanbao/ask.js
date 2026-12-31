@@ -1,5 +1,5 @@
 import { cli, Strategy } from '@jackwener/opencli/registry';
-import { htmlToMarkdown } from '@jackwener/opencli/utils';
+import { htmlToMarkdown, markdownTableCell } from '@jackwener/opencli/utils';
 import { ArgumentError, CommandExecutionError, TimeoutError } from '@jackwener/opencli/errors';
 import {
     YUANBAO_DOMAIN,
@@ -47,12 +47,7 @@ export function convertYuanbaoHtmlToMarkdown(value) {
         });
         td.addRule('tableCell', {
             filter: ['th', 'td'],
-            replacement: (content, node) => {
-                const element = node;
-                const index = element.parentElement ? Array.from(element.parentElement.children).indexOf(element) : 0;
-                const prefix = index === 0 ? '| ' : ' ';
-                return `${prefix}${content.trim()} |`;
-            },
+            replacement: markdownTableCell,
         });
     });
 }

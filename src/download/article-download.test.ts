@@ -166,6 +166,14 @@ describe('downloadArticle', () => {
       expect(md).toMatch(/\|\s*1\s*\|\s*2\s*\|/);
     });
 
+    it('keeps every table row on one line', async () => {
+      const md = await runAndRead(
+        '<table><thead><tr><th><p>Plan</p></th><th><p>Notes</p></th></tr></thead>' +
+        '<tbody><tr><td>Free<br>tier</td><td><p>a | b</p><ul><li>c</li><li>d</li></ul></td></tr></tbody></table>',
+      );
+      expect(md).toContain('| Plan | Notes |\n| --- | --- |\n| Free<br>tier | a \\| b<br>-   c<br>-   d |');
+    });
+
     // A caption is the only child that survives inside a row-less table: the parser
     // foster-parents any other content out of the table before turndown sees it.
     it('keeps the text of a table that carries no rows instead of failing the download', async () => {

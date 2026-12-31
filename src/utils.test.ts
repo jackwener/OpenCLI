@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import {
+  htmlToMarkdown,
   mapConcurrent,
   parseJsonOrThrowLoginWall,
   throwIfLoginWall,
@@ -24,6 +25,26 @@ describe('mapConcurrent', () => {
       await expect(mapConcurrent([1, 2], limit, worker)).rejects.toBeInstanceOf(ArgumentError);
     },
   );
+});
+
+describe('htmlToMarkdown tables', () => {
+  it('writes a table with a heading row as a GFM table', () => {
+    expect(htmlToMarkdown(
+      '<p>Plans</p><table><thead><tr><th>Name</th><th>Limits</th></tr></thead>' +
+      '<tbody><tr><td><p>Free</p></td><td>5 | day<br>1 GB</td></tr><tr><td>Pro</td><td></td></tr></tbody></table><p>End</p>',
+    )).toBe('Plans\n\n| Name | Limits |\n| --- | --- |\n| Free | 5 \\| day<br>1 GB |\n| Pro |  |\n\nEnd');
+  });
+
+  it('accepts a heading row outside thead', () => {
+    expect(htmlToMarkdown('<table><tr><th>A</th><th>B</th></tr><tr><th>1</th><td>2</td></tr></table>'))
+      .toBe('| A | B |\n| --- | --- |\n| 1 | 2 |');
+  });
+
+  it('keeps layout tables as plain text and still converts a data table inside one', () => {
+    expect(htmlToMarkdown(
+      '<table><tr><td>Intro<table><tr><th>A</th></tr><tr><td>1</td></tr></table></td></tr></table>',
+    )).toBe('Intro\n\n| A |\n| --- |\n| 1 |');
+  });
 });
 
 describe('parseJsonOrThrowLoginWall', () => {
