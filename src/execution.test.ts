@@ -372,6 +372,64 @@ describe('executeCommand — non-browser timeout', () => {
     vi.restoreAllMocks();
   });
 
+  describe('adapter goto that repeats the pre-navigation', () => {
+    function setup(run: (page: any) => Promise<unknown>) {
+      const goto = vi.fn().mockResolvedValue(undefined);
+      const evaluate = vi.fn().mockResolvedValue(null);
+      const mockPage = { closeWindow: vi.fn().mockResolvedValue(undefined), goto, evaluate } as any;
+      vi.spyOn(capRouting, 'shouldUseBrowserSession').mockReturnValue(true);
+      vi.spyOn(runtime, 'browserSession').mockImplementation(async (_Factory, fn) => fn(mockPage));
+      const cmd = cli({
+        site: 'test-execution',
+        name: `repeat-prenav-${Math.random().toString(36).slice(2)}`, access: 'read',
+        description: 'test adapter goto repeating the pre-navigation',
+        browser: true,
+        strategy: Strategy.COOKIE,
+        domain: 'example.com',
+        func: async (page) => { await run(page); return [{ ok: true }]; },
+      });
+      return { cmd, goto, evaluate };
+    }
+
+    afterEach(() => { vi.restoreAllMocks(); });
+
+    it('navigates once when the first adapter action is a goto to the pre-navigated URL', async () => {
+      const { cmd, goto } = setup(async (page) => { await page.goto('https://example.com/'); });
+      await executeCommand(cmd, {});
+      expect(goto.mock.calls).toEqual([['https://example.com']]);
+    });
+
+    it('only skips the first adapter action', async () => {
+      const { cmd, goto } = setup(async (page) => {
+        await page.goto('https://example.com');
+        await page.goto('https://example.com');
+      });
+      await executeCommand(cmd, {});
+      expect(goto).toHaveBeenCalledTimes(2);
+    });
+
+    it('navigates again when another page action came first', async () => {
+      const { cmd, goto, evaluate } = setup(async (page) => {
+        await page.evaluate('localStorage.setItem("k", "v")');
+        await page.goto('https://example.com');
+      });
+      await executeCommand(cmd, {});
+      expect(evaluate).toHaveBeenCalledTimes(1);
+      expect(goto).toHaveBeenCalledTimes(2);
+    });
+
+    it('navigates again for a different URL or explicit goto options', async () => {
+      const other = setup(async (page) => { await page.goto('https://example.com/hot'); });
+      await executeCommand(other.cmd, {});
+      expect(other.goto.mock.calls).toEqual([['https://example.com'], ['https://example.com/hot']]);
+      vi.restoreAllMocks();
+
+      const withOptions = setup(async (page) => { await page.goto('https://example.com', { settleMs: 3000 }); });
+      await executeCommand(withOptions.cmd, {});
+      expect(withOptions.goto.mock.calls).toEqual([['https://example.com'], ['https://example.com', { settleMs: 3000 }]]);
+    });
+  });
+
   it('keeps explicit path pre-navigation for persistent site sessions', async () => {
     const closeWindow = vi.fn().mockResolvedValue(undefined);
     const goto = vi.fn().mockResolvedValue(undefined);

@@ -151,6 +151,36 @@ async function shouldRunPreNav(cmd: CliCommand, page: IPage, siteSession: SiteSe
   return !urlMatchesDomain(currentUrl, cmd.domain);
 }
 
+function sameHref(a: string, b: string): boolean {
+  try {
+    return new URL(a).href === new URL(b).href;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Many adapters open with `page.goto(<site root>)`, the page the framework
+ * just pre-navigated to and settled. Skip that goto when it is the adapter's
+ * first page action; any earlier action may have changed the page, so every
+ * later goto runs.
+ */
+function skipGotoRepeatingPreNav(page: IPage, preNavUrl: string): IPage {
+  let armed = true;
+  return new Proxy(page, {
+    get(target, prop) {
+      const value: unknown = Reflect.get(target, prop, target);
+      if (typeof value !== 'function') return value;
+      return (...args: unknown[]) => {
+        const repeatsPreNav = armed && prop === 'goto' && args.length === 1
+          && typeof args[0] === 'string' && sameHref(args[0], preNavUrl);
+        armed = false;
+        return repeatsPreNav ? Promise.resolve() : Reflect.apply(value, target, args);
+      };
+    },
+  });
+}
+
 async function preNavigate(page: IPage, url: string, observation: ObservationSession | null): Promise<void> {
   observation?.record({ stream: 'action', name: 'pre_navigate', phase: 'start', data: { url } });
   try {
@@ -293,14 +323,16 @@ async function executeInScope(cmd: CliCommand, rawKwargs: CommandArgs, debug: bo
           if (observation) await page.startNetworkCapture?.().catch(recoverProbe);
           if (slotPolicy) await activateSlotTab(page);
           const url = resolvePreNav(cmd);
+          let adapterPage = page;
           if (url && await shouldRunPreNav(cmd, page, siteSession, url)) {
             await preNavigate(page, url, observation);
+            adapterPage = skipGotoRepeatingPreNav(page, url);
           }
 
           const browserTimeout = userTimeoutSec !== null
             ? Math.max(1, userTimeoutSec - slotWaitedSec) + RUNTIME_TIMEOUT_PADDING_SECONDS
             : DEFAULT_BROWSER_COMMAND_TIMEOUT;
-          const commandRun = runCommand(cmd, page, kwargs, debug);
+          const commandRun = runCommand(cmd, adapterPage, kwargs, debug);
           adapterRun = commandRun;
           // A CLI timeout races the adapter without cancelling it.
           commandSettled = false;
