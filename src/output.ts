@@ -130,7 +130,17 @@ function renderMarkdown(data: unknown, opts: RenderOptions): void {
 }
 
 function csvCell(value: unknown): string {
-  const text = cellText(value);
+  let text = cellText(value);
+  // Scraped page content is untrusted: a cell starting with =, +, - or a
+  // function-like @ is executed as a formula when the CSV is opened in a
+  // spreadsheet (CSV injection). Neutralize with a leading apostrophe,
+  // which spreadsheet apps render as a text marker. Plain numbers and
+  // @handles are data, not formulas, and stay untouched.
+  const trimmed = text.replace(/^\s+/, '');
+  const plainNumber = /^[+-]?(\d+\.?\d*|\.\d+)%?$/.test(trimmed);
+  if (!plainNumber && (/^[=+-]/.test(trimmed) || /^@[A-Za-z_][\w.]*\(/.test(trimmed))) {
+    text = `'${text}`;
+  }
   return text.includes(',') || text.includes('"') || text.includes('\n') || text.includes('\r')
     ? `"${text.replace(/"/g, '""')}"` : text;
 }
