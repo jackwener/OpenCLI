@@ -76,8 +76,9 @@ export function parseCreatorNotesText(bodyText, metricsFrom = noteMetrics) {
 // Runs in the page. The note-manager currently renders BEM `.note-card`
 // cards (#2707); older sessions still render `div.note` with `.title`,
 // `.time_status` and `.icon_list .icon`. Both carry the note id in
-// data-impression, and both list metrics as views / comments / likes /
-// collects / shares.
+// data-impression — as a top-level `noteId` or under
+// `noteTarget.value.noteId` — and both list metrics as views / comments /
+// likes / collects / shares.
 function extractNoteManagerCards(normalize, metricsFrom) {
     const { origin, pathname } = document.location;
     if (origin !== 'https://creator.xiaohongshu.com' || pathname !== '/new/note-manager') return null;
@@ -88,8 +89,15 @@ function extractNoteManagerCards(normalize, metricsFrom) {
         const impression = card.getAttribute('data-impression') || '';
         let id = '';
         try {
-            const noteId = JSON.parse(impression || '{}')?.noteId;
-            if (typeof noteId === 'string' && /^[0-9a-f]{24}$/i.test(noteId)) id = noteId;
+            const parsed = JSON.parse(impression || '{}');
+            // Only these two locations name the card's own note; other nested
+            // noteId fields may describe a different note. When both are
+            // present they must agree.
+            const ids = [parsed?.noteId, parsed?.noteTarget?.value?.noteId].filter(value => value != null);
+            if (ids.length && ids.every(value => typeof value === 'string'
+                && /^[0-9a-f]{24}$/i.test(value) && value.toLowerCase() === ids[0].toLowerCase())) {
+                id = ids[0];
+            }
         } catch { /* A malformed impression carries no trustworthy identity. */ }
         const title = textOf(card.querySelector('.note-card__title, .title, .raw'));
         const date = textOf(card.querySelector('.note-card__time, .time_status, .time')).replace(/^发布于\s*/, '');
@@ -102,6 +110,103 @@ function extractNoteManagerCards(normalize, metricsFrom) {
     });
 }
 const EXTRACT_NOTE_MANAGER_CARDS_JS = `(${extractNoteManagerCards})(${metricCount}, ${noteMetrics})`;
+// Advance the first scrollable ancestor of a note card by one overlapping
+// step (80% of its height, always less than one viewport) so a virtualized list mounts every window on the
+// way down and a lazy list loads its next batch. Page-level scrolling and
+// PageDown do not move the list because the cards live inside an inner
+// overflow container. Resolves to true only when the container moved.
+const SCROLL_NOTE_MANAGER_LIST_JS = `(() => {
+  const firstCard = document.querySelector('.note-card[data-impression], div.note[data-impression], .note-card, div.note');
+  let el = (firstCard && firstCard.parentElement) || document.querySelector('div.content');
+  while (el) {
+    const s = window.getComputedStyle(el);
+    if ((s.overflowY === 'auto' || s.overflowY === 'scroll') && el.scrollHeight > el.clientHeight + 10) {
+      const before = el.scrollTop;
+      // Stay below one viewport so consecutive windows always overlap.
+      const step = el.clientHeight > 1 ? Math.max(1, Math.floor(el.clientHeight * 0.8)) : 200;
+      el.scrollTop = Math.min(before + step, el.scrollHeight - el.clientHeight);
+      el.dispatchEvent(new Event('scroll'));
+      return el.scrollTop > before;
+    }
+    el = el.parentElement;
+  }
+  return false;
+})()`;
+// Title backfill polls: the first batch may take a few seconds to hydrate,
+// and the walk itself is capped.
+const TITLE_HYDRATION_POLLS = 12;
+const TITLE_MAX_POLLS = 40;
+// Collects note-manager rows across scroll steps in first-seen order.
+// Rows with an id are deduplicated case-insensitively, and a repeat fills in
+// fields the first copy lacked. Rows without an id have no identity, so they
+// are only recognised as already collected inside the proven overlap between
+// consecutive snapshots: a run at the end of the previous snapshot that the
+// new snapshot starts with, compared by id or, for id-less rows, by every
+// visible field. When several overlaps match, the chosen one is an estimate
+// (see overlapLength). Outside that overlap an id-less row is kept as a new
+// row; it is never merged by title and date and never given another card's id.
+const CARD_ROW_FIELDS = ['title', 'date', 'views', 'likes', 'collects', 'comments'];
+function createCardCollector() {
+    const rows = [];
+    const indexById = new Map();
+    let previous = [];
+    const sameCard = (a, b) => (a.id || b.id)
+        ? Boolean(a.id && b.id) && a.id.toLowerCase() === b.id.toLowerCase()
+        : CARD_ROW_FIELDS.every(field => a[field] === b[field]);
+    // Identical id-less rows can make several overlap lengths match. A match
+    // that includes a row with an id pins the alignment, so the longest such
+    // match wins. Without one, the shortest match is used: a wrong guess then
+    // repeats a row instead of dropping one.
+    const overlapLength = (snapshot) => {
+        let shortest = 0;
+        for (let k = Math.min(previous.length, snapshot.length); k > 0; k--) {
+            const start = previous.length - k;
+            let matches = true;
+            let anchored = false;
+            for (let j = 0; j < k && matches; j++) {
+                matches = sameCard(previous[start + j].row, snapshot[j]);
+                if (snapshot[j].id) anchored = true;
+            }
+            if (!matches) continue;
+            if (anchored) return k;
+            shortest = k;
+        }
+        return shortest;
+    };
+    const fillMissing = (target, row) => {
+        for (const field of CARD_ROW_FIELDS) {
+            if ((target[field] == null || target[field] === '') && row[field] != null && row[field] !== '') target[field] = row[field];
+        }
+    };
+    return {
+        get size() { return rows.length; },
+        // `stationary` marks a read taken after a scroll that did not move.
+        // The list then still shows the previous snapshot, possibly followed
+        // by a delayed batch, so a snapshot that starts with the whole previous
+        // one is aligned with it directly instead of by estimate.
+        add(snapshot, { stationary = false } = {}) {
+            const unchangedPrefix = stationary && previous.length <= snapshot.length
+                && previous.every((entry, j) => sameCard(entry.row, snapshot[j]));
+            const overlap = unchangedPrefix ? previous.length : overlapLength(snapshot);
+            const next = [];
+            snapshot.forEach((row, j) => {
+                const key = row.id ? row.id.toLowerCase() : '';
+                let index;
+                if (j < overlap) index = previous[previous.length - overlap + j].index;
+                else if (key && indexById.has(key)) index = indexById.get(key);
+                else {
+                    index = rows.length;
+                    rows.push({ ...row });
+                    if (key) indexById.set(key, index);
+                }
+                if (key) fillMissing(rows[index], row);
+                next.push({ row, index });
+            });
+            previous = next;
+        },
+        values() { return rows; },
+    };
+}
 function requireNoteIds(items) {
     if (!Array.isArray(items) || items.some(item => typeof item?.id !== 'string' || !/^[a-f0-9]{24}$/i.test(item.id))) {
         throw new CommandExecutionError('Creator Center returned a note without a valid ID.');
@@ -175,42 +280,34 @@ async function pollAnalyzePages(page, read, before = 0) {
 // /new/note-manager card DOM (under its "全部笔记" tab, which surfaces every
 // state including 审核中) so the rows the API leaves empty still get the
 // derived title that the note-manager UI shows.
-async function fetchNoteManagerTitleMap(page, neededCount) {
+// Keys are lower-cased note ids; `neededIds` must be lower-cased too.
+async function fetchNoteManagerTitleMap(page, neededIds) {
     const map = new Map();
     const scrapeCards = async () => {
         const cards = unwrapEvaluateResult(await page.evaluate(EXTRACT_NOTE_MANAGER_CARDS_JS));
         for (const card of Array.isArray(cards) ? cards : []) {
-            if (card?.id && card.title && !map.has(card.id)) map.set(card.id, card.title);
+            const key = typeof card?.id === 'string' ? card.id.toLowerCase() : '';
+            if (key && card.title && !map.has(key)) map.set(key, card.title);
         }
     };
-    // Scroll the first scrollable ancestor of a note card to the bottom so
-    // the list lazy-loads the rest of its rows. Page-level scrollTo does not
-    // work because the cards live inside an inner overflow-auto container.
-    const scrollInnerListToBottom = async () => {
-        return unwrapEvaluateResult(await page.evaluate(`(() => {
-      const firstCard = document.querySelector('.note-card[data-impression], div.note[data-impression]');
-      let el = firstCard && firstCard.parentElement;
-      while (el) {
-        const s = window.getComputedStyle(el);
-        if ((s.overflowY === 'auto' || s.overflowY === 'scroll') && el.scrollHeight > el.clientHeight + 10) {
-          el.scrollTop = el.scrollHeight;
-          return true;
-        }
-        el = el.parentElement;
-      }
-      return false;
-    })()`));
-    };
+    const foundAll = () => [...neededIds].every(id => map.has(id));
     try {
         await page.goto('https://creator.xiaohongshu.com/new/note-manager');
-        // Poll for the initial hydration batch and then scroll the inner list
+        // Poll for the initial hydration batch and then step the inner list
         // container to surface the rest of the rows. The all-notes tab is the
-        // default state so no tab click is needed here.
-        for (let i = 0; i < 12; i++) {
+        // default state so no tab click is needed here. A scroll that does not
+        // move is expected before the first batch hydrates, so keep polling;
+        // after that, stop at the bottom once a settle tick adds nothing.
+        let settling = false;
+        for (let i = 0; i < TITLE_MAX_POLLS; i++) {
             await page.wait(1);
             await scrapeCards();
-            if (map.size >= neededCount) return map;
-            await scrollInnerListToBottom();
+            if (foundAll()) return map;
+            if (!map.size && i >= TITLE_HYDRATION_POLLS - 1) break;
+            const moved = unwrapEvaluateResult(await page.evaluate(SCROLL_NOTE_MANAGER_LIST_JS)) === true;
+            if (moved || !map.size) settling = false;
+            else if (settling) break;
+            else settling = true;
         }
         return map;
     }
@@ -247,10 +344,12 @@ async function fetchCreatorNotesByCapture(page, limit) {
     const notes = await withCreatorCapture(page, [NOTE_ANALYZE_API_PATH], null,
         read => collectCreatorNotes(page, limit, read));
     if (notes.some(note => !note.title)) {
-        const titleMap = await fetchNoteManagerTitleMap(page, notes.length);
+        const neededIds = new Set(notes.filter(note => !note.title && note.id).map(note => note.id.toLowerCase()));
+        const titleMap = await fetchNoteManagerTitleMap(page, neededIds);
         for (const note of notes) {
-            if (!note.title && note.id && titleMap.has(note.id)) {
-                note.title = titleMap.get(note.id);
+            const key = note.id ? note.id.toLowerCase() : '';
+            if (!note.title && key && titleMap.has(key)) {
+                note.title = titleMap.get(key);
             }
         }
     }
@@ -305,21 +404,46 @@ export async function fetchCreatorNotes(page, limit) {
         return (${parseCreatorNotesText})(document.body.innerText, ${noteMetrics}).slice(0, ${limit});
     })()`;
     const maxPageDowns = Math.ceil(limit / NOTE_ANALYZE_PAGE_SIZE) + 1;
+    // Each card step moves less than one viewport, so the card walk gets its
+    // own budget instead of the analyze API's ten-row page count.
+    const maxCardScrolls = limit * 2 + 10;
+    // The list lazy-loads in batches and may unmount cards that scrolled out
+    // of view, so collect unique cards across overlapping scroll steps
+    // instead of trusting a single snapshot. At the bottom, one settle tick
+    // lets a delayed batch arrive before the walk ends.
+    const cardRows = createCardCollector();
+    let settling = false;
+    let stationary = false;
     let notes = [];
-    for (let i = 0; i <= maxPageDowns; i++) {
+    for (let i = 0; ; i++) {
         const cards = unwrapEvaluateResult(await page.evaluate(EXTRACT_NOTE_MANAGER_CARDS_JS));
         if (cards === null) throw new AuthRequiredError('creator.xiaohongshu.com');
         if (!Array.isArray(cards)) throw new CommandExecutionError('Creator Center returned unreadable note cards.');
         const rows = cards.filter(card => card.title && card.date);
-        if (rows.length) return rows.slice(0, limit).map(row => ({ ...row, url: buildNoteDetailUrl(row.id) }));
+        if (rows.length || cardRows.size) {
+            cardRows.add(rows, { stationary });
+            if (cardRows.size >= limit || i >= maxCardScrolls) break;
+            const moved = unwrapEvaluateResult(await page.evaluate(SCROLL_NOTE_MANAGER_LIST_JS)) === true;
+            stationary = !moved;
+            if (moved) settling = false;
+            else if (settling) break;
+            else settling = true;
+            await page.wait(1);
+            continue;
+        }
+        // No card with a title and date rendered yet (none at all, or only
+        // incomplete ones): fall back to parsing the page text.
         const text = unwrapEvaluateResult(await page.evaluate(readText));
         if (text === null) throw new AuthRequiredError('creator.xiaohongshu.com');
         if (!Array.isArray(text)) throw new CommandExecutionError('Creator Center returned unreadable note text.');
         if (i > 0 && text.length <= notes.length) break;
         notes = text;
-        if (notes.length >= limit || i === maxPageDowns) break;
+        if (notes.length >= limit || i >= maxPageDowns) break;
         await page.pressKey('PageDown');
         await page.wait(1);
+    }
+    if (cardRows.size) {
+        return cardRows.values().slice(0, limit).map(row => ({ ...row, url: buildNoteDetailUrl(row.id) }));
     }
     return notes;
 }
@@ -363,6 +487,8 @@ export const creatorNotesCommand = cli({
 });
 export const __test__ = {
     EXTRACT_NOTE_MANAGER_CARDS_JS,
+    SCROLL_NOTE_MANAGER_LIST_JS,
+    createCardCollector,
     harvestAnalyzeListCaptures,
     isAnalyzeCaptureComplete,
     parseCaptureMapPayload,
