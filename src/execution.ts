@@ -23,7 +23,8 @@ import * as crypto from 'node:crypto';
 import { executePipeline } from './pipeline/index.js';
 import { ArgumentError, CommandExecutionError, SessionBusyError, TimeoutError, attachTraceReceipt, getErrorMessage } from './errors.js';
 import { shouldUseBrowserSession } from './capabilityRouting.js';
-import { getBrowserFactory, browserSession, runWithTimeout, DEFAULT_BROWSER_COMMAND_TIMEOUT, type BrowserWindowMode } from './runtime.js';
+import { backendModule, checkBackendConflict, requireBrowserBridge } from './browser/backend.js';
+import { resolveBrowserFactory, browserSession, runWithTimeout, DEFAULT_BROWSER_COMMAND_TIMEOUT, type BrowserWindowMode } from './runtime.js';
 import { profileRouteParams, resolveProfileSelection } from './browser/profile.js';
 import { SLOT_WAIT_DEFAULT_MS, MAX_SLOT_DELAY_MS, parseSlotPolicy, type SlotPolicy } from './site-slots.js';
 import { browserCommandScope, withBrowserCommand } from './browser/command-scope.js';
@@ -197,10 +198,12 @@ async function executeInScope(cmd: CliCommand, rawKwargs: CommandArgs, debug: bo
   const slotPolicy = resolvedSiteSession !== null && opts.siteSession !== 'ephemeral'
     ? resolveSiteSlotPolicy(cmd.site)
     : null;
-  if (slotPolicy && process.env.OPENCLI_CDP_ENDPOINT) {
-    throw new ArgumentError('OPENCLI_SITE_SLOTS requires Browser Bridge; use --site-session ephemeral with a direct CDP endpoint.');
+  if (resolvedSiteSession !== null) checkBackendConflict();
+  if (slotPolicy && (backendModule() || process.env.OPENCLI_CDP_ENDPOINT)) {
+    throw new ArgumentError('OPENCLI_SITE_SLOTS requires Browser Bridge. Use --site-session ephemeral with external backends or direct CDP.');
   }
   const siteSession = slotPolicy ? 'persistent' : resolvedSiteSession;
+  if (siteSession === 'persistent') requireBrowserBridge('Persistent adapter sessions');
 
   let kwargs: CommandArgs;
   try {
@@ -218,7 +221,7 @@ async function executeInScope(cmd: CliCommand, rawKwargs: CommandArgs, debug: bo
   const traceMode = normalizeTraceMode(opts.trace);
 
   if (siteSession !== null) {
-    const BrowserFactory = getBrowserFactory();
+    const BrowserFactory = await resolveBrowserFactory();
     // Requirement vs preference: --profile / OPENCLI_PROFILE route strictly;
     // the config default is a soft preference the daemon arbitrates.
     const profileSelection = resolveProfileSelection(opts.profile);

@@ -129,6 +129,32 @@ opencli daemon stop      # 优雅关停
 
 Daemon 为常驻模式，会一直运行直到你显式停止（`opencli daemon stop`）或卸载包。
 
+## 外部浏览器后端（实验性）
+
+可显式指定一个可信的本地模块来接入其他浏览器 SDK。命令加载模块时会以当前用户的权限执行。
+只使用自己控制的绝对路径。取消设置
+`OPENCLI_BACKEND_MODULE` 即可恢复默认行为。此选项与 `OPENCLI_CDP_ENDPOINT` 互斥。
+
+```sh
+export OPENCLI_BACKEND_MODULE=/absolute/path/to/provider.mjs
+opencli doctor
+opencli browser --session demo open https://example.org/
+opencli browser --session demo close
+```
+
+模块默认导出一个类，在原型上实现异步方法 `connect(options)` 和 `close()`。
+在类中声明 `static apiVersion = 1`，导入后校验版本。页面和工厂类型为内部实现，
+实验期间建议固定 OpenCLI 版本。OpenCLI 不自动发现或安装模块。
+`doctor` 只检查配置及常规文件元数据，不导入模块，也不连接浏览器。
+
+- 每条命令创建一个工厂实例。`connect` 按 `surface` 和 `session` 返回页面。
+  遇到不支持的选项（如显式指定 Profile）时，应在打开页面前拒绝。
+- 即使连接失败也会调用 `close()` 断开客户端。保留跨进程命名会话，在页面上提供
+  `session` 名称，实现 `page.closeWindow()` 供显式关闭和临时 Adapter 清理使用。
+  不要关闭无关的用户标签页。
+- Adapter 仅支持临时会话，适用时可指定 `--site-session ephemeral`。
+  标签页绑定、守护进程会话列表和 Chrome 原生命令依赖扩展，不支持时直接报错。
+
 ## 扩展 ID 白名单（可选）
 
 默认情况下，本地 daemon 要求 `/ext` WebSocket 连接携带合法的 Chromium 扩展 `Origin`（`chrome-extension://<32位ID>`），拒绝缺失或畸形 `Origin`，并按 `(origin, contextId)` 隔离绑定，避免其他扩展顶替已有连接。
