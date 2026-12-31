@@ -172,6 +172,21 @@ describe('output TTY detection', () => {
     ]);
   });
 
+  it('neutralizes spreadsheet formulas in CSV cells without touching plain data', () => {
+    render([
+      { title: '=HYPERLINK("https://evil.example","click")', score: -5, author: '@someone' },
+      { title: '+2+2', score: '+3.14', author: '@SUM(A1:A2)' },
+      { title: ' =cmd', score: '-2+2', author: 'plain' },
+    ], { fmt: 'csv' });
+
+    expect(logSpy.mock.calls.map((call: unknown[]) => call[0])).toEqual([
+      'title,score,author',
+      `"'=HYPERLINK(""https://evil.example"",""click"")",-5,@someone`,
+      `'+2+2,+3.14,'@SUM(A1:A2)`,
+      `' =cmd,'-2+2,plain`,
+    ]);
+  });
+
   it('keeps Markdown headers on one physical row and escapes their pipe separators', () => {
     const columns = ['name|alias', 'line\r\nbreak\n\nlast\rtail', 'plain'];
     render([Object.fromEntries(columns.map((key) => [key, 'value']))], { fmt: 'md', columns });
