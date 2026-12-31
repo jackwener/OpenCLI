@@ -21,6 +21,7 @@ export function timelineEntries(instructions, seen, extract, { skipPinned = fals
     let nextCursor = null;
     let nextCursorKind = null;
     let partial = false;
+    let locked = 0;
     let otherCursors = false;
     let bottomTerminated = false;
     if (!Array.isArray(instructions)) return { tweets, nextCursor, malformed: true };
@@ -73,6 +74,14 @@ export function timelineEntries(instructions, seen, extract, { skipPinned = fals
             return;
         }
         const post = result.tweet ?? result;
+        // Known preview shape for a subscriber-only post this account cannot
+        // open: keep paging and count it once, apart from readable post ids.
+        if (result.__typename === 'TweetPreviewDisplay' && typeof post.rest_id === 'string' && /^\d+$/.test(post.rest_id)) {
+            const key = `locked:${post.rest_id}`;
+            if (!seen.has(key)) locked++;
+            seen.add(key);
+            return;
+        }
         if (typeof post.rest_id !== 'string' || !/^\d+$/.test(post.rest_id) ||
             (post.__typename && post.__typename !== 'Tweet') || !post.legacy) {
             partial = true;
@@ -93,7 +102,7 @@ export function timelineEntries(instructions, seen, extract, { skipPinned = fals
         else if (instruction?.type !== 'TimelineClearCache') partial = true;
     }
     if (bottomTerminated && /^bottom$/i.test(nextCursorKind ?? '')) nextCursor = null;
-    return { tweets, nextCursor, partial, otherCursors };
+    return { tweets, nextCursor, partial, locked, otherCursors };
 }
 
 export async function paginateTimeline(args, {
@@ -107,6 +116,7 @@ export async function paginateTimeline(args, {
     let pages = 0;
     let reason = 'page_cap';
     let remaining = null;
+    let locked = 0;
     let otherCursors = false;
     while (pages < maxPages) {
         const payload = normalizeTwitterGraphqlPayload(await fetchPage(cursor, limit - rows.length));
@@ -116,6 +126,7 @@ export async function paginateTimeline(args, {
         const failed = data?.error || page.malformed;
         const partial = page.partial || (data?.errors != null && (!Array.isArray(data.errors) || data.errors.length > 0));
         if (!failed) rows.push(...page.tweets);
+        locked += page.locked ?? 0;
         otherCursors ||= page.otherCursors;
         remaining = failed ? null : Boolean(page.nextCursor || otherCursors);
         if (partial && !remaining) remaining = null;
@@ -129,13 +140,17 @@ export async function paginateTimeline(args, {
             reason = failed ? 'upstream_error' : 'upstream_partial';
             break;
         }
-        empty = page.tweets.length ? 0 : empty + 1;
+        empty = page.tweets.length || page.locked ? 0 : empty + 1;
         if (rows.length > limit || (rows.length === limit && remaining)) { reason = 'limit_reached'; break; }
         if (!page.nextCursor) { reason = otherCursors ? 'other_cursors' : 'cursor_exhausted'; break; }
         if (cursors.has(page.nextCursor)) { reason = 'repeated_cursor'; break; }
         if (empty >= emptyPages) { reason = 'empty_page'; break; }
         cursor = page.nextCursor;
         cursors.add(cursor);
+    }
+    if (!args.coverage && !rows.length && locked) {
+        throw new CommandExecutionError(`${operation} returned only subscriber-only posts (${locked}) that this account cannot open.`,
+            'Subscribe to the author on X to read them. Use --coverage to inspect the receipt.');
     }
     const sliced = rows.slice(0, limit);
     const posts = rank ? applyTopByEngagement(sliced, args['top-by-engagement']) : sliced;
@@ -148,6 +163,7 @@ export async function paginateTimeline(args, {
         has_remaining_cursor: remaining,
         rows_seen: rows.length,
         rows_returned: posts.length,
-        completed: reason === 'cursor_exhausted' && posts.length === rows.length,
+        ...(locked && { locked_posts: locked }),
+        completed: reason === 'cursor_exhausted' && posts.length === rows.length && !locked,
     } };
 }

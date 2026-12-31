@@ -234,6 +234,26 @@ describe('timeline shape boundaries', () => {
         await expect(runThread(fakePage([p]))).rejects.toMatchObject({ code: 'COMMAND_EXEC' });
     });
 
+    const locked = (id) => ({ entryId: `tweet-${id}`, content: { itemContent: { itemType: 'TimelineTweet', tweet_results: { result: {
+        __typename: 'TweetPreviewDisplay', cta: { title: 'Subscribe to unlock' }, tweet: { rest_id: id, text: 'preview' },
+    } } } } });
+
+    it('pages past subscriber-only previews and reports them as withheld', async () => {
+        const pages = [pageOf(tweetEntry('1'), locked('2'), cursorEntry('bottom', 'a')), pageOf(locked('2'), tweetEntry('3'))];
+        expect((await runThread(fakePage(pages))).map(row => row.id)).toEqual(['1', '3']);
+        const { receipt } = await runThread(fakePage(pages), { coverage: true });
+        expect(receipt).toMatchObject({ stop_reason: 'cursor_exhausted', rows_seen: 2, locked_posts: 1, completed: false });
+    });
+
+    it('does not report a fully locked feed as empty, and bounds repeated previews', async () => {
+        await expect(runThread(fakePage([pageOf(locked('2'))]))).rejects.toMatchObject({ code: 'COMMAND_EXEC' });
+        await expect(runThread(fakePage([pageOf(locked(undefined))]), { coverage: true })).rejects.toThrow('unrecognized');
+        const repeated = Array.from({ length: 9 }, (_, i) => pageOf(locked('2'), cursorEntry('bottom', `c${i}`)));
+        const { posts, receipt } = await runThread(fakePage(repeated), { coverage: true });
+        expect(posts).toEqual([]);
+        expect(receipt).toMatchObject({ stop_reason: 'empty_page', pages_fetched: 3, locked_posts: 1 });
+    });
+
     it('distinguishes a valid empty response and non-post items from missing data', async () => {
         const suggestions = { content: { itemContent: { itemType: 'TimelineUser' } } };
         for (const page of [pageOf(), pageOf(suggestions)]) {
