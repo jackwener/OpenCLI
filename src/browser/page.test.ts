@@ -1036,4 +1036,23 @@ describe('Page Wave 2 parity methods & pipeline target normalization', () => {
     expect(normalizePipelineTarget('css=#submit')).toBe('css=#submit');
     expect(normalizePipelineTarget('@more')).toBe('more');
   });
+
+  it('forwards expectedDomain on adapter page commands without colliding with cookies (#3137)', async () => {
+    sendCommandMock.mockResolvedValueOnce('ok').mockResolvedValueOnce([]);
+    const page = new Page('site:bilibili:1', undefined, undefined, 'background', 'adapter', 'ephemeral', undefined, 'www.bilibili.com');
+
+    await page.evaluate('1 + 1');
+    expect(sendCommandMock).toHaveBeenNthCalledWith(1, 'exec', expect.objectContaining({
+      session: 'site:bilibili:1',
+      surface: 'adapter',
+      expectedDomain: 'www.bilibili.com',
+    }));
+
+    await page.getCookies({ domain: 'bilibili.com' });
+    expect(sendCommandMock).toHaveBeenNthCalledWith(2, 'cookies', expect.objectContaining({
+      session: 'site:bilibili:1',
+      domain: 'bilibili.com',
+    }));
+    expect(sendCommandMock.mock.calls[1]?.[1]).not.toHaveProperty('expectedDomain');
+  });
 });

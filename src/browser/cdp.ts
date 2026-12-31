@@ -145,6 +145,7 @@ export class CDPBridge implements IBrowserFactory {
     windowMode?: 'foreground' | 'background';
     surface?: 'browser' | 'adapter';
     siteSession?: 'ephemeral' | 'persistent';
+    expectedDomain?: string;
   }): Promise<IPage> {
     if (this._ws) throw new Error('CDPBridge is already connected. Call close() before reconnecting.');
 

@@ -3092,6 +3092,7 @@ async function persistRuntimeState() {
       owned: session.owned,
       preferredTabId: session.preferredTabId,
       ...ownedTabIds && ownedTabIds.length > 0 ? { ownedTabIds } : {},
+      ...session.tabNavigatedHosts && Object.keys(session.tabNavigatedHosts).length > 0 ? { tabNavigatedHosts: session.tabNavigatedHosts } : {},
       ...session.bindIdentity ? { bindIdentity: session.bindIdentity } : {},
       contextId: session.contextId,
       ownership: session.ownership,
@@ -3420,6 +3421,16 @@ function initialTabIsAvailable(tabId) {
   }
   return true;
 }
+async function shouldActivateOwnedTab(windowId, mode) {
+  if (mode !== "background") return true;
+  try {
+    const win = await chrome.windows.get(windowId);
+    if (win.focused) return false;
+    if (win.state !== void 0 && win.state !== "minimized") return false;
+  } catch {
+  }
+  return true;
+}
 async function createOwnedTabLease(leaseKey, initialUrl, placement, cmd) {
   return withLeaseMutation(() => createOwnedTabLeaseUnlocked(leaseKey, initialUrl, placement, cmd));
 }
@@ -3431,8 +3442,9 @@ async function createOwnedTabLeaseUnlocked(leaseKey, initialUrl, placement, cmd)
   }
   const targetUrl = initialUrl && isSafeNavigationUrl(initialUrl) ? initialUrl : BLANK_PAGE;
   const role = getOwnedWindowRole(leaseKey);
+  const mode = getWindowMode(leaseKey);
   if (placement && current === placement) ownedContainers[role].windowId ??= placement.windowId;
-  const { windowId, initialTabId, idle } = await ensureOwnedContainerWindow(role, getWindowMode(leaseKey), cmd);
+  const { windowId, initialTabId, idle } = await ensureOwnedContainerWindow(role, mode, cmd);
   let tab;
   const fresh = cmd?.op === "new-fresh";
   const initial = initialTabIsAvailable(initialTabId) ? await chrome.tabs.get(initialTabId) : void 0;
@@ -3452,7 +3464,8 @@ async function createOwnedTabLeaseUnlocked(leaseKey, initialUrl, placement, cmd)
       tab = await chrome.tabs.get(initialTabId);
     }
   } else {
-    tab = await chromeMutation("tabs.create", () => chrome.tabs.create({ windowId, url: targetUrl, active: true }), cmd);
+    const active = await shouldActivateOwnedTab(windowId, mode);
+    tab = await chromeMutation("tabs.create", () => chrome.tabs.create({ windowId, url: targetUrl, active }), cmd);
   }
   const tabId = tab.id;
   if (!tabId) throw new Error("Failed to create tab lease in automation container");
@@ -3475,7 +3488,8 @@ async function createOwnedTabLeaseUnlocked(leaseKey, initialUrl, placement, cmd)
     windowId: sessionWindowId,
     owned: true,
     preferredTabId: tabId,
-    ownedTabIds: mergedOwnedTabIds
+    ownedTabIds: mergedOwnedTabIds,
+    ...current?.owned && current.tabNavigatedHosts ? { tabNavigatedHosts: { ...current.tabNavigatedHosts } } : {}
   });
   resetWindowIdleTimer(leaseKey);
   return { tabId, tab };
@@ -3529,6 +3543,9 @@ chrome.tabs.onRemoved.addListener(async (tabId) => {
     if (session.owned) {
       const hadOwned = session.ownedTabIds.delete(tabId);
       const wasPreferred = session.preferredTabId === tabId;
+      if (session.tabNavigatedHosts && tabId in session.tabNavigatedHosts) {
+        delete session.tabNavigatedHosts[tabId];
+      }
       if (!hadOwned && !wasPreferred) continue;
       mutated = true;
       if (session.ownedTabIds.size > 0) {
@@ -3776,6 +3793,74 @@ function assertBoundTabIdentity(leaseKey, session, tab) {
     );
   }
 }
+function normalizeHostname(host) {
+  return host.trim().toLowerCase().replace(/\.$/, "");
+}
+function getUrlHostname(url) {
+  if (!url) return null;
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    const normalized = normalizeHostname(parsed.hostname);
+    return normalized || null;
+  } catch {
+    return null;
+  }
+}
+function hostMatchesExpected(actualHost, expectedHost) {
+  const actual = normalizeHostname(actualHost);
+  const expected = normalizeHostname(expectedHost);
+  if (!actual || !expected) return false;
+  if (actual === expected || actual.endsWith(`.${expected}`)) return true;
+  if (expected.startsWith("www.")) {
+    const apex = expected.slice(4);
+    if (apex.includes(".") && (actual === apex || actual.endsWith(`.${apex}`))) return true;
+  }
+  return false;
+}
+function recordAdapterNavigatedHost(leaseKey, tabId, host) {
+  const session = automationSessions.get(leaseKey);
+  if (!session?.owned || session.surface !== "adapter") return;
+  const normalized = normalizeHostname(host);
+  if (!normalized) return;
+  session.tabNavigatedHosts = { ...session.tabNavigatedHosts ?? {}, [tabId]: normalized };
+  void persistRuntimeState();
+}
+function assertAdapterTabHost(cmd, leaseKey, tab) {
+  if (getSurfaceFromKey(leaseKey) !== "adapter") return;
+  const session = automationSessions.get(leaseKey);
+  const expectedDomain = typeof cmd.expectedDomain === "string" && cmd.expectedDomain.trim() ? normalizeHostname(cmd.expectedDomain) : null;
+  const navigatedHost = tab.id !== void 0 ? session?.tabNavigatedHosts?.[tab.id] ?? null : null;
+  if (!expectedDomain && !navigatedHost) return;
+  const allowedHosts = [expectedDomain, navigatedHost].filter((host) => Boolean(host));
+  const expectedLabel = navigatedHost ?? expectedDomain ?? "expected site";
+  const pendingHost = getUrlHostname(tab.pendingUrl);
+  if (pendingHost && !allowedHosts.some((expected) => hostMatchesExpected(pendingHost, expected))) {
+    throw new CommandFailure(
+      "target_navigated",
+      `Adapter tab is navigating away to "${pendingHost}" (expected "${expectedLabel}").`,
+      "Re-run the adapter command without navigating its tab away."
+    );
+  }
+  const actualHost = getUrlHostname(tab.url);
+  if (actualHost) {
+    if (!allowedHosts.some((expected) => hostMatchesExpected(actualHost, expected))) {
+      throw new CommandFailure(
+        "target_navigated",
+        `Adapter tab navigated away to "${actualHost}" (expected "${expectedLabel}").`,
+        "Re-run the adapter command without navigating its tab away."
+      );
+    }
+    return;
+  }
+  if (navigatedHost || tab.url && !isDebuggableUrl(tab.url)) {
+    throw new CommandFailure(
+      "target_navigated",
+      `Adapter tab navigated away to "${tab.url || "unknown page"}" (expected "${expectedLabel}").`,
+      "Re-run the adapter command without navigating its tab away."
+    );
+  }
+}
 function enumerateCrossOriginFrames(tree) {
   const frames = [];
   function collect(node, accessibleOrigin) {
@@ -3850,6 +3935,9 @@ async function resolveTab(tabId, leaseKey, initialUrl, cmd) {
           console.warn(`[opencli] Failed to move tab back: ${moveErr}`);
         }
       } else if (!isDebuggableUrl(tab.url)) {
+        if (cmd && cmd.action !== "navigate" && session?.owned && session.surface === "adapter" && matchesSession) {
+          assertAdapterTabHost(cmd, leaseKey, tab);
+        }
         console.warn(`[opencli] Tab ${tabId} URL is not debuggable (${tab.url}), re-resolving`);
       }
     } catch (err) {
@@ -3929,6 +4017,9 @@ async function pageScopedResult(id, tabId, data) {
 async function resolveTabId(tabId, leaseKey, initialUrl, cmd) {
   const resolved = await resolveTab(tabId, leaseKey, initialUrl, cmd);
   return resolved.tabId;
+}
+async function resolvePageTab(cmd, leaseKey) {
+  return resolveTab(await resolveCommandTabId(cmd), leaseKey, void 0, cmd);
 }
 async function resolvePageTabId(cmd, leaseKey) {
   return resolveTabId(await resolveCommandTabId(cmd), leaseKey, void 0, cmd);
@@ -4022,6 +4113,7 @@ async function settleAfterNavigation(cmd, leaseKey, tabId, code) {
   };
   const initial = await chrome.tabs.get(tabId);
   if (!matchesLease(initial) || initial.pendingUrl) throw new CommandFailure("stale_page", "Navigation target is no longer available.");
+  assertAdapterTabHost(cmd, leaseKey, initial);
   const url = initial.url;
   const run = () => evaluateAsync(tabId, code, getSurfaceFromKey(leaseKey) === "browser", commandBudgetMs(cmd));
   let cancellation;
@@ -4062,7 +4154,10 @@ async function handleExec(cmd, leaseKey) {
       if (cmdTabId === void 0 || cmd.frameIndex != null) throw new CommandFailure("stale_page", "Expected the navigation target.");
       return await settleAfterNavigation(cmd, leaseKey, cmdTabId, cmd.code);
     }
-    const tabId = await resolveTabId(cmdTabId, leaseKey, void 0, cmd);
+    const resolved = await resolveTab(cmdTabId, leaseKey, void 0, cmd);
+    const tabId = resolved.tabId;
+    const liveTab = resolved.tab ?? await chrome.tabs.get(tabId);
+    assertAdapterTabHost(cmd, leaseKey, liveTab);
     const aggressive = getSurfaceFromKey(leaseKey) === "browser";
     if (cmd.frameIndex != null) {
       const tree = await getFrameTree(tabId);
@@ -4126,7 +4221,8 @@ function preferOwnedTab(leaseKey, tabId) {
     windowId: session.windowId,
     owned: true,
     preferredTabId: tabId,
-    ownedTabIds: merged
+    ownedTabIds: merged,
+    ...session.tabNavigatedHosts ? { tabNavigatedHosts: { ...session.tabNavigatedHosts } } : {}
   });
 }
 async function handleNavigate(cmd, leaseKey) {
@@ -4141,6 +4237,8 @@ async function handleNavigate(cmd, leaseKey) {
   const beforeNormalized = normalizeUrlForComparison(beforeTab.url);
   const targetUrl = cmd.url;
   if (beforeTab.status === "complete" && isTargetUrl(beforeTab.url, targetUrl)) {
+    const landedHost2 = getUrlHostname(beforeTab.url) ?? getUrlHostname(targetUrl);
+    if (landedHost2) recordAdapterNavigatedHost(leaseKey, tabId, landedHost2);
     return pageScopedResult(cmd.id, tabId, { title: beforeTab.title, url: beforeTab.url, timedOut: false });
   }
   if (!hasActiveNetworkCapture(tabId)) {
@@ -4205,6 +4303,8 @@ async function handleNavigate(cmd, leaseKey) {
     };
     void persistRuntimeState();
   }
+  const landedHost = getUrlHostname(tab.url) ?? getUrlHostname(targetUrl);
+  if (landedHost) recordAdapterNavigatedHost(leaseKey, tabId, landedHost);
   return pageScopedResult(cmd.id, tabId, { title: tab.title, url: tab.url, timedOut });
 }
 async function handleTabs(cmd, leaseKey) {
@@ -4540,7 +4640,10 @@ async function handleSetFileInput(cmd, leaseKey) {
   if (!cmd.files || !Array.isArray(cmd.files) || cmd.files.length === 0) {
     return { id: cmd.id, ok: false, error: "Missing or empty files array" };
   }
-  const tabId = await resolvePageTabId(cmd, leaseKey);
+  const resolved = await resolvePageTab(cmd, leaseKey);
+  const tabId = resolved.tabId;
+  const liveTab = resolved.tab ?? await chrome.tabs.get(tabId);
+  assertAdapterTabHost(cmd, leaseKey, liveTab);
   try {
     await setFileInputFiles(tabId, cmd.files, cmd.selector, commandBudgetMs(cmd));
     return pageScopedResult(cmd.id, tabId, { count: cmd.files.length });
@@ -4563,7 +4666,10 @@ async function handleInsertText(cmd, leaseKey) {
   if (typeof cmd.text !== "string") {
     return { id: cmd.id, ok: false, error: "Missing text payload" };
   }
-  const tabId = await resolvePageTabId(cmd, leaseKey);
+  const resolved = await resolvePageTab(cmd, leaseKey);
+  const tabId = resolved.tabId;
+  const liveTab = resolved.tab ?? await chrome.tabs.get(tabId);
+  assertAdapterTabHost(cmd, leaseKey, liveTab);
   try {
     await insertText(tabId, cmd.text, commandBudgetMs(cmd));
     return pageScopedResult(cmd.id, tabId, { inserted: true });
@@ -4730,6 +4836,14 @@ async function reconcileTargetLeaseRegistry() {
       }
       const preferredTab = validTabs.find((t) => t.id === stored.preferredTabId) ?? validTabs[validTabs.length - 1];
       const preferredTabId = preferredTab.id;
+      const validTabIds = validTabs.map((t) => t.id).filter((id) => typeof id === "number");
+      const restoredHosts = {};
+      if (!isBound && stored.tabNavigatedHosts && typeof stored.tabNavigatedHosts === "object") {
+        for (const id of validTabIds) {
+          const host = stored.tabNavigatedHosts[id];
+          if (typeof host === "string" && host.trim()) restoredHosts[id] = normalizeHostname(host);
+        }
+      }
       const session = makeSession(leaseKey, {
         session: typeof stored.session === "string" ? stored.session : getSessionFromKey(leaseKey),
         surface: stored.surface === "adapter" ? "adapter" : getSurfaceFromKey(leaseKey),
@@ -4737,7 +4851,8 @@ async function reconcileTargetLeaseRegistry() {
         windowId: preferredTab.windowId,
         owned: !isBound,
         preferredTabId,
-        ownedTabIds: isBound ? [] : validTabs.map((t) => t.id).filter((id) => typeof id === "number"),
+        ownedTabIds: isBound ? [] : validTabIds,
+        ...Object.keys(restoredHosts).length > 0 ? { tabNavigatedHosts: restoredHosts } : {},
         ...stored.bindIdentity ? { bindIdentity: stored.bindIdentity } : {}
       });
       automationSessions.set(leaseKey, {
@@ -5089,7 +5204,10 @@ async function handleInteract(cmd, leaseKey) {
   if (op === "wait" && waitState !== "visible" && waitState !== "hidden" && waitState !== "attached" && waitState !== "detached") {
     throw new CommandFailure("invalid_interaction", `Unsupported wait state: ${String(waitState)}`);
   }
-  const tabId = await resolvePageTabId(cmd, leaseKey);
+  const resolved = await resolvePageTab(cmd, leaseKey);
+  const tabId = resolved.tabId;
+  const liveTab = resolved.tab ?? await chrome.tabs.get(tabId);
+  assertAdapterTabHost(cmd, leaseKey, liveTab);
   const lease = automationSessions.get(leaseKey);
   const aggressive = getSurfaceFromKey(leaseKey) === "browser";
   let targetFrame;

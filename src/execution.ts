@@ -350,7 +350,7 @@ async function executeInScope(cmd: CliCommand, rawKwargs: CommandArgs, debug: bo
         } finally {
           if (!keepTab && !preservePage) await page.closeWindow?.().catch(() => {});
         }
-      }, { session, ...profileRouting, windowMode, surface: 'adapter', siteSession });
+      }, { session, ...profileRouting, windowMode, surface: 'adapter', siteSession, ...(cmd.domain && { expectedDomain: cmd.domain }) });
     } catch (err) {
       browserRunError = err;
       throw err;

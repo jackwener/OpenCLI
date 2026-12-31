@@ -1321,3 +1321,43 @@ describe('executeCommand — site slot pool (OPENCLI_SITE_SLOTS)', () => {
     expect(acquireSpy).toHaveBeenCalledWith(expect.objectContaining({ poolSize: 1, minIntervalMs: 2000, maxIntervalMs: 2000 }));
   });
 });
+
+describe('executeCommand — adapter host guard (#3137)', () => {
+  it('passes cmd.domain as expectedDomain to browserSession and preserves the tab on target_navigated', async () => {
+    const closeWindow = vi.fn(async () => {});
+    const connectOpts: Array<Record<string, unknown>> = [];
+    const page = {
+      goto: vi.fn(async () => {}),
+      evaluate: vi.fn(async () => {
+        throw new BrowserCommandError('Adapter tab navigated away', 'target_navigated');
+      }),
+      closeWindow,
+    };
+    class FakeBrowser {
+      async connect(opts: Record<string, unknown> = {}) {
+        connectOpts.push(opts);
+        return page as unknown as import('./types.js').IPage;
+      }
+      async close() {}
+    }
+    vi.spyOn(runtime, 'getBrowserFactory').mockReturnValue(FakeBrowser as unknown as new () => runtime.IBrowserFactory);
+
+    const cmd = cli({
+      site: 'test-host-guard',
+      name: 'follow',
+      access: 'write',
+      description: 'test expectedDomain forwarding',
+      domain: 'www.bilibili.com',
+      strategy: Strategy.COOKIE,
+      browser: true,
+      func: async (p) => p.evaluate('1 + 1'),
+    });
+
+    await expect(executeCommand(cmd, {})).rejects.toMatchObject({ code: 'target_navigated' });
+    expect(connectOpts[0]).toMatchObject({
+      surface: 'adapter',
+      expectedDomain: 'www.bilibili.com',
+    });
+    expect(closeWindow).not.toHaveBeenCalled();
+  });
+});
