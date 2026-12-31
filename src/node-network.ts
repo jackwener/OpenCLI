@@ -1,5 +1,6 @@
 import { createRequire } from 'node:module';
 import type { Dispatcher } from 'undici';
+import { ConfigError } from './errors.js';
 
 // Keep proxy configuration live per request. Metadata-only commands and
 // direct requests need neither a separate HTTP client nor a connection pool.
@@ -47,9 +48,15 @@ function readEnv(env: NodeJS.ProcessEnv, lower: string, upper: string): string |
 function readProxyEnv(env: NodeJS.ProcessEnv, keys: ProxyEnvKey[]): string | undefined {
   for (const key of keys) {
     const value = env[key];
-    if (typeof value === 'string' && value.trim() !== '') return value;
+    if (typeof value === 'string' && value.trim() !== '') return normalizeProxyUrl(value.trim());
   }
   return undefined;
+}
+
+// curl and git read `host:port` as an HTTP proxy and accept `socks5h://`. undici rejects both,
+// although its SOCKS5 client does what the `h` asks for: it sends host names to the proxy.
+function normalizeProxyUrl(value: string): string {
+  return value.includes(':/') ? value.replace(/^socks5h:/i, 'socks5:') : `http://${value}`;
 }
 
 function normalizeHostname(hostname: string): string {
@@ -169,6 +176,20 @@ export function getNetworkDispatcher(env: NodeJS.ProcessEnv = process.env): Disp
   return createProxyDispatcher(config);
 }
 
+/** Loopback never uses a proxy, so an unusable proxy URL must not cut off the daemon. */
+function dispatcherForUrl(url: URL): Dispatcher {
+  try {
+    return getNetworkDispatcher();
+  } catch {
+    if (LOOPBACK_NO_PROXY_ENTRIES.includes(normalizeHostname(url.hostname))) return getNetworkDispatcher({});
+    // The value may contain credentials, so name the variables instead.
+    throw new ConfigError(
+      'Cannot use the proxy URL in HTTP_PROXY, HTTPS_PROXY or ALL_PROXY.',
+      'Use http://host:port, https://host:port or socks5://host:port, or unset the variable.',
+    );
+  }
+}
+
 export async function fetchWithNodeNetwork(input: RequestInfo | URL, init: RequestInit = {}): Promise<Response> {
   const url = resolveUrl(input);
   if (!url || !hasProxyEnv()) {
@@ -178,7 +199,7 @@ export async function fetchWithNodeNetwork(input: RequestInfo | URL, init: Reque
   const { fetch: undiciFetch } = undici();
   return (await undiciFetch(input as Parameters<typeof undiciFetch>[0], {
     ...init,
-    dispatcher: getNetworkDispatcher(),
+    dispatcher: dispatcherForUrl(url),
   } as Parameters<typeof undiciFetch>[1])) as unknown as Response;
 }
 
