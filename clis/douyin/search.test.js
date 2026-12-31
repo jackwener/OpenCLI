@@ -1,4 +1,6 @@
+import { JSDOM } from 'jsdom';
 import { describe, expect, it } from 'vitest';
+import { getRegistry } from '@jackwener/opencli/registry';
 
 import {
     extractDouyinVideoId,
@@ -15,6 +17,27 @@ describe('douyin search', () => {
         expect(() => parseSearchLimit(MAX_SEARCH_LIMIT + 1)).toThrow(/--limit/);
     });
 
+});
+
+describe('douyin search extraction', () => {
+    it('waits for result cards when document.body is not attached yet (#2308)', async () => {
+        const dom = new JSDOM('', { runScripts: 'outside-only' });
+        const { document } = dom.window;
+        document.body.remove();
+        const page = {
+            goto: async () => {},
+            evaluate: async (code) => {
+                const pending = dom.window.eval(code);
+                const body = document.createElement('body');
+                body.innerHTML = '<ul data-e2e="scroll-list"><li><a href="/video/123"><span>caption</span></a></li></ul>';
+                document.documentElement.append(body);
+                return pending;
+            },
+        };
+
+        await expect(getRegistry().get('douyin/search').func(page, { query: 'test', limit: 1 }))
+            .resolves.toMatchObject([{ desc: 'caption', url: 'https://www.douyin.com/video/123' }]);
+    });
 });
 
 describe('parseDouyinCount', () => {

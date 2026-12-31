@@ -234,7 +234,8 @@ const WAIT_AND_EXTRACT_JS = (timeoutMs) => `
       const s = detectState();
       if (s) { observer.disconnect(); resolve(s); }
     });
-    observer.observe(document.body, { childList: true, subtree: true });
+    // document.body can still be null here; the document node always exists.
+    observer.observe(document, { childList: true, subtree: true });
     setTimeout(() => {
       observer.disconnect();
       const fallback = detectState();
