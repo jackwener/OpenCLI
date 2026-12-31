@@ -4879,7 +4879,94 @@ describe('background tab isolation', () => {
       expectedDomain: 'www.bilibili.com',
     });
     expect(internalDrift).toMatchObject({ ok: false, errorCode: 'target_navigated' });
+    const implicitCdp = await mod.__test__.handleCommand({
+      id: 'cdp-internal', action: 'cdp', session: 'site:bilibili:run1', surface: 'adapter',
+      cdpMethod: 'Input.insertText', cdpParams: { text: 'hello' },
+    });
+    expect(implicitCdp).toMatchObject({ ok: false, errorCode: 'target_navigated' });
     expect((chrome.tabs.create as ReturnType<typeof vi.fn>).mock.calls.length).toBe(createCountBefore);
+  });
+
+  it.each([
+    ['Input.insertText', { text: 'prompt' }],
+    ['DOM.focus', { nodeId: 42 }],
+    ['Page.handleJavaScriptDialog', { accept: true, promptText: 'answer' }],
+    ['Page.getFrameTree', {}],
+  ] as const)('checks the adapter host before attaching for CDP %s (#3137)', async (cdpMethod, cdpParams) => {
+    const { chrome, tabs } = createChromeMock();
+    chrome.debugger.sendCommand.mockResolvedValue({});
+    vi.stubGlobal('chrome', chrome);
+    const { __test__: bridge } = await import('./background');
+    const adapter = { session: 'site:claude:run1', surface: 'adapter', expectedDomain: 'claude.ai' } as const;
+    const nav = await bridge.handleCommand({ ...adapter, id: 'nav', action: 'navigate', url: 'https://claude.ai/' });
+    expect(nav.ok).toBe(true);
+    const tab = tabs.find(t => `target-${t.id}` === nav.page)!;
+    const command = { ...adapter, action: 'cdp', page: nav.page, cdpMethod, cdpParams } as const;
+
+    tab.url = 'https://mail.example.com/inbox';
+    const blocked = await bridge.handleCommand({ ...command, id: 'away' });
+    expect(blocked).toMatchObject({ ok: false, errorCode: 'target_navigated' });
+    expect(chrome.debugger.attach).not.toHaveBeenCalled();
+    expect(chrome.debugger.sendCommand).not.toHaveBeenCalled();
+
+    tab.url = 'https://claude.ai/new';
+    const allowed = await bridge.handleCommand({ ...command, id: 'back' });
+    expect(allowed).toMatchObject({ ok: true, page: nav.page });
+    expect(chrome.debugger.sendCommand).toHaveBeenCalledWith({ tabId: tab.id }, cdpMethod, cdpParams);
+  });
+
+  it('allows native typing on a browser tab regardless of adapter domain (#3137)', async () => {
+    const { chrome } = createChromeMock();
+    chrome.debugger.sendCommand.mockResolvedValue({});
+    vi.stubGlobal('chrome', chrome);
+    const { __test__: bridge } = await import('./background');
+    bridge.setSession(browserKey('work'), { windowId: 1, owned: true, preferredTabId: 1 });
+    const result = await bridge.handleCommand({
+      id: 'type', action: 'cdp', session: 'work', surface: 'browser', page: 'target-1',
+      expectedDomain: 'claude.ai', cdpMethod: 'Input.insertText', cdpParams: { text: 'hello' },
+    });
+    expect(result.ok).toBe(true);
+    expect(chrome.debugger.sendCommand).toHaveBeenCalledWith({ tabId: 1 }, 'Input.insertText', { text: 'hello' });
+  });
+
+  it.each([
+    { action: 'dialog', dialogAction: 'accept', promptText: 'answer' },
+    { action: 'frames' },
+    { action: 'screenshot' },
+    { action: 'console' },
+    { action: 'network-capture-start' },
+    { action: 'network-capture-read' },
+  ] as const)('blocks adapter $action on pending navigation away from the recorded host (#3137)', async command => {
+    const { chrome, tabs } = createChromeMock();
+    chrome.debugger.sendCommand.mockResolvedValue({ frameTree: { frame: { id: 'root' } } });
+    vi.stubGlobal('chrome', chrome);
+    const { __test__: bridge } = await import('./background');
+    const adapter = { session: 'site:example', surface: 'adapter' } as const;
+    bridge.setSession(adapterKey(adapter.session), { windowId: 1, owned: true, preferredTabId: 1 });
+    const nav = await bridge.handleCommand({ ...adapter, id: 'nav', action: 'navigate', url: tabs[0].url });
+    expect(nav.ok).toBe(true);
+    tabs[0].pendingUrl = 'https://mail.example.com/';
+    const result = await bridge.handleCommand({ ...adapter, id: 'pending', ...command });
+    expect(result).toMatchObject({ ok: false, errorCode: 'target_navigated' });
+    expect(chrome.debugger.attach).not.toHaveBeenCalled();
+    expect(chrome.debugger.sendCommand).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { action: 'cdp', cdpMethod: 'Input.insertText', cdpParams: { text: 'prompt' } },
+    { action: 'interact', op: 'press', key: 'Enter' },
+  ] as const)('stops adapter $action input if the host changes during attachment (#3137)', async command => {
+    const { chrome, tabs } = createChromeMock();
+    chrome.debugger.sendCommand.mockResolvedValue({});
+    chrome.debugger.attach.mockImplementation(async () => { tabs[0].url = 'https://mail.example.com/'; });
+    vi.stubGlobal('chrome', chrome);
+    const { __test__: bridge } = await import('./background');
+    bridge.setSession(adapterKey('site:example'), { windowId: 1, owned: true, preferredTabId: 1 });
+    const result = await bridge.handleCommand({
+      ...command, id: 'input', session: 'site:example', surface: 'adapter', expectedDomain: 'automation.example',
+    });
+    expect(result).toMatchObject({ ok: false, errorCode: 'target_navigated' });
+    expect(chrome.debugger.sendCommand).not.toHaveBeenCalledWith(expect.anything(), expect.stringMatching(/^Input\./), expect.anything());
   });
 
   it('creates new background adapter tabs with active:false when the automation window is visible or focused (#3137)', async () => {
