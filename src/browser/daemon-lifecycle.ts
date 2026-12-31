@@ -4,6 +4,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { DEFAULT_DAEMON_PORT } from '../constants.js';
 import { BrowserConnectError } from '../errors.js';
+import { isVerbose } from '../logger.js';
 import { PKG_VERSION } from '../version.js';
 import { waitForBridgeReady } from './bridge-readiness.js';
 import { isDaemonStale } from './daemon-version.js';
@@ -107,7 +108,7 @@ export async function ensureBrowserBridgeReady(
     const reason = daemonVersion
       ? `v${daemonVersion} ≠ v${PKG_VERSION}`
       : `pre-version daemon, CLI is v${PKG_VERSION}`;
-    if (verbose && (process.env.OPENCLI_VERBOSE || process.stderr.isTTY)) {
+    if (verbose && (isVerbose() || process.stderr.isTTY)) {
       process.stderr.write(`⚠️  Stale daemon detected (${reason}). Restarting...\n`);
     }
     const shutdownAccepted = await daemonLifecycleHooks.requestDaemonShutdown();
@@ -145,11 +146,11 @@ export async function ensureBrowserBridgeReady(
   }
 
   if (staleDaemonReplaced || health.state === 'stopped') {
-    if (verbose && (process.env.OPENCLI_VERBOSE || process.stderr.isTTY)) {
+    if (verbose && (isVerbose() || process.stderr.isTTY)) {
       process.stderr.write('⏳ Starting daemon...\n');
     }
     daemonLifecycleHooks.spawnDaemonProcess();
-  } else if (verbose && (process.env.OPENCLI_VERBOSE || process.stderr.isTTY)) {
+  } else if (verbose && (isVerbose() || process.stderr.isTTY)) {
     process.stderr.write('⏳ Waiting for Chrome/Chromium extension to connect...\n');
     process.stderr.write('   Make sure Chrome or Chromium is open and the OpenCLI extension is enabled.\n');
   }

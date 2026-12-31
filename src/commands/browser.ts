@@ -36,7 +36,7 @@ import { parseTargetInput, type LocatorSpec } from '../browser/target-syntax.js'
 import { isUnsupportedBrowserAction } from '../browser/utils.js';
 import { CliError, EXIT_CODES, getErrorMessage, TimeoutError } from '../errors.js';
 import { installCommanderNamespaceStructuredHelp } from '../help.js';
-import { log } from '../logger.js';
+import { isVerbose, log } from '../logger.js';
 import type { BrowserWindowMode } from '../runtime.js';
 import type { BrowserDialogInfo, BrowserDownloadWaitResult, IPage, ScreenshotOptions, SnapshotOptions } from '../types.js';
 
@@ -262,7 +262,7 @@ async function captureNetworkItems(page: import('../types.js').IPage): Promise<B
       timestamp: timestampFromRaw(item.timestamp),
     }));
   } catch {
-    if (process.env.OPENCLI_VERBOSE) log.warn(`[network] Failed to parse interceptor buffer: ${typeof raw === 'string' ? raw.slice(0, 200) : String(raw)}`);
+    if (isVerbose()) log.warn(`[network] Failed to parse interceptor buffer: ${typeof raw === 'string' ? raw.slice(0, 200) : String(raw)}`);
     return [];
   }
 }

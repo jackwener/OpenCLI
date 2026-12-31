@@ -5,8 +5,10 @@
  * this module so that verbosity levels are respected consistently.
  */
 
-function isVerbose(): boolean {
-  return !!process.env.OPENCLI_VERBOSE;
+/** True when OPENCLI_VERBOSE is set to anything other than empty, 0, false, no or off. */
+export function isVerbose(): boolean {
+  const value = process.env.OPENCLI_VERBOSE?.trim().toLowerCase();
+  return !!value && value !== '0' && value !== 'false' && value !== 'no' && value !== 'off';
 }
 
 export const log = {

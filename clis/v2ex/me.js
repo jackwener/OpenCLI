@@ -3,6 +3,7 @@
  */
 import { CommandExecutionError } from '@jackwener/opencli/errors';
 import { cli, Strategy } from '@jackwener/opencli/registry';
+import { isVerbose } from '@jackwener/opencli/logger';
 cli({
     site: 'v2ex',
     name: 'me',
@@ -16,7 +17,7 @@ cli({
     func: async (page) => {
         if (!page)
             throw new CommandExecutionError('Browser page required');
-        if (process.env.OPENCLI_VERBOSE) {
+        if (isVerbose()) {
             console.error('[opencli:v2ex] Navigating to /');
         }
         await page.goto('https://www.v2ex.com/');
@@ -26,7 +27,7 @@ cli({
             const title = await page.evaluate(`() => document.title`);
             if (!title?.includes('Just a moment'))
                 break;
-            if (process.env.OPENCLI_VERBOSE)
+            if (isVerbose())
                 console.error('[opencli:v2ex] Waiting for Cloudflare...');
         }
         // Evaluate DOM to extract user profile
@@ -89,7 +90,7 @@ cli({
       }
     `);
         if (data.error) {
-            if (process.env.OPENCLI_VERBOSE) {
+            if (isVerbose()) {
                 console.error(`[opencli:v2ex:debug] Page Title: ${data.debug_title}`);
                 console.error(`[opencli:v2ex:debug] Page Body: ${data.debug_body}`);
             }

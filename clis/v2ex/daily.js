@@ -3,6 +3,7 @@
  */
 import { CommandExecutionError } from '@jackwener/opencli/errors';
 import { cli, Strategy } from '@jackwener/opencli/registry';
+import { isVerbose } from '@jackwener/opencli/logger';
 cli({
     site: 'v2ex',
     name: 'daily',
@@ -16,7 +17,7 @@ cli({
     func: async (page) => {
         if (!page)
             throw new CommandExecutionError('Browser page required');
-        if (process.env.OPENCLI_VERBOSE) {
+        if (isVerbose()) {
             console.error('[opencli:v2ex] Navigating to /mission/daily');
         }
         await page.goto('https://www.v2ex.com/mission/daily');
@@ -26,7 +27,7 @@ cli({
             const title = await page.evaluate(`() => document.title`);
             if (!title?.includes('Just a moment'))
                 break;
-            if (process.env.OPENCLI_VERBOSE)
+            if (isVerbose())
                 console.error('[opencli:v2ex] Waiting for Cloudflare...');
         }
         // Evaluate DOM to find if we need to check in
@@ -54,7 +55,7 @@ cli({
       }
     `);
         if (checkResult.error) {
-            if (process.env.OPENCLI_VERBOSE) {
+            if (isVerbose()) {
                 console.error(`[opencli:v2ex:debug] Page Title: ${checkResult.debug_title}`);
                 console.error(`[opencli:v2ex:debug] Page Body: ${checkResult.debug_body}`);
             }
@@ -64,7 +65,7 @@ cli({
             return [{ status: '✅ 已签到', message: checkResult.message }];
         }
         // Perform check in
-        if (process.env.OPENCLI_VERBOSE) {
+        if (isVerbose()) {
             console.error(`[opencli:v2ex] Found check-in token: once=${checkResult.once}. Checking in...`);
         }
         await page.goto(`https://www.v2ex.com/mission/daily/redeem?once=${checkResult.once}`);

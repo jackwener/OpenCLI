@@ -30,6 +30,7 @@ import { isRecord, saveBase64ToFile } from '../utils.js';
 import type { CookieScope } from './cookies.js';
 import { assertBrowserDispatch } from './command-scope.js';
 import { ArgumentError, CliError } from '../errors.js';
+import { isVerbose } from '../logger.js';
 import { CDPBasePage } from './base-page.js';
 import { Locator, type LocatorStep } from './locator.js';
 import type { DaemonLocatorSpec } from './daemon-client.js';
@@ -218,7 +219,7 @@ export class CDPBridge implements IBrowserFactory {
             }
           }
         } catch (err) {
-          if (process.env.OPENCLI_VERBOSE) {
+          if (isVerbose()) {
             // eslint-disable-next-line no-console
             console.error('[cdp] Failed to parse WebSocket message:', err instanceof Error ? err.message : err);
           }
@@ -653,7 +654,7 @@ export class CDPPage extends CDPBasePage {
               entry.responseBodyTruncated = truncated;
             }
           }).catch((err) => {
-            if (process.env.OPENCLI_VERBOSE) {
+            if (isVerbose()) {
               // eslint-disable-next-line no-console
               console.error(`[cdp] getResponseBody failed for ${p.requestId}:`, err instanceof Error ? err.message : err);
             }
