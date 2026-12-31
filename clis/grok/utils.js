@@ -15,15 +15,16 @@ export const IS_VISIBLE_JS = `
 `;
 
 // Grok wraps every turn in screen-reader and chrome nodes that innerText
-// picks up: `h2.sr-only` carries the speaker label ("你" / "Grok") and
-// `.thinking-container` carries the reasoning timer ("工作了 3s"). Strip them
-// from a clone so a bubble's text and HTML are just the message. The clone is
-// attached off-screen for the read because a detached node's innerText falls
-// back to textContent, which glues rendered list items and paragraphs together.
+// picks up: `h2.sr-only` / `h2[data-no-copy="true"]` carry the speaker label
+// ("你" / "Grok") and `.thinking-container` carries the reasoning timer
+// ("工作了 3s"). Strip them from a clone so a bubble's text and HTML are just
+// the message. The clone is attached off-screen for the read because a detached
+// node's innerText falls back to textContent, which glues rendered list items
+// and paragraphs together.
 export const MESSAGE_CONTENT_JS = `
   const messageContent = (node) => {
     const clone = node.cloneNode(true);
-    clone.querySelectorAll('.sr-only, .thinking-container').forEach((child) => child.remove());
+    clone.querySelectorAll('.sr-only, h2[data-no-copy="true"], .thinking-container').forEach((child) => child.remove());
     const holder = document.createElement('div');
     holder.setAttribute('aria-hidden', 'true');
     holder.style.cssText = 'position:fixed;left:-99999px;top:0;width:800px;';

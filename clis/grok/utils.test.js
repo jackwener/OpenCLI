@@ -242,6 +242,32 @@ describe('grok sendMessage with a formatted prompt', () => {
         const rendered = 'python\ndef repartir(x):\n    return x\nRevisa esta funcion.';
         await expect(submitPrompt(prompt, rendered)).resolves.toEqual({ ok: true, submittedVia: 'submit-button' });
     });
+
+    it('matches the submitted prompt when Grok renders a data-no-copy speaker label (#3097)', async () => {
+        const dom = new JSDOM(
+            '<!doctype html><body><div class="ProseMirror" contenteditable="true"></div>'
+            + '<button data-testid="chat-submit">Submit</button></body>',
+            { runScripts: 'outside-only' },
+        );
+        const { window } = dom;
+        window.setTimeout = (callback) => { callback(); return 0; };
+        Object.defineProperty(window.HTMLElement.prototype, 'getBoundingClientRect', {
+            configurable: true,
+            value: () => ({ width: 100, height: 20, top: 0, left: 0, right: 100, bottom: 20 }),
+        });
+        const noop = () => true;
+        window.document.querySelector('.ProseMirror').editor = {
+            commands: { focus: noop, clearContent: noop, insertContent: noop },
+        };
+        window.document.querySelector('button').addEventListener('click', () => {
+            const turn = window.document.createElement('div');
+            turn.setAttribute('data-testid', 'user-message');
+            turn.innerHTML = '<h2 class="_hashed" data-no-copy="true">你</h2><div>hello grok</div>';
+            window.document.body.append(turn);
+        });
+        const page = { evaluate: async (script) => window.eval(script) };
+        await expect(sendMessage(page, 'hello grok')).resolves.toEqual({ ok: true, submittedVia: 'submit-button' });
+    });
 });
 
 describe('grok waitForAnswer', () => {
@@ -308,6 +334,33 @@ describe('grok getMessageBubbles text', () => {
 
         expect(bubbles.map((bubble) => bubble.text)).toEqual(['hello there', 'hi back']);
         expect(bubbles[1].html).not.toMatch(/Grok|Worked for/);
+        expect(bubbles[1].html).toContain('hi back');
+    });
+
+    it('drops h2[data-no-copy="true"] speaker labels without sr-only (#3097)', async () => {
+        const dom = new JSDOM(
+            '<!doctype html><body>'
+            + '<div id="response-1"><div data-testid="user-message">'
+            + '<h2 class="_hashed" data-no-copy="true">你</h2><div class="relative">hello there</div>'
+            + '</div></div>'
+            + '<div id="response-1"><div data-testid="assistant-message">'
+            + '<h2 class="_hashed" data-no-copy="true">Grok</h2><div class="relative">hi back</div>'
+            + '</div></div>'
+            + '</body>',
+            { runScripts: 'outside-only' },
+        );
+        const { window } = dom;
+        Object.defineProperty(window.HTMLElement.prototype, 'getBoundingClientRect', {
+            configurable: true,
+            value: () => ({ width: 100, height: 20, top: 0, left: 0, right: 100, bottom: 20 }),
+        });
+        const page = { evaluate: async (script) => window.eval(script) };
+
+        const bubbles = await getMessageBubbles(page);
+
+        expect(bubbles.map((bubble) => bubble.text)).toEqual(['hello there', 'hi back']);
+        expect(bubbles[0].html).not.toContain('你');
+        expect(bubbles[1].html).not.toContain('Grok');
         expect(bubbles[1].html).toContain('hi back');
     });
 });
