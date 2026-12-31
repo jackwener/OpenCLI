@@ -119,6 +119,17 @@ describe('Page.goto after navigation', () => {
     expect(sendCommandMock).toHaveBeenCalledExactlyOnceWith('exec', expect.not.objectContaining({ navigationSettle: true }));
   });
 
+  it.each([
+    [undefined, true],
+    ['none', true],
+    ['load', false],
+  ] as const)('with waitUntil %s the bridge may skip the load event: %s', async (waitUntil, loadOptional) => {
+    const page = new Page('test');
+    sendCommandFullMock.mockResolvedValueOnce({ page: 'page-1', data: { timedOut: false } });
+    await page.goto('https://example.com/', { waitUntil });
+    expect(sendCommandFullMock).toHaveBeenCalledExactlyOnceWith('navigate', expect.objectContaining({ loadOptional }));
+  });
+
   it('does not replay an interrupted navigate', async () => {
     const page = new Page('test');
     sendCommandFullMock.mockRejectedValueOnce(detached);

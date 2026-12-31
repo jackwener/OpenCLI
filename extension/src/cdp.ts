@@ -788,6 +788,47 @@ export async function getFrameTree(tabId: number): Promise<any> {
   return sendDebuggerCommand({ tabId }, 'Page.getFrameTree');
 }
 
+/**
+ * Call back once the navigated document has had DOMContentLoaded and another
+ * graceMs to finish loading. On subscription Chrome replays the lifecycle
+ * events a document already had, so slow navigations can subscribe late.
+ */
+export async function watchDocumentReady(
+  tabId: number,
+  isNavigated: (url: string | undefined) => boolean,
+  graceMs: number,
+  signal: AbortSignal,
+  onReady: () => void,
+): Promise<void> {
+  // An armed capture is attached already; re-attaching would drop its requests.
+  if (!hasActiveNetworkCapture(tabId)) await ensureAttached(tabId);
+  if (signal.aborted) return;
+
+  const listener = async (source: chrome.debugger.Debuggee, method: string, params?: object) => {
+    if (source.tabId !== tabId || method !== 'Page.lifecycleEvent') return;
+    const { name, loaderId } = params as { name: string; loaderId: string };
+    if (name !== 'DOMContentLoaded') return;
+    await new Promise(resolve => setTimeout(resolve, graceMs));
+    if (signal.aborted) return;
+    try {
+      const tab = await chrome.tabs.get(tabId);
+      if (tab.pendingUrl || !isNavigated(tab.url)) return;
+      // Child frames send these events too, and another document may have
+      // committed meanwhile. Only the current main document counts.
+      const { frameTree } = await sendDebuggerCommand<{ frameTree: { frame: { loaderId: string } } }>(
+        { tabId }, 'Page.getFrameTree',
+      );
+      if (frameTree.frame.loaderId === loaderId) onReady();
+    } catch { /* tab or debugger session gone */ }
+  };
+  chrome.debugger.onEvent.addListener(listener);
+  signal.addEventListener('abort', () => {
+    chrome.debugger.onEvent.removeListener(listener);
+    void sendDebuggerCommand({ tabId }, 'Page.setLifecycleEventsEnabled', { enabled: false }).catch(() => {});
+  }, { once: true });
+  await sendDebuggerCommand({ tabId }, 'Page.setLifecycleEventsEnabled', { enabled: true });
+}
+
 export async function evaluateInFrame(
   tabId: number,
   expression: string,

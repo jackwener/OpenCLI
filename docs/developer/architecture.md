@@ -169,6 +169,11 @@ the optional flag unchanged. Older bridges ignore it and return the original
 failure. Navigation, user scripts and write operations keep their existing
 retry policies.
 
+`Page.goto` sends `loadOptional` unless the caller asks for `waitUntil: 'load'`.
+In an owned tab the bridge then also ends a slow navigation once the document
+has had `DOMContentLoaded` and a short grace period. Older bridges ignore the
+flag and wait for the load event or the 15 second limit.
+
 A discarded or unloaded target returns `tab_discarded` before attachment.
 The bridge leaves Chrome's discard policy alone and never reloads a sleeping
 page on attach. Restricted targets return `attach_restricted`. Both conditions

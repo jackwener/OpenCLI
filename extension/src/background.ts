@@ -1952,6 +1952,11 @@ function preferOwnedTab(leaseKey: string, tabId: number): void {
   });
 }
 
+/** Navigations that complete sooner never touch the debugger. */
+const SLOW_NAVIGATION_MS = 1000;
+/** Time left for 'complete' after DOMContentLoaded, for adapters that read the page once. */
+const DOCUMENT_READY_GRACE_MS = 2000;
+
 async function handleNavigate(cmd: Command, leaseKey: string): Promise<Result> {
   if (!cmd.url) return { id: cmd.id, ok: false, error: 'Missing url' };
   if (!isSafeNavigationUrl(cmd.url)) {
@@ -1991,6 +1996,7 @@ async function handleNavigate(cmd: Command, leaseKey: string): Promise<Result> {
   // - the URL matches the target (handles same-URL / canonicalized navigations), OR
   // - the URL differs from the pre-navigation URL (handles redirects).
   let timedOut = false;
+  const waitEnded = new AbortController();
   await new Promise<void>((resolve) => {
     let settled = false;
     let checkTimer: ReturnType<typeof setTimeout> | null = null;
@@ -2027,6 +2033,16 @@ async function handleNavigate(cmd: Command, leaseKey: string): Promise<Result> {
       } catch { /* tab gone */ }
     }, 100);
 
+    // One stalled subresource holds back 'complete' for good, so a document that
+    // is ready also ends the wait if the caller does not need the load event.
+    if (cmd.loadOptional && automationSessions.get(leaseKey)?.owned) {
+      setTimeout(() => {
+        if (waitEnded.signal.aborted) return;
+        executor.watchDocumentReady(tabId, isNavigationDone, DOCUMENT_READY_GRACE_MS, waitEnded.signal, finish)
+          .catch(() => { /* keep waiting for 'complete' */ });
+      }, SLOW_NAVIGATION_MS);
+    }
+
     // Timeout fallback with warning
     timeoutTimer = setTimeout(() => {
       timedOut = true;
@@ -2034,6 +2050,7 @@ async function handleNavigate(cmd: Command, leaseKey: string): Promise<Result> {
       finish();
     }, 15000);
   });
+  waitEnded.abort();
 
   let tab = await chrome.tabs.get(tabId);
 

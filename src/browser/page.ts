@@ -122,9 +122,11 @@ export class Page extends CDPBasePage {
 
   async goto(url: string, options?: { waitUntil?: 'load' | 'none'; settleMs?: number; allowStaleRetry?: boolean }): Promise<void> {
     let result: { data: unknown; page?: string };
+    const loadOptional = options?.waitUntil !== 'load';
     try {
       result = await sendCommandFull('navigate', {
         url,
+        loadOptional,
         ...this._cmdOpts(),
       });
     } catch (err) {
@@ -132,6 +134,7 @@ export class Page extends CDPBasePage {
       this._page = undefined;
       result = await sendCommandFull('navigate', {
         url,
+        loadOptional,
         ...this._cmdOpts(),
       });
     }
