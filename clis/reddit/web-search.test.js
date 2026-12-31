@@ -43,9 +43,22 @@ describe('Reddit ranked web search', () => {
   it.each([
     card('a', ''), card('a', '0x10'), card('a', '2', '/r/other/comments/a/'),
     card('a', '1', '/r/test/comments/b/'), card('a', '1', '/r/test/comments/a/../b/'),
+    card('a', '1', '/r/test/comments/a/%2e%2e/b/'), card('a', '1', '/r/test/comments/a/foo/%2e%2e/bar/'),
+    card('a', '1', '/r/test/comments/a/café_%E0%A4%A/'),
   ])('preserves the denial when card counts or identity are unreliable', async html => {
     const f = fixture([{ body: html }, refused]);
     await expect(f.run()).rejects.toMatchObject({ code: 'SECURITY_BLOCK' });
+    expect(f.fetch).toHaveBeenCalledTimes(2);
+  });
+  it('accepts non-ASCII post slugs in card fallback and preserves percent-encoded permalink', async () => {
+    const slug = 'mobilisation_du_19_décembre_cest_une_journée_de';
+    const f = fixture([{ body: card('a', '12', `/r/test/comments/a/${slug}/`) }, refused]);
+    const rows = await f.run();
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({
+      id: 'a',
+      url: 'https://www.reddit.com/r/test/comments/a/mobilisation_du_19_d%C3%A9cembre_cest_une_journ%C3%A9e_de/',
+    });
     expect(f.fetch).toHaveBeenCalledTimes(2);
   });
   it('gives a rate limit priority over a network block message', async () => {
