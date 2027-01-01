@@ -39,6 +39,6 @@ export function webFixture(command, batches, { username = 'fixture', limit = 12,
     window.addEventListener('popstate', send);
     window.scrollTo = vi.fn(send);
     const page = { goto: vi.fn(), wait: vi.fn(), evaluate: vi.fn(async script => ({ session: 'test', data: await window.eval(script) })) };
-    const run = () => getRegistry().get(`instagram/${command}`).func(page, { username, limit });
+    const run = (args = { username, limit }) => getRegistry().get(`instagram/${command}`).func(page, args);
     return { window, page, requests, run };
 }

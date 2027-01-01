@@ -41,7 +41,7 @@ describe('instagram profile via the web client', () => {
         const f = fixture(reply);
         const send = f.window.XMLHttpRequest.prototype.send;
         const result = f.run();
-        await expect(result).rejects.toMatchObject({ code });
+        await expect(result).rejects.toMatchObject(code === 'RATE_LIMITED' ? { code, exitCode: 75 } : { code });
         await expect(result).rejects.not.toThrow('private');
         expect(f.requests).toHaveLength(1);
         expect(f.window.XMLHttpRequest.prototype.send).toBe(send);

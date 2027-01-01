@@ -1,6 +1,6 @@
 import { pageReadError } from '../../_shared/browser-errors.js';
 import { evaluateOnce } from '@jackwener/opencli/browser/utils';
-import { ArgumentError, AuthRequiredError, CliError, CommandExecutionError, EmptyResultError, TimeoutError } from '@jackwener/opencli/errors';
+import { ArgumentError, AuthRequiredError, CliError, CommandExecutionError, EmptyResultError, EXIT_CODES, TimeoutError } from '@jackwener/opencli/errors';
 import { unwrapBrowserResult } from '../../_shared/search-adapter.js';
 import { gotoInstagramHome } from './navigation.js';
 
@@ -150,7 +150,7 @@ export async function readInstagramWeb(page, options, read) {
             if (Array.isArray(result.rows)) return result.rows;
             break;
         case 'auth': throw new AuthRequiredError('www.instagram.com');
-        case 'rate': throw new CliError('RATE_LIMITED', 'Instagram rate-limited this request. Please wait a few minutes.', 'Wait before retrying. No automatic retry was attempted.');
+        case 'rate': throw new CliError('RATE_LIMITED', 'Instagram rate-limited this request. Please wait a few minutes.', 'Wait before retrying. No automatic retry was attempted.', EXIT_CODES.TEMPFAIL);
         case 'empty': throw new EmptyResultError('Instagram', 'The requested content is unavailable to this viewer.');
         case 'timeout': throw new TimeoutError('Instagram page response', settings.timeoutMs / 1000, hint);
         case 'route': throw new CommandExecutionError('Instagram did not open the requested page.', hint);
