@@ -60,6 +60,13 @@ function collectionPayload(tweets, nextCursor = null) {
 }
 
 describe('twitter collection', () => {
+    it('keeps reported zero counts while rejecting malformed or missing metrics', () => {
+        const tweet = syntheticTweet('1', { legacy: { favorite_count: null, reply_count: -1 } });
+        tweet.views = { count: 'unavailable' };
+        const [posts] = __test__.parseCollectionPage(collectionPayload([tweet]), new Set());
+        expect(posts[0]).toMatchObject({ likes: null, retweets: 0, replies: null, views: null });
+    });
+
     it('classifies original, quote, reply and repost without inventing context', () => {
         expect(__test__.extractRelationship(syntheticTweet('10'))).toEqual({
             kind: 'original',

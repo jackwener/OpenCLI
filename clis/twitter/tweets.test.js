@@ -149,6 +149,21 @@ describe('twitter tweets helpers', () => {
         expect(decodeURIComponent(url)).toContain('"screen_name":"jakevin7"');
     });
 
+    it('distinguishes unavailable counts from reported zero on tweets and reposts', () => {
+        const original = {
+            rest_id: '1',
+            core: { user_results: { result: { core: { screen_name: 'example' } } } },
+            legacy: { full_text: 'original', favorite_count: 0 },
+            views: { count: '0' },
+        };
+        const tweet = __test__.extractTweet({
+            rest_id: '2',
+            legacy: { retweeted_status_result: { result: original } },
+        }, new Set());
+        expect(tweet).toMatchObject({ likes: null, retweets: null, replies: null, views: null });
+        expect(tweet.retweeted_tweet).toMatchObject({ likes: 0, retweets: null, replies: null, views: 0 });
+    });
+
     it('prefers note_tweet text over legacy.full_text for long posts', () => {
         const seen = new Set();
         const tweet = __test__.extractTweet({
