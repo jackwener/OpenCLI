@@ -487,3 +487,17 @@ describe('twitter tweets helpers', () => {
         expect(result.tweets[0]).toMatchObject({ id: '3', text: 'fallback timeline post' });
     });
 });
+
+describe('twitter tweets engagement counts', () => {
+    it('returns null for missing or non-numeric counts while preserving observed zeros', () => {
+        const results = [undefined, '0', '17', 'unavailable'].map((count) => __test__.extractTweet({
+            rest_id: '1',
+            legacy: { full_text: 'sample', favorite_count: 0 },
+            ...(count === undefined ? {} : { views: { count } }),
+        }, new Set()));
+        expect(results.map((r) => r.likes)).toEqual([0, 0, 0, 0]);
+        expect(results.map((r) => r.retweets)).toEqual([null, null, null, null]);
+        expect(results.map((r) => r.replies)).toEqual([null, null, null, null]);
+        expect(results.map((r) => r.views)).toEqual([null, 0, 17, null]);
+    });
+});

@@ -1272,3 +1272,27 @@ describe('parseTwidUserId', () => {
         }
     });
 });
+
+describe('extractRetweetedTweet engagement counts', () => {
+    it('returns null for missing or non-numeric counts while preserving observed zeros', () => {
+        const repost = {
+            rest_id: '1',
+            legacy: {
+                full_text: 'RT @alice: sample',
+                retweeted_status_result: {
+                    result: {
+                        rest_id: '99',
+                        core: { user_results: { result: { legacy: { screen_name: 'alice', name: 'Alice' } } } },
+                        legacy: { full_text: 'sample', favorite_count: 0, retweet_count: 4 },
+                        views: { count: 'unavailable' },
+                    },
+                },
+            },
+        };
+        const out = extractRetweetedTweet(repost);
+        expect(out.likes).toBe(0);
+        expect(out.retweets).toBe(4);
+        expect(out.replies).toBeNull();
+        expect(out.views).toBeNull();
+    });
+});

@@ -766,6 +766,18 @@ export function expandTweetUrls(text, urlMap) {
  *
  * Returns `null` for non-reposts and for tombstoned / unavailable originals.
  */
+/**
+ * Parse a numeric tweet engagement count (likes, retweets, replies, views).
+ * Returns `null` when the value is missing or not a finite non-negative number
+ * so callers can distinguish unavailable counts from observed zeros.
+ */
+export function parseEngagementCount(value) {
+    if (value === null || value === undefined || typeof value === 'boolean') return null;
+    if (typeof value === 'string' && value.trim() === '') return null;
+    const n = Number(value);
+    return Number.isFinite(n) && n >= 0 ? n : null;
+}
+
 export function extractRetweetedTweet(tweet, { expandUrls = false } = {}) {
     const r = tweet?.legacy?.retweeted_status_result?.result;
     if (!r || typeof r !== 'object') return null;
@@ -800,10 +812,10 @@ export function extractRetweetedTweet(tweet, { expandUrls = false } = {}) {
         author: rScreenName,
         name: rDisplayName,
         text: rText,
-        likes: rLegacy.favorite_count || 0,
-        retweets: rLegacy.retweet_count || 0,
-        replies: rLegacy.reply_count || 0,
-        views: Number(rTw.views?.count) || 0,
+        likes: parseEngagementCount(rLegacy.favorite_count),
+        retweets: parseEngagementCount(rLegacy.retweet_count),
+        replies: parseEngagementCount(rLegacy.reply_count),
+        views: parseEngagementCount(rTw.views?.count),
         created_at: typeof rLegacy.created_at === 'string' ? rLegacy.created_at : '',
         url: `https://x.com/${rScreenName}/status/${rId}`,
         has_media: rMedia.has_media,
@@ -866,6 +878,7 @@ export const __test__ = {
     extractCard,
     extractQuotedTweet,
     extractRetweetedTweet,
+    parseEngagementCount,
     collectTweetUrlMap,
     expandTweetUrls,
     parseTweetUrl,
