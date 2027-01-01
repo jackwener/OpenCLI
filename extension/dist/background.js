@@ -344,9 +344,7 @@ async function checkAttachTarget(tabId) {
   }
 }
 async function keepRendering(tabId) {
-  sizedTabs.delete(tabId);
-  clearTimeout(renderingTabs.get(tabId)?.idleTimer);
-  renderingTabs.delete(tabId);
+  forgetRendering(tabId);
   try {
     await setFocusEmulation(tabId, true);
     renderingTabs.set(tabId, { commands: 0, on: true });
@@ -357,6 +355,11 @@ async function keepRendering(tabId) {
     }
   } catch {
   }
+}
+function forgetRendering(tabId) {
+  sizedTabs.delete(tabId);
+  clearTimeout(renderingTabs.get(tabId)?.idleTimer);
+  renderingTabs.delete(tabId);
 }
 async function giveViewport(tabId) {
   await sendDebuggerCommand({ tabId }, "Emulation.setDeviceMetricsOverride", {
@@ -953,6 +956,7 @@ function readConsoleMessages(tabId, opts = {}) {
   return filtered;
 }
 async function detach(tabId) {
+  forgetRendering(tabId);
   clearFrameTargetsForTab(tabId);
   openDialogs.delete(tabId);
   consoleBuffers.delete(tabId);
@@ -968,6 +972,7 @@ async function detach(tabId) {
 function registerListeners(ownsTab = () => false) {
   isOwnedTab$1 = ownsTab;
   chrome.tabs.onRemoved.addListener((tabId) => {
+    forgetRendering(tabId);
     attached.delete(tabId);
     openDialogs.delete(tabId);
     consoleBuffers.delete(tabId);
@@ -977,6 +982,7 @@ function registerListeners(ownsTab = () => false) {
   });
   chrome.debugger.onDetach.addListener((source) => {
     if (source.tabId) {
+      forgetRendering(source.tabId);
       attached.delete(source.tabId);
       openDialogs.delete(source.tabId);
       consoleBuffers.delete(source.tabId);

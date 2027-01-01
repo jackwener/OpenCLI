@@ -325,9 +325,7 @@ async function checkAttachTarget(tabId: number): Promise<void> {
  * so nothing ever scrolls into view. Both overrides end with the attachment.
  */
 async function keepRendering(tabId: number): Promise<void> {
-  sizedTabs.delete(tabId);
-  clearTimeout(renderingTabs.get(tabId)?.idleTimer);
-  renderingTabs.delete(tabId);
+  forgetRendering(tabId);
   try {
     await setFocusEmulation(tabId, true);
     renderingTabs.set(tabId, { commands: 0, on: true });
@@ -341,6 +339,13 @@ async function keepRendering(tabId: number): Promise<void> {
   } catch {
     // The page is still readable. Native input keeps its own visibility check.
   }
+}
+
+/** The overrides end with the attachment. The next one may be a `bind` to the same tab, by then the user's. */
+function forgetRendering(tabId: number): void {
+  sizedTabs.delete(tabId);
+  clearTimeout(renderingTabs.get(tabId)?.idleTimer);
+  renderingTabs.delete(tabId);
 }
 
 async function giveViewport(tabId: number): Promise<void> {
@@ -1164,6 +1169,7 @@ export function readConsoleMessages(
 }
 
 export async function detach(tabId: number): Promise<void> {
+  forgetRendering(tabId);
   clearFrameTargetsForTab(tabId);
   openDialogs.delete(tabId);
   consoleBuffers.delete(tabId);
@@ -1177,6 +1183,7 @@ export async function detach(tabId: number): Promise<void> {
 export function registerListeners(ownsTab: (tabId: number) => boolean = () => false): void {
   isOwnedTab = ownsTab;
   chrome.tabs.onRemoved.addListener((tabId) => {
+    forgetRendering(tabId);
     attached.delete(tabId);
     openDialogs.delete(tabId);
     consoleBuffers.delete(tabId);
@@ -1186,6 +1193,7 @@ export function registerListeners(ownsTab: (tabId: number) => boolean = () => fa
   });
   chrome.debugger.onDetach.addListener((source) => {
     if (source.tabId) {
+      forgetRendering(source.tabId);
       attached.delete(source.tabId);
       openDialogs.delete(source.tabId);
       consoleBuffers.delete(source.tabId);

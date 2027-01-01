@@ -147,6 +147,31 @@ describe('cdp attach recovery', () => {
     }
   });
 
+  it('leaves a tab alone once it is handed to the user', async () => {
+    vi.useFakeTimers();
+    try {
+      const { chrome, debuggerApi } = createChromeMock();
+      debuggerApi.sendCommand.mockImplementation(async (_target: unknown, method: string) =>
+        (method === 'Page.getLayoutMetrics' ? { cssLayoutViewport: { clientWidth: 0 } } : {}) as never);
+      vi.stubGlobal('chrome', chrome);
+      const mod = await import('./cdp');
+      let owned = true;
+      mod.registerListeners(() => owned);
+      await mod.ensureAttached(1);
+      await mod.detach(1);
+      owned = false;
+      await mod.ensureAttached(1);
+      debuggerApi.sendCommand.mockClear();
+      await vi.advanceTimersByTimeAsync(200_000);
+      await mod.screenshot(1, { width: 700 });
+      const calls = debuggerApi.sendCommand.mock.calls as unknown as Array<[unknown, string, { width?: number }?]>;
+      expect(calls.filter(([, method]) => method === 'Emulation.setFocusEmulationEnabled')).toEqual([]);
+      expect(calls.filter(([, method]) => method.startsWith('Emulation.')).at(-1)?.[1]).toBe('Emulation.clearDeviceMetricsOverride');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('does not mutate the DOM before a successful attach', async () => {
     const { chrome, debuggerApi, scripting } = createChromeMock();
     vi.stubGlobal('chrome', chrome);
