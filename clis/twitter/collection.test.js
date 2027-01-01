@@ -214,15 +214,16 @@ describe('twitter collection', () => {
 
 describe('twitter collection engagement counts', () => {
     it('returns null for missing or non-numeric counts while preserving observed zeros', () => {
-        const results = [undefined, '0', '17', 'unavailable'].map((count) => __test__.extractCollectionPost({
-            rest_id: '1',
+        const entries = [undefined, '0', '17', 'unavailable'].map((count, i) => ({
+            rest_id: String(100 + i),
             core: { user_results: { result: { legacy: { screen_name: 'alice', name: 'Alice' } } } },
             legacy: { full_text: 'sample', favorite_count: 0, created_at: '2026-07-23T01:00:00.000Z' },
             ...(count === undefined ? {} : { views: { count } }),
-        }, new Set()));
-        expect(results.map((r) => r.likes)).toEqual([0, 0, 0, 0]);
-        expect(results.map((r) => r.retweets)).toEqual([null, null, null, null]);
-        expect(results.map((r) => r.replies)).toEqual([null, null, null, null]);
-        expect(results.map((r) => r.views)).toEqual([null, 0, 17, null]);
+        }));
+        const [posts] = __test__.parseCollectionPage(collectionPayload(entries), new Set());
+        expect(posts.map((r) => r.likes)).toEqual([0, 0, 0, 0]);
+        expect(posts.map((r) => r.retweets)).toEqual([null, null, null, null]);
+        expect(posts.map((r) => r.replies)).toEqual([null, null, null, null]);
+        expect(posts.map((r) => r.views)).toEqual([null, 0, 17, null]);
     });
 });
