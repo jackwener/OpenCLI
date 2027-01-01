@@ -1,6 +1,6 @@
 import { CommandExecutionError } from '@jackwener/opencli/errors';
 import { cli, Strategy } from '@jackwener/opencli/registry';
-import { buildProductUrl, buildProvenance, cleanText, extractAsin, PRIMARY_PRICE_SELECTORS, parsePriceText, parseRatingValue, parseReviewCount, normalizeProductUrl, uniqueNonEmpty, assertUsableState, gotoAndReadState, } from './shared.js';
+import { buildProductUrl, buildProvenance, cleanText, extractAsin, PRIMARY_PRICE_SELECTORS, RATING_SELECTOR, parsePriceText, parseRatingValue, parseReviewCount, normalizeProductUrl, uniqueNonEmpty, assertUsableState, gotoAndReadState, } from './shared.js';
 const PRODUCT_TITLE_SELECTOR = '#productTitle, #title span, [data-feature-name="title"] h1 span';
 const BYLINE_SELECTOR = '#bylineInfo, [data-feature-name="bylineInfo"] #bylineInfo';
 function normalizeProductPayload(payload) {
@@ -53,7 +53,10 @@ async function readProductPayload(page, input) {
       rating_text:
         document.querySelector('#acrPopover')?.getAttribute('title')
         || document.querySelector('#acrPopover')?.textContent
-        || '',
+        || (() => {
+          const node = document.querySelector(${JSON.stringify(RATING_SELECTOR)});
+          return node ? (node.getAttribute('aria-label') || node.textContent || '') : '';
+        })(),
       review_count_text: document.querySelector('#acrCustomerReviewText')?.textContent || '',
       review_url: document.querySelector('a[href*="#customerReviews"]')?.href || '',
       qa_url: document.querySelector('a[href*="ask/questions"]')?.href || '',

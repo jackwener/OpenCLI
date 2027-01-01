@@ -48,6 +48,8 @@ opencli amazon discussion B0FJS72893 --limit 5 -f json
 - `offer` is the right surface for `sold_by`, `ships_from`, and Amazon-retail exclusion.
 - `discussion` may return review data even when Q&A is absent. Missing Q&A is a normal outcome, not an error.
 - A product or review URL from a sibling marketplace (`amazon.co.uk`, `amazon.de`, `amazon.com.au`, …) is read on that marketplace, and the emitted URLs stay on it. A bare ASIN still defaults to `amazon.com`.
+- Prices and ratings are normalized from the localized labels Amazon actually renders, for example `￥1,527`, `1,527円`, `JPY 3,093`, and `5つ星のうち4.5`; `currency` is the ISO code when it can be resolved.
+- Sponsored cards link through `/sspa/click` redirects that hide the ASIN in the path. `search` still emits `product_url`, rebuilt as `/dp/<asin>` on the marketplace of the search page.
 
 ## Troubleshooting
 

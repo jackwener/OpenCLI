@@ -47,6 +47,57 @@ describe('amazon shared helpers', () => {
         expect(__test__.parseReviewCount('1.2M global ratings')).toBe(1200000);
         expect(__test__.extractReviewCountFromCardText('Desk Shelf\n4.3 out of 5 stars\n435\n$25.92')).toBe('435');
     });
+    it('parses localized price formats instead of dropping the value', () => {
+        expect(__test__.parsePriceText('￥1,527')).toEqual({
+            price_text: '￥1,527',
+            price_value: 1527,
+            currency: 'JPY',
+        });
+        expect(__test__.parsePriceText('1,527円')).toEqual({
+            price_text: '1,527円',
+            price_value: 1527,
+            currency: 'JPY',
+        });
+        expect(__test__.parsePriceText('JPY 3,093')).toEqual({
+            price_text: 'JPY 3,093',
+            price_value: 3093,
+            currency: 'JPY',
+        });
+        expect(__test__.parsePriceText('EUR 1.234,56')).toEqual({
+            price_text: 'EUR 1.234,56',
+            price_value: 1234.56,
+            currency: 'EUR',
+        });
+        expect(__test__.parsePriceText('R$ 89,90')).toEqual({
+            price_text: 'R$ 89,90',
+            price_value: 89.9,
+            currency: 'BRL',
+        });
+        expect(__test__.parsePriceText('$1,234,567')).toEqual({
+            price_text: '$1,234,567',
+            price_value: 1234567,
+            currency: 'USD',
+        });
+        expect(__test__.parsePriceText('No price shown')).toEqual({
+            price_text: 'No price shown',
+            price_value: null,
+            currency: null,
+        });
+    });
+    it('parses localized rating labels and review counts', () => {
+        expect(__test__.parseRatingValue('5つ星のうち4.5')).toBe(4.5);
+        expect(__test__.parseRatingValue('4,5 von 5 Sternen')).toBe(4.5);
+        expect(__test__.parseRatingValue('4,5 sur 5 étoiles')).toBe(4.5);
+        expect(__test__.parseRatingValue('5つ星のうち4.5、評価詳細')).toBe(4.5);
+        expect(__test__.parseRatingValue('unrated')).toBeNull();
+        expect(__test__.extractReviewCountFromCardText('商品名\n5つ星のうち4.5、評価詳細\n(1,584)')).toBe('1,584');
+        expect(__test__.extractReviewCountFromCardText('商品名\n5つ星のうち4.5\n1584')).toBe('1584');
+    });
+    it('rebuilds product URLs for cards that only link through a redirect', () => {
+        expect(__test__.buildProductUrlForSource('B08VPFB5G3', 'https://www.amazon.co.jp/s?k=desk')).toBe('https://www.amazon.co.jp/dp/B08VPFB5G3');
+        expect(__test__.buildProductUrlForSource('B08VPFB5G3', 'https://www.amazon.com/s?k=desk')).toBe('https://www.amazon.com/dp/B08VPFB5G3');
+        expect(__test__.buildProductUrlForSource(null, 'https://www.amazon.co.jp/s?k=desk')).toBeNull();
+    });
     it('recognizes robot checks and Amazon-owned merchants', () => {
         expect(__test__.isAmazonEntity('Ships from Amazon')).toBe(true);
         expect(__test__.trimRatingPrefix('5.0 out of 5 stars Great value and quality')).toBe('Great value and quality');
