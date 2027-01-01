@@ -15,7 +15,7 @@ cli({
     columns: ['symbol', 'name', 'exchange', 'price', 'changePercent', 'url'],
     func: async (page, kwargs) => {
         await page.goto('https://xueqiu.com');
-        const url = `https://xueqiu.com/stock/search.json?code=${encodeURIComponent(String(kwargs.query))}&size=${kwargs.limit}`;
+        const url = `https://xueqiu.com/query/v1/search/stock.json?code=${encodeURIComponent(String(kwargs.query))}&size=${kwargs.limit}`;
         const d = await fetchXueqiuJson(page, url);
         if (!Array.isArray(d.stocks)) throw new CommandExecutionError('Xueqiu search response is missing the stocks array', 'Inspect the request in browser Network and share a sanitized response shape.');
         return d.stocks.slice(0, kwargs.limit).map((s) => {
