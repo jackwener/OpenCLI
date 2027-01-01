@@ -150,6 +150,28 @@ describe('xiaohongshu note', () => {
         } finally { dom.window.close(); }
     });
 
+    it('reports a video note even when its unsupported stream lacks a usable URL', () => {
+        const id = '69c131c9000000002800be4c';
+        const dom = new JSDOM(notePage({ title: 'Video note' }), {
+            url: 'https://www.xiaohongshu.com/explore/' + id + '?xsec_token=fixture',
+            runScripts: 'outside-only',
+        });
+        dom.window.__INITIAL_STATE__ = { note: { noteDetailMap: { [id]: { note: {
+            type: 'video',
+            imageList: [{ urlDefault: 'https://sns-img-bd.xhscdn.com/cover.jpg' }],
+            video: { media: { stream: { EF4: [{
+                masterUrl: 'https://sns-video-bd.xhscdn.com/opaque',
+                format: 'unknown', videoCodec: 'EF4',
+            }] } } },
+        } } } } };
+        try {
+            const data = dom.window.eval(NOTE_EXTRACT_JS);
+            expect(data.hasVideo).toBe(true);
+            expect(data.media).toEqual([{ type: 'image', url: 'https://sns-img-bd.xhscdn.com/cover.jpg' }]);
+        } finally { dom.window.close(); }
+    });
+
+
     it('keeps a poster-only video flag separate from a playable URL and ignores feed metadata', () => {
         const html = notePage({ desc: 'IP属地：正文内容' }).replace('<div id="noteContainer">',
             '<div id="noteContainer"><video poster="https://sns-webpic.xhscdn.com/poster"></video>')

@@ -62,9 +62,9 @@ export const NOTE_EXTRACT_JS = `
           if (t) tags.push(t)
         })
 
-        const media = !scope || securityBlock || loginWall || notFound ? []
+        const { media, hasVideo } = !scope || securityBlock || loginWall || notFound
+          ? { media: [], hasVideo: false }
           : ${NOTE_MEDIA_JS}((${parseNoteId})(location.pathname), scope)
-        const hasVideo = !!scope?.querySelector('video') || media.some(item => item.type === 'video')
         const dateEl = scope?.querySelector(':scope > .date, :scope > time[datetime], .bottom-container .date, .note-content time[datetime]')
         const date = dateEl?.getAttribute('datetime') || clean(dateEl)
         const ip = scope?.querySelector('.ip-container, .ip-detail, .bottom-container .location')

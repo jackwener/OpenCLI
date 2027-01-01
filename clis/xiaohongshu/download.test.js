@@ -391,3 +391,72 @@ describe('xiaohongshu download buildDownloadExtractJs carousel ordering (JSDOM)'
         expect(videoUrls({}, { url: 'blob:fake', consumer: { originVideoKey: 'origin' } })).toEqual([base + 'origin']);
     });
 });
+
+// Regression fixtures match the newer MP4 stream shape (e.g. EF4/EF5).
+// No real note, credentials or media bytes from an external service are used.
+describe('xiaohongshu download newer video stream groups', () => {
+    const id = '69f9716c000000003601f90e';
+    const videoUrl = 'https://sns-video-bd.xhscdn.com/new-stream';
+    const cover = 'https://sns-img-bd.xhscdn.com/cover.jpg';
+    const signedNote = 'https://www.xiaohongshu.com/explore/' + id + '?xsec_token=fixture';
+    function fixture(group, item, { drmType = 0, extraVideo = {} } = {}) {
+        const dom = new JSDOM('<div id="noteContainer"><video></video></div>', {
+            url: signedNote, runScripts: 'outside-only',
+        });
+        dom.window.__INITIAL_STATE__ = { note: { noteDetailMap: { [id]: { note: {
+            type: 'video', imageList: [{ urlDefault: cover }],
+            video: { ...extraVideo, media: { stream: { [group]: [{ masterUrl: videoUrl, width: 1280, height: 720, ...item }] },
+                video: { drmType } } },
+        } } } } };
+        const page = createPageMock();
+        page.evaluate.mockImplementation(js => dom.window.eval(js));
+        return { dom, page };
+    }
+    const command = getRegistry().get('xiaohongshu/download');
+    beforeEach(() => {
+        mockDownloadMedia.mockReset();
+        mockDownloadMedia.mockResolvedValue([{ index: 1, type: 'video', status: 'success', size: '1 MB' }]);
+    });
+    it('accepts a recognized codec declaration inside a new MP4 group', () => {
+        const { dom } = fixture('new-group', { format: 'mp4', videoCodec: 'H264' });
+        try {
+            const result = dom.window.eval(buildDownloadExtractJs(id));
+            expect(result.media).toEqual([{ type: 'video', url: videoUrl }, { type: 'image', url: cover }]);
+        } finally { dom.window.close(); }
+    });
+    it.each(['EF4', 'EF5'])('downloads a declared MP4 stream group %s directly', async group => {
+        const { dom, page } = fixture(group, { format: 'mp4', videoCodec: group });
+        try {
+            await command.func(page, { 'note-id': signedNote });
+            expect(mockDownloadMedia).toHaveBeenCalledWith([
+                { type: 'video', url: videoUrl }, { type: 'image', url: cover },
+            ], expect.objectContaining({ subdir: id }));
+        } finally { dom.window.close(); }
+    });
+    it('retains direct URL fallback when an unfamiliar non-MP4 bucket is present', async () => {
+        const fallback = 'https://sns-video-bd.xhscdn.com/player';
+        const { dom, page } = fixture('unknown', { format: 'unknown' }, { extraVideo: { url: fallback } });
+        try {
+            await command.func(page, { 'note-id': signedNote });
+            expect(mockDownloadMedia).toHaveBeenCalledWith([
+                { type: 'video', url: fallback }, { type: 'image', url: cover },
+            ], expect.objectContaining({ subdir: id }));
+        } finally { dom.window.close(); }
+    });
+    it('fails instead of returning a cover-only success if no video source can be used', async () => {
+        const { dom, page } = fixture('unknown', { format: 'unknown' });
+        try {
+            await expect(command.func(page, { 'note-id': signedNote })).rejects.toThrow('No usable video source');
+            expect(mockDownloadMedia).not.toHaveBeenCalled();
+        } finally { dom.window.close(); }
+    });
+    it('does not fall back to alternate URLs when media is explicitly protected', async () => {
+        const { dom, page } = fixture('EF4', { format: 'mp4', videoCodec: 'EF4' }, {
+            drmType: 1, extraVideo: { url: videoUrl, originVideoKey: 'fixture' },
+        });
+        try {
+            await expect(command.func(page, { 'note-id': signedNote })).rejects.toBeInstanceOf(CommandExecutionError);
+            expect(mockDownloadMedia).not.toHaveBeenCalled();
+        } finally { dom.window.close(); }
+    });
+});
