@@ -134,6 +134,7 @@ Run `opencli list` for the live registry.
 | **[lobsters](./browser/lobsters.md)**             | `hot` `newest` `active` `tag` `read`                                                                                                           | 🌐 Public    |
 | **[steam](./browser/steam.md)**                   | `top-sellers`                                                                                                                                  | 🌐 Public    |
 | **[coingecko](./browser/coingecko.md)**           | `top` `coin` `trending` `exchanges` `categories` `derivatives` `global`                                                                        | 🌐 Public    |
+| **[nano](./browser/nano.md)**                     | `account` `history` `receivable` `block`                                                                                                       | 🌐 Public    |
 | **[npm](./browser/npm.md)**                       | `search` `package` `downloads`                                                                                                                 | 🌐 Public    |
 | **[ohpm](./browser/ohpm.md)**                     | `search` `package` `dependents` `keywords`                                                                                                     | 🌐 Public    |
 | **[pypi](./browser/pypi.md)**                     | `package` `downloads`                                                                                                                          | 🌐 Public    |
