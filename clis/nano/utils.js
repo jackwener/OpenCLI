@@ -10,8 +10,8 @@ import {
     EmptyResultError,
 } from '@jackwener/opencli/errors';
 
-export const NANO_RPC_URL = 'https://node.somenano.com/proxy';
-export const NANO_RPC_HOST = 'node.somenano.com';
+export const NANO_RPC_URL = 'https://rainstorm.city/api';
+export const NANO_RPC_HOST = 'rainstorm.city';
 export const EXPLORER_BASE = 'https://nanexplorer.com/nano';
 
 // nano_ / xrb_ prefix, then 60 base32 characters (52 for the public key, the first being 1 or 3, + 8 checksum).

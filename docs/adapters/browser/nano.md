@@ -2,7 +2,7 @@
 
 Read **Nano (XNO)** addresses and blocks from the terminal through a public Nano node's RPC: balances, payments waiting to be received, recent history and single blocks. Useful for watching an address for incoming payments.
 
-**Mode**: 🌐 Public · **Domain**: `node.somenano.com`
+**Mode**: 🌐 Public · **Domain**: `rainstorm.city`
 
 ## Commands
 
@@ -79,4 +79,4 @@ Amounts are exact decimal strings: `*_raw` is the node's integer (1 XNO = 10^30 
 
 ## Prerequisites
 
-- No browser and no key required: uses the public node RPC at `https://node.somenano.com/proxy` ([RPC reference](https://docs.nano.org/commands/rpc-protocol/)). The node allows a few thousand requests a day per client.
+- No browser and no key required: uses the public node RPC at `https://rainstorm.city/api` ([RPC reference](https://docs.nano.org/commands/rpc-protocol/)). The node allows a few thousand requests a day per client.

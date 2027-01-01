@@ -56,7 +56,7 @@ describe('nano account', () => {
         });
         vi.stubGlobal('fetch', fetchMock);
         const rows = await cmd.func({ address: GENESIS });
-        expect(fetchMock.mock.calls[0][0]).toBe('https://node.somenano.com/proxy');
+        expect(fetchMock.mock.calls[0][0]).toBe('https://rainstorm.city/api');
         expect(fetchMock.mock.calls[0][1].method).toBe('POST');
         expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({ action: 'account_balance', account: GENESIS });
         expect(rows).toEqual([{

@@ -25672,7 +25672,7 @@
     "name": "account",
     "description": "Balance, receivable total and chain state of a Nano (XNO) address",
     "access": "read",
-    "domain": "node.somenano.com",
+    "domain": "rainstorm.city",
     "strategy": "public",
     "browser": false,
     "args": [
@@ -25706,7 +25706,7 @@
     "name": "block",
     "description": "One Nano (XNO) block by hash (from `nano history` or `nano receivable`)",
     "access": "read",
-    "domain": "node.somenano.com",
+    "domain": "rainstorm.city",
     "strategy": "public",
     "browser": false,
     "args": [
@@ -25741,7 +25741,7 @@
     "name": "history",
     "description": "Newest send / receive blocks of a Nano (XNO) address, newest first",
     "access": "read",
-    "domain": "node.somenano.com",
+    "domain": "rainstorm.city",
     "strategy": "public",
     "browser": false,
     "args": [
@@ -25781,7 +25781,7 @@
     "name": "receivable",
     "description": "Incoming Nano (XNO) payments waiting to be received by an address",
     "access": "read",
-    "domain": "node.somenano.com",
+    "domain": "rainstorm.city",
     "strategy": "public",
     "browser": false,
     "args": [
