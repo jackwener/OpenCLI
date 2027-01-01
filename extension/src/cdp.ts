@@ -36,6 +36,8 @@ export type ConsoleMessageEntry = {
 let isOwnedTab: (tabId: number) => boolean = () => false;
 /** Owned tabs whose only viewport is the one OpenCLI gave them. */
 const sizedTabs = new Set<number>();
+/** Owned tabs kept rendering, with the commands that are using each one. */
+const renderingTabs = new Map<number, { commands: number; on: boolean; ready?: Promise<unknown>; idleTimer?: ReturnType<typeof setTimeout> }>();
 
 const CONSOLE_BUFFER_LIMIT = 200;
 const openDialogs = new Map<number, TrackedDialogState>();
@@ -168,6 +170,8 @@ const CDP_COMMAND_TIMEOUT_MS = 60_000;
 const CDP_PROBE_TIMEOUT_MS = 2_000;
 /** A visible tab usually answers a capture within this time. */
 const CAPTURE_NUDGE_MS = 50;
+/** Long enough to finish loading or keep a menu open between two commands. */
+const RENDER_IDLE_MS = 120_000;
 
 /**
  * Page.captureScreenshot waits until Chrome presents the frame it forced. In a
@@ -194,11 +198,11 @@ async function nudgeCapture(target: chrome.debugger.Debuggee, isPending: () => b
  * be cancelled — this only unblocks the caller so the CLI gets an error
  * instead of an infinite hang.
  */
-export async function sendDebuggerCommand<T = unknown>(
+async function dispatchCommand<T>(
   target: chrome.debugger.Debuggee,
   method: string,
-  params?: Record<string, unknown>,
-  timeoutMs: number = CDP_COMMAND_TIMEOUT_MS,
+  params: Record<string, unknown> | undefined,
+  timeoutMs: number,
 ): Promise<T> {
   const tabId = resolveTabIdFromDebuggee(target);
   const needsPage = method === 'Runtime.evaluate' || method === 'Runtime.callFunctionOn'
@@ -244,6 +248,48 @@ export async function sendDebuggerCommand<T = unknown>(
   }
 }
 
+export async function sendDebuggerCommand<T = unknown>(
+  target: chrome.debugger.Debuggee,
+  method: string,
+  params?: Record<string, unknown>,
+  timeoutMs: number = CDP_COMMAND_TIMEOUT_MS,
+): Promise<T> {
+  const tabId = resolveTabIdFromDebuggee(target);
+  const releaseRendering = tabId && method !== 'Emulation.setFocusEmulationEnabled' ? await useRendering(tabId) : undefined;
+  try {
+    return await dispatchCommand<T>(target, method, params, timeoutMs);
+  } finally {
+    releaseRendering?.();
+  }
+}
+
+/**
+ * A page that animates in a covered window paints at full speed, and a
+ * persistent session stays attached for good. Let it rest between commands.
+ */
+async function useRendering(tabId: number): Promise<(() => void) | undefined> {
+  const state = renderingTabs.get(tabId);
+  if (!state) return undefined;
+  clearTimeout(state.idleTimer);
+  state.commands++;
+  if (!state.on) {
+    state.on = true;
+    state.ready = setFocusEmulation(tabId, true).catch(() => {});
+  }
+  await state.ready;
+  return () => {
+    if (--state.commands > 0 || renderingTabs.get(tabId) !== state) return;
+    state.idleTimer = setTimeout(() => {
+      state.on = false;
+      void setFocusEmulation(tabId, false).catch(() => {});
+    }, RENDER_IDLE_MS);
+  };
+}
+
+async function setFocusEmulation(tabId: number, enabled: boolean): Promise<void> {
+  await sendDebuggerCommand({ tabId }, 'Emulation.setFocusEmulationEnabled', { enabled }, CDP_PROBE_TIMEOUT_MS);
+}
+
 /** Check if a URL can be attached via CDP — only allow http(s) and blank pages. */
 function isDebuggableUrl(url?: string): boolean {
   if (!url) return true;  // empty/undefined = tab still loading, allow it
@@ -280,8 +326,11 @@ async function checkAttachTarget(tabId: number): Promise<void> {
  */
 async function keepRendering(tabId: number): Promise<void> {
   sizedTabs.delete(tabId);
+  clearTimeout(renderingTabs.get(tabId)?.idleTimer);
+  renderingTabs.delete(tabId);
   try {
-    await sendDebuggerCommand({ tabId }, 'Emulation.setFocusEmulationEnabled', { enabled: true }, CDP_PROBE_TIMEOUT_MS);
+    await setFocusEmulation(tabId, true);
+    renderingTabs.set(tabId, { commands: 0, on: true });
     const { cssLayoutViewport } = await sendDebuggerCommand({ tabId }, 'Page.getLayoutMetrics', undefined, CDP_PROBE_TIMEOUT_MS) as {
       cssLayoutViewport?: { clientWidth: number };
     };

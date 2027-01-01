@@ -212,7 +212,8 @@ If you need to run `opencli` on a remote server (CI runner, agent host) but keep
 
 Chrome stops painting a page in a background tab or a minimized or covered window.
 For the tabs it opens, OpenCLI turns on focus emulation, so they keep rendering and
-report themselves as visible and focused. Tabs attached with `bind` are yours and
+report themselves as visible and focused. They rest after two minutes without
+commands and wake up with the next one. Tabs attached with `bind` are yours and
 keep their real state, so the check below applies mainly to them.
 
 Loading, reading, typing and pressing keys leave the window where it is. On Linux

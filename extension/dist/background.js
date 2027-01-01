@@ -153,6 +153,7 @@ async function inspectIdleWindow(url, role, reservedTabs, allowGroups) {
 const attached = /* @__PURE__ */ new Map();
 let isOwnedTab$1 = () => false;
 const sizedTabs = /* @__PURE__ */ new Set();
+const renderingTabs = /* @__PURE__ */ new Map();
 const CONSOLE_BUFFER_LIMIT = 200;
 const openDialogs = /* @__PURE__ */ new Map();
 const consoleBuffers = /* @__PURE__ */ new Map();
@@ -222,6 +223,7 @@ const networkCaptures = /* @__PURE__ */ new Map();
 const CDP_COMMAND_TIMEOUT_MS = 6e4;
 const CDP_PROBE_TIMEOUT_MS = 2e3;
 const CAPTURE_NUDGE_MS = 50;
+const RENDER_IDLE_MS = 12e4;
 async function nudgeCapture(target, isPending) {
   while (true) {
     await new Promise((resolve) => setTimeout(resolve, CAPTURE_NUDGE_MS));
@@ -233,7 +235,7 @@ async function nudgeCapture(target, isPending) {
     }
   }
 }
-async function sendDebuggerCommand(target, method, params, timeoutMs = CDP_COMMAND_TIMEOUT_MS) {
+async function dispatchCommand(target, method, params, timeoutMs) {
   const tabId = resolveTabIdFromDebuggee(target);
   const needsPage = method === "Runtime.evaluate" || method === "Runtime.callFunctionOn" || method === "DOM.setFileInputFiles" || method === "Page.captureScreenshot" || method.startsWith("Input.");
   const signal = tabId && needsPage ? attached.get(tabId)?.signal : void 0;
@@ -280,6 +282,38 @@ async function sendDebuggerCommand(target, method, params, timeoutMs = CDP_COMMA
     if (interrupted) signal?.removeEventListener("abort", interrupted);
   }
 }
+async function sendDebuggerCommand(target, method, params, timeoutMs = CDP_COMMAND_TIMEOUT_MS) {
+  const tabId = resolveTabIdFromDebuggee(target);
+  const releaseRendering = tabId && method !== "Emulation.setFocusEmulationEnabled" ? await useRendering(tabId) : void 0;
+  try {
+    return await dispatchCommand(target, method, params, timeoutMs);
+  } finally {
+    releaseRendering?.();
+  }
+}
+async function useRendering(tabId) {
+  const state = renderingTabs.get(tabId);
+  if (!state) return void 0;
+  clearTimeout(state.idleTimer);
+  state.commands++;
+  if (!state.on) {
+    state.on = true;
+    state.ready = setFocusEmulation(tabId, true).catch(() => {
+    });
+  }
+  await state.ready;
+  return () => {
+    if (--state.commands > 0 || renderingTabs.get(tabId) !== state) return;
+    state.idleTimer = setTimeout(() => {
+      state.on = false;
+      void setFocusEmulation(tabId, false).catch(() => {
+      });
+    }, RENDER_IDLE_MS);
+  };
+}
+async function setFocusEmulation(tabId, enabled) {
+  await sendDebuggerCommand({ tabId }, "Emulation.setFocusEmulationEnabled", { enabled }, CDP_PROBE_TIMEOUT_MS);
+}
 function isDebuggableUrl$1(url) {
   if (!url) return true;
   return url.startsWith("http://") || url.startsWith("https://") || url === "about:blank" || url.startsWith("data:");
@@ -311,8 +345,11 @@ async function checkAttachTarget(tabId) {
 }
 async function keepRendering(tabId) {
   sizedTabs.delete(tabId);
+  clearTimeout(renderingTabs.get(tabId)?.idleTimer);
+  renderingTabs.delete(tabId);
   try {
-    await sendDebuggerCommand({ tabId }, "Emulation.setFocusEmulationEnabled", { enabled: true }, CDP_PROBE_TIMEOUT_MS);
+    await setFocusEmulation(tabId, true);
+    renderingTabs.set(tabId, { commands: 0, on: true });
     const { cssLayoutViewport } = await sendDebuggerCommand({ tabId }, "Page.getLayoutMetrics", void 0, CDP_PROBE_TIMEOUT_MS);
     if (cssLayoutViewport?.clientWidth === 0) {
       sizedTabs.add(tabId);

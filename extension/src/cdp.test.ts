@@ -119,6 +119,34 @@ describe('cdp attach recovery', () => {
     expect(lastEmulation()).toEqual([{ tabId: 2 }, 'Emulation.clearDeviceMetricsOverride']);
   });
 
+  it('lets an idle owned tab stop rendering and wakes it for the next command', async () => {
+    vi.useFakeTimers();
+    try {
+      const { chrome, debuggerApi } = createChromeMock();
+      vi.stubGlobal('chrome', chrome);
+      const mod = await import('./cdp');
+      mod.registerListeners(() => true);
+      await mod.ensureAttached(1);
+      const calls = () => (debuggerApi.sendCommand.mock.calls as unknown as Array<[unknown, string, { enabled?: boolean }?]>)
+        .map(([, method, params]) => method === 'Emulation.setFocusEmulationEnabled' ? `emulation ${params?.enabled}` : method);
+
+      let finish = (_value: object) => {};
+      debuggerApi.sendCommand.mockClear();
+      debuggerApi.sendCommand.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }) as never);
+      const slow = mod.sendDebuggerCommand({ tabId: 1 }, 'Runtime.evaluate', {}, 600_000);
+      await vi.advanceTimersByTimeAsync(300_000);
+      expect(calls()).toEqual(['Runtime.evaluate']); // A running command keeps the page rendering.
+      finish({});
+      await slow;
+
+      await vi.advanceTimersByTimeAsync(120_000);
+      await mod.sendDebuggerCommand({ tabId: 1 }, 'Page.getFrameTree');
+      expect(calls()).toEqual(['Runtime.evaluate', 'emulation false', 'emulation true', 'Page.getFrameTree']);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('does not mutate the DOM before a successful attach', async () => {
     const { chrome, debuggerApi, scripting } = createChromeMock();
     vi.stubGlobal('chrome', chrome);
