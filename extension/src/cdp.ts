@@ -32,6 +32,13 @@ export type ConsoleMessageEntry = {
   lineNumber?: number;
 };
 
+/** Tabs OpenCLI opened for itself. Supplied by the worker that owns the leases. */
+let isOwnedTab: (tabId: number) => boolean = () => false;
+/** Owned tabs whose only viewport is the one OpenCLI gave them. */
+const sizedTabs = new Set<number>();
+/** Owned tabs kept rendering, with the commands that are using each one. */
+const renderingTabs = new Map<number, { commands: number; on: boolean; ready?: Promise<unknown>; idleTimer?: ReturnType<typeof setTimeout> }>();
+
 const CONSOLE_BUFFER_LIMIT = 200;
 const openDialogs = new Map<number, TrackedDialogState>();
 const consoleBuffers = new Map<number, ConsoleMessageEntry[]>();
@@ -161,17 +168,41 @@ const networkCaptures = new Map<number, NetworkCaptureState>();
 const CDP_COMMAND_TIMEOUT_MS = 60_000;
 /** Health-check probe deadline — a blocked probe should fail fast. */
 const CDP_PROBE_TIMEOUT_MS = 2_000;
+/** A visible tab usually answers a capture within this time. */
+const CAPTURE_NUDGE_MS = 50;
+/** Long enough to finish loading or keep a menu open between two commands. */
+const RENDER_IDLE_MS = 120_000;
+
+/**
+ * Page.captureScreenshot waits until Chrome presents the frame it forced. In a
+ * minimized window or an unselected tab nothing is presented, so it hangs until
+ * something else makes the browser compositor draw. Starting a screencast does,
+ * without touching the page or the window. One start can land too early, so
+ * repeat it until the capture settles.
+ */
+async function nudgeCapture(target: chrome.debugger.Debuggee, isPending: () => boolean): Promise<void> {
+  while (true) {
+    await new Promise(resolve => setTimeout(resolve, CAPTURE_NUDGE_MS));
+    if (!isPending()) return;
+    try {
+      await chrome.debugger.sendCommand(target, 'Page.startScreencast', { format: 'jpeg', quality: 1, maxWidth: 16, maxHeight: 16 });
+      await chrome.debugger.sendCommand(target, 'Page.stopScreencast');
+    } catch {
+      // A concurrent capture may hold the screencast. The capture reports real failures.
+    }
+  }
+}
 
 /**
  * chrome.debugger.sendCommand with a deadline. The underlying command cannot
  * be cancelled — this only unblocks the caller so the CLI gets an error
  * instead of an infinite hang.
  */
-export async function sendDebuggerCommand<T = unknown>(
+async function dispatchCommand<T>(
   target: chrome.debugger.Debuggee,
   method: string,
-  params?: Record<string, unknown>,
-  timeoutMs: number = CDP_COMMAND_TIMEOUT_MS,
+  params: Record<string, unknown> | undefined,
+  timeoutMs: number,
 ): Promise<T> {
   const tabId = resolveTabIdFromDebuggee(target);
   const needsPage = method === 'Runtime.evaluate' || method === 'Runtime.callFunctionOn'
@@ -182,8 +213,9 @@ export async function sendDebuggerCommand<T = unknown>(
 
   let timer: ReturnType<typeof setTimeout> | undefined;
   let interrupted: (() => void) | undefined;
+  let capturing = method === 'Page.captureScreenshot';
   try {
-    return await new Promise<T>((resolve, reject) => {
+    const result = await new Promise<T>((resolve, reject) => {
       if (signal) {
         interrupted = () => reject(new CommandFailure('command_result_unknown',
           'A native dialog interrupted the command. Its outcome is unknown.',
@@ -198,7 +230,11 @@ export async function sendDebuggerCommand<T = unknown>(
         : chrome.debugger.sendCommand(target, method, params);
       // A late debugger rejection is observed even after a timeout or dialog.
       (request as Promise<T>).then(resolve, reject);
+      if (capturing) void nudgeCapture(target, () => capturing);
     });
+    // Without this, the next document in the tab would load with a 0x0 viewport.
+    if (method === 'Emulation.clearDeviceMetricsOverride' && tabId && sizedTabs.has(tabId)) await giveViewport(tabId).catch(() => {});
+    return result;
   } catch (error) {
     if (method === 'Runtime.evaluate' && error instanceof Error && /Execution context was destroyed/i.test(error.message)) {
       throw new CommandFailure('command_result_unknown', 'The execution context was destroyed during evaluation.',
@@ -206,9 +242,52 @@ export async function sendDebuggerCommand<T = unknown>(
     }
     throw error;
   } finally {
+    capturing = false;
     if (timer !== undefined) clearTimeout(timer);
     if (interrupted) signal?.removeEventListener('abort', interrupted);
   }
+}
+
+export async function sendDebuggerCommand<T = unknown>(
+  target: chrome.debugger.Debuggee,
+  method: string,
+  params?: Record<string, unknown>,
+  timeoutMs: number = CDP_COMMAND_TIMEOUT_MS,
+): Promise<T> {
+  const tabId = resolveTabIdFromDebuggee(target);
+  const releaseRendering = tabId && method !== 'Emulation.setFocusEmulationEnabled' ? await useRendering(tabId) : undefined;
+  try {
+    return await dispatchCommand<T>(target, method, params, timeoutMs);
+  } finally {
+    releaseRendering?.();
+  }
+}
+
+/**
+ * A page that animates in a covered window paints at full speed, and a
+ * persistent session stays attached for good. Let it rest between commands.
+ */
+async function useRendering(tabId: number): Promise<(() => void) | undefined> {
+  const state = renderingTabs.get(tabId);
+  if (!state) return undefined;
+  clearTimeout(state.idleTimer);
+  state.commands++;
+  if (!state.on) {
+    state.on = true;
+    state.ready = setFocusEmulation(tabId, true).catch(() => {});
+  }
+  await state.ready;
+  return () => {
+    if (--state.commands > 0 || renderingTabs.get(tabId) !== state) return;
+    state.idleTimer = setTimeout(() => {
+      state.on = false;
+      void setFocusEmulation(tabId, false).catch(() => {});
+    }, RENDER_IDLE_MS);
+  };
+}
+
+async function setFocusEmulation(tabId: number, enabled: boolean): Promise<void> {
+  await sendDebuggerCommand({ tabId }, 'Emulation.setFocusEmulationEnabled', { enabled }, CDP_PROBE_TIMEOUT_MS);
 }
 
 /** Check if a URL can be attached via CDP — only allow http(s) and blank pages. */
@@ -236,6 +315,43 @@ async function checkAttachTarget(tabId: number): Promise<void> {
     throw new CommandFailure('attach_restricted', 'Chrome does not allow debugging this tab.',
       'Select a regular web page and check the tab identity.');
   }
+}
+
+/**
+ * Chrome stops painting a minimized, covered or unselected tab: no animation
+ * frames, no IntersectionObserver, and sites that hydrate on the first frame
+ * stay blank. Focus emulation keeps the page rendering without touching the
+ * window. A tab opened while its window is minimized also has a 0x0 viewport,
+ * so nothing ever scrolls into view. Both overrides end with the attachment.
+ */
+async function keepRendering(tabId: number): Promise<void> {
+  forgetRendering(tabId);
+  try {
+    await setFocusEmulation(tabId, true);
+    renderingTabs.set(tabId, { commands: 0, on: true });
+    const { cssLayoutViewport } = await sendDebuggerCommand({ tabId }, 'Page.getLayoutMetrics', undefined, CDP_PROBE_TIMEOUT_MS) as {
+      cssLayoutViewport?: { clientWidth: number };
+    };
+    if (cssLayoutViewport?.clientWidth === 0) {
+      sizedTabs.add(tabId);
+      await giveViewport(tabId);
+    }
+  } catch {
+    // The page is still readable. Native input keeps its own visibility check.
+  }
+}
+
+/** The overrides end with the attachment. The next one may be a `bind` to the same tab, by then the user's. */
+function forgetRendering(tabId: number): void {
+  sizedTabs.delete(tabId);
+  clearTimeout(renderingTabs.get(tabId)?.idleTimer);
+  renderingTabs.delete(tabId);
+}
+
+async function giveViewport(tabId: number): Promise<void> {
+  await sendDebuggerCommand({ tabId }, 'Emulation.setDeviceMetricsOverride', {
+    width: 1280, height: 900, deviceScaleFactor: 0, mobile: false,
+  }, CDP_PROBE_TIMEOUT_MS);
 }
 
 export async function ensureAttached(tabId: number, aggressiveRetry: boolean = false): Promise<void> {
@@ -301,6 +417,9 @@ export async function ensureAttached(tabId: number, aggressiveRetry: boolean = f
   } catch {
     // Some pages may not need explicit enable
   }
+
+  // A borrowed tab is the user's: its site must not be told they are looking at it.
+  if (isOwnedTab(tabId)) await keepRendering(tabId);
 
   if (preservedConsoleBuffer) {
     const fresh = consoleBuffers.get(tabId) ?? [];
@@ -1050,6 +1169,7 @@ export function readConsoleMessages(
 }
 
 export async function detach(tabId: number): Promise<void> {
+  forgetRendering(tabId);
   clearFrameTargetsForTab(tabId);
   openDialogs.delete(tabId);
   consoleBuffers.delete(tabId);
@@ -1060,8 +1180,10 @@ export async function detach(tabId: number): Promise<void> {
   try { await chrome.debugger.detach({ tabId }); } catch { /* ignore */ }
 }
 
-export function registerListeners(): void {
+export function registerListeners(ownsTab: (tabId: number) => boolean = () => false): void {
+  isOwnedTab = ownsTab;
   chrome.tabs.onRemoved.addListener((tabId) => {
+    forgetRendering(tabId);
     attached.delete(tabId);
     openDialogs.delete(tabId);
     consoleBuffers.delete(tabId);
@@ -1071,6 +1193,7 @@ export function registerListeners(): void {
   });
   chrome.debugger.onDetach.addListener((source) => {
     if (source.tabId) {
+      forgetRendering(source.tabId);
       attached.delete(source.tabId);
       openDialogs.delete(source.tabId);
       consoleBuffers.delete(source.tabId);

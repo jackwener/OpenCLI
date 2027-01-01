@@ -116,7 +116,7 @@ opencli browser --session my-session finish --close
 opencli browser --session my-session close
 ```
 
-Use `opencli browser --session <session> bind` (or target a background tab directly with `bind --tab-id <chromeTabId>` / `bind --url <pattern>`) when you want to attach OpenCLI to a Chrome tab you already opened manually. `bind` locks fail-closed identity (`{ tabId, origin }` → `bind_identity_mismatch` on cross-origin drift). Bound sessions do not have the owned-session idle close timer; they stay attached until `unbind`, `finish`, tab close, window close, or daemon restart. For owned sessions, use `--window foreground` to watch OpenCLI work in a visible automation window, or `--window background` to keep that automation window out of the way. On macOS, new background windows start minimized so they do not take over a fullscreen desktop. Use `--window foreground` if the site needs a visible window to update.
+Use `opencli browser --session <session> bind` (or target a background tab directly with `bind --tab-id <chromeTabId>` / `bind --url <pattern>`) when you want to attach OpenCLI to a Chrome tab you already opened manually. `bind` locks fail-closed identity (`{ tabId, origin }` → `bind_identity_mismatch` on cross-origin drift). Bound sessions do not have the owned-session idle close timer; they stay attached until `unbind`, `finish`, tab close, window close, or daemon restart. For owned sessions, use `--window foreground` to watch OpenCLI work in a visible automation window, or `--window background` to keep that automation window out of the way. On macOS, new background windows start minimized so they do not take over a fullscreen desktop. Pages OpenCLI opened keep rendering there.
 
 Interactive browser sessions use the `OpenCLI Browser` group by default. Turn off **Group browser tabs** in the extension popup to skip future grouping in this profile. Existing groups stay intact. Adapter sessions use a separate, ungrouped background window. On release, the last owned tab in a single-tab window becomes a marked OpenCLI idle page. After a restart or extension update each role can reuse its own window. An old blank page, a duplicated marker, a pending navigation or additional tabs prevent recovery. This mechanism does not restore active sessions or close old windows. New sessions leave other pages in the group alone, including blank tabs. Releasing a session leaves a page used by another session in place.
 
@@ -209,6 +209,18 @@ If you need to run `opencli` on a remote server (CI runner, agent host) but keep
 
 
 ### Native input and hidden pages
+
+Chrome stops painting a page in a background tab or a minimized or covered window.
+For the tabs it opens, OpenCLI turns on focus emulation, so they keep rendering and
+report themselves as visible and focused. They rest after two minutes without
+commands and wake up with the next one. Tabs attached with `bind` are yours and
+keep their real state, so the check below applies mainly to them.
+
+Loading, reading, typing and pressing keys leave the window where it is. On Linux
+with X11, Chrome 150 and later activates its window on every mouse press, so a click
+brings a covered or minimized OpenCLI window to the front. To keep it in the
+background there, use `focus` on the element and then `keys Enter`. Opening a second
+session also restores a minimized window on Linux.
 
 Native click, key, hover, double-click and drag actions require the target page
 to report `document.visibilityState === 'visible'`. If Chrome reports a hidden

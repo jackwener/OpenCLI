@@ -151,6 +151,9 @@ async function inspectIdleWindow(url, role, reservedTabs, allowGroups) {
 }
 
 const attached = /* @__PURE__ */ new Map();
+let isOwnedTab$1 = () => false;
+const sizedTabs = /* @__PURE__ */ new Set();
+const renderingTabs = /* @__PURE__ */ new Map();
 const CONSOLE_BUFFER_LIMIT = 200;
 const openDialogs = /* @__PURE__ */ new Map();
 const consoleBuffers = /* @__PURE__ */ new Map();
@@ -219,7 +222,20 @@ const CDP_REQUEST_BODY_CAPTURE_LIMIT = 1 * 1024 * 1024;
 const networkCaptures = /* @__PURE__ */ new Map();
 const CDP_COMMAND_TIMEOUT_MS = 6e4;
 const CDP_PROBE_TIMEOUT_MS = 2e3;
-async function sendDebuggerCommand(target, method, params, timeoutMs = CDP_COMMAND_TIMEOUT_MS) {
+const CAPTURE_NUDGE_MS = 50;
+const RENDER_IDLE_MS = 12e4;
+async function nudgeCapture(target, isPending) {
+  while (true) {
+    await new Promise((resolve) => setTimeout(resolve, CAPTURE_NUDGE_MS));
+    if (!isPending()) return;
+    try {
+      await chrome.debugger.sendCommand(target, "Page.startScreencast", { format: "jpeg", quality: 1, maxWidth: 16, maxHeight: 16 });
+      await chrome.debugger.sendCommand(target, "Page.stopScreencast");
+    } catch {
+    }
+  }
+}
+async function dispatchCommand(target, method, params, timeoutMs) {
   const tabId = resolveTabIdFromDebuggee(target);
   const needsPage = method === "Runtime.evaluate" || method === "Runtime.callFunctionOn" || method === "DOM.setFileInputFiles" || method === "Page.captureScreenshot" || method.startsWith("Input.");
   const signal = tabId && needsPage ? attached.get(tabId)?.signal : void 0;
@@ -230,8 +246,9 @@ async function sendDebuggerCommand(target, method, params, timeoutMs = CDP_COMMA
   );
   let timer;
   let interrupted;
+  let capturing = method === "Page.captureScreenshot";
   try {
-    return await new Promise((resolve, reject) => {
+    const result = await new Promise((resolve, reject) => {
       if (signal) {
         interrupted = () => reject(new CommandFailure(
           "command_result_unknown",
@@ -245,7 +262,11 @@ async function sendDebuggerCommand(target, method, params, timeoutMs = CDP_COMMA
       )), timeoutMs);
       const request = params === void 0 ? chrome.debugger.sendCommand(target, method) : chrome.debugger.sendCommand(target, method, params);
       request.then(resolve, reject);
+      if (capturing) void nudgeCapture(target, () => capturing);
     });
+    if (method === "Emulation.clearDeviceMetricsOverride" && tabId && sizedTabs.has(tabId)) await giveViewport(tabId).catch(() => {
+    });
+    return result;
   } catch (error) {
     if (method === "Runtime.evaluate" && error instanceof Error && /Execution context was destroyed/i.test(error.message)) {
       throw new CommandFailure(
@@ -256,9 +277,42 @@ async function sendDebuggerCommand(target, method, params, timeoutMs = CDP_COMMA
     }
     throw error;
   } finally {
+    capturing = false;
     if (timer !== void 0) clearTimeout(timer);
     if (interrupted) signal?.removeEventListener("abort", interrupted);
   }
+}
+async function sendDebuggerCommand(target, method, params, timeoutMs = CDP_COMMAND_TIMEOUT_MS) {
+  const tabId = resolveTabIdFromDebuggee(target);
+  const releaseRendering = tabId && method !== "Emulation.setFocusEmulationEnabled" ? await useRendering(tabId) : void 0;
+  try {
+    return await dispatchCommand(target, method, params, timeoutMs);
+  } finally {
+    releaseRendering?.();
+  }
+}
+async function useRendering(tabId) {
+  const state = renderingTabs.get(tabId);
+  if (!state) return void 0;
+  clearTimeout(state.idleTimer);
+  state.commands++;
+  if (!state.on) {
+    state.on = true;
+    state.ready = setFocusEmulation(tabId, true).catch(() => {
+    });
+  }
+  await state.ready;
+  return () => {
+    if (--state.commands > 0 || renderingTabs.get(tabId) !== state) return;
+    state.idleTimer = setTimeout(() => {
+      state.on = false;
+      void setFocusEmulation(tabId, false).catch(() => {
+      });
+    }, RENDER_IDLE_MS);
+  };
+}
+async function setFocusEmulation(tabId, enabled) {
+  await sendDebuggerCommand({ tabId }, "Emulation.setFocusEmulationEnabled", { enabled }, CDP_PROBE_TIMEOUT_MS);
 }
 function isDebuggableUrl$1(url) {
   if (!url) return true;
@@ -288,6 +342,32 @@ async function checkAttachTarget(tabId) {
       "Select a regular web page and check the tab identity."
     );
   }
+}
+async function keepRendering(tabId) {
+  forgetRendering(tabId);
+  try {
+    await setFocusEmulation(tabId, true);
+    renderingTabs.set(tabId, { commands: 0, on: true });
+    const { cssLayoutViewport } = await sendDebuggerCommand({ tabId }, "Page.getLayoutMetrics", void 0, CDP_PROBE_TIMEOUT_MS);
+    if (cssLayoutViewport?.clientWidth === 0) {
+      sizedTabs.add(tabId);
+      await giveViewport(tabId);
+    }
+  } catch {
+  }
+}
+function forgetRendering(tabId) {
+  sizedTabs.delete(tabId);
+  clearTimeout(renderingTabs.get(tabId)?.idleTimer);
+  renderingTabs.delete(tabId);
+}
+async function giveViewport(tabId) {
+  await sendDebuggerCommand({ tabId }, "Emulation.setDeviceMetricsOverride", {
+    width: 1280,
+    height: 900,
+    deviceScaleFactor: 0,
+    mobile: false
+  }, CDP_PROBE_TIMEOUT_MS);
 }
 async function ensureAttached(tabId, aggressiveRetry = false) {
   await checkAttachTarget(tabId);
@@ -341,6 +421,7 @@ async function ensureAttached(tabId, aggressiveRetry = false) {
     await sendDebuggerCommand({ tabId }, "Runtime.enable");
   } catch {
   }
+  if (isOwnedTab$1(tabId)) await keepRendering(tabId);
   if (preservedConsoleBuffer) {
     const fresh = consoleBuffers.get(tabId) ?? [];
     const combined = [...preservedConsoleBuffer, ...fresh];
@@ -875,6 +956,7 @@ function readConsoleMessages(tabId, opts = {}) {
   return filtered;
 }
 async function detach(tabId) {
+  forgetRendering(tabId);
   clearFrameTargetsForTab(tabId);
   openDialogs.delete(tabId);
   consoleBuffers.delete(tabId);
@@ -887,8 +969,10 @@ async function detach(tabId) {
   } catch {
   }
 }
-function registerListeners() {
+function registerListeners(ownsTab = () => false) {
+  isOwnedTab$1 = ownsTab;
   chrome.tabs.onRemoved.addListener((tabId) => {
+    forgetRendering(tabId);
     attached.delete(tabId);
     openDialogs.delete(tabId);
     consoleBuffers.delete(tabId);
@@ -898,6 +982,7 @@ function registerListeners() {
   });
   chrome.debugger.onDetach.addListener((source) => {
     if (source.tabId) {
+      forgetRendering(source.tabId);
       attached.delete(source.tabId);
       openDialogs.delete(source.tabId);
       consoleBuffers.delete(source.tabId);
@@ -3019,6 +3104,9 @@ function getSessionTabIds(session) {
 function isTabSharedWithOtherLease(leaseKey, tabId) {
   return [...automationSessions.entries()].some(([key, lease]) => key !== leaseKey && (lease.preferredTabId === tabId || lease.ownedTabIds.has(tabId)));
 }
+function isOwnedTab(tabId) {
+  return [...automationSessions.values()].some((lease) => lease.owned && (lease.preferredTabId === tabId || lease.ownedTabIds.has(tabId)));
+}
 function makeSession(key, session) {
   const ownership = session.owned ? "owned" : "borrowed";
   const ownedTabIds = new Set(session.owned ? session.ownedTabIds ?? [] : []);
@@ -3560,7 +3648,7 @@ function initialize() {
   if (initialized) return;
   initialized = true;
   chrome.alarms.create("keepalive", { periodInMinutes: 0.5 });
-  registerListeners();
+  registerListeners(isOwnedTab);
   try {
     const registerFrameTracking$1 = registerFrameTracking;
     registerFrameTracking$1?.();

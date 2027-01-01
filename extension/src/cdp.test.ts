@@ -78,6 +78,100 @@ describe('cdp attach recovery', () => {
     expect(debuggerApi.attach).toHaveBeenCalledTimes(1);
   });
 
+  it('keeps owned tabs rendering in the background and leaves borrowed tabs alone', async () => {
+    const { chrome, debuggerApi } = createChromeMock();
+    vi.stubGlobal('chrome', chrome);
+    const mod = await import('./cdp');
+    mod.registerListeners(tabId => tabId === 1);
+    await mod.ensureAttached(1);
+    await mod.ensureAttached(2);
+    const emulated = debuggerApi.sendCommand.mock.calls.filter(([, method]) => method.startsWith('Emulation.'));
+    expect(emulated).toEqual([[{ tabId: 1 }, 'Emulation.setFocusEmulationEnabled', { enabled: true }]]);
+  });
+
+  it('gives an owned tab a viewport when its minimized window has none', async () => {
+    const { chrome, debuggerApi } = createChromeMock();
+    debuggerApi.sendCommand.mockImplementation(async (_target: unknown, method: string) =>
+      (method === 'Page.getLayoutMetrics' ? { cssLayoutViewport: { clientWidth: 0 } } : {}) as never);
+    vi.stubGlobal('chrome', chrome);
+    const mod = await import('./cdp');
+    mod.registerListeners(() => true);
+    await mod.ensureAttached(1);
+    expect(debuggerApi.sendCommand).toHaveBeenCalledWith({ tabId: 1 }, 'Emulation.setDeviceMetricsOverride', expect.objectContaining({ width: 1280, height: 900 }));
+  });
+
+  it('gives the viewport back after a screenshot clears its own size', async () => {
+    const { chrome, debuggerApi } = createChromeMock();
+    const metrics = (clientWidth: number) => async (_target: unknown, method: string) =>
+      (method === 'Page.getLayoutMetrics' ? { cssLayoutViewport: { clientWidth } } : {}) as never;
+    vi.stubGlobal('chrome', chrome);
+    const mod = await import('./cdp');
+    mod.registerListeners(() => true);
+    const lastEmulation = () => debuggerApi.sendCommand.mock.calls.filter(([, method]) => method.startsWith('Emulation.')).at(-1);
+
+    debuggerApi.sendCommand.mockImplementation(metrics(0));
+    await mod.ensureAttached(1);
+    await mod.screenshot(1, { width: 700 });
+    expect(lastEmulation()).toEqual([{ tabId: 1 }, 'Emulation.setDeviceMetricsOverride', expect.objectContaining({ width: 1280, height: 900 })]);
+
+    debuggerApi.sendCommand.mockImplementation(metrics(1000));
+    await mod.screenshot(2, { width: 700 });
+    expect(lastEmulation()).toEqual([{ tabId: 2 }, 'Emulation.clearDeviceMetricsOverride']);
+  });
+
+  it('lets an idle owned tab stop rendering and wakes it for the next command', async () => {
+    vi.useFakeTimers();
+    try {
+      const { chrome, debuggerApi } = createChromeMock();
+      vi.stubGlobal('chrome', chrome);
+      const mod = await import('./cdp');
+      mod.registerListeners(() => true);
+      await mod.ensureAttached(1);
+      const calls = () => (debuggerApi.sendCommand.mock.calls as unknown as Array<[unknown, string, { enabled?: boolean }?]>)
+        .map(([, method, params]) => method === 'Emulation.setFocusEmulationEnabled' ? `emulation ${params?.enabled}` : method);
+
+      let finish = (_value: object) => {};
+      debuggerApi.sendCommand.mockClear();
+      debuggerApi.sendCommand.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }) as never);
+      const slow = mod.sendDebuggerCommand({ tabId: 1 }, 'Runtime.evaluate', {}, 600_000);
+      await vi.advanceTimersByTimeAsync(300_000);
+      expect(calls()).toEqual(['Runtime.evaluate']); // A running command keeps the page rendering.
+      finish({});
+      await slow;
+
+      await vi.advanceTimersByTimeAsync(120_000);
+      await mod.sendDebuggerCommand({ tabId: 1 }, 'Page.getFrameTree');
+      expect(calls()).toEqual(['Runtime.evaluate', 'emulation false', 'emulation true', 'Page.getFrameTree']);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('leaves a tab alone once it is handed to the user', async () => {
+    vi.useFakeTimers();
+    try {
+      const { chrome, debuggerApi } = createChromeMock();
+      debuggerApi.sendCommand.mockImplementation(async (_target: unknown, method: string) =>
+        (method === 'Page.getLayoutMetrics' ? { cssLayoutViewport: { clientWidth: 0 } } : {}) as never);
+      vi.stubGlobal('chrome', chrome);
+      const mod = await import('./cdp');
+      let owned = true;
+      mod.registerListeners(() => owned);
+      await mod.ensureAttached(1);
+      await mod.detach(1);
+      owned = false;
+      await mod.ensureAttached(1);
+      debuggerApi.sendCommand.mockClear();
+      await vi.advanceTimersByTimeAsync(200_000);
+      await mod.screenshot(1, { width: 700 });
+      const calls = debuggerApi.sendCommand.mock.calls as unknown as Array<[unknown, string, { width?: number }?]>;
+      expect(calls.filter(([, method]) => method === 'Emulation.setFocusEmulationEnabled')).toEqual([]);
+      expect(calls.filter(([, method]) => method.startsWith('Emulation.')).at(-1)?.[1]).toBe('Emulation.clearDeviceMetricsOverride');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('does not mutate the DOM before a successful attach', async () => {
     const { chrome, debuggerApi, scripting } = createChromeMock();
     vi.stubGlobal('chrome', chrome);
@@ -317,6 +411,27 @@ describe('cdp screenshot', () => {
     const firstOverride = calls.findIndex((c) => c.method === 'Emulation.setDeviceMetricsOverride');
     expect(layoutBetween).toBeGreaterThan(firstOverride);
     expect(calls.at(-1)?.method).toBe('Emulation.clearDeviceMetricsOverride');
+  });
+
+  it('releases a capture that hangs because Chrome presents nothing', async () => {
+    const { chrome, debuggerApi, calls } = chromeMockForScreenshot();
+    const respond = debuggerApi.sendCommand.getMockImplementation()!;
+    let starts = 0;
+    let present = () => {};
+    debuggerApi.sendCommand.mockImplementation(async (target, method, params) => {
+      const response = await respond(target, method, params);
+      if (method === 'Page.captureScreenshot') await new Promise<void>(resolve => { present = resolve; });
+      if (method === 'Page.startScreencast' && ++starts === 2) present(); // The first one can land too early.
+      return response;
+    });
+    vi.stubGlobal('chrome', chrome);
+
+    const mod = await import('./cdp');
+    await expect(mod.screenshot(1)).resolves.toBe('BASE64DATA');
+    await new Promise(resolve => setTimeout(resolve, 120));
+
+    expect(calls.filter(c => c.method === 'Page.startScreencast')).toHaveLength(2);
+    expect(calls.at(-1)?.method).toBe('Page.stopScreencast');
   });
 
   it('clears the device metrics override even when capture throws', async () => {
