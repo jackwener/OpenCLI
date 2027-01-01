@@ -1,3 +1,27 @@
+import { normalizeInstagramUsername, readInstagramWeb } from './web-client.js';
+
+async function userId({ username, next }) {
+    const { data, target } = await next();
+    const user = data.user;
+    if (user === null && target.username) throw 'empty';
+    if (typeof user?.username !== 'string' || user.username.toLowerCase() !== username.toLowerCase()) throw 'route';
+    const id = user.pk ?? user.id;
+    if (typeof id !== 'string' || !/^[1-9]\d*$/.test(id)) throw 'malformed';
+    return [id];
+}
+
+/**
+ * Resolve a username to its numeric id through the profile page's own query.
+ * `web_profile_info` and feed-by-username answer 404 for existing accounts, so
+ * neither can tell a missing user from a retired route.
+ */
+export async function readInstagramUserId(page, value) {
+    const [id] = await readInstagramWeb(page, {
+        operation: 'PolarisProfilePageContentQuery', username: normalizeInstagramUsername(value),
+    }, userId);
+    return id;
+}
+
 /**
  * In-page snippet that resolves `username` to a numeric user id in `userId`.
  *

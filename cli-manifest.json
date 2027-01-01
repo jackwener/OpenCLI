@@ -18507,7 +18507,7 @@
     "type": "js",
     "modulePath": "instagram/explore.js",
     "sourceFile": "instagram/explore.js",
-    "navigateBefore": "https://www.instagram.com"
+    "navigateBefore": false
   },
   {
     "site": "instagram",
@@ -18569,7 +18569,7 @@
     "type": "js",
     "modulePath": "instagram/followers.js",
     "sourceFile": "instagram/followers.js",
-    "navigateBefore": "https://www.instagram.com"
+    "navigateBefore": false
   },
   {
     "site": "instagram",
@@ -18605,7 +18605,7 @@
     "type": "js",
     "modulePath": "instagram/following.js",
     "sourceFile": "instagram/following.js",
-    "navigateBefore": "https://www.instagram.com"
+    "navigateBefore": false
   },
   {
     "site": "instagram",
@@ -18889,7 +18889,7 @@
     "type": "js",
     "modulePath": "instagram/saved.js",
     "sourceFile": "instagram/saved.js",
-    "navigateBefore": "https://www.instagram.com"
+    "navigateBefore": false
   },
   {
     "site": "instagram",

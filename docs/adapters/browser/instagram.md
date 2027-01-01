@@ -11,13 +11,15 @@
 | `opencli instagram user` | Read up to five pages in profile grid order, including pinned posts. Use `url` with `instagram download`. |
 | `opencli instagram download` | Download a post, reel, TV video or visible story to `--path`. |
 | `opencli instagram explore` | Discover trending posts |
-| `opencli instagram followers` | List user's followers |
+| `opencli instagram followers` | List user's followers, as far as Instagram shows them to this viewer |
 | `opencli instagram following` | List user's following |
 | `opencli instagram saved` | Get your saved posts (or one collection) |
 | `opencli instagram collection-create` | Create a new saved-posts collection |
 | `opencli instagram collection-delete` | Delete a saved-posts collection by name or id |
 
 Profile, user and search use the Instagram web page. If Instagram asks for login or verification, complete it in your browser. A rate limit stops the read. A failed web request does not establish that the username is missing. Grid rows include the media `id` and the post `url` when available. Hidden counts stay null. An ambiguous multi-part response, invalid account name or imprecise media ID stops the read. A stalled grid or page cap raises an error if the requested limit is still unmet.
+
+`followers`, `following`, `explore` and `saved` page until `--limit`. If Instagram reports more rows but stops advancing, the command returns what it read and warns on stderr that the list is incomplete.
 
 For stories, give `instagram download` the account link `https://www.instagram.com/stories/<username>/` or append `<story_id>/` for one item. Files use the exact story ID under `<path>/stories/<username>/`. The command reads media included in the requested page. If the page provides only an account ID, the command reports missing metadata. Highlights are unsupported.
 
