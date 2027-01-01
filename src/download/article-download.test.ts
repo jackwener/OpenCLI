@@ -349,6 +349,15 @@ describe('downloadArticle', () => {
       expect(md).toContain('before');
       expect(md).toContain('after');
     });
+
+    it('fences code from documentation sites with its line breaks', async () => {
+      const md = await runAndRead(
+        '<pre><span></span><span class="k">def</span> __init__(self):\n    <span class="k">pass</span>\n</pre>' +
+        '<pre class="language-bash"><code><div><span>cd site</span><br></div><div><span>npm start</span><br></div></code></pre>',
+      );
+      expect(md).toContain('```\ndef __init__(self):\n    pass\n```');
+      expect(md).toContain('```bash\ncd site\nnpm start\n```');
+    });
   });
 
   describe('stdout mode', () => {
