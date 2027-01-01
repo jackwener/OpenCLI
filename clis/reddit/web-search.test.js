@@ -67,6 +67,28 @@ describe('Reddit ranked web search', () => {
     expect(Object.fromEntries(first.searchParams)).toMatchObject({ q: 'Note 7 recall China', sort: 'new', t: 'week', restrict_sr: '1', type: 'posts' });
     expect(f.fetch.mock.calls[2][0]).toContain('/by_id/t3_a,t3_b,t3_c.json');
   });
+  it('disables spelling corrections on the initial search and query-bearing continuations', async () => {
+    const query = 'coding agent overengineers vague prompt';
+    const next = partial('/svc/shreddit/search?' + new URLSearchParams({ cursor: 'a+b', q: query }));
+    const f = fixture([
+      { body: unit('a') + next }, { body: unit('b') },
+      { body: listing(['b', 'a']), type: 'application/json' },
+    ]);
+    expect((await f.run({ query, limit: 2 })).map(r => r.id)).toEqual(['a', 'b']);
+    for (const [path] of f.fetch.mock.calls.slice(0, 2)) {
+      const params = new URL(path, 'https://www.reddit.com').searchParams;
+      expect(params.getAll('q')).toEqual([query]);
+      expect(params.getAll('disableSpellCorrection')).toEqual(['true']);
+    }
+  });
+  it('rejects a corrected query even when the first page meets the limit', async () => {
+    const f = fixture([
+      { body: unit('a') + partial('/svc/shreddit/search?cursor=next&q=engineers') },
+      { body: listing(['a']), type: 'application/json' },
+    ]);
+    await expect(f.run({ query: 'overengineers', limit: 1 })).rejects.toThrow(/pagination changed filters/);
+    expect(f.fetch).toHaveBeenCalledTimes(1);
+  });
   it.each([
     { url: 'https://www.reddit.com/search/?q=other', body: unit('a') },
     { body: unit('a') + partial('/svc/shreddit/search?cursor=next&sort=new') },
