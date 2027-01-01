@@ -78,6 +78,28 @@ describe('cdp attach recovery', () => {
     expect(debuggerApi.attach).toHaveBeenCalledTimes(1);
   });
 
+  it('keeps owned tabs rendering in the background and leaves borrowed tabs alone', async () => {
+    const { chrome, debuggerApi } = createChromeMock();
+    vi.stubGlobal('chrome', chrome);
+    const mod = await import('./cdp');
+    mod.registerListeners(tabId => tabId === 1);
+    await mod.ensureAttached(1);
+    await mod.ensureAttached(2);
+    const emulated = debuggerApi.sendCommand.mock.calls.filter(([, method]) => method.startsWith('Emulation.'));
+    expect(emulated).toEqual([[{ tabId: 1 }, 'Emulation.setFocusEmulationEnabled', { enabled: true }]]);
+  });
+
+  it('gives an owned tab a viewport when its minimized window has none', async () => {
+    const { chrome, debuggerApi } = createChromeMock();
+    debuggerApi.sendCommand.mockImplementation(async (_target: unknown, method: string) =>
+      (method === 'Page.getLayoutMetrics' ? { cssLayoutViewport: { clientWidth: 0 } } : {}) as never);
+    vi.stubGlobal('chrome', chrome);
+    const mod = await import('./cdp');
+    mod.registerListeners(() => true);
+    await mod.ensureAttached(1);
+    expect(debuggerApi.sendCommand).toHaveBeenCalledWith({ tabId: 1 }, 'Emulation.setDeviceMetricsOverride', expect.objectContaining({ width: 1280, height: 900 }));
+  });
+
   it('does not mutate the DOM before a successful attach', async () => {
     const { chrome, debuggerApi, scripting } = createChromeMock();
     vi.stubGlobal('chrome', chrome);

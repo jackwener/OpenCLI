@@ -531,6 +531,11 @@ function isTabSharedWithOtherLease(leaseKey: string, tabId: number): boolean {
     key !== leaseKey && (lease.preferredTabId === tabId || lease.ownedTabIds.has(tabId)));
 }
 
+function isOwnedTab(tabId: number): boolean {
+  return [...automationSessions.values()].some(lease =>
+    lease.owned && (lease.preferredTabId === tabId || lease.ownedTabIds.has(tabId)));
+}
+
 function makeSession(
   key: string,
   session: Omit<TargetLease, 'idleTimer' | 'idleDeadlineAt' | 'contextId' | 'ownership' | 'lifecycle' | 'windowRole' | 'ownedTabIds'> & {
@@ -1227,7 +1232,7 @@ function initialize(): void {
   if (initialized) return;
   initialized = true;
   chrome.alarms.create('keepalive', { periodInMinutes: 0.5 }); // Chrome production minimum: 30 seconds
-  executor.registerListeners();
+  executor.registerListeners(isOwnedTab);
   try {
     const registerFrameTracking = (executor as { registerFrameTracking?: () => void }).registerFrameTracking;
     registerFrameTracking?.();

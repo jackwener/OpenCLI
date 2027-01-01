@@ -32,6 +32,9 @@ export type ConsoleMessageEntry = {
   lineNumber?: number;
 };
 
+/** Tabs OpenCLI opened for itself. Supplied by the worker that owns the leases. */
+let isOwnedTab: (tabId: number) => boolean = () => false;
+
 const CONSOLE_BUFFER_LIMIT = 200;
 const openDialogs = new Map<number, TrackedDialogState>();
 const consoleBuffers = new Map<number, ConsoleMessageEntry[]>();
@@ -238,6 +241,29 @@ async function checkAttachTarget(tabId: number): Promise<void> {
   }
 }
 
+/**
+ * Chrome stops painting a minimized, covered or unselected tab: no animation
+ * frames, no IntersectionObserver, and sites that hydrate on the first frame
+ * stay blank. Focus emulation keeps the page rendering without touching the
+ * window. A tab opened while its window is minimized also has a 0x0 viewport,
+ * so nothing ever scrolls into view. Both overrides end with the attachment.
+ */
+async function keepRendering(tabId: number): Promise<void> {
+  try {
+    await sendDebuggerCommand({ tabId }, 'Emulation.setFocusEmulationEnabled', { enabled: true }, CDP_PROBE_TIMEOUT_MS);
+    const { cssLayoutViewport } = await sendDebuggerCommand({ tabId }, 'Page.getLayoutMetrics', undefined, CDP_PROBE_TIMEOUT_MS) as {
+      cssLayoutViewport?: { clientWidth: number };
+    };
+    if (cssLayoutViewport?.clientWidth === 0) {
+      await sendDebuggerCommand({ tabId }, 'Emulation.setDeviceMetricsOverride', {
+        width: 1280, height: 900, deviceScaleFactor: 0, mobile: false,
+      }, CDP_PROBE_TIMEOUT_MS);
+    }
+  } catch {
+    // The page is still readable. Native input keeps its own visibility check.
+  }
+}
+
 export async function ensureAttached(tabId: number, aggressiveRetry: boolean = false): Promise<void> {
   await checkAttachTarget(tabId);
 
@@ -301,6 +327,9 @@ export async function ensureAttached(tabId: number, aggressiveRetry: boolean = f
   } catch {
     // Some pages may not need explicit enable
   }
+
+  // A borrowed tab is the user's: its site must not be told they are looking at it.
+  if (isOwnedTab(tabId)) await keepRendering(tabId);
 
   if (preservedConsoleBuffer) {
     const fresh = consoleBuffers.get(tabId) ?? [];
@@ -1060,7 +1089,8 @@ export async function detach(tabId: number): Promise<void> {
   try { await chrome.debugger.detach({ tabId }); } catch { /* ignore */ }
 }
 
-export function registerListeners(): void {
+export function registerListeners(ownsTab: (tabId: number) => boolean = () => false): void {
+  isOwnedTab = ownsTab;
   chrome.tabs.onRemoved.addListener((tabId) => {
     attached.delete(tabId);
     openDialogs.delete(tabId);

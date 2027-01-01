@@ -151,6 +151,7 @@ async function inspectIdleWindow(url, role, reservedTabs, allowGroups) {
 }
 
 const attached = /* @__PURE__ */ new Map();
+let isOwnedTab$1 = () => false;
 const CONSOLE_BUFFER_LIMIT = 200;
 const openDialogs = /* @__PURE__ */ new Map();
 const consoleBuffers = /* @__PURE__ */ new Map();
@@ -289,6 +290,21 @@ async function checkAttachTarget(tabId) {
     );
   }
 }
+async function keepRendering(tabId) {
+  try {
+    await sendDebuggerCommand({ tabId }, "Emulation.setFocusEmulationEnabled", { enabled: true }, CDP_PROBE_TIMEOUT_MS);
+    const { cssLayoutViewport } = await sendDebuggerCommand({ tabId }, "Page.getLayoutMetrics", void 0, CDP_PROBE_TIMEOUT_MS);
+    if (cssLayoutViewport?.clientWidth === 0) {
+      await sendDebuggerCommand({ tabId }, "Emulation.setDeviceMetricsOverride", {
+        width: 1280,
+        height: 900,
+        deviceScaleFactor: 0,
+        mobile: false
+      }, CDP_PROBE_TIMEOUT_MS);
+    }
+  } catch {
+  }
+}
 async function ensureAttached(tabId, aggressiveRetry = false) {
   await checkAttachTarget(tabId);
   if (attached.has(tabId)) {
@@ -341,6 +357,7 @@ async function ensureAttached(tabId, aggressiveRetry = false) {
     await sendDebuggerCommand({ tabId }, "Runtime.enable");
   } catch {
   }
+  if (isOwnedTab$1(tabId)) await keepRendering(tabId);
   if (preservedConsoleBuffer) {
     const fresh = consoleBuffers.get(tabId) ?? [];
     const combined = [...preservedConsoleBuffer, ...fresh];
@@ -887,7 +904,8 @@ async function detach(tabId) {
   } catch {
   }
 }
-function registerListeners() {
+function registerListeners(ownsTab = () => false) {
+  isOwnedTab$1 = ownsTab;
   chrome.tabs.onRemoved.addListener((tabId) => {
     attached.delete(tabId);
     openDialogs.delete(tabId);
@@ -3019,6 +3037,9 @@ function getSessionTabIds(session) {
 function isTabSharedWithOtherLease(leaseKey, tabId) {
   return [...automationSessions.entries()].some(([key, lease]) => key !== leaseKey && (lease.preferredTabId === tabId || lease.ownedTabIds.has(tabId)));
 }
+function isOwnedTab(tabId) {
+  return [...automationSessions.values()].some((lease) => lease.owned && (lease.preferredTabId === tabId || lease.ownedTabIds.has(tabId)));
+}
 function makeSession(key, session) {
   const ownership = session.owned ? "owned" : "borrowed";
   const ownedTabIds = new Set(session.owned ? session.ownedTabIds ?? [] : []);
@@ -3560,7 +3581,7 @@ function initialize() {
   if (initialized) return;
   initialized = true;
   chrome.alarms.create("keepalive", { periodInMinutes: 0.5 });
-  registerListeners();
+  registerListeners(isOwnedTab);
   try {
     const registerFrameTracking$1 = registerFrameTracking;
     registerFrameTracking$1?.();
