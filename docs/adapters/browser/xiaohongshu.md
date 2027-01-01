@@ -137,6 +137,8 @@ Creator Center commands observe only the requested analytics endpoints while the
 > `user-info` reads the profile store (`user.userPageData`, falling back to `__INITIAL_STATE__.user.userPageData`) after `userFetchingStatus` finishes loading, so it needs no signed API call: `fans` / `follows` / `likes_collects` are numbers, `following` is a boolean derived from `follow_status` (`none|follows|fans|both`), and `notes_count` is `null` because the web profile does not expose it.
 > `search --type user` drives the search page's own `search` store (`getUserLists` / `loadMoreUsers`, the "用户" tab) instead of replaying the signed user-search request, deduplicates results by `user_id` across pages, and returns `user_id`, `nickname`, `red_id`, `avatar`, `desc`, `fans`, `notes_count`, `followed`, `url`; counts are numbers, unknown values are `null` (the user-search API carries no bio, so `desc` is usually `null`). Note-only filter flags (`--sort`, `--note-type`, `--publish-time`, `--scope`, `--location`) are rejected with `ArgumentError` when `--type user` is passed. Pass a `user_id` on to `user-info` for the full profile card.
 
+When a video note exposes an unfamiliar MP4 stream group, download checks its bounded container metadata before downloading. If the video cannot be identified, download reports a failure rather than saving only the cover image.
+
 ## Prerequisites
 
 - Chrome running and **logged into** xiaohongshu.com

@@ -8,6 +8,7 @@
  */
 import { cli, Strategy } from '@jackwener/opencli/registry';
 import { NOTE_MEDIA_JS, mediaUrl, validatedNoteMedia } from './note-media.js';
+import { probeVideoEntry } from './mp4-entry.js';
 import { downloadMedia } from '@jackwener/opencli/download/media-download';
 import { CommandExecutionError, EmptyResultError } from '@jackwener/opencli/errors';
 import { readXhsDetailPage } from './risk-control.js';
@@ -25,7 +26,7 @@ export function buildDownloadExtractJs(noteId, cookieRoot = 'xiaohongshu.com') {
         if (!allowed.includes(location.origin) || !/^[a-f0-9]{24}$/i.test(noteId)
             || (expected && expected !== noteId)) return { noteId: '', media: [] };
         const root = document.querySelector('#noteContainer') || document;
-        return { noteId, media: ${NOTE_MEDIA_JS}(noteId, root) };
+        return { noteId, ...${NOTE_MEDIA_JS}(noteId, root) };
     })()`;
 }
 
@@ -74,11 +75,22 @@ export async function runDownload(page, kwargs, siteConfig = XHS_DOWNLOAD_SITE) 
         || (/^[a-f0-9]+$/i.test(noteId) && resolvedNoteId !== noteId)) {
         throw new CommandExecutionError(`${displayName} did not resolve the requested note. Check the signed URL.`);
     }
-    if (data.media.length === 0) {
+    const media = validatedNoteMedia(data.media, displayName);
+    if (data.hasVideo && !media.some(item => item.type === 'video')) {
+        const url = mediaUrl(data.probe?.url);
+        const result = url ? await probeVideoEntry(url, data.probe.size) : null;
+        if (result?.status === 'identified') {
+            media.unshift({ type: 'video', url });
+        } else {
+            const reason = result?.reason || (data.unsupportedStream ? 'unsupported video stream' : 'no usable video source');
+            throw new CommandExecutionError(displayName + ': ' + reason + '. No files downloaded.',
+                'Inspect the note with ' + site + ' note. Cover images alone do not represent the video.');
+        }
+    }
+    if (media.length === 0) {
         throw new EmptyResultError(commandLabel, `No downloadable media found on this ${site === 'rednote' ? 'rednote ' : ''}note.`);
     }
     // CDN URLs carry their own authorization. Do not export the user's session.
-    const media = validatedNoteMedia(data.media, displayName);
     return downloadMedia(media, {
         output,
         subdir: resolvedNoteId,
