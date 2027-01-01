@@ -139,7 +139,8 @@ Omitting `--dry-run` publishes the posts in order. The delay defaults to 3,000 m
 
 - Timeline-shaped commands emit `media_durations`, index-aligned 1:1 with `media_urls`: video length in milliseconds, `0` for photos
 - Video `media_urls` point at the highest-bitrate mp4 variant X offers (previously the lowest, 480x270)
-- `followers --verified` reads the Verified Followers tab (GraphQL `BlueVerifiedFollowers`) instead of the Followers tab: same columns, only followers with a blue check
+- `notifications` and `followers` read both the previous x.com client and the 2026 one. A refusal by X is a typed error, never an empty list
+- `followers --verified` reads the Verified Followers tab instead of the Followers tab: same columns, only followers with a blue check
 - On another account, X lists mutual follows first on both the Followers and Following tabs, so the first rows of `followers` and `following` often match; the lists diverge after those
 - X serves only the first page of another account's followers (about 70 rows, 20 with `--verified`) and marks the timeline as ended, as on x.com itself, so a higher `--limit` returns no more rows there
 - `tweets` surfaces the original post behind reposts as `retweeted_tweet` (`null` for non-reposts or tombstoned originals) and supports `--expand-urls` to replace `t.co` links in `text`, `quoted_tweet.text`, and `retweeted_tweet.text`

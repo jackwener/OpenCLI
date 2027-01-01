@@ -52,7 +52,14 @@ function followersPayload(users, cursor, { terminateBottom = false } = {}) {
     };
 }
 
+const capture = (operation, body, overrides = {}) => ({
+    url: `https://x.com/i/api/graphql/id/${operation}?variables=%7B%7D`, method: 'GET',
+    responseStatus: 200, responsePreview: JSON.stringify(body), captureComplete: true, ...overrides,
+});
+
+/** Batches hold response bodies of `operation`, or whole `capture` entries. */
 function createFollowersPage(captureBatches, {
+    operation = 'Followers',
     ct0 = 'token',
     profileHandle = 'viewer',
     currentPath = '/elonmusk/followers',
@@ -61,10 +68,9 @@ function createFollowersPage(captureBatches, {
         goto: vi.fn().mockResolvedValue(undefined),
         wait: vi.fn().mockResolvedValue(undefined),
         getCookies: vi.fn(async () => (ct0 ? [{ name: 'ct0', value: ct0 }, { name: 'twid', value: 'u%3D42' }] : [])),
-        installInterceptor: vi.fn().mockResolvedValue(undefined),
-        waitForCapture: vi.fn().mockResolvedValue(undefined),
+        startNetworkCapture: vi.fn().mockResolvedValue(true),
         autoScroll: vi.fn().mockResolvedValue(undefined),
-        getInterceptedRequests: vi.fn(async () => captureBatches.shift() || []),
+        readNetworkCapture: vi.fn(async () => (captureBatches.shift() || []).map((item) => (item.url ? item : capture(operation, item)))),
         evaluate: vi.fn(async (script) => {
             const text = String(script);
             if (text.includes('placeholder.json')) return null;
@@ -136,7 +142,7 @@ describe('twitter followers helpers', () => {
 });
 
 describe('twitter followers command', () => {
-    it('intercepts the canonical Followers operation, paginates, deduplicates, and respects limit', async () => {
+    it('paginates, deduplicates, and respects limit', async () => {
         const command = getRegistry().get('twitter/followers');
         const page = createFollowersPage([
             [followersPayload(['alice', 'bob'], 'cursor-1')],
@@ -146,25 +152,22 @@ describe('twitter followers command', () => {
         const rows = await command.func(page, { user: '@elonmusk', limit: 3 });
 
         expect(rows.map((row) => row.screen_name)).toEqual(['alice', 'bob', 'carol']);
-        expect(page.installInterceptor).toHaveBeenCalledWith('/Followers?');
         expect(page.autoScroll).toHaveBeenCalledTimes(1);
-        expect(page.waitForCapture).toHaveBeenCalledTimes(2);
         const navigation = page.evaluate.mock.calls.find(([script]) => String(script).includes('history.pushState'));
         expect(String(navigation?.[0])).toContain('/elonmusk/followers');
         expect(String(navigation?.[0])).not.toContain('verified_followers');
     });
 
-    it('reads the Verified Followers tab through BlueVerifiedFollowers with --verified', async () => {
+    it('reads the Verified Followers tab with --verified', async () => {
         const command = getRegistry().get('twitter/followers');
         const page = createFollowersPage([
             [followersPayload(['carrier', 'monkey'], 'cursor-1')],
             [followersPayload(['monkey', 'stephen'], null)],
-        ], { currentPath: '/paulg/verified_followers' });
+        ], { operation: 'BlueVerifiedFollowers', currentPath: '/paulg/verified_followers' });
 
         const rows = await command.func(page, { user: 'paulg', limit: 10, verified: true });
 
         expect(rows.map((row) => row.screen_name)).toEqual(['carrier', 'monkey', 'stephen']);
-        expect(page.installInterceptor.mock.calls).toEqual([['/BlueVerifiedFollowers?']]);
         expect(page.autoScroll).toHaveBeenCalledTimes(1);
         const navigation = page.evaluate.mock.calls.find(([script]) => String(script).includes('history.pushState'));
         expect(String(navigation?.[0])).toContain('"/paulg/verified_followers"');
@@ -172,7 +175,7 @@ describe('twitter followers command', () => {
 
     it('fails when --verified navigation does not land on the Verified Followers tab', async () => {
         const command = getRegistry().get('twitter/followers');
-        const page = createFollowersPage([[followersPayload(['carrier'], null)]], { currentPath: '/paulg/followers' });
+        const page = createFollowersPage([[followersPayload(['carrier'], null)]], { operation: 'BlueVerifiedFollowers', currentPath: '/paulg/followers' });
 
         await expect(command.func(page, { user: 'paulg', limit: 10, verified: true }))
             .rejects.toThrow('SPA navigation to Twitter verified followers failed');
@@ -180,7 +183,7 @@ describe('twitter followers command', () => {
 
     it('names the verified list when it comes back empty', async () => {
         const command = getRegistry().get('twitter/followers');
-        const page = createFollowersPage([[followersPayload([], null)]], { currentPath: '/nobody/verified_followers' });
+        const page = createFollowersPage([[followersPayload([], null)]], { operation: 'BlueVerifiedFollowers', currentPath: '/nobody/verified_followers' });
 
         const error = await command.func(page, { user: 'nobody', limit: 10, verified: true }).catch((err) => err);
 
@@ -191,12 +194,47 @@ describe('twitter followers command', () => {
     it('does not silently return partial rows when a continuation capture times out', async () => {
         const command = getRegistry().get('twitter/followers');
         const page = createFollowersPage([[followersPayload(['alice'], 'cursor-1')]]);
-        page.waitForCapture
-            .mockResolvedValueOnce(undefined)
-            .mockRejectedValueOnce(new Error('No network capture'));
 
         await expect(command.func(page, { user: 'elonmusk', limit: 10 }))
             .rejects.toBeInstanceOf(TimeoutError);
     });
 
+    it('reads the renamed operation and fields of the 2026 web client', async () => {
+        const command = getRegistry().get('twitter/followers');
+        const timeline = {
+            data: { user_result_by_screen_name: { result: { __typename: 'User', followers_timeline: { timeline: { instructions: [
+                { __typename: 'TimelineTerminateTimeline', direction: 'Bottom' },
+                { __typename: 'TimelineAddEntries', entries: [
+                    { entry_id: 'user-1', content: { __typename: 'TimelineTimelineItem', itemContent: { user_results: { result: {
+                        __typename: 'User', core: { screen_name: 'alice', name: 'Alice' }, profile_bio: { description: 'hi' }, verification: { is_blue_verified: true },
+                    } } } } },
+                    { entry_id: 'cursor-bottom-1', content: { __typename: 'TimelineTimelineCursor', cursor_type: 'Bottom', value: 'next' } },
+                ] },
+            ] } } } } },
+        };
+        const page = createFollowersPage([[timeline]], { operation: 'followersQuery' });
+
+        expect(await command.func(page, { user: 'elonmusk', limit: 10 })).toEqual([{ screen_name: 'alice', name: 'Alice', bio: 'hi', verified: true }]);
+    });
+
+    it('ignores rows and errors of similarly named operations', async () => {
+        const command = getRegistry().get('twitter/followers');
+        const page = createFollowersPage([[
+            capture('FollowersYouKnow', followersPayload(['mutual'], null)),
+            capture('userFollowersQuery', { errors: [{ message: 'Auxiliary failure' }] }),
+            capture('BlueVerifiedFollowers', followersPayload(['verified'], null)),
+            capture('Followers', null, { captureComplete: undefined, responsePreview: undefined }),
+        ], [followersPayload(['alice'], null)]]);
+
+        const rows = await command.func(page, { user: 'elonmusk', limit: 10 });
+
+        expect(rows.map((row) => row.screen_name)).toEqual(['alice']);
+    });
+
+    it('fails on an error or unreadable body of the requested operation', async () => {
+        const run = (entry) => getRegistry().get('twitter/followers').func(createFollowersPage([[entry]]), { user: 'elonmusk', limit: 10 });
+        await expect(run({ errors: [{ code: 88, message: 'Rate limit exceeded' }] })).rejects.toMatchObject({ code: 'RATE_LIMITED' });
+        await expect(run(capture('Followers', null, { responseStatus: 429, responsePreview: 'Too many requests' }))).rejects.toMatchObject({ code: 'RATE_LIMITED', exitCode: 75 });
+        await expect(run({ data: {} })).rejects.toThrow('without a timeline');
+    });
 });
