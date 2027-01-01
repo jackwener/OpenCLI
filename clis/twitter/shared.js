@@ -1,4 +1,4 @@
-import { ArgumentError, AuthRequiredError, CommandExecutionError } from '@jackwener/opencli/errors';
+import { ArgumentError, AuthRequiredError, CliError, CommandExecutionError, EXIT_CODES, LoginWallError } from '@jackwener/opencli/errors';
 import { TWITTER_BEARER_TOKEN } from './utils.js';
 
 const QUERY_ID_PATTERN = /^[A-Za-z0-9_-]+$/;
@@ -851,6 +851,56 @@ export function describeTwitterApiError(operation, status, extraHint) {
     }
     if (extraHint) suffix = `${suffix} (${extraHint})`;
     return `${prefix} — ${suffix}`;
+}
+
+// X also refuses with these GraphQL codes, sometimes under HTTP 200: 88 rate
+// limit, 226 request looks automated, 326 account locked.
+export async function readTwitterResponse(response) {
+    const body = await response.json().catch((error) => { if (response.ok) throw error; return null; });
+    const refusal = [body?.errors].flat().find(error => [88, 226, 326].includes(error?.code))?.code;
+    const hasData = Object.values(body?.data ?? {}).some(value => value && Object.keys(value).length);
+    if (response.ok && (hasData || !refusal)) return body;
+    return { error: refusal ?? response.status, resetAt: response.headers?.get('x-rate-limit-reset') };
+}
+
+/** The same reading for a completed entry of the browser's network capture. */
+export async function readCapturedResponse({ responsePreview, responseStatus, responseHeaders }) {
+    // Only the header that is read: captured values can hold line breaks, which Response rejects.
+    const headers = Object.entries(responseHeaders ?? {}).filter(([name]) => name.toLowerCase() === 'x-rate-limit-reset');
+    return readTwitterResponse(new Response(responsePreview, { status: responseStatus, headers }));
+}
+
+/** Typed error for a response that `readTwitterResponse` reported as refused. */
+export function twitterApiError(operation, { error, resetAt }, extraHint) {
+    if (error === 'html') return new LoginWallError(`${operation}: X answered with a web page instead of data`, 200, '', '');
+    if (error === 'network') {
+        return new CliError('FETCH_ERROR', `${operation}: the connection to X failed before the full answer arrived`, 'Check the network connection and retry.', EXIT_CODES.TEMPFAIL);
+    }
+    if (error === 326) {
+        return new AuthRequiredError('x.com', `${operation}: X locked this account temporarily`, 'Open https://x.com/account/access in the browser and unlock the account before retrying.');
+    }
+    if (error === 226) {
+        return new CliError('RATE_LIMITED', `${operation}: X rejected the request as automated`, 'Stop write commands and check the account in the browser. The request was not retried.', EXIT_CODES.TEMPFAIL);
+    }
+    if (error === 429 || error === 88) {
+        const wait = Number(resetAt) > 0 ? `Wait until ${new Date(resetAt * 1000).toISOString()}` : 'Wait at least 15 minutes';
+        return new CliError('RATE_LIMITED', `${operation}: X rate limit reached`, `${wait} before retrying. The request was not retried.`, EXIT_CODES.TEMPFAIL);
+    }
+    return new CommandExecutionError(describeTwitterApiError(operation, error, extraHint));
+}
+
+/**
+ * Call when a page showed nothing. Throws if X refused, or never answered, one
+ * of the captured requests that should have filled it.
+ */
+export async function assertRequestsAnswered(page, isRelevant = () => true) {
+    for (const entry of await page.readNetworkCapture?.() ?? []) {
+        if (entry.method === 'OPTIONS' || !entry.captureComplete || !isRelevant(entry)) continue;
+        const operation = String(entry.url).split(/[?#]/)[0].split('/').pop();
+        const html = /^\s*</.test(entry.responsePreview ?? '');
+        const answer = await readCapturedResponse(entry).catch(() => ({ error: html ? 'html' : 'network' }));
+        if (answer?.error) throw twitterApiError(operation, answer);
+    }
 }
 
 export const __test__ = {
