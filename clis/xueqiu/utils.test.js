@@ -158,3 +158,83 @@ describe('Xueqiu discussion responses', () => {
         await expect(run(body, { type, status })).rejects.toMatchObject({ code: 'AUTH_REQUIRED' });
     });
 });
+
+import { sameOriginXueqiuUrl } from './utils.js';
+
+function recordingPage(body, requested) {
+    return {
+        evaluate: async script => new Function('fetch', `return (${script})`)(async (url) => {
+            requested.push(url);
+            return new Response(body, { status: 200, headers: { 'content-type': 'application/json' } });
+        }),
+    };
+}
+
+describe('Xueqiu same-origin page requests', () => {
+    it.each([
+        ['https://xueqiu.com/statuses/hot/listV3.json?source=hot&page=1', '/statuses/hot/listV3.json?source=hot&page=1'],
+        ['http://xueqiu.com/query/v1/search/stock.json?code=AAPL', '/query/v1/search/stock.json?code=AAPL'],
+        ['https://www.xueqiu.com/query/v1/symbol/search/status?symbol=SH600519', '/query/v1/symbol/search/status?symbol=SH600519'],
+        ['https://xueqiu.com/path#frag', '/path#frag'],
+    ])('rewrites apex xueqiu URL %s to a same-origin path %s', (input, expected) => {
+        expect(sameOriginXueqiuUrl(input)).toBe(expected);
+    });
+
+    it.each([
+        'https://stock.xueqiu.com/v5/stock/portfolio/list.json?category=1',
+        'https://example.com/statuses/hot/listV3.json',
+        'https://notxueqiu.com/path',
+        'https://xueqiu.com.evil.example/path',
+    ])('leaves non-page-origin URL %s unchanged', (input) => {
+        expect(sameOriginXueqiuUrl(input)).toBe(input);
+    });
+
+    it('issues same-origin relative paths from the shared page fetch helper', async () => {
+        const requested = [];
+        await expect(fetchXueqiuJson(
+            recordingPage('{"list":[]}', requested),
+            'https://xueqiu.com/statuses/hot/listV3.json?source=hot&page=1',
+        )).resolves.toEqual({ list: [] });
+        expect(requested).toEqual(['/statuses/hot/listV3.json?source=hot&page=1']);
+    });
+
+    it('keeps absolute stock.xueqiu.com URLs untouched in page requests', async () => {
+        const requested = [];
+        await fetchXueqiuJson(
+            recordingPage('{"stocks":[]}', requested),
+            'https://stock.xueqiu.com/v5/stock/portfolio/list.json?category=1',
+        );
+        expect(requested).toEqual(['https://stock.xueqiu.com/v5/stock/portfolio/list.json?category=1']);
+    });
+
+    it('routes xueqiu search through the current stock search endpoint', async () => {
+        const requested = [];
+        const page = {
+            ...recordingPage('{"stocks":[{"code":"SH600519","name":"贵州茅台","exchange":"SH","current":1500,"percentage":1.23}]}', requested),
+            goto: async () => {},
+        };
+        const command = getRegistry().get('xueqiu/search');
+        const rows = await command.func(page, { query: '茅台', limit: 2 });
+        expect(requested).toEqual(['/query/v1/search/stock.json?code=%E8%8C%85%E5%8F%B0&size=2']);
+        expect(rows).toEqual([{
+            symbol: 'SH600519',
+            name: '贵州茅台',
+            exchange: 'SH',
+            price: 1500,
+            changePercent: '1.23%',
+            url: 'https://xueqiu.com/S/SH600519',
+        }]);
+    });
+
+    it('issues xueqiu hot through a same-origin relative path', async () => {
+        const requested = [];
+        const page = {
+            ...recordingPage('{"list":[{"description":"hi","fav_count":2,"user":{"id":7,"screen_name":"alice"},"id":9}]}', requested),
+            goto: async () => {},
+        };
+        const command = getRegistry().get('xueqiu/hot');
+        const rows = await command.func(page, { limit: 1 });
+        expect(requested).toEqual(['/statuses/hot/listV3.json?source=hot&page=1']);
+        expect(rows[0]).toMatchObject({ rank: 1, author: 'alice', text: 'hi', likes: 2, url: 'https://xueqiu.com/7/9' });
+    });
+});

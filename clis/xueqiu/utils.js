@@ -40,16 +40,33 @@ export function responseSummary(response) {
     return `HTTP ${Number(response?.status) || 0}; content-type=${type || 'unknown'}; JSON=${json === null ? 'null' : Array.isArray(json) ? 'array' : typeof json}; keys=[${keys}]`;
 }
 
+const XUEQIU_PAGE_ORIGIN = /^https?:\/\/(?:www\.)?xueqiu\.com(?=[/?#]|$)/i;
+
+/**
+ * Convert an apex/www xueqiu.com URL to a same-origin relative path.
+ * `page.goto('https://xueqiu.com')` lands on `https://www.xueqiu.com`, so an
+ * absolute apex fetch from the page context is cross-origin and fails. Relative
+ * paths resolve against the document's actual origin; other hosts (e.g.
+ * stock.xueqiu.com) keep their absolute URL.
+ */
+export function sameOriginXueqiuUrl(url) {
+    const raw = String(url);
+    if (!XUEQIU_PAGE_ORIGIN.test(raw)) return raw;
+    const rest = raw.replace(XUEQIU_PAGE_ORIGIN, '');
+    return rest.startsWith('/') ? rest : `/${rest}`;
+}
+
 // Comments can report partial progress after a failed later page. Keep the
 // transport shared and leave the per-page decision to the consumer.
 export async function fetchXueqiuResponse(page, url, init = {}) {
+    const targetUrl = sameOriginXueqiuUrl(url);
     let result;
     try {
         result = await page.evaluate(`(async () => {
             const controller = new AbortController();
             const timer = setTimeout(() => controller.abort(), 30000);
             try {
-                const res = await fetch(${JSON.stringify(url)}, { ...${JSON.stringify(init)}, credentials: 'include', signal: controller.signal });
+                const res = await fetch(${JSON.stringify(targetUrl)}, { ...${JSON.stringify(init)}, credentials: 'include', signal: controller.signal });
                 const text = await res.text();
                 let json = null;
                 try { json = JSON.parse(text, ${preserveLargeId.toString()}); } catch {}
