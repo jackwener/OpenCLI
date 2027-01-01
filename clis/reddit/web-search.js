@@ -1,7 +1,7 @@
 // Runs in the page context; redditFetchJson (./api.js) is injected by the caller.
 export async function fetchRankedRedditSearch(query, subreddit, sort, time, limit, legacyPath) {
     const origin = 'https://www.reddit.com';
-    const params = new URLSearchParams({ q: query, type: 'posts', sort, t: time });
+    const params = new URLSearchParams({ q: query, type: 'posts', sort, t: time, disableSpellCorrection: 'true' });
     if (subreddit) params.set('restrict_sr', '1');
     let next = `${subreddit ? '/r/' + encodeURIComponent(subreddit) : ''}/search/?${params}`;
     const matchesFilters = url => ['q', 'sort', 't', 'type'].every(key =>
@@ -100,7 +100,6 @@ export async function fetchRankedRedditSearch(query, subreddit, sort, time, limi
             if (!listingRows.get(id)) listingRows.set(id, readCard(unit, id, context));
             if (listingRows.size === limit) break;
         }
-        if (listingRows.size >= limit) { next = ''; break; }
         // Only markup incompatibility on the first page can use the legacy API.
         // Auth, rate limits, transport failures and partial-page failures are terminal.
         if (!units.length) {
@@ -113,6 +112,7 @@ export async function fetchRankedRedditSearch(query, subreddit, sort, time, limi
             const legacy = await listing(legacyPath, legacyPath.split('?')[0]);
             return legacy.kind === 'ok' ? { ...legacy, fallback: true } : legacy;
         }
+        // A corrected query can surface only in the next link, even when this page fills the limit.
         const cursors = new Set();
         for (const partial of doc.querySelectorAll('faceplate-partial[src]')) {
             const raw = partial.getAttribute('src');
@@ -122,6 +122,7 @@ export async function fetchRankedRedditSearch(query, subreddit, sort, time, limi
             if (url.origin !== origin || url.username || url.password) return { kind: 'malformed', detail: 'web search returned an unsafe pagination URL' };
             if (!url.searchParams.get('cursor')) continue;
             if (!matchesFilters(url)) return { kind: 'malformed', detail: 'web search pagination changed filters' };
+            if (url.searchParams.has('q')) url.searchParams.set('disableSpellCorrection', 'true');
             cursors.add(url.pathname + url.search);
         }
         if (cursors.size > 1) return { kind: 'malformed', detail: 'web search has ambiguous pagination cursors' };
