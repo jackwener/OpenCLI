@@ -14,16 +14,19 @@
  * - a stale preferred profile falls back to the only connected profile
  * - /status resolves multi-profile ambiguity through preferredContextId
  * - a legacy `localhost` extension dialing [::1] reaches the same daemon
+ * - repeated short-lived CLI processes stay attributable after they exit
  * - graceful shutdown flushes structured 503s instead of dropping sockets
  *
  * Runs a disposable copy on its own port, even if a developer daemon is live.
  */
 
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { once } from 'node:events';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { createServer } from 'node:net';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { installTestBridge, type TestBridge } from './bridge-install.js';
 import WebSocket from 'ws';
 
@@ -445,6 +448,74 @@ describe('daemon transport contracts (real daemon)', () => {
       ).toBe(false);
     } finally {
       ext.close();
+    }
+  });
+
+  it('attributes repeated short-lived clients to their parent after they exit and close their sessions', async () => {
+    const extA = new FakeExtension();
+    const extB = new FakeExtension();
+    await extA.connect('ctx-callers-a');
+    await extB.connect('ctx-callers-b', '1.0.22', '127.0.0.1', FAKE_EXT_ID_B);
+    const callers = async (contextId: string) =>
+      ((await getStatus())?.recentCallers ?? []).filter((entry: any) => entry.contextId === contextId);
+    // The real client in a real, already-exited child: this test process is the parent.
+    const client = pathToFileURL(path.join(install.app, 'dist/src/browser/daemon-client.js')).href;
+    const runOnce = async (contextId: string): Promise<number> => {
+      const script = `
+        const { sendCommand } = await import(${JSON.stringify(client)});
+        const target = { surface: 'adapter', session: 'site:demo:' + crypto.randomUUID(), contextId: ${JSON.stringify(contextId)} };
+        await sendCommand('exec', { ...target, code: '1' });
+        await sendCommand('close-window', target);`;
+      const child = spawn(process.execPath, ['--input-type=module', '-e', script], {
+        env: { ...process.env, ...install.env }, stdio: 'ignore',
+      });
+      expect((await once(child, 'exit'))[0]).toBe(0);
+      return child.pid!;
+    };
+    try {
+      const pids = [await runOnce('ctx-callers-a'), await runOnce('ctx-callers-a'), await runOnce('ctx-callers-a')];
+      await runOnce('ctx-callers-b');
+
+      const status = await getStatus();
+      expect(status.pending).toBe(0);
+      expect(status.sessionActivity.filter((entry: any) => entry.key.startsWith('ctx-callers-'))).toEqual([]);
+
+      const [caller, ...rest] = await callers('ctx-callers-a');
+      expect(rest).toEqual([]);
+      expect(caller).toMatchObject({
+        surface: 'adapter', session: 'site:demo', lastPid: pids[2], lastParentPid: process.pid,
+        invocationCount: 3, sameParentCount: 3, inFlight: false,
+      });
+      expect(caller.lastIntervalMs).toBeGreaterThan(0);
+      expect(await callers('ctx-callers-b')).toEqual([
+        expect.objectContaining({ lastParentPid: process.pid, invocationCount: 1, lastIntervalMs: null }),
+      ]);
+
+      // The parent pid is removed before forwarding; everything else is sent to the extension unchanged.
+      expect(extA.received.length).toBeGreaterThan(0);
+      expect(extA.received.filter((cmd) => 'parentPid' in cmd)).toEqual([]);
+      const wire = {
+        id: `cmd_4321_${Date.now()}_1`, action: 'exec', code: '1', session: 'wire', surface: 'browser',
+        contextId: 'ctx-callers-a', runId: 'run_4321_1_a', command: 'demo list', access: 'read', timeout: 30,
+      };
+      await postCommand({ ...wire, parentPid: 4242 });
+      expect(extA.received.at(-1)).toEqual(wire);
+      expect((await callers('ctx-callers-a')).find((entry: any) => entry.session === 'wire'))
+        .toMatchObject({ lastPid: 4321, lastParentPid: 4242 });
+
+      // An older client reports no parent; its command is current until it settles.
+      extA.onCommand = () => null;
+      const id = `cmd_987654_${Date.now()}_1`;
+      const held = postCommand({ id, action: 'exec', code: '1', session: 'legacy', surface: 'browser', contextId: 'ctx-callers-a' });
+      await waitFor(() => extA.dispatchCountFor(id) === 1, 5_000, 'command was not dispatched');
+      const legacy = async () => (await callers('ctx-callers-a')).find((entry: any) => entry.session === 'legacy');
+      expect(await legacy()).toMatchObject({ lastPid: 987654, lastParentPid: null, sameParentCount: null, inFlight: true });
+      extA.send({ id, ok: true });
+      await held;
+      expect(await legacy()).toMatchObject({ lastPid: 987654, inFlight: false });
+    } finally {
+      extA.close();
+      extB.close();
     }
   });
 

@@ -1486,6 +1486,39 @@ describe('browser tab targeting commands', () => {
     expect(filteredOut.sessions.map((s: any) => s.session)).toEqual(['work']);
   });
 
+  it('reports recent callers separately from sessions, scoped to the selected profile and surface', async () => {
+    const caller = (contextId: string, surface: string, session: string) => ({
+      contextId, surface, session,
+      lastPid: 777, lastParentPid: 42, lastCommand: 'demo list',
+      invocationCount: 3, sameParentCount: 3,
+      firstInvocationAt: 1_700_000_000_000, lastInvocationAt: 1_700_000_092_000, lastIntervalMs: 46_000,
+      lastActivityAt: 1_700_000_093_000, inFlight: false,
+    });
+    const base = { ok: true, pid: 4242, uptime: 125, extensionConnected: true, contextId: 'ctx-1', pending: 0, sessionLeases: [], sessionActivity: [] };
+    mockFetchDaemonStatus.mockResolvedValueOnce({
+      ...base,
+      recentCallers: [caller('ctx-1', 'adapter', 'site:demo'), caller('ctx-1', 'browser', 'work'), caller('ctx-other', 'adapter', 'site:demo')],
+    });
+    mockSendCommand.mockResolvedValueOnce({ sessions: [] });
+    await createProgram('', '').parseAsync(['node', 'opencli', 'browser', 'session', 'list', '--surface', 'adapter']);
+
+    // Nothing is open or running, yet the repeated caller is still named.
+    expect(lastJsonLog().sessions).toEqual([]);
+    expect(lastJsonLog().recentCallers).toEqual([{
+      ...caller('ctx-1', 'adapter', 'site:demo'),
+      firstInvocationAt: '2023-11-14T22:13:20.000Z',
+      lastInvocationAt: '2023-11-14T22:14:52.000Z',
+      lastActivityAt: '2023-11-14T22:14:53.000Z',
+    }]);
+
+    // A daemon that predates the field must read as "not reported", not "no callers".
+    consoleLogSpy.mockClear();
+    mockFetchDaemonStatus.mockResolvedValueOnce(base);
+    mockSendCommand.mockResolvedValueOnce({ sessions: [] });
+    await createProgram('', '').parseAsync(['node', 'opencli', 'browser', 'session', 'list']);
+    expect(lastJsonLog()).not.toHaveProperty('recentCallers');
+  });
+
   it('degrades gracefully when an older extension rejects the sessions action and isolates leases by profile', async () => {
     mockFetchDaemonStatus.mockResolvedValueOnce({
       ok: true,

@@ -25,6 +25,8 @@ import {
 } from './daemon-transport.js';
 
 let _idCounter = 0;
+/** Captured at startup: a later read may name the reaper instead of the spawner. */
+const PARENT_PID = process.ppid;
 
 function generateId(): string {
   return `cmd_${process.pid}_${Date.now()}_${++_idCounter}`;
@@ -356,6 +358,8 @@ export interface DaemonCommand extends Partial<SlotPolicy> {
   runId?: string;
   /** Human command name (e.g. `chatgpt ask`) surfaced in the busy error. */
   command?: string;
+  /** Pid of the process that spawned this CLI. Daemon diagnostic, removed before the command is forwarded. */
+  parentPid?: number;
   /** Command access level; only 'write' commands take/hold a session lease. */
   access?: 'read' | 'write';
 }
@@ -478,6 +482,7 @@ async function sendCommandRaw(
       id,
       action,
       ...params,
+      parentPid: PARENT_PID,
       timeout: timeoutSeconds,
       deadlineAt,
       ...(contextId && { contextId }),

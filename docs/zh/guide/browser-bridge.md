@@ -129,6 +129,15 @@ opencli daemon stop      # 优雅关停
 
 Daemon 为常驻模式，会一直运行直到你显式停止（`opencli daemon stop`）或卸载包。
 
+### 排查重复调用
+
+如果没有命令在运行，却一直有程序调用 OpenCLI，请查看 `opencli daemon status` 或 `opencli browser session list` 中的 `recentCallers`。每条记录对应一个浏览器配置、surface 和会话（一次性及池化的适配器会话合并为 `site:<site>`）：
+
+- `lastParentPid` 是客户端上报的、启动最近一个 CLI 进程的父进程；客户端未上报时为 `null`。`lastPid` 对应的进程通常已经退出。
+- `invocationCount` 和 `lastIntervalMs` 是估算的调用次数和最近一次间隔。daemon 只按最近几个 PID 区分进程，PID 复用或大量进程交错时会有偏差。`sameParentCount` 是估算的、最近连续来自同一父进程的次数；如果一直是 1，每次调用很可能都由一个临时 shell 启动。
+- 只有 `inFlight` 表示当前状态，其余字段是 daemon 内存中的历史。记录在连续 24 小时没有活动后清除，超过 500 条时会更早淘汰最久未活动的记录；持续活跃的会话，累计次数可能跨越多天。
+- 命令在发给扩展之前就会记录，因此有记录不代表命令执行成功，也不能说明进程仍在运行或调试器仍已附加。PID 可能被复用，操作前请先核对进程。
+
 ## 扩展 ID 白名单（可选）
 
 默认情况下，本地 daemon 要求 `/ext` WebSocket 连接携带合法的 Chromium 扩展 `Origin`（`chrome-extension://<32位ID>`），拒绝缺失或畸形 `Origin`，并按 `(origin, contextId)` 隔离绑定，避免其他扩展顶替已有连接。

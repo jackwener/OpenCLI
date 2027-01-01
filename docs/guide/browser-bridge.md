@@ -189,6 +189,15 @@ opencli daemon stop      # Graceful shutdown
 
 The daemon is persistent — it stays alive until you explicitly stop it (`opencli daemon stop`) or uninstall the package.
 
+### Repeated invocations
+
+If something keeps calling OpenCLI while no command appears to be running, look at `recentCallers` in `opencli daemon status` or `opencli browser session list`. Each entry covers one profile, surface and session (one-shot and pooled adapter sessions are grouped as `site:<site>`):
+
+- `lastParentPid` is the process that spawned the last CLI process, as reported by that client. It is `null` for clients that do not report it. `lastPid` has usually exited already.
+- `invocationCount` and `lastIntervalMs` show roughly how often the session is called. Processes are told apart by the last few pids, so pid reuse or many overlapping processes can skew the numbers. `sameParentCount` estimates the latest consecutive calls with the same parent; if it stays at 1, a wrapper shell is probably starting each call.
+- `inFlight` is the only field about the present. The rest is history held in daemon memory. An entry is dropped after 24 hours without activity, or earlier if 500 newer entries push it out, so a session that stays active can have totals covering several days.
+- Commands are recorded just before they are sent to the extension, so an entry does not prove that a command succeeded. It also does not show that a process is alive or that a debugger is attached. Pids can be reused, so check the process before acting on it.
+
 ## Extension ID Allowlist (Optional)
 
 By default, the local daemon requires a valid Chromium extension `Origin` (`chrome-extension://<32-char-id>`), rejects connections with a missing or malformed `Origin`, and binds each active profile `contextId` to its owning extension origin.
