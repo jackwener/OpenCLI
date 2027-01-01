@@ -41314,6 +41314,93 @@
     "siteSession": "persistent"
   },
   {
+    "site": "vnexpress",
+    "name": "news",
+    "description": "Latest VnExpress headlines (RSS)",
+    "access": "read",
+    "domain": "vnexpress.net",
+    "strategy": "public",
+    "browser": false,
+    "args": [
+      {
+        "name": "limit",
+        "type": "int",
+        "default": 20,
+        "required": false,
+        "help": "Max headlines (1-50)"
+      }
+    ],
+    "columns": [
+      "rank",
+      "title",
+      "description",
+      "published_at",
+      "url"
+    ],
+    "type": "js",
+    "modulePath": "vnexpress/news.js",
+    "sourceFile": "vnexpress/news.js"
+  },
+  {
+    "site": "vnexpress",
+    "name": "topic",
+    "description": "VnExpress headlines for one topic (RSS)",
+    "access": "read",
+    "domain": "vnexpress.net",
+    "strategy": "public",
+    "browser": false,
+    "args": [
+      {
+        "name": "topic",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "RSS feed slug from https://vnexpress.net/rss",
+        "choices": [
+          "tin-moi-nhat",
+          "tin-noi-bat",
+          "tin-xem-nhieu",
+          "thoi-su",
+          "the-gioi",
+          "kinh-doanh",
+          "khoa-hoc-cong-nghe",
+          "giai-tri",
+          "the-thao",
+          "phap-luat",
+          "giao-duc",
+          "suc-khoe",
+          "gia-dinh",
+          "du-lich",
+          "bat-dong-san",
+          "oto-xe-may",
+          "goc-nhin",
+          "y-kien",
+          "tam-su",
+          "thu-gian",
+          "vne-go",
+          "spotlight"
+        ]
+      },
+      {
+        "name": "limit",
+        "type": "int",
+        "default": 20,
+        "required": false,
+        "help": "Max headlines (1-50)"
+      }
+    ],
+    "columns": [
+      "rank",
+      "title",
+      "description",
+      "published_at",
+      "url"
+    ],
+    "type": "js",
+    "modulePath": "vnexpress/topic.js",
+    "sourceFile": "vnexpress/topic.js"
+  },
+  {
     "site": "wanfang",
     "name": "search",
     "description": "万方数据论文搜索",
