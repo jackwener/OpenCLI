@@ -156,6 +156,7 @@ export default defineConfig({
                 { text: 'Juejin', link: '/adapters/browser/juejin' },
                 { text: 'Dictionary', link: '/adapters/browser/dictionary' },
                 { text: 'BBC', link: '/adapters/browser/bbc' },
+                { text: 'VnExpress', link: '/adapters/browser/vnexpress' },
                 { text: 'Apple Podcasts', link: '/adapters/browser/apple-podcasts' },
                 { text: 'Xiaoyuzhou', link: '/adapters/browser/xiaoyuzhou' },
                 { text: 'Yahoo Finance', link: '/adapters/browser/yahoo-finance' },
