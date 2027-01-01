@@ -1,6 +1,6 @@
 import { CommandExecutionError } from '@jackwener/opencli/errors';
 import { Strategy } from '@jackwener/opencli/registry';
-import { assertUsableState, buildProvenance, cleanText, extractAsin, extractCategoryNodeId, extractReviewCountFromCardText, firstMeaningfulLine, gotoAndReadState, isRankingPaginationUrl, normalizeProductUrl, parsePriceText, parseRatingValue, parseReviewCount, resolveRankingUrl, toAbsoluteAmazonUrl, uniqueNonEmpty, } from './shared.js';
+import { RATING_SELECTOR, assertUsableState, buildProvenance, cleanText, extractAsin, extractCategoryNodeId, extractReviewCountFromCardText, firstMeaningfulLine, gotoAndReadState, isRankingPaginationUrl, normalizeProductUrl, parsePriceText, parseRatingValue, parseReviewCount, resolveRankingUrl, toAbsoluteAmazonUrl, uniqueNonEmpty, } from './shared.js';
 function parseRank(rawRank, fallback) {
     const normalized = cleanText(rawRank);
     const match = normalized.match(/(\d{1,4})/);
@@ -107,8 +107,10 @@ async function readRankingPage(page, listType, url) {
           || card.querySelector('.a-color-price')?.textContent
           || '',
         rating_text:
-          card.querySelector('[aria-label*="out of 5 stars"]')?.getAttribute('aria-label')
-          || '',
+          (() => {
+            const node = card.querySelector(${JSON.stringify(RATING_SELECTOR)});
+            return node ? (node.getAttribute('aria-label') || node.textContent || '') : '';
+          })(),
         review_count_text:
           card.querySelector('a[href*="#customerReviews"]')?.textContent
           || card.querySelector('.a-size-small')?.textContent

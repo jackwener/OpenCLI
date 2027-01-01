@@ -1,9 +1,15 @@
 import { CommandExecutionError } from '@jackwener/opencli/errors';
 import { cli, Strategy } from '@jackwener/opencli/registry';
-import { buildProvenance, buildSearchUrl, cleanText, extractAsin, normalizeProductUrl, parsePriceText, parseRatingValue, parseReviewCount, assertUsableState, gotoAndReadState, } from './shared.js';
+import { RATING_SELECTOR, buildProductUrlForSource, buildProvenance, buildSearchUrl, cleanText, extractAsin, normalizeProductUrl, parsePriceText, parseRatingValue, parseReviewCount, assertUsableState, gotoAndReadState, } from './shared.js';
+const SPONSORED_LABEL_PATTERN = /sponsored|スポンサー|gesponsert|sponsorisé|patrocinado|sponsorizzato/i;
 function normalizeSearchCandidate(candidate, rank, sourceUrl) {
     const productUrl = normalizeProductUrl(candidate.href);
     const asin = extractAsin(candidate.asin ?? '') ?? extractAsin(productUrl ?? '') ?? null;
+    // Sponsored cards link through /sspa/click redirects that hide the ASIN, so keep a
+    // canonical product URL only when the href itself identifies a product.
+    const canonicalProductUrl = productUrl && extractAsin(productUrl)
+        ? productUrl
+        : buildProductUrlForSource(asin, sourceUrl);
     const price = parsePriceText(candidate.price_text);
     const ratingText = cleanText(candidate.rating_text) || null;
     const reviewCountText = cleanText(candidate.review_count_text) || null;
@@ -12,7 +18,7 @@ function normalizeSearchCandidate(candidate, rank, sourceUrl) {
         rank,
         asin,
         title: cleanText(candidate.title) || null,
-        product_url: productUrl,
+        product_url: canonicalProductUrl,
         ...provenance,
         price_text: price.price_text,
         price_value: price.price_value,
@@ -36,11 +42,17 @@ async function readSearchPayload(page, query) {
         .map((card) => ({
           asin: card.getAttribute('data-asin') || '',
           title: card.querySelector('h2')?.textContent || '',
-          href: card.querySelector('a.a-link-normal[href*="/dp/"]')?.href || '',
+          href: card.querySelector('a[href*="/dp/"]')?.href
+            || card.querySelector('h2 a[href]')?.href
+            || card.querySelector('a[href*="/sspa/click"]')?.href
+            || '',
           price_text: card.querySelector('.a-price .a-offscreen')?.textContent || '',
-          rating_text: card.querySelector('[aria-label*="out of 5 stars"]')?.getAttribute('aria-label') || '',
+          rating_text: (() => {
+            const node = card.querySelector(${JSON.stringify(RATING_SELECTOR)});
+            return node ? (node.getAttribute('aria-label') || node.textContent || '') : '';
+          })(),
           review_count_text: card.querySelector('a[href*="#customerReviews"]')?.textContent || '',
-          sponsored: /sponsored/i.test(card.innerText || ''),
+          sponsored: new RegExp(${JSON.stringify(SPONSORED_LABEL_PATTERN.source)}, ${JSON.stringify(SPONSORED_LABEL_PATTERN.flags)}).test(card.innerText || ''),
           badge_texts: Array.from(card.querySelectorAll('.a-badge-text')).map((node) => node.textContent || ''),
         })),
     }))()

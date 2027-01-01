@@ -20,6 +20,22 @@ export const PRIMARY_PRICE_SELECTORS = [
     '#priceblock_dealprice',
     '#tp_price_block_total_price_ww',
 ];
+// The rating label is localized ("4.5 out of 5 stars", "4,5 von 5 Sternen",
+// "5つ星のうち4.5"), so match the locale-specific aria-label and fall back to the
+// icon's text alternative. Read the label with getAttribute('aria-label') first,
+// then textContent, because the icon element carries the aria-label.
+export const RATING_SELECTOR = [
+    '[aria-label*="out of 5 stars"]',
+    '[aria-label*="5つ星"]',
+    '[aria-label*="von 5"]',
+    '[aria-label*="sur 5"]',
+    '[aria-label*="de 5"]',
+    '[aria-label*="su 5"]',
+    '[aria-label*="van 5"]',
+    '[aria-label*="av 5"]',
+    '.a-icon-star-small .a-icon-alt',
+    '.a-icon-star .a-icon-alt',
+].join(', ');
 // Keep this explicit because these hosts are navigation targets in the user's
 // signed-in browser. A shape-only `amazon.<tld>` pattern also accepts unrelated
 // registrable domains such as amazon.shop or amazon.zip.
@@ -155,6 +171,16 @@ export function buildDiscussionUrl(input) {
     const host = amazonHostFromInput(input);
     return host ? `https://${host}/product-reviews/${asin}` : `${DISCUSSION_URL_PREFIX}${asin}`;
 }
+// Cards that link through a redirect (for example sponsored /sspa/click slots) still
+// carry the ASIN, so rebuild the canonical product URL on the marketplace of the page
+// the card was read from instead of dropping the row.
+export function buildProductUrlForSource(asin, sourceUrl) {
+    const normalizedAsin = extractAsin(asin);
+    if (!normalizedAsin)
+        return null;
+    const host = amazonHostFromInput(sourceUrl);
+    return host ? `https://${host}/dp/${normalizedAsin}` : `${PRODUCT_URL_PREFIX}${normalizedAsin}`;
+}
 function getRankingSpec(listType) {
     return AMAZON_RANKING_SPECS[listType];
 }
@@ -283,31 +309,96 @@ export function normalizeProductUrl(value) {
         return buildProductUrl(normalized);
     return toAbsoluteAmazonUrl(normalized);
 }
+// Amazon renders the same price in the visitor's currency and locale, for example
+// "$34.11", "￥1,527", "1,527円" or "JPY 3,093". Currency is matched as a symbol,
+// a localized prefix/suffix, or an ISO code so non-US marketplaces stay parseable.
+const CURRENCY_CODES = [
+    'USD', 'EUR', 'GBP', 'JPY', 'CAD', 'AUD', 'INR', 'BRL', 'MXN', 'SEK',
+    'PLN', 'TRY', 'AED', 'SAR', 'SGD', 'EGP', 'ZAR', 'CHF', 'NZD', 'DKK', 'NOK',
+].join('|');
+const CURRENCY_TOKENS = `US\\$|CA\\$|AU\\$|NZ\\$|R\\$|[$€£¥￥₹₺₩]|(?:${CURRENCY_CODES})\\b`;
+const PRICE_AMOUNT = '\\d+(?:[.,]\\d{3})*(?:[.,]\\d+)?';
+const PREFIXED_PRICE_RE = new RegExp(`(${CURRENCY_TOKENS})\\s*(${PRICE_AMOUNT})`, 'i');
+const SUFFIXED_PRICE_RE = new RegExp(`(${PRICE_AMOUNT})\\s*(円|${CURRENCY_TOKENS})`, 'i');
+const CURRENCY_SYMBOL_MAP = {
+    '$': 'USD',
+    'US$': 'USD',
+    'CA$': 'CAD',
+    'AU$': 'AUD',
+    'NZ$': 'NZD',
+    'R$': 'BRL',
+    '€': 'EUR',
+    '£': 'GBP',
+    '¥': 'JPY',
+    '￥': 'JPY',
+    '円': 'JPY',
+    '₹': 'INR',
+    '₺': 'TRY',
+    '₩': 'KRW',
+};
+function currencyFromToken(token) {
+    const normalized = cleanText(token);
+    if (/^[a-z]{3}$/i.test(normalized))
+        return normalized.toUpperCase();
+    return CURRENCY_SYMBOL_MAP[normalized] ?? null;
+}
+// Separators differ by locale: "1,527" and "1.527" are both 1527, while
+// "1,527.00" and "1.234,56" use the last separator as the decimal mark.
+function parsePriceAmount(raw) {
+    const compact = cleanText(raw).replace(/\s/g, '');
+    const lastComma = compact.lastIndexOf(',');
+    const lastDot = compact.lastIndexOf('.');
+    if (lastComma >= 0 && lastDot >= 0) {
+        const decimalSeparator = lastComma > lastDot ? ',' : '.';
+        const thousandsSeparator = decimalSeparator === ',' ? '.' : ',';
+        return Number.parseFloat(compact.split(thousandsSeparator).join('').replace(decimalSeparator, '.'));
+    }
+    const separator = lastComma >= 0 ? ',' : (lastDot >= 0 ? '.' : null);
+    if (!separator) {
+        return Number.parseFloat(compact);
+    }
+    const parts = compact.split(separator);
+    if (parts.length > 1 && parts.slice(1).every((part) => part.length === 3)) {
+        return Number.parseFloat(parts.join(''));
+    }
+    return Number.parseFloat(compact.replace(separator, '.'));
+}
+function joinPriceText(token, amount, tokenFirst) {
+    const separator = /^[a-z]/i.test(token) ? ' ' : '';
+    return tokenFirst ? `${token}${separator}${amount}` : `${amount}${separator}${token}`;
+}
 export function parsePriceText(text) {
     const normalized = cleanText(text);
-    const match = normalized.match(/([$€£])\s*(\d+(?:,\d{3})*(?:\.\d+)?)/);
-    if (!match) {
+    const prefixed = normalized.match(PREFIXED_PRICE_RE);
+    const suffixed = prefixed ? null : normalized.match(SUFFIXED_PRICE_RE);
+    if (!prefixed && !suffixed) {
         return {
             price_text: normalized || null,
             price_value: null,
             currency: null,
         };
     }
-    const currencyMap = {
-        '$': 'USD',
-        '€': 'EUR',
-        '£': 'GBP',
-    };
+    const token = prefixed ? prefixed[1] : suffixed[2];
+    const amount = prefixed ? prefixed[2] : suffixed[1];
+    const priceValue = parsePriceAmount(amount);
     return {
-        price_text: `${match[1]}${match[2]}`,
-        price_value: Number.parseFloat(match[2].replace(/,/g, '')),
-        currency: currencyMap[match[1]] ?? null,
+        price_text: joinPriceText(token, amount, Boolean(prefixed)),
+        price_value: Number.isFinite(priceValue) ? priceValue : null,
+        currency: currencyFromToken(token),
     };
 }
+// Rating labels are localized too: "3.9 out of 5 stars", "4,5 von 5 Sternen",
+// "4,5 sur 5 étoiles" and "5つ星のうち4.5" all describe the same 0-5 scale.
 export function parseRatingValue(text) {
     const normalized = cleanText(text);
-    const match = normalized.match(/(\d+(?:\.\d+)?)\s*out of 5/i);
-    return match ? Number.parseFloat(match[1]) : null;
+    const outOfFive = normalized.match(/(\d+(?:[.,]\d+)?)\s*(?:out of|von|sur|de|su|van|av|z)\s*5\b/i);
+    const japanese = outOfFive ? null : normalized.match(/5つ星のうち\s*(\d+(?:[.,]\d+)?)/);
+    const fraction = outOfFive || japanese ? null : normalized.match(/(\d+(?:[.,]\d+)?)\s*\/\s*5\b/);
+    const raw = outOfFive?.[1] ?? japanese?.[1] ?? fraction?.[1];
+    if (!raw)
+        return null;
+    const value = Number.parseFloat(raw.replace(',', '.'));
+    return Number.isFinite(value) ? value : null;
 }
 export function parseReviewCount(text) {
     const normalized = cleanText(text);
@@ -322,14 +413,15 @@ export function parseReviewCount(text) {
 }
 export function extractReviewCountFromCardText(text) {
     const normalized = cleanMultilineText(text);
-    const match = normalized.match(/out of 5 stars(?:, rating details)?\s*([\d,]+)/i);
+    const match = normalized.match(/out of 5 stars(?:, rating details)?\s*([\d,]+)/i)
+        ?? normalized.match(/5つ星のうち\s*\d+(?:[.,]\d+)?(?:、評価詳細)?\s*\(?([\d,]+)\)?/);
     if (match)
         return match[1];
     const numericLine = normalized
         .split('\n')
         .map((line) => cleanText(line))
-        .find((line) => /^[\d,]+$/.test(line));
-    return numericLine ?? null;
+        .find((line) => /^[\d,]+$/.test(line) || /^\([\d,]+\)$/.test(line));
+    return numericLine ? numericLine.replace(/[()]/g, '') : null;
 }
 export function isAmazonEntity(text) {
     const normalized = cleanText(text).toLowerCase();
@@ -346,7 +438,10 @@ export function trimRatingPrefix(text) {
     const normalized = cleanText(text);
     if (!normalized)
         return null;
-    return normalized.replace(/^\d+(?:\.\d+)?\s*out of 5 stars\s*/i, '').trim() || normalized;
+    return normalized
+        .replace(/^\d+(?:[.,]\d+)?\s*(?:out of|von|sur|de|su|van|av|z)\s*5(?:\s*stars?)?\s*/i, '')
+        .replace(/^5つ星のうち\s*\d+(?:[.,]\d+)?\s*/, '')
+        .trim() || normalized;
 }
 export function isRobotState(state) {
     const title = cleanText(state.title);
@@ -399,6 +494,7 @@ export const __test__ = {
     extractAsin,
     amazonHostFromInput,
     buildProductUrl,
+    buildProductUrlForSource,
     buildDiscussionUrl,
     normalizeProductUrl,
     canonicalizeAmazonUrl,
