@@ -399,26 +399,6 @@ describe('xiaohongshu download newer video stream groups', () => {
     const videoUrl = 'https://sns-video-bd.xhscdn.com/new-stream';
     const cover = 'https://sns-img-bd.xhscdn.com/cover.jpg';
     const signedNote = 'https://www.xiaohongshu.com/explore/' + id + '?xsec_token=fixture';
-    function box(type, ...parts) {
-        const payload = Buffer.concat(parts);
-        const head = Buffer.alloc(8);
-        head.writeUInt32BE(8 + payload.length);
-        head.write(type, 4);
-        return Buffer.concat([head, payload]);
-    }
-    function mp4(entry, configuration) {
-        const handler = Buffer.alloc(12);
-        handler.write('vide', 8);
-        const count = Buffer.alloc(8);
-        count.writeUInt32BE(1, 4);
-        const desc = box(entry, Buffer.alloc(78), box(configuration, Buffer.from([1])));
-        return Buffer.concat([
-            box('ftyp', Buffer.from('isom')),
-            box('mdat', Buffer.alloc(1024)),
-            box('moov', box('trak', box('mdia', box('hdlr', handler),
-                box('minf', box('stbl', box('stsd', count, desc)))))),
-        ]);
-    }
     function fixture(group, item, { drmType = 0, extraVideo = {} } = {}) {
         const dom = new JSDOM('<div id="noteContainer"><video></video></div>', {
             url: signedNote, runScripts: 'outside-only',
@@ -444,55 +424,39 @@ describe('xiaohongshu download newer video stream groups', () => {
             expect(result.media).toEqual([{ type: 'video', url: videoUrl }, { type: 'image', url: cover }]);
         } finally { dom.window.close(); }
     });
-    it.each([['EF4', 'avc1', 'avcC'], ['EF5', 'hvc1', 'hvcC']])(
-        'validates %s by its MP4 sample entry before invoking the downloader', async (group, entry, configuration) => {
-            const bytes = mp4(entry, configuration);
-            const { dom, page } = fixture(group, { format: 'mp4', videoCodec: group, size: bytes.length });
-            const fetchMock = vi.fn(async (url, options) => {
-                expect(url).toBe(videoUrl);
-                expect(options.credentials).toBe('omit');
-                expect(options.redirect).toBe('error');
-                const headers = new Headers(options.headers);
-                expect(headers.has('cookie')).toBe(false);
-                const [, begin, end] = /^bytes=(\d+)-(\d+)$/.exec(headers.get('range'));
-                const start = Number(begin), last = Number(end), n = last - start + 1;
-                expect(n).toBeLessThanOrEqual(8);
-                // The mdat header is inspected, but never its payload.
-                expect(start >= 20 && start < 1044).toBe(false);
-                return new Response(bytes.subarray(start, last + 1), { status: 206, headers: {
-                    'content-range': 'bytes ' + start + '-' + last + '/' + bytes.length,
-                    'content-length': String(n),
-                } });
-            });
-            vi.stubGlobal('fetch', fetchMock);
-            try {
-                await command.func(page, { 'note-id': signedNote });
-                expect(fetchMock).toHaveBeenCalled();
-                expect(mockDownloadMedia).toHaveBeenCalledWith([
-                    { type: 'video', url: videoUrl }, { type: 'image', url: cover },
-                ], expect.objectContaining({ subdir: id }));
-            } finally { vi.unstubAllGlobals(); dom.window.close(); }
-        },
-    );
-    it('fails instead of returning a cover-only success if the video cannot be identified', async () => {
-        const { dom, page } = fixture('EF4', { format: 'mp4', videoCodec: 'EF4', size: 4096 });
-        const fetchMock = vi.fn(async () => new Response(null, { status: 200 }));
-        vi.stubGlobal('fetch', fetchMock);
+    it.each(['EF4', 'EF5'])('downloads a declared MP4 stream group %s directly', async group => {
+        const { dom, page } = fixture(group, { format: 'mp4', videoCodec: group });
         try {
-            await expect(command.func(page, { 'note-id': signedNote })).rejects.toThrow('HTTP 200');
-            expect(mockDownloadMedia).not.toHaveBeenCalled();
-        } finally { vi.unstubAllGlobals(); dom.window.close(); }
+            await command.func(page, { 'note-id': signedNote });
+            expect(mockDownloadMedia).toHaveBeenCalledWith([
+                { type: 'video', url: videoUrl }, { type: 'image', url: cover },
+            ], expect.objectContaining({ subdir: id }));
+        } finally { dom.window.close(); }
     });
-    it('does not probe or fall back to alternate URLs when media is protected', async () => {
-        const { dom, page } = fixture('EF4', { format: 'mp4', videoCodec: 'EF4', size: 4096 }, {
+    it('retains direct URL fallback when an unfamiliar non-MP4 bucket is present', async () => {
+        const fallback = 'https://sns-video-bd.xhscdn.com/player';
+        const { dom, page } = fixture('unknown', { format: 'unknown' }, { extraVideo: { url: fallback } });
+        try {
+            await command.func(page, { 'note-id': signedNote });
+            expect(mockDownloadMedia).toHaveBeenCalledWith([
+                { type: 'video', url: fallback }, { type: 'image', url: cover },
+            ], expect.objectContaining({ subdir: id }));
+        } finally { dom.window.close(); }
+    });
+    it('fails instead of returning a cover-only success if no video source can be used', async () => {
+        const { dom, page } = fixture('unknown', { format: 'unknown' });
+        try {
+            await expect(command.func(page, { 'note-id': signedNote })).rejects.toThrow('No usable video source');
+            expect(mockDownloadMedia).not.toHaveBeenCalled();
+        } finally { dom.window.close(); }
+    });
+    it('does not fall back to alternate URLs when media is explicitly protected', async () => {
+        const { dom, page } = fixture('EF4', { format: 'mp4', videoCodec: 'EF4' }, {
             drmType: 1, extraVideo: { url: videoUrl, originVideoKey: 'fixture' },
         });
-        const fetchMock = vi.fn();
-        vi.stubGlobal('fetch', fetchMock);
         try {
             await expect(command.func(page, { 'note-id': signedNote })).rejects.toBeInstanceOf(CommandExecutionError);
-            expect(fetchMock).not.toHaveBeenCalled();
             expect(mockDownloadMedia).not.toHaveBeenCalled();
-        } finally { vi.unstubAllGlobals(); dom.window.close(); }
+        } finally { dom.window.close(); }
     });
 });

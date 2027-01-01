@@ -8,7 +8,6 @@
  */
 import { cli, Strategy } from '@jackwener/opencli/registry';
 import { NOTE_MEDIA_JS, mediaUrl, validatedNoteMedia } from './note-media.js';
-import { probeVideoEntry } from './mp4-entry.js';
 import { downloadMedia } from '@jackwener/opencli/download/media-download';
 import { CommandExecutionError, EmptyResultError } from '@jackwener/opencli/errors';
 import { readXhsDetailPage } from './risk-control.js';
@@ -77,15 +76,7 @@ export async function runDownload(page, kwargs, siteConfig = XHS_DOWNLOAD_SITE) 
     }
     const media = validatedNoteMedia(data.media, displayName);
     if (data.hasVideo && !media.some(item => item.type === 'video')) {
-        const url = mediaUrl(data.probe?.url);
-        const result = url ? await probeVideoEntry(url, data.probe.size) : null;
-        if (result?.status === 'identified') {
-            media.unshift({ type: 'video', url });
-        } else {
-            const reason = result?.reason || (data.unsupportedStream ? 'unsupported video stream' : 'no usable video source');
-            throw new CommandExecutionError(displayName + ': ' + reason + '. No files downloaded.',
-                'Inspect the note with ' + site + ' note. Cover images alone do not represent the video.');
-        }
+        throw new CommandExecutionError(displayName + ': No usable video source found; cover images alone do not represent the video.');
     }
     if (media.length === 0) {
         throw new EmptyResultError(commandLabel, `No downloadable media found on this ${site === 'rednote' ? 'rednote ' : ''}note.`);

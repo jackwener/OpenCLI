@@ -45,10 +45,9 @@ function extractNoteMedia(noteId, root, trusted) {
     const streams = video?.media?.stream;
     const candidates = [];
     const codecs = ['h264', 'h265', 'h266', 'av1'];
-    const unresolved = [];
     const protectedMedia = value => !!(value?.drmType || value?.drm || value?.isEncrypted || value?.encrypt || value?.encryptionType);
     const protectedNote = protectedMedia(video) || protectedMedia(video?.media) || protectedMedia(video?.media?.video);
-    let unknownStream = false;
+    let hasProtectedStream = protectedNote;
     let hasVideo = note?.type === 'video' || !!video?.url || protectedNote;
     for (const [codec, variants] of Object.entries(streams ?? {})) {
         const bucketRank = codecs.indexOf(codec);
@@ -56,41 +55,27 @@ function extractNoteMedia(noteId, root, trusted) {
         for (const item of variants) {
             if (item?.masterUrl) hasVideo = true;
             if (protectedNote || protectedMedia(item)) {
-                unknownStream = true;
+                hasProtectedStream = true;
                 continue;
             }
             const url = trusted(item?.masterUrl);
             if (!url) continue;
-            // Preserve legacy codec buckets. A new bucket must declare MP4;
-            // identify a missing or opaque codec name from its sample entry.
-            const legacy = bucketRank >= 0;
-            const encoding = typeof item.videoCodec === 'string' ? item.videoCodec.toLowerCase() : '';
-            const format = typeof item.format === 'string' ? item.format.toLowerCase() : '';
-            if (!legacy && format !== 'mp4') {
-                unknownStream = true;
-                continue;
-            }
-            const rank = legacy ? bucketRank : codecs.indexOf(encoding);
+            // Preserve legacy codec buckets. New groups must advertise MP4;
+            // an opaque codec label ranks last on equal quality.
+            if (bucketRank < 0 && String(item.format).toLowerCase() !== 'mp4') continue;
+            const codecRank = codecs.indexOf(String(item.videoCodec).toLowerCase());
+            const rank = bucketRank >= 0 ? bucketRank : codecRank >= 0 ? codecRank : codecs.length;
             const [w, h, bitrate] = [item.width, item.height, item.videoBitrate]
                 .map(value => Number.isFinite(+value) && +value > 0 ? +value : 0);
             const candidate = { url, rank, pixels: w * h, singleEdge: w && h ? 0 : w || h, bitrate };
-            if (rank < 0) {
-                unknownStream = true;
-                if (Number.isSafeInteger(item.size) && item.size > 0) {
-                    unresolved.push({ ...candidate, size: item.size });
-                }
-                continue;
-            }
             candidates.push(candidate);
         }
     }
-    const ranked = candidates.length ? candidates : unresolved;
-    ranked.sort((a, b) => b.pixels - a.pixels || b.singleEdge - a.singleEdge
+    candidates.sort((a, b) => b.pixels - a.pixels || b.singleEdge - a.singleEdge
         || a.rank - b.rank || b.bitrate - a.bitrate);
     const player = root?.querySelector('video');
     let url = candidates[0]?.url;
-    // Legacy aliases can point back to the same unidentified bytes.
-    if (!url && !unknownStream && !protectedNote) {
+    if (!url && !hasProtectedStream) {
         url = trusted(video?.url);
         const key = video?.originVideoKey || video?.consumer?.originVideoKey;
         if (!url && typeof key === 'string') {
@@ -102,8 +87,7 @@ function extractNoteMedia(noteId, root, trusted) {
     }
     const media = url ? [{ type: 'video', url }] : [];
     for (const url of images) media.push({ type: 'image', url });
-    const probe = !url && unresolved.length ? { url: unresolved[0].url, size: unresolved[0].size } : undefined;
-    return { media, probe, hasVideo: hasVideo || !!player || !!url, unsupportedStream: !url && (unknownStream || protectedNote) };
+    return { media, hasVideo: hasVideo || !!player || !!url };
 }
 
 export const NOTE_MEDIA_JS = `((id, root) => (${extractNoteMedia})(id, root, ${mediaUrl}))`;

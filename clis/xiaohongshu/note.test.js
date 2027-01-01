@@ -150,7 +150,7 @@ describe('xiaohongshu note', () => {
         } finally { dom.window.close(); }
     });
 
-    it('reports a video note without claiming a playable URL before the stream is identified', () => {
+    it('reports a video note even when its unsupported stream lacks a usable URL', () => {
         const id = '69c131c9000000002800be4c';
         const dom = new JSDOM(notePage({ title: 'Video note' }), {
             url: 'https://www.xiaohongshu.com/explore/' + id + '?xsec_token=fixture',
@@ -161,7 +161,7 @@ describe('xiaohongshu note', () => {
             imageList: [{ urlDefault: 'https://sns-img-bd.xhscdn.com/cover.jpg' }],
             video: { media: { stream: { EF4: [{
                 masterUrl: 'https://sns-video-bd.xhscdn.com/opaque',
-                format: 'mp4', videoCodec: 'EF4', size: 4096,
+                format: 'unknown', videoCodec: 'EF4',
             }] } } },
         } } } } };
         try {
