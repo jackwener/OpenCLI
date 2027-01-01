@@ -2,6 +2,7 @@ import { cli, Strategy } from '@jackwener/opencli/registry';
 import { ArgumentError, CommandExecutionError, EmptyResultError } from '@jackwener/opencli/errors';
 import {
     extractMedia,
+    extractTweetCounts,
     extractQuotedTweet,
     looksLikePrivateTwitterTimeline,
     normalizeTwitterScreenName,
@@ -173,10 +174,7 @@ function extractCollectionPost(result, seen) {
         author,
         name: user?.legacy?.name || user?.core?.name || '',
         text: tweet.note_tweet?.note_tweet_results?.result?.text || legacy.full_text || '',
-        likes: legacy.favorite_count || 0,
-        retweets: legacy.retweet_count || 0,
-        replies: legacy.reply_count || 0,
-        views: Number(tweet.views?.count) || 0,
+        ...extractTweetCounts(tweet),
         is_retweet: Boolean(legacy.retweeted_status_result),
         created_at: legacy.created_at || '',
         url: `https://x.com/${author}/status/${tweet.rest_id}`,

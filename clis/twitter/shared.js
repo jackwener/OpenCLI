@@ -755,6 +755,20 @@ export function expandTweetUrls(text, urlMap) {
     });
 }
 
+function parseTweetCount(value) {
+    if (typeof value === 'string' && /^[0-9]+$/.test(value)) value = Number(value);
+    return Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
+export function extractTweetCounts(tweet) {
+    return {
+        likes: parseTweetCount(tweet.legacy?.favorite_count),
+        retweets: parseTweetCount(tweet.legacy?.retweet_count),
+        replies: parseTweetCount(tweet.legacy?.reply_count),
+        views: parseTweetCount(tweet.views?.count),
+    };
+}
+
 /**
  * Extract the ORIGINAL tweet behind a repost.
  *
@@ -800,10 +814,7 @@ export function extractRetweetedTweet(tweet, { expandUrls = false } = {}) {
         author: rScreenName,
         name: rDisplayName,
         text: rText,
-        likes: rLegacy.favorite_count || 0,
-        retweets: rLegacy.retweet_count || 0,
-        replies: rLegacy.reply_count || 0,
-        views: Number(rTw.views?.count) || 0,
+        ...extractTweetCounts(rTw),
         created_at: typeof rLegacy.created_at === 'string' ? rLegacy.created_at : '',
         url: `https://x.com/${rScreenName}/status/${rId}`,
         has_media: rMedia.has_media,
