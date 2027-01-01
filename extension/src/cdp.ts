@@ -34,6 +34,8 @@ export type ConsoleMessageEntry = {
 
 /** Tabs OpenCLI opened for itself. Supplied by the worker that owns the leases. */
 let isOwnedTab: (tabId: number) => boolean = () => false;
+/** Owned tabs whose only viewport is the one OpenCLI gave them. */
+const sizedTabs = new Set<number>();
 
 const CONSOLE_BUFFER_LIMIT = 200;
 const openDialogs = new Map<number, TrackedDialogState>();
@@ -164,6 +166,28 @@ const networkCaptures = new Map<number, NetworkCaptureState>();
 const CDP_COMMAND_TIMEOUT_MS = 60_000;
 /** Health-check probe deadline — a blocked probe should fail fast. */
 const CDP_PROBE_TIMEOUT_MS = 2_000;
+/** A visible tab usually answers a capture within this time. */
+const CAPTURE_NUDGE_MS = 50;
+
+/**
+ * Page.captureScreenshot waits until Chrome presents the frame it forced. In a
+ * minimized window or an unselected tab nothing is presented, so it hangs until
+ * something else makes the browser compositor draw. Starting a screencast does,
+ * without touching the page or the window. One start can land too early, so
+ * repeat it until the capture settles.
+ */
+async function nudgeCapture(target: chrome.debugger.Debuggee, isPending: () => boolean): Promise<void> {
+  while (true) {
+    await new Promise(resolve => setTimeout(resolve, CAPTURE_NUDGE_MS));
+    if (!isPending()) return;
+    try {
+      await chrome.debugger.sendCommand(target, 'Page.startScreencast', { format: 'jpeg', quality: 1, maxWidth: 16, maxHeight: 16 });
+      await chrome.debugger.sendCommand(target, 'Page.stopScreencast');
+    } catch {
+      // A concurrent capture may hold the screencast. The capture reports real failures.
+    }
+  }
+}
 
 /**
  * chrome.debugger.sendCommand with a deadline. The underlying command cannot
@@ -185,8 +209,9 @@ export async function sendDebuggerCommand<T = unknown>(
 
   let timer: ReturnType<typeof setTimeout> | undefined;
   let interrupted: (() => void) | undefined;
+  let capturing = method === 'Page.captureScreenshot';
   try {
-    return await new Promise<T>((resolve, reject) => {
+    const result = await new Promise<T>((resolve, reject) => {
       if (signal) {
         interrupted = () => reject(new CommandFailure('command_result_unknown',
           'A native dialog interrupted the command. Its outcome is unknown.',
@@ -201,7 +226,11 @@ export async function sendDebuggerCommand<T = unknown>(
         : chrome.debugger.sendCommand(target, method, params);
       // A late debugger rejection is observed even after a timeout or dialog.
       (request as Promise<T>).then(resolve, reject);
+      if (capturing) void nudgeCapture(target, () => capturing);
     });
+    // Without this, the next document in the tab would load with a 0x0 viewport.
+    if (method === 'Emulation.clearDeviceMetricsOverride' && tabId && sizedTabs.has(tabId)) await giveViewport(tabId).catch(() => {});
+    return result;
   } catch (error) {
     if (method === 'Runtime.evaluate' && error instanceof Error && /Execution context was destroyed/i.test(error.message)) {
       throw new CommandFailure('command_result_unknown', 'The execution context was destroyed during evaluation.',
@@ -209,6 +238,7 @@ export async function sendDebuggerCommand<T = unknown>(
     }
     throw error;
   } finally {
+    capturing = false;
     if (timer !== undefined) clearTimeout(timer);
     if (interrupted) signal?.removeEventListener('abort', interrupted);
   }
@@ -249,19 +279,25 @@ async function checkAttachTarget(tabId: number): Promise<void> {
  * so nothing ever scrolls into view. Both overrides end with the attachment.
  */
 async function keepRendering(tabId: number): Promise<void> {
+  sizedTabs.delete(tabId);
   try {
     await sendDebuggerCommand({ tabId }, 'Emulation.setFocusEmulationEnabled', { enabled: true }, CDP_PROBE_TIMEOUT_MS);
     const { cssLayoutViewport } = await sendDebuggerCommand({ tabId }, 'Page.getLayoutMetrics', undefined, CDP_PROBE_TIMEOUT_MS) as {
       cssLayoutViewport?: { clientWidth: number };
     };
     if (cssLayoutViewport?.clientWidth === 0) {
-      await sendDebuggerCommand({ tabId }, 'Emulation.setDeviceMetricsOverride', {
-        width: 1280, height: 900, deviceScaleFactor: 0, mobile: false,
-      }, CDP_PROBE_TIMEOUT_MS);
+      sizedTabs.add(tabId);
+      await giveViewport(tabId);
     }
   } catch {
     // The page is still readable. Native input keeps its own visibility check.
   }
+}
+
+async function giveViewport(tabId: number): Promise<void> {
+  await sendDebuggerCommand({ tabId }, 'Emulation.setDeviceMetricsOverride', {
+    width: 1280, height: 900, deviceScaleFactor: 0, mobile: false,
+  }, CDP_PROBE_TIMEOUT_MS);
 }
 
 export async function ensureAttached(tabId: number, aggressiveRetry: boolean = false): Promise<void> {

@@ -152,6 +152,7 @@ async function inspectIdleWindow(url, role, reservedTabs, allowGroups) {
 
 const attached = /* @__PURE__ */ new Map();
 let isOwnedTab$1 = () => false;
+const sizedTabs = /* @__PURE__ */ new Set();
 const CONSOLE_BUFFER_LIMIT = 200;
 const openDialogs = /* @__PURE__ */ new Map();
 const consoleBuffers = /* @__PURE__ */ new Map();
@@ -220,6 +221,18 @@ const CDP_REQUEST_BODY_CAPTURE_LIMIT = 1 * 1024 * 1024;
 const networkCaptures = /* @__PURE__ */ new Map();
 const CDP_COMMAND_TIMEOUT_MS = 6e4;
 const CDP_PROBE_TIMEOUT_MS = 2e3;
+const CAPTURE_NUDGE_MS = 50;
+async function nudgeCapture(target, isPending) {
+  while (true) {
+    await new Promise((resolve) => setTimeout(resolve, CAPTURE_NUDGE_MS));
+    if (!isPending()) return;
+    try {
+      await chrome.debugger.sendCommand(target, "Page.startScreencast", { format: "jpeg", quality: 1, maxWidth: 16, maxHeight: 16 });
+      await chrome.debugger.sendCommand(target, "Page.stopScreencast");
+    } catch {
+    }
+  }
+}
 async function sendDebuggerCommand(target, method, params, timeoutMs = CDP_COMMAND_TIMEOUT_MS) {
   const tabId = resolveTabIdFromDebuggee(target);
   const needsPage = method === "Runtime.evaluate" || method === "Runtime.callFunctionOn" || method === "DOM.setFileInputFiles" || method === "Page.captureScreenshot" || method.startsWith("Input.");
@@ -231,8 +244,9 @@ async function sendDebuggerCommand(target, method, params, timeoutMs = CDP_COMMA
   );
   let timer;
   let interrupted;
+  let capturing = method === "Page.captureScreenshot";
   try {
-    return await new Promise((resolve, reject) => {
+    const result = await new Promise((resolve, reject) => {
       if (signal) {
         interrupted = () => reject(new CommandFailure(
           "command_result_unknown",
@@ -246,7 +260,11 @@ async function sendDebuggerCommand(target, method, params, timeoutMs = CDP_COMMA
       )), timeoutMs);
       const request = params === void 0 ? chrome.debugger.sendCommand(target, method) : chrome.debugger.sendCommand(target, method, params);
       request.then(resolve, reject);
+      if (capturing) void nudgeCapture(target, () => capturing);
     });
+    if (method === "Emulation.clearDeviceMetricsOverride" && tabId && sizedTabs.has(tabId)) await giveViewport(tabId).catch(() => {
+    });
+    return result;
   } catch (error) {
     if (method === "Runtime.evaluate" && error instanceof Error && /Execution context was destroyed/i.test(error.message)) {
       throw new CommandFailure(
@@ -257,6 +275,7 @@ async function sendDebuggerCommand(target, method, params, timeoutMs = CDP_COMMA
     }
     throw error;
   } finally {
+    capturing = false;
     if (timer !== void 0) clearTimeout(timer);
     if (interrupted) signal?.removeEventListener("abort", interrupted);
   }
@@ -291,19 +310,24 @@ async function checkAttachTarget(tabId) {
   }
 }
 async function keepRendering(tabId) {
+  sizedTabs.delete(tabId);
   try {
     await sendDebuggerCommand({ tabId }, "Emulation.setFocusEmulationEnabled", { enabled: true }, CDP_PROBE_TIMEOUT_MS);
     const { cssLayoutViewport } = await sendDebuggerCommand({ tabId }, "Page.getLayoutMetrics", void 0, CDP_PROBE_TIMEOUT_MS);
     if (cssLayoutViewport?.clientWidth === 0) {
-      await sendDebuggerCommand({ tabId }, "Emulation.setDeviceMetricsOverride", {
-        width: 1280,
-        height: 900,
-        deviceScaleFactor: 0,
-        mobile: false
-      }, CDP_PROBE_TIMEOUT_MS);
+      sizedTabs.add(tabId);
+      await giveViewport(tabId);
     }
   } catch {
   }
+}
+async function giveViewport(tabId) {
+  await sendDebuggerCommand({ tabId }, "Emulation.setDeviceMetricsOverride", {
+    width: 1280,
+    height: 900,
+    deviceScaleFactor: 0,
+    mobile: false
+  }, CDP_PROBE_TIMEOUT_MS);
 }
 async function ensureAttached(tabId, aggressiveRetry = false) {
   await checkAttachTarget(tabId);

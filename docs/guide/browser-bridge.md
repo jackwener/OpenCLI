@@ -212,12 +212,19 @@ If you need to run `opencli` on a remote server (CI runner, agent host) but keep
 
 Chrome stops painting a page in a background tab or a minimized or covered window.
 For the tabs it opens, OpenCLI turns on focus emulation, so they keep rendering and
-report themselves as visible and focused without moving any window. Tabs attached
-with `bind` are yours and keep their real state.
+report themselves as visible and focused. Tabs attached with `bind` are yours and
+keep their real state, so the check below applies mainly to them.
+
+Loading, reading, typing and pressing keys leave the window where it is. On Linux
+with X11, Chrome 150 and later activates its window on every mouse press, so a click
+brings a covered or minimized OpenCLI window to the front. To keep it in the
+background there, use `focus` on the element and then `keys Enter`. Opening a second
+session also restores a minimized window on Linux.
 
 Native click, key, hover, double-click and drag actions require the target page
 to report `document.visibilityState === 'visible'`. If Chrome reports a hidden
-page (for example a bound tab in the background), OpenCLI returns `COMMAND_EXEC` before dispatching native input. Visibility-check failures
+page (for example a background tab or a minimized/occluded window), OpenCLI
+returns `COMMAND_EXEC` before dispatching native input. Visibility-check failures
 also stop the action. Select the intended tab and restore/uncover its window,
 then retry. OpenCLI does not automatically focus the window or replay a blocked
 native action through synthetic DOM events. Visibility is a precondition, not a
