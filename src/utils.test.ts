@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import {
+  htmlToMarkdown,
   mapConcurrent,
   parseJsonOrThrowLoginWall,
   throwIfLoginWall,
@@ -248,5 +249,41 @@ describe('BROWSER_JSON_SNIFF_FN', () => {
     ) as (input: string) => Promise<LoginWallSignal>;
 
     await expect(fetchJsonOrLoginWall('/api')).rejects.toThrow('JSON parse failed');
+  });
+});
+
+describe('htmlToMarkdown code blocks', () => {
+  it('fences a <pre> without <code> and leaves the code unescaped', () => {
+    // Sphinx
+    const html = '<div class="highlight"><pre><span></span><span class="k">def</span> __init__(self):\n'
+      + '    <span class="c1"># a * b</span>\n</pre></div>';
+    expect(htmlToMarkdown(html)).toBe('```\ndef __init__(self):\n    # a * b\n```');
+  });
+
+  it('keeps the lines of code that has one element per line', () => {
+    // Docusaurus
+    const html = '<pre class="prism-code language-bash"><code><div class="token-line"><span>cd site</span><br></div>'
+      + '<div class="token-line"><span></span><br></div><div class="token-line"><span>npm start</span><br></div></code></pre>';
+    expect(htmlToMarkdown(html)).toBe('```bash\ncd site\n\nnpm start\n```');
+    // Starlight
+    expect(htmlToMarkdown(
+      '<pre data-language="sh"><code><div class="ec-line"><div class="code">cd site</div></div>'
+      + '<div class="ec-line"><div class="code">npm start</div></div></code></pre>',
+    )).toBe('```sh\ncd site\nnpm start\n```');
+  });
+
+  it('keeps the lines of code that is separated by <br>', () => {
+    expect(htmlToMarkdown('<pre><code>cd site<br>npm start</code></pre>')).toBe('```\ncd site\nnpm start\n```');
+  });
+
+  it('converts ordinary code blocks as before', () => {
+    expect(htmlToMarkdown('<pre><code class="hljs language-js">a\n\nb\n</code></pre>')).toBe('```js\na\n\nb\n```');
+    expect(htmlToMarkdown('<pre><code>```\nx\n```</code></pre>')).toBe('````\n```\nx\n```\n````');
+    expect(htmlToMarkdown('<ul><li>run<pre><code>a\nb</code></pre></li></ul>'))
+      .toBe('-   run\n\n    ```\n    a\n    b\n    ```');
+  });
+
+  it('keeps images that are inside a <pre>', () => {
+    expect(htmlToMarkdown('<pre>see <img src="https://example.com/a.png" alt="a"></pre>')).toContain('![a](https://example.com/a.png)');
   });
 });

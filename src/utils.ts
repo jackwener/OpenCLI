@@ -49,6 +49,48 @@ export async function saveBase64ToFile(base64: string, filePath: string): Promis
   await fs.promises.writeFile(filePath, Buffer.from(base64, 'base64'));
 }
 
+// Inside <pre> these start and end a line, even without a newline in the source.
+const PRE_LINE_TAGS = new Set(['DIV', 'LI', 'P', 'TR']);
+
+/** `textContent` of a <pre>, with the line breaks that come from its markup. */
+function preText(node: Node): string {
+  let text = '';
+  for (const child of Array.from(node.childNodes)) {
+    if (child.nodeName === 'BR') {
+      text += '\n';
+    } else if (PRE_LINE_TAGS.has(child.nodeName)) {
+      if (text && !text.endsWith('\n')) text += '\n';
+      text += preText(child);
+      if (!text.endsWith('\n')) text += '\n';
+    } else {
+      text += child.childNodes.length > 0 ? preText(child) : child.textContent ?? '';
+    }
+  }
+  return text;
+}
+
+/**
+ * Turndown only fences `<pre><code>` and reads it with `textContent`. Without
+ * this rule a plain <pre> (Sphinx) is escaped as prose, and code that has one
+ * element or <br> per line (Docusaurus, Starlight) ends up on a single line.
+ */
+export function addCodeBlockRule(td: TurndownService): void {
+  td.addRule('codeBlock', {
+    filter: (node) => node.nodeName === 'PRE'
+      && (node.firstChild?.nodeName === 'CODE' || !node.querySelector('img')),
+    replacement: (_content, node) => {
+      const pre = node as HTMLElement;
+      const classes = `${pre.querySelector('code')?.className ?? ''} ${pre.className}`;
+      const lang = classes.match(/(?:^|\s)lang(?:uage)?-(\S+)/)?.[1] ?? pre.getAttribute('data-language') ?? '';
+      const code = preText(pre).replace(/\n$/, '');
+      // The fence has to be longer than any fence in the code.
+      const longest = Math.max(2, ...(code.match(/^`{3,}/gm) ?? []).map(run => run.length));
+      const fence = '`'.repeat(longest + 1);
+      return `\n\n${fence}${lang}\n${code}\n${fence}\n\n`;
+    },
+  });
+}
+
 export function createMarkdownConverter(configure?: (td: TurndownService) => void): TurndownService {
   const td = new TurndownService({
     headingStyle: 'atx',
@@ -56,6 +98,7 @@ export function createMarkdownConverter(configure?: (td: TurndownService) => voi
     bulletListMarker: '-',
   });
 
+  addCodeBlockRule(td);
   td.addRule('linebreak', {
     filter: 'br',
     replacement: () => '\n',

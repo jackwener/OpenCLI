@@ -11,6 +11,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import TurndownService from 'turndown';
 import { gfm } from 'turndown-plugin-gfm';
+import { addCodeBlockRule } from '../utils.js';
 import { httpDownload, sanitizeFilename } from './index.js';
 import { formatBytes } from './progress.js';
 
@@ -147,6 +148,7 @@ function createTurndown(
     filter: (node) => node.nodeName === 'svg' || node.nodeName === 'SVG',
     replacement: () => '',
   });
+  addCodeBlockRule(td);
   td.addRule('linebreak', {
     filter: 'br',
     replacement: () => '\n',
