@@ -171,6 +171,7 @@ Run `opencli list` for the live registry.
 | **[yahoo](./browser/yahoo.md)**                   | `search`                                                                                                                                       | 🔐 Browser   |
 | **[1point3acres](./browser/1point3acres.md)**     | `hot` `latest` `forums` `forum` `thread` `digest` `search` `user` `notifications`                                                              | 🌐 Public    |
 | **[brave](./browser/brave.md)**                   | `search`                                                                                                                                       | 🔐 Browser   |
+| **[contextdev](./browser/contextdev.md)**         | `search`                                                                                                                                       | 🔑 API key   |
 | **[duckduckgo](./browser/duckduckgo.md)**         | `search` `suggest`                                                                                                                             | 🔐 Browser   |
 | **[cnki](./browser/cnki.md)**                     | `search`                                                                                                                                       | 🔐 Browser   |
 | **[flomo](./browser/flomo.md)**                   | `memos`                                                                                                                                        | 🔐 Browser   |
