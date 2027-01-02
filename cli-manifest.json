@@ -7408,6 +7408,65 @@
     "sourceFile": "confluence/update.js"
   },
   {
+    "site": "contextdev",
+    "name": "search",
+    "description": "Search the web by domain, language and publication date (requires CONTEXT_DEV_API_KEY)",
+    "access": "read",
+    "domain": "api.context.dev",
+    "strategy": "public",
+    "browser": false,
+    "args": [
+      {
+        "name": "query",
+        "type": "str",
+        "required": true,
+        "positional": true,
+        "help": "Web search terms (up to 500 characters)"
+      },
+      {
+        "name": "domains",
+        "type": "str",
+        "required": false,
+        "help": "Comma-separated domains to include, e.g. docs.python.org,peps.python.org"
+      },
+      {
+        "name": "language",
+        "type": "str",
+        "required": false,
+        "help": "Page language code, e.g. en or de"
+      },
+      {
+        "name": "from",
+        "type": "str",
+        "required": false,
+        "help": "Earliest publication date (YYYY-MM-DD, inclusive)"
+      },
+      {
+        "name": "to",
+        "type": "str",
+        "required": false,
+        "help": "Latest publication date (YYYY-MM-DD, inclusive)"
+      },
+      {
+        "name": "limit",
+        "type": "int",
+        "default": 10,
+        "required": false,
+        "help": "Maximum results (1-100, first page only)"
+      }
+    ],
+    "columns": [
+      "rank",
+      "title",
+      "url",
+      "published_at",
+      "snippet"
+    ],
+    "type": "js",
+    "modulePath": "contextdev/search.js",
+    "sourceFile": "contextdev/search.js"
+  },
+  {
     "site": "coupang",
     "name": "add-to-cart",
     "description": "Add a Coupang product to cart using logged-in browser session",

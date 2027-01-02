@@ -152,6 +152,7 @@ export default defineConfig({
               collapsed: false,
               items: [
                 { text: 'HackerNews', link: '/adapters/browser/hackernews' },
+                { text: 'Context.dev', link: '/adapters/browser/contextdev' },
                 { text: 'Dev.to', link: '/adapters/browser/devto' },
                 { text: 'Juejin', link: '/adapters/browser/juejin' },
                 { text: 'Dictionary', link: '/adapters/browser/dictionary' },
